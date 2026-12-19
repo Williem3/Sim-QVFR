@@ -120,6 +120,10 @@ struct Options {
     // room inputs read from a copy of the stereo-drawn scene colour's slice 1 (resolved when multisampled), taken as the
     // stereo passes into it end; the passes between are skipped for the focus views.
     bool postChain = false;
+    // MSAA with the chain off ([experiment] ace_multiview_msaa_focus): 2 (default) the game's own MSAA resolve made
+    // again for the focus views when it is one by structure (dxil::msaa_resolve_shape), else our box resolve; 1 the box
+    // resolve; 0 the focus views off while the game's resolve feeds the final pass (as before).
+    int msaaFocus = 2;
     // Focus screen masks (a mod's opt-in, SqvfrD3D12MultiViewStart::screenMasks, with the player's [experiment]
     // focus_screen_masks=1; off by default): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
     // from depth, dxil::producer_shape) made again per eye into its focus view with its eye-atlas reads in slice 1, and

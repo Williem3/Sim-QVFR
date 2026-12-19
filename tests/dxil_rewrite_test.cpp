@@ -3688,25 +3688,24 @@ void msaa_resolve_checks() {
     std::printf(
         "dxil gate msaa resolve shape: found=%d offset_row=%d inverse=%d previous=%d y_up=%d t%u(ms) t%u(depth) "
         "t%u(history) u%u cb%u %u bytes -> %s\n",
-        r.found ? 1 : 0, r.offsetRow, r.inverse, r.previous, r.yUp ? 1 : 0, r.msReg, r.depthReg, r.historyReg,
-        r.uavReg, r.cbReg, r.cbSize, found ? "PASS" : "CHECK");
+        r.found ? 1 : 0, r.offsetRow, r.inverse, r.previous, r.yUp ? 1 : 0, r.msReg, r.depthReg, r.historyReg, r.uavReg,
+        r.cbReg, r.cbSize, found ? "PASS" : "CHECK");
     if (!found) std::printf("why: %s\n", r.why.c_str());
     auto swapped = [](std::string text, const std::string& from, const char* to) {
         return text.replace(text.find(from), from.size(), to);
     };
     // Controls: the store at the thread id alone (an atlas-wide resolve: the viewport can't be moved); no guard on
     // the previous w (a reset couldn't be told); the old rule (none: the focus views off under MSAA).
-    const std::string wide = swapped(kMsaaResolveCs, "const uint2 px = uint2(float2(id.xy) + viewportOffset);",
-                                     "const uint2 px = id.xy;");
+    const std::string wide =
+        swapped(kMsaaResolveCs, "const uint2 px = uint2(float2(id.xy) + viewportOffset);", "const uint2 px = id.xy;");
     const std::string unguarded = swapped(kMsaaResolveCs, "if (p.w > 1e-5) {", "{");
     const auto c1 = compile(wide.c_str(), L"cs_6_5", true, L"main"),
                c2 = compile(unguarded.c_str(), L"cs_6_5", true, L"main");
     const dxil::MsaaResolveShape n1 = dxil::msaa_resolve_shape(dxil::disassemble(c1.data(), c1.size())),
                                  n2 = dxil::msaa_resolve_shape(dxil::disassemble(c2.data(), c2.size()));
-    std::printf(
-        "dxil gate msaa resolve shape control: atlas-wide found=%d (%s); unguarded found=%d (%s) -> %s\n",
-        n1.found ? 1 : 0, n1.why.c_str(), n2.found ? 1 : 0, n2.why.c_str(),
-        n1.found || n2.found ? "CHECK (taken)" : "FAIL as it must");
+    std::printf("dxil gate msaa resolve shape control: atlas-wide found=%d (%s); unguarded found=%d (%s) -> %s\n",
+                n1.found ? 1 : 0, n1.why.c_str(), n2.found ? 1 : 0, n2.why.c_str(),
+                n1.found || n2.found ? "CHECK (taken)" : "FAIL as it must");
     check(found && !n1.found && !n2.found,
           "msaa: a resolve with history found by structure (pixel = thread id + viewport offset, the inverse and "
           "previous blocks, depth and history reads); not an atlas-wide one, not one without a guard on w");

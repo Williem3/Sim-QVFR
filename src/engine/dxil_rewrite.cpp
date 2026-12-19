@@ -2526,7 +2526,8 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
         }
         for (size_t i = 0; (i = rhs.find('%', i)) != std::string::npos;) {
             size_t j = i + 1;
-            while (j < rhs.size() && (std::isalnum(static_cast<unsigned char>(rhs[j])) || rhs[j] == '.' || rhs[j] == '_'))
+            while (j < rhs.size() &&
+                   (std::isalnum(static_cast<unsigned char>(rhs[j])) || rhs[j] == '.' || rhs[j] == '_'))
                 ++j;
             const std::string name = rhs.substr(i, j - i);
             i = j;
@@ -2607,7 +2608,8 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
                        "resolve)",
                    out;
         for (int s = 0; s < 2; ++s)
-            if (thread_float(sum->args[s], axis) && cb_comp(sum->args[1 - s]) >= 0) off[axis] = cb_comp(sum->args[1 - s]);
+            if (thread_float(sum->args[s], axis) && cb_comp(sum->args[1 - s]) >= 0)
+                off[axis] = cb_comp(sum->args[1 - s]);
         if (off[axis] < 0)
             return out.why =
                        "its stored pixel isn't the thread id plus an offset from its constants (an atlas-wide "
@@ -2728,8 +2730,8 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir) {
     for (size_t i = body.begin; i < body.end; ++i) {  // (the sample count: the loop's bound, for the log)
         const auto t = trim(m.lines[i]);
         for (const uint32_t n : {2u, 4u, 8u, 16u})
-            if (t.find("icmp eq i32 ") != std::string::npos &&
-                t.size() > 3 && t.substr(t.rfind(' ') + 1) == std::to_string(n))
+            if (t.find("icmp eq i32 ") != std::string::npos && t.size() > 3 &&
+                t.substr(t.rfind(' ') + 1) == std::to_string(n))
                 out.samples = out.samples ? out.samples : n;
     }
     out.cbSpace = cbb->space;

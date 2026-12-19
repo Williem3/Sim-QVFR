@@ -509,12 +509,29 @@ pass and switches them in. What each side does:
   change of the game's AA or post path as the final pass sees it is one line (`post: the game's AA or post path
   changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). While the scene colour
   is multisampled and the final pass's input comes through a pass the core doesn't make again (the game's own MSAA
-  resolve: a compute pass reading the MSAA rooms into a texture that isn't a room), the focus views are off on purpose
-  with no flash (`post: focus views off: the game's MSAA resolve (cs H) isn't made again for the focus views (no focus
-  path for MSAA yet); ...`), on again when it is single-sampled (`post: focus views on again: the scene colour P is
-  single-sampled ...`); that resolve is named once per shader with every binding (`post: the game's MSAA resolve:
-  pipeline P (cs H, ...), groups ..., reads room R (fmt F, N samples), writes T (WxH fmt F, not a room); its bindings:
-  ...`). On (`=1`), every post
+  resolve: a compute pass reading the MSAA rooms into a texture that isn't a room), the focus views take one of three
+  paths (`[experiment] ace_multiview_msaa_focus`, 2 by default): **(b)** the game's resolve made again for them, when its
+  shader is one by structure (a compute shader reading a Texture2DMS that stores one texture at its thread id plus a
+  viewport offset from its constants, rebuilds a position from a depth read with one block of its constant buffer and
+  projects it with a second, the previous frame's, its w checked, into a history read): after each of its dispatches
+  (one per eye) the core patches a copy of its constants on the GPU (the viewport at the focus view, both blocks taken
+  to the focus view's NDC with this frame's and last frame's box, the history reset by the previous w when the box
+  jumps over `focus_aa_jump_percent`, after a frame without it, a sample-count change or our textures made), copies
+  sample 0 of the multisampled depth room's slice 1 into a depth of its own, and dispatches the game's pipeline over the
+  focus view with its table pointing at the scene colour's slice 1, that depth, a history and an output of its own; the
+  output becomes the next frame's history and the final pass reads it in place of the scene copy (the game's own filter
+  and history, as the eyes have them). **(a)** our box resolve of slice 1 (the scene copy), when
+  the resolve isn't one by structure or can't be made again this frame (the reason is logged); **off** only with
+  `=0`. Lines: `post: msaa: compute pipeline P (cs H, ...) is an MSAA resolve with history by structure (...)` /
+  `... reads a multisampled texture but isn't a resolve the focus views can make again: <why>` (once per shader),
+  `post: msaa: the focus views get (b) the game's resolve made again|(a) our box resolve|off: ...` (each change),
+  `post: msaa: the game's resolve (cs H) not made again for the focus views: <why> ((a) our box resolve stands in)`,
+  `post: msaa: focus view E history reset: <why> (box moved X,Y focus px; jump limit N%)`, `post: msaa: the game's
+  resolve (cs H, N samples) made again for the focus views for the first time ...`, and the check line ends with the
+  MSAA path (`check: focus vs eye at the box edge: ... MSAA: <path>)`). With `=0`: `post: focus views off: the game's
+  MSAA resolve (cs H) feeds the final pass and ace_multiview_msaa_focus=0; ...`, `post: focus views on again: ...`.
+  That resolve is named once per shader with every binding (`post: the game's MSAA resolve: pipeline P (cs H, ...),
+  groups ..., reads room R (fmt F, N samples), writes T (WxH fmt F, not a room); its bindings: ...`). On (`=1`), every post
   pass is made again
   on slice 1 and the final pass reads that chain, as before. **The shown source** changes only after its condition has
   held 2 s (a frame between two final passes, or a phase that comes and goes, never flips it; no final pass for 2 s

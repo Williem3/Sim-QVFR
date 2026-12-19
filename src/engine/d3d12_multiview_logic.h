@@ -2792,6 +2792,123 @@ inline bool msaa_focus_off(uint32_t sceneSamples, bool inputIsRoom, bool lineage
     return sceneSamples > 1 && (!inputIsRoom || !lineageFound || !lineageAllRooms);
 }
 
+// What the focus views get under MSAA when msaa_focus_off says the game's own resolve feeds the final pass
+// ([experiment] ace_multiview_msaa_focus: 2, the default, the game's resolve made again for them, else the box resolve;
+// 1 the box resolve; 0 off as before): (b) the game's resolve made again on slice 1 (dxil::msaa_resolve_shape, its
+// output ours, fresh this frame or last); (a) our box resolve of slice 1 (the scene copy); off.
+enum MsaaPath : int { kMsaaNone = 0, kMsaaGameResolve, kMsaaBoxResolve, kMsaaOff };
+inline constexpr const char* kMsaaPathNames[] = {"not MSAA through the game's resolve",
+                                                 "(b) the game's resolve made again", "(a) our box resolve", "off"};
+inline MsaaPath msaa_path(bool throughGameResolve, int mode, bool oursFresh) {
+    if (!throughGameResolve) return kMsaaNone;
+    if (mode <= 0) return kMsaaOff;
+    return mode >= 2 && oursFresh ? kMsaaGameResolve : kMsaaBoxResolve;
+}
+
+// Whether a shader reads a multisampled texture (PSV0's bindings, ResKind 3 Texture2DMS or 8 Texture2DMSArray, in a
+// record of 24 bytes or more): 1 yes, 0 no, -1 not known. Only these compute shaders are read for the MSAA resolve.
+inline int psv_ms_srv(const void* code, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(code);
+    uint32_t parts = 0, total = 0;
+    if (!p || size < 32 || std::memcmp(p, "DXBC", 4) != 0 || !read_u32(p, size, 24, total) || total > size ||
+        !read_u32(p, size, 28, parts) || parts > 64)
+        return -1;
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t at = 0, length = 0;
+        if (!read_u32(p, size, 32 + 4 * static_cast<size_t>(i), at) ||
+            !read_u32(p, size, static_cast<size_t>(at) + 4, length))
+            return -1;
+        if (std::memcmp(p + at, "PSV0", 4) != 0) continue;
+        const size_t base = static_cast<size_t>(at) + 8;
+        if (length > size - base) return -1;
+        const uint8_t* part = p + base;
+        uint32_t infoSize = 0, count = 0, entry = 0;
+        if (!read_u32(part, length, 0, infoSize) || !read_u32(part, length, 4 + static_cast<size_t>(infoSize), count))
+            return -1;
+        if (!count) return 0;
+        const size_t first = 8 + static_cast<size_t>(infoSize) + 4;
+        if (!read_u32(part, length, first - 4, entry) || entry < 16) return -1;
+        if (entry < 24) return -1;  // (no ResKind before PSV version 2)
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t type = 0, kind = 0;
+            const size_t rec = first + static_cast<size_t>(k) * entry;
+            if (!read_u32(part, length, rec, type) || !read_u32(part, length, rec + 16, kind)) return -1;
+            if (type == 2 && (kind == 3 || kind == 8)) return 1;  // (a typed SRV)
+        }
+        return 0;
+    }
+    return -1;
+}
+
+// The game's MSAA resolve's constants for a focus view (its registers as float4s, patched in place): the viewport at
+// the focus view's place and size; the inverse block taking focus NDC (focus = a x eye + b, remap_rows' clip rows
+// a.x, a.y, b.x, b.y) back to the eye's; the previous block projecting into last frame's focus NDC (its box: `was`);
+// `reset`: the previous block's w 0, so the shader's own guard takes no history. NDC y up unless `yUp` is false.
+inline void msaa_focus_constants(float (*r)[4], int offsetRow, int inverse, int previous, bool yUp, int eye,
+                                 uint32_t focusW, uint32_t focusH, const float (&cur)[4], const float (&was)[4],
+                                 bool reset) {
+    const float cb = yUp ? cur[3] : -cur[3], wb = yUp ? was[3] : -was[3];
+    r[offsetRow][0] = static_cast<float>(eye * focusW);
+    r[offsetRow][1] = 0;
+    r[offsetRow][2] = static_cast<float>(focusW);
+    r[offsetRow][3] = static_cast<float>(focusH);
+    for (int c = 0; c < 4; ++c) {
+        const float c0 = r[inverse][c], c1 = r[inverse + 1][c];
+        r[inverse][c] = c0 / cur[0];
+        r[inverse + 1][c] = c1 / cur[1];
+        r[inverse + 3][c] -= c0 * (cur[2] / cur[0]) + c1 * (cb / cur[1]);
+    }
+    for (int k = 0; k < 4; ++k) {
+        float* p = r[previous + k];
+        p[0] = was[0] * p[0] + was[2] * p[3];
+        p[1] = was[1] * p[1] + wb * p[3];
+        if (reset) p[3] = 0;
+    }
+}
+// The same on the GPU, one thread: b0 the game's buffer (its root CBV's address), b1 ours (k0: offset row, inverse,
+// previous, registers; k1: y up, reset bits (1 left, 2 right), the slot's byte offset; k2: focus w, h, the x past
+// which an offset is the right eye's; cur, was: each eye's a.x, a.y, b.x, b.y), u0 our buffer (a root UAV).
+inline constexpr char kMsaaPatchCs[] = R"(
+cbuffer G : register(b0) { float4 g[32]; };
+cbuffer K : register(b1) { uint4 k0; uint4 k1; float4 k2; float4 cur[2]; float4 was[2]; };
+RWByteAddressBuffer o : register(u0);
+[numthreads(1, 1, 1)] void main() {
+    float4 r[32];
+    [loop] for (uint i = 0; i < 32; ++i) r[i] = i < k0.w ? g[i] : 0;
+    const uint R = k0.x, I = k0.y, P = k0.z;
+    const uint eye = g[R].x >= k2.z ? 1 : 0;
+    const float4 c = cur[eye], w = was[eye];
+    const float cb = k1.x ? c.w : -c.w, wb = k1.x ? w.w : -w.w;
+    r[R] = float4(eye * k2.x, 0, k2.x, k2.y);
+    const float4 c0 = r[I], c1 = r[I + 1];
+    r[I] = c0 / c.x;
+    r[I + 1] = c1 / c.y;
+    r[I + 3] -= c0 * (c.z / c.x) + c1 * (cb / c.y);
+    const bool reset = ((k1.y >> eye) & 1) != 0;
+    [unroll] for (uint k = 0; k < 4; ++k) {
+        float4 p = r[P + k];
+        p.x = w.x * p.x + w.z * p.w;
+        p.y = w.y * p.y + wb * p.w;
+        if (reset) p.w = 0;
+        r[P + k] = p;
+    }
+    [loop] for (uint j = 0; j < k0.w; ++j) o.Store4(k1.z + j * 16, asuint(r[j]));
+}
+)";
+// The depth the resolve reads for the focus views: sample 0 of the multisampled depth room's slice 1 (t0: a
+// Texture2DMSArray view of that slice) into ours (u1), over both focus views (k2.x x 2 by k2.y).
+inline constexpr char kMsaaDepthCs[] = R"(
+cbuffer K : register(b1) { uint4 k0; uint4 k1; float4 k2; float4 cur[2]; float4 was[2]; };
+Texture2DMSArray<float> d : register(t0);
+RWTexture2D<float> o : register(u1);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)(2 * k2.x) || id.y >= (uint)k2.y) return;
+    o[id.xy] = d.Load(int3(id.xy, 0), 0);
+}
+)";
+inline constexpr uint32_t kMsaaConsts = 28;  // (b1's dwords)
+inline constexpr uint32_t kMsaaSlotBytes = 512, kMsaaSlots = 64;
+
 // ---- the video memory guard ([experiment] ace_multiview_vram_guard_percent) ----
 
 // The bytes the guard allows the process: `percent` of the OS's budget for it (local segment).

@@ -335,6 +335,10 @@ enum Said {
     kSayAoDispatch,      // (a compute producer's dispatch and the ones after it, their bindings)
     kSayAoValues,        // (... its constant-buffer rows, read back)
     kSayAoPerFrame,      // (... its dispatches per frame)
+    kSayMsaaShape,       // (a compute shader reading a multisampled texture: an MSAA resolve by structure, or why not)
+    kSayMsaaAgain,       // (the game's MSAA resolve not made again for the focus views: why)
+    kSayMsaaReset,       // (... its focus views' history reset)
+    kSayMsaaPath,        // (the focus views' MSAA path changed)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -2890,6 +2894,7 @@ struct PackingWork {
     std::shared_ptr<const std::vector<uint8_t>> cs;
     bool aa = true, cull = false;  // (the same worker: focus_aa's packing pass, focus culling's shapes)
     bool masks = false;            // (focus screen masks: a compute producer recognised, logged)
+    bool msaa = false;             // (a compute shader reading a multisampled texture: an MSAA resolve by structure?)
     uint64_t cullSeq = 0;          // (focus culling: its pending reflection, read here unless a dispatch read it first)
 };
 void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir);  // (focus culling)
@@ -2972,6 +2977,72 @@ void mask_compute_check(const void* pso, uint64_t hash, const std::vector<uint8_
         pso, static_cast<unsigned long long>(hash), threads ? n[0] : 0, threads ? n[1] : 0, threads ? n[2] : 0,
         c.cbSpace, c.cbReg, rows.c_str(), c.block, c.uavReg, c.uavSpace);
 }
+// MSAA (b): a compute pipeline whose shader reads a multisampled texture, read on the worker: the game's own MSAA
+// resolve with history by structure (dxil::msaa_resolve_shape: made again for the focus views), or why not (one line
+// per shader).
+struct MsaaPipe {
+    uint64_t hash = 0;
+    dxil::MsaaResolveShape shape;
+    uint32_t threads[3] = {};
+};
+SRWLOCK msaaPipeLock = SRWLOCK_INIT;
+std::unordered_map<const void*, std::shared_ptr<const MsaaPipe>> msaaPipes;  // under msaaPipeLock
+std::unordered_map<uint64_t, std::shared_ptr<const MsaaPipe>> msaaSeen;      // by hash (packingQueueLock)
+void msaa_pipe_set(const void* pso, std::shared_ptr<const MsaaPipe> p) {
+    AcquireSRWLockExclusive(&msaaPipeLock);
+    if (p)
+        msaaPipes[pso] = std::move(p);
+    else
+        msaaPipes.erase(pso);
+    ReleaseSRWLockExclusive(&msaaPipeLock);
+}
+std::shared_ptr<const MsaaPipe> msaa_pipe(const void* pso) {
+    AcquireSRWLockShared(&msaaPipeLock);
+    std::shared_ptr<const MsaaPipe> p;
+    if (const auto it = msaaPipes.find(pso); it != msaaPipes.end()) p = it->second;
+    ReleaseSRWLockShared(&msaaPipeLock);
+    return p;
+}
+void msaa_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
+                const std::function<const std::string&()>& ir) {
+    std::shared_ptr<const MsaaPipe> p;
+    {
+        std::lock_guard<std::mutex> lock(packingQueueLock);
+        if (const auto it = msaaSeen.find(hash); it != msaaSeen.end()) p = it->second;
+    }
+    if (!p) {
+        auto made = std::make_shared<MsaaPipe>();
+        made->hash = hash;
+        made->shape = dxil::msaa_resolve_shape(ir());
+        psv_numthreads(code.data(), code.size(), made->threads);
+        p = made;
+        {
+            std::lock_guard<std::mutex> lock(packingQueueLock);
+            msaaSeen[hash] = p;
+        }
+        const dxil::MsaaResolveShape& r = p->shape;
+        if (say(kSayMsaaShape, 32)) {
+            if (r.found)
+                logf(
+                    "d3d12 multiview: post: msaa: compute pipeline %p (cs %016llx, %ux%ux%u threads) is an MSAA "
+                    "resolve "
+                    "with history by structure (%u samples; viewport row %d, inverse block %d, previous block %d; t%u "
+                    "multisampled, t%u depth, t%u history, u%u output; cb b%u %u bytes): made again for the focus "
+                    "views "
+                    "while it feeds the final pass",
+                    pso, static_cast<unsigned long long>(hash), p->threads[0], p->threads[1], p->threads[2], r.samples,
+                    r.offsetRow, r.inverse, r.previous, r.msReg, r.depthReg, r.historyReg, r.uavReg, r.cbReg, r.cbSize);
+            else
+                logf(
+                    "d3d12 multiview: post: msaa: compute pipeline %p (cs %016llx) reads a multisampled texture but "
+                    "isn't a resolve the focus views can make again: %s (if it feeds the final pass, (a) our box "
+                    "resolve "
+                    "stands in)",
+                    pso, static_cast<unsigned long long>(hash), r.why.c_str());
+        }
+    }
+    msaa_pipe_set(pso, p);
+}
 void packing_check(const PackingWork& w) {
     uint64_t h = 14695981039346656037ull;
     for (uint8_t b : *w.cs) h = (h ^ b) * 1099511628211ull;
@@ -2983,6 +3054,7 @@ void packing_check(const PackingWork& w) {
     };
     if (w.cull && cull_claim(w.pso, w.cullSeq)) cull_check(w.pso, h, ir_of);
     if (w.masks) mask_compute_check(w.pso, h, *w.cs, ir_of);
+    if (w.msaa) msaa_check(w.pso, h, *w.cs, ir_of);
     if (!w.aa) return;
     std::shared_ptr<const PackingPass> found;
     bool cached = false;
@@ -3019,7 +3091,8 @@ void packing_check(const PackingWork& w) {
     packingChecked.fetch_add(1);
 }
 void cull_forget(const void* pso);  // (focus culling)
-void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull, bool masks = false) {
+void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull, bool masks = false,
+                   bool msaa = false) {
     if (!cs.pShaderBytecode || !cs.BytecodeLength) return;
     {
         AcquireSRWLockExclusive(&packingLock);  // (a pipeline made again at an old address: not the old one)
@@ -3033,9 +3106,9 @@ void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bo
     // the dispatch)
     const uint64_t seq = cull ? cull_pend(pso, bytes) : 0;
     const bool deferred = cull && cull_deferred();
-    if (deferred && !aa && !masks) return;
+    if (deferred && !aa && !masks && !msaa) return;
     std::lock_guard<std::mutex> lock(packingQueueLock);
-    packingQueue.push_back({pso, std::move(bytes), aa, cull && !deferred, masks, seq});
+    packingQueue.push_back({pso, std::move(bytes), aa, cull && !deferred, masks, msaa, seq});
     if (!packingWorker) {
         packingWorker = true;
         std::thread([] {
@@ -3079,8 +3152,12 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     // (focus screen masks: a compute mask producer recognised and logged, nothing more; a pipeline made again at an old
     // address isn't the old one until the worker says so)
     if (object && !ownCalls && opts.screenMasks) ao_pipe_set(object, nullptr);
-    if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks))
-        packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks);
+    // (MSAA (b): a shader reading a multisampled texture read on the worker, with the post stage, the chain off)
+    const bool msaa = object && !ownCalls && (opts.stages & kStagePost) && !opts.postChain && opts.msaaFocus >= 2 &&
+                      psv_ms_srv(cs.pShaderBytecode, cs.BytecodeLength) == 1;
+    if (object && !ownCalls) msaa_pipe_set(object, nullptr);
+    if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks || msaa))
+        packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks, msaa);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)
@@ -4522,6 +4599,7 @@ void cull_immediate(ListState& s, D3D12_GPU_VIRTUAL_ADDRESS va);
 void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset, UINT64 bytes,
                bool whole);
 void ao_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z);  // (focus screen masks' diagnostics)
+void msaa_again(List* l, ListState& s);                           // (below)
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -4551,6 +4629,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     s.writesKnown = false;
     post_after(l, s, true, 0, 0, groups,
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
+    msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);
     cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
@@ -7954,6 +8033,8 @@ bool post_blocked() {
 // A stereo pass into the scene colour room ended (finish_pass): its slice 1's focus views copied into ours (a
 // multisampled one resolved whole), from the state the pass left it in, on its own list; the last one before the final
 // pass is what it reads. Never with the chain on or in the debug mode.
+// MSAA (b): the multisampled depth room the stereo passes into the scene colour bind (its slice 1: the resolve's depth).
+std::atomic<ID3D12Resource*> msaaDepthRoom{nullptr};
 void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
     if (!(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() || !device ||
         target != post.sceneRoom.load(std::memory_order_relaxed))
@@ -7962,6 +8043,7 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
     Geometry g;
     if (!room_of(target, &room) || !geometry_now(g)) return;
     const bool ms = room.samples > 1;
+    if (ms && s.dsRoomResource) msaaDepthRoom.store(s.dsRoomResource, std::memory_order_relaxed);  // (MSAA (b))
     const DXGI_FORMAT typed = readable(room.format);
     if (ms && (is_typeless(typed) || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)) {
         if (say(kSayScene, 16))
@@ -8255,31 +8337,77 @@ void role_copies(List* l, ListState& s) {
 // was copied in the last 2 frames. Null, or why it stays single.
 std::atomic<bool> finalRoomsOnly{false};  // (the tests' control: the input chosen among room reads only, as before)
 std::atomic<bool> tailOff{false};         // (the tests' control: no display tail, as before)
-// MSAA (msaa_focus_off): the focus views off on purpose while the scene colour is multisampled and the final pass's
-// input comes through a pass we don't make again (the game's resolve); its compute shader's hash when seen.
+// MSAA (msaa_focus_off): while the scene colour is multisampled and the final pass's input comes through a pass we
+// don't make again by the chain (the game's resolve), the focus views take msaa_path's: (b) that resolve made again for
+// them (msaa_again: our output, read by the final pass in place of the scene copy), (a) our box resolve (the scene
+// copy), or off ([experiment] ace_multiview_msaa_focus=0). The resolve's compute shader's hash when seen.
 std::atomic<bool> msaaFocusOff{false};
 std::atomic<unsigned long long> msaaResolveCs{0};
-void msaa_decide(ID3D12Resource* scene, ID3D12Resource* input, int how, const std::vector<const void*>& path) {
+std::atomic<int> msaaPathNow{kMsaaNone};
+// (b)'s textures and state: our output and history (atlas-size, the game's output's format, the focus views at their
+// places, at rest in kSceneRest), our depth (slice 1's sample 0), our constants ring (a buffer: COMMON outside our
+// use in each list, explicit barriers each way), the game's output our last run stood in for and its frame, each
+// eye's history (focus_aa's reset rule) and boxes (remap_rows' clip rows: this frame's and last frame's).
+struct MsaaFocus {
+    std::mutex lock;
+    ComPtr<ID3D12Resource> out, hist, depth, cb;
+    D3D12_RESOURCE_DESC made{};
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> patch, depthCopy;
+    bool tried = false;
+    uint64_t frame = 0;
+    bool remade = true;
+    uint32_t samples = 0, slot = 0, resetBits = 0;
+    FocusAaHistory histories[2];
+    float cur[2][4] = {}, was[2][4] = {};
+    std::atomic<ID3D12Resource*> gameOut{nullptr};
+    std::atomic<uint64_t> outFrame{0};
+    std::atomic<uint64_t> runs{0}, refused{0};
+    std::string why;  // (under lock) the last refusal, for the path line
+} msaaF;
+MsaaPath msaa_decide(ID3D12Resource* scene, ID3D12Resource* input, int how, const std::vector<const void*>& path) {
     Room room{};
     const uint32_t samples = scene && room_of(scene, &room) ? room.samples : 0;
     const bool allRooms = std::all_of(path.begin(), path.end(), [](const void* x) {
         return room_of(static_cast<ID3D12Resource*>(const_cast<void*>(x)));
     });
-    const bool off = msaa_focus_off(samples, room_of(input), how == 1, allRooms);
-    if (msaaFocusOff.exchange(off) == off) return;
-    if (off)
+    const bool through = msaa_focus_off(samples, room_of(input), how == 1, allRooms);
+    const bool fresh = msaaF.gameOut.load() == input && frames.load() <= msaaF.outFrame.load() + 2;
+    const MsaaPath p = msaa_path(through, opts.msaaFocus, fresh);
+    const bool off = p == kMsaaOff;
+    if (msaaFocusOff.exchange(off) != off && off)
         logf(
-            "d3d12 multiview: post: focus views off: the game's MSAA resolve (cs %016llx) isn't made again for the "
-            "focus views (no focus path for MSAA yet); scene colour %p at %u samples, the final pass's input %p (%s, "
-            "%s); on again when the scene colour is single-sampled",
+            "d3d12 multiview: post: focus views off: the game's MSAA resolve (cs %016llx) feeds the final pass and "
+            "ace_multiview_msaa_focus=0; scene colour %p at %u samples, the final pass's input %p (%s, %s); on again "
+            "when the scene colour is single-sampled",
             msaaResolveCs.load(), static_cast<void*>(scene), samples, static_cast<void*>(input),
             room_of(input) ? "a room" : "not a room",
             how != 1   ? "no lineage to the scene colour"
             : allRooms ? "its lineage all rooms"
                        : "through a non-room pass");
-    else
-        logf("d3d12 multiview: post: focus views on again: the scene colour %p is single-sampled (%u sample(s))",
-             static_cast<void*>(scene), samples);
+    else if (!off && msaaPathNow.load() == kMsaaOff)
+        logf("d3d12 multiview: post: focus views on again: the scene colour %p at %u sample(s) (%s)",
+             static_cast<void*>(scene), samples, kMsaaPathNames[p]);
+    if (msaaPathNow.exchange(p) != p && say(kSayMsaaPath, 64)) {
+        std::string why;
+        {
+            std::lock_guard<std::mutex> lock(msaaF.lock);
+            why = msaaF.why;
+        }
+        logf(
+            "d3d12 multiview: post: msaa: the focus views get %s: scene colour %p at %u sample(s), the final pass's "
+            "input %p (%s); %s",
+            kMsaaPathNames[p], static_cast<void*>(scene), samples, static_cast<void*>(input),
+            room_of(input) ? "a room" : "not a room",
+            p == kMsaaGameResolve ? "the game's resolve made again on slice 1 this frame or last, its output ours"
+            : p == kMsaaOff       ? "ace_multiview_msaa_focus=0"
+            : p == kMsaaNone      ? "single-sampled, or the input through rooms only"
+            : opts.msaaFocus == 1 ? "ace_multiview_msaa_focus=1"
+            : !why.empty()        ? ("the game's resolve not made again: " + why).c_str()
+                                  : "the game's resolve not made again in the last 2 frames (not recognised by "
+                                    "structure: its msaa line says why)");
+    }
+    return p;
 }
 const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats, uint32_t n, ID3D12Resource*& tex,
                         ID3D12Resource*& scene, ID3D12Resource*& input, const char* who = "final pass") {
@@ -8347,8 +8475,16 @@ const char* final_scene(ID3D12Resource* const* reads, const DXGI_FORMAT* formats
                              "the last scene colour kept for when they return)");
         }
     }
-    if (pick) msaa_decide(pick, input, how, path);
+    const MsaaPath msaa = pick ? msaa_decide(pick, input, how, path) : kMsaaNone;
     if (!pick) return "no colour render target drawn by the stereo passes this frame or last (no scene colour)";
+    if (msaa == kMsaaGameResolve) {  // (b): the final pass reads our output of the game's resolve made again
+        std::lock_guard<std::mutex> lock(msaaF.lock);
+        if (msaaF.out) {
+            tex = msaaF.out.Get();
+            scene = pick;
+            return nullptr;
+        }
+    }
     std::lock_guard<std::mutex> lock(post.sceneLock);
     if (!post.sceneTex || post.sceneCopied.load(std::memory_order_relaxed) != pick ||
         frames.load() > post.sceneFrame.load(std::memory_order_relaxed) + 2)
@@ -12937,6 +13073,365 @@ void msaa_resolve_seen(const ListState& s, ID3D12Resource* ms, ID3D12Resource* o
         static_cast<int>(room.format), room.samples, static_cast<void*>(out), static_cast<unsigned long long>(od.Width),
         od.Height, static_cast<int>(od.Format), ao_binds(s, nullptr, true).text.c_str());
 }
+// ---- MSAA (b): the game's own MSAA resolve made again for the focus views ----
+//
+// After each dispatch of a resolve dxil::msaa_resolve_shape recognised (one per eye, its viewport in its constants),
+// with the chain off: our patch of its constants (msaa_focus_constants on the GPU: the game's buffer read by its
+// address, the focus view of the eye its offset names, both blocks taken to focus NDC, the history reset by the
+// previous w), our depth (slice 1's sample 0 of the multisampled depth room), then its own pipeline again over one
+// focus view with its table remade (the multisampled room's slice 1, our depth, our history, our output) and our
+// constants; our output copied into our history after. The final pass reads our output (final_scene). Exact states:
+// the rooms' slice 1 only as this list's barriers left them, ours at rest outside our use.
+bool msaa_setup() {
+    std::lock_guard<std::mutex> lock(msaaF.lock);
+    if (msaaF.patch) return true;
+    if (msaaF.tried || !device) return false;
+    msaaF.tried = true;
+    Own own;
+    ComPtr<ID3DBlob> patch, depth, errors, blob;
+    if (FAILED(D3DCompile(kMsaaPatchCs, sizeof(kMsaaPatchCs) - 1, "mv12_msaa_patch", nullptr, nullptr, "main", "cs_5_0",
+                          0, 0, &patch, &errors)) ||
+        FAILED(D3DCompile(kMsaaDepthCs, sizeof(kMsaaDepthCs) - 1, "mv12_msaa_depth", nullptr, nullptr, "main", "cs_5_0",
+                          0, 0, &depth, &errors))) {
+        log_line("d3d12 multiview: post: msaa: our shaders didn't compile: (a) our box resolve for the focus views");
+        return false;
+    }
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 1}};
+    D3D12_ROOT_PARAMETER p[4] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[0].Descriptor = {0, 0};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[1].Constants = {1, 0, kMsaaConsts};
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p[2].Descriptor = {0, 0};
+    p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[3].DescriptorTable = {2, ranges};
+    const D3D12_ROOT_SIGNATURE_DESC rd{4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(
+            rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&msaaF.root))))
+        return false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = msaaF.root.Get();
+    pd.CS = {patch->GetBufferPointer(), patch->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> a, b;
+    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&a)))) return false;
+    pd.CS = {depth->GetBufferPointer(), depth->GetBufferSize()};
+    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&b)))) return false;
+    msaaF.depthCopy = b;
+    msaaF.patch = a;
+    return true;
+}
+// Ours made (again) for the game's output `gd` (its size and format): false with why. Under msaaF.lock.
+bool msaa_ours(const D3D12_RESOURCE_DESC& gd, const char*& why) {
+    const D3D12_RESOURCE_DESC& m = msaaF.made;
+    if (msaaF.out && m.Width == gd.Width && m.Height == gd.Height && m.Format == gd.Format) return true;
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC c{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                0,
+                                gd.Width,
+                                gd.Height,
+                                1,
+                                1,
+                                gd.Format,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC d = c;
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 static_cast<UINT64>(kMsaaSlotBytes) * kMsaaSlots,
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    Own own;
+    const uint64_t bytes = 2 * alloc_bytes(device.Get(), c) + alloc_bytes(device.Get(), d);
+    ComPtr<ID3D12Resource> out, hist, depth, cb;
+    if (!vram_room_for(device.Get(), bytes, kVramFinal)) return why = "our textures left out (the memory guard)", false;
+    if (FAILED(
+            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &c, kSceneRest, nullptr, IID_PPV_ARGS(&out))) ||
+        FAILED(
+            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &c, kSceneRest, nullptr, IID_PPV_ARGS(&hist))) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                               IID_PPV_ARGS(&depth))) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(&cb))))
+        return why = "our textures refused (CreateCommittedResource)", false;
+    bury(std::move(msaaF.out));  // (lists recorded before may still read them)
+    bury(std::move(msaaF.hist));
+    bury(std::move(msaaF.depth));
+    bury(std::move(msaaF.cb));
+    msaaF.out = out, msaaF.hist = hist, msaaF.depth = depth, msaaF.cb = cb;
+    msaaF.made = gd;
+    msaaF.remade = true;
+    logf(
+        "d3d12 multiview: post: msaa: our output, history (%llux%u fmt %d) and depth made for the game's resolve "
+        "made again: the final pass reads our output for the focus views",
+        static_cast<unsigned long long>(gd.Width), gd.Height, static_cast<int>(gd.Format));
+    return true;
+}
+void msaa_again(List* l, ListState& s) {
+    if (opts.msaaFocus < 2 || !(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() ||
+        !device || !s.gamePso || !s.computeRoot)
+        return;
+    const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
+    if (!pipe || !pipe->shape.found) return;  // (its msaa line said why at its recognition)
+    const dxil::MsaaResolveShape& r = pipe->shape;
+    const auto refuse = [&](const char* why) {
+        msaaF.refused.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(msaaF.lock);
+            msaaF.why = why;
+        }
+        if (say(kSayMsaaAgain, 24))
+            logf(
+                "d3d12 multiview: post: msaa: the game's resolve (cs %016llx) not made again for the focus views: %s "
+                "((a) our box resolve stands in)",
+                static_cast<unsigned long long>(pipe->hash), why);
+    };
+    Geometry g;
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return refuse("on a list that isn't a direct one");
+    if (!geometry_now(g) || !g.focusW || !g.focusH) return refuse("no focus geometry yet");
+    if (!msaa_setup()) return refuse("our pipelines aren't there");
+    const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
+    if (!shape) return refuse("its root signature isn't known");
+    int cbParam = -1, table = -1;
+    uint32_t at[4] = {};  // the multisampled scene, the depth, the history, the output: their descriptors in the table
+    for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+        const TableShape& ts = shape->params[i];
+        if (ts.rootCbv && ts.cbvReg == r.cbReg && ts.cbvSpace == r.cbSpace && s.computeKind[i] == 3)
+            cbParam = static_cast<int>(i);
+        if (!ts.table || ts.sampler || ts.unbounded) continue;
+        uint32_t a[4];
+        bool all = srv_descriptor(ts, 0, r.msReg, a[0]) && srv_descriptor(ts, 0, r.depthReg, a[1]) &&
+                   srv_descriptor(ts, 0, r.historyReg, a[2]);
+        bool uav = false;
+        for (const TableShape::SrvRange& u : ts.uavRanges)
+            if (u.space == 0 && r.uavReg >= u.base && (u.count == UINT_MAX || r.uavReg - u.base < u.count))
+                a[3] = u.offset + (r.uavReg - u.base), uav = true;
+        if (all && uav && ts.count <= 64) table = static_cast<int>(i), std::memcpy(at, a, sizeof(at));
+    }
+    if (cbParam < 0) return refuse("its constant buffer isn't a root CBV set on this list");
+    if (table < 0 || !s.computeTables[table]) return refuse("its four bindings aren't in one bound table");
+    const TableShape& ts = shape->params[static_cast<size_t>(table)];
+    UINT base = 0;
+    const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.computeTables[table], base);
+    if (!heap || !heap->tail) return refuse("its table's heap has no tail of ours");
+    ViewRec rec[4];
+    for (int k = 0; k < 4; ++k)
+        if (base + at[k] >= heap->count || !rec_of(heap->ids[base + at[k]].load(std::memory_order_relaxed), rec[k]))
+            return refuse("a binding's view wasn't seen made");
+    Room ms{}, dr{};
+    ID3D12Resource* depthRoom = msaaDepthRoom.load(std::memory_order_relaxed);
+    if (rec[0].kind != 1 || !room_of(rec[0].resource, &ms) || ms.samples < 2)
+        return refuse("its multisampled input isn't a multisampled room");
+    if (!depthRoom || !room_of(depthRoom, &dr) || dr.samples != ms.samples ||
+        (dr.format != DXGI_FORMAT_R32_TYPELESS && dr.format != DXGI_FORMAT_D32_FLOAT))
+        return refuse("no 32-bit multisampled depth room bound with the scene colour");
+    ID3D12Resource* gameOut = rec[3].resource;
+    if (rec[3].kind != 2 || !gameOut || room_of(gameOut) || !rec[3].hasDesc ||
+        rec[3].uav.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || rec[3].uav.Texture2D.MipSlice)
+        return refuse("its output isn't a texture outside the room written through a 2D UAV of mip 0");
+    const D3D12_RESOURCE_DESC od = real_desc(gameOut);
+    if (od.Width != 2ull * g.eyeW || od.Height != g.eyeH) return refuse("its output isn't the atlas's size");
+    if (rec[2].kind != 1 || !rec[2].hasDesc) return refuse("its history isn't a recorded shader resource view");
+    // The rooms' slice 1 as this list's barriers left them (readable by a compute shader, or made so and put back).
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    for (const auto& [res, info] : {std::pair<ID3D12Resource*, Room>{rec[0].resource, ms}, {depthRoom, dr}}) {
+        const UINT sub = subresource(0, 1, 0, info.mips, 2);
+        D3D12_RESOURCE_STATES st{};
+        if (!state_in_list(s, res, sub, st))
+            return refuse("a multisampled room's slice 1 state isn't known in this list");
+        if (st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue;
+        if ((st & ~D3D12_RESOURCE_STATE_GENERIC_READ) || st == D3D12_RESOURCE_STATE_COMMON)
+            return refuse("a multisampled room's slice 1 is in a write state");
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {res, sub, st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        to.push_back(b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        back.push_back(b);
+    }
+    // Ours, and this frame's history resets (once a frame: both eyes' dispatches take the same).
+    ComPtr<ID3D12Resource> out, hist, depth, cb;
+    uint32_t slot = 0, resetBits = 0;
+    float cur[2][4], was[2][4];
+    {
+        std::lock_guard<std::mutex> lock(msaaF.lock);
+        const char* why = nullptr;
+        if (!msaa_ours(od, why)) {
+            msaaF.why = why;
+            if (say(kSayMsaaAgain, 24))
+                logf("d3d12 multiview: post: msaa: the game's resolve not made again for the focus views: %s", why);
+            return;
+        }
+        const uint64_t now = frames.load(std::memory_order_relaxed);
+        if (msaaF.frame != now) {
+            const bool gap = msaaF.frame + 1 != now, samples = msaaF.samples != ms.samples;
+            float rows[kRows * 4];
+            remap_rows(g, true, rows);
+            msaaF.resetBits = 0;
+            for (int e = 0; e < 2; ++e) {
+                const FocusPlace place = focus_place(g, e);
+                float shift[2];
+                const int reset = focus_aa_reset(msaaF.histories[e], place, false,
+                                                 std::clamp(opts.focusAaJumpPercent, 1u, 100u) / 100.0, shift);
+                const char* reason = msaaF.remade       ? "our textures made (again)"
+                                     : samples          ? "the sample count changed"
+                                     : gap              ? "a frame without it (its history isn't last frame's)"
+                                     : reset != kAaKeep ? kAaResetNames[reset]
+                                                        : nullptr;
+                std::memcpy(msaaF.was[e], reason ? rows + 4 * e : msaaF.cur[e], sizeof(msaaF.was[e]));
+                std::memcpy(msaaF.cur[e], rows + 4 * e, sizeof(msaaF.cur[e]));
+                if (reason) {
+                    msaaF.resetBits |= 1u << e;
+                    if (say(kSayMsaaReset, 32))
+                        logf(
+                            "d3d12 multiview: post: msaa: focus view %d history reset: %s (box moved %.1f,%.1f focus "
+                            "px; jump limit %u%%)",
+                            e, reason, shift[0], shift[1], opts.focusAaJumpPercent);
+                }
+                msaaF.histories[e] = {true, place};
+            }
+            msaaF.remade = false;
+            msaaF.samples = ms.samples;
+            msaaF.frame = now;
+        }
+        out = msaaF.out, hist = msaaF.hist, depth = msaaF.depth, cb = msaaF.cb;
+        slot = msaaF.slot++ % kMsaaSlots;
+        resetBits = msaaF.resetBits;
+        std::memcpy(cur, msaaF.cur, sizeof(cur));
+        std::memcpy(was, msaaF.was, sizeof(was));
+    }
+    // Our descriptors: the game's table remade (its four bindings ours or slice 1), then our depth copy's two.
+    const uint32_t n = ts.count + 2;
+    uint32_t ring = 0;
+    if (!ring_take(s, heap, n, ring)) {
+        bump(kPostRingFull);
+        return refuse("our heap tail is full (slots still in flight)");
+    }
+    const auto cpu = [&](uint32_t k) { return heap->cpu + static_cast<SIZE_T>(heap->count + ring + k) * heap->step; };
+    const UINT64 gpu0 = heap->gpu + static_cast<UINT64>(heap->count + ring) * heap->step;
+    {
+        Own own;
+        for (uint32_t k = 0; k < ts.count; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            const D3D12_CPU_DESCRIPTOR_HANDLE dst{cpu(k)};
+            if (k == at[0]) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v;
+                if (!room_slice_view(rec[0], v) || !safe_srv(kSiteRemake, rec[0].resource, &v))
+                    return refuse("no slice-1 view of the multisampled scene colour");
+                srvOriginal(device.Get(), rec[0].resource, &v, dst);
+            } else if (k == at[1] || k == at[2]) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                v.Format = k == at[1] ? DXGI_FORMAT_R32_FLOAT
+                                      : (rec[2].srv.Format != DXGI_FORMAT_UNKNOWN ? rec[2].srv.Format : od.Format);
+                v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                v.Shader4ComponentMapping =
+                    k == at[2] ? rec[2].srv.Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                v.Texture2D = {0, 1, 0, 0.0f};
+                ID3D12Resource* t = k == at[1] ? depth.Get() : hist.Get();
+                if (!safe_srv(kSiteRemake, t, &v)) return refuse("safe validation refused our view");
+                srvOriginal(device.Get(), t, &v, dst);
+            } else if (k == at[3]) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+                v.Format = rec[3].uav.Format;
+                v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                if (!safe_uav(kSiteRemake, out.Get(), &v)) return refuse("safe validation refused our output's UAV");
+                uavOriginal(device.Get(), out.Get(), nullptr, &v, dst);
+            } else {
+                ViewRec other;
+                const uint32_t id = heap->ids[base + k].load(std::memory_order_relaxed);
+                const char* why = nullptr;
+                if (!rec_of(id, other) || !remake_descriptor(other, id, *heap, base + k, cpu(k), nullptr, nullptr, why))
+                    return refuse(why ? why : "a binding's view wasn't seen made");
+            }
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
+        dv.Format = DXGI_FORMAT_R32_FLOAT;
+        dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+        dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        dv.Texture2DMSArray = {1, 1};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
+        du.Format = DXGI_FORMAT_R32_FLOAT;
+        du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        if (!safe_srv(kSiteRemake, depthRoom, &dv) || !safe_uav(kSiteRemake, depth.Get(), &du))
+            return refuse("safe validation refused our depth copy's views");
+        srvOriginal(device.Get(), depthRoom, &dv, {cpu(ts.count)});
+        uavOriginal(device.Get(), depth.Get(), nullptr, &du, {cpu(ts.count + 1)});
+    }
+    // Our constants: k0 rows, k1 y up / resets / slot, k2 focus size and the eye split, each eye's boxes.
+    uint32_t k[kMsaaConsts] = {};
+    k[0] = static_cast<uint32_t>(r.offsetRow), k[1] = static_cast<uint32_t>(r.inverse),
+    k[2] = static_cast<uint32_t>(r.previous), k[3] = std::min<uint32_t>((r.cbSize + 15) / 16, 32);
+    k[4] = r.yUp ? 1 : 0, k[5] = resetBits, k[6] = slot * kMsaaSlotBytes;
+    const float k2[4] = {static_cast<float>(g.focusW), static_cast<float>(g.focusH), g.eyeW * 0.5f, 0};
+    std::memcpy(&k[8], k2, sizeof(k2));
+    std::memcpy(&k[12], cur, sizeof(cur));
+    std::memcpy(&k[20], was, sizeof(was));
+    const D3D12_GPU_VIRTUAL_ADDRESS cbVa = cb->GetGPUVirtualAddress();
+    D3D12_RESOURCE_BARRIER mine[4] = {};
+    mine[0].Transition = {cb.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    mine[1].Transition = {depth.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    mine[2].Transition = {out.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    for (const D3D12_RESOURCE_BARRIER& b : mine)
+        if (b.Transition.pResource) to.push_back(b);
+    if (!safe_barriers(kSiteVeil, to.data(), to.size())) return refuse("safe validation refused a barrier");
+    const D3D12_BOX box{
+        0, 0, 0, std::min<UINT>(2 * g.focusW, static_cast<UINT>(od.Width)), std::min<UINT>(g.focusH, od.Height), 1};
+    D3D12_TEXTURE_COPY_LOCATION dst{hist.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{out.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    if (!safe_copy(kSiteVeil, dst, 0, 0, 0, src, &box)) return refuse("safe validation refused our history copy");
+    {
+        Own own;
+        barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+        psoOriginal(l, msaaF.patch.Get());
+        computeRootSigOriginal(l, msaaF.root.Get());
+        computeCbvOriginal(l, 0, s.computeVa[cbParam]);
+        computeConstsOriginal(l, 1, kMsaaConsts, k, 0);
+        computeUavOriginal(l, 2, cbVa);
+        dispatchOriginal(l, 1, 1, 1);
+        psoOriginal(l, msaaF.depthCopy.Get());
+        computeTableOriginal(l, 3, {gpu0 + static_cast<UINT64>(ts.count) * heap->step});
+        dispatchOriginal(l, (2 * g.focusW + 7) / 8, (g.focusH + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER mid[2] = {};
+        mid[0].Transition = {cb.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+        mid[1].Transition = {depth.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSceneRest};
+        barrierOriginal(l, 2, mid);
+        // The game's pipeline and arguments, its table ours and its constants ours: one focus view.
+        restore_compute(l, s);
+        computeTableOriginal(l, static_cast<UINT>(table), {gpu0});
+        computeCbvOriginal(l, static_cast<UINT>(cbParam), cbVa + static_cast<UINT64>(slot) * kMsaaSlotBytes);
+        const uint32_t tx = pipe->threads[0] ? pipe->threads[0] : 8, ty = pipe->threads[1] ? pipe->threads[1] : 8;
+        dispatchOriginal(l, (g.focusW + tx - 1) / tx, (g.focusH + ty - 1) / ty, 1);
+        D3D12_RESOURCE_BARRIER end[3] = {};
+        end[0].Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        end[1].Transition = {hist.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_COPY_DEST};
+        end[2].Transition = {cb.Get(), 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COMMON};
+        barrierOriginal(l, 3, end);
+        copyRegionOriginal(l, &dst, 0, 0, 0, &src, &box);
+        end[0].Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kSceneRest};
+        end[1].Transition = {hist.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, kSceneRest};
+        barrierOriginal(l, 2, end);
+        if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
+        restore_compute(l, s);
+    }
+    msaaF.gameOut.store(gameOut);
+    msaaF.outFrame.store(frames.load(std::memory_order_relaxed));
+    if (msaaF.runs.fetch_add(1) == 0)
+        logf(
+            "d3d12 multiview: post: msaa: the game's resolve (cs %016llx, %u samples) made again for the focus views "
+            "for the first time: its output %p stood in by ours (%ux%u focus px a view, history reset bits %u)",
+            static_cast<unsigned long long>(pipe->hash), ms.samples, static_cast<void*>(gameOut), g.focusW, g.focusH,
+            resetBits);
+}
+
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
@@ -16462,7 +16957,7 @@ void check_frame() {
     logf(
         "d3d12 multiview: check: focus vs eye at the box edge: luma focus %.3f eye %.3f (ratio %.2f), rgb %.3f %.3f "
         "%.3f vs %.3f %.3f %.3f; inside-box mean luma %.3f vs the eye's same region %.3f (%s; focus image source: "
-        "%s, recorded at frame %llu)",
+        "%s, recorded at frame %llu; MSAA: %s)",
         mean[0], mean[1], ratio, n[0] ? rgbSum[0][0] / n[0] : -1, n[0] ? rgbSum[0][1] / n[0] : -1,
         n[0] ? rgbSum[0][2] / n[0] : -1, n[1] ? rgbSum[1][0] / n[1] : -1, n[1] ? rgbSum[1][1] / n[1] : -1,
         n[1] ? rgbSum[1][2] / n[1] : -1, mean[2], mean[3],
@@ -16470,7 +16965,7 @@ void check_frame() {
         : bad   ? "out of 0.9-1.1"
                 : "in range",
         focus_from_name(static_cast<FocusFrom>(p->source < 0 ? 0 : p->source)),
-        static_cast<unsigned long long>(p->frame));
+        static_cast<unsigned long long>(p->frame), kMsaaPathNames[msaaPathNow.load(std::memory_order_relaxed)]);
     if (eye1)
         logf(
             "d3d12 multiview: check: eye 1 (right) at its box edge: luma focus %.3f eye %.3f (ratio %.2f, %s); left "
