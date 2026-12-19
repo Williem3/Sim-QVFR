@@ -150,6 +150,9 @@ struct Options {
     // logged in submission order (each list's barriers, copies, dispatches and first focus draws on the followed
     // buffers).
     uint32_t focusCullTrace = 0;
+    // ace_multiview_mask_writers (a diagnostic, off unless 1): a resolved mask slot's texture written by anything but
+    // its producer (a draw into it, a dispatch's UAV, a copy, a resolve or a clear) named once per writer, capped.
+    bool maskWriters = false;
     // Texture detail per view (a mod's opt-in, SqvfrD3D12MultiViewStart::peripheryMip; [experiment]
     // ace_multiview_periphery_mip=0 takes it out): every stereo twin's pixel shader adds a per-view mip bias to its
     // implicit-LOD samples (dxil Options::mipBias; row 6.y the eyes', 6.z the focus views'), and a split list draws its
@@ -215,6 +218,7 @@ const void* scene_room();
 // Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
 // heaps and pipelines made after it carry its parts), and its tallies so far.
 void set_screen_masks(bool on);
+void set_mask_writers(bool on);  // (the tests: ace_multiview_mask_writers)
 // The heap tail a grown heap asks for (4096 unless set: the tests, as a game's heap near the device's limit leaves).
 void set_tail_wanted(uint32_t n);
 struct ScreenMaskCounts {

@@ -1603,6 +1603,34 @@ std::atomic<uint64_t> maskWatchHit{0};  // (the slots whose descriptor was writt
 std::atomic<bool> maskWatching{false};
 std::atomic<UINT64> maskHeapGpuNow{0};  // the heap the resolved values were looked up in: a draw in another reads none
 std::atomic<uint64_t> maskSuspend{0};   // the frame (+1) in which no slot is resolved (a stale slice 1 or table)
+// (ace_multiview_mask_writers) the resolved slots' textures, followed for writers other than their producer
+struct MaskWriterTexture {
+    ID3D12Resource* tex = nullptr;  // (identity only: no reference)
+    int slot = -1;
+};
+constexpr uint32_t kMaskWriterTextures = 8;
+SRWLOCK maskWriterLock = SRWLOCK_INIT;
+MaskWriterTexture maskWriterSet[kMaskWriterTextures];  // (maskWriterLock)
+std::atomic<uint32_t> maskWriterN{0};
+bool mask_writers_on() {
+    return opts.maskWriters && maskWriterN.load(std::memory_order_relaxed) != 0;
+}
+void mask_writers_set(const MaskWriterTexture* t, uint32_t n) {
+    if (!opts.maskWriters) return;
+    AcquireSRWLockExclusive(&maskWriterLock);
+    for (uint32_t i = 0; i < n; ++i) maskWriterSet[i] = t[i];
+    maskWriterN.store(n, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&maskWriterLock);
+}
+int mask_writer_slot(ID3D12Resource* r) {  // (-1: not a resolved slot's texture)
+    if (!r || !mask_writers_on()) return -1;
+    int slot = -1;
+    AcquireSRWLockShared(&maskWriterLock);
+    for (uint32_t i = 0; i < maskWriterN.load(std::memory_order_relaxed) && slot < 0; ++i)
+        if (maskWriterSet[i].tex == r) slot = maskWriterSet[i].slot;
+    ReleaseSRWLockShared(&maskWriterLock);
+    return slot;
+}
 void mask_watch(SIZE_T from, SIZE_T to) {
     for (uint32_t i = 0; i < 64; ++i) {
         const SIZE_T w = maskWatch[i].load(std::memory_order_relaxed);
@@ -3379,6 +3407,7 @@ struct ListState {
     // ours to read, 0 none bound (maskOff says why: MaskOff)
     int maskBound = 2;
     uint8_t maskOff = 0;
+    ID3D12Resource* maskWriteRt = nullptr;  // (ace_multiview_mask_writers) a resolved mask's texture bound as a target
     // Focus screen masks: our table's parameter in the bound root signature (UINT32_MAX: none), and the table set there.
     uint32_t maskIndex = UINT32_MAX;
     UINT64 maskTable = 0;
@@ -3751,6 +3780,79 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
 bool root_mask_index(ID3D12RootSignature* r, uint32_t& index);
 bool mask_producer_divert(ListState& s);
 std::shared_ptr<const MaskInfo> per_eye_masks(ID3D12PipelineState* game);
+unsigned long long cs_hash(const void* pso);  // (below)
+// (ace_multiview_mask_writers) `r`, a resolved slot's texture, written by `how` in list `l`: named once per texture,
+// writer and kind (48 lines at most), unless the writer is a known producer (a per-eye producer twin's game pipeline, or
+// a compute producer). Tells which pass writes a mask besides its producer when its producer stops being drawn.
+void mask_writer_seen(List* l, const ListState&, ID3D12Resource* r, const char* how, const void* pso, bool compute) {
+    const int slot = mask_writer_slot(r);
+    if (slot < 0 || ownCalls) return;
+    auto* p = static_cast<ID3D12PipelineState*>(const_cast<void*>(pso));
+    if (p) {
+        if (compute && ao_pipe(p)) return;
+        if (!compute)
+            if (const std::shared_ptr<const MaskInfo> m = per_eye_masks(p); m && m->producer) return;
+    }
+    static std::mutex saidLock;
+    static SeenOnce<uint64_t, 256> writersSaid;
+    static uint32_t lines = 0;
+    constexpr uint32_t kMostLines = 48;
+    {
+        const uint64_t key = (reinterpret_cast<uintptr_t>(r) * 1099511628211ull) ^ reinterpret_cast<uintptr_t>(pso) ^
+                             (reinterpret_cast<uintptr_t>(how) << 1);
+        std::lock_guard<std::mutex> lock(saidLock);
+        if (lines >= kMostLines || !writersSaid.first(key)) return;
+        ++lines;
+    }
+    std::pair<uint64_t, uint64_t> h{};
+    if (compute) {
+        h.first = cs_hash(p);
+    } else if (p) {
+        AcquireSRWLockShared(&vsHashLock);
+        if (const auto it = vsHashes.find(p); it != vsHashes.end()) h = it->second;
+        ReleaseSRWLockShared(&vsHashLock);
+    }
+    D3D12_RESOURCE_DESC d{};
+    {
+        Own own;
+        d = r->GetDesc();
+    }
+    logf(
+        "d3d12 multiview: screen masks: writer: slot %d's texture %p (%llux%u fmt %d) written in frame %llu by %s: "
+        "pipeline %p (%s %016llx%s%016llx) in a %s list %p (not its producer)",
+        slot, static_cast<void*>(r), static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
+        static_cast<unsigned long long>(frames.load(std::memory_order_relaxed) + 1), how, pso, compute ? "cs" : "vs/ps",
+        static_cast<unsigned long long>(h.first), compute ? "" : " ",
+        compute ? 0ull : static_cast<unsigned long long>(h.second),
+        l ? (l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT ? "direct" : "compute or copy") : "?",
+        static_cast<void*>(l));
+}
+// A dispatch's UAVs in its tables (bounded ranges; a bindless one isn't walked) checked against the resolved masks.
+void mask_writer_dispatch(List* l, const ListState& s) {
+    const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!shape || !step) return;
+    for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
+        const TableShape& t = shape->params[i];
+        if (!t.table || t.sampler || !s.computeTables[i]) continue;
+        for (const TableShape::SrvRange& r : t.uavRanges) {
+            if (r.count == UINT_MAX || r.count > 16) continue;
+            for (uint32_t k = 0; k < r.count; ++k) {
+                DescRecord d{};
+                if (census_descriptor(s.computeTables[i] + UINT64{r.offset + k} * step, d) && d.resource)
+                    mask_writer_seen(l, s, d.resource, "a dispatch's UAV", s.gamePso, true);
+            }
+        }
+    }
+}
+// The resource a render target or depth view names (a room's, or one recorded for masks or the post); null: none.
+ID3D12Resource* mask_writer_view(D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    View v;
+    if (view_of(h, v)) return v.resource;
+    PlainRtv p;
+    if (mask_rtv(h, p) || any_rtv(h, p)) return p.resource;
+    return aa_target_of(h);
+}
 std::shared_ptr<const MaskInfo> twin_masks(ID3D12PipelineState* game);
 struct MaskSwaps {  // a mask producer's tables remade for its focus draw
     UINT param[8] = {};
@@ -4441,6 +4543,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     hand_back_after(l, s);
     cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
     if (opts.screenMasks) ao_dispatch(l, s, x, y, z);  // (focus screen masks: a compute producer's dispatch named)
+    if (mask_writers_on()) mask_writer_dispatch(l, s);
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -4676,6 +4779,7 @@ void STDMETHODCALLTYPE clearUavFloatHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g,
         const AaStateClock clock;
         note_any_write(state_of(l), r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewFloat)");
+        if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
     }
     clearUavFloatOriginal(l, g, c, r, v, n, rects);
 }
@@ -4685,6 +4789,7 @@ void STDMETHODCALLTYPE clearUavUintHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g, 
         const AaStateClock clock;
         note_any_write(state_of(l), r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewUint)");
+        if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
     }
     clearUavUintOriginal(l, g, c, r, v, n, rects);
 }
@@ -4793,6 +4898,8 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     HookClock clock(kHookLists);
     if (!ownCalls) ei_cut(state_of(l), kEiCutWrite);
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
+    if (!ownCalls && dst && dst->pResource && mask_writers_on())
+        mask_writer_seen(l, state_of(l), dst->pResource, "a copy (CopyTextureRegion)", nullptr, false);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
         Room rs, rd;
         const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
@@ -4900,6 +5007,7 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
                                    DXGI_FORMAT format) {
     if (ownCalls || passing) return resolveOriginal(l, dst, dstSub, src, srcSub, format);
     if (aa_auto()) note_any_write(state_of(l), dst);
+    if (mask_writers_on()) mask_writer_seen(l, state_of(l), dst, "a resolve (ResolveSubresource)", nullptr, false);
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
         resolveOriginal(l, dst, dstSub, src, srcSub, format);
@@ -5244,6 +5352,16 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     s.plainTargetsN = 0;
     s.maskRt = {};
     s.plainRt = {};
+    s.maskWriteRt = nullptr;
+    if (mask_writers_on() && (!n || rts) && n <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+        for (UINT i = 0; i < n && !s.maskWriteRt; ++i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
+            if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
+            if (ID3D12Resource* t = mask_writer_view(h); mask_writer_slot(t) >= 0) s.maskWriteRt = t;
+        }
+        if (ds && !s.maskWriteRt)
+            if (ID3D12Resource* t = mask_writer_view(*ds); mask_writer_slot(t) >= 0) s.maskWriteRt = t;
+    }
     if (!opts.postChain && n == 1 && rts && !ds && any_rtv(rts[0], s.plainRt)) s.plainRtv = rts[0];
     if (opts.screenMasks && n == 1 && rts && mask_rtv(rts[0], s.maskRt)) {
         s.maskRtv = rts[0];
@@ -5343,6 +5461,8 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
     clearRtvOriginal(l, h, c, n, r);
     if (!ownCalls && aa_auto())
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
+    if (!ownCalls && mask_writers_on())
+        mask_writer_seen(l, state_of(l), mask_writer_view(h), "a render target clear", nullptr, false);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
         if (prof::phase_eyes_only(state_of(l).profPhase)) {  // (the GPU profile's P2: slice 1 not kept)
@@ -5410,6 +5530,7 @@ void refused_drawn(ID3D12PipelineState* pso, PipeKind k) {
 void proj_capture(List* l, ListState& s);
 ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool indirect = false) {
     if (ownCalls) return nullptr;
+    if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
     if (s.stereo && aa_auto()) proj_capture(l, s);
     if (!s.stereo) {
         if (s.roomTargets) {
@@ -11557,6 +11678,21 @@ const char* mask_verdict_text(int v) {
             return "not copied for a while (no draw that reads it): the eye mask kept";
     }
 }
+// A slot that was resolved and isn't now (its texture, why, and when our producer twin last drew it): said once per
+// slot and why, 32 at most. (maskLock)
+void mask_slot_lost(int slot, const MaskKey& k, int verdict, uint64_t now) {
+    static SeenOnce<uint64_t, 64> lostSaid;
+    static uint32_t lines = 0;
+    if (lines >= 32 || !lostSaid.first((uint64_t(slot) << 8) | uint64_t(verdict & 0xff))) return;
+    ++lines;
+    const auto prod = k.named ? maskProduced.find(k.named) : maskProduced.end();
+    const uint64_t drawn = prod != maskProduced.end() ? prod->second.frame : 0;
+    logf(
+        "d3d12 multiview: screen masks: slot %d (texture %p) no longer resolved at frame %llu (the index %s); our "
+        "producer twin last drew it %s",
+        slot, static_cast<void*>(k.named), static_cast<unsigned long long>(now), mask_verdict_text(verdict),
+        drawn ? ("at frame " + std::to_string(drawn - 1)).c_str() : "never, or its last redraw was refused");
+}
 uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
     std::memset(values, 0, sizeof(values));
     if (!opts.screenMasks) return 0;
@@ -11593,6 +11729,8 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         }
     }
     uint64_t bits = 0;
+    MaskWriterTexture resolvedTex[kMaskWriterTextures] = {};
+    uint32_t resolvedN = 0;
     struct Write {
         int slot;
         ComPtr<ID3D12Resource> room;  // (held: our reference, taken under maskLock)
@@ -11726,7 +11864,10 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
             if (v == kMaskResolved)
                 for (const auto& [other, ok] : maskKeys)
                     if (other != slot && (other & 31) == (slot & 31) && ok.resolved) v = kMaskContested;
+            const bool wasResolved = k.resolved;
             k.resolved = v == kMaskResolved;
+            if (wasResolved && !k.resolved) mask_slot_lost(slot, k, v, now);
+            if (k.resolved && k.named && resolvedN < kMaskWriterTextures) resolvedTex[resolvedN++] = {k.named, slot};
             maskWatch[slot].store(k.resolved && k.heap ? k.heap->cpu + static_cast<SIZE_T>(k.at) * k.heap->step : 0,
                                   std::memory_order_relaxed);
             if (k.resolved) {
@@ -11832,6 +11973,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         maskHeapGpuNow.store(bits ? heapGpu : 0, std::memory_order_relaxed);
     }
     maskWatching.store(bits != 0, std::memory_order_relaxed);
+    mask_writers_set(resolvedTex, bits ? resolvedN : 0);
     // (written since the copies read: the frame's tables can't be trusted; the slots wait a fresh read)
     if (maskWatchHit.load(std::memory_order_relaxed) & bits) bits = 0;
     maskBitsNow.store(bits, std::memory_order_relaxed);
@@ -17877,6 +18019,9 @@ void set_tail_wanted(uint32_t n) {
 void set_screen_masks(bool on) {
     opts.screenMasks = on;
     aa_state_hooks(on || aa_auto());  // (the root CBVs and heaps the lists set)
+}
+void set_mask_writers(bool on) {
+    opts.maskWriters = on;
 }
 ScreenMaskCounts screen_mask_counts() {
     ScreenMaskCounts c;

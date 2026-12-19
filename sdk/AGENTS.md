@@ -308,7 +308,9 @@ pass and switches them in. What each side does:
   submitted i of n in submission S ...`, then `... #k: <event>`). A
   stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
   as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
-  Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ...`. Lines:
+  Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ..., K left to the eyes
+  (A focus-flag twin not ready, B no mask table bound), E with the focus views reading the eye masks (by why) ...`;
+  the per-second doubling line ends with `blockers by cause: ...`. Lines:
   `focus cull: pipeline P is an
   instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
   each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. The game's culling
@@ -338,7 +340,8 @@ pass and switches them in. What each side does:
   Instance doubling's lines: `d3d12 multiview: four views by instance doubling: ...` at `early` (the route, all or
   none and the rooms), `doubling on: ...` / `doubling off: ...` / `doubling off for the session: pipeline P's twin
   refused: <why> ...` as the mode changes, `doubling: waited X ms on the game's thread for pipeline P's twin ...`,
-  `doubling: a stereo draw in a doubling list drawn by the game's pipeline (<why>): ...` (mixed),
+  `doubling: a stereo draw in a doubling list drawn by the game's pipeline (<why>): ...` (mixed; up to 8 lines per
+  reason),
   `first stereo draw doubled` / `first stereo indexed draw doubled` and `first stereo ExecuteIndirect doubled: at most
   N command(s) of B B ...` once, `command signature P: DRAW|DRAW_INDEXED|no draw argument ...` for the first 16,
   `doubling: a stereo ExecuteIndirect left as the game made it (eyes only): <why>` for the first 16, `doubling: our
@@ -747,6 +750,17 @@ pass and switches them in. What each side does:
   8, 12, 13 as far as it reads) and a bindless read's index and texture, copied on the GPU, never a Map; `screen
   masks: ao dispatches per frame: ...` when they change (2: one per eye, 1: one over both eyes); and `screen masks:
   mask texture changed: ...` when the texture behind a material's mask index changes (resource, size or room).
+  A slot that was resolved and stops being so says why once per slot and reason (`screen masks: slot K (texture T) no
+  longer resolved at frame F (the index <decision>); our producer twin last drew it at frame G`). `[experiment]
+  ace_multiview_mask_writers=1` (a diagnostic, off by default) names whatever else writes a resolved slot's texture
+  (a draw into it, a dispatch's UAV, a copy, a resolve or a clear), once per texture and writer, 48 lines at most:
+  `screen masks: writer: slot K's texture T (WxH fmt F) written in frame N by <how>: pipeline P (cs|vs/ps hashes) in
+  a direct|compute or copy list L (not its producer)`.
+  In a focus culling split list, a twin reading masks with no slot of ours to read at its draw (no slot resolved,
+  masks suspended, a heap without the core's table, another heap) draws its focus views with the focus constants and
+  no slot resolved: they read the eye masks, and the draw is no blocker (`focus cull: a split draw whose twin reads
+  masks, with no mask slot of ours to read here (<why>): ...`, twice per why). Only a draw with no shader-visible heap
+  set at all is left to the eyes.
   ACE's mod sets it from `[experiment] focus_screen_masks=1`.
   **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
   a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a

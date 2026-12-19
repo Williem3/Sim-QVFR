@@ -2708,6 +2708,7 @@ struct MaskCase {
     // mask kept, never cleared): no slot resolved, as ACE's race; masksBlock the control (the old blocker)
     uint32_t split = 0;
     bool producerStops = false, masksBlock = false;
+    bool writers = false;  // ace_multiview_mask_writers on for the run
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -2742,6 +2743,7 @@ MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::set_focus_aa_for_tests(false, 0);
     mv::set_stages(mv::kStagePost | mv::kStagePerEye, false);
     mv::set_screen_masks(mc.on);
+    mv::set_mask_writers(mc.writers);
     mv::set_tail_wanted(mc.tail);
     const uint64_t refused0 = mv::screen_mask_counts().producerRefused;
     std::string err;
@@ -3344,6 +3346,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
     if (mc.split) mv::set_focus_cull(0, 0);
+    mv::set_mask_writers(false);
     return out;
 }
 
@@ -3807,8 +3810,14 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     sp.stereo = true;
     sp.split = 2;
     sp.producerStops = true;
+    sp.writers = true;
+    const int clears0 = log_count_here("by a render target clear"), draws0 = log_count_here("by a draw into it");
     const MaskRun stop = screen_mask_run(r, errors, sp);
+    const int clearLines = log_count_here("by a render target clear") - clears0,
+              drawLines = log_count_here("by a draw into it") - draws0;
+    sp.writers = false;
     sp.masksBlock = true;
+    const int clearsOld0 = log_count_here("by a render target clear");
     const int mixedBefore = log_count_here("in a doubling list drawn by the game's pipeline"),
               mixedMaskBefore =
                   log_count_here("drawn by the game's pipeline (a split draw without its focus constants");
@@ -3837,6 +3846,22 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     check(causePass,
           "doubling: each blocker reason said within its own budget; the split line names its causes (flag twin, "
           "mask table, with the eye masks by why)");
+    // ace_multiview_mask_writers: the resolved mask's other writer (the frame's clear before its producer) named, the
+    // producer's own draws never; the slot's loss said with why. Control: the key off, no writer named.
+    const int clearsOld = log_count_here("by a render target clear") - clearsOld0;
+    const int lostLines = log_count_here("no longer resolved at frame");
+    const bool writersPass = clearLines > 0 && drawLines == 0 && lostLines > 0;
+    std::printf(
+        "d3d12 multiview gate screen masks writers: a render target clear named %d line(s), the producer's draws %d; "
+        "slot lost lines %d -> %s\n",
+        clearLines, drawLines, lostLines, writersPass ? "PASS" : "CHECK (see the counts)");
+    std::printf("     log: %s\n     log: %s\n", log_last("screen masks: writer: slot").c_str(),
+                log_last("no longer resolved at frame").c_str());
+    std::printf("d3d12 multiview gate screen masks writers control: the key off, lines=%d -> %s\n", clearsOld,
+                clearsOld == 0 ? "FAIL as it must (no writer named)" : "CHECK (named with the key off)");
+    check(writersPass && clearsOld == 0,
+          "screen masks: a resolved mask's writer other than its producer named (the key on only), its producer "
+          "never; a slot that stops being resolved said with why");
     const bool stopPass = good(stop) && stop.stopBits == 0 && stop.stopMagnified == 0 && stop.stopBlockers == 0 &&
                           stop.stopEyeMasks > 0 && stop.splitDraws > 0 && stop.stopReady;
     std::printf(
