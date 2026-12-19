@@ -818,6 +818,14 @@ struct OwnHelpOnly {
     OwnHelpOnly(const OwnHelpOnly&) = delete;
     OwnHelpOnly& operator=(const OwnHelpOnly&) = delete;
 };
+// While one is alive (a mod's row, inside OwnHelpOnly), its label `label` gets an ⓘ showing `tip` (settings.json
+// "tooltip"), as Sim-QVFR's own labels show their help; an empty `tip` gives none. Both must outlive it.
+struct OwnTip {
+    OwnTip(const std::wstring& label, const std::wstring& tip);
+    ~OwnTip();
+    OwnTip(const OwnTip&) = delete;
+    OwnTip& operator=(const OwnTip&) = delete;
+};
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);

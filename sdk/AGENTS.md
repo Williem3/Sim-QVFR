@@ -1255,8 +1255,9 @@ line doesn't appear in ATS or ETS2. To see it, give `hello` your own game's entr
 | `text` | static words, or with `"status": true` and a `key` a live line your mod writes (below) | `text`, `status` |
 | `image` | a PNG of your mod's folder (512 KB and 1024 x 1024 at most), shown up to 200 px high | `file`, `caption` |
 
-Every entry can also have `label`, `help` (the line under it), `tooltip` (shown on hover), and `show_if` / `enable_if`
-naming another toggle, choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
+Every entry can also have `label`, `help` (the line under it), `tooltip` (an ⓘ after the label shows it, as Sim-QVFR's
+own settings show their help; its control shows it on hover too), and `show_if` / `enable_if` naming another toggle,
+choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
 `"show_if": { "key": "mode", "equals": "fine" }`. A hidden entry isn't shown; a disabled one is greyed out with what
 it waits for. A section's condition applies to every entry in it. Keys are a-z, 0-9 and `_`, up to 32; a section, a
 static text and an image need none. Labels are shown as you write them (not translated). A value is read back up to

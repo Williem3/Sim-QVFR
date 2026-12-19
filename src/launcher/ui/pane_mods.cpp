@@ -1439,6 +1439,7 @@ void settings_rows_of(Body& b, size_t i, int section) {
         if (s.kind == ModSetting::Kind::Section || s.section != section || !mod_setting_shown(m.settings, k, values))
             continue;
         const Ctl id = setting_ctl(i, k);
+        const OwnTip ownTip(s.label, s.tooltip);  // its tooltip as the ⓘ after its label
         const bool enabled = mod_setting_enabled(m.settings, k, values);
         const std::wstring why = enabled ? std::wstring()
                                          : trf(L"Available when {condition}.",
