@@ -357,6 +357,42 @@ inline bool scene_composite(bool on, bool writesScene, uint32_t roomReads, uint3
     return on && writesScene && roomReads && roomReadsDrawn == roomReads && !readsScene && !atlasOther && !veils &&
            !hands;
 }
+// Why scene_composite said no (null: it says yes), for its log line.
+inline const char* scene_composite_why(bool on, bool writesScene, uint32_t roomReads, uint32_t roomReadsDrawn,
+                                       bool readsScene, uint32_t atlasOther, uint32_t veils, uint32_t hands) {
+    if (!on) return "the switch off (ace_multiview_oit_composite=0)";
+    if (!writesScene) return "it doesn't write the scene colour";
+    if (!roomReads) return "it reads no room texture";
+    if (readsScene) return "it reads the scene colour it writes";
+    if (atlasOther || veils || hands) return "it reads an eye-layout texture outside the rooms (a veil, a hand-back)";
+    if (roomReadsDrawn != roomReads) return "a room it reads had no focus pass drawn into it this frame or last";
+    return nullptr;
+}
+
+// A depth derivative a focus view's screen-space read takes our depth copy for (mask_depth_derived): a single-sample
+// 32-bit float room (`r32`) of the copy's size, made from the scene depth by at most two passes (`passesUp`, 0: no
+// lineage found), its own slice 1 not drawn by focus passes, our copy of the depth's slice 1 made in the last 2 frames.
+inline bool depth_derivative(uint32_t samples, bool r32, bool sameSize, uint32_t passesUp, bool slice1Drawn,
+                             bool copyFresh) {
+    return samples == 1 && r32 && sameSize && passesUp >= 1 && passesUp <= 2 && !slice1Drawn && copyFresh;
+}
+
+// Rooms whose slice 1 holds the focus views: every target (each render target and the depth) of a pass that drew focus
+// views, this frame or last (scene_composite's inputs). Every target, not only the first: ACE's per-eye transparents
+// write their accumulation and reveal in one pass, and its composite reads both.
+struct SliceDrawn {
+    std::unordered_set<const void*> now, last;
+    void pass(const void* const* targets, uint32_t n, uint32_t focusDraws) {
+        if (!focusDraws) return;
+        for (uint32_t i = 0; i < n; ++i)
+            if (targets[i]) now.insert(targets[i]);
+    }
+    void frame() {
+        last.swap(now);
+        now.clear();
+    }
+    bool drawn(const void* r) const { return now.count(r) != 0 || last.count(r) != 0; }
+};
 
 // The four viewports and scissors of a stereo pass: the game's two, then the focus views (in the second slice).
 inline void four_views(const Geometry& g, const D3D12_VIEWPORT (&eyes)[2], D3D12_VIEWPORT (&out)[4],

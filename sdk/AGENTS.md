@@ -431,12 +431,18 @@ pass and switches them in. What each side does:
   and the argument ring alike; a hook that is refused does the same, logged: `the ExecuteCommandLists hook refused:
   ...`), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
   atlas textures too), `_slice_copies` (the game's copies between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
-  Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): a room's second slice or a
-  texture of the core's (veils, probes, hand-backs, depth stages, debug images, the heap tail) is made only while the
-  process's video memory use plus it stays under that share of its OS budget (else the texture as the game asked, or
-  the core's left out: `memory: <what> (N MB) not made: ...` once per kind); past it alone never pauses anything (a game
-  may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) the core
-  sheds: nothing new of its own is made and its optional buffers are let go (focus culling's: culling off, the focus
+  Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): past that share of the OS
+  budget the core's **optional** buffers (the debug images, the slice probe, focus culling's) are left out (`memory:
+  <what> (N MB) not made: ...`, up to 8 a kind). A room's second slice and every texture a focus view needs (veils,
+  hand-backs, depth stages, the heap tail, the final pass's, focus AA's, masks', the argument ring) are made past it
+  (`ace_multiview_vram_guard_rooms=0`, the default since 2026-12-19): one left out keeps its passes off the focus views
+  for that texture's whole life (ACE's MSAA x4 made live at 98% of the budget lost the focus area). Lines: `memory: a
+  room texture WxH fmt F samples S flags 0xX (second slice N MB) made past the guard ...` (48 at most), `memory: <what>
+  (N MB) made past the guard: ...` (4 a kind), and the per-second `memory: ...; N thing(s) of ours left out by it, M
+  of the focus views' own made past it`. `ace_multiview_vram_guard_rooms=1` leaves them out as before (`memory: a room
+  texture ... left out by the guard: made as the game asked, its passes get no focus views`). Past it alone never
+  pauses anything (a game may sit at 95% of its budget a whole race). Over the OS's budget itself for 0.5 s (the eviction risk) the core
+  sheds: nothing new of its own optional buffers is made and those are let go (focus culling's: culling off, the focus
   views drawn from the eyes' culling), while the focus views stay on (pausing them would free nothing): `memory: over
   the OS's budget for 0.5 s (U of B MB): SHEDDING: nothing new of ours made; let go: focus culling's buffers N MB
   ...; the focus views stay on; restored under L MB for 10.0 s; ours: ...`. Under 97% of the budget for 10 s it
@@ -735,12 +741,22 @@ pass and switches them in. What each side does:
   - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
     appends to every root signature (8 SRVs at t0 space998, pixel stage; root signatures without room for it keep
     the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
-    nothing). The slot is a pure function of where the index is (`register x 4 + component`, mod 8). Our tables take 8 x 8 slots of a heap's tail only past the 448 the post stage
+    nothing). The slot is a pure function of where the index is (`register x 4 + component + the buffer's
+    register`, mod 8: two buffers' same register get slots of their own; changed 2026-12-19, cached twins with the
+    old slots are rewritten). Our tables take 8 x 8 slots of a heap's tail only past the 448 the post stage
     keeps (`screen masks: heap of N descriptors, a tail of T: ...` says which).
   - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
     memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
     only when the index names a room texture the producer twin wrote in the last two frames (or a mask whose focus
-    views it drew into the core's texture), the same one two reads in a row; otherwise that mask stays the eye's. One
+    views it drew into the core's texture), the same one two reads in a row; otherwise that mask stays the eye's.
+    A **depth derivative** resolves too (2026-12-19): a single-sample 32-bit float room made from the scene depth by
+    one or two passes kept single (the pass graph), its own slice 1 not drawn, while focus AA's depth copy (the depth
+    room's slice 1, copied where the stereo pass that drew it ends) was made in the last two frames: its slot names
+    that copy, so a screen-space read of it at the pixel (a particles' depth fade: ACE's spray) fades against the focus
+    view's own depth, not the eye's at focus coordinates (`screen masks: texture T (WxH fmt F, N mips) is made from the
+    scene depth D by N pass(es) kept single, ...: a slot naming it reads our copy of the depth's slice 1 C ...`, and
+    the slot's `... names a texture made from the scene depth by a pass kept single ...: the focus views read our copy
+    of the depth's slice 1` decision). Not with MSAA (the copy is single-sample only). One
     register may name different textures at different pipelines' draws (the mask at the materials', the hi-Z at
     another's): each value is followed on its own, the slot resolves for the one the producer drew, and the other
     values' draws keep the game's texture. A register is copied once per buffer it is read from in a frame (up to
@@ -817,11 +833,17 @@ pass and switches them in. What each side does:
   change of the dev keys. ACE's mod sets it.
   **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
   rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
-  drawn by the stereo passes this frame or last (not the scene colour itself) and that reads nothing in the eye layout
+  a target (any render target or the depth, not only the first: ACE's per-eye transparents write accumulation and
+  reveal at once) of a pass that drew focus views this frame or last (not the scene colour itself) and that reads
+  nothing in the eye layout
   (a transparency composite: the transparents' rooms and the flags) is made again on slice 1, and the scene copy is
   taken again after it, so the focus views get what it adds (spray, glass). Line: `post: the scene colour's composite:
   pipeline P (vs H ps H) reads N room(s) the stereo passes drew this frame or last and writes the scene colour R: made
-  again on slice 1 ...` (once per pipeline). A mask producer whose shaders were diverted once and a later pipeline of
+  again on slice 1 ...` (once per pipeline). One that writes the scene colour or reads a flags room and isn't taken
+  says why, once per pipeline and reason: `post: not the scene colour's composite: pipeline P (vs H ps H), <why>; it
+  writes|doesn't write the scene colour R[, reads a flags room]; room reads (N, M with focus passes drawn this frame
+  or last): R fmt F drawn|NOT drawn, ...; atlas-size reads outside the rooms N (...) (the memory guard: N room(s) left
+  out so far): kept single, its focus views without it`. A mask producer whose shaders were diverted once and a later pipeline of
   them isn't says why (`screen masks: pipeline P (vs H ps H), a mask producer's shaders, not drawn by its per-eye
   twin: <why> (viewports N, the first X,Y WxH; eye WxH)`, once per pipeline and reason).
   **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps

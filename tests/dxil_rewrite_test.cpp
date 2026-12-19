@@ -3445,7 +3445,7 @@ void screen_mask_checks() {
     mo.screenMasks = true;
     const dxil::Result mr = dxil::rewrite(mps.data(), mps.size(), mo);
     const bool readOk = mr.error.empty() && mr.validated && mr.maskReads.size() == 1 && mr.maskReads[0].reg == 5 &&
-                        mr.maskReads[0].comp == 1 && mr.maskReads[0].slot == dxil::mask_slot(5, 1) &&
+                        mr.maskReads[0].comp == 1 && mr.maskReads[0].slot == dxil::mask_slot(0, 5, 1) &&
                         mr.maskReads[0].srvSpace == 1 && mr.maskReads[0].srvLower == 0 &&
                         mr.maskReads[0].cbSpace == 0 && mr.maskReads[0].cbReg == 0;
     // Control: SV_Position / screen used, but not as a read's coordinate (the mask read at a constant one).

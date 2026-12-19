@@ -909,6 +909,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
             static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_focus", 2, ini)), 0, 2);
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
+        o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
         // The focus views' temporal AA (focus_aa): off unless 1; on, the upscaler inputs' tracing (stage 3's) runs.
         o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 0, ini) != 0;
         o.focusAaJumpPercent =

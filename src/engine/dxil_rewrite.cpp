@@ -996,7 +996,7 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
             skip("a screen-space read whose index isn't a constant-buffer value plus its range's first register");
             continue;
         }
-        s.read.slot = mask_slot(s.read.reg, s.read.comp);
+        s.read.slot = mask_slot(s.read.cbReg, s.read.reg, s.read.comp);
         // Its result read by component only (the selects below replace those reads).
         bool usersOk = true;
         for (size_t j = body.begin; j < body.end && usersOk; ++j) {

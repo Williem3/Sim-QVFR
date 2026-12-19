@@ -102,8 +102,8 @@ struct Options {
     bool lowerValidatorVersion = false;
     // kPixelFocusToEye, focus screen masks (reads of a screen-space mask): a texture read at SV_Position.xy / k (or
     // x k) through a bindless handle whose index is a constant-buffer value, in a focus view whose slot row 7 says is
-    // resolved, reads our table instead (slot mask_slot(register, component) at t0 space maskSpace, a view of the same
-    // texture's slice 1) at the unmapped SV_Position with the shader's own k; elsewhere the game's read, untouched.
+    // resolved, reads our table instead (slot mask_slot(buffer, register, component) at t0 space maskSpace, a view of
+    // the same texture's slice 1) at the unmapped SV_Position with the shader's own k; elsewhere the game's read.
     bool screenMasks = false;
     // kPixelFocusToEye, the mask producer (producer_shape): in a focus view each read at TEXCOORD x k + c (eye-atlas UV)
     // goes to the focus view's own UV in slice 1 (rows 2-5's pixel map, row 7.xy the atlas size); TEXCOORD itself, and
@@ -125,12 +125,13 @@ struct MaskRead {
     uint32_t srvSpace = 0, srvLower = 0;
     int slot = 0;
 };
-// The table slot of an index at constant-buffer register `reg`, component `comp`: a pure function of where the index
-// is, so every shader names the same slot for it. Two indices may share a slot (2 registers apart, or the same register
-// in two buffers): each read also compares its own index with the slot's resolved value (rows 8-15), so a read whose
-// index isn't that value keeps the game's mask (two such indices resolved at once: one is, the other waits).
-inline int mask_slot(int reg, int comp) {
-    return (reg * 4 + comp) & static_cast<int>(kMaskSlots - 1);
+// The table slot of an index at constant-buffer `cbReg`'s register `reg`, component `comp`: a pure function of where the
+// index is, so every shader names the same slot for it. The buffer counts: ACE reads its AO mask's index at b1's 90.x
+// and its particles' depth-fade index at b0's 90.x, which shared slot 0 when only the register did (one waits while the
+// other is resolved). Two indices may still share a slot (2 registers apart): each read also compares its own index
+// with the slot's resolved value (rows 8-15), so a read whose index isn't that value keeps the game's mask.
+inline int mask_slot(uint32_t cbReg, int reg, int comp) {
+    return (reg * 4 + comp + static_cast<int>(cbReg)) & static_cast<int>(kMaskSlots - 1);
 }
 
 struct Result {

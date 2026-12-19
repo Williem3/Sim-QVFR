@@ -104,13 +104,16 @@ struct Options {
     float focusAaMotionScale[2] = {1, 1};  // the mod's: the game's vectors times this are eye render pixels
     bool focusAaJitterLog = false;
     bool sliceCopies = true;
-    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): a room's second slice or a
-    // texture of ours (veils, probes, hand-backs, depth stages, the debug images, the heap tail) is made only while the
-    // process's usage plus it stays under this share of its budget (else the texture as the game asked, or ours left
-    // out); over the OS's budget itself for 0.5 s sheds: nothing new of ours, focus culling's buffers let go, the focus
-    // views kept, until the usage is under 97% of the budget for 10 s (VramGuard; a third shed in a minute holds 30 s
-    // more). Past the guard alone never sheds.
+    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): our optional buffers (the debug
+    // images, the slice probe, focus culling's) are made only while the process's usage plus them stays under this
+    // share of its budget (vramGuardRooms: the rest too); over the OS's budget itself for 0.5 s sheds: nothing new of
+    // the optional ones, focus culling's buffers let go, the focus views kept, until the usage is under 97% of the
+    // budget for 10 s (VramGuard; a third shed in a minute holds 30 s more). Past the guard alone never sheds.
     uint32_t vramGuardPercent = 85;
+    // [experiment] ace_multiview_vram_guard_rooms (0 by default): 0, the guard leaves out only our optional buffers
+    // (the debug images, the slice probe, focus culling's); a room's second slice and the textures a focus view needs
+    // are made past it (logged), since one left out loses the focus views for that texture's life. 1: as before.
+    bool vramGuardRooms = false;
     // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
     // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
     // focus image held while their luma disagrees for 3 checks in a row.
@@ -392,6 +395,9 @@ void set_vram_guard(uint32_t percent);
 void vram_restore_ms(double ms);  // (the tests: the guard's restore after that long under its lower mark; 0: 10 s)
 void vram_guard_reset();          // (the tests: the guard as at the start, nothing shed, no shed history)
 uint64_t vram_refused();  // things of ours the guard left out so far
+// (the tests) ace_multiview_vram_guard_rooms: true, the guard leaves rooms and the focus views' textures out as before
+void set_vram_guard_rooms(bool asBefore);
+uint64_t vram_past();  // the focus views' own made past the guard so far
 
 // The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
 struct RoomCensusRow {

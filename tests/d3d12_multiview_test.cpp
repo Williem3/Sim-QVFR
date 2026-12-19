@@ -1119,6 +1119,84 @@ void post_logic_checks() {
                     off ? "CHECK" : "FAIL as it must");
         check(ok && !off, "post: the scene colour's composite made again with the chain off, nothing else");
     }
+    // The composite's inputs as the service books them, in the f1d30 run's order (its "post: pipeline ... 8a58c180e8dc2687
+    // ... the post chain off ... (tables: room SRV 3, ...)" lines, six of them, no composite line): the stereo opaque
+    // pass (scene colour, depth), the flags pair (flags, its depth), then ACE's per-eye transparents, one pass an eye
+    // writing oitAccumulation as render target 0 and oitReveal as render target 1 over the scene depth, then the
+    // composite reading accumulation, reveal and flags into the scene colour. Every target of a pass with focus draws
+    // counts, so all three reads are drawn. Control: only each pass's first render target booked (the rule the run
+    // had, the debug source's tallies): the reveal isn't, the composite stays single.
+    {
+        int sceneC = 0, depth = 0, flags = 0, flagsDepth = 0, accum = 0, reveal = 0;
+        const void* opaque[] = {&sceneC, &depth};
+        const void* flagsPass[] = {&flags, &flagsDepth};
+        const void* oit[] = {&accum, &reveal, &depth};
+        const void* reads[] = {&accum, &reveal, &flags};
+        auto composite = [&](bool firstOnly) {
+            mv::SliceDrawn d;
+            d.frame();  // (a frame before: nothing)
+            d.pass(opaque, firstOnly ? 1 : 2, 40);
+            d.pass(flagsPass, firstOnly ? 1 : 2, 12);
+            d.pass(oit, firstOnly ? 1 : 3, 3);  // left eye's per-eye pass, made again into its focus view
+            d.pass(oit, firstOnly ? 1 : 3, 3);  // right eye's
+            uint32_t drawn = 0;
+            for (const void* r : reads) drawn += d.drawn(r) ? 1 : 0;
+            const bool made = mv::scene_composite(true, true, 3, drawn, false, 0, 0, 0);
+            return std::make_pair(made, drawn);
+        };
+        const auto now = composite(false), old = composite(true);
+        mv::SliceDrawn stale;  // (a room drawn two frames ago no longer counts)
+        stale.pass(oit, 3, 1);
+        stale.frame();
+        stale.frame();
+        const bool ok = now.first && now.second == 3 && !stale.drawn(&reveal);
+        std::printf(
+            "d3d12 multiview gate oit composite inputs: f1d30 order, reads drawn=%u of 3 made_again=%d "
+            "stale_2_frames=%d "
+            "-> %s\n",
+            now.second, now.first ? 1 : 0, stale.drawn(&reveal) ? 1 : 0, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate oit composite inputs control: each pass's first target only (the run's rule), reads "
+            "drawn=%u of 3 made_again=%d -> %s\n",
+            old.second, old.first ? 1 : 0, !old.first ? "FAIL as it must" : "CHECK");
+        // The spray's depth fade, as f1d30 logged it: "the index at register 90.x (slot 0) read 41 at a draw of
+        // pipeline ...: texture 000001B17E7E7EC0 4152x1667 fmt 41 mips 12 (a room)", "focus aa: depth from the
+        // scene's depth target 000001B17E4214E0 (fmt 39), not the depth texture the game hands its upscaler (room
+        // 000001B17E7E7EC0, fmt 41, 12 mips: made from it by a pass kept single, its slice 1 not drawn)", and that index
+        // (b0's 90.x, frameData.depthBindlessIndex) in one slot with the AO mask's (b1's 90.x). The texture is a depth
+        // derivative: its slot reads our depth copy's slice 1; the two indices get slots of their own. Controls: the
+        // slot as it was (the register only: one slot, one of them waits) and the texture's slice 1 drawn (its own).
+        const bool fade = mv::depth_derivative(1, true, true, 1, false, true),
+                   ownSlice = mv::depth_derivative(1, true, true, 1, true, true),
+                   noLineage = mv::depth_derivative(1, true, true, 0, false, true),
+                   staleCopy = mv::depth_derivative(1, true, true, 1, false, false),
+                   msaa = mv::depth_derivative(4, true, true, 1, false, true),
+                   colour = mv::depth_derivative(1, false, true, 1, false, true);
+        const int fadeSlot = dxil::mask_slot(0, 90, 0), aoSlot = dxil::mask_slot(1, 90, 0),
+                  shadowSlot = dxil::mask_slot(1, 89, 2), otherSlot = dxil::mask_slot(1, 91, 0);
+        const bool apart = fadeSlot != aoSlot && fadeSlot != shadowSlot && fadeSlot != otherSlot &&
+                           aoSlot != shadowSlot && aoSlot != otherSlot && shadowSlot != otherSlot;
+        // (the rule before: the register and component only, the buffer left out)
+        const auto oldSlot = [](uint32_t, int reg, int comp) { return (reg * 4 + comp) & 7; };
+        const bool oldShared = oldSlot(0, 90, 0) == oldSlot(1, 90, 0);
+        const bool fadeOk = fade && !ownSlice && !noLineage && !staleCopy && !msaa && !colour && apart;
+        std::printf(
+            "d3d12 multiview gate depth fade: 7EC0 (fmt 41, 1 pass from the depth, slice 1 not drawn) -> our depth "
+            "copy=%d; slots b0 90.x=%d b1 90.x=%d b1 89.z=%d b1 91.x=%d apart=%d; own slice 1=%d no lineage=%d stale "
+            "copy=%d msaa=%d colour=%d -> %s\n",
+            fade, fadeSlot, aoSlot, shadowSlot, otherSlot, apart, ownSlice, noLineage, staleCopy, msaa, colour,
+            fadeOk ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate depth fade control: the slot by register only, b0 90.x and b1 90.x share=%d (the "
+            "depth fade waits while the AO mask is resolved: the eye's depth at focus coordinates) -> %s\n",
+            oldShared ? 1 : 0, oldShared ? "FAIL as it must" : "CHECK");
+        check(fadeOk && oldShared,
+              "masks: a depth derivative's screen-space read takes our depth copy; the depth fade's index and the AO "
+              "mask's in slots of their own");
+        const char* why = mv::scene_composite_why(true, true, 3, old.second, false, 0, 0, 0);
+        check(ok && !old.first && why && std::strstr(why, "no focus pass drawn"),
+              "post: the composite's inputs booked from every target of a pass with focus draws (MRT reveal too)");
+    }
     // MSAA (b)/(a): the path chosen. The game's resolve made again when its output is fresh; else our box resolve;
     // off only when asked (mode 0); not MSAA through the game's resolve: none. Control: the old rule (always off).
     {
@@ -5056,6 +5134,7 @@ bool service_checks() {
         plain.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         constexpr uint64_t kMB = 1ull << 20;
         const uint64_t rooms0 = mv::count(mv::kRoomTextures), refused0 = mv::vram_refused();
+        mv::set_vram_guard_rooms(true);              // (the guard as before: rooms left out too)
         mv::vram_test(8500 * kMB - 1, 10000 * kMB);  // a byte under the 85% guard: no slice fits
         ComPtr<ID3D12Resource> asked;
         r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plain, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -5065,10 +5144,74 @@ bool service_checks() {
         r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &plain, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                           nullptr, IID_PPV_ARGS(&roomed));
         mv::vram_test(0, 0);
+        mv::set_vram_guard_rooms(false);
         const bool asMade = asked && mv::vram_refused() == refused0 + 1 && mv::count(mv::kRoomTextures) == rooms0 + 1;
         check(asMade && roomed && errors("vram guard") == 0,
               "vram gate room: usage=8500MB-1 budget=10000MB guard=85% -> the atlas texture made as asked (no room); "
               "usage=1000MB (control) -> its room made");
+    }
+    // The f1d30 run's MSAA x4, made live (07:57:24): ACE makes its scene targets again at 4 samples while the process
+    // uses 12207 of a 12686 MB budget (98%), past the kit's 95% guard (12052 MB). Each must get its room (the guard
+    // rooms setting 0, the default): a room left out keeps its passes off the focus views for that texture's life (no
+    // post: msaa line, no focus area). Its optional buffers stay the guard's (the debug image left out). Control: the
+    // guard as before (ace_multiview_vram_guard_rooms=1) leaves every one out, as the run did.
+    {
+        constexpr uint64_t kMB = 1ull << 20;
+        D3D12_RESOURCE_DESC ms = td;
+        ms.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        ms.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{ms.Format, 4};
+        ms.SampleDesc.Count =
+            SUCCEEDED(r.device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+                    q.NumQualityLevels
+                ? 4
+                : 1;
+        D3D12_RESOURCE_DESC msDepth = ms;
+        msDepth.Format = DXGI_FORMAT_R32_TYPELESS;
+        msDepth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        auto makeSet = [&](std::vector<ComPtr<ID3D12Resource>>& out) {
+            for (const D3D12_RESOURCE_DESC* d : {&ms, &msDepth, &ms}) {
+                ComPtr<ID3D12Resource> t;
+                r.device->CreateCommittedResource(
+                    &def, D3D12_HEAP_FLAG_NONE, d,
+                    d == &msDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                    IID_PPV_ARGS(&t));
+                out.push_back(t);
+            }
+        };
+        mv::set_vram_guard(95);
+        mv::vram_test(12207 * kMB, 12686 * kMB);
+        const uint64_t rooms0 = mv::count(mv::kRoomTextures), refused0 = mv::vram_refused(), past0 = mv::vram_past();
+        std::vector<ComPtr<ID3D12Resource>> set;
+        makeSet(set);
+        const uint64_t rooms1 = mv::count(mv::kRoomTextures), refused1 = mv::vram_refused(), past1 = mv::vram_past();
+        const bool layers = std::all_of(set.begin(), set.end(),
+                                        [&](const ComPtr<ID3D12Resource>& t) { return t && mv::is_room(t.Get()); });
+        mv::set_vram_guard_rooms(true);  // the control: the guard as before
+        std::vector<ComPtr<ID3D12Resource>> before;
+        makeSet(before);
+        const uint64_t rooms2 = mv::count(mv::kRoomTextures), refused2 = mv::vram_refused();
+        mv::set_vram_guard_rooms(false);
+        mv::vram_test(0, 0);
+        mv::set_vram_guard(85);
+        const bool ok = rooms1 - rooms0 == 3 && refused1 == refused0 && past1 - past0 == 3 && layers &&
+                        errors("vram guard msaa set") == 0;
+        const bool ctlOut = rooms2 == rooms1 && refused2 - refused1 == 3;
+        std::printf(
+            "d3d12 multiview gate vram rooms: usage=12207MB budget=12686MB guard=95%% samples=%u rooms=%llu of 3 "
+            "past=%llu refused=%llu all_rooms=%d -> %s\n",
+            ms.SampleDesc.Count, static_cast<unsigned long long>(rooms1 - rooms0),
+            static_cast<unsigned long long>(past1 - past0), static_cast<unsigned long long>(refused1 - refused0),
+            layers ? 1 : 0, ok ? "PASS" : "CHECK (see the FAIL lines)");
+        std::printf(
+            "d3d12 multiview gate vram rooms control: the guard as before (ace_multiview_vram_guard_rooms=1), "
+            "rooms=%llu "
+            "left out=%llu -> %s\n",
+            static_cast<unsigned long long>(rooms2 - rooms1), static_cast<unsigned long long>(refused2 - refused1),
+            ctlOut ? "FAIL as it must" : "CHECK (made)");
+        check(ok && ctlOut,
+              "vram guard: a game's MSAA targets made live past the guard get their rooms (the focus views' own); "
+              "the guard as before leaves them out");
     }
 
     // The control: one viewport (no stereo pass): nothing doubled, slice 1 only cleared, the check fails as it must.
