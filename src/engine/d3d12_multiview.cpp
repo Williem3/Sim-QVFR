@@ -3955,6 +3955,8 @@ void STDMETHODCALLTYPE rootSigHook(List* l, ID3D12RootSignature* r) {
 // Focus screen masks (below).
 bool root_mask_index(ID3D12RootSignature* r, uint32_t& index);
 bool mask_producer_divert(ListState& s);
+void mask_producer_missed(const ListState& s, const char* why, const Geometry& g);
+bool geometry_now(Geometry& g);
 std::shared_ptr<const MaskInfo> per_eye_masks(ID3D12PipelineState* game);
 unsigned long long cs_hash(const void* pso);  // (below)
 // (ace_multiview_mask_writers) `r`, a resolved slot's texture, written by `how` in list `l`: named once per texture,
@@ -4136,6 +4138,16 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
             again(none);
         }))
         return PostOutcome::kNotPost;  // (the game's target isn't a room: nothing more to note)
+    if (!dispatch && !finalPass && !s.stereo && !s.roomTargets && opts.screenMasks && s.gamePso &&
+        full_screen_draw(vertices, instances)) {  // (a mask producer's shaders into neither: said once, why)
+        Geometry g;
+        geometry_now(g);
+        mask_producer_missed(s,
+                             s.maskRt.resource ? "its target isn't a room texture and its plain-mask path declined"
+                                               : "its target isn't a room texture, nor a plain target of one eye's "
+                                                 "scale (no render target view of ours recorded for it)",
+                             g);
+    }
     // (the chain off: a full-screen draw into one target that isn't a room, no depth: a display tail's candidate, its
     // reads and write recorded in the pass graph)
     const bool plainTarget = !dispatch && !finalPass && !s.stereo && !s.roomTargets && s.plainRt.resource &&
@@ -4187,10 +4199,24 @@ void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what);
 std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);
 template <typename Again>
 bool per_eye_after(List* l, ListState& s, Again again) {
-    if (passing || ownCalls || !(opts.stages & kStagePerEye) || s.stereo || !s.roomTargets || s.vpN != 1 ||
-        !s.gamePso || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw ||
-        prof::phase_eyes_only(s.profPhase))
+    if (passing || ownCalls || !(opts.stages & kStagePerEye) || s.stereo || !s.roomTargets || !s.gamePso) return false;
+    if (s.vpN != 1 || s.rootIndex == UINT32_MAX || !is_active() || !opts.secondDraw ||
+        prof::phase_eyes_only(s.profPhase)) {
+        if (opts.screenMasks) {  // (a mask producer's shaders: which, once each; any other draw says nothing)
+            Geometry g;
+            geometry_now(g);
+            mask_producer_missed(s,
+                                 s.vpN != 1                  ? "per eye: not one viewport"
+                                 : s.rootIndex == UINT32_MAX ? "per eye: its root signature has no parameter of "
+                                                               "ours (left as made: its 64-DWORD budget full, or "
+                                                               "not seen made)"
+                                 : !is_active()              ? "per eye: the focus views not active"
+                                 : !opts.secondDraw          ? "per eye: the second draw off"
+                                                             : "per eye: the GPU profile's eyes-only phase",
+                                 g);
+        }
         return false;
+    }
     Geometry g;
     int eye = 0;
     if (!geometry_now(g) || !eye_of_viewport(g, s.vps[0], eye)) return false;
