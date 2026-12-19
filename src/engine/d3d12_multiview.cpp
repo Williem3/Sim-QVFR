@@ -11562,17 +11562,67 @@ int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot) {
 
 // post_after: a full-screen draw over one eye whose per-eye twin is a mask producer goes to stage 2 (the post chain
 // off keeps it single). Its per-eye twin is queued at first sight: from its next frames on it is known.
+// The shaders (vs, ps hashes) of every pipeline once diverted as a mask producer: a later pipeline of the same shaders
+// (the game's made again) that isn't diverted says why once per pipeline and reason.
+SRWLOCK producerShadersLock = SRWLOCK_INIT;
+std::set<std::pair<uint64_t, uint64_t>> producerShaders;  // (producerShadersLock)
+void mask_producer_missed(const ListState& s, const char* why, const Geometry& g) {
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    AcquireSRWLockShared(&producerShadersLock);
+    const bool known = producerShaders.count(h) != 0;
+    ReleaseSRWLockShared(&producerShadersLock);
+    if (!known) return;
+    static std::mutex saidLock;
+    static SeenOnce<uint64_t, 64> missedSaid;
+    {
+        std::lock_guard<std::mutex> lock(saidLock);
+        if (!missedSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 31 + reinterpret_cast<uintptr_t>(why))) return;
+    }
+    logf(
+        "d3d12 multiview: screen masks: pipeline %p (vs %016llx ps %016llx), a mask producer's shaders, not drawn by "
+        "its per-eye twin: %s (viewports %u, the first %.0f,%.0f %.0fx%.0f; eye %ux%u)",
+        static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first),
+        static_cast<unsigned long long>(h.second), why, s.vpN, s.vpN ? s.vps[0].TopLeftX : 0.0f,
+        s.vpN ? s.vps[0].TopLeftY : 0.0f, s.vpN ? s.vps[0].Width : 0.0f, s.vpN ? s.vps[0].Height : 0.0f, g.eyeW,
+        g.eyeH);
+}
 bool mask_producer_divert(ListState& s) {
-    if (!opts.screenMasks || !(opts.stages & kStagePerEye) || s.vpN != 1 || !s.gamePso) return false;
+    if (!opts.screenMasks || !(opts.stages & kStagePerEye) || !s.gamePso) return false;
     Geometry g;
     int eye = 0;
-    if (!geometry_now(g) || !eye_of_viewport(g, s.vps[0], eye)) return false;
+    const bool known = geometry_now(g);
+    if (s.vpN != 1) return mask_producer_missed(s, "not one viewport", g), false;
+    if (!known || !eye_of_viewport(g, s.vps[0], eye))
+        return mask_producer_missed(s, "its viewport isn't one eye of the atlas", g), false;
     ID3D12PipelineState* twin = nullptr;
     bool refused = false;
     int uav = -1;
-    if (per_eye_twin(s.gamePso, twin, refused, uav) != 2) return false;
+    const int state = per_eye_twin(s.gamePso, twin, refused, uav);
+    if (state != 2)
+        return mask_producer_missed(s,
+                                    state == 0 ? "no per-eye record (the pipeline wasn't kept at its creation)"
+                                    : refused  ? "its per-eye twin refused"
+                                               : "its per-eye twin not ready yet",
+                                    g),
+               false;
     const std::shared_ptr<const MaskInfo> m = per_eye_masks(s.gamePso);
-    return m && m->producer;
+    if (!m || !m->producer) return mask_producer_missed(s, "its per-eye twin isn't a mask producer", g), false;
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    if (const auto it = vsHashes.find(s.gamePso); it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    AcquireSRWLockShared(&producerShadersLock);
+    const bool listed = producerShaders.count(h) != 0;
+    ReleaseSRWLockShared(&producerShadersLock);
+    if (!listed) {
+        AcquireSRWLockExclusive(&producerShadersLock);
+        producerShaders.insert(h);
+        ReleaseSRWLockExclusive(&producerShadersLock);
+    }
+    return true;
 }
 
 // The producer's tables remade in our heap tail with slice-1 views of its room reads (each one at a binding its twin
