@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <cwctype>
 #include <algorithm>
 #include <utility>
@@ -27,8 +28,15 @@ namespace simqvfr::focus_ngx {
 #if !defined(SIM_QVFR_NGX)
 
 // Built without NVIDIA's NGX headers: no focus DLSS.
+void forbid() {}
+bool forbidden() {
+    return true;
+}
 bool install() { return false; }
 bool installed() { return false; }
+bool inside_evaluation() {
+    return false;
+}
 void preload() {}
 void set_presets(int, int) {}
 int focus_preset() { return 0; }
@@ -65,6 +73,7 @@ bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void set_eye_live_out(uint64_t) {}
 void set_release_observer(ReleaseObserver) {}
+void set_after_evaluation(AfterEvaluation) {}
 bool evaluate(ID3D12GraphicsCommandList*, Feature*, const Inputs&) { return false; }
 
 #else
@@ -95,6 +104,7 @@ ReleaseFn releaseOriginal = nullptr;  // the game's releases, seen
 SRWLOCK lifeLock = SRWLOCK_INIT;
 std::atomic<uint64_t> generation{1};
 std::atomic<ReleaseObserver> releaseObserver{nullptr};
+std::atomic<AfterEvaluation> afterEvaluation{nullptr};
 // This thread's shared hold on lifeLock: SRW locks don't nest (a second shared acquire behind a waiting shutdown
 // deadlocks), so only the outermost scope takes it; a shutdown reached under it can't wait for exclusive either.
 thread_local int lifeDepth = 0;
@@ -1484,10 +1494,19 @@ NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int e
     const NVSDK_NGX_Result r = run();
     if (ok(r))
         framegen_after(l, e, eye);
+    if (ok(r))
+        if (const AfterEvaluation after = afterEvaluation.load()) after(l, e, eye);
     return r;
 }
 
+thread_local int evaluateDepth = 0;  // this thread inside the game's NGX evaluation (our observer's calls included)
+struct EvaluateScope {
+    EvaluateScope() { ++evaluateDepth; }
+    ~EvaluateScope() { --evaluateDepth; }
+};
+
 NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* h, const Bag* bag, void* callback) {
+    const EvaluateScope inside;
     release_old_features();
     if (bag) {
         EyeEval e;
@@ -1533,6 +1552,8 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             e.outputBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
             const uint64_t n = evaluations.fetch_add(1);
             e.sequence = n + 1;
+            e.list = l;
+            e.lifetime = generation.load();
             // The right eye: the colour subrect starts past x 0 (one double-wide target, ACE 0.9); with separate targets per
             // eye, both at 0 (ACE 0.10: dlss_color_view0 / _view1, its per-view textures), the textures' names decide.
             const bool perView = e.colorName.find("_view1") != std::string::npos || e.outputName.find("_view1") != std::string::npos;
@@ -1545,21 +1566,25 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             static std::atomic<int> told[2] = {0, 0};
             if (!told[eye].exchange(1)) {
                 const CreateInfo created = create_info();
-                logf("focus dlss: the game's evaluation, eye %d (once): motion %s base %u,%u, MV scale %g,%g (%s); jitter "
-                     "%.4f,%.4f (NGX's render px; told x%.2f of x); render subrect %ux%u; colour %s base %u,%u; depth %s "
-                     "base %u,%u; reset %d; frame time %s%.3g ms; create flags 0x%x (MVJittered %d, MVLowRes %d, "
-                     "DepthInverted %d)",
-                     eye, describe(e.motion).c_str(), e.motionBase[0], e.motionBase[1], e.motionScale[0],
-                     e.motionScale[1],
-                     e.motionScale[0] == 1.0f && e.motionScale[1] == 1.0f
-                         ? "render px, towards the frame before, as DLSS reads them"
-                         : "NOT 1,1: the vectors are scaled by it into render px",
-                     e.jitter[0], e.jitter[1], jitterX.load(), e.renderW, e.renderH, describe(e.color).c_str(),
-                     e.colorBase[0], e.colorBase[1], describe(e.depth).c_str(), e.depthBase[0], e.depthBase[1], e.reset,
-                     e.hasFrameTime ? "" : "(unset) ", e.frameTime, static_cast<unsigned>(created.flags),
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
-                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0);
+                logf(
+                    "focus dlss: the game's evaluation, eye %d (once): motion %s base %u,%u, MV scale %.9g,%.9g (%s); "
+                    "jitter "
+                    "%.4f,%.4f (NGX's render px; told x%.2f of x); render subrect %ux%u; colour %s base %u,%u; depth "
+                    "%s "
+                    "base %u,%u; reset %d; frame time %s%.3g ms; create flags 0x%x (MVJittered %d, MVLowRes %d, "
+                    "DepthInverted %d)",
+                    eye, describe(e.motion).c_str(), e.motionBase[0], e.motionBase[1], e.motionScale[0],
+                    e.motionScale[1],
+                    // (within 1e-4: ACE 0.10.2 hands a scale a rounding off 1, printed "1" by %g)
+                    std::fabs(e.motionScale[0] - 1.0f) < 1e-4f && std::fabs(e.motionScale[1] - 1.0f) < 1e-4f
+                        ? "render px, towards the frame before, as DLSS reads them"
+                        : "NOT 1,1: the vectors are scaled by it into render px",
+                    e.jitter[0], e.jitter[1], jitterX.load(), e.renderW, e.renderH, describe(e.color).c_str(),
+                    e.colorBase[0], e.colorBase[1], describe(e.depth).c_str(), e.depthBase[0], e.depthBase[1], e.reset,
+                    e.hasFrameTime ? "" : "(unset) ", e.frameTime, static_cast<unsigned>(created.flags),
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
+                    (created.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0);
             }
             const bool traceIt = trace_due(h);
             if (traceIt) {
@@ -1739,8 +1764,21 @@ struct Feature {
 };
 
 bool installed() { return hooked.load(); }
+bool inside_evaluation() {
+    return evaluateDepth > 0;
+}
+
+std::atomic<bool> noHooks{false};
+void forbid() {
+    if (!noHooks.exchange(true))
+        log_line("focus dlss: NGX hooks forbidden for this process (focus_aa=1): none of ours is installed");
+}
+bool forbidden() {
+    return noHooks.load();
+}
 
 bool install() {
+    if (noHooks.load()) return false;
     if (hooked.load())
         return true;
     HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
@@ -1808,6 +1846,7 @@ bool install() {
 }
 
 void preload() {
+    if (noHooks.load()) return;
     if (hooked.load() || GetModuleHandleW(L"_nvngx.dll")) {
         install();
         return;
@@ -1939,11 +1978,19 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                 b->Set(kPresetKeys[i], c.presets[i]);
         }
         r = createOriginal(list, NVSDK_NGX_Feature_SuperSampling, b, &f->handle);
-        (ok(r) && f->handle ? logd : logf)("focus dlss: our feature %ux%u -> %ux%u (mode %d, flags 0x%x, preset %s%d, the game's creation %s): result 0x%08x",
-             width, height, outWidth, outHeight, mode, flags, ownPreset > 0 ? "ours " : "the game's ", ownPreset > 0 ? ownPreset : static_cast<int>(c.presets[0]),
-             c.seen ? "seen" : "not seen", static_cast<unsigned>(r));
+        static std::atomic<int> refusedLogged{0};  // (a caller retrying a refused creation: the first few logged)
+        const bool created = ok(r) && f->handle;
+        if (created || refusedLogged.fetch_add(1) < 8)
+            (created ? logd : logf)(
+                "focus dlss: our feature %ux%u -> %ux%u (mode %d, flags 0x%x, preset %s%d, the game's creation %s): "
+                "result 0x%08x",
+                width, height, outWidth, outHeight, mode, flags, ownPreset > 0 ? "ours " : "the game's ",
+                ownPreset > 0 ? ownPreset : static_cast<int>(c.presets[0]), c.seen ? "seen" : "not seen",
+                static_cast<unsigned>(r));
     } else {
-        logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
+        static std::atomic<int> bagLogged{0};
+        if (bagLogged.fetch_add(1) < 8)
+            logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
     }
     life_leave();
     if (!ok(r) || !f->handle) {
@@ -1979,6 +2026,9 @@ void release(Feature* f) {
 bool alive(const Feature* f) { return f && f->generation == generation.load(); }
 uint64_t lifetime() { return generation.load(); }
 void set_release_observer(ReleaseObserver observer) { releaseObserver.store(observer); }
+void set_after_evaluation(AfterEvaluation after) {
+    afterEvaluation.store(after);
+}
 bool in_lifetime(uint64_t life, const std::function<void()>& run) {
     const LifeShared hold;
     if (life != generation.load())

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 
+#include "engine/d3d12_multiview.h"
 #include "log.h"
 #include "layer/layer.h"
 #include "quad/dxgi_formats.h"
@@ -62,7 +63,14 @@ struct Fg12 {
     uint64_t ranSlots = 0, inPlaceSlots = 0, warped = 0, copied = 0;
     std::vector<Skip> skips;
     const char* acquireFailed = nullptr;  // why framegen_d3d12_acquire gave nothing (framegen_d3d12_skipped(nullptr))
+    DWORD slotOwnThread = 0;              // the thread whose slot holds the multi-view service's own scope (0: none)
 } fg12;
+
+// D3D11On12's own D3D12 work (its device's objects, its lists and submissions) is ours, not the game's: the D3D12
+// multi-view service passes it through untouched (no root signature appended, no heap tail, no room, no submission
+// hook's work), as for the compositor. Held from a slot's begin to its end, and around every other call into it.
+using OwnScope = mv12::OwnScope;
+std::atomic<uint64_t> ownSites[kFg12OwnSites] = {};  // Fg12Own's scopes by site, since the stats line
 
 // A typeless or depth format as its shader resource view reads it.
 DXGI_FORMAT srv_format(DXGI_FORMAT f) {
@@ -207,6 +215,7 @@ bool framegen_d3d12_composited() {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     IUnknown* queues[] = {queue};
     D3D_FEATURE_LEVEL got{};
+    const OwnScope own;
     const HRESULT hr = create(device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, queues, 1, 0, &fg12.device11,
                               &fg12.context, &got);
     if (FAILED(hr) || !fg12.device11 || FAILED(fg12.device11.As(&fg12.on12))) {
@@ -237,6 +246,7 @@ bool framegen_d3d12_active() { return fg12.ready.load(std::memory_order_acquire)
 bool framegen_d3d12_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format) {
     if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE)
         return false;
+    const OwnScope own;
     std::lock_guard guard(quad.mutex);
     if (chain != quad.outChain || quad.fgSubmitted >= quad.outImages.size() || quad.fgSubmittedFrame != endFrames)
         return false;
@@ -269,6 +279,7 @@ bool framegen_d3d12_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
 ID3D11Texture2D* framegen_d3d12_acquire(XrSwapchain chain) {
     if (!framegen_d3d12_active() || chain == XR_NULL_HANDLE || fg12.quadHold.owns_lock())
         return nullptr;
+    const OwnScope own;
     std::unique_lock lock(quad.mutex);
     if (chain != quad.outChain)
         return nullptr;
@@ -303,12 +314,26 @@ ID3D11Texture2D* framegen_d3d12_acquire(XrSwapchain chain) {
 void framegen_d3d12_release(XrSwapchain chain) {
     if (!fg12.quadHold.owns_lock() || chain != quad.outChain)
         return;
+    const OwnScope own;
     release_all_and_flush();  // the warp on the game's queue before the runtime may read the image
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     next.ReleaseSwapchainImage(quad.outChain, &release);
     fg12.quadHold.unlock();
     ++fg12.inPlaceSlots;
     fg12.releasedThisSlot = fg12.slotOpen;
+}
+
+Fg12Own::Fg12Own(Fg12OwnSite site) {
+    if (!framegen_d3d12_active())
+        return;
+    mv12::own_begin();
+    on_ = true;
+    ownSites[site].fetch_add(1, std::memory_order_relaxed);
+}
+
+Fg12Own::~Fg12Own() {
+    if (on_)
+        mv12::own_end();
 }
 
 int framegen_d3d12_out_index(ID3D11Texture2D* image) {
@@ -323,6 +348,7 @@ bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11Shade
                            ComPtr<ID3D11ShaderResourceView>* glassOpaque, ComPtr<ID3D11ShaderResourceView>* glassComposed) {
     if (!framegen_d3d12_active() || !fv.motion12)
         return false;
+    const OwnScope own;
     const auto view_of = [](ID3D12Resource* r, int state, ComPtr<ID3D11ShaderResourceView>& out) {
         Wrapped* w = wrap(r, static_cast<D3D12_RESOURCE_STATES>(state), false, D3D11_BIND_SHADER_RESOURCE);
         if (!w)
@@ -414,6 +440,10 @@ bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11Shade
 void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used) {
     if (!framegen_d3d12_active())
         return;
+    if (!fg12.slotOwnThread) {  // (the slot's D3D11 work, up to slot_end on this thread, is ours)
+        mv12::own_begin();
+        fg12.slotOwnThread = GetCurrentThreadId();
+    }
     ++fg12.slots;
     ++fg12.ranSlots;
     fg12.slotOpen = true;
@@ -427,6 +457,7 @@ void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used) {
 void framegen_d3d12_slot_end(bool skipEmptyFlush) {
     if (!framegen_d3d12_active() || !fg12.slotOpen)
         return;
+    const OwnScope own;
     bool anyAcquired = false;
     for (const Wrapped& w : fg12.wraps)
         anyAcquired |= w.acquired;
@@ -441,11 +472,17 @@ void framegen_d3d12_slot_end(bool skipEmptyFlush) {
                                         return !w.output && !w.acquired && w.used + kIdleSlots < fg12.slots;
                                     }),
                      fg12.wraps.end());
+    if (fg12.slotOwnThread == GetCurrentThreadId()) {
+        mv12::own_end();
+        fg12.slotOwnThread = 0;
+    }
 }
 
 void framegen_d3d12_flush() {
-    if (framegen_d3d12_active() && !fg12.slotOpen)
+    if (framegen_d3d12_active() && !fg12.slotOpen) {
+        const OwnScope own;
         fg12.context->Flush();
+    }
 }
 
 void framegen_d3d12_skipped(const char* why, uint64_t views) {
@@ -484,6 +521,11 @@ void framegen_d3d12_log_stats() {
          static_cast<unsigned long long>(skippedViews), skipped.empty() ? "" : ": ", skipped.c_str(),
          static_cast<unsigned long long>(fg12.flushesSkipped),
          static_cast<unsigned long long>(fg12.ranSlots - std::min(fg12.ranSlots, fg12.flushesSkipped)));
+    logf("framegen: D3D12: outside slots, inside the multi-view service's own scope: %llu frame GPU marks, %llu cost "
+         "timer starts, %llu dumps",
+         static_cast<unsigned long long>(ownSites[kFg12OwnGpuMark].exchange(0)),
+         static_cast<unsigned long long>(ownSites[kFg12OwnCost].exchange(0)),
+         static_cast<unsigned long long>(ownSites[kFg12OwnDump].exchange(0)));
     fg12.ranSlots = fg12.inPlaceSlots = fg12.warped = fg12.copied = 0;
     fg12.flushesSkipped = 0;
 }
@@ -501,6 +543,11 @@ void framegen_d3d12_chain_destroyed(XrSwapchain chain) {
 }
 
 void framegen_d3d12_session_destroyed() {
+    const OwnScope own;
+    if (fg12.slotOwnThread == GetCurrentThreadId()) {  // (a slot left open: its scope closed on its own thread)
+        mv12::own_end();
+        fg12.slotOwnThread = 0;
+    }
     if (fg12.quadHold.owns_lock())
         fg12.quadHold.unlock();
     if (fg12.context && fg12.slotOpen)

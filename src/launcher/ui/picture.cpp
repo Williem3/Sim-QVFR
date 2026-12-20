@@ -138,6 +138,13 @@ std::vector<std::wstring> items_of(Ctl id) {
 
 // ---- Resolution --------------------------------------------------------------------------------
 
+// Hundredths of a mip level as "1.25".
+std::wstring mip_levels_text(int hundredths) {
+    wchar_t text[16];
+    std::swprintf(text, 16, L"%.2f", hundredths / 100.0);
+    return text;
+}
+
 Card resolution_card() {
     // The truck simulators' QVFR (the D3D11 layer's, GameFeatures::layerMultiView): every size live, inside the game's
     // own render size (scssoftware/corner.h corner_set_live), no launch ceiling.
@@ -153,6 +160,15 @@ Card resolution_card() {
         if (game_has(&games::GameFeatures::peripheryTextureMatch))
             b.slider({kTextureMatch, tr(L"Periphery texture match"), app.s.textureMatch, L"%",
                       app.s.textureMatch == 0 ? tr(L"Off") : L""});
+        if (game_has(&games::GameFeatures::peripheryTextureDetail)) {
+            b.toggle(kDetailLower, tr(L"Lower periphery texture detail"), app.s.detailLower,
+                     app.s.detailLower ? tr(L"The periphery samples coarser textures than the game; the focus keeps "
+                                            L"the game’s detail. Assetto Corsa EVO’s multi-view path only.")
+                                       : tr(L"Off"));
+            if (app.s.detailLower)
+                b.slider({kDetailMips, tr(L"Periphery texture detail drop"), app.s.detailMips, L"%",
+                          trf(L"{levels} mip levels", {{L"levels", mip_levels_text(app.s.detailMips)}})});
+        }
         if (game_has(&games::GameFeatures::objectDetail))
             b.slider({kObjectDetail, tr(L"Object detail"), app.s.objectDetail});
         b.note(known ? trf(L"Percent of the headset’s {width} × {height} per eye; the periphery and the focus are set "
@@ -208,6 +224,8 @@ Card resolution_card() {
         s.inner = d.inner;
         s.sharpen = d.sharpen;
         s.textureMatch = d.textureMatch;
+        s.detailLower = d.detailLower;
+        s.detailMips = d.detailMips;
         s.objectDetail = d.objectDetail;
     };
     return c;

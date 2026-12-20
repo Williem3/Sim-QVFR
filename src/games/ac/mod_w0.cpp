@@ -1000,6 +1000,7 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     const Target colour = describe(rtv0, false), depth = describe(dsv, true);
     if (!copies_.empty())
         note_writes(count, rtvs, dsv);
+    w2_note_targets(count, rtvs);  // (W2: a game eye image drawn after OpenComposite copied it)
     boundRtv_ = rtv0;
     boundResource_ = const_cast<void*>(colour.resource);
     boundFormat_ = colour.format;
@@ -1127,6 +1128,12 @@ void W0::on_clear_target(void* c, void* rtv) {
             ++w1c_.clearsColour;
             ++w1Since_.clearsColour;
         }
+        release(cleared);
+    }
+    if (rtv && w2_sources_open()) {
+        ID3D11Resource* cleared = nullptr;
+        static_cast<ID3D11View*>(rtv)->GetResource(&cleared);
+        w2_note_written(cleared);
         release(cleared);
     }
     if (copies_.empty() || !rtv)
@@ -1920,6 +1927,7 @@ void W0::on_resolve(void* c, void* dst, void* src) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     w1_views_off(static_cast<ID3D11DeviceContext*>(c));
     copies_.written(dst);
+    w2_note_written(dst);
     if (widened_of(dst).widened || widened_of(src).widened) {
         ++counts_.resolvesWidened;
         ++sinceSummary_.resolvesWidened;
@@ -2047,7 +2055,8 @@ bool W0::on_copy(void* c, const SqvfrCopyCall* call) {
     w1_views_off(context);
     if (!call || !call->dst || !call->src)
         return false;
-    w2_note_copy(call->src, call->dst);  // (W2: an eye's final copied into OpenComposite's swapchain image)
+    w2_note_written(call->dst);
+    w2_note_copy(context, *call);  // (W2: an eye's final copied into OpenComposite's swapchain image)
     if (resolveOn_) resolve_call(ResolveCallKind::Copy, call->dst, call->entry == SQVFR_D3D11_COPY_RESOURCE ? 0 : 1);
     copies_.written(call->dst);  // an asked-size copy of the destination is stale
     LARGE_INTEGER start;

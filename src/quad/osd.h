@@ -24,6 +24,8 @@ struct OsdPlacement {
     // percent opacity (0..kLookDimMax; 0 hidden). The clock has its own ([clock]).
     bool lookToShow = false;
     int lookDim = 0;
+    // [osd] regulator_gauges: the regulator's card beside the full card while a game's GPU regulator runs (default on).
+    bool regulatorGauges = true;
     bool operator==(const OsdPlacement&) const = default;
 };
 
@@ -124,11 +126,14 @@ struct OsdInput {
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
     OsdMultiView multiView = OsdMultiView::None;
     bool dlss = false;  // DLSS evaluated views since the card was last drawn (said beside the multi-view badge)
-    // A game's GPU regulator (RF2): the periphery and the focus density it has brought the set ones down to (percent), and by
-    // how many percentage points: a row of its own while it runs.
+    // A game's GPU regulator (RF2): the periphery and the focus density it has brought the set ones down to (percent),
+    // and by how many percentage points: its card of gauges beside the full card while it runs (osd_regulator_card).
+    // The GPU time it is fed (smoothed; -1: an older mod doesn't say) and its limits ([regulator] decrease_above,
+    // increase_below), ms.
     bool regulatorOn = false, regulatorPeriphery = false, regulatorFocus = false;
     double regulatorPeripheryPercent = 0, regulatorDensityPercent = 0;
     int regulatorCutPeriphery = 0, regulatorCutDensity = 0;
+    double regulatorGpuMs = -1, regulatorLowerAboveMs = 0, regulatorRaiseBelowMs = 0;
     std::wstring upscaler = L"DLSS";  // what evaluated them: "DLSS", "FSR4", "FSR3.1" (engine/dlss_views.h)
     // Night car lighting's cost per frame (games/adapter.h qvfr_car_light_costs), -1 unknown: shown in frame
     // generation's cell while frame generation is off (LMU).
@@ -221,6 +226,33 @@ inline constexpr int kOsdWidth = 1024, kOsdHeight = 496;
 std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<OsdFrame>& history,
                                      const std::vector<OsdTile>& tiles, const std::vector<OsdRow>& rows,
                                      const OsdRow& badge = {}, const std::wstring& clock = {});
+
+// The regulator's card: an upright gauge for each axis, full at the player's set value (the target), empty at the
+// regulator's floor; `regulated` false: an axis it leaves alone, drawn greyed at its set value. Under them what it
+// does now from the GPU time it is fed: lowering (over its upper limit), raising (under the lower one, with a cut to
+// win back) or holding; `line` empty when that time isn't known.
+struct OsdGauge {
+    bool regulated = false;
+    double current = 0, target = 0, floor = 0;  // percent
+};
+struct OsdRegulatorCard {
+    OsdGauge focus, periphery;
+    std::wstring line;
+    OsdTone lineTone = OsdTone::Neutral;
+};
+OsdRegulatorCard osd_regulator_card(const OsdInput& in);
+
+// The full card and the regulator's beside it share one image (one quad: it moves, fades and is placed with the card):
+// kOsdImageWidth x kOsdHeight, the card at the left, the gauges' card kRegulatorCardGap to its right. Without the
+// gauges the quad shows only the card's part.
+inline constexpr int kRegulatorCardWidth = 296, kRegulatorCardGap = 24;
+inline constexpr int kOsdImageWidth = kOsdWidth + kRegulatorCardGap + kRegulatorCardWidth;
+static_assert(kOsdImageWidth * 4 % 256 == 0, "the image's rows fit the D3D12 upload's row pitch");
+// RGBA8 pixels (sRGB, premultiplied alpha), kRegulatorCardWidth x kOsdHeight.
+std::vector<uint32_t> draw_regulator_panel(const OsdRegulatorCard& card);
+// A full-size card (kOsdWidth x kOsdHeight: the overlay's, the notice's, the A/B table) and `gauges` (empty: none) as
+// the kOsdImageWidth-wide image; anything else: empty.
+std::vector<uint32_t> osd_image(const std::vector<uint32_t>& card, const std::vector<uint32_t>& gauges = {});
 
 // The compact card ([osd] style=compact): frame rate, GPU and CPU from osd_tiles' (so its words, a frame generation's
 // "total fps" included, are the full card's), each its tone: the frame rate takes the frame time's (its budget), GPU and

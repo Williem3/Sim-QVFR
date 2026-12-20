@@ -265,7 +265,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -446,7 +446,7 @@ if(SIM_QVFR_ACE_AS_MOD)
   # ACE as a game mod: its sources, the core's services through the host table (mod_api/core_shim.cpp: logs, code
   # patches, the one MinHook, the pass census) and the stateless helpers it patches and captures with.
   add_library(sim_qvfr_ace SHARED ${SIM_QVFR_ACE_SOURCES} src/games/ace/mod_export.cpp src/mod_api/core_shim.cpp
-    src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp src/probe/d3d12_vtable_index.c)
+    src/engine/code_shapes.cpp src/engine/shader_dump.cpp src/probe/d3d11_capture.cpp src/probe/d3d12_vtable_index.c)
   target_include_directories(sim_qvfr_ace PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(sim_qvfr_ace PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_ace PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
@@ -699,6 +699,32 @@ target_compile_definitions(gpu_marks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_compile_options(gpu_marks_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
 
+# Offline check of the DXIL edits by semantics (gate F0 of the four-view stereo route): fixtures compiled with dxcompiler,
+# validated with dxil.dll, drawn on WARP (tests/dxil_rewrite_test.cpp).
+# The D3D12 multi-view service (gate F1a): its pure parts, the root signature append, the twin cache, and the service
+# end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/d3d12_multiview_test.cpp).
+# Frame generation's inputs from the D3D12 multi-view service: its pure rules (tests/d3d12_multiview_framegen_test.cpp).
+sim_qvfr_test(d3d12_multiview_framegen_test tests/d3d12_multiview_framegen_test.cpp)
+target_include_directories(d3d12_multiview_framegen_test PRIVATE src)
+target_compile_definitions(d3d12_multiview_framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d12_multiview_framegen_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(d3d12_multiview_test tests/d3d12_multiview_test.cpp)
+target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d12_multiview_test PRIVATE sim_qvfr_core d3d12 dxgi)
+# The multi-view service's GPU profile (mv12_gpu_profile): its phase cycle and filters, its timestamps read on WARP
+# (tests/d3d12_multiview_gpu_profile_test.cpp).
+sim_qvfr_test(d3d12_multiview_gpu_profile_test tests/d3d12_multiview_gpu_profile_test.cpp)
+target_include_directories(d3d12_multiview_gpu_profile_test PRIVATE src)
+target_compile_definitions(d3d12_multiview_gpu_profile_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d12_multiview_gpu_profile_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d12_multiview_gpu_profile_test PRIVATE sim_qvfr_core d3d12 dxgi)
+sim_qvfr_test(dxil_rewrite_test tests/dxil_rewrite_test.cpp)
+target_include_directories(dxil_rewrite_test PRIVATE src)
+target_compile_definitions(dxil_rewrite_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(dxil_rewrite_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(dxil_rewrite_test PRIVATE sim_qvfr_core d3d12 dxgi)
 sim_qvfr_test(dxbc_patch_test tests/dxbc_patch_test.cpp)
 target_include_directories(dxbc_patch_test PRIVATE src)
 target_compile_definitions(dxbc_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -779,6 +805,17 @@ if(SIM_QVFR_NGX)
   target_compile_definitions(ngx_dlssnr_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(ngx_dlssnr_check PRIVATE /W4 /permissive- /utf-8)
   target_link_libraries(ngx_dlssnr_check PRIVATE d3d12 dxgi
+    debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+endif()
+
+# Hardware check of the D3D12 multi-view route's focus DLSS outside any game, debug layer and GPU-based validation on
+# (tests/ngx_focus_check.cpp): not in the suite, NGX SDK builds only; its NGX steps need an NVIDIA RTX.
+if(SIM_QVFR_NGX)
+  sim_qvfr_test(ngx_focus_check tests/ngx_focus_check.cpp)
+  target_include_directories(ngx_focus_check PRIVATE "${NGX_SDK_DIR}/include" src)
+  target_compile_definitions(ngx_focus_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(ngx_focus_check PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(ngx_focus_check PRIVATE d3d12 dxgi minhook
     debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
 endif()
 
@@ -878,6 +915,11 @@ target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
 
 # Offline check of frame generation's copy rules for ACE: formats, staged depth, the jitter (tests/ace_framegen_copy_test.cpp).
+# ACE's multi-view DLAA notice: its rule (tests/ace_dlaa_notice_test.cpp).
+sim_qvfr_test(ace_dlaa_notice_test tests/ace_dlaa_notice_test.cpp)
+target_include_directories(ace_dlaa_notice_test PRIVATE src)
+target_compile_definitions(ace_dlaa_notice_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_dlaa_notice_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
 target_include_directories(ace_framegen_copy_test PRIVATE src)
 target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2259,7 +2301,7 @@ set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
-  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test

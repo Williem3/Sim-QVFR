@@ -293,6 +293,17 @@ int add_games_of(const std::filesystem::path& modFolder) {
                 o.mod.openvrDll = vrDll;
                 o.mod.openvrProvide = modFile ? (modFolder / provide).wstring() : std::wstring();
                 o.info.openComposite = o.mod.openvrDll.c_str();
+                // Files the mod accepts there in place of its own, each by a text it has (printable ASCII, 8 to 64
+                // characters: a short one would match unrelated DLLs); a bad entry is left out.
+                if (const json::Value* accept = vr->find("accept"); accept && accept->type == json::Value::Type::Array)
+                    for (const json::Value& a : accept->items) {
+                        const std::string contains =
+                            a.type == json::Value::Type::Object ? a.string_at("contains") : std::string();
+                        const bool printable =
+                            std::all_of(contains.begin(), contains.end(), [](char c) { return c >= 0x20 && c < 0x7f; });
+                        if (contains.size() >= 8 && contains.size() <= 64 && printable && o.mod.openvrAccept.size() < 4)
+                            o.mod.openvrAccept.push_back(contains);
+                    }
             }
         }
         o.mod.game = &o.info;

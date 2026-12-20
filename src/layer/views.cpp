@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/vectors_service.h"
 #include "games/ac/crop_live.h"
 #include "log.h"
@@ -436,6 +437,12 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                 quad.v4EyeOffset[1] = {-quad.v4EyeOffset[0].x, -quad.v4EyeOffset[0].y, -quad.v4EyeOffset[0].z};
             }
             quad.v4FovValid = true;
+        }
+        if (mv12::running()) {  // the multi-view service places off-axis box centres with the same FOV
+            float t[2][4];
+            fov_tangents(views[0].fov, t[0]);
+            fov_tangents(views[1].fov, t[1]);
+            mv12::eye_tangents(t);
         }
         // The gaze as views4 takes it (dead-zone, vertical offset, [quad] converge_m), but the box moves inside each
         // eye's image instead of a camera turning: its centre off the eye's forward axis, in the eye's NDC.

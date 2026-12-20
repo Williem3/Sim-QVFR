@@ -53,6 +53,22 @@ def main():
     unknown["games"][0].setdefault("features", {})["upscalerService"] = True
     check(not validator.is_valid(unknown), "control: a feature key the schema doesn't know is refused")
 
+    # "openvr": {"accept": [{"contains": ...}]}: files a mod accepts in place of its own.
+    def with_openvr(accept):
+        m = copy.deepcopy(demo)
+        vr = {"dll": "x64\\openvr_api.dll", "provide": "openvr_api.dll"}
+        if accept is not None:
+            vr["accept"] = accept
+        m["games"][0]["openvr"] = vr
+        return m
+    check(validator.is_valid(with_openvr(None)), 'an "openvr" block without "accept": valid (as before)')
+    check(validator.is_valid(with_openvr([{"contains": "ams2_qvfr_proxy_mode"}])), '"accept": [{"contains": ...}] is valid')
+    check(not validator.is_valid(with_openvr([{"contains": "short"}])), "control: an accept text under 8 characters is refused")
+    check(not validator.is_valid(with_openvr(["ams2_qvfr_proxy_mode"])), "control: an accept entry that isn't an object is refused")
+    check(not validator.is_valid(with_openvr([{"sha256": "00"}])), "control: an accept entry without contains is refused")
+    check(not validator.is_valid(with_openvr([{"contains": "text_%d_x" % i} for i in range(5)])),
+          "control: more than 4 accept entries are refused")
+
     print("RESULT: " + ("pass" if failures == 0 else "FAIL"))
     return 1 if failures else 0
 

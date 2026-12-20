@@ -8,6 +8,7 @@
 #include <string>
 
 #include "../../log.h"
+#include "../../mod_api/mod_api.h"
 #include "../../probe/focus_ngx.h"
 #include "../../probe/framegen_copy.h"
 #include "focus_images.h"
@@ -67,6 +68,21 @@ public:
     // released); the focus views only while our focus DLSS runs (else the periphery's vectors in the box).
     simqvfr::games::FramegenCaps framegen_caps() const override {
         simqvfr::games::FramegenCaps caps;
+        // The multi-view path: the core supplies the inputs (its framegen_caps), ACE's own copies don't run there.
+        if (const SqvfrD3D12MultiView* t = multiview_framegen()) {
+            SqvfrFramegenCaps c{sizeof(SqvfrFramegenCaps)};
+            t->framegen_caps(&c);
+            caps.vectors = c.vectors != 0;
+            caps.depth = c.depth != 0;
+            caps.focusVectors = c.focusVectors != 0;
+            if (caps.vectors != vectorsSaid_.exchange(caps.vectors))
+                simqvfr::logf("ace framegen: multi-view: the core's inputs %s",
+                              caps.vectors
+                                  ? (caps.focusVectors ? "copied (eyes and focus views): frame generation runs"
+                                                       : "copied (eyes; focus views not yet): frame generation runs")
+                                  : "not copied recently: no vectors (frame generation off until they are)");
+            return caps;
+        }
         const bool running = simqvfr::focus_ngx::framegen_running();
         caps.vectors = caps.depth = caps.focusVectors = running;
         if (running != vectorsSaid_.exchange(running))
@@ -78,6 +94,7 @@ public:
     }
     bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
         out = {};
+        if (const SqvfrD3D12MultiView* t = multiview_framegen()) return core_view(t, view, out);
         simqvfr::focus_ngx::FramegenCopy c;
         if (view < 0 || view > 3 || !simqvfr::focus_ngx::framegen_copy(view, c))
             return false;
@@ -221,6 +238,49 @@ public:
     }
 
 private:
+    // The multi-view path's view `view` as the core supplies it; its first hand-over per view logged with ACE's own
+    // NGX jitter as the content's shift beside the core's (their cross-check).
+    bool core_view(const SqvfrD3D12MultiView* t, int view, simqvfr::games::FramegenView& out) {
+        if (view < 0 || view > 3) return false;
+        SqvfrFramegenView v{sizeof(SqvfrFramegenView)};
+        if (!t->framegen_view(view, &v) || v.api != 1) return false;
+        out.motion12 = static_cast<ID3D12Resource*>(v.motion);
+        out.depth12 = static_cast<ID3D12Resource*>(v.depth);
+        out.reactive12 = static_cast<ID3D12Resource*>(v.reactive);
+        out.motionState = v.motionState;
+        out.depthState = v.depthState;
+        out.reactiveState = v.reactiveState;
+        out.width = v.width;
+        out.height = v.height;
+        out.viewWidth = v.viewWidth;
+        out.viewHeight = v.viewHeight;
+        out.depthTerms[0] = v.depthTerms[0];
+        out.depthTerms[1] = v.depthTerms[1];
+        out.fresh = v.fresh != 0;
+        out.headRemoved = v.headRemoved != 0;
+        out.jitter[0] = v.jitter[0];
+        out.jitter[1] = v.jitter[1];
+        out.reactiveBits = v.reactiveBits;
+        if (!coreSaid_[view]) {
+            coreSaid_[view] = true;
+            const int eye = view & 1;
+            simqvfr::focus_ngx::EyeEval e;
+            float content[2] = {};
+            const bool ngx = simqvfr::focus_ngx::latest(eye, e);
+            if (ngx) simqvfr::focus_ngx::framegen_content_jitter(eye, e.jitter, content);
+            simqvfr::logf(
+                "ace framegen: multi-view: %s %d's first inputs from the core (view %d): %ux%u, depth %s "
+                "(%.6g + %.6g / distance), reactive mask %s; jitter %.4f,%.4f texels (the core's, from ACE's "
+                "drawn projections%s); ACE's NGX jitter %s%.4f,%.4f -> its content shift by the replay's rule "
+                "%.4f,%.4f eye px (cross-check); %s",
+                view >= 2 ? "focus view" : "eye", eye, view, v.width, v.height, v.depth ? "handed" : "NONE",
+                v.depthTerms[0], v.depthTerms[1], v.reactive ? "handed" : "none", v.jitter[0], v.jitter[1],
+                view >= 2 ? ", times the focus density" : "", ngx ? "" : "(not seen yet) ", e.jitter[0], e.jitter[1],
+                content[0], content[1], v.fresh ? "fresh" : "not fresh");
+        }
+        return true;
+    }
+    bool coreSaid_[4] = {};
     // ace_framegen_mask as the ini has it now (read again about once a second; a change logged).
     int mask_now() {
         const ULONGLONG now = GetTickCount64();

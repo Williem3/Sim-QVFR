@@ -1,4 +1,5 @@
 // The Diagnostics card: the last session's verdict, compared with the ones before it, and its helpers.
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -202,10 +203,10 @@ Card diagnostics_card() {
             b.note(tr(L"No session measured yet. Launch the game from here: this fills in while it runs, and keeps the "
                       L"last session’s numbers after it closes."));
         } else {
-            std::wstring head = short_time(s.time) + L" · " + s.mode;
-            if (s.refreshHz > 0)
-                head += formatted(L" · %.0f Hz", s.refreshHz);
-            b.note(head);
+            b.note(s.refreshHz > 0 ? trf(L"{time}, {mode} at {hz} Hz", {{L"time", short_time(s.time)},
+                                                                        {L"mode", s.mode},
+                                                                        {L"hz", formatted(L"%.0f", s.refreshHz)}})
+                                   : trf(L"{time}, {mode}", {{L"time", short_time(s.time)}, {L"mode", s.mode}}));
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),
                   s.refreshHz > 0
@@ -227,7 +228,7 @@ Card diagnostics_card() {
                     std::wstring desc = short_time(p.time);
                     if (!r.baseline) {
                         const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings, true);
-                        desc += L" · ";
+                        desc += L", ";
                         desc += changes.empty() ? std::wstring(tr(L"same settings"))
                                                 : trf(L"after {changes}", {{L"changes", changes_text(changes, 3, true)}});
                     }
@@ -236,7 +237,7 @@ Card diagnostics_card() {
                 if (const int other = other_kind_session(app.sessions, now); other >= 0) {
                     const SessionRecord& o = app.sessions[other];
                     b.row(r.baseline ? tr(L"With QVFR") : tr(L"Without QVFR"),
-                          r.baseline ? short_time(o.time) : short_time(o.time) + L" · " + tr(L"the game’s own two views"),
+                          r.baseline ? short_time(o.time) : short_time(o.time) + L", " + tr(L"the game’s own two views"),
                           difference_text(r, o, true));
                 }
             }
@@ -249,7 +250,7 @@ Card diagnostics_card() {
                        const std::wstring none = L"—";
                        const double ms = si.refreshHz > 0 ? 1000 / si.refreshHz : 0;
                        m.row(tr(L"Frame time"), tr(L"Median and 90th percentile."),
-                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L" · %.2f ms", si.frameP90) : none);
+                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L", %.2f ms", si.frameP90) : none);
                        m.row(tr(L"Late frames"), tr(L"Frames that missed the headset’s refresh."),
                              si.latePercent >= 0 ? formatted(L"%.1f%%", si.latePercent) : none);
                        m.row(tr(L"CPU frame time"),
@@ -258,7 +259,7 @@ Card diagnostics_card() {
                                     : L"",
                              si.cpuMs >= 0 ? formatted(L"%.2f ms", si.cpuMs) : none);
                        m.row(tr(L"GPU frame time"), tr(L"The whole GPU per game frame."),
-                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L" · " +
+                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L", " +
                                                  trf(L"{percent}% busy", {{L"percent", formatted(L"%.0f", si.gpuBusy)}})
                                            : none);
                        m.row(tr(L"CPU in use"), tr(L"All of the game’s threads together."),
@@ -313,14 +314,8 @@ Card diagnostics_card() {
                         desc = changes_text(changes, 4, true) + L".";
                     std::wstring value = formatted(L"%.1f fps", r.fps);
                     if (r.frameP90 > 0)
-                        value += formatted(L" · %.2f ms", r.frameP90);
-                    const std::wstring stint = stint_text(r, true);
-                    std::wstring when = short_time(r.time);
-                    if (!stint.empty())
-                        when += L" · " + stint;
-                    if (static_cast<int>(i) == now)
-                        when += L" · " + std::wstring(tr(L"last"));
-                    b.row(when, desc, value);
+                        value += formatted(L", %.2f ms", r.frameP90);
+                    b.row(session_when(r, static_cast<int>(i) == now), desc, value);
                 }
             }
         }

@@ -11,6 +11,8 @@
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
 #include "engine/flow_cars.h"
+#include "engine/periphery_mip.h"
+#include "engine/shader_dump.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
 #include "games/multi_view.h"
@@ -81,6 +83,9 @@ LiveSettings read_live(const wchar_t* ini) {
         l.sharpen = ini_int(ini, kSharpenPercent);
     if (features.peripheryTextureMatch)
         l.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    if (features.peripheryTextureDetail)
+        l.peripheryDetail =
+            periphery_detail_levels(ini_flag(ini, kPeripheryDetailLower), ini_int(ini, kPeripheryDetailMips));
     if (features.sharpening)  // every game whose compositor runs (as sharpening)
         l.color = read_color_grade(ini);
     if (features.carLighting) {  // night car lighting (the game reads it each frame: quad/car_lighting.h)
@@ -89,6 +94,13 @@ LiveSettings read_live(const wchar_t* ini) {
             l.carLight.on = false;
     }
     l.outputDensityMax = ini_int(ini, kOutputDensityMax);
+    l.mvFlagsWidth = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_width", 1, ini) != 0;
+    l.mvOitComposite = GetPrivateProfileIntW(L"experiment", L"ace_multiview_oit_composite", 1, ini) != 0;
+    l.mvFlagsEyesGame = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_eyes_game", 1, ini) != 0;
+    l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
+    l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
+    l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
+    l.mvFlagsTwoVp = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_two_viewports", 0, ini) != 0;
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
     if (features.showcase)
@@ -599,6 +611,12 @@ void load_experiment() {
     experiment.focusQuadDistance = settings.focusQuadDistance;
     experiment.sharpen = settings.sharpen;
     experiment.textureMatch = settings.textureMatch;
+    mv12::set_periphery_mip(settings.peripheryDetail);  // (stored for the multi-view service; live from here on)
+    mv12::set_rain_switches(settings.mvFlagsWidth, settings.mvOitComposite);
+    mv12::set_flags_eyes_game(settings.mvFlagsEyesGame);
+    mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
+    mv12::set_ghost_probe(settings.mvGhostProbe);
+    mv12::set_ghost_bisect(settings.mvGhostBisect);
     experiment.colorGrade = color_grade_bits(settings.color);
     set_car_lighting(settings.carLight);
     experiment.outputDensityMax = settings.outputDensityMax;
@@ -657,6 +675,8 @@ void load_experiment() {
                      "run only in a Detailed logs launch (the launcher's Diagnostics pane)");
     }
     experiment.probes = logOnly || adapterQvfr || GetPrivateProfileIntW(L"experiment", L"probes", 0, ini.c_str()) != 0;
+    // (the core's own copy: the multi-view service's pipeline hooks dump through it, before the game makes them)
+    shader_dump_start(ini.c_str(), "the core (the multi-view path's pipelines)");
     experiment.hangWatchSeconds = GetPrivateProfileIntW(L"experiment", L"hang_watch_s", game->hang_watch_s(), ini.c_str());
     // At most 100 (the shared table's range). Only the modes that render through it scale what ACE is offered: with
     // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher
@@ -785,6 +805,9 @@ void load_experiment() {
     }
     if (game_features().peripheryTextureMatch)
         logf("experiment: periphery texture match %d%%%s", settings.textureMatch, settings.textureMatch ? "" : " (off)");
+    if (game_features().peripheryTextureDetail)
+        logf("experiment: lower periphery texture detail %s (%.2f mip levels; the D3D12 multi-view path only)",
+             settings.peripheryDetail > 0 ? "on" : "off", settings.peripheryDetail);
     if (game_features().sharpening)
         logf("experiment: sharpening %d%%%s", settings.sharpen, settings.sharpen ? " (CAS on the focus views as they are composed)" : " (off)");
     if (game_features().sharpening)

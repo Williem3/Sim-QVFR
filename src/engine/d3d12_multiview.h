@@ -1,0 +1,757 @@
+// The D3D12 multi-view service (a game-agnostic core service, a mod's opt-in: SqvfrHost::d3d12_multiview; off unless
+// a mod starts it): a game's own single-pass stereo draws (one draw, both eyes: SV_InstanceID & 1 to
+// SV_ViewportArrayIndex, two viewports side by side) also draw the two focus views, from the game's own draws, with no
+// replay. What it does, all at the D3D12 API:
+//  - the room: each 2D render or depth texture of the eye atlas's size (both eyes side by side) is made with a second
+//    array slice. The game's views of it (TEXTURE2D) address slice 0 as before (checked on WARP and an RTX 5070 Ti:
+//    Sample, Load and UAV writes); the focus views are drawn into slice 1. Its size is unchanged, so every read by
+//    normalised coordinates stays right. ID3D12Resource::GetDesc answers one slice (the object's vtable copy).
+//  - root signatures: every one the game makes gets one more parameter, a root CBV at b<reg> space<space> (all stages),
+//    when its 64-DWORD budget has room (else it stays as made and its pipelines get no twin).
+//  - twins: a graphics pipeline whose vertex shader is a stereo one gets a twin (VS: dxil_rewrite kStereoToQuad with
+//    arrayIndex, instance doubling; its PS: kPixelFocusToEye; its input layout's per-instance step rates doubled), made
+//    on our worker thread, cached on disk by the shaders' hashes. Until it is ready the game's own pipeline draws
+//    (stereo only). The game's pipelines and its pipeline library are left as they are (twins never go through it).
+//  - command lists: our CBV after each root signature; a stereo pass's two viewports and scissors become four; its
+//    render targets and depth are bound through views of both slices; a clear of one clears slice 1 too; a draw under
+//    a twin in such a pass (every target a room) is one draw of the twin with InstanceCount x2 (focus = instance bit
+//    0: the eyes in slice 0, the focus views in slice 1), StartInstanceLocation as given; an ExecuteIndirect under a
+//    twin runs from our copy of its arguments (a compute pass of ours, each InstanceCount x2, the count buffer as is);
+//    a draw left as the game made it is counted by why; a list doubles every stereo draw or none (all or none,
+//    DoublingMode: the eyes from one pipeline set, decided at xrEndFrame); a CopyResource between a room texture and
+//    another becomes a copy of slice 0.
+//  - debug compose: the first render target of a twinned pass, slice 1's focus views, copied when the game moves it
+//    out of the render target state, tonemapped into an image of ours (the focus image a mod hands the compositor).
+//  - F1b stage 1, post (Options::stages kStagePost, a mod's opt-in): a full-screen draw outside a stereo pass or a
+//    dispatch over the atlas whose outputs are all room textures and whose room reads go through small tables is made
+//    again on slice 1, cut to the focus views: its tables remade in a tail of the game's heap with slice-1 views (every
+//    CBV/SRV/UAV view and descriptor copy recorded), veils (the atlas at 1 / 2^k) resampled per focus box first. The
+//    focus image is then slice 1 of the game's final room output. That chain is Options::postChain's (off by default:
+//    only the final pass is made again, fed from the stereo-drawn scene colour's slice 1).
+//    Its heap-tail slots are freed by our fence on the queue the game submits on; a pass that should be doubled kept
+//    single for a passing reason holds the focus image (the eyes alone) until a whole frame; a slice probe on sample
+//    frames checks a doubled dispatch leaves slice 0 alone (else stage 1 off); NVIDIA adapters only until proven.
+//  - F1b stage 2, per eye (kStagePerEye): a draw outside a stereo pass into room targets over exactly one eye
+//    (transparents, particles, mirrors) is made again into that eye's focus view by a per-eye twin (VS kPerEyeToPair,
+//    focus from the flag; its PS kPixelFocusToEye from viewport 1), with the eye's own constants (ring: 4 a frame);
+//    never a draw whose shaders (or root signature) write a UAV.
+// Logs: one "d3d12 multiview:" line per decision (a root signature appended or refused, a room texture made, a twin made
+// or refused with its reason, the first doubled draw, ...) and a summary each second while it runs.
+#pragma once
+
+// (the tests) focus_aa's "ours in, ours out" deferred path, its exposure copy and the told jitter are in this core.
+#define SIMQVFR_MV12_FOCUS_AA_OURS 1
+#define SIMQVFR_MV12_CAMERA_MOTION 1  // (the tests) camera_motion_counts and the packing pass
+
+#include <d3d12.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "d3d12_multiview_logic.h"
+#include "dxil_rewrite.h"
+
+namespace simqvfr::mv12 {
+
+struct Options {
+    uint32_t eyeW = 0,
+             eyeH = 0;  // one eye of the game's atlas (2 x eyeW by eyeH); 0, 0: the size offered (texture_widen)
+    uint32_t space = 999, reg = 0;
+    bool debugImage = false;  // the debug compose's copies and image
+    std::wstring cacheDir;    // the twins' disk cache; empty: <log folder>\dxil-cache
+    // A/B switches for a headset run (both on by default): the focus pass's second draw; the room bound (both-slice
+    // views and the four viewports). Off, the rest runs (rooms, root signatures, twins) so one run tells them apart.
+    bool secondDraw = true;
+    bool bind = true;
+    bool census = false;  // each second, the stereo passes' draws without a twin by pipeline (name, reason, instances)
+    // Bisect switches (both on by default): off, the service touches nothing of that kind. rooms: no second slices (no
+    // GetDesc narrowing, no view conversion, nothing bound); root: no root signature appended (so no twins).
+    bool rooms = true;
+    bool root = true;
+    // Twins made from the game's pipeline creations on (disk-cache hits first), on `twinThreads` threads of ours below
+    // normal priority; false: from its first frame on, one thread (as before 2026-12-15).
+    bool twinsEarly = true;
+    uint32_t twinThreads = 3;
+    // F1b's stages (kStagePost, kStagePerEye, kStageDlss; d3d12_multiview_logic.h), each a mod's opt-in: none, F1a.
+    uint32_t stages = 0;
+    // Safe validation ([experiment] ace_multiview_validate, on by default): each copy, resolve, view and barrier of
+    // ours checked against the resource's real desc first; one that is past it is refused (not issued), logged once a
+    // site. ringByFrames ([experiment] ace_multiview_ring_by_frames): our heap-tail slots freed by frames counted
+    // (kRingFrames after their submission) instead of a fence of ours signalled on the game's queues.
+    bool validate = true;
+    bool ringByFrames = false;
+    // Bisect switches for what F1b added ([experiment] ace_multiview_*, each on by default but roomsExtra; 0 takes it
+    // out):
+    // heapTail (the game's shader-visible heap grown with our tail; off, post finds no tail and stays single),
+    // heapGetDesc (that heap's GetDesc narrowed through a vtable copy; off, it answers the grown size), executeHook
+    // (ExecuteCommandLists hooked; off, slots stamped by frames as they are taken: ringByFrames implied; it frees the
+    // argument ring's blocks too), roomsExtra (1: rooms for UAV and plain atlas textures too; off by default, render
+    // targets and depth only), sliceCopies (the game's copies
+    // between room textures made for slice 1 too).
+    bool heapTail = true;
+    bool heapGetDesc = true;
+    bool executeHook = true;
+    bool roomsExtra = false;  // (instance doubling draws only into render targets and depth: those rooms suffice)
+    // The focus views' temporal AA (focus_aa, [experiment] focus_aa: off unless 1; it turns the upscaler inputs'
+    // tracing of stage 3 on): a box move over focus_aa_jump_percent of the focus view's size resets FSR's history.
+    bool focusAa = false;
+    uint32_t focusAaJumpPercent = 25;
+    // The mod's SqvfrD3D12MultiViewStart::focusAa (kFocusAa*): kFocusAaAuto, the core calls focus_aa itself where the
+    // game copies its upscaler's output back into a room texture; focus_aa_jitter_log=1: the projections' rows and the
+    // jitter derived logged for the first 300 frames.
+    int32_t focusAaFlags = 0;
+    float focusAaMotionScale[2] = {1, 1};  // the mod's: the game's vectors times this are eye render pixels
+    bool focusAaJitterLog = false;
+    bool sliceCopies = true;
+    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): our optional buffers (the debug
+    // images, the slice probe, focus culling's) are made only while the process's usage plus them stays under this
+    // share of its budget (vramGuardRooms: the rest too); over the OS's budget itself for 0.5 s sheds: nothing new of
+    // the optional ones, focus culling's buffers let go, the focus views kept, until the usage is under 97% of the
+    // budget for 10 s (VramGuard; a third shed in a minute holds 30 s more). Past the guard alone never sheds.
+    uint32_t vramGuardPercent = 85;
+    // [experiment] ace_multiview_vram_guard_rooms (0 by default): 0, the guard leaves out only our optional buffers
+    // (the debug images, the slice probe, focus culling's); a room's second slice and the textures a focus view needs
+    // are made past it (logged), since one left out loses the focus views for that texture's life. 1: as before.
+    bool vramGuardRooms = false;
+    // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
+    // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
+    // focus image held while their luma disagrees for 3 checks in a row.
+    bool check = false;
+    // The post chain ([experiment] ace_multiview_post_chain, off by default): every post pass made again on slice 1
+    // (stage 1 as it was) and the final pass fed from that chain. Off: only the final pass is made again, its colour
+    // room inputs read from a copy of the stereo-drawn scene colour's slice 1 (resolved when multisampled), taken as the
+    // stereo passes into it end; the passes between are skipped for the focus views.
+    bool postChain = false;
+    // MSAA with the chain off ([experiment] ace_multiview_msaa_focus): 2 (default) the game's own MSAA resolve made
+    // again for the focus views when it is one by structure (dxil::msaa_resolve_shape), else our box resolve; 1 the box
+    // resolve; 0 the focus views off while the game's resolve feeds the final pass (as before).
+    int msaaFocus = 2;
+    // Focus screen masks (a mod's opt-in, SqvfrD3D12MultiViewStart::screenMasks, with the player's [experiment]
+    // focus_screen_masks, on unless 0): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
+    // from depth, dxil::producer_shape) made again per eye into its focus view with its eye-atlas reads in slice 1, and
+    // the focus twins' reads of a mask through its bindless index (dxil screenMasks) pointed at that slice 1 through a
+    // table of ours (a root table appended to every root signature, kFrames x 8 slots at the end of a heap tail, only past
+    // the post stage's share of it).
+    // Needs stages post (the heap tail) and per eye (the producer's draw).
+    bool screenMasks = false;
+    // The GPU profile ([experiment] mv12_gpu_profile=1, off by default; d3d12_gpu_profile.h): timestamps around our work
+    // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
+    bool gpuProfile = false;
+    bool gpuProfileStats = false;
+    bool gpuProfileSplitPhases = false;  // (mv12_gpu_profile_split_phases=1: P4, P5 in the cycle)
+    bool gpuProfileMaskPhase = false;  // (mv12_gpu_profile_mask_phase=1: P6, the focus screen masks off, in the cycle)
+    uint32_t gpuProfileSettleS = 3;    // (mv12_gpu_profile_settle_s: a phase's first seconds not measured)
+    // Batched ExecuteIndirect argument copies ([experiment] ace_multiview_ei_batch, on unless 0): one dispatch of ours
+    // copies the arguments of a run of doubled ExecuteIndirects (the same buffers, nothing written to them between);
+    // off, one dispatch and its barriers before each (as before).
+    bool eiBatch = true;
+    uint32_t gpuProfileStartS = 60, gpuProfilePhaseS = 20, gpuProfileCycles = 2;
+    // Focus culling ([experiment] ace_multiview_focus_cull, 1 unless 0; d3d12_focus_cull_logic.h): 1, the game's
+    // GPU instance culling found by its shader's reflection is run again after each of its dispatches with its
+    // frustums remapped to the focus boxes (a margin wider: ace_multiview_focus_cull_margin_percent, 115), into
+    // buffers of ours (compute only: the draws don't read them yet). ace_multiview_focus_cull_proof: 1 the frustums
+    // left as the game's (our commands must equal the game's byte for byte), 2 a check that ours never hold more
+    // instances; each a sampled readback with its line.
+    uint32_t focusCull = 0, focusCullProof = 0, focusCullMarginPercent = 115;
+    // ace_multiview_focus_cull_trace (a diagnostic, 0 off): one frame, this many frames after the first culling setup,
+    // logged in submission order (each list's barriers, copies, dispatches and first focus draws on the followed
+    // buffers).
+    uint32_t focusCullTrace = 0;
+    // ace_multiview_mask_writers (a diagnostic, off unless 1): a resolved mask slot's texture written by anything but
+    // its producer (a draw into it, a dispatch's UAV, a copy, a resolve or a clear) named once per writer, capped.
+    bool maskWriters = false;
+    // Texture detail per view (a mod's opt-in, SqvfrD3D12MultiViewStart::peripheryMip; [experiment]
+    // ace_multiview_periphery_mip=0 takes it out): every stereo twin's pixel shader adds a per-view mip bias to its
+    // implicit-LOD samples (dxil Options::mipBias; row 6.y the eyes', 6.z the focus views'), and a split list draws its
+    // eyes by the focus-flag twin too (flag 0), so the eyes get the bias in either mode. The bias itself is live
+    // (set_periphery_mip, through the constants): 0 draws as the game.
+    bool peripheryMip = false;
+    // A quarter-width stereo pair widened to its target's halves (a mod's opt-in, SqvfrD3D12MultiViewStart::
+    // widenQuarterStereo; live off with set_rain_switches(false, ...)).
+    bool widenQuarterStereo = false;
+    // Frame generation's inputs (a mod's opt-in, SqvfrD3D12MultiViewStart::framegen): the eyes' vectors, depth and
+    // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
+    // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
+    bool framegen = false;
+};
+
+// xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
+// runtime's, shared by the game's). False with the reason logged (no D3D12, a hook refused).
+bool early(const Options& options);
+// xrCreateSession: the game's device and the queue that presents. Twins are bound and focus passes drawn only after
+// a session started (false: none for the process, logged).
+bool session(ID3D12Device* device, ID3D12CommandQueue* queue);
+// Each frame (xrEndFrame): the focus views' geometry for the frames recorded from now on (a geometry that isn't
+// usable, a box of 0 or a size that isn't finite, is ignored and logged).
+void frame(const Geometry& geometry);
+// The same from the box and the density: the eye size the service started with, the focus size within the room.
+// offAxis: the centres are off each eye's forward axis (the compositor's way), placed with eye_tangents' FOV.
+void frame_from(Geometry geometry, double scale, double scaleY, bool offAxis = false);
+// Each eye's FOV tangents (left, right, up, down) as the core located the game's views (the compositor's FOV): where an
+// off-axis centre sits in the eye's NDC.
+void eye_tangents(const float (&tan)[2][4]);
+// The geometry the image debug_image last answered was drawn with (the focus passes' frame, not the latest).
+bool debug_geometry(Geometry& out);
+// The serial of the image debug_image last answered: the debug copies recorded up to it (changes only with new ones).
+uint64_t debug_serial();
+// The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
+bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state);
+// F1b stage 1's final pass, traced back from the image the game submits to OpenXR: the game's D3D12 swap chain images
+// (xrEnumerateSwapchainImages; swapchain_gone at xrDestroySwapchain) and, each xrEndFrame, its projection views'
+// sub-images (the chain and the rect on it, view 0 then 1). The draw, copy or resolve that writes such an image from
+// the room is the final pass: a draw made again into a texture of ours (the focus image), a copy or resolve read from
+// the room's slice 1.
+struct SubmittedView {
+    const void* chain = nullptr;
+    int32_t x = 0, y = 0, w = 0, h = 0;
+};
+void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t n);
+void swapchain_gone(const void* chain);
+void submitted(const SubmittedView* views, uint32_t n);
+// The focus image's source as shown (FocusFrom: 0 none, 1 a room output (the post chain), 2 the final pass) and the final
+// passes drawn again so far (the tests). A source is shown, or let go, once it has held for the hold (2 s; the tests
+// set it); the debug source is the debug mode's only.
+int post_source();
+uint64_t final_passes();
+void set_source_hold(uint32_t ms);
+// The post chain (Options::postChain) for the lists recorded from now on (the tests), and the scene colour room the
+// final pass is fed from now (null: none chosen yet).
+void set_post_chain(bool on);
+// The tests' control: the final pass's input chosen among its room reads only (the old behaviour) instead of among all
+// its 2D texture reads.
+void final_input_rooms_only(bool on);
+// The tests' control: no display tail (the old behaviour): a display-referred final input fed from the scene copy too.
+void display_tail_off(bool on);
+// Whether a texture is a room texture (has our second slice).
+bool is_room(const void* texture);
+// The tests' control: focus_aa's deferred list without the display tail (its passes drawn once, in the game's list).
+void deferred_tail_off(bool on);
+// The tests' control: no texture of ours for a display tail texture outside the room (the tail refused, as before).
+void tail_ours_off(bool on);
+const void* scene_room();
+// Focus screen masks (Options::screenMasks) for the creations and lists from now on (the tests: root signatures,
+// heaps and pipelines made after it carry its parts), and its tallies so far.
+void set_screen_masks(bool on);
+void set_mask_writers(bool on);  // (the tests: ace_multiview_mask_writers)
+// The heap tail a grown heap asks for (4096 unless set: the tests, as a game's heap near the device's limit leaves).
+void set_tail_wanted(uint32_t n);
+struct ScreenMaskCounts {
+    uint64_t producerDraws = 0, producerRefused = 0, copies = 0, reads = 0, tableWrites = 0;
+    uint64_t resolvedBits = 0;  // the slots resolved in the last frame
+    uint32_t keys = 0;          // indices known (from the twins' reads)
+};
+ScreenMaskCounts screen_mask_counts();
+// The compute mask producers' diagnostic lines logged since the last call, the last 64 (the tests).
+std::vector<std::string> screen_mask_ao_lines();
+// The A/B switches and the census (Options), changed while running (the tests; a mod's live settings).
+void set_switches(bool secondDraw, bool bind, bool census);
+// The bisect switches (Options::rooms, root), for the creations from now on (the tests).
+void set_touch(bool rooms, bool root);
+// F1b's stages and the debug image, for the lists recorded from now on (the tests: a stage's hooks go in at `early`
+// only, when it asks for one).
+void set_stages(uint32_t stages, bool debugImage);
+bool running();  // the hooks are in
+// Our own D3D12 work outside the service (the compositor's textures, frame generation's D3D11On12 device): never a room
+// texture, never hooked work. While one lives on this thread the service passes creations and calls through as asked
+// (counted: framegen_counts' own* fields).
+void own_begin();
+void own_end();
+struct OwnScope {
+    OwnScope() { own_begin(); }
+    ~OwnScope() { own_end(); }
+    OwnScope(const OwnScope&) = delete;
+    OwnScope& operator=(const OwnScope&) = delete;
+};
+// Whether the focus views are complete enough to show (the coverage gate, frame()): false while the stereo passes'
+// draws still wait for twins; debug_image answers nothing then, and the eyes go out without focus views.
+bool focus_ready();
+// F1b stage 3 (kStageDlss): a texture the game hands its upscaler, traced to the room texture whose slice 1 holds its
+// focus views: itself, the room texture it was copied from, the one a pass that made it read, else the only
+// single-sample room texture of its format. `state`: that slice-1 subresource's state (stateFrom 1: as `list`'s
+// barriers left it; 2: as the list closed last that moved it left it, `list` not moving it; 3: as 2, and that state is
+// exact (carried_state_refusal: set by an explicit barrier, its list already submitted on the queue `list` runs on, a
+// texture that doesn't decay); 0: not known, `state` 0). `carriedWhy`: why a stateFrom 2 isn't exact.
+// `rect`, `density`: focus_rects of the frame being recorded.
+struct FocusSource {
+    ID3D12Resource* room = nullptr;
+    UINT subresource = 0;  // slice 1, mip 0
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    int how = 0;  // 1 itself, 2 copied from it, 3 made by a pass that read it, 4 the room texture of its format
+    uint32_t rect[2][4] = {};
+    float density[2] = {};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    int stateFrom = 0;
+    const char* carriedWhy = "";
+};
+bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
+// Focus view `eye` of `source` copied out of slice 1 into `ours` at 0,0 (in `oursState`, put back after), on `list`:
+// 1 copied, 2 copied through a stage of ours (a depth-stencil room texture: D3D12 copies those only whole), 0 refused
+// (logged: slice 1's state not known, a format that doesn't copy).
+int focus_copy(ID3D12GraphicsCommandList* list, const FocusSource& source, int eye, ID3D12Resource* ours,
+               D3D12_RESOURCE_STATES oursState);
+// Our upscaled focus view `eye` (`ours`, focusW x focusH, in `oursState`) into slice 1 of the room texture the game's
+// upscaler output goes to: now when `gameOutput` is a room texture (1); else (2, pending for two frames) read in place
+// of `gameOutput` by the game's next pass that reads it over that eye and is made again on slice 1 (its own work then
+// applies to ours), or, when no such pass does, copied after the game's copy or pass that moves it into a room texture.
+// 0: refused (logged). The core holds `ours` while pending; the caller keeps it alive until `list` has run.
+int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
+                    D3D12_RESOURCE_STATES oursState);
+// The focus view `eye` of the game's temporal-AA inputs anti-aliased by FSR at 1x and handed back (as focus_hand_back:
+// 1 now, 2 pending, 0 not: logged). On `list` the core sets its own heaps, compute root signature and pipeline.
+// kFocusAaModUpscaler (the mod's start flag): the mod's upscaler (set_focus_upscaler) in place of FSR, exact states
+// only: a room state carried from a closed list, or a hand-back that would wait for a later list, is refused.
+enum : int32_t {
+    kFocusAaHdr = 1,
+    kFocusAaDepthInverted = 2,
+    kFocusAaReset = 4,
+    kFocusAaAuto = 8,
+    kFocusAaModUpscaler = 16
+};
+// One focus view for the mod's upscaler, recorded on `list` under the core's own-calls scope and focus_aa's lock: inputs
+// ours in NON_PIXEL_SHADER_RESOURCE (vectors RG16F in focus pixels, the box's move in), output ours in
+// UNORDERED_ACCESS (left so). True: upscaled into `output`; false: FSR does it.
+struct FocusUpscale {
+    ID3D12GraphicsCommandList* list = nullptr;
+    int eye = 0;
+    ID3D12Resource *colour = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
+    uint32_t width = 0, height = 0;
+    float density[2] = {1, 1};  // focus pixels per eye pixel
+    float jitter[2] = {};       // the eye's projection jitter x density (focus pixels)
+    bool reset = false;
+    const void* gameList = nullptr;  // (identity only) the game's list the trigger was seen on (spliced: not `list`)
+    // The core's 1x1 copy of the game's exposure (a shader resource), null when the game gave none or its state
+    // wasn't exact where the copy was recorded (`exposureWanted` then says the game gave one).
+    ID3D12Resource* exposure = nullptr;
+    bool exposureWanted = false;
+};
+using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
+void set_focus_upscaler(FocusUpscaleFn fn, void* context);
+// The state `list`'s own barriers (as recorded so far) left `resource`'s subresource in (an all-subresources barrier's
+// too): false when none of them named it (never a state carried from another list). Needs stage post's tracking.
+bool list_state(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, uint32_t subresource,
+                D3D12_RESOURCE_STATES& out);
+struct FocusAaInputs {
+    ID3D12GraphicsCommandList* list = nullptr;
+    int eye = 0;
+    ID3D12Resource *colour = nullptr, *depth = nullptr, *motion = nullptr, *gameOutput = nullptr;
+    float jitter[2] = {};       // eye render pixels
+    float motionScale[2] = {};  // the game's vectors to eye render pixels (0: 1)
+    int32_t flags = 0;
+    float frameMs = 0, cameraNear = 0, cameraFar = 0, fovY = 0;  // (0: defaults)
+    int32_t gameOutputState = -1;  // the game output's state now when the caller knows it (-1: this list's barriers)
+    bool exactOnly = false;        // exact states only (as the strict flag) for this call: the final-pass site
+    // (focus_aa's deferred list) "ours in, ours out": the inputs are textures of ours laid out as slice 1 (the focus
+    // views at their rects; in `oursState`), the result goes into `oursOut`'s eye rect (also in `oursState`), no room
+    // texture of the game's read or written; `geometrySlot` the constants slot the final pass was drawn with (-1: now).
+    ID3D12Resource* ours[3] = {};
+    ID3D12Resource* oursOut = nullptr;
+    D3D12_RESOURCE_STATES oursState = D3D12_RESOURCE_STATE_COMMON;
+    int geometrySlot = -1;
+    // The game's exposure (1x1) for the mod's upscaler: at the trigger, the game's texture; in focus_aa, the core's
+    // copy of it (`exposureWanted`: the game gave one, null when its state wasn't exact).
+    ID3D12Resource* exposure = nullptr;
+    bool exposureWanted = false;
+    // Frame generation's (at the trigger, focus_aa_arm with Options::framegen): the game's reactive mask for the eye
+    // (null: none), how its bits read (SqvfrFramegenView::reactiveBits), each input's eye base (depth, motion,
+    // reactive; basesGiven false: fg_default_base_x), and the inputs' region size (the upscaler's render size; sizeGiven
+    // false: the eye's).
+    ID3D12Resource* reactive = nullptr;
+    int32_t reactiveBits = 0;
+    uint32_t inputBase[3][2] = {};
+    bool basesGiven = false;
+    uint32_t inputSize[2] = {};
+    bool sizeGiven = false;
+};
+int focus_aa(const FocusAaInputs& in);
+// The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
+// before the game's next draw on that list (never at a barrier, heap, root signature, dispatch or copy: a wrapper's state
+// restore records those inside its call; no draw before the list closes: declined that frame), its result into the room texture `in.gameOutput`
+// when it is one, else into the scene colour's slice 1 (aa_run). 1 armed; 0 not (no automatic focus_aa, done already).
+int focus_aa_arm(const FocusAaInputs& in);
+// Frame generation's inputs (Options::framegen; SqvfrD3D12MultiView::framegen_view and framegen_caps). Views 0-1 the
+// eyes (the game's upscaler inputs, copied at its call), 2-3 the focus views (focus_aa's vectors and depth, copied in
+// its deferred list). Textures ours, resting in NON_PIXEL_SHADER_RESOURCE, in a ring of 3 per view; `fresh` only for
+// the copy of the frame the focus image handed to the compositor was drawn in, once. `jitter` the content's shift in
+// the view's texels; depth = depthTerms[0] + depthTerms[1] / distance (both 0 and `depth` null: not known).
+struct FramegenView {
+    ID3D12Resource *motion = nullptr, *depth = nullptr, *reactive = nullptr;
+    uint32_t width = 0, height = 0;
+    double depthTerms[2] = {};
+    float jitter[2] = {};
+    bool fresh = false;
+    int32_t reactiveBits = 0;
+    int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+};
+bool framegen_view(int view, FramegenView& out);
+struct FramegenCaps {
+    bool vectors = false, depth = false, focusVectors = false;
+};
+FramegenCaps framegen_caps();
+bool framegen_on();  // the mod asked for it and the service runs
+// (the tests) the provider on or off for the lists recorded from now on, and what it did so far.
+void set_framegen_for_tests(bool on);
+struct FramegenCounts {
+    uint64_t eyeCopies = 0, focusCopies = 0, refusedState = 0, refusedOther = 0, handed[4] = {}, fresh[4] = {};
+    uint64_t ownScopes = 0, ownExecutes = 0, ownRoots = 0, ownLists = 0, ownHeaps = 0;
+};
+FramegenCounts framegen_counts();
+// (the tests) the frame the focus image handed last was drawn in (+1, as the service counts), 0: none.
+uint64_t framegen_image_frame();
+// (the tests) view `view`'s newest ring entry as copied (depth too, whatever the depth terms), fresh or not.
+bool framegen_entry_for_tests(int view, FramegenView& out);
+// (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
+void set_focus_aa_for_tests(bool on, int32_t flags);
+void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);
+// (the tests) focus AA work queued on `list` as a trigger there would (its eye, input rooms, hand-back target).
+bool queue_focus_job_for_tests(ID3D12GraphicsCommandList* list, int eye, ID3D12Resource* colour, ID3D12Resource* depth,
+                               ID3D12Resource* motion, ID3D12Resource* target);
+// (the tests) focus views done by the deferred list so far, and dropped.
+void deferred_views(uint64_t& done, uint64_t& dropped);
+// (the tests) the submitting thread's time in focus_aa's book and deferred lists so far, ms.
+double deferred_cpu_ms(double* book = nullptr);
+// (the tests) compute pipelines checked for a camera-motion packing pass so far, and found.
+void camera_motion_counts(uint32_t& checked, uint32_t& found);  // (book: of it, the book and checks)
+// (the tests) `resource` also held by the capture `list` has not submitted yet (as a texture its final pass reads).
+bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* resource);
+// (the tests) debug_image calls that found this frame's deferred list, and those that waited for it on another queue.
+void deferred_image_counts(uint64_t& matched, uint64_t& waits);
+int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
+                 D3D12_RESOURCE_STATES oursState, int32_t known);
+// Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
+void post_any_adapter(bool any);
+bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
+// Safe validation (Options::validate): our calls checked and refused so far; set_validate for the tests.
+void validate_counts(uint64_t& checked, uint64_t& refusedCalls);
+void set_validate(bool on);
+// The check (Options::check): on for the tests; its last verdict (the box edge's mean luma, focus and eye; held).
+void set_check(bool on);
+bool check_last(double& focus, double& eye, double& ratio, bool& held);
+// The checks read back so far and the focus image source (FocusFrom) the last one read (the tests).
+uint32_t check_count(int& lastSource);
+// The slice probes read so far and the last one's counts (words of slice 0 our dispatch changed, of slice 1 that differ
+// from slice 0); probe_now: the next doubled dispatch probed (the tests).
+void probe_last(uint32_t& done, uint32_t& slice0Changed, uint32_t& slice1Differs);
+void probe_now();
+// The tail of ours a grown shader-visible heap has (its GetDesc answers the game's size), 0: not grown (the tests).
+uint32_t heap_tail(ID3D12DescriptorHeap* heap);
+// The memory guard's figures in place of the adapter's (the tests; budget 0: the adapter's again), and its share.
+void vram_test(uint64_t usage, uint64_t budget);
+void set_vram_guard(uint32_t percent);
+void vram_restore_ms(double ms);  // (the tests: the guard's restore after that long under its lower mark; 0: 10 s)
+void vram_guard_reset();          // (the tests: the guard as at the start, nothing shed, no shed history)
+uint64_t vram_refused();  // things of ours the guard left out so far
+// (the tests) ace_multiview_vram_guard_rooms: true, the guard leaves rooms and the focus views' textures out as before
+void set_vram_guard_rooms(bool asBefore);
+uint64_t vram_past();  // the focus views' own made past the guard so far
+bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
+// (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
+// draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
+void slice1_booked(const void* room, bool& drawn, bool& firstTarget);
+
+// The room census's busiest pipeline so far this second (the tests): draws into room targets outside a stereo pass.
+struct RoomCensusRow {
+    uint64_t draws = 0;
+    uint32_t viewports = 0, colourTargets = 0;
+};
+bool room_census_first(RoomCensusRow& out);
+// A pipeline's table census row this second, and the copy census's rows (the tests).
+struct PassCensusRow {
+    uint64_t draws = 0, dispatches = 0;
+    uint32_t roomSrv = 0, roomUav = 0, otherUav = 0;
+};
+bool pass_census_of(ID3D12PipelineState* pso, PassCensusRow& out);
+size_t copy_census_rows();
+// The census's sample frame made the current one (the tests), with this budget; forget: scan every pair again.
+void census_sample_now(double budgetMs, bool forget);
+struct CensusCost {
+    double ms = 0;
+    uint32_t scanned = 0, skipped = 0, repeats = 0;
+    bool spent = false;
+};
+CensusCost census_cost();                                 // the current sample frame's
+void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
+void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
+bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
+// All or none (instance doubling): the clean frames before doubling turns on (30 by default; the tests), whether the
+// lists reset from now on double, and what kept it off.
+void doubling_frames(uint32_t n);
+bool doubling_on();
+struct DoublingCounts {
+    uint64_t blockers = 0, mixed = 0, twinWaits = 0, stereoDraws = 0, doubled = 0;
+    int64_t pending = 0;
+    bool sessionOff = false;
+};
+DoublingCounts doubling_counts();
+// The argument copy's work so far (the tests): ExecuteIndirects doubled, batches, dispatches and barriers of ours.
+struct EiCounts {
+    uint64_t doubled = 0, batches = 0, dispatches = 0, barriers = 0;
+};
+EiCounts ei_counts();
+// Batched argument copies (Options::eiBatch) for the ExecuteIndirects recorded from now on; cuts false (the tests'
+// control): a run never ends at a write to its buffers.
+void set_ei_batch(bool on, bool cuts = true);
+// Focus culling (Options::focusCull) for the lists recorded from now on, and the tests' controls: the n-th mirrored
+// barrier (counted from this call, 0 the first; -1 none) left out, the template copies into the commands buffers not
+// mirrored, only the first `constants` of the game's constants given to ours (the rest 0; 0: all), a margin of ours,
+// a readback at every finalize.
+struct FocusCullTest {
+    int skipBarrier = -1;
+    bool skipCommandCopies = false;
+    uint32_t constants = 0;
+    float margin = 0;  // 0: the option's
+    bool sampleEach = false;
+    bool noFocusDraw = false;  // (a split draw's focus call left out)
+    uint32_t idleFrames = 0;   // frames a setup may go unused before it's let go (0: 300)
+    uint64_t mostBytes = 0;    // ours in all at most (0: 1 GB)
+    bool skipCulling = false;  // (control) the cullings not made again: their finalizes not whole
+    bool recordedOnly = false;  // (control) ours read once a whole finalize is recorded, not yet submitted
+    bool allUavs = false;  // (control) every UAV of another pipeline taken as a possible buffer write (no reflection)
+    bool deferReflection = false;     // compute pipelines made from now on: their reflection left pending (no worker)
+    bool noInlineReflection = false;  // (control) a pending reflection not read at the dispatch: a possible write
+    bool ringSlots = false;           // (control) our views in heap-tail ring slots each dispatch, no fixed slots
+    bool noGeometryFallback = false;  // (control) a dual culling with no focus geometry skipped (not whole)
+    uint32_t traceIn = 0;             // the trace (ace_multiview_focus_cull_trace) armed for that many frames on
+    bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
+    bool masksBlock = false;  // (control) a split draw with no mask slot of ours to read a blocker, no focus views
+    uint32_t guardPoison = 0;  // written into our first culled command's instanceCount before the guard checks it
+    bool noGuard = false;      // (control) the guard on our culled commands checks nothing (no bound)
+};
+void set_focus_cull(uint32_t mode, uint32_t proof, const FocusCullTest& test = {});
+// Records that name a resource by address without holding it (screen masks' read values, upscaler input traces) are
+// dropped when it is released or another is made at its address; false keeps them (the tests' control). The count:
+// addresses dropped from the mask values so far. The mask_test_* calls name a texture as a read value would (null:
+// that test value cleared) and ask whether any read value names it (pending drops applied first).
+void set_records_forget(bool on);
+uint64_t mask_records_forgotten();
+void mask_test_name(ID3D12Resource* r);
+bool mask_test_named(ID3D12Resource* r);
+// Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
+// frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
+// made and the lists recorded from now on (the tests).
+void set_periphery_mip(float eyeLevels);
+// The rain switches ([experiment] ace_multiview_flags_width and ace_multiview_oit_composite, live, 1 by default): a
+// quarter-width stereo pair widened (with Options::widenQuarterStereo), and the scene colour's composite (a full-screen
+// draw into the stereo-drawn scene colour, reading rooms drawn this frame or last) made again on slice 1 with the chain
+// off. 0 restores the behaviour before them. Each change logged.
+void set_rain_switches(bool flagsWidth, bool oitComposite);
+// [experiment] ace_multiview_flags_eyes_game (live, 1 by default): a widened flags pass's stereo draws drawn for the
+// eyes by the game's own pipeline (as without multi-view) and for the focus views by the pipeline's focus-flag twin
+// (made for every stereo pipeline while on); 0: drawn by the doubled twin as before. Logged on a change.
+void set_flags_eyes_game(bool on);
+// The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
+// pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
+// default) or left as the game made them (the control).
+void set_flags_test_all(bool on);
+void set_flags_rect_clear(bool whole);
+// Widened flags passes' stereo draws split (the eyes by the game's pipeline, the focus views by its flag twin) and the
+// game's rect clears of a widened flags target cleared whole, so far (not ABI counters: internal).
+struct FlagsCounts {
+    uint64_t splitDraws = 0, rectClears = 0;
+    uint64_t plainWidened = 0;  // quarter-width pairs widened into a target that isn't a room
+};
+// The tests: Options::widenQuarterStereo set or cleared after early (the tests' session has no mod start flags).
+void set_quarter_widen_test(bool on);
+FlagsCounts flags_counts();
+// The spray ghost (dev keys, live, off by default; recon: ace/multiview-spray-ghost). [experiment]
+// ace_multiview_ghost_probe: each flags room's clears named once a second, and every 60 frames a pair of frames
+// copied on the GPU (exact states only, never in a render pass) and compared on a thread of its own ("d3d12
+// multiview: ghost probe: ..." lines). ace_multiview_ghost_bisect: from the first flags pass, one switch changed at a
+// time, 20 s a phase (ghost_probe_logic.h ghost::Phase; "d3d12 multiview: ghost bisect: ..." lines). The candidate
+// fixes: ace_multiview_flags_whole_clear (a widened flags pass's rooms cleared whole at its first draw each frame; a
+// DSV or UAV rect clear of a flags room made whole) and ace_multiview_flags_two_viewports (a widened flags pass keeps
+// the game's two viewports, the four only around its focus draws).
+void set_ghost_probe(bool on);
+void set_ghost_bisect(bool on);
+void set_flags_fixes(bool wholeClear, bool twoViewports);
+void set_ghost_phase_test(int phase);  // (the tests: the bisect's phase forced, -1 none)
+void set_four_around_test(bool off);   // (the tests' control: a two-viewport flags pass's focus draws get no four)
+struct GhostCounts {
+    uint64_t wholeClears = 0, dsvWhole = 0, uavWhole = 0, twoVpPasses = 0, probes = 0, shots = 0;
+    uint64_t slice0Ours = 0,
+             slice0Game = 0;  // the probe's audit: our writes to slice 0 of a room; the game's we issued
+};
+GhostCounts ghost_counts();
+// (the tests: a write of ours into subresource `sub` of `room` noted by the probe's audit, as a slice copy's would be)
+void ghost_audit_test(ID3D12Resource* room, uint32_t sub);
+void set_periphery_mip_twins(bool on);
+struct PeripheryMipCounts {
+    bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)
+    float levels = 0;       // the eyes' bias now
+    uint64_t twins = 0;     // twin pixel shaders made with the bias (rewritten or from the cache)
+    uint64_t samples = 0;   // samples biased in the rewritten ones
+    uint64_t without = 0;   // twins whose pixel shader refused the bias (made without it: the log says why)
+    uint64_t eyeDraws = 0;  // split draws whose eyes the focus-flag twin drew
+};
+PeripheryMipCounts periphery_mip_counts();
+// What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
+struct FocusCullCounts {
+    uint64_t cullPipes = 0, finalizePipes = 0, dispatches = 0, dual = 0, finalizes = 0, barriers = 0, copies = 0,
+             skipped = 0, samples = 0, proofPass = 0, proofCheck = 0;
+    bool off = false;
+    uint32_t commands = 0, equal = 0, greater = 0, culled = 0;
+    uint64_t gameInstances = 0, ourInstances = 0;
+    std::vector<uint32_t> gameCounts, ourCounts;  // each command's instanceCount, the last sample's
+    uint64_t splitDraws = 0, splitIndirect = 0, splitCulled = 0, splitBlocked = 0, flagTwins = 0;
+    uint64_t dropped = 0, refollows = 0, setups = 0, setupsRefused = 0, setupsLetGo = 0,
+             notCulled = 0;  // copies not made into ours (they didn't fit), followed buffers replaced
+    // split focus ExecuteIndirects drawn from the game's, by why (CullLeft)
+    uint64_t left[12] = {};
+    uint64_t orderViolations = 0, suspendedNow = 0;  // (setups suspended now)
+    uint64_t uavsKnown = 0;                          // compute pipelines whose UAV bindings were read
+    uint64_t reflectedInline = 0, fixedViews = 0, ringViews = 0, eyesFrustums = 0, geometryMismatches = 0;
+    uint64_t splitEyeMasks = 0;  // split draws whose focus views read the eye masks (no mask slot of ours to read)
+    uint64_t oursBytes = 0;      // our buffers now
+    uint64_t vramCull = 0;       // ... as the memory guard counts them (made through it)
+    bool shed = false;           // the memory guard let them go (culling off until it restores)
+    // The guard on our culled commands: finalizes of ours it checked, the times it found an instanceCount past the
+    // visible instances' capacity (read back with the samples), setups refused for it; focus ExecuteIndirects whose
+    // arguments didn't fit our commands (drawn from the game's).
+    uint64_t guardRuns = 0, guardTrips = 0, guardRefused = 0, argsRefused = 0;
+};
+// Why a split focus ExecuteIndirect was drawn from the game's commands (FocusCullCounts::left): ours missing (or the
+// list's events full), no finalize of ours recorded, our last recorded not whole, no vertex buffer at the instances,
+// the setup not culled, suspended, no finalize of ours submitted yet, the last submitted not whole, not a culling's
+// commands, focus culling off, the focus call not made (no focus constants, or the tests' control).
+enum CullLeft : int {
+    kLeftMissing,
+    kLeftNoFinalize,
+    kLeftIncomplete,
+    kLeftNoVb,
+    kLeftNotCulled,
+    kLeftSuspended,
+    kLeftNotSubmitted,
+    kLeftSubmittedNotWhole,
+    kLeftNotCulling,
+    kLeftOff,
+    kLeftNoFocusCall,
+    kLefts
+};
+FocusCullCounts focus_cull_counts(bool readNow = false);
+// Off for the rest of the process, `why` logged (a fail-safe: from here on every list records as the game asks; the room
+// slices stay, the game's views addressing slice 0).
+void fail_safe(const char* why);
+
+enum Count : uint32_t {
+    kRootsAppended,
+    kRootsRefused,
+    kRoomTextures,
+    kTwinsMade,
+    kTwinsRefused,
+    kTwinsFromCache,
+    kStereoPasses,
+    kDoubledDraws,
+    kDoubledIndirect,
+    kPerEyeDraws,
+    kStereoDrawsNoTwin,
+    kCopiesNarrowed,
+    kSliceClears,
+    kViewSlotsFull,     // a game view of a room texture left single: our view slots full
+    kFailSafe,          // 1 once the service failed safe
+    kBarriersMirrored,  // a game barrier on a subresource of slice 0 mirrored to slice 1's
+    kTwinsDropped,      // twins let go with the game's pipeline (released, or made again at its address)
+    kRoomsDropped,      // room textures the game released
+    kTwinBinds,         // a twin bound in place of the game's pipeline at a draw
+    // Draws in a stereo pass not drawn into the focus views, by why:
+    kNoTwinNotStereoVs,  // its vertex shader isn't a stereo one (one instance into viewport 0: ACE's tyres are)
+    kNoTwinRootRefused,  // a stereo vertex shader, its root signature without our parameter (the 64-DWORD budget)
+    kNoTwinNeverSeen,    // a pipeline made before our hooks or some way they don't see
+    kNoTwinPending,      // its twin not made yet (the worker)
+    kNoTwinRefused,      // its twin refused (the log names why)
+    // The game's pipeline library (its PSO cache): loads that found the pipeline, loads that didn't (the game then
+    // compiles it: a desc that differs from the stored one, e.g. its root signature with our parameter), pipelines made.
+    kLibraryHits,
+    kLibraryMisses,
+    kPipelinesMade,
+    kDebugPassesEnded,  // a twinned pass into the debug source ended (its slice 1 copied)
+    kCachedGiven,       // the game made a pipeline with its cached blob (D3D12_CACHED_PIPELINE_STATE)
+    kCachedRefused,     // ... and D3D12 refused it (a blob made for another desc: the game then compiles it)
+    kFramesHeld,        // frames whose focus views were held back (coverage gate: draws still waiting for twins)
+    kSliceCopies,       // region copies between two room textures made for slice 1 too
+    // F1b stage 1 (post): full-screen draws and dispatches made again on slice 1; passes into room textures kept
+    // single (the log names why); veils resampled; passes left single for want of heap-tail slots; final-output copies.
+    kPostDraws,
+    kPostDispatches,
+    kPostSingle,
+    kVeilsResampled,
+    kPostRingFull,
+    kFinalCopies,
+    // F1b stage 2 (per eye): per-eye draws made again into their eye's focus view; those waiting for their per-eye
+    // twin (or refused one: the log names why); per-eye twins made.
+    kPerEyeDoubled,
+    kPerEyeWaiting,
+    kPerEyeTwins,
+    kSliceResolves,  // F1b (post): resolves between two room textures made for slice 1 too
+    // F1b stage 3: upscaler inputs traced to their room texture (focus_source), and focus outputs handed back into slice
+    // 1 (now or after the pass that moves the game's output into a room texture), or dropped (logged).
+    kFocusSources,
+    kHandBacks,
+    kHandBacksDropped,
+    kPerEyeUavKept,    // F1b stage 2: per-eye draws kept eye only, their shaders (or root signature) writing a UAV
+    kVeilsMade,        // F1b stage 1: veil textures of ours made (again when the game's veil changed size or format)
+    kVeilsRetired,     // ... retired (the game's veil released or changed)
+    kHandsRead,        // F1b stage 3: hand-backs read in place of the game's output by the pass made again on slice 1
+    kSliceProbes,      // F1b stage 1: slice probes read (slice 0 unchanged by our doubled dispatch, slice 1 its own)
+    kSliceProbeFails,  // ... that found slice 0 changed (stage 1 then off for the session)
+    kPostHeld,         // frames whose focus image was held: last frame's post wasn't whole (the log names why)
+    kFocusCopies,      // F1b stage 3: focus views copied out of slice 1 for the mod's upscaler (focus_copy)
+    kFocusAa,          // focus views anti-aliased by FSR and handed back (focus_aa)
+    kFocusAaResets,    // ... their histories reset (a first frame, a size or density change, a box jump, the game's)
+    kCounts
+};
+uint64_t count(Count which);
+
+// Our hooks' time on the game's threads until the first frame (logged there), by kind. Pipelines, root signatures and
+// resources: ours apart from D3D12's (the call passed on); views and command lists: ours with D3D12's own (at most).
+enum HookKind : uint32_t { kHookPipelines, kHookRoots, kHookResources, kHookViews, kHookLists, kHookKinds };
+struct HookTime {
+    uint64_t calls = 0, threads = 0;
+    double oursMs = 0, d3d12Ms = 0, slowestMs = 0;
+};
+HookTime hook_time(HookKind kind);
+void hook_timing(bool always);  // timed after the first frame too (the tests)
+
+// ---- the pieces, for the tests ----
+
+// The root signature `blob` with one root CBV appended (b`reg` space`space`, visibility all). False with `why`: not
+// readable, over 64 DWORDs with it, or the space already used.
+bool append_root_cbv(const void* blob, size_t size, uint32_t reg, uint32_t space, std::vector<uint8_t>& out,
+                     uint32_t& index, std::string& why);
+// The same, and when `maskSpace` (focus screen masks) a descriptor table after it: 8 SRVs at t0 space `maskSpace`, pixel
+// stage, volatile; `maskIndex` its parameter, UINT32_MAX when it didn't fit (the space used, or the budget: logged by
+// the caller, that root signature's twins then read no masks).
+bool append_root_params(const void* blob, size_t size, uint32_t reg, uint32_t space, uint32_t maskSpace,
+                        std::vector<uint8_t>& out, uint32_t& index, uint32_t& maskIndex, std::string& why);
+
+// The twin's two shaders (dxil_rewrite), from the disk cache when there.
+struct TwinShaders {
+    std::vector<uint8_t> vs, ps;  // ps empty: the game's PS stays (none, or one that doesn't read SV_Position)
+    bool fromCache = false;
+    std::string why;  // refused: the reason
+    // Focus screen masks: the reads rewritten, a producer's reads mapped (its SRV bindings, space << 16 | register)
+    std::vector<dxil::MaskRead> maskReads;
+    bool producer = false;
+    std::vector<uint32_t> producerMapped, producerUnmapped;
+    std::string producerWhy;  // a producer found but not mapped: why (its per-eye twin stays a plain one)
+    // Texture detail per view (mipBias): its pixel shader carries the bias (false: refused, `biasWhy` says why, and
+    // the twin made without it), and the samples it biased (0 from the cache).
+    bool biased = false;
+    int biasedSamples = 0;
+    std::string biasWhy;
+};
+// perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
+// screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
+// they did in its mask fields (also from the cache: a sidecar file beside the shaders).
+TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
+                         const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false,
+                         bool focusFlag = false, bool mipBias = false);
+// The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
+// to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
+inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
+// mipBias: the pixel shader's per-view mip bias (its own files; without it the names stay as they were).
+std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
+                           uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
+                           bool screenMasks = false, bool focusFlag = false, bool mipBias = false);
+bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs);  // reads SV_InstanceID, writes SV_ViewportArrayIndex
+
+}  // namespace simqvfr::mv12

@@ -225,6 +225,31 @@ struct Game {
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
     bool glow = false;  // issue 126: the final with PsFinalGlow
+    // 0.9.26: Varjo's runtime (the submitted images black once released) and a game that writes its final again after
+    // OpenComposite's copy (a clear the hooks see).
+    bool varjo = false, rewrite = false;
+    ComPtr<ID3D11Texture2D> released, submitted[2];
+    ComPtr<ID3D11RenderTargetView> releasedRtv;
+    // The runtime takes the released images: what was submitted kept for the checks, then each image black (the
+    // caller holds a hook bypass: none of this is the game's).
+    void release_to_runtime() {
+        ID3D11DeviceContext* c = g->c;
+        if (!released) {
+            const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (!g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, released) ||
+                !g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, submitted[0]) ||
+                !g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, submitted[1]) ||
+                FAILED(g->d->CreateRenderTargetView(released.Get(), nullptr, &releasedRtv)))
+                return;
+            const float zero[4] = {0, 0, 0, 0};
+            c->ClearRenderTargetView(releasedRtv.Get(), zero);
+        }
+        for (int v = 0; v < 2; ++v) {
+            ID3D11Texture2D* s = swap[v][(frames - 1) % 3].Get();
+            c->CopyResource(submitted[v].Get(), s);
+            c->CopyResource(s, released.Get());
+        }
+    }
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -293,6 +318,10 @@ struct Game {
             c->OMSetRenderTargets(0, nullptr, nullptr);
             // OpenComposite's submit: the eye's final into its view's swapchain image.
             c->CopyResource(swap[viewOf[eye]][image()].Get(), finalTex[eye].Get());
+        }
+        if (rewrite) {  // (after both copies: the finals no longer what was submitted)
+            const float magenta[4] = {1, 0, 1, 1};
+            for (int eye = 0; eye < 2; ++eye) c->ClearRenderTargetView(finalRtv[eye].Get(), magenta);
         }
         ++frames;
     }
@@ -486,6 +515,7 @@ int SIM_QVFR_TEST_MAIN() {
             gm.frame();
             a->frame_end();
             host.d3d11_hooks_bypass(1);  // (the layer composes inside one)
+            if (gm.varjo) gm.release_to_runtime();
             simqvfr::Views4Frame r{};
             const bool rec = a->qvfr_take_frame(r);
             ID3D11Texture2D* const eyes[2] = {gm.swap[0][(gm.frames - 1) % 3].Get(), gm.swap[1][(gm.frames - 1) % 3].Get()};
@@ -732,6 +762,94 @@ int SIM_QVFR_TEST_MAIN() {
                 differ += s0[static_cast<size_t>(y) * W * 4 + x] != atlasPx[static_cast<size_t>(y) * aw * 4 + x];
         std::snprintf(what, sizeof(what), "the atlas's eye 0 is the submitted image: %zu bytes differ", differ);
         check(!s0.empty() && differ == 0, what);
+    }
+    // 0.9.26, the eyes' source: the atlas reads each eye from the game's own final through OpenComposite's copy, so a
+    // runtime that blackens the released swapchain images (Varjo's) doesn't blacken the headset.
+    {
+        const std::string firstRun = log_text().substr(logStart);
+        check(firstRun.find("W2: the atlas copied from the game's own eye images (not the released swapchain images): "
+                            "direct") != std::string::npos &&
+                  firstRun.find("OpenComposite's copy: CopyResource of the game's 400x320") != std::string::npos,
+              "the log: the atlas read the game's own eye images directly, through OpenComposite's CopyResource");
+        // View 0's cell in the atlas against a texture's bytes (the eye's W x H).
+        const auto eye0_differ = [&](ID3D11Texture2D* atlasTex, ID3D11Texture2D* ref, size_t& nonBlack) {
+            UINT w0 = 0, h0 = 0, rw = 0, rh = 0;
+            const std::vector<uint8_t> px = gpu.read(atlasTex, 4, w0, h0), r = gpu.read(ref, 4, rw, rh);
+            size_t differ = px.empty() || r.empty() ? SIZE_MAX : 0;
+            nonBlack = 0;
+            for (UINT y = 0; y < H && differ != SIZE_MAX; ++y)
+                for (UINT x = 0; x < W * 4; ++x) {
+                    const uint8_t a8 = px[static_cast<size_t>(y) * w0 * 4 + x];
+                    differ += a8 != r[static_cast<size_t>(y) * rw * 4 + x];
+                    nonBlack += (x % 4) != 3 && a8 != 0;
+                }
+            return differ;
+        };
+        // variant: 0 the shipped read (direct), 1 ac_w2_eye_source=1 (the old read: the control), 2 =2 (the held copy),
+        // 3 the shipped read with the finals cleared after OpenComposite's copy (held from the next frame).
+        const auto varjo_run = [&](int variant, size_t& differ, size_t& nonBlack, std::string& lines) {
+            if (variant == 1 || variant == 2)
+                WritePrivateProfileStringW(L"mod_ac", L"ac_w2_eye_source", variant == 1 ? L"1" : L"2", ini.c_str());
+            const size_t at = log_text().size();
+            a->d3d11_session(device.Get());
+            a->views_offered(W, H);
+            Game gv;
+            gv.g = &gpu;
+            gv.W = W;
+            gv.H = H;
+            gv.varjo = true;
+            gv.rewrite = variant == 3;
+            check(gv.make(), "the eyes' source: a fresh game");
+            composed = 0;
+            run(gv, 30);
+            differ = SIZE_MAX;
+            nonBlack = 0;
+            if (composed >= 25 && atlas && gv.submitted[0])
+                differ = eye0_differ(atlas, gv.submitted[0].Get(), nonBlack);
+            a->session_destroyed();
+            WritePrivateProfileStringW(L"mod_ac", L"ac_w2_eye_source", nullptr, ini.c_str());
+            lines = log_text().substr(at);
+        };
+        size_t differ = 0, nonBlack = 0;
+        std::string lines;
+        varjo_run(0, differ, nonBlack, lines);
+        const bool directOk =
+            differ == 0 && nonBlack > 0 &&
+            lines.find("the game's own eye images (not the released swapchain images): direct") != std::string::npos &&
+            lines.find("W2: the atlas copied from the swapchain images") == std::string::npos;
+        std::snprintf(what, sizeof(what),
+                      "ac_w2 gate varjo-black: source=direct eye0_bytes_differ=%zu eye0_nonblack=%zu -> %s", differ,
+                      nonBlack, directOk ? "PASS" : "CHECK (the atlas's eye isn't what the game submitted)");
+        std::printf("%s\n", what);
+        check(directOk, what);
+        varjo_run(1, differ, nonBlack, lines);
+        const bool controlBlack = nonBlack == 0 && lines.find(
+                                                       "W2: the atlas copied from the swapchain images "
+                                                       "(ac_w2_eye_source 1") != std::string::npos;
+        std::snprintf(what, sizeof(what), "ac_w2 gate varjo-black control: ac_w2_eye_source=1 eye0_nonblack=%zu -> %s",
+                      nonBlack,
+                      controlBlack ? "FAIL as it must (the released images read back black)"
+                                   : "PASS (wrong: the control should be black)");
+        std::printf("%s\n", what);
+        check(controlBlack, what);
+        varjo_run(2, differ, nonBlack, lines);
+        const bool heldOk =
+            differ == 0 && nonBlack > 0 &&
+            lines.find("not the released swapchain images): held copy (ac_w2_eye_source 2") != std::string::npos;
+        std::snprintf(what, sizeof(what), "ac_w2 gate varjo-black held: eye0_bytes_differ=%zu eye0_nonblack=%zu -> %s",
+                      differ, nonBlack, heldOk ? "PASS" : "CHECK (the held copy isn't what the game submitted)");
+        std::printf("%s\n", what);
+        check(heldOk, what);
+        varjo_run(3, differ, nonBlack, lines);
+        const bool rewriteOk = differ == 0 && nonBlack > 0 &&
+                               lines.find("image was written after OpenComposite copied it") != std::string::npos &&
+                               lines.find("held copy (the game's eye image was written after") != std::string::npos;
+        std::snprintf(what, sizeof(what),
+                      "ac_w2 gate varjo-black rewrite: the finals cleared after the copy, eye0_bytes_differ=%zu "
+                      "eye0_nonblack=%zu -> %s",
+                      differ, nonBlack, rewriteOk ? "PASS" : "CHECK (the atlas read the rewritten final)");
+        std::printf("%s\n", what);
+        check(rewriteOk, what);
     }
     // ac_w2_residual=0: the curve alone: the vignette's slope over the focus box isn't carried: a larger error.
     {

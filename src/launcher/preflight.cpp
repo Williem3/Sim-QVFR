@@ -320,7 +320,12 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         const OpenVrDll f = in.openvr.found;
         const std::wstring file = fs::path(in.openvr.path).filename().wstring();
         const std::wstring what = in.openvr.modProvides ? std::wstring(tr(L"the mod’s own openvr_api.dll")) : L"OpenComposite";
-        if (openvr_dll_ready(f, in.openvr.modProvides)) {
+        if (f == OpenVrDll::Accepted) {  // the mod's "accept": its standalone release's proxy, say; never replaced
+            add("openvr", CheckTone::Ok, trf(L"{file} is one the mod accepts", {{L"file", file}}),
+                trf(L"{game}’s {file} isn’t the mod’s own, but the mod names it as one that works with it, so Sim-QVFR "
+                    L"leaves it as it is.",
+                    {{L"game", shortName}, {L"file", file}}));
+        } else if (openvr_dll_ready(f, in.openvr.modProvides)) {
             add("openvr", CheckTone::Ok,
                 in.openvr.modProvides ? tr(L"The mod’s openvr_api.dll is in place") : tr(L"OpenComposite installed"),
                 trf(L"{game} reaches your headset’s OpenXR runtime through it.", {{L"game", shortName}}));

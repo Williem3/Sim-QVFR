@@ -220,6 +220,9 @@ int main() {
         {"2026-12-06 compare (to compare_regions)", SQVFR_END_OF(compare_regions)},
         {"2026-12-06 compare back (to save_region)", SQVFR_END_OF(save_region)},
         {"2026-12-06 widening, 2.0.4 (to texture_widened)", SQVFR_END_OF(texture_widened)},
+        {"2026-12-12 focus mask mesh (to focus_mask_mesh)", SQVFR_END_OF(focus_mask_mesh)},
+        {"2026-12-12 vectors (to vectors_make)", SQVFR_END_OF(vectors_make)},
+        {"2026-12-16 upscaler (to upscale_stop)", SQVFR_END_OF(upscale_stop)},
     };
     for (const Cut& c : taken) {
         lines.clear();

@@ -73,7 +73,8 @@ struct StrongHover {
 bool strong_hover(const Rect& r, float radius, bool danger, Color& bg, Color& fg);
 // A link's colour: the accent, brighter when hovered in a StrongHover.
 Color link_colour(bool over);
-float badge_width(const std::wstring& text);
+// A badge's drawn width; `tone` 3 (neutral) has no glyph, so it is narrower.
+float badge_width(const std::wstring& text, int tone = 0);
 float button_width(const std::wstring& label, const t::TypeStyle& style = kButtonLabel);
 // `option`: which of several buttons with one id this is (a hotkey's); its hit carries it, and its focus ring shows
 // only when it is the focused one.
@@ -98,6 +99,6 @@ float badge(float x, float y, int tone, const std::wstring& text, float maxWidth
 // A chip for a status sentence: as badge() where it fits `maxWidth`, else its words on more lines (the glyph level with the
 // first), never cut. Returns its height; badge_height() measures it.
 float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth);
-float badge_height(const std::wstring& text, float maxWidth);
+float badge_height(const std::wstring& text, float maxWidth, int tone = 0);
 
 }  // namespace simqvfr::launcher::ui::win

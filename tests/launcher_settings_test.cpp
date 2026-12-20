@@ -2,6 +2,7 @@
 // reloads, the mode switch, other keys left alone, the runtime report, the kit's readouts, the live settings, and
 // every setting the launcher shows surviving a load and save (the UI overhaul's round trip).
 #include "launcher_test_kit.h"
+#include "ini.h"
 #include "launcher/feature_rows.h"
 #include "quad/settings_menu.h"
 
@@ -114,6 +115,7 @@ void settings_round_trip_checks() {
     s.hiddenGames = L"xplane";
     s.shownGames = L"lmu";
     s.gameColors[L"ace"] = 0x123456;
+    s.aceFourViews = false;                    // (ACE's render path: the classic replay)
     for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's switches, each on (an A/B at its own frames)
         s.dev[i] = std::wstring(kDevSwitches[i].key) == L"lmu_car_vectors_ab" ? 300 : kDevSwitches[i].on;
     const std::wstring a = (dir / L"a.ini").wstring(), b = (dir / L"b.ini").wstring();
@@ -279,6 +281,32 @@ int SIM_QVFR_TEST_MAIN() {
             save_settings(ini, d);
             const Settings off = load_settings(ini);
             check(!off.cpuProfile && !off.baselineNext, "settings: and both turn off again");
+        }
+        {
+            // ACE's render path ([experiment] ace_multiview): the four views by default with the key left out (ACE's
+            // mod decides), 0 for the classic replay, an older ini's 0 kept, the default again taking the key out; one
+            // value for every game (not in a game's copy).
+            WritePrivateProfileStringW(L"experiment", L"ace_multiview", nullptr, ini.c_str());
+            Settings r = load_settings(ini);
+            const bool byDefault = r.aceFourViews && Settings{}.aceFourViews;
+            save_settings(ini, r);
+            const bool leftOut = simqvfr::ini_get(ini.c_str(), L"experiment", L"ace_multiview", simqvfr::kIniAbsent) ==
+                                 simqvfr::kIniAbsent;
+            r.aceFourViews = false;
+            save_settings(ini, r);
+            const bool classic =
+                !load_settings(ini).aceFourViews &&
+                simqvfr::ini_get(ini.c_str(), L"experiment", L"ace_multiview", simqvfr::kIniAbsent) == L"0";
+            save_settings(ini, load_settings(ini));
+            const bool kept = !load_settings(ini).aceFourViews;
+            r.aceFourViews = true;
+            save_settings(ini, r);
+            const bool back = load_settings(ini).aceFourViews &&
+                              simqvfr::ini_get(ini.c_str(), L"experiment", L"ace_multiview", simqvfr::kIniAbsent) ==
+                                  simqvfr::kIniAbsent;
+            check(byDefault && leftOut && classic && kept && back && !per_game_key(L"experiment", L"ace_multiview"),
+                  "settings: ACE's render path: four views by default (key left out), 0 the classic replay, an ini's 0 "
+                  "kept, every game's one value");
         }
 
         // Two-Loop is gone: an ini still set to it reads as QVFR, and is saved back as views4.

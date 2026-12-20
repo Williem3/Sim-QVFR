@@ -59,6 +59,7 @@ public:
     // step that changed a cut.
     bool feed(double ms, bool gpuBound = true) {
         if (!settings_.on() || !(ms > 0) || ms > kRegulatorIgnoreMs) return false;
+        recentMs_ = recentMs_ > 0 ? recentMs_ + (ms - recentMs_) * 0.1 : ms;  // what the overlay's gauges show
         const double high = settings_.decreaseAbove / 10.0, low = settings_.increaseBelow / 10.0;
         if (ms > high && !gpuBound) {  // long, but the GPU waited: not its load
             over_ = under_ = 0;
@@ -87,6 +88,7 @@ public:
   cutPeriphery_ = cutDensity_ = 0;
   over_ = under_ = 0;
   sum_ = lastMean_ = 0;
+  recentMs_ = 0;
   lastDirection_ = 0;
   heldNotBound_ = 0;
  }
@@ -95,6 +97,8 @@ public:
     // The last step's direction (+1 down in quality, -1 up) and the mean GPU time of the frames that made it.
     int last_direction() const { return lastDirection_; }
     double last_mean_ms() const { return lastMean_; }
+    // The GPU time it is fed, smoothed over about ten frames (0: none yet).
+    double recent_ms() const { return recentMs_; }
     // Frames over the limit that didn't count because the GPU wasn't busy (since the start).
     unsigned long long held_not_gpu_bound() const { return heldNotBound_; }
 
@@ -114,7 +118,7 @@ private:
     GpuRegulatorSettings settings_;
     int cutPeriphery_ = 0, cutDensity_ = 0, maxPeriphery_ = 0, maxDensity_ = 0;
     int over_ = 0, under_ = 0;
-    double sum_ = 0, lastMean_ = 0;
+    double sum_ = 0, lastMean_ = 0, recentMs_ = 0;
     int lastDirection_ = 0;
     unsigned long long heldNotBound_ = 0;
 };

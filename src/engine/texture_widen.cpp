@@ -550,6 +550,11 @@ bool active() { return ruleActive.load(std::memory_order_acquire); }
 OwnScope::OwnScope() { ++ownDepth; }
 OwnScope::~OwnScope() { --ownDepth; }
 
+void offered(uint32_t& width, uint32_t& height) {
+    width = offeredW.load(std::memory_order_relaxed);
+    height = offeredH.load(std::memory_order_relaxed);
+}
+
 void note_offered(uint32_t width, uint32_t height) {
     offeredW.store(width, std::memory_order_relaxed);
     offeredH.store(height, std::memory_order_relaxed);

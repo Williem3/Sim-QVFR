@@ -26,7 +26,7 @@ float about_pane(float x, float y, float w, bool draw) {
         // A packaged build has its release's version; a development build ("dev") names the release it is headed for.
         const std::wstring version = known_version(widen(SIM_QVFR_VERSION))
                                          ? widen(SIM_QVFR_VERSION)
-                                         : trf(L"{version} · development build", {{L"version", widen(SIM_QVFR_RELEASE)}});
+                                         : trf(L"{version}, development build", {{L"version", widen(SIM_QVFR_RELEASE)}});
         const std::wstring versionLine = trf(L"Version {version}", {{L"version", version}});
         app.canvas.text(fit(versionLine, t::kBody, w), t::kBody, {x, y + t::kTitle1.lineHeight + 8 + lh + 4, w, lh},
                         col(app.c->label_secondary));

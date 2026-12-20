@@ -45,6 +45,8 @@ Settings load_settings(const std::wstring& ini) {
     s.objectDetail = ini_int(f, kObjectDetail);
     s.sharpen = ini_int(f, kSharpenPercent);
     s.textureMatch = ini_int(f, kPeripheryTextureMatch);
+    s.detailLower = ini_flag(f, kPeripheryDetailLower);
+    s.detailMips = ini_int(f, kPeripheryDetailMips);
     s.grade = read_color_grade(f);
     s.carLight = read_car_lighting(f);
     s.developer = GetPrivateProfileIntW(L"launcher", L"developer", 0, f) != 0;
@@ -104,6 +106,7 @@ Settings load_settings(const std::wstring& ini) {
     s.cpuIsolateMain = ini_flag(f, kCpuIsolateMain);
     s.turbo = ini_flag(f, kTurbo);
     s.focusLayer = ini_flag(f, kFocusLayer);
+    s.aceFourViews = read_int(ini, L"experiment", L"ace_multiview", 1) != 0;
     s.ownFg = ini_flag(f, kFramegenOn);
     s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
     s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
@@ -237,6 +240,8 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kObjectDetail, n(clamp_to(s.objectDetail, kObjectDetailRange)));  // X-Plane's
     ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
     ok &= write(ini, kPeripheryTextureMatch, n(clamp_to(s.textureMatch, kTextureMatchRange)));
+    ok &= write(ini, kPeripheryDetailLower, s.detailLower ? L"1" : L"0");
+    ok &= write(ini, kPeripheryDetailMips, n(clamp_to(s.detailMips, kDetailMipsRange)));
     ok &= write_color_grade(ini.c_str(), s.grade);
     ok &= write_car_lighting(ini.c_str(), s.carLight);
     ok &= write(ini, kFocusCorridor, s.corridor ? L"1" : L"0");  // road focus (a game without it ignores them)
@@ -266,6 +271,12 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kCpuIsolateMain, s.cpuIsolateMain ? L"1" : L"0");
     ok &= write(ini, kTurbo, s.turbo ? L"1" : L"0");
     ok &= write(ini, kFocusLayer, s.focusLayer ? L"1" : L"0");
+    // ACE's render path: 0 written for the classic replay; the default leaves the key out (ACE's mod then decides: the
+    // four views, or the replay while Sim-QVFR's frame generation is on).
+    if (!s.aceFourViews)
+        ok &= write(ini, L"experiment", L"ace_multiview", L"0");
+    else if (ini_get(ini.c_str(), L"experiment", L"ace_multiview", kIniAbsent) != kIniAbsent)
+        ok &= WritePrivateProfileStringW(L"experiment", L"ace_multiview", nullptr, ini.c_str()) != 0;
     ok &= write(ini, kFramegenOn, s.ownFg ? L"1" : L"0");
     ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
     ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));
@@ -306,6 +317,8 @@ bool per_game_key(const std::wstring& section, const std::wstring& key) {
     if (section == L"mods" || section.rfind(L"mod_", 0) == 0)  // mod approvals and mods' own settings: shared
         return false;
     if (section == L"mirror")  // the streaming mirror (Settings > Streaming): one choice for every game
+        return false;
+    if (section == L"experiment" && key == L"ace_multiview")  // ACE's render path: only ACE reads it, one value
         return false;
     return !(section == L"menu" || section == L"osd" || section == L"clock" || section == L"hotkeys" || section == L"launcher" ||
              section == L"profiles" || (section == L"experiment" && (key == L"cpu_profile" || key == L"d3d11_capture_hotkey")) ||

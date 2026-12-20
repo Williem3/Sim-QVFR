@@ -1,6 +1,7 @@
 #include "compositor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -9,6 +10,7 @@
 #include <d3dcompiler.h>
 #include <wincodec.h>
 
+#include "../engine/d3d12_multiview.h"
 #include "../log.h"
 #include "../probe/d3d11_capture.h"  // write_png_bgra
 #include "compose_shader.h"
@@ -216,8 +218,15 @@ QuadCompositor::Slot* QuadCompositor::next_slot() {
 }
 
 bool QuadCompositor::submit(Slot& slot) {
-    if (FAILED(slot.list->Close()))
+    if (const HRESULT hr = slot.list->Close(); FAILED(hr)) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 4)
+            logf(
+                "compositor: our command list refused at Close (0x%08lx): a barrier or call in it isn't valid; nothing "
+                "composed this frame",
+                static_cast<unsigned long>(hr));
         return false;
+    }
     ID3D12CommandList* lists[] = {slot.list.Get()};
     queue_->ExecuteCommandLists(1, lists);
     slot.fenceValue = ++fenceCounter_;
@@ -241,11 +250,14 @@ bool QuadCompositor::capture_outer(ID3D12Resource* appImage) {
         return false;
     const D3D12_RESOURCE_DESC desc = appImage->GetDesc();
     bool fresh = false;
-    if (!outer_ || outer_->GetDesc().Width != desc.Width || outer_->GetDesc().Height != desc.Height) {
+    if (!outer_ || outer_->GetDesc().Width != desc.Width || outer_->GetDesc().Height != desc.Height ||
+        outer_->GetDesc().Format != desc.Format) {  // (a new chain format: CopyResource needs the same one)
         D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC outerDesc = desc;
         outerDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
         outer_.Reset();
+        const mv12::OwnScope
+            own;  // (an eye-atlas-size texture of ours: never a room texture of the multi-view service)
         if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &outerDesc,
                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&outer_)))) {
             log_line("compositor: outer texture creation failed");
@@ -290,8 +302,9 @@ bool QuadCompositor::compose(ID3D12Resource* focusImage, ID3D12Resource* output,
     device_->CreateRenderTargetView(output, &rtvDesc, rtv);
 
     ID3D12GraphicsCommandList* list = slot->list.Get();
-    // (a focus image resting as ALL_SHADER_RESOURCE is already readable by the pixel shader)
-    const bool focusTransition = focusState != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    // (a focus image resting as ALL_SHADER_RESOURCE or PIXEL_SHADER_RESOURCE is already readable by the pixel shader; a
+    // transition to the state it is in is an invalid barrier: the list's Close fails and nothing is composed)
+    const bool focusTransition = (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
     D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (focusTransition)
         list->ResourceBarrier(1, &toRead);
@@ -334,7 +347,7 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
     auto srv = [&](ID3D12Resource* r, UINT index) {
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
-        v.Format = is_typeless_colour(d.Format) ? viewFormat_ : d.Format;
+        v.Format = compose_read_format(d.Format, viewFormat_);  // (one rule: eyes, focus, pieces)
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
@@ -351,6 +364,21 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
         device_->CreateShaderResourceView(nullptr, &none, srv_cpu(slotIndex * kSrvsPerSlot));
     }
     srv(focus, slotIndex * kSrvsPerSlot + 1);
+    if (outer_) {  // (each change: the focus image must be decoded as the eyes are, or it looks lifted and milky)
+        const DXGI_FORMAT focusFormat = focus->GetDesc().Format, outerFormat = outer_->GetDesc().Format;
+        if (focusFormat != focusSaid_ || outerFormat != outerSaid_) {
+            focusSaid_ = focusFormat;
+            outerSaid_ = outerFormat;
+            const DXGI_FORMAT focusRead = compose_read_format(focusFormat, viewFormat_),
+                              outerRead = compose_read_format(outerFormat, viewFormat_);
+            logf("compositor: focus image fmt %d read as %d, eyes fmt %d read as %d (view fmt %d): %s",
+                 static_cast<int>(focusFormat), static_cast<int>(focusRead), static_cast<int>(outerFormat),
+                 static_cast<int>(outerRead), static_cast<int>(viewFormat_),
+                 is_srgb_colour(focusRead) == is_srgb_colour(outerRead)
+                     ? "decoded as the eyes are"
+                     : "NOT decoded as the eyes are (sRGB on one side only)");
+        }
+    }
     srv(light_.Get(), slotIndex * kSrvsPerSlot + 2);
     UINT pieceMask = 0;
     for (UINT p = 0; p < 3; ++p) {
@@ -472,7 +500,7 @@ bool QuadCompositor::draw_focus_layer(ID3D12Resource* focusImage, D3D12_RESOURCE
     rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     device_->CreateRenderTargetView(target, &rtvDesc, rtv);
     ID3D12GraphicsCommandList* list = slot->list.Get();
-    const bool focusTransition = focusState != D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    const bool focusTransition = (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;  // (as compose)
     D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (focusTransition)
         list->ResourceBarrier(1, &toRead);
@@ -552,7 +580,7 @@ bool QuadCompositor::draw_scaled(ID3D12Resource* source, ID3D12Resource* target,
     {  // the source in the outer view's place (t0, which UpscalePS reads)
         const D3D12_RESOURCE_DESC d = source->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
-        v.Format = is_typeless_colour(d.Format) ? viewFormat_ : d.Format;
+        v.Format = compose_read_format(d.Format, viewFormat_);  // (one rule: eyes, focus, pieces)
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;

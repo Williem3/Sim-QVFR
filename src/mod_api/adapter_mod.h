@@ -406,6 +406,7 @@ private:
             c.densityPercent = r.densityPercent;
             c.cutPeriphery = r.cutPeriphery;
             c.cutDensity = r.cutDensity;
+            c.gpuMs = r.gpuMs;  // appended: write_sized stops at an older host's size
             sqvfr::write_sized(out, c);
             return int32_t{1};
         };

@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "window_state.h"
+#include "controls.h"
 
 namespace simqvfr::launcher::ui::win {
 
@@ -426,7 +427,10 @@ constexpr Help kHelp[] = {
     {I18N(L"Right"), I18N(L"Raises the selected value in the headset menu.")},
     {I18N(L"Overlay"), I18N(L"Turns the performance overlay on or off.")},
     {I18N(L"Clock"), I18N(L"Shows or hides the clock.")},
-    {I18N(L"QVFR on / off, to compare"),
+    {I18N(L"Headroom before full rate"),
+     I18N(L"For example: 55% with 10%: back at 61% of the refresh; 92% with 25%: back once it needs under 87% of a "
+          L"refresh.")},
+    {I18N(L"QVFR on or off, to compare"),
      I18N(L"Switches the game, live, between Sim-QVFR’s picture and the game’s own rendering at full size, so you can compare "
      L"the same corner both ways.")},
     {I18N(L"24-hour clock"),
@@ -447,10 +451,19 @@ constexpr Help kHelp[] = {
 
 namespace {
 int ownHelpOnly = 0;  // OwnHelpOnly's alive
+// OwnTip's alive: the mod's row label and its tooltip
+const std::wstring* ownTipLabel = nullptr;
+const std::wstring* ownTipText = nullptr;
 }  // namespace
 
 OwnHelpOnly::OwnHelpOnly() { ++ownHelpOnly; }
 OwnHelpOnly::~OwnHelpOnly() { --ownHelpOnly; }
+
+OwnTip::OwnTip(const std::wstring& label, const std::wstring& tip) {
+    ownTipLabel = &label;
+    ownTipText = &tip;
+}
+OwnTip::~OwnTip() { ownTipLabel = ownTipText = nullptr; }
 
 // kHelp's index for a label as drawn (in the current language, or English), -1 without help.
 int help_index(const std::wstring& label) {
@@ -462,23 +475,36 @@ int help_index(const std::wstring& label) {
     return -1;
 }
 
-// The help for a label as drawn, in the current language; nullptr without help.
+// The help for a label as drawn, in the current language; nullptr without help. Inside a mod's row (OwnTip), the mod's
+// own tooltip for that row's label.
 const wchar_t* help_for(const std::wstring& label) {
+    if (ownHelpOnly > 0 && ownTipLabel && ownTipText && !ownTipText->empty() && label == *ownTipLabel)
+        return ownTipText->c_str();
     const int i = help_index(label);
     return i < 0 ? nullptr : tr(kHelp[i].text);
 }
 
-// The ⓘ for `label` at (x, y) (a 13-point circle, vertically centred on a body line); nothing without help.
+// The ⓘ for `label` at (x, y) (a 13-point circle, vertically centred on a body line); nothing without help. A mod's
+// tooltip (no kHelp index) is the icon's own tip (Hit::tip), shown under it as a control's tip is.
 void help_icon(const std::wstring& label, float x, float y) {
-    if (!help_for(label))
+    const wchar_t* help = help_for(label);
+    if (!help)
         return;
     const Rect r{x, y + (t::kBody.lineHeight - 14) / 2, 14, 14};
     const int index = help_index(label);
-    const Color c = col(app.tip == index ? app.c->accent : app.c->label_muted);
+    const bool own = index < 0;
+    const Rect area{r.x - 5, r.y - 5, r.w + 10, r.h + 10};
+    // Quiet at rest; full text colour while its tip shows (hovered or focused) or under the pointer.
+    const bool pointed = own ? app.tip == kTipText && app.tipText == help : app.tip == index;
+    const Color c = col(pointed || pointer_in(area) ? app.c->text : app.c->text_disabled);
     app.canvas.circle(r.x + 7, r.y + 7, 6.25f, c, false, 1.3f);
     app.canvas.line(r.x + 7, r.y + 6.25f, r.x + 7, r.y + 10.25f, c, 1.4f);
     app.canvas.circle(r.x + 7, r.y + 4.2f, 0.85f, c, true);
-    app.hits.push_back({kHelpIcon, {r.x - 5, r.y - 5, r.w + 10, r.h + 10}, index});
+    if (own) {
+        app.hits.push_back({kNone, area, -1, help});
+        return;
+    }
+    app.hits.push_back({kHelpIcon, area, index});
     if (app.tip == index)
         app.tipAnchor = r;
 }

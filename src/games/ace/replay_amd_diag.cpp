@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../../engine/code_patch.h"
+#include "../../engine/shader_dump.h"
 #include "../../log.h"
 #include "fingerprint_gate.h"
 #include "indirect_kind.h"
@@ -184,6 +185,7 @@ HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
                                         const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
     const HRESULT hr = committedOriginal(d, hp, hf, desc, s, cv, riid, out);
     note_buffer(desc, hr, out, hp ? static_cast<int>(hp->Type) : 0, "committed");
+    if (SUCCEEDED(hr) && out) shader_dump_target("committed", *out, desc, nullptr, 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 offset, const D3D12_RESOURCE_DESC* desc,
@@ -191,6 +193,7 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     const HRESULT hr = placedOriginal(d, heap, offset, desc, s, cv, riid, out);
     if (SUCCEEDED(hr) && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         note_buffer(desc, hr, out, heap_type(heap), "placed");
+    if (SUCCEEDED(hr) && out) shader_dump_target("placed", *out, desc, heap, offset);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -199,6 +202,7 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
                                          void** out) {
     const HRESULT hr = committed1Original(d, hp, hf, desc, s, cv, ps, riid, out);
     note_buffer(desc, hr, out, hp ? static_cast<int>(hp->Type) : 0, "committed");
+    if (SUCCEEDED(hr) && out) shader_dump_target("committed1", *out, desc, nullptr, 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -208,6 +212,8 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
     const HRESULT hr = committed2Original(d, hp, hf, desc, s, cv, ps, riid, out);
     note_buffer(reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hr, out, hp ? static_cast<int>(hp->Type) : 0,
                 "committed");
+    if (SUCCEEDED(hr) && out)
+        shader_dump_target("committed2", *out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), nullptr, 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE placed1Hook(ID3D12Device8* d, ID3D12Heap* heap, UINT64 offset, const D3D12_RESOURCE_DESC1* desc,
@@ -215,6 +221,8 @@ HRESULT STDMETHODCALLTYPE placed1Hook(ID3D12Device8* d, ID3D12Heap* heap, UINT64
     const HRESULT hr = placed1Original(d, heap, offset, desc, s, cv, riid, out);
     if (SUCCEEDED(hr) && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         note_buffer(reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hr, out, heap_type(heap), "placed");
+    if (SUCCEEDED(hr) && out)
+        shader_dump_target("placed1", *out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), heap, offset);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -224,6 +232,8 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
     const HRESULT hr = committed3Original(d, hp, hf, desc, layout, cv, ps, nf, formats, riid, out);
     note_buffer(reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hr, out, hp ? static_cast<int>(hp->Type) : 0,
                 "committed");
+    if (SUCCEEDED(hr) && out)
+        shader_dump_target("committed3", *out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), nullptr, 0);
     return hr;
 }
 HRESULT STDMETHODCALLTYPE placed2Hook(ID3D12Device10* d, ID3D12Heap* heap, UINT64 offset, const D3D12_RESOURCE_DESC1* desc,
@@ -232,6 +242,8 @@ HRESULT STDMETHODCALLTYPE placed2Hook(ID3D12Device10* d, ID3D12Heap* heap, UINT6
     const HRESULT hr = placed2Original(d, heap, offset, desc, layout, cv, nf, formats, riid, out);
     if (SUCCEEDED(hr) && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         note_buffer(reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hr, out, heap_type(heap), "placed");
+    if (SUCCEEDED(hr) && out)
+        shader_dump_target("placed2", *out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), heap, offset);
     return hr;
 }
 
@@ -594,13 +606,15 @@ void ace_amd_diag_early_hooks(bool diag) {
     void** table = *reinterpret_cast<void***>(d.Get());
     // The fix's hook, always: which command signatures run compute work.
     hooked = vtable_hook(table, simqvfr_slot_CreateCommandSignature(), &createSigHook, &createSigOriginal);
-    diagHooks = hooked && diag;
+    // [experiment] shader_dump's census of render/depth targets rides on the same creation hooks.
+    diagHooks = hooked && (diag || shader_dump_on());
     logf("replay: command signature creation hook %s at instance creation (compute signatures left out of the focus "
          "replays)",
          hooked ? "installed" : "FAILED");
     if (!diagHooks)
         return;
-    // The diagnostics' buffer hooks (dred=1 or replay_op_census=1 only): every buffer ACE makes, by GPU address.
+    // The diagnostics' buffer hooks (dred=1, replay_op_census=1 or shader_dump=1 only): every buffer ACE makes, by GPU
+    // address (and, with shader_dump, every render/depth target).
     bool ok = vtable_hook(table, simqvfr_slot_CreateCommittedResource(), &committedHook, &committedOriginal) &&
               vtable_hook(table, simqvfr_slot_CreatePlacedResource(), &placedHook, &placedOriginal);
     // Newer interfaces on the same object: their methods extend the device's single vtable.

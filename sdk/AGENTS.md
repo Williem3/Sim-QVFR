@@ -224,6 +224,774 @@ pass and switches them in. What each side does:
   `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
   `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
   call is then not passed on). Not asked, those functions aren't hooked.
+- **D3D12 single-pass stereo to four views** (appended 2026-12-20, experimental; nothing happens until you call it). For a
+  D3D12 game that draws both eyes in one draw (`SV_InstanceID & 1` written to `SV_ViewportArrayIndex`, two viewports
+  side by side in one double-wide target): `sqvfr::d3d12_multiview(host)` (mod.hpp; null from a core without it) gives
+  a sized `SqvfrD3D12MultiView` table. Call its
+  `early` at `xrCreateInstance` (before the game's device, and before any D3D12 hook of your own, so yours still see the
+  game's root signatures as it made them), `session` with the game's device and queue, and `frame` each `xrEndFrame`
+  with the box, each eye's box centre and the density. What the core then does, all at the API: every 2D render or
+  depth texture of the eye atlas's size (2 x the eye offered, by the eye's height) is made with a **second array
+  slice** (the game's `TEXTURE2D` views still address slice 0, so reads by normalised coordinates don't move; `GetDesc`
+  answers one layer to every caller but the D3D12 runtime's own modules, which need the real two); every root signature
+  gets one root CBV appended (b0 space999, all stages; refused when the 64-DWORD budget is full or the space is used);
+  each pipeline with a stereo vertex shader gets a **twin** made on a worker thread and cached on disk (`logs\dxil-cache`):
+  its VS rewritten by its signature for **instance doubling** (the twin's instance id is 2 x the game's + focus: the
+  game's code sees `id >> 1`, so its eye and any object index are its own; a focus instance's `SV_Position` remapped
+  into its eye's focus box, `SV_ViewportArrayIndex` + 2, `SV_RenderTargetArrayIndex` 1), its PS's `SV_Position` mapped
+  back to its eye's pixels (so screen-space reads stay the eye's), and its input layout's per-instance step rates
+  doubled (rate 0 stays 0; a rate past 2^31 refuses the twin). In a stereo pass the two viewports become four, the
+  targets are bound through views of both slices, a clear clears slice 1 too, and a draw under a twin whose bound
+  targets are all room textures is **one draw of the twin with `InstanceCount` x2** (the eyes in slice 0, the focus
+  views in slice 1); `StartInstanceLocation` stays the game's (it offsets the per-instance fetch, not `SV_InstanceID`:
+  D3D11.3 functional spec 8.4.1 and 8.18). An `ExecuteIndirect` under a twin runs from the core's copy of its
+  arguments: a compute pass of the core's copies the commands (laid out as the command signature says, root constants,
+  views and buffer views before the draw argument included; only as many as the game's count buffer says, read on the
+  GPU) into a ring of its own (64 MB, at most 4 MB an `ExecuteIndirect`, its blocks freed by a fence of the core's
+  after the game's submission), each command's `InstanceCount` doubled; the count buffer is used as the game wrote it.
+  An argument or count buffer the list's own barriers put in a read state gets `NON_PIXEL_SHADER_RESOURCE` beside it
+  for the copy and its state back; one the list never moved is read from `COMMON` (implicit promotion, no barrier); one
+  in a write state is left alone. The copies are **batched** (core behaviour, nothing for a mod to do; 2026-12-18): the
+  first doubled `ExecuteIndirect` of a run records one dispatch of the core's that copies the arguments of every
+  doubled `ExecuteIndirect` of that run (one argument buffer and one count buffer; its table grows in upload memory as
+  the run's calls are recorded and the dispatch reads its size there when it runs, so both are final at submission).
+  A run ends where a later call could read arguments written after the dispatch: a game barrier that names the run's
+  buffers, moves any resource into a state with `INDIRECT_ARGUMENT`, or is a UAV, aliasing or enhanced barrier; a game
+  copy or dispatch; an `ExecuteIndirect` not doubled; other buffers; 255 calls. `[experiment]
+  ace_multiview_ei_batch=0` copies each call alone (one dispatch and its barriers each, as before). Lines: `a run of
+  batched ExecuteIndirects opened: ...` (the first two), and each second `ExecuteIndirect copies: last second N
+  doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **Focus
+  culling** (on by default since 2026-12-20; `[experiment] ace_multiview_focus_cull=0` takes it out; 2026-12-18):
+  `[experiment] ace_multiview_focus_cull=1` (the default) finds a game's GPU instance culling by its compute shader's reflection
+  (a cbuffer with `viewProjectionTransform`, `mainViewProjectionTransform`, `dualFrustumCull`; UAVs `instanceOutputs`,
+  `perActorLodInstanceCount`, `stats`; its finalize by an SRV `perActorLodInstanceCount` and a UAV `outputCommands`
+  with `instanceCount`) and runs each dispatch again in the game's list into buffers of the core's, a dual-frustum
+  dispatch's frustums remapped to the focus boxes (`ace_multiview_focus_cull_margin_percent`, 115); the game's
+  barriers and copies on its culling buffers are recorded on the core's too. A shader that reads `hiZTexture` in a
+  dual-frustum dispatch turns it off. `ace_multiview_focus_cull_proof=1` keeps the game's frustums (the core's commands
+  must equal the game's), `=2` checks the core's never hold more instances. With focus culling on (1 or 2), a doubling
+  list **splits** every stereo draw instead of doubling it (all or none still holds: the eyes all by the game's
+  pipelines, the focus views all by twins): the game's call as it made it for the eyes, then the same call under the
+  pipeline's focus-flag twin (made beside its twin: focus from row 6.x, the game's instances and step rates) for the
+  focus views; no argument copy. With `=1` a split ExecuteIndirect that draws from the culling's commands buffer runs
+  its focus call from the core's culled commands (same offset), the vertex buffers bound at the game's visible
+  instances moved to the core's for it and put back; the game's commands instead when the core's are missing, when the
+  core's last finalize into them (as recorded) wasn't whole (a culling or finalize not made again, another pipeline
+  writing them) or none was recorded yet, or no vertex buffer points at the instances (each counted in the split line).
+  The core's finalize runs in the game's list right after the game's, so on the GPU the core's commands always hold the
+  same finalize's as the game's: a draw list recorded before its frame's culling (another thread) reads them as the
+  game's draws read the game's. A focus draw reads them only once a whole finalize of the core's into them has been
+  submitted. Each submission checks, in its order, that a list drawing from the core's commands comes after a whole
+  finalize of theirs; one that doesn't suspends its setup (`setup N suspended: list P ... drew from our commands at
+  frame F, while the last finalize submitted for them wasn't whole (recorded at frame F': why ...)`) until 8 whole
+  finalizes are submitted in a row (`setup N culled again (...)`); a fourth resume in a minute leaves it unculled for
+  the session. The split line counts `order violation(s) at submission` and draws left while `setup suspended`; the
+  first culled draw: `focus cull: the first focus ExecuteIndirect drawn from our culled commands ...`. Another
+  pipeline's dispatch makes the core's not whole only through a **buffer** UAV it declares (its reflection's Resource
+  Bindings; a bindless pass of texture UAVs never does) or a root UAV; a pipeline dispatched before the reflection
+  worker read it is read then (`focus cull: pipeline P (CS H) dispatched before the worker read its reflection: read
+  now ...`). A UAV clear or a `WriteBufferImmediate` into a followed buffer makes them not whole too (`focus cull: a
+  UAV clear (...) writes setup N's counts buffer: ...`). A setup isn't culled (`focus cull: setup N NOT culled (why)`)
+  when a pipeline with the culling chain's UAV names that isn't the culling or its finalize (a GPU actor culling)
+  writes its buffers, when its culling or finalize is dispatched by `ExecuteIndirect`, or when a Hi-Z culling runs it
+  with two frustums. A dual-frustum culling before any focus geometry runs with the eyes' frustums (whole: a superset;
+  `a dual-frustum culling before any focus geometry ...`). The core's views of its buffers go in 32 fixed slots at the
+  end of the heap's tail (written once each; `focus cull: heap of N descriptors: 32 fixed slots ...`), ring slots past
+  those. The split line names why each split `ExecuteIndirect` was drawn from the game's commands (ours missing, no
+  finalize of ours recorded, the last recorded not whole, no vertex buffer, setup not culled, suspended, no finalize
+  of ours submitted yet, the last submitted not whole, not a culling's commands, focus culling off, the focus call not
+  made) and `N unaccounted` (0 when every one is counted), and the focus draws whose focus geometry wasn't their
+  culling's frame slot. Each setup's first whole finalize, first not-whole one and first focus draw from the core's,
+  as submitted: `focus cull: setup N: its first ... submitted: list P (i of n in submission S), recorded at frame F`.
+  `[experiment] ace_multiview_focus_cull_trace=N` (a diagnostic, off by default) logs one frame, N frames after the
+  first setup: each list's barriers, copies, culling and finalize dispatches (CS hash, groups, made again or why not)
+  and first focus draws on the followed buffers, in its order, at its submission (`focus cull: trace: list P
+  submitted i of n in submission S ...`, then `... #k: <event>`). A
+  stereo pipeline whose flag twin isn't ready is drawn for the eyes alone (a blocker,
+  as a pending twin); one refused turns the split off for the session (`focus cull: split OFF for the session`).
+  Each second: `focus cull split on: last second N stereo draws + M ExecuteIndirects split ..., K left to the eyes
+  (A focus-flag twin not ready, B no mask table bound), E with the focus views reading the eye masks (by why) ...`;
+  the per-second doubling line ends with `blockers by cause: ...`. Lines:
+  `focus cull: pipeline P is an
+  instance culling (...)`, `... is the culling's finalize (...)`, `focus cull proof identity|focus: ... -> PASS|CHECK`,
+  each second `focus cull on: last second ...`, and `focus cull: OFF for the session (why)`. The game's culling
+  buffers are held (a reference of the core's) while followed; a copy that doesn't fit the core's is dropped. A game may
+  run several cullings with buffers of their own (ACE: two sets in turn): each is a **setup**, keyed by its visible-
+  instances buffer, with its own buffers of the core's at the game's sizes (made again only when one's size changes),
+  let go after 300 frames unused; past 8 setups or 1 GB of the core's buffers (or the memory guard) a setup isn't
+  culled (ocus cull: setup N NOT culled (...): its focus draws read the game's commands). Lines: ocus cull:
+  setup N: visible instances P (B), counts P (B); its first dispatch with two frustums|one frustum. An enhanced
+  barrier on a followed buffer, or a culling or finalize shader with a UAV beyond its named ones
+  (refused at its reflection) turn it off. A **guard** runs after each finalize of the core's: an instanceCount past
+  the visible instances' capacity (its bytes / 4) is not a culling's output (a stale or foreign buffer, garbage), so
+  every instanceCount of the core's is zeroed on the GPU (no focus draw runs for seconds) and, read back with the
+  samples, the setup is refused (`focus cull: the guard found an instanceCount past setup N's visible instances ...`;
+  first run: `focus cull: the guard on our culled commands runs after each finalize of ours ...`). A focus
+  `ExecuteIndirect` whose arguments would read past the core's commands is drawn from the game's (`focus cull: a focus
+  ExecuteIndirect on setup N's ... reads past our commands ...`). Records that name a game texture by address without
+  holding it (screen masks' read values, the upscaler inputs' traces) are dropped when it is released or another is
+  made at its address (`screen masks: texture P released|made at its address: N read value(s) naming it dropped`,
+  `dlss: texture P ...: N upscaler input trace(s) naming it dropped`): a target made again on an MSAA or rain change
+  is never taken for the one before. **All or none:** the twins draw the eyes, so a list either doubles every stereo draw
+  into the room targets or none (the game's pipelines draw every eye): a depth prepass is never tested `EQUAL` by the
+  other set. The mode is decided at each `xrEndFrame` for the lists reset from then on: on after 30 frames in a row in
+  which every stereo draw could be doubled and no stereo twin was pending; off at once when one couldn't (a twin not
+  ready, a signature without a draw argument made out of the hooks' sight, more than 4 MB of arguments, the ring full,
+  a pass binding a room beside other targets) or a twin is pending; off for the session when a stereo pipeline drawn
+  into the room targets has its twin refused. In a doubling list a stereo pipeline made since (its twin pending) gets
+  its twin made, or waited for (3 s at most), on the drawing thread at its first draw. A draw that still can't be
+  doubled in a doubling list is drawn as the game made it and counted as mixed (that frame's focus image held). The
+  focus image is shown only from frames whose every stereo draw was doubled (`focus views on: coverage ...`, 100%).
+  Twins are made from the game's pipeline creations on, beside its load, on 3 threads of the core's below normal
+  priority (`twinThreads`), those whose shaders are in the disk cache first; `twinsAfterFirstFrame` 1 makes them from the
+  first frame on, on one thread (both appended 2026-12-15). **Coverage gate:** `debug_image` answers nothing (the eyes
+  go out without focus views, `SQVFR_MV12_FRAMES_HELD` counts the frames) until 99.5% of the stereo passes' draws were
+  drawn into the focus views for 30 frames in a row (draws that never get a twin don't count); it drops back when draws
+  wait for twins again. Lines: `d3d12 multiview: focus views on: coverage ...` and `... focus views held back: ...`.
+  Instance doubling's lines: `d3d12 multiview: four views by instance doubling: ...` at `early` (the route, all or
+  none and the rooms), `doubling on: ...` / `doubling off: ...` / `doubling off for the session: pipeline P's twin
+  refused: <why> ...` as the mode changes, `doubling: waited X ms on the game's thread for pipeline P's twin ...`,
+  `doubling: a stereo draw in a doubling list drawn by the game's pipeline (<why>): ...` (mixed; up to 8 lines per
+  reason),
+  `first stereo draw doubled` / `first stereo indexed draw doubled` and `first stereo ExecuteIndirect doubled: at most
+  N command(s) of B B ...` once, `command signature P: DRAW|DRAW_INDEXED|no draw argument ...` for the first 16,
+  `doubling: a stereo ExecuteIndirect left as the game made it (eyes only): <why>` for the first 16, `doubling: our
+  ExecuteIndirect argument ring ...` when the ring is made, and each second `doubling on|off|OFF for the session: last
+  second N draws + M ExecuteIndirect doubled (B B of arguments copied, K barriers of ours; ring R of T blocks in
+  flight); X blocker(s), Y drawn mixed ..., W wait(s) for a twin ...; left as the game made them: ...` (by reason, with
+  the twins refused and pending, and those whose per-instance step rates were doubled). `SQVFR_MV12_DOUBLED_DRAWS` and `_DOUBLED_INDIRECT` count the
+  stereo draws and `ExecuteIndirect`s that drew the focus views (one doubled call each). `SqvfrD3D12MultiViewStart`'s
+  `noSecondDraw` and `noBind` turn the doubling (the draws as the game made them) or the room's binding off for an A/B
+  run; `census` logs, each second, the stereo passes'
+  draws that got no focus pass, by pipeline and reason (`SQVFR_MV12_NO_TWIN_*` count them); with it, `d3d12 multiview: room census:` lists the draws into room targets outside a stereo pass (per-eye passes, whole-target post), by pipeline (its shaders' hashes), viewports and targets; `table census:` lists every draw outside a stereo pass and every dispatch that touches a room texture, with what its descriptor tables name (room or other SRVs and UAVs, unbounded tables) and whether its outputs are all room textures; `copy census:` lists region copies from or into room textures (the census hooks go in only when `census` is set at `early`; tables are read on one sample frame every 5 s, each pipeline and root signature once a session, within 0.5 ms of the core's time per sample frame, logged as `census: sample frame N took X ms`; tables past 64 descriptors count as bindless and aren't read) `noRooms` (no second slices) and `noRoot`
+  (no root signature appended, no twins) are bisect switches; with both the service touches nothing of the game's.
+  Needs `dxcompiler.dll` (and `dxil.dll` to validate and sign) of at least the version the game was compiled with:
+  `SIM_QVFR_DXC_DIR`, the core's folder, else the Windows SDK's. **Never a stale focus:** `SqvfrFocusImage.serial` (appended 2026-12-15) changes with each new image; an
+  image whose serial didn't change since the last composed frame is held for 2 frames, then faded out over 4 (the eyes
+  alone underneath), and a new one fades back in over 4 (`replay compose: the focus image is unchanged ...`, `... the
+  focus fades out ...`, `... the focus faded out ...`, `... a new focus image again ...`; `[experiment] focus_stale_hold`
+  / `focus_stale_fade`, 0 / 0 the eyes alone at once), so a game that hitches never shows a box that vanishes at once;
+  0 (a mod built before it) keeps the old behaviour; the service's `debug_serial` (appended)
+  gives the debug image's. Under MSAA the debug image resolves slice 1. Rooms: only the atlas-size textures made with
+  `ALLOW_RENDER_TARGET` or `ALLOW_DEPTH_STENCIL` get the second slice by default (what a doubled draw draws into);
+  `[experiment] ace_multiview_rooms_extra=1` gives UAV and plain atlas-size textures one too (a compute post's outputs,
+  the game's copy destinations); `ace_multiview_post_chain=1` turns it on itself (logged: `rooms for UAV and plain atlas
+  textures ON: the post chain needs them ...`). A region copy between two room textures copies
+  slice 1 as well (`SQVFR_MV12_SLICE_COPIES`). **Placing the box:** `frame`'s `centre` is in the
+  eye's NDC; set `centreOffAxis` 1 (appended 2026-12-15) to pass it as `SqvfrFocusImages::set_gaze` gives it (off the
+  eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
+  where the compositor places a focus image (an asymmetric, canted eye's axis is not NDC 0). With the debug image, fill
+  `SqvfrFocusImage`'s box, boxY and offset from `debug_frame` (appended 2026-12-15): the frame that image was drawn
+  with, not the latest. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
+  and how far apart they are; the first frame logs `d3d12 multiview: hooks before the first frame` (our hooks' own time on
+  the game's threads at launch, and what took the time instead). Its log lines start `d3d12 multiview:` (each decision,
+  and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only
+  at a draw, after `session`, with the core's constants bound for that root signature; records of a pipeline or a
+  room texture go when the game releases it; the game's barriers on one subresource of a room texture are mirrored to
+  slice 1; enhanced barriers or render passes on a room texture make the service fail safe for the session
+  (`SQVFR_MV12_FAIL_SAFE`, logged), the game then drawing as it asks. **Stages** (`SqvfrD3D12MultiViewStart.stages`,
+  appended 2026-12-15; 0, and a mod built before it: none, all of the above unchanged): `SQVFR_MV12_STAGE_POST` makes
+  the game's post run on the focus views. Every full-screen draw (3 to 6 vertices, one instance, one viewport over the
+  atlas or one eye, no depth bound) outside a stereo pass, and every dispatch over the whole atlas, whose outputs are all
+  room textures (render targets, or UAVs in its descriptor tables; never a root UAV, a buffer, a histogram, a
+  swapchain) and that reads a room texture or a veil through its small tables (64 descriptors or fewer) is made again
+  on slice 1 at the same coordinates, cut to the focus views' area: its targets through slice-1 views, each table that
+  names a room texture remade (slice-1 views of the room textures, the other descriptors copied from the CPU-heap slot
+  they came from, or made again from their recorded desc while their resource lives) in a tail of ours at the end of
+  the game's main shader-visible heap (one of 65536 descriptors or more is made up to 4096 larger, within the device's
+  heap limit). A **veil** (a texture the atlas's size over 2^k each way: bloom, blur levels made from the eyes) is
+  resampled per focus box into a texture of ours just before the doubled pass reads it. A dispatch's groups are cut
+  with its compute shader's numthreads, read from its PSV0 part (validator 1.6 on: an older shader's dispatches stay
+  single), and a dispatch whose groups fit one eye (at any pixels a thread, unless its height says the atlas at the
+  same pixels a thread each way) stays single; a pass whose tables are in another heap (a library's own, NGX's) stays
+  single and its room outputs' slice 1 is left as it was. Never doubled either: a pass with a root UAV, a bound table
+  with an unbounded UAV range, a root signature with `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` (what its shaders touch isn't
+  in its tables), a pass on a compute list (async compute), and a full-screen draw stage 1 refused for any reason but
+  "a scene draw" never goes on to stage 2. The heap tail's slots are freed by a fence of the core's, signalled on the
+  queue right after each submission that holds them (`ExecuteCommandLists` is hooked with the stage); the grown heap's
+  `GetDesc` answers the game's size (the runtime's own modules see ours). **Post whole or no focus image:** a pass that
+  should be doubled but was kept single for a passing reason (the tail full, a veil's state or a numthreads not known),
+  a doubled pass that reads an atlas-size texture outside the room (eye layout at focus coordinates), or a frame whose
+  doubled outputs are all HDR intermediates holds the focus image (the eyes alone, `SQVFR_MV12_POST_HELD`) until a
+  whole frame: `post: focus image held: ...` / `post: focus image shown again ...`. **Slice probe:** stage 1 reaches
+  slice 1 through `Texture2DArray` views of first slice 1 where the game's shaders declare one layer, proven on WARP
+  and NVIDIA; at the first doubled dispatch and every 900 frames after, the core copies slice 0's focus-view area before
+  and after its doubled dispatch and slice 1's after, compares them on the GPU and reads the counts once the list has
+  run: `post: slice probe N on P (...): slice 0 unchanged by our dispatch (0 of W words), slice 1 differs from it in D
+  -> PASS`; slice 0 changed turns stage 1 off for the session (`-> CHECK`, `SQVFR_MV12_SLICE_PROBE_FAILS`). On an
+  adapter that isn't NVIDIA's stage 1 stays off (`post: adapter ... stage 1 OFF on this adapter`). Veils the game
+  releases or makes again at another size retire the core's texture made for them (`post: veil P changed ...`,
+  `SQVFR_MV12_VEILS_MADE` / `_VEILS_RETIRED`). A `ResolveSubresource` between two room textures
+  (the game's MSAA resolve) resolves slice 1 too (`SQVFR_MV12_SLICE_RESOLVES`). With the stage, `debug_image` answers slice 1 of the game's
+  final room output (last frame's last doubled pass's output in a display format, 8- or 10-bit UNORM: never an HDR
+  intermediate; copied as each frame's doubled pass into it ends) as it is, no tonemap (`debugImage` 1 keeps the scene-colour debug view). The core records every CBV/SRV/UAV view and
+  descriptor copy the game makes, and its compute root arguments (put back after its own dispatch) once a stage or the
+  census is asked for. Lines: `d3d12 multiview: post: pipeline P <vs> <ps> full-screen draw|dispatch WxHxD: <verdict>
+  (tables: ...)` once per pipeline and verdict, `post: veil ...`, `post: the focus image from ...`, `post: the game's
+  shader-visible heap of N descriptors ...` and a summary each second (`post: last second ...`;
+  `SQVFR_MV12_POST_*`, `_VEILS_RESAMPLED`, `_FINAL_COPIES` count it), and `post: last second heap tail slots in flight
+  N of T; ...` with `recording: last second ...` (what recording views and barriers cost on the game's threads).
+  Every copy, resolve, view and barrier the core issues for these stages is first checked against the resource's
+  real desc (subresource, box, format, flags, mips and slices); one past the resource is refused, never issued
+  (`d3d12 multiview: validate: <site> refused (<why>): ...` once per site; `validate: last second N call(s) of ours
+  checked (T ms), M refused`). `[experiment] ace_multiview_validate=0` turns it off; `ace_multiview_ring_by_frames=1`
+  frees the heap tail's slots by frames counted instead of a fence of the core's signalled on the game's queues.
+  Bisect switches (each 1 by default but `_rooms_extra`, `0` takes that part out; `bisect switches: ...` logs them):
+  `ace_multiview_heap_tail` (the game's big shader-visible heap grown with the core's tail), `_heap_getdesc` (that
+  heap's GetDesc narrowed), `_execute_hook` (ExecuteCommandLists hooked; off implies frames counted, for the heap tail
+  and the argument ring alike; a hook that is refused does the same, logged: `the ExecuteCommandLists hook refused:
+  ...`), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
+  atlas textures too), `_slice_copies` (the game's copies between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
+  Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): past that share of the OS
+  budget the core's **optional** buffers (the debug images, the slice probe, focus culling's) are left out (`memory:
+  <what> (N MB) not made: ...`, up to 8 a kind). A room's second slice and every texture a focus view needs (veils,
+  hand-backs, depth stages, the heap tail, the final pass's, focus AA's, masks', the argument ring) are made past it
+  (`ace_multiview_vram_guard_rooms=0`, the default since 2026-12-19): one left out keeps its passes off the focus views
+  for that texture's whole life (ACE's MSAA x4 made live at 98% of the budget lost the focus area). Lines: `memory: a
+  room texture WxH fmt F samples S flags 0xX (second slice N MB) made past the guard ...` (48 at most), `memory: <what>
+  (N MB) made past the guard: ...` (4 a kind), and the per-second `memory: ...; N thing(s) of ours left out by it, M
+  of the focus views' own made past it`. `ace_multiview_vram_guard_rooms=1` leaves them out as before (`memory: a room
+  texture ... left out by the guard: made as the game asked, its passes get no focus views`). Past it alone never
+  pauses anything (a game may sit at 95% of its budget a whole race). A room or texture of the focus views' own that
+  would take the process past the OS's budget itself first sheds at once, before it is made (`memory: <what> (N MB)
+  would take the process past the OS's budget (U + N > B MB): SHEDDING now, before it is made: ...`); the room's own
+  line then gives the usage right after it was made. Over the OS's budget itself for 0.5 s (the eviction risk) the core
+  sheds: nothing new of its own optional buffers is made and those are let go (focus culling's: culling off, the focus
+  views drawn from the eyes' culling), while the focus views stay on (pausing them would free nothing): `memory: over
+  the OS's budget for 0.5 s (U of B MB): SHEDDING: nothing new of ours made; let go: focus culling's buffers N MB
+  ...; the focus views stay on; restored under L MB for 10.0 s; ours: ...`. Under 97% of the budget for 10 s it
+  restores (`memory: under L MB for 10.0 s (...): RESTORED: new things of ours made again; focus culling's buffers
+  made again from its next culling`); a third shed within a minute holds the next restore 30 s more (`FLAPPING`). A
+  frame or two past it (the OS's budget dipping as other processes take video memory) changes nothing. The rooms
+  stay (they can't be shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
+  **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
+  the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
+  F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
+  as the eyes are`). **Slice 1's freshness:** each room texture's slice 0 and slice 1 last writes are followed from what
+  D3D12 shows (draws into its targets, its UAVs in a dispatch's tables, copies, resolves and clears into it, and the
+  UAV state entered and left while work the core can't read ran: an unseen writer such as NGX). A doubled or final pass
+  that reads a room whose slice 1 is behind gets it filled first from its nearest fresh ancestor of a format that
+  copies into it, walking up its lineage past ancestors that are stale too (the room made readable as the unseen
+  writer's window opened, the room a kept-single pass read, a multisampled room resolved); last resort, this frame's
+  room of its format the stereo draws wrote (the lit scene, the steps after it skipped: no AA in the focus then):
+  `post: room P slice 1 filled from Q (copy|resolve, ...): ...; walked: A (fmt F, slice 1 stale) <- Q (...)`. With none,
+  the read is held against the frame's pass graph (what each post pass wrote from what it read): the focus image is
+  held only if that pass feeds the final pass's image (`post: stale read on the final pass's path (the focus image
+  held): the final pass <- ... read stale by pipeline ...: room P`; off the path: `post: N stale read(s) off the final
+  pass's path: not held ...`). Each read's state and reason: `post: chain:
+  <pass> reads room P (fmt F): slice 1 stale: slice 0 last written by <writer> kept single: <why>; filled from Q|not
+  filled: <why>; its lineage: ...` / `... fresh`. `[experiment] ace_multiview_check=1` (off by default): at each phase
+  change and every 5 s a small readback of the focus image as handed (any source; the final pass's own texture when it
+  is the source) and the eye over the box edge, logged as `check: focus vs eye at the box edge: luma focus A eye B
+  (ratio R) ... (in range|out of 0.9-1.1|not judged: the debug source; focus image source: ...)`, `check: eye 1
+  (right) at its box edge: luma focus A eye B (ratio R, ...); left vs right focus ..., eye ...` (each eye judged on its
+  own) and `check: tonemap input slice 1: mean ...`; `check: not recorded: <why>` once per reason; a readback not back
+  in 120 frames, or whose list was reset unsubmitted, is dropped and the next one recorded (`check: the readback
+  recorded at frame N ... dropped ...`). 3 checks in a row outside 0.9-1.1 (either eye) and more than 0.02 of luma
+  apart (a dim scene's small differences never count) hold the focus image (`check: THE FOCUS IMAGE DOESN'T MATCH THE
+  EYE: ...`) until one matches; the held line names it apart (`post: focus image held: ..., the luma check holds
+  it|doesn't hold it, ...; the display output's pass: [the writer of the final pass's input: ]...`).
+  **The post chain and the scene colour** (`[experiment] ace_multiview_post_chain`, 0 by default; `post chain on|off`
+  at start): off, only the final pass is made again; every other pass that would be doubled stays single (`... the
+  post chain off ...`, its reads and writes still recorded in the pass graph). The final pass's input is chosen among
+  all the 2D textures it reads, rooms or not (the most colour-like view format: with rooms for render targets and depth
+  only it is often a compute pass's output); it and the final pass's colour room inputs (a 2D view of the top mip)
+  read a copy of the **scene colour**'s slice 1 instead: the colour render target the stereo passes drew this frame or
+  last that the chosen input descends from in the pass graph (any format, size or pass order), else the most
+  colour-like one most drawn (`post: final pass input P (a room|not a room, fmt F) chosen of N 2D read(s); scene
+  colour: room P (fmt F, N sample(s)) of K stereo-drawn colour target(s): the final pass's input descends from it (pass
+  graph: ...)|fallback: ...`). A chosen input outside the room read through anything but a 2D view of its top mip
+  keeps the final pass single. Its
+  slice 1 is copied (a multisampled one resolved) into a texture of the core's as each stereo pass into it ends
+  (`post: scene copy: ...`); the final pass stays single without a copy in the last 2 frames. Other room reads keep
+  their own slice 1 (`post: final pass reads room P ... through its own slice 1: <why>`). What the focus then lacks
+  next to the eyes: every pass between the scene and the final pass (AA/upscaling such as TAA, DLSS, FXAA and the MSAA
+  resolve's own filter beyond a box resolve, sharpening, compute AO or effects applied after lighting); the final
+  pass's own work (exposure, LUT, bloom veil resampled per box, grain) stays. **The display tail** (appended
+  2026-12-17): a final pass whose chosen input is display-referred (8- or 10-bit UNORM: an LDR pass after the tonemap,
+  such as FXAA) while the scene colour is HDR can't be fed the scene copy (it would skip the tonemap: a darker, wrong
+  focus image). The core follows that input up the pass graph through every display-referred room to the HDR image
+  the first of them reads (`post: chain off: the final pass's input P is display-referred (fmt F) while the scene copy
+  is HDR (fmt G): its display tail room P (fmt F) <- ..., first fed from N HDR read(s) (Q): ...`), makes those passes
+  (full-screen draws) again on slice 1 from the next frame, the first one fed from the scene copy (`post: the display
+  tail's first pass input ...`), and the final pass then reads their slice 1. Until each tail room's slice 1 is drawn
+  this frame or last, or when the lineage can't be followed (the eyes at another scale of the atlas, an atlas-size
+  texture no texture of ours can stand in for, a pass not seen, more than 8 passes, no HDR image above them), the final
+  pass stays single with the reason (`post: final pass ... kept single: its input is display-referred ...`; the
+  `no display tail now` line names the texture it stops at: pointer, size, format, flags, name, room verdict): the
+  periphery alone, never a wrong image. Only the image's lineage is followed: a display-referred input of another size
+  (a colour LUT, a noise or vignette texture) is a side input, read as it is (`display tail: side input ... read as it
+  is, not followed`). A tail pass may be a draw or a dispatch; an atlas-size tail texture outside the room (a plain
+  target, a UAV-only texture) gets a texture of ours holding its focus views (`display tail texture P ... isn't a room:
+  our texture T made for its focus views`): its pass is made again into ours (our RTV, or our UAV over the focus
+  groups), the passes after it read ours (a 2D view of its top mip). With focus_aa's deferred list, the tail's passes are drawn again there before the final pass, so the
+  focus AA reaches them (`post: focus aa: the display tail's N pass(es) drawn again in our deferred list ...`). Each
+  change of the game's AA or post path as the final pass sees it is one line (`post: the game's AA or post path
+  changed: the scene colour P at N sample(s) (was M), the final pass pipeline ... (was ...)`). While the scene colour
+  is multisampled and the final pass's input comes through a pass the core doesn't make again (the game's own MSAA
+  resolve: a compute pass reading the MSAA rooms into a texture that isn't a room), the focus views take one of three
+  paths (`[experiment] ace_multiview_msaa_focus`, 2 by default): **(b)** the game's resolve made again for them, when its
+  shader is one by structure (a compute shader reading a Texture2DMS that stores one texture at its thread id plus a
+  viewport offset from its constants, rebuilds a position from a depth read with one block of its constant buffer and
+  projects it with a second, the previous frame's, its w checked, into a history read; its depth and history read at
+  mip 0 only, since the core stands in one-mip textures for them): after each of its dispatches
+  (one per eye) the core patches a copy of its constants on the GPU (the viewport at the focus view, both blocks taken
+  to the focus view's NDC with this frame's and last frame's box, the history reset by the previous w when the box
+  jumps over `focus_aa_jump_percent`, after a frame without it, a sample-count change or our textures made), copies
+  sample 0 of the multisampled depth room's slice 1 into a depth of its own, and dispatches the game's pipeline over the
+  focus view with its table pointing at the scene colour's slice 1, that depth, a history and an output of its own; the
+  output becomes the next frame's history and the final pass reads it in place of the scene copy (the game's own filter
+  and history, as the eyes have them). Its four bindings may sit in one table or in several (its SRVs and UAVs in
+  tables of their own, or a table each): each table holding one is remade in the heap tail and set; a binding in a
+  table with a bindless range or past 64 descriptors refuses it, named once with the root signature's parameters
+  (`post: msaa: the game's resolve (cs H): <why>; its root signature's parameters: ...`), and the first run across
+  several tables says which (`post: msaa: the game's resolve (cs H) binds its four bindings in N tables (parameters:
+  ...)`). Any other UAV in those tables (ACE's 1x1 exposure texture) is a 1x1 texture of the core's for the focus
+  dispatches, never the game's (`post: msaa: a UAV of the game's resolve besides its output (T, fmt F) written by our
+  focus dispatches into a 1x1 texture of ours, never the game's`, once per format). Neither this nor a producer's depth
+  fill runs inside a render pass or while a split barrier on a room it touches is begun and not ended; a room's slice-1
+  state is booked as the core mirrors the game's per-subresource barriers onto it. **(a)** our box resolve of slice 1
+  (the scene copy), when
+  the resolve isn't one by structure or can't be made again this frame (the reason is logged: among them a typed
+  `D32_FLOAT` depth room, which takes no `R32_FLOAT` view, and a room's state not known in the list nor exactly carried
+  from the list closed last; a read-only depth's `DEPTH_READ` counts as a read state); **off** only with
+  `=0`. Lines: `post: msaa: compute pipeline P (cs H, ...) is an MSAA resolve with history by structure (...)` /
+  `... reads a multisampled texture but isn't a resolve the focus views can make again: <why>` (once per shader),
+  `post: msaa: the focus views get (b) the game's resolve made again|(a) our box resolve|off: ...` (each change),
+  `post: msaa: the game's resolve (cs H) not made again for the focus views: <why> ((a) our box resolve stands in)`,
+  `post: msaa: focus view E history reset: <why> (box moved X,Y focus px; jump limit N%)`, `post: msaa: the game's
+  resolve (cs H, N samples) made again for the focus views for the first time ...`, and the check line ends with the
+  MSAA path (`check: focus vs eye at the box edge: ... MSAA: <path>)`). With `=0`: `post: focus views off: the game's
+  MSAA resolve (cs H) feeds the final pass and ace_multiview_msaa_focus=0; ...`, `post: focus views on again: ...`.
+  That resolve is named once per shader with every binding (`post: the game's MSAA resolve: pipeline P (cs H, ...),
+  groups ..., reads room R (fmt F, N samples), writes T (WxH fmt F, not a room); its bindings: ...`). On (`=1`), every post
+  pass is made again
+  on slice 1 and the final pass reads that chain, as before. **The shown source** changes only after its condition has
+  held 2 s (a frame between two final passes, or a phase that comes and goes, never flips it; no final pass for 2 s
+  shows the periphery alone; the debug source is the debug mode's only): `post: focus image source: S (was T): its
+  condition held N s (hold 2.0 s)` and each second `post: last second focus image source S; frames with the final
+  pass drawn again ... N, without M; scene colour P (...)`. Assumes the post reads by pixel position or by
+  the atlas's UV (a pass that reads its own eye's constants by x sees the left eye's in the right focus view when that
+  view sits left of the eye split). `SQVFR_MV12_STAGE_PER_EYE`: each draw (or `ExecuteIndirect`) outside a stereo pass
+  into room targets with one viewport over exactly one eye (transparents, OIT, particles, mirrors: drawn once per eye)
+  is made a second time into that eye's focus view by a **per-eye twin** of its pipeline (VS rewritten `kPerEyeToPair`
+  with the focus from the pass flag and slice 1; its PS's `SV_Position` mapped back to the eye's pixels from viewport 1),
+  with two viewports (the eye, its focus view) and the eye's own constants (the core's ring holds four views a frame).
+  A pipeline whose VS isn't a stereo one is kept (its stream and shaders, up to 256 MB) and its twin made on the core's
+  threads (disk-cached) at the first draw it makes into one eye; until it lands those draws stay eye only
+  (`SQVFR_MV12_PER_EYE_WAITING`). Never a draw that may write a UAV (written twice would be wrong: OIT lists, counters):
+  its VS or PS declares one (PSV0), or, its shaders not saying, its root signature binds one (a root UAV set, a UAV
+  range in a bound table, the heap indexed by the shaders): `... into the left eye: its shaders declare a UAV ...: eye
+  only` (`SQVFR_MV12_PER_EYE_UAV_KEPT`). Lines: `d3d12 multiview: per eye: pipeline P <vs> <ps> into the left|right eye:
+  <what it got>` (once per pipeline, eye and outcome), `pipeline P: per-eye twin T ready (...)` or `no per-eye twin:
+  <why>`, and `per eye: last second ...` (`SQVFR_MV12_PER_EYE_DOUBLED`, `_PER_EYE_TWINS`). `SQVFR_MV12_STAGE_DLSS`
+  (with POST): the game's upscaler can't read a second array slice, so a mod that knows the game's upscaler calls
+  (ACE: its NGX evaluations) upscales the focus views itself: `focus_source(list, input, &src)` traces each input to
+  the room texture whose slice 1 holds its focus views (the texture itself, one it was copied from, one a pass that
+  made it read, else the only single-sample room texture of its format) and gives that slice's subresource, its state
+  (`stateFrom` 1: the list's own barriers; 2: as the list closed last that moved it left it; 0: not known, never
+  assume one), each focus view's rectangle and the density (the factor the eye's jitter and motion vectors take in the
+  focus view); `focus_copy(list, &src, eye, ours, oursState)` (appended 2026-12-15) copies the focus view out into
+  your texture at 0,0, moving slice 1 from its state and back (a depth-stencil room texture goes whole into a stage of
+  the core's first: D3D12 copies those only whole; refused, 0 and a line, when the state isn't known); the mod
+  upscales it and calls `focus_hand_back(list, gameOutput, eye, ours, state)`: ours goes into slice 1 of the game's
+  output if it is a room texture; else the game's next pass that reads its output over that eye and is made again on
+  slice 1 reads ours in its place (its own work, a composite or a sharpen, then applies to ours: `dlss: focus view E's
+  upscaled image read in place of the game's output ...`, `SQVFR_MV12_HANDS_READ`), or, when none is, ours is copied
+  after the game copies its output into a room texture or a pass reads it and writes one (within two frames; that
+  pass's own work is then missing from the focus view). Keep `ours` alive until the list has run: retire a texture or
+  upscaler you replace (a live resize) only frames later. `SqvfrD3D12MultiViewFrame.focusShift`
+  (appended) shifts each focus view's geometry in the focus pass by sub-pixels (focus pixels, x right, y down): the
+  mod's own jitter in place of the eye's. Lines: `d3d12 multiview: dlss: texture P's focus views are in room texture
+  R (...)`, `dlss: texture P traced to room texture R (...)`, `dlss: focus view E's upscaled image put into ... /
+  waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_FOCUS_COPIES`, `_HAND_BACKS`,
+  `_HANDS_READ`, `_HAND_BACKS_DROPPED`).
+  Not yet: an upscaler below DLAA on the focus views, placed (heap) targets, multisampled final copies.
+  **The focus views' temporal AA by the core** (`focus_aa`, appended to ABI 1 2026-12-17; on unless the player's
+  `[experiment] focus_aa=0` since 2026-12-20; on, it also turns the upscaler inputs' tracing above on): a mod that knows where the game
+  hands its own temporal AA or upscaler its inputs for an eye calls `focus_aa(&in)` with a `SqvfrFocusAaInputs`
+  (sized; a field beyond `size` takes its default): `list`, `eye`, the game's `colour`, `depth` and `motion` textures
+  for that eye, `gameOutput` (where the game's AA output for that eye goes), the eye's projection `jitter` this frame
+  (eye render pixels; 0, 0 for none known), `motionScale` (the game's vectors times it are eye render pixels to where
+  the texel was; 0 reads 1), `flags` (`SQVFR_FOCUS_AA_HDR`, `_DEPTH_INVERTED`, `_RESET` when the game dropped its own
+  history this frame), and `frameMs`, `cameraNear`, `cameraFar`, `fovY` (0: defaults). The core traces the three inputs
+  (as `focus_source`), copies the focus view out (as `focus_copy`), turns the vectors into focus pixels (x the
+  density, plus the focus box's move since the last frame, into RG16F), runs AMD's FSR (FidelityFX upscaler at 1x,
+  native AA; HDR with FSR's own exposure) on the game's device and `list`, and hands the result back (as
+  `focus_hand_back`: 1 now, 2 pending, 0 not done and the game's own output stays). FSR's history resets on the first
+  frame, a focus size or density change, the box moving more than `[experiment] focus_aa_jump_percent` (25) of the
+  focus view in a frame, or `_RESET`. Like an NGX evaluation, it leaves its own descriptor heaps, compute root
+  signature and pipeline on `list`: set yours again before your next draw or dispatch there. AMD's
+  `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` (signed by AMD) beside Sim-QVFR or the game.
+  Lines: `d3d12 multiview: focus aa: focus view E anti-aliased by FSR (...)` (once per context), `focus aa: focus view
+  E history reset: <why> (box moved X,Y focus px ...)`, `focus aa: focus view E not anti-aliased: <why>`, `focus aa:
+  off for the session: <why>`, `focus aa: last second ...` (`SQVFR_MV12_FOCUS_AA`, `_FOCUS_AA_RESETS`), and
+  `fsr: D3D12-direct on the game's device ...`.
+  **Without a call of yours** (`SqvfrD3D12MultiViewStart.focusAa`, appended 2026-12-17): set it to
+  `SQVFR_FOCUS_AA_AUTO` plus your game's `_HDR` / `_DEPTH_INVERTED` and the core calls `focus_aa` itself where the
+  game copies its upscaler's output for an eye back into a room texture, or, with no such copy, at the first draw after
+  that list copied the eye's colour, depth and vector textures out of room textures (an upscaler is compute: the post
+  after it draws); the inputs are those copies, by format, and the game's own state is put back after. With no room
+  texture to hand back into, the result goes into slice 1 of the room texture the colour input came from (the scene
+  colour, which the final pass reads with the post chain off). A mod that sees the game's upscaler call (an observer
+  on its upscaler) calls `focus_aa_after_upscaler(&in)` (appended 2026-12-17) after that call returned: the core
+  runs `focus_aa` before the next draw the game records on that list, never at a barrier, heap or root signature
+  change, dispatch or copy (a wrapper such as Streamline records those for its state restore before its own call
+  returns, and doesn't draw). A list that closes with no draw after the trigger: that eye is declined that frame
+  (`focus aa: eye E declined this frame: armed (...) but its list closed with no draw after it ...`), nothing of
+  ours runs. Each eye runs once per list. Nothing of the focus AA is recorded in the game's lists: each trigger
+  queues the work. The final pass is drawn again in the game's list as without focus_aa (the focus image always
+  exists) and also captured there (its pipeline, root signature and every root argument, heaps, input assembler,
+  blend factor, stencil reference, view-instance mask, shading rate, draw). Right after the game's whole
+  ExecuteCommandLists that holds the final pass's list, the core records and submits one list of its own on that
+  queue: the queued focus AA, the hand-back into slice 1, the final pass drawn again over our texture and the focus
+  image. Every state is the one the explicit barriers of the lists submitted on that queue left; a texture no list
+  the core follows ever moved is in the state it was made in, when that isn't COMMON (seen made, no simultaneous
+  access, no enhanced barrier naming it, no unfollowed list submitted since). Refused (the game list's redraw stands,
+  the frame's focus AA dropped): a list the core didn't follow, another queue's last move, a simultaneous-access
+  texture, COMMON (a copy may have promoted it to a write state no barrier shows), a state never known (the refusal
+  line names the texture: pointer, root parameter and slot, size, format, debug name, the state it was made in), a
+  room the focus AA needs whose end state isn't exact, a hand-back target the final pass doesn't read, a texture the final
+  pass reads written again later in the submission (by a copy, resolve, clear, UAV clear or draw), a descriptor it
+  reads rewritten after recording, a root UAV, a predicated draw, a shading-rate image, a capture frames old or of a
+  list reset before it was submitted. A texture the game made read-only (no render target, depth, UAV or simultaneous
+  access) with no barrier on it and no write to it in the submission, which the game's own pass reads there, is read
+  as it is with no barrier of ours (COMMON promoted implicitly, or a read state; appended 2026-12-17: `focus aa:
+  deferred: texture ... read as it is ...`, once per texture). The reads are checked first: a refused frame runs none
+  of its focus AA. The focus AA takes its rooms as they are at the end of the
+  submission (what the final pass drawn again reads); a room written after the trigger is named once (`focus aa:
+  deferred: eye E's <role> room ... written after its trigger: N write(s) in the trigger's list after it, M into slice
+  1 ...: <writers>; ...`), not refused. Work
+  queued more than a frame before the final pass is dropped. On one queue the core's book update, the game's call and
+  its own list are one step (two threads submitting wait in turn). The capture's pipeline, root signature, heaps and
+  textures are held until our list's fence passed. Your upscaler is called with that list; `in->gameList` (appended
+  2026-12-17) is the game's list the trigger was seen on, submitted before the call: work you recorded on that list
+  (a copy of the game's exposure, say) has run by then; work on another list may not have. The per-second line adds
+  `deferred lists N (focus views N, dropped N; final pass drawn again N, not N; X ms on the submitting thread, X of it the book and checks); state
+  hooks N calls X ms; focus images AA'd / plain: left N / N, right N / N` (the graphics-state hooks only run with
+  focus_aa's triggers), and once `focus aa: final pass root signature ...` names the final pass's root parameters.
+  With the post chain off (the default) the final pass reads the core's copy of the scene colour's slice 1, so the
+  deferred work is "ours in, ours out": colour from that copy, depth from the scene's own depth target and vectors from their room (the core's copies of their
+  slice 1 made on the game's list at the end of the stereo pass that drew them, from the state that pass left; not the
+  depth the game hands its upscaler, made by a pass kept single with the chain off), the
+  result copied into the scene copy before the final pass is drawn again; nothing of the game's rooms is read or
+  written there. The vectors' scale comes from the vectors pass's pixel shader, found by structure: k x (A.xy/A.w -
+  B.xy/B.w) of two interpolated clip positions, the current one the vertex shader's plain projection (`focus aa:
+  pipeline P writes motion vectors as k x (A - B) of NDC: ...`); a vectors room drawn by any other shader: not done
+  (`deferred: the vectors' pipeline has no motion-vector encoding the core recognises`). Give the trigger the game's
+  own jitter (`in.jitter`, eye render pixels as the game draws it; the core's measured one is its cross-check, logged
+  every 600 frames) and the game's exposure texture (`in.exposure`, appended 2026-12-17): the core copies it into a 1x1
+  of its own in the deferred list from the state the queue's book holds and hands it to your upscaler as
+  `in->exposure` (appended 2026-12-17); null with `exposureWanted` 1 when that state isn't exact (`focus aa: deferred:
+  the game's exposure not copied: ...`): decline rather than guess one. Once your upscaler has done a focus view, FSR
+  isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
+  Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
+  motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
+  position rebuilt from depth with one 4-register block of its constant buffer, projected with two more, k x (current
+  - previous) NDC written in the texel's convention; its pixel offset row tells the eyes' dispatches apart). Each
+  frame the core takes the root CBV address of its two dispatches and, in its deferred list, fills our vectors copy
+  where it is zero from our depth copy with those rows (each focus texel's eye position from the drawn box). Lines:
+  `focus aa: pipeline P makes camera motion from depth (...)`, once `focus aa: camera motion from the game's packing
+  pass P (rows i-j inverse, k-l current, m-n previous): N focus texels/frame filled`; a frame without its dispatches
+  (or with a constant buffer that isn't a root CBV) gets no focus AA, and says why.
+  Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
+  game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
+  list closed N[; NO trigger site seen ...]`.
+  The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
+  shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
+  out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
+  frames later. The jitter comes from the drawn rows alone: the offset term of the x and y rows at the w row's largest
+  column, over that w term. Each eye's static off-axis asymmetry is removed for x by the eye pair ((left + right) / 2:
+  headsets' horizontal fields of view mirror), for y by the mean over the sequence's period (1-64 frames, found from
+  the offsets repeating); a period of 1 (nothing changes) is no jitter. It is carried to the frame recorded by that
+  period. A game whose eyes jitter differently, or a headset whose fields of view don't mirror, shows in the
+  `focus aa: jitter from the drawn projections' offset terms ...` line (the per-eye running mean's x against the
+  pair's). Nothing of the game's memory is mapped. No pair, a table-bound buffer, a difference of 0 or more than a pixel: jitter
+  0 and a line. Lines: `focus aa: vertex shader H: projections found: ... / no projection pair: <why>` (once per
+  shader), `focus aa: focus view E gets jitter 0: <why>`, `focus aa: the projections' constant buffer ... not read`;
+  `[experiment] focus_aa_jitter_log=1` logs both projections' rows and the jitter derived for the first 300 frames.
+  `SqvfrD3D12MultiViewStart.focusAaMotionScale` (appended 2026-12-17): the scale your game hands its own upscaler for
+  its vectors (they times it are render pixels; 0 reads 1). The inputs are the latest colour, depth and vector copies
+  of one size (the output's size first) for that eye, so other copies the list makes (a bloom level, a depth pyramid)
+  are left out; a whole double-wide copy serves both eyes. Each eye's rows are traced from SV_InstanceID & 1 (a
+  branch or a select), the view's too: a jump of the view (a camera cut) resets FSR's history. Nothing of ours is
+  recorded inside a render pass or on a list that isn't a direct one. Lines: `focus aa: eye E not run: <why>`,
+  `focus aa: the view jumped in frame F (eye E): a cut, history reset`, `focus aa: a stereo draw inside a render pass
+  ...`. Only a mod that sets `SQVFR_FOCUS_AA_AUTO` (and the player's key) gets the extra hooks; with `focus_aa=1` the
+  ACE mod installs no NGX hook of its own anywhere (its frame generation, which needs them, stays off).
+  **Your own upscaler in place of FSR** (`set_focus_upscaler`, `SQVFR_FOCUS_AA_MOD_UPSCALER`, appended 2026-12-17):
+  add the flag to `SqvfrD3D12MultiViewStart.focusAa` and, once `early` answered 1, call
+  `set_focus_upscaler(fn, context)`. Inside `focus_aa`, after the core's copies, `fn` gets a `SqvfrFocusUpscale`: the
+  list, the eye, the core's colour, depth and vectors (RG16F, focus pixels, towards the frame before, the box's move in:
+  scale 1) in `NON_PIXEL_SHADER_RESOURCE`, the core's output in `UNORDERED_ACCESS` (leave it so), the size, the density
+  and the eye's jitter x density (measured from the game's projections). Read the struct only up to `in->size` (a
+  newer core's is longer; an older one's shorter: decline what you can't read). It runs under the core's own-calls
+  scope (your D3D12 calls there pass the core's hooks as they are) and its lock (one at a time, any render thread):
+  never call `set_focus_upscaler` from inside it (the lock is held), and keep it short. Return 1 when `output` holds
+  your result; return 0 having recorded nothing, and FSR does that focus view. The call goes through your mod's crash
+  guard like every other callback. **Ordering:** anything your upscaler needs made first (an NGX feature) goes on a
+  list of your own; the game's list given to you is submitted later, possibly on another queue, so use it only once
+  your list has completed (your fence's completed value on the CPU), and decline until then. With the flag the core
+  takes exact states only: a room texture's state only carried from a closed list, or a game output that isn't a
+  room texture (a hand-back that would wait for a later list), and the focus view isn't done that frame.
+  `list_state(list, resource, subresource, &state)` (appended 2026-12-17) answers the state the list's own barriers
+  recorded so far left a resource in (0 when none named it: never a carried state; only while stage
+  `SQVFR_MV12_STAGE_POST` runs): use it before you copy or transition a game resource the core didn't hand you. Lines:
+  `focus aa: the mod's upscaler set ...`, `focus aa: focus view E done by the mod's upscaler for the first time ...`,
+  `focus aa: focus view E: the mod's upscaler declined ...: FSR this frame`, `focus aa: last second, left: by the
+  mod's upscaler N / by FSR M / not K; right: ...`, and `focus aa: focus view E not anti-aliased: a room texture's
+  state only carried from a closed list (exact states only)`. A core before it doesn't reach `set_focus_upscaler` and
+  drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with `focus_aa=1`) makes its DLSS this
+  upscaler (`ace multiview: focus dlss: ...` lines). ACE's mod defaults both to 1 when its multi-view path can start,
+  and drops those defaults (not a key the player set) when it then doesn't, so the replay runs as before
+  (`ace multiview: defaults: ...`, `ace multiview: focus aa: its default ... dropped ...`).
+  **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
+  sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
+  light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
+  bindless index in a constant buffer; a focus twin then reads the eye's mask at the eye position, so shadows in the
+  focus area come out at eye resolution, magnified, and differ per eye. With it the core, by structure only (no
+  offsets, no game constants):
+  - finds a mask's **producer**: a per-eye full-screen pass that reads depth at `TEXCOORD x k + c` (the eye-atlas UV)
+    and rebuilds a position with a 4x4 block of one constant buffer applied to `(2 tc - 1, +-(2 tc - 1), depth, 1)`.
+    Stage 2 makes it again into each eye's focus view (its TEXCOORD stays the eye UV of each focus pixel; its eye-atlas
+    reads go to the focus view's own UV in slice 1, their tables remade with slice-1 views). A producer that reads a
+    room texture at any other coordinate is kept eye only (`per eye: ... a mask producer reading a room texture at a
+    coordinate other than the eye-atlas UV`). An input it reads at the eye-atlas UV that isn't a room texture (a
+    texture of the eye's size only, such as normals) keeps its eye-atlas UV, per binding: read at the eye's resolution
+    (`screen masks: pipeline P, a mask producer's read at the eye-atlas UV of tN spaceS isn't a room texture we
+    remake: read at the eye's resolution (its coordinate unmapped)`); only its room inputs (the depth) come from slice 1.
+  - a mask drawn at its **own scale** of the atlas (a half-resolution one, which is never a room): a producer drawing
+    one eye of a target that isn't a room, at any scale of the atlas (the factor read from the target's size and the
+    viewport, never assumed), is made again too, into a texture of the core's (the atlas's size, two slices, the focus
+    views in slice 1 at full focus density), only once a read index has named that target (a mask in use; other
+    passes of the same shape are left alone). The tables name that texture in place of the game's mask; the readers'
+    coordinate (`SV_Position / k`, a UV over the atlas) needs no change. A producer that reads `SV_Position` is drawn
+    again only at the atlas's own scale.
+  - rewrites each focus twin's **mask read**: in a focus view, where its slot is resolved, it reads a table the core
+    appends to every root signature (8 SRVs at t0 space998, pixel stage; root signatures without room for it keep
+    the eye masks) at the unmapped `SV_Position / k`; elsewhere the game's read, untouched (a branch: the eyes pay
+    nothing). The slot is a pure function of where the index is (`register x 4 + component + the buffer's
+    register`, mod 8: two buffers' same register get slots of their own; changed 2026-12-19, cached twins with the
+    old slots are rewritten). Our tables take 8 x 8 slots of a heap's tail only past the 448 the post stage
+    keeps (`screen masks: heap of N descriptors, a tail of T: ...` says which).
+  - **resolves** each index: its value copied on the GPU at a draw that reads it (a root CBV; never a Map of the game's
+    memory), read back 3 frames later, the heap slot it indexes looked up in the views recorded. A slot is resolved
+    only when the index names a room texture the producer twin wrote in the last two frames (or a mask whose focus
+    views it drew into the core's texture), the same one two reads in a row; otherwise that mask stays the eye's.
+    A **depth derivative** resolves too (2026-12-19): a single-sample 32-bit float room made from the scene depth by
+    one or two passes kept single (the pass graph), its own slice 1 not drawn, while focus AA's depth copy (the depth
+    room's slice 1, copied where the stereo pass that drew it ends) was made in the last two frames: its slot names
+    that copy, so a screen-space read of it at the pixel (a particles' depth fade: ACE's spray) fades against the focus
+    view's own depth, not the eye's at focus coordinates (`screen masks: texture T (WxH fmt F, N mips) is made from the
+    scene depth D by N pass(es) kept single, ...: a slot naming it reads our copy of the depth's slice 1 C ...`, and
+    the slot's `... names a texture made from the scene depth by a pass kept single ...: the focus views read our copy
+    of the depth's slice 1` decision). It needs focus AA's depth copy: the core's focus AA on its auto triggers
+    (`[experiment] focus_aa=1` with the mod's `kFocusAaAuto`); not with MSAA (the copy is single-sample only). A
+    texture an index names that isn't taken says why once per reason (`screen masks: texture T (...) an index names
+    isn't taken as a depth derivative: <why> ...`). One
+    register may name different textures at different pipelines' draws (the mask at the materials', the hi-Z at
+    another's): each value is followed on its own, the slot resolves for the one the producer drew, and the other
+    values' draws keep the game's texture. A register is copied once per buffer it is read from in a frame (up to
+    4), so the pipeline that draws first never hides another's value. A producer's redraw refused suspends the masks
+    only when its target is one a resolved slot names. Each read also compares its own index with the value its slot was
+    resolved for, so a second pass reading the same register with another index (a mirror, another view) keeps its
+    own mask, per draw; a draw in another heap than the one the value was looked up in reads none; a game write over
+    the descriptor a resolved index names (a texture made again at that index) turns the masks off at once until it
+    is read back again; every texture our tables name is held (a reference) until no table can name it.
+  Log lines to search for: `screen masks: ON` / `OFF` (at start), `screen masks: root signature ...` (the table
+  appended or not), `screen masks: heap of N descriptors: ...` (the tables in the tail), `screen masks: pipeline P's
+  stereo|per-eye twin reads the index at cb spaceS bR register N.c -> slot K` and `... is a mask producer: its reads
+  at eye-atlas UV mapped (...)`, `screen masks: pipeline P, a mask producer, made again into the left|right eye's
+  focus view`, `screen masks: the game's mask M ... isn't a room (...): our texture T ... made for it` and
+  `screen masks: pipeline P, a mask producer drawing the game's mask M ... made again into the left|right eye's focus
+  view in our texture T` (or `..., not made again into its focus view: <why>`), `screen masks: the index at ... also
+  reads V at other draws (...): those draws keep the game's texture`, one `screen masks: the index at ... (slot K) <decision>` line each time an index's decision changes
+  (resolved, not read back yet, not a room texture, not written by the producer, another texture than before, ...),
+  `screen masks: the descriptor slot K's index names was written again by the game: ...`, `screen masks:
+  pipeline P's per-eye twin: a mask producer kept eye only (<why>)` (its reads can't all go to slice 1: a binding also
+  read elsewhere, with a texel offset or by Load, or a bindless read at the eye-atlas UV; it is then doubled as before),
+  and `screen masks: per second: producer draws N (eye only N), index copies N, reads back N, table descriptors
+  written N, our CPU T ms; slots resolved R of K known; MSAA depth fills N (refused N)`. Under MSAA a producer's room
+  read made from the multisampled depth (the pass graph, two passes up at most) by a pass kept single (a single-sample
+  32-bit float depth of its size, as ACE's deferred shadows read) has no focus depth in its slice 1: before the
+  producer's focus draw the core fills that slice (mip 0, over both focus views) with sample 0 of the multisampled
+  depth's slice 1 (its compute, exact states only); one it can't fill refuses the producer, so its readers read the eye
+  masks, never a slice 1 that was never written. Each pipeline, room and verdict once: `screen masks: pipeline P, a
+  mask producer's read of room R (WxH fmt F, N sample(s), N mips) at tN spaceS: <verdict>[ -> filled (sample 0, our
+  compute)| -> NOT filled, the producer refused: <why>| -> the producer refused] (the multisampled depth D, N
+  sample(s), N pass(es) up)`; the texture it fills from, once per size: `screen masks: our depth texture for a producer
+  under MSAA made (WxH, R32_FLOAT)`. A mask made by a **compute** pass (an ambient-occlusion
+  pass: a sample at a UV made from the thread id, a position rebuilt from its depth by a 4x4 block, a store at the
+  thread's pixel) is recognised by structure and named, not made again: its mask stays the eye's (`screen masks:
+  compute pipeline P (cs H, X x Y x Z threads) makes a screen-space mask from depth (... registers R ...): no compute
+  producer is made again for the focus views, its mask stays the eye's`, once per shader; the registers its UV is
+  made with say whether a dispatch offset moves it per eye). While the masks are on, diagnostics name what such a
+  producer does, for focus-resolution compute producers to come: `screen masks: ao dispatch: producer pipeline P (cs
+  H, X x Y x Z threads), groups ... dispatch #N of a direct|compute list ...: <bindings>` at its dispatches in its first
+  8 frames and again when its UAVs change, `ao dispatch: K after producer P: ...` for the 4 compute dispatches after it
+  on its list (a blur), each binding with its resource, size, slices, mips, format and whether it is a room (and the
+  depth room last bound as a depth target); `screen masks: ao cb values: ...` its constant-buffer rows (its UV's, and
+  8, 12, 13 as far as it reads) and a bindless read's index and texture, copied on the GPU, never a Map; `screen
+  masks: ao dispatches per frame: ...` when they change (2: one per eye, 1: one over both eyes); and `screen masks:
+  mask texture changed: ...` when the texture behind a material's mask index changes (resource, size or room).
+  A slot that was resolved and stops being so says why once per slot and reason (`screen masks: slot K (texture T) no
+  longer resolved at frame F (the index <decision>); our producer twin last drew it at frame G`). `[experiment]
+  ace_multiview_mask_writers=1` (a diagnostic, off by default) names whatever else writes a resolved slot's texture
+  (a draw into it, a dispatch's UAV, a copy, a resolve or a clear), once per texture and writer, 48 lines at most:
+  `screen masks: writer: slot K's texture T (WxH fmt F) written in frame N by <how>: pipeline P (cs|vs/ps hashes) in
+  a direct|compute or copy list L (not its producer)`.
+  In a focus culling split list, a twin reading masks with no slot of ours to read at its draw (no slot resolved,
+  masks suspended, a heap without the core's table, another heap) draws its focus views with the focus constants and
+  no slot resolved: they read the eye masks, and the draw is no blocker (`focus cull: a split draw whose twin reads
+  masks, with no mask slot of ours to read here (<why>): ...`, twice per why). Only a draw with no shader-visible heap
+  set at all is left to the eyes.
+  ACE's mod sets it from `[experiment] focus_screen_masks` (1 unless 0).
+  **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
+  a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a
+  per-view mip bias to its implicit-LOD samples (Sample becomes SampleBias, a SampleBias adds it to its own bias, a
+  SampleGrad's gradients are scaled by 2^bias), read from the core's constants (row 6.y the eyes', 6.z the focus
+  views'), so the eyes sample coarser mips while the focus views keep the game's. SampleLevel (depth pyramids, LUTs,
+  chosen mips), comparisons (shadow maps), loads and gathers are never touched, and only stereo scene draws have
+  twins (no UI, no post pass); a render target read as a texture has one mip, so a bias leaves it as it is. With
+  focus culling's split lists the eyes are drawn by the focus-flag twin too (flag 0), every stereo draw of a list
+  alike. Per-eye draws (stage PER_EYE) keep the game's pipeline for the eyes, unbiased. The amount is the player's
+  (`[quad] periphery_detail_lower`, `periphery_detail_mips` in hundredths of a mip level; live, through the
+  constants: no pipeline is made again); the core's `[experiment] ace_multiview_periphery_mip=0` takes it out. A
+  pixel shader the bias can't be added to is made without it (its eyes at the game's detail). Log lines to search
+  for: `d3d12 multiview: periphery texture detail: ON|off` (at start), `... pipeline P's doubled|focus-flag twin's
+  pixel shader carries the per-view mip bias (N sample(s) biased)` and `... twin made WITHOUT the mip bias (<why>)`,
+  and `d3d12 multiview: periphery texture detail: eyes +L mip level(s), focus views +0 ...; twins so far N with the
+  bias (S samples), M without` at each change. ACE's mod sets it.
+  **Quarter-width stereo pairs** (`SqvfrD3D12MultiViewStart.widenQuarterStereo`, appended to ABI 1 2026-12-19; 0 and
+  every mod built before it: a pair is taken as it is). 1: a pass that sets two side-by-side viewports each a quarter
+  of its target's width (a room, or since 2026-12-20 a target that isn't one: rooms off or refused, as the replay;
+  a game's own half-resolution stereo pair in a full-width target, such as ACE's per-pixel flags, which its
+  transparency composite reads at the pixel to keep spray off the car) has them and its scissors
+  widened to the target's halves before the core binds its four views, also when the viewports are set before the
+  target. The player's dev key `[experiment] ace_multiview_flags_width=0` (live) takes it out. Lines: `d3d12
+  multiview: flags: a stereo pair a quarter of its target wide (WxH each in a N-wide room R) widened to the target's
+  halves ...` (once per room), `flags: a stereo pair a quarter of its target wide (WxH each in a N-wide target T that
+  isn't a room: rooms off or refused) widened to the target's halves as the replay does ...` (once per target),
+  `flags: pipeline P (vs H ps H) reads the flags room R (a stereo|one-viewport|other
+  draw, N viewport(s))` (once per pipeline, 48 at most: which draws read those rooms), `rain switches: ...` at each
+  change of the dev keys. A widened pass's stereo draws are split (`[experiment] ace_multiview_flags_eyes_game`, live,
+  1 by default; 0 doubled by the twin as before): the eyes drawn by the game's own pipeline, the focus views by the
+  pipeline's focus-flag twin (made for every stereo pipeline while it is on), as focus culling's split (`flags: a
+  widened flags pass's stereo draws split ...`, once; `flags eyes: ...` at each change; each second with one drawn:
+  `flags: last second N widened flags draws split (...; N split calls made), M not split (<count> <why>, ...); N rect
+  clears made whole; N flags room(s)`). The flags rooms follow the game's re-created ones (a released room is
+  forgotten: `flags: room R released: no longer a flags room (N left)`), and a pass ends when another target is bound. A rect clear of a widened
+  flags target is made whole too, so the halves never keep an older frame's flags (`flags: the game clears its flags
+  room R with N rect(s) ...: cleared whole as well`, once). ACE's mod sets it.
+  The core's dev keys for a widened flags pass (live, 0 by default, no ABI field): `[experiment]
+  ace_multiview_flags_whole_clear=1` clears each flags room and its depth room whole (both slices, the game's own
+  clear values where seen, else 0) at the first draw of the frame's first widened flags pass, and makes a DSV or UAV
+  rect clear of a flags room whole (`flags: whole clear ...`, `flags: the game clears its flags depth room R with N
+  rect(s) ...`, `... as a UAV ...`); `ace_multiview_flags_two_viewports=1` keeps the game's two viewports for the
+  pass's eyes and binds the four only around its focus draws (`flags: a widened flags pass keeps two viewports ...`).
+  **Frame generation's inputs from the service** (`SqvfrD3D12MultiViewStart.framegen`, appended to ABI 1 2026-12-20;
+  0 and every mod built before it: none). 1: the core supplies Sim-QVFR's frame generation with each view's vectors,
+  depth and reactive mask on this path, so a mod hands nothing of its own. It needs stage POST and `focusAa`
+  `SQVFR_FOCUS_AA_AUTO`, with your observer calling `focus_aa_after_upscaler` (else `d3d12 multiview: framegen:
+  inputs provider OFF: the mod asked for it, but ...`). What the mod hands, in that call's `SqvfrFocusAaInputs`
+  (appended 2026-12-20 after `exposure`): `motion` (the upscaler's own vector input, the camera's motion and the
+  objects' packed together, never a velocity texture of the objects alone), `depth`, `reactive` (the upscaler's "bias
+  current colour" mask, or null) with `reactiveBits` (how frame generation reads its bits), and `inputBase[3][2]`, each
+  input's eye region base as the upscaler's subrect (`[0]` depth, `[1]` motion, `[2]` reactive; a struct cut before
+  it: x = eye x the eye's width in a texture holding both eyes, else 0), and `inputSize[2]`, the region's width and
+  height (the upscaler's render subrect, below the eye's size in an upscaling mode; 0 or a struct cut before it: the
+  eye's). What the core does: right after that call, on the game's list, it copies each input's eye region out of
+  slice 0 into a ring of 3 textures of its own per view (resting in `NON_PIXEL_SHADER_RESOURCE`), from the state that
+  list's own barriers left it in, never another (not exact: nothing copied, that frame not fresh); a depth-stencil
+  depth (D32 or D16) is copied whole into a stage first. The rings are optional memory: the core's memory guard
+  refuses them past its share and lets them go when it sheds (`framegen: the memory guard sheds: frame generation's
+  rings let go ...`, `... restored ...`); frame generation then repeats the real frame. No eye copied within 90
+  frames: no focus view is copied either (`framegen: focus view E's copy skipped: eye N not copied within 90 frames
+  ...`). The reactive
+  mask is copied there and then (a game may clear its flags at the frame's end). The focus views' (views 2-3): focus_aa's
+  own vectors (RG16F, focus pixels, towards the frame before with the box's move in: they end in the previous box) and
+  depth, copied in its deferred list right after it ran; a frame whose focus history was reset (a box jump, a size
+  change) is never fresh. Each view is handed over by the table's `framegen_view(view, &v)` (appended after
+  `focus_aa_after_upscaler`): `api` 1, the core's textures, `width` x `height` the eye's render size or the focus
+  view's, `fresh` 1 only for the copy of the frame the focus image handed to the compositor was drawn in, and only
+  once; `jitter` the content's shift (where the unjittered point is drawn) in the view's texels, from each eye's drawn
+  projection offsets (x by the eye pair, y less that eye's own mean: an eye whose y jitter runs the other way keeps
+  it), times the density for a focus view; `depthTerms` from the drawn projection's z and w rows (`depth = t0 + t1 /
+  distance`; not known: no depth handed, never an assumed near plane); `headRemoved` 0. `framegen_caps(&c)` says what
+  it can answer now (vectors once both eyes were copied within 90 frames, depth once both eyes' terms are known,
+  focusVectors once the focus views' were). Answer your own `framegen_caps` / `framegen_view` with these (ACE's mod
+  does), or leave yours reporting no vectors: the core then answers from the service itself (`mod api: frame
+  generation: the mod's own caps report no vectors: the D3D12 multi-view service's inputs answer ...`, once). Your own
+  answer always wins. Frame generation's D3D11On12 device works inside the core's own scope: none of its D3D12 objects
+  or submissions pass the service's hooks. Lines: `d3d12 multiview: framegen: inputs provider ON|OFF ...` (at start),
+  `framegen: view V (eye|focus view E) first hand-over: <source> WxH (<each input's format and base>); <reactive
+  mask or why none>; states NON_PIXEL_SHADER_RESOURCE; jitter: drawn - plain projection X,Y eye px, the drawn offsets'
+  content shift X,Y eye px x density -> X,Y texels; depth handed|NOT handed = t0 + t1 / distance (residual R);
+  reactiveBits 0xB; head motion left in; fresh|NOT fresh (<why>; entry frame F, image frame G)` (once per view),
+  `framegen: eye E depth terms from the drawn projection's z and w rows: depth = ... (residual R)` or `... NOT known:
+  <why>` (at each change), `framegen: eye E's inputs not copied this frame: <why>` (12 at most) and each second
+  `framegen: last second: handed N eyes (F fresh) / M focus views (F fresh); not fresh: <count> <why>, ...; copied N
+  eyes, M focus views; refused N by state (not exact), M otherwise (last: <why>); own scope: N scopes, passed through
+  N submissions, N root signatures, N lists, N heaps`. ACE's mod sets it when the player has frame generation on.
+  `ace_multiview_ghost_probe=1` (a diagnostic) names each flags room's clears and copies once a second (`ghost probe:
+  clears: flags room R (...): last second <kind> xN <rects> in list L (...), <order>; ...`), counts our writes to
+  slice 0 of any room each second (`ghost probe: our writes to slice 0 of a room, last second: N -> PASS (none)`, or
+  `-> CHECK` naming the site and room; the flags clear keys' writes counted apart, on purpose), and, every 60 frames,
+  copies a window of 4 frames on the GPU (exact states only, the left eye's central half into readback buffers read 8
+  frames later on a thread of its own): the flags at their last draw and at their reader, the scene depth where each
+  pass that writes it ends and again at the reader (a multisampled one by sample 0, our compute), the depth fade, the
+  AA's depth (the MSAA resolve's t2, the upscaler's depth input, or a copy of a depth room: `ghost probe: the AA's
+  depth: <route>: ...`), and at the packing pass ACE's eye velocity and the pass's projection rows. Each copy takes
+  ACE's frame by GPU order: a flags room's whole clear (once an ACE frame) is the marker, numbered as its list is
+  submitted (`ghost probe: frame marker: ...`); only copies of one ACE frame are paired (`ghost probe: window W (...):
+  flags at their reader against their last draw (...): P pair(s) of one ACE frame (dropped D: ...), differ N, matching
+  the frame before's and not this one M, unchanged while the truth changed U a pair (...); by our frame counter K of J
+  pair(s) would mix ACE frames`; `... against the scene depth of the same ACE frame: fade depth ...; scene depth at the
+  flags' reader ...; AA depth (<route>) ...`; `... velocity: ... disagreeing with the camera motion rebuilt from the
+  scene depth and the packing rows by more than 1 eye px D, their mean offset ...`). Each temporal pass's history and
+  inputs are named once (`ghost probe: temporal pass <the MSAA resolve | the upscaler>: <binding> <texture> a room
+  (...), our writes to its slice 0 so far N | not a room; ...`). `ace_multiview_ghost_bisect=1` changes one switch at a
+  time from the first flags pass, 20 s a phase, 10 phases (all on, flags widening off, whole clear on, two viewports
+  on, depth-fade substitution off, per-eye focus redraws off, composite redraw off, focus views off entirely (each list
+  latches the GPU profile's P2: the eyes alone, the rooms still made), the rooms' slice-1 copies, resolves, clears and
+  fills off, focus AA off (the GPU profile's P1)) and logs each phase with the probe's sums (`ghost bisect: phase P<n>
+  begins (...) at T s; the last phase ...: windows K: flags P pair(s) ...: N / M / U a pair; fade depth M / U ...;
+  scene depth at the reader ...; AA depth ...; velocity ...`).
+  **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
+  rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
+  a target (any render target or the depth, not only the first: ACE's per-eye transparents write accumulation and
+  reveal at once) of a pass that drew focus views this frame or last (not the scene colour itself) and that reads
+  nothing in the eye layout
+  (a transparency composite: the transparents' rooms and the flags) is made again on slice 1, and the scene copy is
+  taken again after it, so the focus views get what it adds (spray, glass). Line: `post: the scene colour's composite:
+  pipeline P (vs H ps H) reads N room(s) the stereo passes drew this frame or last and writes the scene colour R: made
+  again on slice 1 ...` (once per pipeline). One that writes the scene colour or reads a flags room and isn't taken
+  says why, once per pipeline and reason: `post: not the scene colour's composite: pipeline P (vs H ps H), <why>; it
+  writes|doesn't write the scene colour R[, reads a flags room]; room reads (N, M with focus passes drawn this frame
+  or last): R fmt F drawn|NOT drawn, ...; atlas-size reads outside the rooms N (...) (the memory guard: N room(s) left
+  out so far): kept single, its focus views without it`. A mask producer whose shaders were diverted once and a later pipeline of
+  them isn't says why (`screen masks: pipeline P (vs H ps H), a mask producer's shaders, not drawn by its per-eye
+  twin: <why> (viewports N, the first X,Y WxH; eye WxH)`, once per pipeline and reason).
+  **GPU profile** (a core diagnostic, no ABI field: `[experiment] mv12_gpu_profile=1`, off by default). GPU timestamps
+  around each piece of the service's work (the deferred list: its prep (camera motion, the exposure copy, the read
+  barriers), its upscale and in it the copy in, vectors, evaluate and hand back, the tail and final redraws and the
+  publish copy; in the game's lists the final redraw, post passes, per-eye redraws, mask producers (a room's: eye and
+  focus in one draw) and plain mask producers (focus only), ExecuteIndirect argument copies, slice copies and
+  resolves, the scene copies and the focus AA copies) and around each game direct list, read a few frames late with no
+  wait:
+  `gpu profile: <phase>, F fps, ...: ms a frame: GPU busy B (game lists G + deferred list D; ...); ...` once a
+  second. Then an A/B cycle (`mv12_gpu_profile_start_s`, 60 s after the focus views are on;
+  `mv12_gpu_profile_phase_s`, 20; `mv12_gpu_profile_cycles`, 2): P0 as configured, P1 no focus AA, P2 no focus views
+  (the eyes alone), P3 no post or final redraw, each latched by a list at its reset, logged as `gpu profile: phase
+  <P> begins ...; <the last phase> measured ...` and closed by `gpu profile: summary over N cycle(s): ...` (the parts
+  as differences of the phases). The focus image goes away in P2 and P3. `mv12_gpu_profile_split_phases=1` (off by
+  default) adds P4 (as P3, stereo ExecuteIndirects for the eyes only) and P5 (as P3, stereo direct draws for the eyes
+  only): the doubling's share of each; they mix the game's pipelines and the twins for the eyes in one list, which all
+  or none otherwise never does. `mv12_gpu_profile_mask_phase=1` (off by default; only with focus screen masks on) adds
+  P6, as P0 with the masks off as a refused producer leaves them (producers not made again, readers read the eye
+  masks): the masks' cost is P0 - P6 in the summary; its first skip says `gpu profile: P6: mask producer ... not made
+  again`. `mv12_gpu_profile_settle_s` (3) is each phase's unmeasured start. `mv12_gpu_profile_stats=1` adds one pipeline
+  statistics query per game direct list (VS invocations, primitives into and out of the clipper, PS invocations).
 - **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
   multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
   `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
@@ -433,14 +1201,14 @@ default and when it's called. Any method you don't override answers "the core's 
 | --- | --- | --- |
 | **QVFR, a fixed box** (rung 3, the demo) | Four views drawn, two composed, the focus box centred | `has_qvfr` 1, `qvfr_start`, the layout queries (`qvfr_eye_columns`...; as `mod.json`'s `image`, section 7), and the views drawn where `host->view_rect` says. No frame records: `qvfr_take_frame` answers 0 and the core centres the box. A D3D11 game answers `qvfr_composable` 0 and `qvfr_compose_d3d11` 1 (Sim-QVFR's D3D11 compositor); with `qvfr_composable` left at its default, the D3D12 compositor is asked and a D3D11 game isn't composed. Report multi-view with `qvfr_multi_view`. |
 | **QVFR, a moving box** (eye tracking, per-frame sizes) | The focus box where the player looks | Everything above, plus a frame record per frame: `qvfr_take_frame` fills `SqvfrViews4Frame` with what that frame was drawn with (each eye's outer and focus tangents, the focus camera's turn, the views' sizes), in drawing order; `qvfr_latest_frame` the same without taking it. `qvfr_note_views` gives you the FOV the game renders with. |
-| **QVFR with the views in your own textures** (your own DLSS) | The same four views, for a game that renders each view into a texture of its own and whose mod runs its own DLSS or TAA per view (an OpenVR game through OpenComposite) | `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1: the core offers the game only the periphery's size (times `qvfr_offer_scale`, when its targets need room beside the eyes it draws), the game draws its two eyes there, and you draw the focus views into textures of your own. At every xrEndFrame `qvfr_views_atlas_rects` hands the core one texture with all four views (the game's eye images copied in, each eye's region of its submitted image in `rects`) and their places in it. `qvfr_focus_dlss` 1 when your mod runs the focus views' upscaler: the headset menu then offers their DLSS mode and preset, handed to you by `qvfr_set_dlss`. `defer_swapchain_destroy` 1 when the game destroys swapchains on another thread than its frames' (OpenComposite games). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"` (README section 8). The reference for this hand-off is Sim-QVFR's own ACC adapter (`src/games/acc/adapter.cpp` in Sim-QVFR's source: its API route). Since 2.0.1 ACC no longer uses that route by default: it draws the four views inside ACC's own engine, which changes ACC's code (its `mod.json` declares `patchesGameCode`), and the API route stays only behind the developer key `[experiment] acc_rendering_method=api`. The API route is still the one to copy for a mod that works at the API layer. |
+| **QVFR with the views in your own textures** (your own DLSS) | The same four views, for a game that renders each view into a texture of its own and whose mod runs its own DLSS or TAA per view (an OpenVR game through OpenComposite) | `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1: the core offers the game only the periphery's size (times `qvfr_offer_scale`, when its targets need room beside the eyes it draws), the game draws its two eyes there, and you draw the focus views into textures of your own. At every xrEndFrame `qvfr_views_atlas_rects` hands the core one texture with all four views (the game's eye images copied in, each eye's region of its submitted image in `rects`) and their places in it. The `eyes` it hands you are the game's swapchain images, already released to the runtime: on Varjo they read back black, so copy each eye from your own eye image (the source of the game's copy into that swapchain image), and use `eyes` only to tell which view is which. `qvfr_focus_dlss` 1 when your mod runs the focus views' upscaler: the headset menu then offers their DLSS mode and preset, handed to you by `qvfr_set_dlss`. `defer_swapchain_destroy` 1 when the game destroys swapchains on another thread than its frames' (OpenComposite games). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"` (README section 8). The reference for this hand-off is Sim-QVFR's own ACC adapter (`src/games/acc/adapter.cpp` in Sim-QVFR's source: its API route). Since 2.0.1 ACC no longer uses that route by default: it draws the four views inside ACC's own engine, which changes ACC's code (its `mod.json` declares `patchesGameCode`), and the API route stays only behind the developer key `[experiment] acc_rendering_method=api`. The API route is still the one to copy for a mod that works at the API layer. |
 | **QVFR at the D3D12 level** | The same, for a D3D12 game | See section 2, "D3D12 games": what today's core has, and what you build yourself. |
 | **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. A game whose eye targets are made once while its focus sizes stay live (its periphery and eye scale apply only at its next start): also answer `qvfr_periphery_next_start` with 1 (appended 2026-12-08; an older core ignores it), and the headset menu says so on its Resolution rows. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
 | **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
 | **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views, by NVIDIA DLSS or AMD FSR as the player's `[dlss]` settings say | The core runs the upscaler for you (appended to ABI 1 on 2026-12-16): hand `sqvfr::upscale_evaluate` each view's colour, depth, motion vectors and the jitter it was drawn with; the core picks DLSS or FSR from the player's `[dlss]` settings and the GPU, makes and remakes the features, and writes the result where you say. Each frame ask `sqvfr::upscale_state` (on, the render scale to draw a focus view at, the mip bias) and `sqvfr::upscale_jitter` (the jitter to draw with). No motion vectors of your own: `sqvfr::vectors_make` with `SQVFR_VECTORS_UPSCALER` makes them, and its `motionTexture` passes straight in. "The upscaler service: the details" below. (Older ways, kept: apply `qvfr_jitter_views` to the cameras you draw with and `qvfr_set_dlss` for the settings, and run your own upscaler; `qvfr_target_sizes` reports render and output sizes.) |
-| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 replay composition through D3D11On12) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game. Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. A game without motion vectors of its own can have the core make them (appended to ABI 1 on 2026-12-12): hand `sqvfr::vectors_make` each view's depth and its camera of this frame and the last, and `sqvfr::framegen_view_from` turns the result into this entry's answer ("The vector helper: the details" below). "Frame generation: is it running?" below has the log lines that say why it isn't. |
+| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 composition through D3D11On12, its replay or the multi-view path) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game (on the D3D12 multi-view path with its start's `framegen` 1 the core supplies them: section 2, "Frame generation's inputs from the service"). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. A game without motion vectors of its own can have the core make them (appended to ABI 1 on 2026-12-12): hand `sqvfr::vectors_make` each view's depth and its camera of this frame and the last, and `sqvfr::framegen_view_from` turns the result into this entry's answer ("The vector helper: the details" below). "Frame generation: is it running?" below has the log lines that say why it isn't. |
 | **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. The mask's triangles are the core's (appended to ABI 1 on 2026-12-12): hand `sqvfr::focus_mask_mesh(host, area, margin, width, height, out, &share)` the area and margin `qvfr_set_focus_mask` gave you, with the four values of the last `qvfr_set_focus_visible` copied into `area.visible` (that area always says the whole box; the part the headset shows comes separately, and only differs where the runtime composes the views itself: leave it out and you mask less than the compositor leaves out), and your focus view's size in texels; you get a triangle list in the focus view's clip space (exactly what the compositor leaves out, the margin kept) and the share of its texels saved. Ask when the shape, the margin, the visible part or the focus view's size changes and keep the mesh, not every frame. Draw it into the focus viewport's depth at the nearest depth (a viewport whose MinDepth and MaxDepth are both the near value), depth only, before the pass's first depth-tested draw, and put the game's state back. The core clamps what you hand over as its own path does (a radius 0..1, an outline's points 0..1) and treats a value that isn't finite as nothing to mask. The log says `focus mask mesh (<modId>): asked for ...` for a set of inputs not among the last few asked (32 lines a process). An older core answers 0 (no mesh): go on without a mask. |
 | **View crop** | The game stops drawing the edges a helmet would hide | Turn on `fovCrop` (section 7). Nothing else when the game renders the field of view OpenXR gives it: the core narrows it. A game with fixed cameras has to apply the layout's `cropWidth` / `cropHeight`. |
 | **Helmet overlay** (racing-style games) | A visor round the view, lit by the scene | Nothing: the core draws it over the composed eyes. Turn on `helmet` in your game's `features` (section 7) so the launcher offers it. |
@@ -1012,7 +1780,7 @@ The lines a mod's author meets:
 | --- | --- |
 | `framegen: on (2x: ...)` | Running: your vectors are in use. |
 | `framegen: off` | The player has it off. `sqvfr::framegen_wanted(host)` is false: draw no vectors. |
-| `framegen: off (this game's mod delivers no motion vectors yet)` | `framegen_caps` isn't answered, or its `vectors` is 0 (also: a mod built before these entries, or a core older than them). |
+| `framegen: off (this game's mod delivers no motion vectors yet)` | `framegen_caps` isn't answered, or its `vectors` is 0 (also: a mod built before these entries, or a core older than them). On the D3D12 multi-view path with `framegen` 1 in its start: no eye copied within 90 frames yet (the per-second `d3d12 multiview: framegen: last second: ...` line says why). |
 | `framegen: off (not QVFR composed by the layer)` | The launch isn't composed by the layer's D3D11 compositor (QVFR off, or a path it doesn't compose). |
 | `framegen: off (native quad views: the runtime composes the views)` | The headset's runtime composes the four views itself. |
 | `framegen: off (the game waits for frames on another thread than it ends them; ...)` | Your game calls xrWaitFrame on one thread and xrEndFrame on another. The D3D11 compositor can't generate frames for it today: nothing a mod can change. |
@@ -1072,6 +1840,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `focus_mask_mesh` | Appended to ABI 1 (2026-12-12). The focus mask's triangles for your focus view's size, from the area and margin `qvfr_set_focus_mask` gave you with `qvfr_set_focus_visible`'s four values in `area.visible`, and the share of the view's texels they cover (`sqvfr::focus_mask_mesh`; section 5, "Focus mask and corner radius"). Ask when an input changes, not every frame (the core keeps the last few meshes, so the wrapper's count-then-fill builds one). Any thread; a brief lock. Logs `focus mask mesh (<modId>): asked for <shape>, margin <n> texels, a <w>x<h> focus view: <v> vertices (<t> triangles), <p>% of its texels saved` for a set of inputs not among the last few asked (32 lines a process). 0 and an empty mesh from an older core (`sqvfr::focus_mask_mesh_offered` false): draw no mask. |
 | `vectors_make` | Appended to ABI 1 (2026-12-12). The vector helper: one view's motion vectors made by the core from its depth and its camera of this frame and the frame before, into the core's own textures (`sqvfr::vectors_make`, `sqvfr::framegen_view_from`; section 5, "The vector helper: the details"). Once a frame per view and purpose, on the thread that draws with the game's immediate context. Logs `vectors: <modId>: view <n> (<purpose>): ...` at the first call and each change, `... refused: <why>` when it can't. 0 from an older core (`sqvfr::vectors_offered` false): make your own vectors or report none. Appended to its structs (2026-12-16): moving volumes (`SqvfrVectorsView::volumes` to `volumeMatrixCount`, `SqvfrVectorsVolume`, `SqvfrVectorsOut::volumesTaken` to `volumesThroughParent`); a core built before them ignores them and leaves the counts 0. |
 | `upscale_start`, `upscale_state`, `upscale_jitter`, `upscale_evaluate`, `upscale_stop` | Appended to ABI 1 (2026-12-16). The upscaler service: your views through DLSS or FSR by the player's `[dlss]` settings (`sqvfr::upscale_*`; section 5, "The upscaler service: the details"). `_state` and `_jitter` from any thread; `_evaluate` once per view and frame on the thread that draws with the game's immediate context. Logs `upscale: <modId>: ...`. False from an older core (`sqvfr::upscale_offered` false): draw without an upscaler. |
+| `d3d12_multiview` | Appended to ABI 1 (2026-12-20), experimental. The D3D12 single-pass stereo to four views service's table (section 2, "D3D12 single-pass stereo to four views"). Null or beyond `size` from an older core: not offered. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |
@@ -1223,6 +1992,21 @@ is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named i
 can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
 (section 9: signed with your certificate).
 
+`accept` (optional, in `openvr`) names files you accept there in place of what `provide` names, for a game whose
+standalone release of your mod puts its own proxy `openvr_api.dll` there (one that, started by the launcher, passes
+through to OpenComposite):
+
+```json
+"openvr": { "dll": "x64\\openvr_api.dll", "provide": "openvr_api.dll",
+            "accept": [{ "contains": "ams2_qvfr_proxy_mode" }] }
+```
+
+Each entry is a text the file has (ASCII, 8 to 64 characters, found as ASCII or as UTF-16; up to 4 entries): pick one
+only those files have, such as an export name of your proxy. Such a file is checked before OpenComposite's name (a
+proxy that loads OpenComposite may name it): the launch check says it is one your mod accepts and offers no Fix, the
+Fix never copies over it, and removing your mod leaves it, SteamVR's backup beside it. Without `accept`, a proxy that
+names OpenComposite counts as another OpenComposite build: the check warns, and its Fix replaces the proxy.
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe
@@ -1255,8 +2039,9 @@ line doesn't appear in ATS or ETS2. To see it, give `hello` your own game's entr
 | `text` | static words, or with `"status": true` and a `key` a live line your mod writes (below) | `text`, `status` |
 | `image` | a PNG of your mod's folder (512 KB and 1024 x 1024 at most), shown up to 200 px high | `file`, `caption` |
 
-Every entry can also have `label`, `help` (the line under it), `tooltip` (shown on hover), and `show_if` / `enable_if`
-naming another toggle, choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
+Every entry can also have `label`, `help` (the line under it), `tooltip` (an ⓘ after the label shows it, as Sim-QVFR's
+own settings show their help; its control shows it on hover too), and `show_if` / `enable_if` naming another toggle,
+choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
 `"show_if": { "key": "mode", "equals": "fine" }`. A hidden entry isn't shown; a disabled one is greyed out with what
 it waits for. A section's condition applies to every entry in it. Keys are a-z, 0-9 and `_`, up to 32; a section, a
 static text and an image need none. Labels are shown as you write them (not translated). A value is read back up to
@@ -1849,6 +2634,23 @@ Most early bugs are a wrong convention. Check each of these in your own log line
 - **Fix:** set the predicate off (`SetPredication(nullptr, FALSE)`) around your own clears, copies and draws, and put
   the game's back after (the core's own services already do this for their work).
 - **Field:** none: your own draws.
+
+### Flickering black frames on Varjo headsets
+
+- **See it:** with frame generation on, every other frame is black (or stale) on a Varjo headset; the same game is
+  fine with frame generation off, and on other headsets.
+- **Log:** at the session's start, `framegen: the warp reads the released output image (runtime Varjo ...)` (the bug)
+  or, with the fix, `framegen: the warp reads a copy taken before release (runtime Varjo ..., which shares a released
+  image with its compositor; [experiment] framegen_copy_before_release=auto)`, then
+  `framegen: copy before release: the output's WxH image ... copied before each release`.
+- **Cause:** in the core: the generated frame was warped from the image the real frame was composed into, read after
+  that image went back to the runtime (xrReleaseSwapchainImage). Varjo's runtime shares a released image with its
+  compositor, so the read came back black.
+- **Fix:** in the core: on such a runtime the composed image (and the focus layer's) is copied just before its
+  release and the warp reads the copy; other runtimes read the released image as before, with no copy.
+  `[experiment] framegen_copy_before_release=1` / `0` forces it on or off for an A/B. Your own mod's reads of the
+  game's swapchain images have the same trap: read the game's own render targets, never a released swapchain image.
+- **Field:** none.
 
 ## 12. When working on this as an agent
 

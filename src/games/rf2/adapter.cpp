@@ -82,7 +82,7 @@ public:
         simqvfr::games::QvfrRegulatorStatus r;
         if (analysis())
             r.active = renderer.regulator_status(r.focus, r.periphery, r.peripheryPercent, r.densityPercent, r.cutPeriphery,
-                                                 r.cutDensity);
+                                                 r.cutDensity, r.gpuMs);
         return r;
     }
     // The ini's feather, corner radius, outline and the focus box's vertical offset (at the start and live).

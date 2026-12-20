@@ -349,6 +349,7 @@ inline SqvfrFocusImage to_c(const FocusImage& f) {
     c.box = f.box;
     c.boxY = f.boxY;
     std::memcpy(c.offset, f.offset, sizeof(c.offset));
+    c.serial = f.serial;
     return c;
 }
 
@@ -359,6 +360,7 @@ inline FocusImage from_c(const SqvfrFocusImage& c) {
     f.box = c.box;
     f.boxY = c.boxY;
     std::memcpy(f.offset, c.offset, sizeof(f.offset));
+    f.serial = c.serial;  // (0 from a mod built before it: not checked)
     return f;
 }
 

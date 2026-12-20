@@ -12,6 +12,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/d3d12_multiview.h"
 #include "engine/texture_widen.h"
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
@@ -350,17 +351,23 @@ static void focus_layer_alpha_for_runtime(XrInstance instance) {
          encoded ? "in sRGB-encoded values (Pimax blends those)" : "in linear light (as OpenXR says)");
 }
 
-// copy_at_release unset in the ini: on for Varjo's runtime only. Varjo shares a released swapchain image with its
-// compositor, so the D3D11 compositor's reads at xrEndFrame came back black or stale (issue 61); other runtimes give
-// the image as released and skip the copy's GPU time and memory.
+// Varjo's runtime shares a released swapchain image with its compositor: a read after xrReleaseSwapchainImage comes
+// back black or stale (issue 61). Other runtimes give the image as released.
+static bool runtime_shares_released(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("varjo") != std::string::npos;
+}
+
+// copy_at_release unset in the ini: on for a runtime that shares released images (runtime_shares_released), so the
+// D3D11 compositor's reads at xrEndFrame aren't black; other runtimes skip the copy's GPU time and memory.
 static void copy_at_release_for_runtime(XrInstance instance) {
     if (!experiment.views4ComposeD3D11 || game->qvfr_separate_views())
         return;  // not read from the game's swapchain image (LMU: its own eye images)
     const std::string name = runtime_name(instance);
     const bool known = !name.empty();
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    experiment.copyAtRelease = lower.find("varjo") != std::string::npos;
+    experiment.copyAtRelease = runtime_shares_released(name);
     logf("experiment: copy_at_release for the runtime %s: %s", known ? name.c_str() : "(unknown)",
          experiment.copyAtRelease ? "on (Varjo shares a released image: composed from a copy taken at release)"
                                   : "off (the released image read at xrEndFrame; [experiment] copy_at_release=1 forces it)");
@@ -386,6 +393,10 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
         copy_at_release_for_runtime(instance);
+    if (XR_SUCCEEDED(r)) {
+        const std::string name = runtime_name(instance);
+        framegen_copy_for_runtime(name, runtime_shares_released(name));
+    }
     if (XR_SUCCEEDED(r)) {
         {
             std::lock_guard guard(quad.mutex);
@@ -495,6 +506,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.outChain = XR_NULL_HANDLE;  // the session's: destroyed with it
         v4d3d11.outImages.clear();
         v4d3d11.outLast = v4d3d11.focusLast = UINT32_MAX;
+        v4d3d11_framegen_copies_end();
         v4d3d11.outDensity = {};
         v4d3d11.retiredChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.retiredFrames = 0;
@@ -918,6 +930,11 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
     auto* d3d12Images = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
     for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
         d3d12_trace_register_image(d3d12Images[i].texture, size.first, size.second, i);
+    if (mv12::running()) {  // (the multi-view service traces the final pass back from these)
+        std::vector<ID3D12Resource*> textures;
+        for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) textures.push_back(d3d12Images[i].texture);
+        mv12::swapchain_images(swapchain, textures.data(), static_cast<uint32_t>(textures.size()));
+    }
     {
         std::lock_guard guard(quad.mutex);
         if (swapchain == quad.appChain) {
@@ -991,6 +1008,7 @@ void deferred_destroys_flush(const char* where) {
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
     framegen_swapchain_destroyed(swapchain);  // a kept frame showing it isn't shown again
+    if (mv12::running()) mv12::swapchain_gone(swapchain);
     {
         std::lock_guard guard(chainMutex);
         chainSizes.erase(swapchain);

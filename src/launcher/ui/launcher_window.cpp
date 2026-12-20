@@ -301,6 +301,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         break;
     case WM_RBUTTONDOWN: {  // a custom shape's point removed (right click on it in the preview)
+        app.keyboard = false;  // pointer use: no focus rings (:focus-visible)
         if (app.popup.open || app.sheet.open || app.dragging != kNone)
             return 0;
         const Hit* h = hit_at(dip(lParam, false), dip(lParam, true));

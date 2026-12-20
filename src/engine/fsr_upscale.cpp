@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -268,12 +269,12 @@ void version_of(const char* name, int (&v)[3]) {
 }
 
 // The runtime's providers on this device, logged by name; the one Provider asks for chosen (0: no override).
-void choose_provider() {
+void choose_provider(ID3D12Device* device) {
     uint64_t count = 0;
     ffxQueryDescGetVersions q{};
     q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
     q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    q.device = bridge.device();
+    q.device = device;
     q.outputCount = &count;
     if (rt.ffx.Query(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0 || count > 64) {
         s.providers = "(the runtime lists none)";
@@ -325,7 +326,7 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, Provider provider, st
         return false;
     if (!bridge.create_device(adapter.Get(), why))
         return false;
-    choose_provider();
+    choose_provider(bridge.device());
     bridge.started = true;
     return true;
 }
@@ -336,8 +337,7 @@ void set_provider(Provider provider) {
     s.provider = provider;
     s.overrideId = 0;
     s.inUse.clear();
-    if (bridge.started)
-        choose_provider();  // the override for the new choice from the runtime's list
+    if (bridge.started) choose_provider(bridge.device());  // the override for the new choice from the runtime's list
 }
 std::wstring loaded_folder() { return rt.upscaler ? rt.folder : std::wstring(); }
 
@@ -474,6 +474,144 @@ void shutdown(ID3D11DeviceContext* context) {
     s = State{};
 }
 
+// ---- D3D12-direct ----
+
+struct View12 {
+    unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;
+    ffxContext context = nullptr;
+    unsigned long long retireAt = 0;
+};
+
+namespace {
+struct Direct {
+    bool tried = false, started = false;
+    std::string failure;
+    std::mutex lock;  // the retired contexts
+    std::vector<View12*> retired;
+} d12;
+}  // namespace
+
+bool start12(ID3D12Device* device, const wchar_t* dllFolder, Provider provider, std::string& why) {
+    if (d12.tried) {
+        why = d12.failure;
+        return d12.started;
+    }
+    d12.tried = true;
+    if (!device) {
+        why = d12.failure = "no D3D12 device";
+        return false;
+    }
+    s.provider = provider;
+    if (!rt.upscaler && !load_runtime(dllFolder, why)) {
+        d12.failure = why;
+        return false;
+    }
+    choose_provider(device);
+    d12.started = true;
+    simqvfr::logf("fsr: D3D12-direct on the game's device, AMD's runtime from %ls; providers: %s", rt.folder.c_str(),
+                  s.providers.c_str());
+    return true;
+}
+
+View12* create12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
+                 unsigned outputHeight, bool depthInverted, bool hdr, unsigned& result) {
+    result = FFX_API_RETURN_ERROR;
+    if (!d12.started || !device || !renderWidth || !renderHeight || !outputWidth || !outputHeight) return nullptr;
+    auto* v = new View12;
+    v->width = renderWidth, v->height = renderHeight, v->outWidth = outputWidth, v->outHeight = outputHeight;
+    ffxCreateContextDescUpscale desc{};
+    desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    desc.flags = (hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u) |
+                 (depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
+    desc.maxRenderSize = {renderWidth, renderHeight};
+    desc.maxUpscaleSize = {outputWidth, outputHeight};
+    desc.fpMessage = &on_message;
+    ffxCreateContextDescUpscaleVersion version{};
+    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    version.version = FFX_UPSCALER_VERSION;
+    ffxCreateBackendDX12Desc backend{};
+    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    backend.device = device;
+    ffxOverrideVersion over{};
+    over.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    over.versionId = s.overrideId;
+    desc.header.pNext = &version.header;
+    version.header.pNext = &backend.header;
+    backend.header.pNext = s.overrideId ? &over.header : nullptr;
+    ffxReturnCode_t r = rt.ffx.CreateContext(&v->context, &desc.header, nullptr);
+    if (r != FFX_API_RETURN_OK) {  // (an older runtime than these headers: without the version)
+        v->context = nullptr;
+        desc.header.pNext = &backend.header;
+        r = rt.ffx.CreateContext(&v->context, &desc.header, nullptr);
+    }
+    result = r;
+    if (r != FFX_API_RETURN_OK || !v->context) {
+        delete v;
+        return nullptr;
+    }
+    if (s.inUse.empty()) {
+        ffxQueryGetProviderVersion pv{};
+        pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        s.inUse = rt.ffx.Query(&v->context, &pv.header) == FFX_API_RETURN_OK && pv.versionName ? pv.versionName
+                                                                                               : "(not named)";
+    }
+    return v;
+}
+
+bool evaluate12(ID3D12GraphicsCommandList* list, View12* v, const Resources12& res, const Evaluation& e,
+                unsigned& result) {
+    result = FFX_API_RETURN_ERROR;
+    if (!d12.started || !list || !v || !v->context || !res.colour || !res.depth || !res.vectors || !res.output)
+        return false;
+    ffxDispatchDescUpscale d{};
+    d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    d.commandList = list;
+    d.color = ffxApiGetResourceDX12(res.colour, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.depth = ffxApiGetResourceDX12(res.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.motionVectors = ffxApiGetResourceDX12(res.vectors, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    d.output = ffxApiGetResourceDX12(res.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    d.motionVectorScale = {1.0f, 1.0f};
+    d.jitterOffset = {e.jitterX, e.jitterY};
+    d.renderSize = {e.width ? e.width : v->width, e.height ? e.height : v->height};
+    d.upscaleSize = {v->outWidth, v->outHeight};
+    d.enableSharpening = false;  // (Sim-QVFR's own CAS sharpens where the player asks)
+    d.frameTimeDelta = e.frameMs;
+    d.preExposure = 1.0f;
+    d.reset = e.reset;
+    d.cameraNear = e.cameraNear;
+    d.cameraFar = e.cameraFar;
+    d.cameraFovAngleVertical = e.fovY;
+    d.viewSpaceToMetersFactor = 1.0f;
+    const ffxReturnCode_t r = rt.ffx.Dispatch(&v->context, &d.header);
+    result = r;
+    return r == FFX_API_RETURN_OK;
+}
+
+void release12(View12* v, unsigned long long frame) {
+    if (!v) return;
+    v->retireAt = frame + kRetireFrames12;
+    std::lock_guard<std::mutex> lock(d12.lock);
+    d12.retired.push_back(v);
+}
+
+void collect12(unsigned long long frame) {
+    std::vector<View12*> due;
+    {
+        std::lock_guard<std::mutex> lock(d12.lock);
+        for (size_t i = 0; i < d12.retired.size();)
+            if (d12.retired[i]->retireAt <= frame) {
+                due.push_back(d12.retired[i]);
+                d12.retired.erase(d12.retired.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+    }
+    for (View12* v : due) {
+        if (v->context && rt.ffx.DestroyContext) rt.ffx.DestroyContext(&v->context, nullptr);
+        delete v;
+    }
+}
+
 }  // namespace simqvfr::fsr
 
 #else  // no FSR SDK headers in this build
@@ -508,6 +646,22 @@ double take_gpu_ms(View*) { return 0; }
 void shutdown(ID3D11DeviceContext*) {
     ++shutdownCalls;
 }
+
+struct View12 {};
+bool start12(ID3D12Device*, const wchar_t*, Provider, std::string& why) {
+    why = "this build has no FSR SDK (CMake: FFX_SDK_DIR)";
+    return false;
+}
+View12* create12(ID3D12Device*, unsigned, unsigned, unsigned, unsigned, bool, bool, unsigned& result) {
+    result = 0;
+    return nullptr;
+}
+bool evaluate12(ID3D12GraphicsCommandList*, View12*, const Resources12&, const Evaluation&, unsigned& result) {
+    result = 0;
+    return false;
+}
+void release12(View12*, unsigned long long) {}
+void collect12(unsigned long long) {}
 
 }  // namespace simqvfr::fsr
 

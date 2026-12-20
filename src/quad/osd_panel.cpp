@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "osd.h"
+#include "../lang.h"
 #include "showcase.h"
 
 namespace simqvfr {
@@ -357,7 +358,7 @@ std::vector<uint32_t> draw_ab_panel(const AbHeading& heading, const std::vector<
     text(dc, titleFont, L"Stock vs " + heading.qvfrName, kMargin, 22, kOsdWidth / 2 + 120, 66, kPrimary, DT_LEFT);
     {
         const std::wstring now = std::wstring(L"Now: ") + (heading.stockNow ? L"Stock" : heading.qvfrName) +
-                                 (heading.settling ? L" · settling" : L"");
+                                 (heading.settling ? L" | settling" : L"");
         SelectObject(dc, badgeFont);
         SIZE size{};
         GetTextExtentPoint32W(dc, now.c_str(), static_cast<int>(now.size()), &size);
@@ -496,6 +497,106 @@ std::vector<uint32_t> draw_notice_panel(const std::wstring& title, const std::ve
     DeleteObject(bodyFont);
     DeleteObject(bitmap);
     DeleteDC(dc);
+    return out;
+}
+
+std::vector<uint32_t> draw_regulator_panel(const OsdRegulatorCard& card) {
+    constexpr int kW = kRegulatorCardWidth, kH = kOsdHeight, kPad = 28;
+    std::vector<uint32_t> out(static_cast<size_t>(kW) * kH, 0);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = kW;
+    bi.bmiHeader.biHeight = -kH;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!bitmap || !bits) {
+        if (dc)
+            DeleteDC(dc);
+        return out;
+    }
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    const auto font = [](int height, int weight) {  // as the overlay card's
+        return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    };
+    HFONT labelFont = font(21, FW_NORMAL), valueFont = font(25, FW_SEMIBOLD), smallFont = font(18, FW_NORMAL);
+    SetBkMode(dc, TRANSPARENT);
+    fill(dc, 0, 0, kW, kH, kCard);
+    text(dc, labelFont, lang::tr(L"Regulator"), kPad, 22, kW - kPad, 48, kSecondary, DT_LEFT);
+
+    // Two upright gauges: the value now above, "target" its set value under it; full at the target (green), lower
+    // while the regulator holds it down (yellow), greyed for an axis it leaves alone; the floor and the axis's name
+    // under the gauge.
+    const int gaugeTop = 124, gaugeBottom = 362, gaugeWidth = 44;
+    const struct {
+        const OsdGauge& g;
+        const wchar_t* name;
+        int centre;
+    } gauges[] = {{card.focus, I18N(L"Focus"), kW * 3 / 10}, {card.periphery, I18N(L"Periphery"), kW * 7 / 10}};
+    for (const auto& a : gauges) {
+        const OsdGauge& g = a.g;
+        const bool atTarget = g.current >= g.target - 0.5;
+        const uint32_t colour = !g.regulated ? kSecondary : atTarget ? kGreen : kYellow;
+        const int left = a.centre - 70, right = a.centre + 70;
+        wchar_t number[32];
+        swprintf_s(number, L"%.0f%%", g.current);
+        text(dc, valueFont, number, left, 56, right, 88, colour, DT_CENTER);
+        swprintf_s(number, L"%.0f%%", g.target);
+        const std::wstring sub = g.regulated ? lang::trf(L"target {percent}", {{L"percent", number}})
+                                             : std::wstring(lang::tr(L"not regulated"));
+        text(dc, smallFont, sub, left, 88, right, 112, kSecondary, DT_CENTER);
+        const int gl = a.centre - gaugeWidth / 2, gr = a.centre + gaugeWidth / 2;
+        rounded(dc, gl, gaugeTop, gr, gaugeBottom, gaugeWidth, kTrack);
+        const double span = g.target - g.floor;
+        const double share = !g.regulated || span <= 0 ? 1.0 : std::clamp((g.current - g.floor) / span, 0.0, 1.0);
+        const int fillHeight = static_cast<int>(std::lround((gaugeBottom - gaugeTop) * share));
+        const int fillTop = gaugeBottom - std::max(gaugeWidth, fillHeight);
+        rounded(dc, gl, fillTop, gr, gaugeBottom, gaugeWidth, !g.regulated ? mix(kTrack, kSecondary, 0.5) : colour);
+        swprintf_s(number, L"%.0f%%", g.floor);
+        text(dc, smallFont, g.regulated ? std::wstring(number) : std::wstring(), left, gaugeBottom + 4, right,
+             gaugeBottom + 26, kSecondary, DT_CENTER);
+        text(dc, labelFont, lang::tr(a.name), left, gaugeBottom + 26, right, gaugeBottom + 54, kPrimary, DT_CENTER);
+    }
+    if (!card.line.empty()) {  // on two lines where a language's is longer than the card
+        SelectObject(dc, smallFont);
+        SetTextColor(dc, gdi(card.lineTone == OsdTone::Warn   ? kYellow
+                             : card.lineTone == OsdTone::Good ? kGreen
+                                                              : kSecondary));
+        RECT r{kPad / 2, gaugeBottom + 60, kW - kPad / 2, kH - 10};
+        DrawTextW(dc, card.line.c_str(), static_cast<int>(card.line.size()), &r,
+                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    GdiFlush();
+    const auto* src = static_cast<const uint32_t*>(bits);
+    for (int py = 0; py < kH; ++py)
+        for (int px = 0; px < kW; ++px) {
+            const size_t i = static_cast<size_t>(py) * kW + px;
+            out[i] = panel_rgba(src[i], card_alpha(px, py, kW, kH));
+        }
+    SelectObject(dc, previous);
+    for (HFONT f : {labelFont, valueFont, smallFont})
+        DeleteObject(f);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return out;
+}
+
+std::vector<uint32_t> osd_image(const std::vector<uint32_t>& card, const std::vector<uint32_t>& gauges) {
+    if (card.size() != static_cast<size_t>(kOsdWidth) * kOsdHeight)
+        return {};
+    std::vector<uint32_t> out(static_cast<size_t>(kOsdImageWidth) * kOsdHeight, 0);  // clear (premultiplied black)
+    const bool withGauges = gauges.size() == static_cast<size_t>(kRegulatorCardWidth) * kOsdHeight;
+    for (int y = 0; y < kOsdHeight; ++y) {
+        std::copy_n(card.begin() + static_cast<ptrdiff_t>(y) * kOsdWidth, kOsdWidth,
+                    out.begin() + static_cast<ptrdiff_t>(y) * kOsdImageWidth);
+        if (withGauges)
+            std::copy_n(gauges.begin() + static_cast<ptrdiff_t>(y) * kRegulatorCardWidth, kRegulatorCardWidth,
+                        out.begin() + static_cast<ptrdiff_t>(y) * kOsdImageWidth + kOsdWidth + kRegulatorCardGap);
+    }
     return out;
 }
 

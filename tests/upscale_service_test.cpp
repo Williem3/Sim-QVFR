@@ -36,10 +36,10 @@
 using Microsoft::WRL::ComPtr;
 namespace up = simqvfr::upscale;
 
-// The ABI as appended on 2026-12-16 (x64): these never move.
+// The ABI as appended on 2026-12-16 (x64): these never move; d3d12_multiview (2026-12-20) comes right after them.
 static_assert(offsetof(SqvfrHost, upscale_start) == 384 && offsetof(SqvfrHost, upscale_stop) == 416 &&
-                  sizeof(SqvfrHost) == 424,
-              "the upscaler entries at the host table's end");
+                  offsetof(SqvfrHost, d3d12_multiview) == 424,
+              "the upscaler entries where they were appended, the next entry right after them");
 static_assert(sizeof(SqvfrUpscaleStart) == 16 && sizeof(SqvfrUpscaleState) == 32 && sizeof(SqvfrUpscaleJitter) == 48 &&
                   sizeof(SqvfrUpscaleView) == 128,
               "the upscaler structs' sizes");

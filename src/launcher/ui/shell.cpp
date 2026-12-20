@@ -249,7 +249,7 @@ StatusNow status_now() {
     }
     const auto checks_text = [&](const Check& first) {
         return first.title +
-               (bad + warn > 1 ? L" · " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
+               (bad + warn > 1 ? L", " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
                                                   L"{count} more", {{L"count", std::to_wstring(bad + warn - 1)}})
                                : L"");
     };
@@ -260,7 +260,7 @@ StatusNow status_now() {
     if (!app.iniFound)
         return {2, tr(L"No settings file"), tr(L"sim-qvfr.ini not found next to the launcher.")};
     if (app.undoRestore)
-        return {3, tr(L"Defaults restored · Undo"),
+        return {3, tr(L"Defaults restored. Undo"),
                 trf(L"Defaults restored for {game}. Click or press Ctrl+Z to undo.", {{L"game", short_name()}}),
                 kUndoBadge};
     if (launchFirst)
@@ -277,7 +277,7 @@ StatusNow status_now() {
     if (const Check* w = first_with(app.checks, CheckTone::Warn))
         return {1, trf(L"{count} to check", {{L"count", std::to_wstring(warn)}}), checks_text(*w), kChecksBadge};
     if (app.live == Live::NextLaunch)
-        return {1, tr(L"Partly live"), tr(L"Applied live up to the launch resolution · the rest at the next launch")};
+        return {1, tr(L"Partly live"), tr(L"Applied live up to the launch resolution, the rest at the next launch")};
     if (app.live == Live::Applied)
         return {0, tr(L"Applied live"), tr(L"Applied to the running game")};
     if (watching)
@@ -286,7 +286,7 @@ StatusNow status_now() {
         return {3, app.installing ? tr(L"Installing…") : tr(L"Update available"),
                 app.installing ? trf(L"Installing Sim-QVFR {version}…", {{L"version", app.release.tag}})
                                : trf(L"Sim-QVFR {version} is available", {{L"version", app.release.tag}}) +
-                                     (installable() ? L" · " + std::wstring(tr(L"Install")) : L""),
+                                     (installable() ? L". " + std::wstring(tr(L"Install")) : L""),
                 kUpdateBadge};
     return {0, tr(L"Ready"), tr(L"Ready to launch")};
 }
@@ -490,7 +490,7 @@ std::wstring rail_abbreviation(const games::GameInfo& game) {
 }
 
 // The rail: the logo, a block per game with a tab (the selected one yellow, with a notch toward the page), and at the
-// bottom Discord, Support on Ko-fi and the version (it opens About; a dot when an update is available).
+// bottom Discord, Support on Ko-fi, Settings and About with the version (a dot when an update is available).
 void rail(float H) {
     Canvas& cv = app.canvas;
     const float W = rail_width(), top = t::kTopbarHeight;
@@ -503,36 +503,38 @@ void rail(float H) {
     else  // the abbreviations' left edge and width below; its letters (54 of the wordmark's units high, its baseline at
           // their foot) centred in the top bar's height, as the tabs beside it are
         brand_mark(16, top / 2 + 27 * (W - 16 - 8) / 234, W - 16 - 8, false);
-    // The bottom first: the blocks take what is left above it.
-    // The About button: the kit's small control height; compact, two lines (the icon over the version number).
-    const float aboutH = compact ? 4 + 12 + 2 + t::kRailName.lineHeight + 4 : 26, heartR = compact ? 14.0f : 16.0f;
-    // Discord's and Ko-fi's labels, centred under their circles on one line, or two where a language's is longer.
-    const t::TypeStyle roundLabel{11, 13, 700, false};
-    const float roundLabelW = W - 2 * t::kSpace2;
-    const auto label_lines = [&](const std::wstring& label) {
-        return compact ? 0.0f : cv.measure(label, roundLabel) <= roundLabelW ? 1.0f : 2.0f;
-    };
+    // The bottom first: the blocks take what is left above it. Discord, Ko-fi, Settings and About in one style, a 2 x 2
+    // grid of icon-over-label cells in the rail's muted text: no circles, no boxes; the Ko-fi heart is the only colour.
+    // Compact: icons only (About keeps its version number under its icon).
+    const float cellW = W / 2, iconS = 16, cellPad = 6, labelRoom = cellW - 4;
     const std::wstring kofiLabel = tr(L"Support on Ko-fi");
-    const auto round_height = [&](float lines) { return 2 * heartR + (lines > 0 ? t::kSpace2 + lines * roundLabel.lineHeight : 0); };
-    // About's label: "About · v1.2.3" where it fits beside the icon; else its name over the version, on two lines (a
-    // longer language: the name is never dropped for the version alone).
     const std::wstring built = widen(SIM_QVFR_VERSION);
     const std::wstring version =
         known_version(built) ? L"v" + built.substr(0, built.find(L' ')) : L"v" + widen(SIM_QVFR_RELEASE) + L" dev";
     const std::wstring number = version.substr(0, std::min(version.find(L'-'), version.find(L' ')));  // "v1.0.5"
-    const std::wstring about = tr(L"About"), dot = L" · ";
-    const float aboutTextW = W - 12 - 2 * 7.0f - 14 - 4;  // the button less its padding, the icon and its gap
-    // The version text the same in every language: the whole version where English's "About · v…" fits it, else the
-    // number (Russian, on two lines, showed "v2.0.1 dev" where English showed "v2.0.1").
-    const std::wstring shownVersion = cv.measure(L"About" + dot + version, t::kRailName) <= aboutTextW ? version : number;
-    std::wstring aboutLabel;
-    if (!compact)
-        if (const std::wstring l = about + dot + shownVersion; cv.measure(l, t::kRailName) <= aboutTextW)
-            aboutLabel = l;
-    const bool aboutTwo = !compact && aboutLabel.empty() && cv.measure(about, t::kRailName) <= aboutTextW;
-    const float aboutBtnH = aboutTwo ? 2 * t::kRailName.lineHeight + 10 : aboutH;
-    const float bottomH = t::kSpace4 + round_height(label_lines(L"Discord")) + t::kSpace3 + round_height(label_lines(kofiLabel)) +
-                          t::kSpace3 + aboutH + t::kSpace2 + aboutBtnH + t::kSpace4;  // Discord, Ko-fi, Settings, then About
+    // A cell's label in its room: a size smaller where one of its words doesn't fit, then on as many lines as it needs.
+    const auto cell_style = [&](const std::wstring& label) { return fit_words(label, t::kRailName, labelRoom); };
+    const auto cell_lines = [&](const std::wstring& label) {
+        std::vector<std::wstring> lines;
+        if (compact)
+            return lines;
+        const t::TypeStyle style = cell_style(label);
+        for (const std::wstring& l : break_lines(label, style, labelRoom))
+            lines.push_back(fit(l, style, labelRoom));
+        return lines;
+    };
+    // About: its name over the version (the whole version where it fits the cell, else the number); compact the number.
+    std::vector<std::wstring> aboutLines = cell_lines(tr(L"About"));
+    // Compact: the number may use the rail's width under the grid's icons (no other cell has a label there).
+    const float versionRoom = compact ? W - 8 : labelRoom;
+    aboutLines.push_back(
+        fit(!compact && cv.measure(version, t::kRailName) <= labelRoom ? version : number, t::kRailName, versionRoom));
+    const auto cell_height = [&](size_t lines) {
+        return cellPad + iconS + (lines > 0 ? 4 + lines * t::kRailName.lineHeight : 0) + cellPad;
+    };
+    const float row1H = std::max(cell_height(cell_lines(L"Discord").size()), cell_height(cell_lines(kofiLabel).size()));
+    const float row2H = std::max(cell_height(cell_lines(tr(L"Settings")).size()), cell_height(aboutLines.size()));
+    const float bottomH = t::kSpace2 + row1H + row2H + t::kSpace2;
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
@@ -551,7 +553,7 @@ void rail(float H) {
             cv.fill(block, col(app.c->yellow));
         else if (pointer_in(block))
             cv.fill(block, col(0xffffff, 0.06f));
-        else
+        else if (i != shown.back())  // between games only: the footer has its own edge
             cv.line(12, y + blockH - 0.5f, W - 12, y + blockH - 0.5f, col(0xffffff, 0.08f), 1);
         cv.fill({0, y, 4, blockH}, col(game_accent(game).accent_fill));  // the game's own colour, its marker
         const Color ink = col(selected ? app.c->ink : app.c->rail_text);
@@ -562,7 +564,8 @@ void rail(float H) {
         const t::TypeStyle abbrStyle = compact ? t::TypeStyle{16, 24, 900, false, t::Family::Jost} : t::kRailAbbrev;
         cv.text(fit(rail_abbreviation(game), abbrStyle, abbr.w), abbrStyle, abbr, ink, compact ? Align::Center : Align::Leading);
         if (names)
-            cv.text(game.name, t::kRailName, {pad, ty + t::kRailAbbrev.lineHeight + 2, W - pad - 10, 2 * t::kRailName.lineHeight},
+            cv.text(game.name, t::kRailName,
+                    {pad, ty + t::kRailAbbrev.lineHeight + 2, W - pad - 8, 2 * t::kRailName.lineHeight},
                     col(selected ? app.c->ink : app.c->rail_text_muted), Align::Leading, false, true);
         if (selected)  // the notch, pointing at the page
             cv.path("M0 0L8 8L0 16Z", {W, y + blockH / 2 - 8, 16, 16}, 16, col(app.c->yellow), 0, true);  // 8 x 16
@@ -571,118 +574,74 @@ void rail(float H) {
         app.hits.push_back({kGameTab, block, i, compact ? std::wstring(game.name) : std::wstring(), game.name, selected ? 1 : 0});
         y += blockH;
     }
-    // Discord, then Support on Ko-fi: each a coloured circle with its icon and, not compact, its label under it.
-    float by = H - bottomH + t::kSpace4;
-    const float cx = W / 2;
-    const auto round_button = [&](Ctl id, Color fill, Color ink, const char* icon, const std::wstring& label,
-                                  const std::wstring& tip) {
-        const float lines = label_lines(label);
-        const Rect r{0, by, W, round_height(lines)};
-        cv.circle(cx, by + heartR, heartR, fill, true);
+    // The footer's own edge, across the rail (the games' separators' colour), then the grid: Discord and Ko-fi, then
+    // Settings and About. The rail doesn't scroll: the games' blocks shrink to the room above it.
+    cv.line(0, H - bottomH + 0.5f, W, H - bottomH + 0.5f, col(0xffffff, 0.08f), 1);
+    const float gridY = H - bottomH + t::kSpace2;
+    const auto cell = [&](Ctl id, const Rect& r, const char* icon, bool filled, Color iconInk,
+                          const std::vector<std::wstring>& lines, const t::TypeStyle& style, const std::wstring& tip) {
+        const bool hover = pointer_in(r);
+        if (hover)
+            cv.fill(r.inset(2, 1), col(0xffffff, 0.06f), t::kRadiusControl);
         if (app.pressed == id && r.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
-            cv.circle(cx, by + heartR, heartR, col(0, 0.12f), true);
-        const float hs = heartR;
-        cv.path(icon, {cx - hs / 2, by + heartR - hs / 2 + 1, hs, hs}, 16, ink, 0, true);
-        if (!compact)  // wrapped onto its second line when it needs it, never cut
-            cv.text(label, roundLabel, {t::kSpace2, by + 2 * heartR + t::kSpace2, roundLabelW, lines * roundLabel.lineHeight + 1},
-                    col(app.c->rail_text), Align::Center, false, lines > 1);
-        if (pointer_in(r))
-            cv.circle(cx, by + heartR, heartR + 3, col(0xffffff, 0.5f), false, 1.5f);
+            cv.fill(r.inset(2, 1), col(0, 0.16f), t::kRadiusControl);
+        const Color ink = col(hover ? app.c->rail_text : app.c->rail_text_muted);
+        const float ix = r.x + (r.w - iconS) / 2, iy = r.y + cellPad;
+        if (icon)
+            cv.path(icon, {ix, iy, iconS, iconS}, 16, iconInk.alpha > 0 ? iconInk : ink, filled ? 0.0f : 1.6f, filled);
+        float ly = iy + iconS + 4;
+        for (const std::wstring& line : lines) {
+            // As fitted: the cell's room, or compact (About's number only) the rail's width.
+            const Rect lr = compact ? Rect{4, ly, versionRoom, t::kRailName.lineHeight}
+                                    : Rect{r.x + 2, ly, labelRoom, t::kRailName.lineHeight};
+            cv.text(line, style, lr, ink, Align::Center);
+            ly += t::kRailName.lineHeight;
+        }
         if (focused(id))
-            cv.stroke(r.inset(6, -3), col(app.c->rail_text), 2, t::kRadiusControl);
+            cv.stroke(r.inset(2, 1), col(app.c->rail_text), 2, t::kRadiusControl);
         app.hits.push_back({id, r, -1, tip});
-        by += r.h + t::kSpace3;
+        return Rect{ix, iy, iconS, iconS};
     };
-    // Discord's blurple with a speech bubble; its name is the label (a brand, not translated).
-    round_button(kDiscord, col(0x5865f2), col(0xffffff), "M2 3H14V11H7.5L4.5 14V11H2Z", L"Discord",
-                 tr(L"Sim-QVFR’s Discord server"));
-    round_button(kSupport, col(app.c->red), col(app.c->on_red),
-                 "M8 13.5C8 13.5 2 9.9 2 5.9 2 4 3.4 2.75 5 2.75 6.3 2.75 7.4 3.5 8 4.6 8.6 3.5 9.7 2.75 11 2.75 12.6 2.75 14 4 "
-                 "14 5.9 14 9.9 8 13.5 8 13.5Z",
-                 kofiLabel, tr(L"Support Sim-QVFR on Ko-fi"));
-    // The Settings button (the app's own settings, not a game's: the installed mods), as About's: a gear and its name.
+    // Discord's speech bubble; its name is the label (a brand, not translated).
+    cell(kDiscord, {0, gridY, cellW, row1H}, "M2 3H14V11H7.5L4.5 14V11H2Z", false, Color{0, 0}, cell_lines(L"Discord"),
+         cell_style(L"Discord"), tr(L"Sim-QVFR’s Discord server"));
+    cell(kSupport, {cellW, gridY, cellW, row1H}, kIconHeart, true, col(app.c->red), cell_lines(kofiLabel),
+         cell_style(kofiLabel), tr(L"Support Sim-QVFR on Ko-fi"));
+    // Settings (the app's own settings, not a game's: the installed mods): a gear, drawn below over its cell's icon box.
+    const std::wstring settingsName = tr(L"Settings");
+    const Rect gear = cell(kSettings, {0, gridY + row1H, cellW, row2H}, nullptr, false, Color{0, 0},
+                           cell_lines(settingsName), cell_style(settingsName), tr(L"Settings: installed mods"));
     {
-        const Rect sr{6, by, W - 12, aboutH};
-        const Rect hit{0, by, W, aboutH};
-        const bool hover = pointer_in(hit);
-        cv.fill(sr, col(0xffffff, hover ? 0.12f : 0.05f), t::kRadiusControl);
-        cv.stroke(sr, col(hover ? app.c->rail_text_muted : app.c->rail_edge), 1, t::kRadiusControl);  // 3:1 on the rail
-        if (app.pressed == kSettings && hit.contains(app.mouseX, app.mouseY))
-            cv.fill(sr, col(0, 0.16f), t::kRadiusControl);
-        const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f;
-        const std::wstring name = tr(L"Settings");
-        const bool showName = !compact && cv.measure(name, t::kRailName) <= sr.w - 14 - iconS - gap;
-        const float nameW = showName ? cv.measure(name, t::kRailName) : 0.0f;
-        const float gx = sr.x + (sr.w - iconS - (showName ? gap + nameW : 0.0f)) / 2;
-        const float my = sr.y + sr.h / 2;
-        const Color ink = col(app.c->rail_text);
-        // A gear: a ring and eight teeth.
-        cv.circle(gx + iconS / 2, my, iconS * 0.22f, ink, false, 1.4f);
+        const Color ink = col(pointer_in({0, gridY + row1H, cellW, row2H}) ? app.c->rail_text : app.c->rail_text_muted);
+        cv.circle(gear.x + iconS / 2, gear.y + iconS / 2, iconS * 0.22f, ink, false, 1.4f);  // a ring and eight teeth
         cv.path("M8 1.5V4M8 12V14.5M1.5 8H4M12 8H14.5M3.4 3.4L5.2 5.2M10.8 10.8L12.6 12.6M3.4 12.6L5.2 10.8M10.8 5.2L12.6 3.4",
-                {gx, my - iconS / 2, iconS, iconS}, 16, ink, 1.6f);
-        if (showName)
-            cv.text(name, t::kRailName, {gx + iconS + gap, my - t::kRailName.lineHeight / 2, nameW + 2, t::kRailName.lineHeight},
-                    ink, Align::Leading);
-        if (focused(kSettings))
-            cv.stroke(sr.inset(-3, -3), col(app.c->rail_text), 2, t::kRadiusControl + 2);
-        app.hits.push_back({kSettings, hit, -1, tr(L"Settings: installed mods")});
-        by += aboutH + t::kSpace2;
+                gear, 16, ink, 1.6f);
     }
-    // The About button: an info icon and the version ("About · v1.2.3-beta" where it fits), a dot when an update is
-    // available. A release's version without its commit ("1.0.5-beta (a78fc1f)"); a development build the release it is
-    // headed for.
-    const Rect br{6, by, W - 12, aboutBtnH};
-    const Rect aboutHit{0, by, W, aboutBtnH};  // the rail's width, 26 (compact 35) high: no smaller than the version's was
-    const bool aboutHover = pointer_in(aboutHit);
-    cv.fill(br, col(0xffffff, aboutHover ? 0.12f : 0.05f), t::kRadiusControl);
-    cv.stroke(br, col(aboutHover ? app.c->rail_text_muted : app.c->rail_edge), 1, t::kRadiusControl);
-    if (app.pressed == kVersion && aboutHit.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
-        cv.fill(br, col(0, 0.16f), t::kRadiusControl);
-    // The longest label that fits beside the icon; compact: the icon over the number (cut to the button).
-    const float iconS = compact ? 12.0f : 14.0f, gap = 4.0f, pad = compact ? 4.0f : 7.0f;
-    const float textW = compact ? br.w - 2 * pad : br.w - 2 * pad - iconS - gap;
-    std::wstring label = aboutLabel, second;
-    if (compact) {
-        label = fit(number, t::kRailName, textW);
-    } else if (aboutTwo) {
-        label = about;
-        second = fit(shownVersion, t::kRailName, textW);
-    } else if (label.empty()) {
-        label = fit(shownVersion, t::kRailName, textW);
+    // About: an info icon over its name and the version; a dot on the icon when an update is available. A release's
+    // version without its commit ("1.0.5-beta (a78fc1f)"); a development build the release it is headed for.
+    const Rect aboutCell{cellW, gridY + row1H, cellW, row2H};
+    const Rect info = cell(
+        kVersion, aboutCell, nullptr, false, Color{0, 0}, aboutLines, compact ? t::kRailName : cell_style(tr(L"About")),
+        app.update == Update::Available
+            ? trf(L"Sim-QVFR {version} is available: About and updates", {{L"version", app.release.tag}})
+            : std::wstring(tr(L"About Sim-QVFR and updates")));
+    {
+        const Color ink = col(pointer_in(aboutCell) ? app.c->rail_text : app.c->rail_text_muted);
+        const float mx = info.x + iconS / 2, my = info.y + iconS / 2;
+        cv.circle(mx, my, iconS / 2 - 0.75f, ink, false, 1.4f);  // a ring, a stem and a dot
+        cv.path("M8 7.25V11.75", info, 16, ink, 1.6f);
+        cv.circle(mx, my - iconS * 0.19f, iconS * 0.07f + 0.3f, ink, true);
+        if (app.update == Update::Available) {  // on the icon's corner, ringed in the rail's colour
+            cv.circle(info.right(), info.y, 5, col(app.c->rail), true);
+            cv.circle(info.right(), info.y, 3.5f, col(app.c->yellow), true);
+        }
     }
-    const float labelW = label.empty() ? 0.0f : std::max(cv.measure(label, t::kRailName), cv.measure(second, t::kRailName));
-    const float lh = t::kRailName.lineHeight;
-    // The icon's top-left: compact, centred over the number (4 from the top, 2 above it); else before the label.
-    const float gx = compact ? br.x + (br.w - iconS) / 2 : br.x + (br.w - iconS - (label.empty() ? 0.0f : gap + labelW)) / 2;
-    const float my = compact ? br.y + 4 + iconS / 2 : br.y + br.h / 2;
-    const Color ink = col(app.c->rail_text);
-    cv.circle(gx + iconS / 2, my, iconS / 2 - 0.75f, ink, false, 1.4f);  // the info icon: a ring, a stem and a dot
-    cv.path("M8 7.25V11.75", {gx, my - iconS / 2, iconS, iconS}, 16, ink, 1.6f);
-    cv.circle(gx + iconS / 2, my - iconS * 0.19f, iconS * 0.07f + 0.3f, ink, true);
-    if (compact && !label.empty())
-        cv.text(label, t::kRailName, {br.x, my + iconS / 2 + 2, br.w, lh}, ink, Align::Center);
-    else if (!second.empty()) {  // the name over the version
-        cv.text(label, t::kRailName, {gx + iconS + gap, my - lh, labelW + 2, lh}, ink, Align::Leading);
-        cv.text(second, t::kRailName, {gx + iconS + gap, my, labelW + 2, lh}, ink, Align::Leading);
-    } else if (!label.empty())
-        cv.text(label, t::kRailName, {gx + iconS + gap, my - lh / 2, labelW + 2, lh}, ink, Align::Leading);
-    if (app.update == Update::Available) {  // on the button's corner, ringed in the rail's colour
-        cv.circle(br.right() - 2, br.y + 2, 5, col(app.c->rail), true);
-        cv.circle(br.right() - 2, br.y + 2, 3.5f, col(app.c->yellow), true);
-    }
-    if (focused(kVersion))
-        cv.stroke(br.inset(-3, -3), col(app.c->rail_text), 2, t::kRadiusControl + 2);
-    app.hits.push_back({kVersion, aboutHit, -1,  // 26 high: above the smallest target (WCAG 2.5.8)
-                        app.update == Update::Available
-                            ? trf(L"Sim-QVFR {version} is available: About and updates",
-                                  {{L"version", app.release.tag}})
-                            : std::wstring(tr(L"About Sim-QVFR and updates"))});
 }
 
 // ---- Top bar -----------------------------------------------------------------------------------
 
 // The top bar: the tabs at the left; the theme button, Find a setting, the profile menu, the status and Launch at the
-// right. Narrow windows (or a language with longer words) drop the profile button's "Profile:", then tighten the tabs,
+// right. Narrow windows (or a language with longer words) drop the profile button's "Profile", then tighten the tabs,
 // then drop the game's name from Launch, then shorten the status; still too narrow for every tab at its full name, the
 // tabs become one select (the current tab, its mark and name, and a chevron; open, every tab): names are never cut.
 void topbar(float W) {
@@ -711,11 +670,13 @@ void topbar(float W) {
                                  : is_preset_name(app.profileCurrent)              ? tr(app.profileCurrent)
                                                                                    : app.profileCurrent;
     const float chevronW = 8 + 12;
-    const float prefixW = std::ceil(cv.measure(tr(L"Profile: "), t::kBody));
+    const float prefixW = std::ceil(cv.measure(tr(L"Profile"), t::kBody)) + 6;  // its label, then a space's gap
     const float nameW = std::ceil(cv.measure(profile, t::kBodyStrong));
     const std::wstring detailsLabel = tr(L"Details");
     const float detailsW = status.details ? 10 + std::ceil(cv.measure(detailsLabel, t::kBodyMedium)) + 4 + 8 : 0;
-    const float markW = status.details ? 14.0f : 8.0f;  // the warning sign, else the dot
+    // A warning or a problem is a filled badge with the warning sign (it says what to look at); else a dot and the word.
+    const bool statusBadge = status.tone == 1 || status.tone == 2;
+    const float markW = status.details || statusBadge ? 14.0f : 8.0f;  // the warning sign, else the dot
     const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium)) + detailsW + (markW - 8);
     // Tabs' widths at full spacing.
     const auto tabs_width = [&](float tabPad) {
@@ -757,10 +718,14 @@ void topbar(float W) {
     float x = launchR.x - 16 - statusW;
     {
         const Rect sr{x - 6, (H - 32) / 2, statusW + 12, 32};
-        if (status.link != kNone && pointer_in(sr))
+        if (statusBadge) {  // under the pointer a shade darker: it opens what it names
+            cv.fill(sr.inset(0, 3), col(status.tone == 2 ? app.c->danger_bg : app.c->warning_bg), t::kRadiusControl);
+            if (status.link != kNone && pointer_in(sr))
+                cv.fill(sr.inset(0, 3), col(0, 0.06f), t::kRadiusControl);
+        } else if (status.link != kNone && pointer_in(sr))
             cv.fill(sr, col(app.c->control_hover), t::kRadiusControl);
         const Color c = col(tone_color(status.tone));
-        if (status.details)
+        if (status.details || statusBadge)
             cv.path(kIconWarning, {x - 1, H / 2 - 7, 14, 14}, 16, c, 1.5f);
         else
             cv.circle(x + 4, H / 2, 4, c, true);
@@ -788,7 +753,7 @@ void topbar(float W) {
         cv.fill(pr, col(open || pointer_in(pr) ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
         float tx = pr.x + 12;
         if (withPrefix) {
-            cv.text(tr(L"Profile: "), t::kBody, {tx, pr.y, prefixW + 2, pr.h}, col(app.c->label_secondary));
+            cv.text(tr(L"Profile"), t::kBody, {tx, pr.y, prefixW + 2, pr.h}, col(app.c->text_muted));
             tx += prefixW;
         }
         cv.text(profile, t::kBodyStrong, {tx, pr.y, nameW + 2, pr.h}, col(app.c->label));

@@ -68,6 +68,15 @@ inline constexpr IniInt kSharpenPercent{L"quad", L"sharpen_percent", 0, 0, 100, 
 // lattices) look the same in both: at the periphery's resolution they otherwise blend into a light solid shade the
 // focus views don't show. 100 the same level as the focus views (the default), 0 off (the game's own). Live.
 inline constexpr IniInt kPeripheryTextureMatch{L"quad", L"periphery_texture_match", 100, 0, 100, 10};
+// Lower periphery texture detail (a game with GameFeatures::peripheryTextureDetail, ACE's multi-view path): the eyes
+// sample their textures this many hundredths of a mip level coarser than the game (the focus views keep the game's
+// detail), saving texture bandwidth where the eye sees least. The switch (off by default), then the levels. Live.
+inline constexpr IniInt kPeripheryDetailLower{L"quad", L"periphery_detail_lower", 0, 0, 1, 1};
+inline constexpr IniInt kPeripheryDetailMips{L"quad", L"periphery_detail_mips", 100, 25, 200, 25};
+// The mip levels the eyes' textures go down by: 0 with the switch off.
+inline float periphery_detail_levels(bool on, int hundredths) {
+    return on ? static_cast<float>(kPeripheryDetailMips.clamp(hundredths)) / 100.0f : 0.0f;
+}
 // Colour correction (quad/color_grade.h; a game whose compositor runs, GameFeatures::sharpening): the switch, then the
 // exposure in tenths of a stop and brightness, contrast and saturation in percent, each 0 unchanged. Live.
 inline constexpr IniInt kColorCorrection{L"quad", L"color_correction", 0, 0, 1, 1};

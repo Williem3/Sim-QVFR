@@ -182,6 +182,11 @@ std::wstring github_repo_of(const std::wstring& link);
 // junction is left out.
 std::vector<ModEntry> scan_mods(const std::wstring& modsFolder);
 
+// Whether the mod `id` in `folder` is among `mods` (scan_mods' list, any case), or, with the list full (kModsMax),
+// still has its mod.json: a community mod's game keeps its tab only while its mod is there, so a removed mod's game
+// leaves the rail at once.
+bool mod_listed(const std::vector<ModEntry>& mods, const std::wstring& id, const std::wstring& folder);
+
 // What the core will decide for a mod (mod_api::decide_mod_trust), as the launcher shows it.
 struct ModStatus {
     mod_api::ModFacts facts;

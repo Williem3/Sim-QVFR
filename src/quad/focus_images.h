@@ -47,6 +47,101 @@ struct FocusImage {
     int state = 0;                        // its D3D12_RESOURCE_STATES
     double box = 0, boxY = 0;             // the focus box's half extent in each eye's NDC
     float offset[2][2] = {};              // each eye's box centre off its forward axis (the gaze this frame used)
+    uint64_t serial = 0;                  // changes with each new image (0: not given): an unchanged one isn't composed
+};
+
+// The core's rule against a stale focus image: an image whose serial didn't change since the last composed frame is no
+// image this frame (the eyes go out alone). Serial 0 (a provider that doesn't give one): always composed, as before.
+struct FreshFocus {
+    uint64_t last = 0;
+    bool stale = false;
+    uint64_t staleFrames = 0;
+    enum class Step { kCompose, kStale, kWentStale, kFreshAgain };
+    Step step(uint64_t serial) {
+        if (!serial) return Step::kCompose;
+        if (serial == last) {
+            ++staleFrames;
+            if (stale) return Step::kStale;
+            stale = true;
+            return Step::kWentStale;
+        }
+        last = serial;
+        if (!stale) return Step::kCompose;
+        stale = false;
+        return Step::kFreshAgain;
+    }
+};
+
+// The compositor's rule for a stale focus image, softened: a game that hitches (ACE remaking its DLSS on a settings
+// apply) submits few frames, and the runtime shows the last one for a long time, so an eyes-alone frame there reads as
+// the focus area vanishing. The last image is composed for `hold` stale frames, then faded out over `fade` frames (the
+// eyes alone underneath), and faded back in over `fade` frames once a new one comes. Never a box that vanishes at once.
+// hold 0, fade 0: the old rule (FreshFocus: the eyes alone from the first stale frame, the focus back at once).
+// Serial 0 (a provider without serials): always composed, opaque.
+struct FocusHold {
+    int hold = 2, fade = 4;
+    enum class Step { kCompose, kHold, kFadeOut, kGone, kFadeIn };
+    // What changed this frame (one log line each): a stale run began, its fade began, the focus went, a new image came
+    // (the run ended), the fade-in finished.
+    enum class Event { kNone, kWentStale, kFadeStarted, kGone, kFreshAgain, kFadedIn };
+    struct Out {
+        Step step = Step::kCompose;
+        Event event = Event::kNone;
+        float opacity = 1;  // the focus views' weight this frame (0: not composed)
+    };
+    uint64_t last = 0;
+    uint64_t run = 0;          // the current stale run's frames
+    uint64_t lastRun = 0;      // the run that just ended (at kFreshAgain)
+    uint64_t staleFrames = 0;  // in all
+    uint64_t runs = 0;         // stale runs in all
+    int level = -1;            // opacity in steps of 1/steps() (-1: not started, full)
+
+    int steps() const { return fade > 0 ? fade : 1; }
+    float opacity() const { return level < 0 ? 1.0f : static_cast<float>(level) / static_cast<float>(steps()); }
+    Out step(uint64_t serial) {
+        if (level < 0 || level > steps()) level = steps();
+        Out o;
+        if (!serial) {
+            level = steps();
+            run = 0;
+            return o;
+        }
+        if (serial == last) {
+            ++staleFrames;
+            if (++run == 1) {
+                ++runs;
+                o.event = Event::kWentStale;
+            }
+            if (run <= static_cast<uint64_t>(hold < 0 ? 0 : hold)) {
+                o.step = Step::kHold;
+                o.opacity = opacity();
+                return o;
+            }
+            if (level > 0) {
+                if (o.event == Event::kNone && run == static_cast<uint64_t>(hold < 0 ? 0 : hold) + 1)
+                    o.event = Event::kFadeStarted;
+                --level;
+                if (level == 0 && o.event == Event::kNone) o.event = Event::kGone;
+            }
+            o.opacity = opacity();
+            o.step = level > 0 ? Step::kFadeOut : Step::kGone;
+            return o;
+        }
+        last = serial;
+        const bool ended = run > 0;
+        if (ended) lastRun = run;
+        run = 0;
+        if (level < steps()) {
+            ++level;
+            if (fade <= 0) level = steps();
+            o.event = ended ? Event::kFreshAgain : level == steps() ? Event::kFadedIn : Event::kNone;
+            o.step = level == steps() ? Step::kCompose : Step::kFadeIn;
+            o.opacity = opacity();
+            return o;
+        }
+        if (ended) o.event = Event::kFreshAgain;
+        return o;
+    }
 };
 
 // What DLSS runs for the eyes and the focus views (the headset menu's note). Not seen until the game made its feature.

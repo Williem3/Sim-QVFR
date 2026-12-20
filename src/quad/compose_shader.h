@@ -38,7 +38,9 @@ inline void compose_constants(const EyeComposition& c, int eye, float (&constant
     constants[28] = c.feather;
     constants[29] = c.border;
     constants[30] = c.cornerRadius;
-    constants[31] = static_cast<float>(eye);
+    // The eye in params.w's whole part, the focus views' fade (1 - focusOpacity) / 2 in its fraction (the root has no
+    // free constant): opacity 1 leaves the eye exactly as before.
+    constants[31] = static_cast<float>(eye) + 0.5f * (1.0f - std::clamp(c.focusOpacity, 0.0f, 1.0f));
     // The free-form outline's words (focus_shape.h): the shader's rot0.w, rot1.w and shapeWords (33-35).
     const int slot[5] = {11, 15, 33, 34, 35};
     for (int word = 0; word < 5; ++word)
@@ -129,7 +131,7 @@ cbuffer Eye : register(b0) {
     // (EyeComposition::sharpness; 0 off, cas_peak).
     float4 rot0, rot1, rot2;
     float4 outerSrc, focusSrc;
-    float4 params;  // feather, border, corner radius
+    float4 params;  // feather, border, corner radius; w the eye (whole part) and the focus fade (focus_opacity)
     uint borderRgba;   // the outline's colour, a byte per channel (border_color)
     uint3 shapeWords;  // the outline's words 2-4
     float4 viewTan;        // the output's tangents (all 0: outerTan)
@@ -215,6 +217,10 @@ float4 footprint_sharpened(Texture2D t, float2 uv, float2 dx, float2 dy, float4 
     const float3 b = footprint(t, uv - dy, dx, dy, src, size).rgb, h = footprint(t, uv + dy, dx, dy, src, size).rgb;
     const float3 d = footprint(t, uv - dx, dx, dy, src, size).rgb, f = footprint(t, uv + dx, dx, dy, src, size).rgb;
     return float4(cas_cross(e.rgb, b, d, f, h, cas_peak(rot2.w, fade)), e.a);
+}
+// The focus views' weight (EyeComposition::focusOpacity): params.w's fraction, the eye its whole part.
+float focus_opacity() {
+    return saturate(1 - 2 * frac(params.w));
 }
 // The outline's colour (borderRgba, a byte per channel).
 float4 border_color() {
@@ -341,14 +347,15 @@ float3 helmet_apply(float3 scene, float2 a, float2 p) {
     const float2 uv = focusSrc.xy + f * focusSrc.zw;
     const float2 dx = ddx(uv), dy = ddy(uv);
     const float e = b.z < 0 && all(f >= 0) && all(f <= 1) ? inside_box(f) : -1;
-    float w = 0;  // the focus view's blend weight
+    float w = 0;  // the focus view's feather weight
     if (e >= 0) {
         w = saturate(e / max(params.x, 1e-4));
         w = w * w * (3 - 2 * w);
     }
+    const float blend = w * focus_opacity();  // its blend weight (a stale focus image fading)
     // The outer view (not where the focus view covers it whole).
     float4 color = float4(0, 0, 0, 1);
-    if (rendered && w < 1) {
+    if (rendered && blend < 1) {
         color = bilinear(outerTex, outerSrc.xy + o * outerSrc.zw, outerSrc, outerSize);
         color.rgb = color_grade(color.rgb);  // colour correction: each view where it was rendered, then blended
     }
@@ -365,7 +372,7 @@ float3 helmet_apply(float3 scene, float2 a, float2 p) {
             focus = focus_sample(focusTex, uv, focusSrc, size, w);
         }
         focus.rgb = color_grade(focus.rgb);
-        color = lerp(color, focus, w);
+        color = lerp(color, focus, blend);
     }
     if (e >= 0 && e < params.y)
         color = border_color();
@@ -429,7 +436,7 @@ float4 FocusLayerPS(V v) : SV_Target {
     // 8: the same premultiplied in linear light (a runtime that blends as OpenXR says: SteamVR).
     if (mode > 6.5) {
         float aw = saturate(e / max(params.x, 1e-4));
-        aw = aw * aw * (3 - 2 * aw);
+        aw = aw * aw * (3 - 2 * aw) * focus_opacity();
         float3 c = saturate(color.rgb);
         if (e >= 0 && e < params.y) {
             c = saturate(border_color().rgb);
@@ -447,6 +454,7 @@ float4 FocusLayerPS(V v) : SV_Target {
         float2 outerSize;
         outerTex.GetDimensions(outerSize.x, outerSize.y);
         float4 outer = bilinear(outerTex, outerSrc.xy + saturate(o) * outerSrc.zw, outerSrc, outerSize);
+        w *= focus_opacity();  // a stale focus image fading: the outer view through it
         if (region && (any(o < 0) || any(o > 1)))
             outer = float4(0, 0, 0, 1);  // black past what the eye rendered, as the pad's clear: never graded
         else
@@ -483,6 +491,8 @@ float4 FocusLayerPS(V v) : SV_Target {
     if (e >= 0 && e < params.y) {  // outside the box (a rounded corner's, e < 0) stays clear, as in PS
         color = border_color();
         w = 1;
+    } else {
+        w *= focus_opacity();
     }
     return float4(color.rgb * w, w);
 }

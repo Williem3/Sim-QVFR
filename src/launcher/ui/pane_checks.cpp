@@ -31,8 +31,8 @@ Card checks_card() {
             (tone == CheckTone::Bad || tone == CheckTone::Warn ? attention : ready).push_back(i);
         }
         if (bad > 0)
-            b.chip(2, trn(bad, L"{count} problem · Launch will ask you to confirm first",
-                          L"{count} problems · Launch will ask you to confirm first",
+            b.chip(2, trn(bad, L"{count} problem. Launch will ask you to confirm first.",
+                          L"{count} problems. Launch will ask you to confirm first.",
                           {{L"count", std::to_wstring(bad)}}));
         else if (warn > 0)
             b.chip(1, trn(warn, L"{count} to check", L"{count} to check", {{L"count", std::to_wstring(warn)}}));

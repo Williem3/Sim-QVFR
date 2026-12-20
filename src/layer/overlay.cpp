@@ -32,6 +32,7 @@
 #include "quad/settings_menu.h"
 #include "quad/showcase.h"
 #include "quad/qvfr_settings.h"
+#include "quad/regulator_settings.h"
 #include "ini_put.h"
 #include "xr.h"
 #include "layer/layer.h"
@@ -59,7 +60,7 @@ struct Showcase {
     std::optional<MenuValues> values;  // the latest live reload's
     bool pixelsDirty = true;
     AbPixels pixels;
-    std::wstring qvfrName = L"QVFR";  // with the multi-view badge QVFR last showed ("QVFR · MVR")
+    std::wstring qvfrName = L"QVFR";  // with the multi-view badge QVFR last showed ("QVFR | MVR")
     bool hotkeyHeld = false;
     int activeLogged = -1;  // stock_active as last logged
     int vramLogIn = 0;      // frames until VRAM is logged again after a switch
@@ -332,8 +333,21 @@ namespace {
 // [osd] style=compact, unless the card is the showcase's A/B table (full size).
 bool osd_compact() { return osd.placement.compact && !osd.placement.abTable; }
 
+// The regulator's gauges in the image beside the full card as last drawn and placed (osd_image), and in the drawing
+// on its way.
+bool osdGauges = false, osdGaugesDrawing = false;
+
+// The gauges shown or hidden: logged once per change, with why.
+void osd_gauges(bool on, const char* why) {
+    if (on == osdGauges)
+        return;
+    osdGauges = on;
+    logf("performance overlay: regulator gauges %s (%s)", on ? "on" : "off", why);
+}
+
 void osd_place() {
     const bool noticeShown = notice_pending(), compact = !noticeShown && osd_compact();
+    const bool gauges = !noticeShown && !compact && osdGauges;
     const OsdPlacement& p = noticeShown ? kNoticePlacement : osd.placement;
     const int w = compact ? kOsdCompactWidth : kOsdWidth, h = compact ? kOsdCompactHeight : kOsdHeight;
     const MenuPose pose = menu_pose({p.yaw, p.pitch, p.width}, static_cast<float>(h) / w);
@@ -343,6 +357,15 @@ void osd_place() {
     const float scale = static_cast<float>(w) / kOsdWidth;
     osd.layer.size = {pose.width * scale, pose.height * scale};
     osd.layer.subImage.imageRect = {{0, 0}, {w, h}};
+    if (gauges) {  // the gauges' card to the right, in the card's plane: the quad wider, its centre moved right
+        const float extra = pose.width * static_cast<float>(kOsdImageWidth - kOsdWidth) / kOsdWidth;
+        const float x = pose.orientation[0], y = pose.orientation[1], z = pose.orientation[2], qw = pose.orientation[3];
+        const float right[3] = {1 - 2 * (y * y + z * z), 2 * (x * y + qw * z), 2 * (x * z - qw * y)};  // the quad's +x
+        osd.layer.pose.position = {pose.position[0] + right[0] * extra / 2, pose.position[1] + right[1] * extra / 2,
+                                   pose.position[2] + right[2] * extra / 2};
+        osd.layer.size = {pose.width + extra, pose.height};
+        osd.layer.subImage.imageRect = {{0, 0}, {kOsdImageWidth, kOsdHeight}};
+    }
 }
 
 // ---- Look to show (quad/look_to_show.h) ---------------------------------------------------------------------------
@@ -452,6 +475,10 @@ void osd_placement_changed(const OsdPlacement& placement) {
     if (osd.read || placement.enabled)
         logf("performance overlay: %s, %d deg right, %d deg up, %d deg wide", placement.enabled ? "on" : "off",
              placement.yaw, placement.pitch, placement.width);
+    if (!placement.enabled)
+        osd_gauges(false, "overlay off");
+    else if (!placement.regulatorGauges)
+        osd_gauges(false, "regulator gauges off in the settings");
     if (placement.enabled && !osd.placement.enabled) {  // a fresh window
         osd.frames.clear();
         osd.history.clear();
@@ -578,7 +605,7 @@ bool osd_resources(XrSession session) {
     chainInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     chainInfo.format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     chainInfo.sampleCount = 1;
-    chainInfo.width = kOsdWidth;
+    chainInfo.width = kOsdImageWidth;  // the full card and the regulator's gauges beside it (osd_image)
     chainInfo.height = kOsdHeight;
     chainInfo.faceCount = 1;
     chainInfo.arraySize = 1;
@@ -589,7 +616,7 @@ bool osd_resources(XrSession session) {
     if (XR_SUCCEEDED(r))
         r = swapchain_textures(graphics, next.EnumerateSwapchainImages, osd.chain, osd.images);
     if (XR_SUCCEEDED(r) && !osd.images.empty()) {
-        osd.upload = make_panel_upload(graphics, kOsdWidth, kOsdHeight);
+        osd.upload = make_panel_upload(graphics, kOsdImageWidth, kOsdHeight);
         osd.compactUpload = make_panel_upload(graphics, kOsdCompactWidth, kOsdCompactHeight);
     }
     if (XR_FAILED(r) || osd.images.empty() || !osd.upload || !osd.compactUpload) {
@@ -734,7 +761,7 @@ OsdInput osd_input(int64_t now) {
         const std::wstring mv = badge.substr(0, badge.find(L" + "));  // without the upscaler
         showcase.qvfrName = mv.empty() || in.multiView == OsdMultiView::EyesOnly || in.multiView == OsdMultiView::Fallback
                                 ? std::wstring(L"QVFR")
-                                : L"QVFR · " + mv;
+                                : L"QVFR | " + mv;
     } else {
         in.multiView = OsdMultiView::Stock;  // the showcase (quad/showcase.h)
     }
@@ -747,6 +774,7 @@ OsdInput osd_input(int64_t now) {
         in.regulatorDensityPercent = r.densityPercent;
         in.regulatorCutPeriphery = r.cutPeriphery;
         in.regulatorCutDensity = r.cutDensity;
+        in.regulatorGpuMs = r.gpuMs;
     }
     {  // DLSS: views evaluated since the card's last drawing (the game's upscaler: its adapter, or its mod)
         static unsigned long long seen = 0;
@@ -780,7 +808,8 @@ const XrCompositionLayerBaseHeader* notice_frame(XrSession session, int64_t now)
     }
     if (!notice.uploaded) {
         osd_place();
-        const std::vector<uint32_t> pixels = draw_notice_panel(notice.title, notice.lines);  // once: a few ms
+        // once: a few ms
+        const std::vector<uint32_t> pixels = osd_image(draw_notice_panel(notice.title, notice.lines));
         uint32_t index = 0;
         // A timed-out wait: the image stays acquired (not released), waited on again at the next frame.
         if (acquire_wait(osd.chain, osd.pending, kImageWaitNs, 1, index) == XR_SUCCESS) {
@@ -829,10 +858,12 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
             }
             const AbStats s = ab_stats(showcase.table.side(true)), q = ab_stats(showcase.table.side(false));
             const AbHeading heading{stock, showcase.table.settling(nowMs), showcase.qvfrName, s.seconds, q.seconds};
+            osdGaugesDrawing = false;
             osd.drawing = std::async(std::launch::async, [heading, lines = ab_lines(s, q, showcase.pixels)] {
-                return draw_ab_panel(heading, lines);
+                return osd_image(draw_ab_panel(heading, lines));
             });
         } else if (osd_compact()) {  // one slim row from the full card's tiles
+            osdGaugesDrawing = false;
             SYSTEMTIME local{};
             GetLocalTime(&local);
             osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
@@ -843,11 +874,21 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         } else {
             SYSTEMTIME local{};
             GetLocalTime(&local);  // the card's clock (redrawn every kOsdDrawMs: the minute turns over in time)
-            osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
+            // The regulator's gauges beside it while one runs and the setting is on; its limits from the ini it reads.
+            const bool gauges = osd.placement.regulatorGauges && in.regulatorOn;
+            if (gauges) {
+                const GpuRegulatorSettings r = clamp_regulator(read_regulator(live.ini.c_str()));
+                in.regulatorLowerAboveMs = r.decreaseAbove / 10.0;
+                in.regulatorRaiseBelowMs = r.increaseBelow / 10.0;
+            }
+            osdGaugesDrawing = gauges;
+            osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown, gauges,
                                                           history = std::vector<OsdFrame>(osd.history.begin(), osd.history.end()),
                                                           clock = osd_clock(local.wHour, local.wMinute,
                                                                             clockCard.placement.hour24)] {
-                return draw_osd_panel(summary, history, osd_tiles(in, summary), osd_rows(in, summary), osd_badge(in), clock);
+                std::vector<uint32_t> card = draw_osd_panel(summary, history, osd_tiles(in, summary),
+                                                            osd_rows(in, summary), osd_badge(in), clock);
+                return osd_image(card, gauges ? draw_regulator_panel(osd_regulator_card(in)) : std::vector<uint32_t>{});
             });
         }
     }
@@ -855,9 +896,20 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         std::vector<uint32_t> pixels = osd.drawing.get();
         // Kept at full opacity for the uploads below (look to show's fades); one of the other style's (switched while
         // it was drawn) is dropped.
-        const size_t size = osd_compact() ? static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
-                                          : static_cast<size_t>(kOsdWidth) * kOsdHeight;
+        const bool compact = osd_compact();
+        const size_t size = compact ? static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
+                                    : static_cast<size_t>(kOsdImageWidth) * kOsdHeight;
         if (pixels.size() == size) {
+            // The quad's width follows the gauges: placed again only when they come or go.
+            const bool gauges = !compact && osdGaugesDrawing;
+            if (gauges != osdGauges) {
+                osd_gauges(gauges, gauges                          ? "regulator on, overlay full"
+                                   : compact                        ? "compact style"
+                                   : osd.placement.abTable          ? "the A/B table shows"
+                                   : !osd.placement.regulatorGauges ? "regulator gauges off in the settings"
+                                                                    : "regulator off");
+                osd_place();
+            }
             osd.look.full = std::make_shared<const std::vector<uint32_t>>(std::move(pixels));
             ++osd.look.fullGen;
         } else {
@@ -910,6 +962,7 @@ void osd_shutdown() {
     osd.images.clear();
     osd.pending = {};
     osd.uploaded = osd.failed = false;
+    osdGauges = osdGaugesDrawing = false;
     osd.frames.clear();
     osd.history.clear();
     osd.lastEnd = 0;

@@ -71,6 +71,7 @@ struct QvfrRegulatorStatus {
     bool periphery = false, focus = false;  // the axes it regulates
     double peripheryPercent = 0, densityPercent = 0;
     int cutPeriphery = 0, cutDensity = 0;
+    double gpuMs = -1;  // the GPU time it is fed, smoothed (Regulator::recent_ms); -1: not known (an older mod)
 };
 
 // What a game's mod can hand frame generation (layer/framegen.h), asked once a frame. The core makes the generated

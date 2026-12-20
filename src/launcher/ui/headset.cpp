@@ -64,6 +64,12 @@ Card overlay_card() {
         b.reveal(kLookToShow, app.s.osd.lookToShow, tr(L"Look to show"), {tr(L"Hidden opacity")}, [](Body& r) {
             r.slider({kLookDim, tr(L"Hidden opacity"), app.s.osd.lookDim, L"%"});
         });
+        if (game_has(&games::GameFeatures::gpuRegulator))  // a game with a GPU regulator (RF2)
+            b.toggle(kRegGauges, tr(L"Regulator gauges"), app.s.osd.regulatorGauges,
+                     app.s.osd.regulatorGauges
+                         ? tr(L"Shows the regulator's focus and periphery beside the overlay while the regulator is "
+                              L"on.")
+                         : tr(L"Off: the regulator works without its gauges."));
         b.note(tr(L"Ctrl+Alt+P in the game steps it off, compact, full; the headset menu’s Headset page moves it too."));
     };
     c.reset = [](Settings& s) { s.osd = OsdPlacement{}; };
@@ -202,6 +208,20 @@ std::wstring clash_text(HotkeyAction action) {
     return text;
 }
 
+// An empty binding ("No key", "No button"): a dashed field-border edge, muted text, no fill, so the bound ones stand out.
+// Pressed, focused and read as the button it stands for.
+void empty_binding(Ctl id, const Rect& r, const std::wstring& label, int option) {
+    Canvas& cv = app.canvas;
+    if (pointer_in(r))
+        cv.fill(r, col(app.c->control_hover), t::kRadiusControl);
+    cv.stroke_dashed(r.inset(0.5f, 0.5f), col(app.c->field_border), 1, t::kRadiusControl, 4, 3);
+    const std::wstring shown = fit(label, kButtonLabel, r.w - 16);
+    cv.text(shown, kButtonLabel, r, col(app.c->text_muted), Align::Center);
+    if (focused(id) && app.focusOption == option)
+        focus_ring(r, t::kRadiusControl);
+    app.hits.push_back({id, r, option, shown != label ? label : std::wstring(), label});
+}
+
 // An action's row: its name (a warning mark and tip on a clash), its key's button, its wheel button's.
 void hotkey_row(const Rect& r, HotkeyAction action) {
     const int a = static_cast<int>(action);
@@ -231,9 +251,16 @@ void hotkey_row(const Rect& r, HotkeyAction action) {
     // height, centred on a row that grows for a wrapped label.
     const float by = r.y + (r.h - kHotkeyRowH) / 2;
     const Rect keyR{x, by, c.buttonW, kHotkeyRowH}, padR{x + c.buttonW + kHotkeyGap, by, c.buttonW, kHotkeyRowH};
-    button(kHotkeyKey, keyR, keyLabel, keyCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
+    // Open or close unset is still bound (any arrow key): only a truly empty one is drawn as empty.
+    if (!keyCapture && !k.key.set() && action != HotkeyAction::MenuToggle)
+        empty_binding(kHotkeyKey, keyR, keyLabel, a);
+    else
+        button(kHotkeyKey, keyR, keyLabel, keyCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
     app.hits.back().tip = tr(L"Click, then press the keys: Esc cancels, Delete clears it.");
-    button(kHotkeyPad, padR, padLabel, padCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
+    if (!padCapture && !k.pad.set())
+        empty_binding(kHotkeyPad, padR, padLabel, a);
+    else
+        button(kHotkeyPad, padR, padLabel, padCapture ? Btn::Primary : Btn::Secondary, nullptr, a);
     app.hits.back().tip = k.pad.set() ? trf(L"On {device}. Click, then press another.",
                                             {{L"device", k.pad.name.empty() ? k.pad.device : k.pad.name}})
                                       : std::wstring(tr(L"Click, then press a wheel or controller button."));

@@ -263,8 +263,21 @@ bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
 // chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
-// The composed output chain's index of `image` (-1: not one of its images).
+// The composed output chain's index of `image` (-1: not one of its images; the copy below: the image it holds).
 int v4d3d11_out_index(ID3D11Texture2D* image);
+// Frame generation on a runtime that shares a released swapchain image with its compositor (Varjo's: read after its
+// release it comes back black): the D3D11 output's and focus layer's images copied just before their release, and
+// v4d3d11_submitted_image gives the copy. framegen_copy_for_runtime decides it at xrCreateSession ([experiment]
+// framegen_copy_before_release: unset on for such a runtime, 1 / 0 forced) and says so; framegen_copy_before_release
+// reads it. v4d3d11_framegen_copies: the copies taken and failed since the last call, and the bytes they hold;
+// v4d3d11_framegen_copies_end: the copies let go (session end, under v4d3d11.mutex).
+void framegen_copy_for_runtime(const std::string& runtime, bool sharesReleased);
+bool framegen_copy_before_release();
+void v4d3d11_framegen_copies(uint64_t& copies, uint64_t& failed, uint64_t& bytes);
+void v4d3d11_framegen_copies_end();
+// The output chain's image `index` released after a composition into it (under v4d3d11.mutex): copied first when
+// framegen_copy_before_release, then released and marked the last (outLast).
+void v4d3d11_release_output(uint32_t index);
 // [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug, framegen_reactive_threshold
 // (layer/framegen_warp.h; the threshold also live: framegen_live_reactive), read
 // at launch (config.cpp).

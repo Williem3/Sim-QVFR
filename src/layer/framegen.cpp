@@ -45,6 +45,11 @@ namespace simqvfr::layer {
 
 namespace {
 
+// [experiment] framegen_copy_before_release (framegen_configure): -1 unset (on for a runtime that shares released
+// images), 0 / 1 forced. The decision, at xrCreateSession (framegen_copy_for_runtime).
+std::atomic<int> copyBeforeReleaseIni = -1;
+std::atomic<bool> copyBeforeRelease = false;
+
 int64_t fg_qpc_ns() {
     static const double nsPerTick = [] {
         LARGE_INTEGER f;
@@ -2160,8 +2165,10 @@ void copy_kept(XrSession session) {
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
     const bool on12 = framegen_d3d12_active();
     // The slot's parts timed (the D3D12 backend: its own context; framegen: cost), from before the inputs' acquire.
-    if (on12)
+    if (on12) {
+        const Fg12Own own(kFg12OwnCost);  // (D3D11On12: the multi-view service passes its D3D12 work through)
         cost_begin(device, context.Get());
+    }
     const bool trimFlush = on12 && trim_on(warpSettings.trimFlush);
     const bool trimGuard = on12 && trim_on(warpSettings.trimGuard);
     if (on12) {  // D3D12: what the slot reads, acquired for the D3D11 work (framegen_d3d12.h)
@@ -2744,6 +2751,15 @@ void log_stats() {
     fg.copied = fg.copyFallbacks = 0;
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
+    if (copyBeforeRelease.load(std::memory_order_relaxed)) {
+        uint64_t copies = 0, failed = 0, bytes = 0;
+        v4d3d11_framegen_copies(copies, failed, bytes);
+        logf(
+            "framegen: copy before release: %llu copies of our images before their release this window (%llu failed), "
+            "%.1f MB held; the slot between reads them",
+            static_cast<unsigned long long>(copies), static_cast<unsigned long long>(failed),
+            static_cast<double>(bytes) / (1024.0 * 1024.0));
+    }
     framegen_d3d12_log_stats();
     if (s.splitSlots || s.splitHeld || s.splitNoSlot || s.splitUnowed)
         logf("framegen: split threads (the game waits on thread %lu, ends on %lu): %llu slots between made on the ending "
@@ -2805,6 +2821,7 @@ void frame_gpu_mark(bool begin) {
     ID3D11Device* device = session_device();
     if (!device)
         return;
+    const Fg12Own own(kFg12OwnGpuMark);  // (D3D11On12: the multi-view service passes its D3D12 work through)
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     GpuTiming& g = fg.frameGpu;
@@ -2841,13 +2858,14 @@ void log_miss(const FramegenPacer::Waited& w) {
          ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
 }
 
-// Which threads the game waits and ends its frames on, once both are known (frame generation needs them the same).
+// Which threads the game waits and ends its frames on, once both are known (on two threads the slots are made on the
+// ending one: framegen_threads).
 void log_threads_once(DWORD endThread, bool other) {
     if (fg.threadsLogged || !endThread)
         return;
     fg.threadsLogged = true;
     logf("framegen: the game's xrWaitFrame on thread %lu, its xrEndFrame on thread %lu (%s)", GetCurrentThreadId(), endThread,
-         other ? "another thread: frame generation stays off" : "the same thread");
+         other ? "another thread: split threads (slots made on the ending thread)" : "the same thread");
 }
 
 // Every kept frame forgotten. Under fg.mutex.
@@ -3506,6 +3524,7 @@ bool framegen_capture_on() { return warpSettings.capture; }
 bool framegen_dump(bool sweepCapture) {
     if (!experiment.framegen)
         return false;
+    const Fg12Own own(kFg12OwnDump);  // (D3D11On12: the multi-view service passes its D3D12 work through)
     std::lock_guard guard(fg.mutex);
     fg.dumpPressNs = fg_qpc_ns();  // (the stall line names a dump in its interval)
     // framegen_sweep: the files tagged with the step (sweepK; a press's sweepK-key; sweepdone once it's over)
@@ -3953,6 +3972,29 @@ void framegen_space_destroyed(XrSpace space) {
     drop_matching([space](const KeptFrame& k) { return std::find(k.spaces.begin(), k.spaces.end(), space) != k.spaces.end(); });
 }
 
+void framegen_copy_for_runtime(const std::string& runtime, bool sharesReleased) {
+    const int ini = copyBeforeReleaseIni.load();
+    const bool on = ini < 0 ? sharesReleased : ini == 1;
+    copyBeforeRelease.store(on);
+    if (!experiment.framegen) return;
+    // The warp's source is frame N's composed image; a runtime that shares a released image (Varjo's) gives black there.
+    logf("framegen: the warp reads %s (runtime %s%s; [experiment] framegen_copy_before_release=%s)",
+         on ? "a copy taken before release" : "the released output image",
+         runtime.empty() ? "(unknown)" : runtime.c_str(),
+         sharesReleased ? ", which shares a released image with its compositor" : "",
+         ini < 0    ? "auto"
+         : ini == 1 ? "1"
+                    : "0");
+    if (on && experiment.replayCompose)
+        log_line(
+            "framegen: copy before release: not on the D3D12 path (ACE's replay compose): its warp still reads "
+            "the released output image");
+}
+
+bool framegen_copy_before_release() {
+    return copyBeforeRelease.load(std::memory_order_relaxed);
+}
+
 void framegen_configure(const wchar_t* ini) {
     FramegenWarpSettings w;
     w.mode = framegen_mode_copy(ini) ? FramegenMode::Copy : FramegenMode::Extrapolate;
@@ -3990,6 +4032,11 @@ void framegen_configure(const wchar_t* ini) {
     w.trimCounts = GetPrivateProfileIntW(L"experiment", L"framegen_trim_counts", 1, ini) != 0;
     w.trimFlush = GetPrivateProfileIntW(L"experiment", L"framegen_trim_flush", 1, ini) != 0;
     w.trimGuard = GetPrivateProfileIntW(L"experiment", L"framegen_trim_guard", 1, ini) != 0;
+    // framegen_copy_before_release: unset (99) auto, decided per runtime at xrCreateSession; 1 / 0 forced.
+    {
+        const UINT copyIni = GetPrivateProfileIntW(L"experiment", L"framegen_copy_before_release", 99, ini);
+        copyBeforeReleaseIni.store(copyIni == 99 ? -1 : copyIni != 0 ? 1 : 0);
+    }
     // framegen_sweep (a test, framegen_sweep_poll): 1 the trims' A/B, 2 the glass hold's (warp_sweep_step), 3 Automatic's
     // settings (warp_sweep_auto_step).
     const int sweepKind =

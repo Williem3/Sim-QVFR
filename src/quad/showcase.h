@@ -97,7 +97,7 @@ std::vector<AbLine> ab_lines(const AbStats& stock, const AbStats& qvfr, const Ab
 // The card's heading: which side shows now and how long each was sampled.
 struct AbHeading {
     bool stockNow = false, settling = false;
-    std::wstring qvfrName = L"QVFR";  // "QVFR · MVR": the badge's way
+    std::wstring qvfrName = L"QVFR";  // "QVFR | MVR": the badge's way
     double stockSeconds = 0, qvfrSeconds = 0;
 };
 

@@ -316,6 +316,7 @@ void activate(Ctl id, int option) {
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kOsdCompact: app.s.osd.compact = !app.s.osd.compact; changed(); return;
     case kLookToShow: app.s.osd.lookToShow = !app.s.osd.lookToShow; changed(); return;
+    case kRegGauges: app.s.osd.regulatorGauges = !app.s.osd.regulatorGauges; changed(); return;
     case kClockLook: app.s.clock.lookToShow = !app.s.clock.lookToShow; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
     case kClock24: app.s.clock.hour24 = !app.s.clock.hour24; changed(); return;
@@ -333,6 +334,7 @@ void activate(Ctl id, int option) {
     case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
     case kTrayOnGameStart: app.s.trayOnGameStart = !app.s.trayOnGameStart; changed(); return;
     case kFocusLayerToggle: app.s.focusLayer = !app.s.focusLayer; changed(); return;
+    case kAceFourViews: app.s.aceFourViews = !app.s.aceFourViews; changed(); return;
     // Settings > Streaming: saved, and a running game follows within half a second ([mirror] is live).
     case kStreamOn: app.s.mirror.on = !app.s.mirror.on; changed(); return;
     case kStreamWindow: app.s.mirror.window = !app.s.mirror.window; changed(); return;
@@ -395,6 +397,12 @@ void activate(Ctl id, int option) {
     case kCorridorShow:
         if (game_has(&games::GameFeatures::focusCorridor)) {
             app.s.corridorShow = !app.s.corridorShow;
+            changed();
+        }
+        return;
+    case kDetailLower:
+        if (game_has(&games::GameFeatures::peripheryTextureDetail)) {
+            app.s.detailLower = !app.s.detailLower;
             changed();
         }
         return;
@@ -554,6 +562,7 @@ bool space_control(Ctl id) {
     case kCorridorOn:
     case kCorridorPreset:
     case kCorridorShow:
+    case kDetailLower:
     case kRegFocus:
     case kRegPeriphery:
     case kRegRequireGpuBusy:
@@ -585,6 +594,7 @@ bool space_control(Ctl id) {
     case kOsdOn:
     case kOsdCompact:
     case kLookToShow:
+    case kRegGauges:
     case kClockLook:
     case kClockOn:
     case kClock24:
@@ -597,6 +607,7 @@ bool space_control(Ctl id) {
     case kCloseToTray:
     case kTrayOnGameStart:
     case kFocusLayerToggle:
+    case kAceFourViews:
     case kStreamOn:
     case kStreamWindow:
     case kStreamSpout:
@@ -752,7 +763,9 @@ void on_key(WPARAM key) {
             launch();
         return;
     }
-    app.keyboard = true;
+    // A modifier alone (Ctrl before Ctrl+Z, Shift before a click) isn't keyboard use: no rings for it (:focus-visible).
+    if (key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU && key != VK_LWIN && key != VK_RWIN)
+        app.keyboard = true;
     if (const int* v = slider_value(app.focus)) {
         const Range r = slider_range(app.focus);
         int nv = *v;

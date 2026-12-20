@@ -87,6 +87,10 @@
 // the core's frame generation switch drive them, ac_upscale and ac_framegen are developer overrides (unset: the
 // player's; 0 never; 1 the developer path), the other cars' motion on with either; a setup either can't run on is
 // refused with the headset's notice and one line; the surface gate proves a run on shipped defaults from its log.
+//
+// 0.9.26: the atlas reads each eye from the game's own final (through OpenComposite's copy of it), not the swapchain
+// image the core hands over already released (Varjo's runtime reads those back black); a copy held at OpenComposite's
+// copy once the final is seen written after it; ac_w2_eye_source (ini only) forces either read for an A/B.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -104,7 +108,7 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.25";
+constexpr const char* kVersion = "0.9.26";
 // 0.9.22: the player's own settings (settings.json), counted by the surface gate.
 constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
@@ -141,6 +145,7 @@ constexpr const char* kDeveloperKeys[] = {"ac_checks",
                                           "ac_w2_ab",
                                           "ac_w2_fit",
                                           "ac_w2_monotone",
+                                          "ac_w2_eye_source",
                                           "ac_w3",
                                           "ac_w3_room_mb",
                                           "ac_w3_box_at_eye",
@@ -522,10 +527,10 @@ public:
             const acmod::W2Settings& w2 = w0_.w2_settings();
             log(acmod::printf_string(
                 "ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
-                "of each eye's tangents)%s, ac_w2_fit %d, ac_w2_monotone %d",
+                "of each eye's tangents)%s, ac_w2_fit %d, ac_w2_monotone %d, ac_w2_eye_source %u",
                 w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0, start.focusFraction,
                 start.focusFractionY, w2.on ? " (W1's doubling on with it: the second view is the focus view)" : "",
-                w2.lowQuantile ? 1 : 0, w2.monotone ? 1 : 0));
+                w2.lowQuantile ? 1 : 0, w2.monotone ? 1 : 0, w2.eyeSource));
             const acmod::W3Settings& w3 = w0_.w3_settings();
             log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s, ac_w3_box_at_eye %d%s",
                                      w3.on ? 1 : 0, w3.follow ? 1 : 0, w3.roomCapMiB,
@@ -650,7 +655,8 @@ private:
         w0_.save_at(p.at);
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
                                             sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab"),
-                                            toggle("ac_w2_fit"), toggle("ac_w2_monotone")));
+                                            toggle("ac_w2_fit"), toggle("ac_w2_monotone"),
+                                            static_cast<int>(sqvfr::setting_int(host_, "ac_w2_eye_source", -1))));
         w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
                                             sqvfr::setting_int(host_, "ac_w3_room_mb", -1), toggle("ac_w3_box_at_eye")));
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
