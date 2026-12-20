@@ -451,11 +451,11 @@ OsdRegulatorCard osd_regulator_card(const OsdInput& in) {
     const bool cut = (in.regulatorFocus && in.regulatorCutDensity > 0) ||
                      (in.regulatorPeriphery && in.regulatorCutPeriphery > 0);
     if (in.regulatorGpuMs > in.regulatorLowerAboveMs) {
-        c.line = lang::trf(L"▼ lowering: GPU {ms} ms over {limit}",
+        c.line = lang::trf(L"▼ lowering: GPU {ms} > {limit} ms",
                            {{L"ms", ms}, {L"limit", format(L"%.1f", in.regulatorLowerAboveMs)}});
         c.lineTone = OsdTone::Warn;
     } else if (in.regulatorGpuMs < in.regulatorRaiseBelowMs && cut) {  // raising only with a cut to win back
-        c.line = lang::trf(L"▲ raising: GPU {ms} ms under {limit}",
+        c.line = lang::trf(L"▲ raising: GPU {ms} < {limit} ms",
                            {{L"ms", ms}, {L"limit", format(L"%.1f", in.regulatorRaiseBelowMs)}});
         c.lineTone = OsdTone::Good;
     } else {

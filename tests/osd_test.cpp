@@ -720,11 +720,11 @@ int SIM_QVFR_TEST_MAIN() {
         const OsdRegulatorCard lowering = osd_regulator_card(in);
         check(lowering.focus.regulated && lowering.focus.current == 110 && lowering.focus.target == 120 &&
                   lowering.focus.floor == 50 && lowering.periphery.target == 40 && lowering.periphery.floor == 20 &&
-                  lowering.line == L"▼ lowering: GPU 23.9 ms over 22.0" && lowering.lineTone == OsdTone::Warn,
+                  lowering.line == L"▼ lowering: GPU 23.9 > 22.0 ms" && lowering.lineTone == OsdTone::Warn,
               "regulator card: each gauge's value, target (now plus the cut) and floor; lowering over the limit");
         in.regulatorGpuMs = 15;
         const OsdRegulatorCard raising = osd_regulator_card(in);
-        check(raising.line == L"▲ raising: GPU 15.0 ms under 19.0" && raising.lineTone == OsdTone::Good,
+        check(raising.line == L"▲ raising: GPU 15.0 < 19.0 ms" && raising.lineTone == OsdTone::Good,
               "regulator card: raising under the lower limit while a cut is left to win back");
         in.regulatorGpuMs = 20.5;
         check(osd_regulator_card(in).line == L"holding: GPU 20.5 ms" &&
