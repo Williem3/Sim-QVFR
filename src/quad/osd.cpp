@@ -10,6 +10,7 @@
 
 #include "../ini.h"
 #include "../lang.h"
+#include "gpu_regulator.h"
 #include "look_to_show.h"
 
 namespace simqvfr {
@@ -37,6 +38,7 @@ OsdPlacement read_osd_placement(const wchar_t* ini) {
     p.compact = _wcsicmp(style, L"compact") == 0;
     p.lookToShow = read(L"look_to_show", look_to_show_before(ini, false)) != 0;
     p.lookDim = std::clamp(read(L"look_to_show_dim", look_to_show_before(ini, true)), 0, kLookDimMax);
+    p.regulatorGauges = read(L"regulator_gauges", 1) != 0;
     return p;
 }
 
@@ -46,7 +48,9 @@ bool write_osd_placement(const wchar_t* ini, const OsdPlacement& p) {
     };
     return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
            put(L"ab_table", p.abTable ? 1 : 0) && ini_put(ini, L"osd", L"style", p.compact ? L"compact" : L"full") &&
-           put(L"look_to_show", p.lookToShow ? 1 : 0) && put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax));
+           put(L"look_to_show", p.lookToShow ? 1 : 0) &&
+           put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax)) &&
+           put(L"regulator_gauges", p.regulatorGauges ? 1 : 0);
 }
 
 ClockPlacement read_clock_placement(const wchar_t* ini) {
@@ -362,15 +366,6 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         }
         rows.push_back(r);
     }
-    if (in.regulatorOn) {
-        // The views' sizes now, periphery then focus density ("off": that axis isn't regulated); yellow while below the set ones.
-        OsdRow r{lang::tr(L"Regulator (periphery / focus)")};
-        const auto axis = [](bool on, double percent) { return on ? format(L"%.0f%%", percent) : lang::tr(L"Off"); };
-        r.value = axis(in.regulatorPeriphery, in.regulatorPeripheryPercent) + L" | " +
-                  axis(in.regulatorFocus, in.regulatorDensityPercent);
-        r.tone = in.regulatorCutPeriphery > 0 || in.regulatorCutDensity > 0 ? OsdTone::Warn : OsdTone::Good;
-        rows.push_back(r);
-    }
     {
         OsdRow r{lang::tr(L"Render thread")};
         r.value = s.cpuBusyMs >= 0 ? lang::trf(L"{busy} busy | {blocked} blocked",
@@ -434,6 +429,39 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         rows.push_back(r);
     }
     return rows;
+}
+
+OsdRegulatorCard osd_regulator_card(const OsdInput& in) {
+    OsdRegulatorCard c;
+    // Each axis: its value now, its set value (now plus the cut: the gauge full) and the regulator's floor.
+    const auto gauge = [](bool regulated, double now, int cut, int floor) {
+        OsdGauge g;
+        g.regulated = regulated;
+        g.current = now;
+        g.target = now + std::max(0, cut);
+        g.floor = std::min<double>(floor, g.target);
+        return g;
+    };
+    c.focus = gauge(in.regulatorFocus, in.regulatorDensityPercent, in.regulatorCutDensity, kRegulatorDensityFloor);
+    c.periphery = gauge(in.regulatorPeriphery, in.regulatorPeripheryPercent, in.regulatorCutPeriphery,
+                        kRegulatorPeripheryFloor);
+    if (in.regulatorGpuMs < 0)  // an older mod: the time it is fed isn't known
+        return c;
+    const std::wstring ms = format(L"%.1f", in.regulatorGpuMs);
+    const bool cut = (in.regulatorFocus && in.regulatorCutDensity > 0) ||
+                     (in.regulatorPeriphery && in.regulatorCutPeriphery > 0);
+    if (in.regulatorGpuMs > in.regulatorLowerAboveMs) {
+        c.line = lang::trf(L"▼ lowering: GPU {ms} ms over {limit}",
+                           {{L"ms", ms}, {L"limit", format(L"%.1f", in.regulatorLowerAboveMs)}});
+        c.lineTone = OsdTone::Warn;
+    } else if (in.regulatorGpuMs < in.regulatorRaiseBelowMs && cut) {  // raising only with a cut to win back
+        c.line = lang::trf(L"▲ raising: GPU {ms} ms under {limit}",
+                           {{L"ms", ms}, {L"limit", format(L"%.1f", in.regulatorRaiseBelowMs)}});
+        c.lineTone = OsdTone::Good;
+    } else {
+        c.line = lang::trf(L"holding: GPU {ms} ms", {{L"ms", ms}});
+    }
+    return c;
 }
 
 std::wstring osd_menu_line(const OsdSummary& s, bool& bad) {

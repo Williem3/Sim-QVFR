@@ -376,6 +376,7 @@ public:
         r.cutDensity = reg_.density_cut();
         r.peripheryPercent = baseOuter_ - r.cutPeriphery;
         r.densityPercent = baseDensity_ - r.cutDensity;
+        r.gpuMs = reg_.recent_ms() > 0 ? reg_.recent_ms() : -1;
         return r;
     }
     void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {

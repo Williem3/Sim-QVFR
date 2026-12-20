@@ -18,6 +18,7 @@ inline void menu_game_features(MenuLaunch& m, const games::GameFeatures& feature
     m.eyeOff = features.eyeOff;
     m.showcase = features.showcase;
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
+    m.regulator = features.gpuRegulator;  // the overlay's Regulator gauges switch (RF2)
     m.liveResolution = features.liveResolution;
     // A game whose periphery waits for its next start while its focus sizes are live (its adapter or mod says so).
     m.peripheryNextStart = m.liveResolution && peripheryNextStart;

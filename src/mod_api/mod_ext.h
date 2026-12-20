@@ -236,6 +236,9 @@ typedef struct SqvfrRegulatorStatus {
     int32_t active, periphery, focus;
     double peripheryPercent, densityPercent;
     int32_t cutPeriphery, cutDensity;
+    /* Appended (2026-12-20): the GPU time the regulator is fed, smoothed, ms (the overlay's gauges). A mod
+     * whose struct ends before it leaves the host's -1 (not known). */
+    double gpuMs;
 } SqvfrRegulatorStatus;
 #define SQVFR_MOD_EXT_ADAPTER_QVFR "sqvfr.adapter_qvfr"
 #define SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION 1u

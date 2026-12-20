@@ -116,7 +116,7 @@ public:
 
     // The regulator as it stands (any thread; layer side: qvfr_regulator_status, the overlay's row): false while none runs.
     bool regulator_status(bool& focus, bool& periphery, double& peripheryPercent, double& densityPercent, int& cutPeriphery,
-                          int& cutDensity) {
+                          int& cutDensity, double& gpuMs) {
         std::lock_guard<std::mutex> lock(atlasMutex_);
         if (!baseSet_ || !reg_.active())
             return false;
@@ -126,6 +126,7 @@ public:
         cutDensity = reg_.density_cut();
         peripheryPercent = std::max(10.0, baseOuter_ * 100.0 - cutPeriphery);
         densityPercent = std::max(0.0, baseDensity_ - cutDensity);
+        gpuMs = reg_.recent_ms() > 0 ? reg_.recent_ms() : -1;
         return true;
     }
 

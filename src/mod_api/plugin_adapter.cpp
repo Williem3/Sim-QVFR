@@ -533,6 +533,7 @@ games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
     if (!fn)
         return GameAdapter::qvfr_regulator_status();
     SqvfrRegulatorStatus c = sqvfr::sized<SqvfrRegulatorStatus>();
+    c.gpuMs = -1;  // an older mod's struct ends before it: left as not known
     games::QvfrRegulatorStatus r;
     if (fn(adapterQvfr_->self, &c) == 0)
         return r;
@@ -543,6 +544,7 @@ games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
     r.densityPercent = c.densityPercent;
     r.cutPeriphery = c.cutPeriphery;
     r.cutDensity = c.cutDensity;
+    r.gpuMs = c.gpuMs;
     return r;
 }
 

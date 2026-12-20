@@ -1944,6 +1944,7 @@ public:
         r.peripheryPercent = 81.5;
         r.densityPercent = 77;
         r.cutDensity = 23;
+        r.gpuMs = 9.5;
         return r;
     }
 };
@@ -1997,8 +1998,35 @@ void adapter_qvfr_through_the_tables() {
     check(rec.sharpness == 0.65, "adapter QVFR: the sharpness arrives (set_sharpness, appended)");
     const simqvfr::games::QvfrRegulatorStatus r = a->qvfr_regulator_status();
     check(r.active && r.focus && !r.periphery && r.peripheryPercent == 81.5 && r.densityPercent == 77 &&
-              r.cutDensity == 23,
-          "adapter QVFR: the regulator's status comes back");
+              r.cutDensity == 23 && r.gpuMs == 9.5,
+          "adapter QVFR: the regulator's status comes back, its GPU time with it (gpuMs, appended)");
+    {
+        // A mod built before gpuMs was appended: its status struct ends at cutDensity, so it writes no further and the
+        // host keeps -1 (not known); the rest still arrives.
+        static SqvfrModExtAdapterQvfr preGpuMs = {};
+        preGpuMs = *static_cast<const SqvfrModExtAdapterQvfr*>(
+            t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION));
+        preGpuMs.regulator_status = [](void*, SqvfrRegulatorStatus* out) {
+            SqvfrRegulatorStatus c = {};
+            c.size = static_cast<uint32_t>(offsetof(SqvfrRegulatorStatus, gpuMs));
+            c.active = c.focus = 1;
+            c.densityPercent = 77;
+            c.cutDensity = 23;
+            const uint32_t size = out->size;
+            std::memcpy(out, &c, std::min(size, c.size));  // as an older sqvfr::write_sized: its own struct's size
+            out->size = size;
+            return int32_t{1};
+        };
+        SqvfrMod pre = t;
+        pre.extension = [](void*, const char* name, uint32_t) -> const void* {
+            return std::strcmp(name, SQVFR_MOD_EXT_ADAPTER_QVFR) == 0 ? &preGpuMs : nullptr;
+        };
+        auto p = PluginAdapter::create(&test_game(), &pre, why);
+        const simqvfr::games::QvfrRegulatorStatus ps =
+            p ? p->qvfr_regulator_status() : simqvfr::games::QvfrRegulatorStatus{};
+        check(p && ps.active && ps.densityPercent == 77 && ps.cutDensity == 23 && ps.gpuMs == -1,
+              "adapter QVFR: an older mod's status without gpuMs: the GPU time not known (-1), the rest arrives");
+    }
 
     // A mod without the extension (a community mod): the core's defaults.
     SqvfrMod without = t;

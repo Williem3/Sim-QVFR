@@ -64,6 +64,12 @@ Card overlay_card() {
         b.reveal(kLookToShow, app.s.osd.lookToShow, tr(L"Look to show"), {tr(L"Hidden opacity")}, [](Body& r) {
             r.slider({kLookDim, tr(L"Hidden opacity"), app.s.osd.lookDim, L"%"});
         });
+        if (game_has(&games::GameFeatures::gpuRegulator))  // a game with a GPU regulator (RF2)
+            b.toggle(kRegGauges, tr(L"Regulator gauges"), app.s.osd.regulatorGauges,
+                     app.s.osd.regulatorGauges
+                         ? tr(L"Shows the regulator's focus and periphery beside the overlay while the regulator is "
+                              L"on.")
+                         : tr(L"Off: the regulator works without its gauges."));
         b.note(tr(L"Ctrl+Alt+P in the game steps it off, compact, full; the headset menu’s Headset page moves it too."));
     };
     c.reset = [](Settings& s) { s.osd = OsdPlacement{}; };

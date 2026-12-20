@@ -1,6 +1,7 @@
 // Offline check of the performance overlay (quad/osd.h): frame rate, pacing and headroom from frame
 // times, which processor limits the frame, the rows' states, the [osd] round trip, and that the card
 // draws with rounded, see-through corners.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -34,11 +35,11 @@ const OsdRow* row(const std::vector<OsdRow>& rows, const wchar_t* label) {
 }
 
 // A card's pixels as a bitmap to look at: RGBA over a dark grey (the card is see-through).
-void save_card(const wchar_t* path, const std::vector<uint32_t>& pixels) {
+void save_card(const wchar_t* path, const std::vector<uint32_t>& pixels, int width = kOsdWidth) {
     FILE* f = _wfopen(path, L"wb");
     if (!f)
         return;
-    const int w = kOsdWidth, h = kOsdHeight;
+    const int w = width, h = static_cast<int>(pixels.size() / width);
     BITMAPFILEHEADER file{0x4D42, static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + w * h * 4), 0, 0,
                           sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)};
     BITMAPINFOHEADER info{sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
@@ -462,10 +463,7 @@ int SIM_QVFR_TEST_MAIN() {
         full.fgOutputFps = 81;
         full.cpuBusiestName = L"GameThread";
         full.multiView = OsdMultiView::Smvr;
-        full.gaze = OsdGaze::Runtime;  // the rows whose separators the card shows: gaze, regulator, frame generation
-        full.regulatorOn = full.regulatorPeriphery = full.regulatorFocus = true;
-        full.regulatorPeripheryPercent = 40;
-        full.regulatorDensityPercent = 120;
+        full.gaze = OsdGaze::Runtime;  // the rows whose separators the card shows: gaze, frame generation
         full.fg = OsdFg::On;
         full.fgAuto = true;
         full.fgMultiplier = 2;
@@ -696,6 +694,107 @@ int SIM_QVFR_TEST_MAIN() {
         check(!read_clock_placement(ini.c_str()).lookToShow && read_osd_placement(ini.c_str()).lookToShow,
               "migration: a card's own key wins over [overlay]");
         DeleteFileW(ini.c_str());
+    }
+    {  // The regulator's gauges: their own card beside the full one ([osd] regulator_gauges, on by default)
+        const std::wstring ini = (std::filesystem::temp_directory_path() / L"simqvfr-osd-gauges.ini").wstring();
+        DeleteFileW(ini.c_str());
+        OsdPlacement p = read_osd_placement(ini.c_str());
+        check(p.regulatorGauges, "regulator gauges: on by default");
+        p.enabled = true;
+        p.regulatorGauges = false;
+        check(write_osd_placement(ini.c_str(), p) && read_osd_placement(ini.c_str()) == p &&
+                  GetPrivateProfileIntW(L"osd", L"regulator_gauges", -1, ini.c_str()) == 0,
+              "regulator gauges: off written to [osd] regulator_gauges and read back");
+        DeleteFileW(ini.c_str());
+
+        // Focus density 110% of a set 120% (cut 10), periphery 34% of 40% (cut 6); GPU 23.9 ms over its 22.0 ms limit.
+        OsdInput in;
+        in.regulatorOn = in.regulatorFocus = in.regulatorPeriphery = true;
+        in.regulatorDensityPercent = 110;
+        in.regulatorCutDensity = 10;
+        in.regulatorPeripheryPercent = 34;
+        in.regulatorCutPeriphery = 6;
+        in.regulatorGpuMs = 23.9;
+        in.regulatorLowerAboveMs = 22.0;
+        in.regulatorRaiseBelowMs = 19.0;
+        const OsdRegulatorCard lowering = osd_regulator_card(in);
+        check(lowering.focus.regulated && lowering.focus.current == 110 && lowering.focus.target == 120 &&
+                  lowering.focus.floor == 50 && lowering.periphery.target == 40 && lowering.periphery.floor == 20 &&
+                  lowering.line == L"▼ lowering: GPU 23.9 ms over 22.0" && lowering.lineTone == OsdTone::Warn,
+              "regulator card: each gauge's value, target (now plus the cut) and floor; lowering over the limit");
+        in.regulatorGpuMs = 15;
+        const OsdRegulatorCard raising = osd_regulator_card(in);
+        check(raising.line == L"▲ raising: GPU 15.0 ms under 19.0" && raising.lineTone == OsdTone::Good,
+              "regulator card: raising under the lower limit while a cut is left to win back");
+        in.regulatorGpuMs = 20.5;
+        check(osd_regulator_card(in).line == L"holding: GPU 20.5 ms" &&
+                  osd_regulator_card(in).lineTone == OsdTone::Neutral,
+              "regulator card: holding between the limits");
+        OsdInput atTarget = in;
+        atTarget.regulatorDensityPercent = 120;
+        atTarget.regulatorPeripheryPercent = 40;
+        atTarget.regulatorCutDensity = atTarget.regulatorCutPeriphery = 0;
+        atTarget.regulatorGpuMs = 15;
+        const OsdRegulatorCard full = osd_regulator_card(atTarget);
+        check(full.focus.current == full.focus.target && full.line == L"holding: GPU 15.0 ms",
+              "regulator card: at the set values under the lower limit it holds (nothing to win back)");
+        in.regulatorGpuMs = -1;
+        in.regulatorFocus = false;
+        const OsdRegulatorCard older = osd_regulator_card(in);
+        check(older.line.empty() && !older.focus.regulated && older.periphery.regulated,
+              "regulator card: no line when the mod doesn't report its GPU time; an axis left alone not regulated");
+
+        // Drawn: the focus gauge's fill (its centre, low in the gauge) yellow while below its target, green at it.
+        const std::vector<uint32_t> low = draw_regulator_panel(lowering), top = draw_regulator_panel(full);
+        const auto at = [](const std::vector<uint32_t>& px, int x, int y) {
+            return px[static_cast<size_t>(y) * kRegulatorCardWidth + x];
+        };
+        const auto channel = [](uint32_t p, int shift) { return (p >> shift) & 0xff; };
+        const uint32_t lowFill = at(low, kRegulatorCardWidth * 3 / 10, 350),
+                       topFill = at(top, kRegulatorCardWidth * 3 / 10, 350);
+        check(low.size() == static_cast<size_t>(kRegulatorCardWidth) * kOsdHeight && (low[0] >> 24) == 0 &&
+                  channel(lowFill, 0) > 0x90 && channel(lowFill, 8) > 0x90 && channel(lowFill, 16) < 0x40 &&
+                  channel(topFill, 8) > 0x90 && channel(topFill, 0) < 0x60,
+              "regulator card: rounded clear corners; the focus gauge yellow below its target, green at it");
+        // One image with the full card: the card at the left, a clear gap, the gauges at the right.
+        const OsdInput cardIn = measured(24.6, 9.1, 12.5, 10.9, 97, 64);
+        const OsdSummary cs = osd_summary(cardIn);
+        const std::vector<uint32_t> cardPx =
+            draw_osd_panel(cs, std::vector<OsdFrame>(150, OsdFrame{24.6}), osd_tiles(cardIn, cs), osd_rows(cardIn, cs));
+        const std::vector<uint32_t> both = osd_image(cardPx, low), alone = osd_image(cardPx);
+        const auto img = [](const std::vector<uint32_t>& px, int x, int y) {
+            return px[static_cast<size_t>(y) * kOsdImageWidth + x] >> 24;
+        };
+        const int gaugeMid = kOsdWidth + kRegulatorCardGap + kRegulatorCardWidth / 2;
+        check(both.size() == static_cast<size_t>(kOsdImageWidth) * kOsdHeight &&
+                  img(both, kOsdWidth / 2, kOsdHeight / 2) > 0xc0 &&
+                  img(both, kOsdWidth + kRegulatorCardGap / 2, kOsdHeight / 2) == 0 &&
+                  img(both, gaugeMid, kOsdHeight / 2) > 0xc0 && img(alone, gaugeMid, kOsdHeight / 2) == 0 &&
+                  osd_image(std::vector<uint32_t>(10)).empty() && (kOsdImageWidth * 4) % 256 == 0,
+              "the image: card, clear gap, gauges (none without them); its rows fit the D3D12 upload's pitch");
+        const std::vector<OsdRow> cardRows = osd_rows(cardIn, cs);
+        check(std::none_of(cardRows.begin(), cardRows.end(),
+                           [](const OsdRow& r) { return r.label.find(L"Regulator") != std::wstring::npos; }),
+              "the regulator has no row in the card's grid any more (its gauges instead)");
+        // SIMQVFR_OSD_GAUGES_SAVE=<prefix>: the card with the gauges, lowering and at the target, as bitmaps.
+        if (wchar_t prefix[MAX_PATH] = {}; GetEnvironmentVariableW(L"SIMQVFR_OSD_GAUGES_SAVE", prefix, MAX_PATH)) {
+            OsdInput look = measured(24.6, 9.1, 12.5, 10.9, 97, 64);
+            look.vramUsed = 13ull << 30;
+            look.vramBudget = 15ull << 30;
+            look.gaze = OsdGaze::Runtime;
+            look.fg = OsdFg::On;
+            look.fgAuto = true;
+            look.fgMultiplier = 2;
+            look.fgOutputFps = 81;
+            look.cpuBusiestName = L"GameThread";
+            look.multiView = OsdMultiView::Smvr;
+            const OsdSummary ls = osd_summary(look);
+            const std::vector<uint32_t> card =
+                draw_osd_panel(ls, std::vector<OsdFrame>(150, OsdFrame{24.6}), osd_tiles(look, ls), osd_rows(look, ls),
+                               osd_badge(look), osd_clock(21, 47));
+            save_card((std::wstring(prefix) + L"_lowering.bmp").c_str(), osd_image(card, low), kOsdImageWidth);
+            save_card((std::wstring(prefix) + L"_target.bmp").c_str(), osd_image(card, top), kOsdImageWidth);
+        }
     }
     {  // The overlay hotkey (Ctrl+Alt+P): off, compact, full, off; its place and look to show kept
         OsdPlacement p;

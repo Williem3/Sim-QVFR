@@ -87,6 +87,8 @@ enum Ctl {
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
     // Its style ([osd] style) and look to show ([osd] look_to_show, look_to_show_dim); the clock's own ([clock]).
     kOsdCompact, kLookToShow, kLookDim, kClockLook, kClockLookDim,
+    // The regulator's gauges beside the overlay ([osd] regulator_gauges; a game with a GPU regulator).
+    kRegGauges,
     // The clock ([clock], Headset pane).
     kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).

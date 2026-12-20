@@ -89,6 +89,9 @@ enum class MenuItem {
     // the overlay's ([osd] look_to_show, look_to_show_dim) and the clock's ([clock]), shown when looked at, and their
     // opacity else.
     OverlayStyle, LookToShow, LookToShowDim, ClockLookToShow, ClockLookDim,
+    // The overlay's Regulator gauges ([osd] regulator_gauges): its card beside the overlay while a game's GPU regulator
+    // runs (MenuLaunch::regulator).
+    RegulatorGauges,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
     HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
@@ -283,6 +286,8 @@ struct MenuLaunch {
     // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
     // helmet or optimizer (the layer has no views of its own there).
     bool adapterQvfr = false;
+    // The game has a GPU regulator (GameFeatures::gpuRegulator: RF2): the overlay's Regulator gauges switch.
+    bool regulator = false;
 };
 
 // A mod the game runs with that has settings of its own (the core read its settings.json beside its DLL at load): a

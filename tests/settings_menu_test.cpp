@@ -572,6 +572,32 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         check(!look.values.overlay.lookToShow && look.values.clock.lookToShow,
               "the overlay's look to show off, the clock's stays on");
     }
+    {  // The overlay's Regulator gauges: only for a game with a GPU regulator (RF2), while the overlay shows;
+       // written to [osd] regulator_gauges.
+        SettingsMenu g;
+        go(g, MenuPage::Headset);
+        g.values.overlay.enabled = true;
+        check(!has(g, MenuItem::RegulatorGauges), "regulator gauges: no switch in a game without a GPU regulator");
+        g.launch.regulator = true;
+        check(has(g, MenuItem::RegulatorGauges) && line_of(g, MenuItem::RegulatorGauges).label == L"Regulator gauges" &&
+                  line_of(g, MenuItem::RegulatorGauges).value == L"On",
+              "regulator gauges: on by default, with the overlay's settings");
+        pick(g, MenuItem::RegulatorGauges);
+        menu_key(g, MenuKey::Right);
+        check(!g.values.overlay.regulatorGauges && line_of(g, MenuItem::RegulatorGauges).value == L"Off",
+              "regulator gauges: switched off");
+        const auto gaugesIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_gauges.ini").wstring();
+        write_menu_values(gaugesIni.c_str(), g.values);
+        const OsdPlacement written = read_osd_placement(gaugesIni.c_str());
+        DeleteFileW(gaugesIni.c_str());
+        check(!written.regulatorGauges, "regulator gauges: the menu's off written as the layer reads it");
+        g.values.overlay.regulatorGauges = true;
+        g.values.overlay.compact = true;
+        check(line_of(g, MenuItem::RegulatorGauges).value.find(L"full style") != std::wstring::npos,
+              "regulator gauges: in the compact style it says they show with the full one");
+        g.values.overlay.enabled = false;
+        check(!has(g, MenuItem::RegulatorGauges), "regulator gauges: hidden with the overlay off");
+    }
     {  // Vision (a game with one eye off, LMU): the Picture page's last card.
         SettingsMenu e;
         e.launch.eyeOff = true;

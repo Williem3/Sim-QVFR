@@ -106,6 +106,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::Clock24, I18N(L"24-hour clock"), 0, 1, 1},
     {MenuItem::OverlayStyle, I18N(L"Overlay style"), 0, 1, 1},
     {MenuItem::LookToShow, I18N(L"Look to show"), 0, 1, 1},
+    {MenuItem::RegulatorGauges, I18N(L"Regulator gauges"), 0, 1, 1},
     {MenuItem::LookToShowDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},  // percent
     {MenuItem::ClockLookToShow, I18N(L"Look to show"), 0, 1, 1},
     {MenuItem::ClockLookDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},
@@ -439,6 +440,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                  MenuItem::LookToShow});
             if (v.overlay.lookToShow)
                 add({MenuItem::LookToShowDim});
+            if (l.regulator)  // a game with a GPU regulator: its gauges beside the full card
+                add({MenuItem::RegulatorGauges});
         }
         add({MenuItem::HeadClock, MenuItem::Clock});
         if (v.clock.enabled) {
@@ -825,10 +828,12 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
         item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable ||
-        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow) {
+        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow ||
+        item == MenuItem::RegulatorGauges) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
                      : item == MenuItem::OverlayStyle ? menu.values.overlay.compact
                      : item == MenuItem::LookToShow  ? menu.values.overlay.lookToShow
+                     : item == MenuItem::RegulatorGauges ? menu.values.overlay.regulatorGauges
                      : item == MenuItem::ClockLookToShow ? menu.values.clock.lookToShow
                      : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
                      : item == MenuItem::ShowcaseStock ? menu.values.stock
@@ -1524,6 +1529,10 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         }
         else if (items[i] == MenuItem::LookToShowDim)
             line.value = std::to_wstring(v.overlay.lookDim) + L"%";
+        else if (items[i] == MenuItem::RegulatorGauges)  // shown only in the full style
+            line.value = v.overlay.compact && v.overlay.regulatorGauges
+                             ? std::wstring(w.t(I18N(L"On (shows with the full style)")))
+                             : on_off(v.overlay.regulatorGauges);
         else if (items[i] == MenuItem::ClockLookDim)
             line.value = std::to_wstring(v.clock.lookDim) + L"%";
         else if (items[i] == MenuItem::Clock)
