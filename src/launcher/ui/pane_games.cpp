@@ -470,9 +470,6 @@ Card render_path_card() {
                           L"with its own rain, spray and lighting.")
                      : tr(L"Off: the classic replay of earlier versions, which draws the focus views again from a copy "
                           L"of the game’s work."));
-        if (app.s.aceFourViews && app.s.ownFg)
-            b.note(tr(L"Sim-QVFR’s frame generation is on (the Picture tab): it needs the classic replay, so the game "
-                      L"runs that until frame generation is off."));
         b.note(tr(L"Applies at the next start of the game. Turn it off to go back to the classic replay if something "
                   L"looks wrong to you."));
     };

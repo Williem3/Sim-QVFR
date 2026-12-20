@@ -24,6 +24,7 @@
 #include "../../mod_api/mod.hpp"
 #include "../../mod_api/mod_api.h"
 #include "../../probe/focus_ngx.h"
+#include "../../probe/framegen_copy.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #else
@@ -69,6 +70,7 @@ bool reaches(const SqvfrD3D12MultiView* t, T SqvfrD3D12MultiView::* field) {
 
 struct Multiview {
     const SqvfrD3D12MultiView* table = nullptr;  // set when ace_multiview=1 and the service started
+    bool framegen = false;  // the core supplies frame generation's inputs (start framegen=1, its entries reached)
     bool debug = false;
     bool post = false;  // the focus image is ACE's final output (stage post)
     double box = 0, boxY = 0, scale = 1, scaleY = 0;
@@ -113,6 +115,17 @@ struct FocusDlss {
 };
 FocusDlss fd;
 constexpr uint64_t kRetireEvaluations = 64;
+
+}  // namespace
+
+const SqvfrD3D12MultiView* multiview_framegen() {
+    return mv.framegen && reaches(mv.table, &SqvfrD3D12MultiView::framegen_view) &&
+                   reaches(mv.table, &SqvfrD3D12MultiView::framegen_caps)
+               ? mv.table
+               : nullptr;
+}
+
+namespace {
 
 void dlss_once(int which, const char* line) {
     static bool said[8] = {};
@@ -418,6 +431,12 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     in.jitter[0] = e.jitter[0] * sd.drawnX;
     in.jitter[1] = e.jitter[1];
     in.exposure = e.exposure;
+    // Frame generation's eye inputs (the core copies them here, at ACE's DLSS call): its DLSS bias mask as the reactive
+    // mask (any of its flags held: dash screens, side cameras, mirror), and each input's subrect base as NGX had it.
+    in.reactive = e.bias;
+    in.reactiveBits = simqvfr::focus_ngx::kAceReactiveBits;
+    const unsigned* bases[3] = {e.depthBase, e.motionBase, e.biasBase};
+    for (int i = 0; i < 3; ++i) in.inputBase[i][0] = bases[i][0], in.inputBase[i][1] = bases[i][1];
     const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 2)
@@ -674,14 +693,25 @@ public:
             simqvfr::ace_fingerprints_start(ini);
         // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
         // read ACE's root signatures as ACE made them, before our parameter is appended. On unless 0 (0: the replay, the
-        // launcher's Render path card on the Game tab). Left unset with Sim-QVFR's frame generation on, the replay runs:
-        // frame generation takes ACE's DLSS vectors through the replay's NGX hooks, which the multi-view path doesn't have.
+        // launcher's Render path card on the Game tab). With Sim-QVFR's frame generation on, the core supplies its
+        // inputs on the multi-view path (framegen_view); a core without that entry (an older one) leaves the default to
+        // the replay, whose NGX hooks copy ACE's DLSS vectors.
         const bool fgWanted = s.mode == 3 && simqvfr::framegen_wanted(ini);
-        const bool multiview = read_uint(ini, L"ace_multiview", fgWanted ? 0 : 1) != 0;
-        if (fgWanted && !key_set(ini, L"ace_multiview"))
+        const SqvfrD3D12MultiView* offered = multiview_table();
+        const bool coreFramegen = reaches(offered, &SqvfrD3D12MultiView::framegen_view) &&
+                                  reaches(offered, &SqvfrD3D12MultiView::framegen_caps);
+        const bool replayForFramegen = fgWanted && !coreFramegen;
+        const bool multiview = read_uint(ini, L"ace_multiview", replayForFramegen ? 0 : 1) != 0;
+        if (replayForFramegen && !key_set(ini, L"ace_multiview"))
             simqvfr::log_line(
-                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and needs the replay's NGX "
-                "hooks; the replay runs (ace_multiview=1 asks for the multi-view path all the same)");
+                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and this core doesn't supply "
+                "its inputs on the multi-view path (no framegen_view: an older core); the replay runs (ace_multiview=1 "
+                "asks for the multi-view path all the same)");
+        else if (fgWanted)
+            simqvfr::log_line(
+                "ace multiview: Sim-QVFR's frame generation is on: the multi-view path runs, the core supplies its "
+                "inputs "
+                "(framegen_view)");
         // The multi-view path's own defaults (focus aa with our DLSS) apply only where it can start; a key the player
         // set is taken as set. A default that the path then doesn't use is dropped below, so the replay runs as before.
         const bool mvWanted = multiview && s.mode == 3 && s.compose && !simqvfr::ace_fingerprints_closed() &&
@@ -745,11 +775,21 @@ public:
             // ACE's flags pass draws a half-resolution stereo pair into its full-width flags target, which its
             // transparency composite reads at the pixel (the car's mask for the spray): widened by the core.
             start.widenQuarterStereo = 1;
-            if (start.screenMasks)
-                simqvfr::log_line(
-                    "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
-                    "says "
-                    "whether they run");
+            // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, which needs
+            // focus_aa_dlss: the focus views' from focus_aa).
+            start.framegen = fgWanted && focusDlss && coreFramegen ? 1 : 0;
+            if (fgWanted && !start.framegen)
+                simqvfr::logf(
+                    "ace framegen: multi-view: the core's frame generation inputs NOT asked: %s; frame generation gets "
+                    "no "
+                    "vectors on this path",
+                    !coreFramegen ? "this core has no framegen_view"
+                                  : "they need focus_aa=1 and focus_aa_dlss=1 (our "
+                                    "observer after ACE's DLSS)");
+            simqvfr::log_line(
+                "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
+                "says "
+                "whether they run");
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -759,6 +799,7 @@ public:
                     "runs");
             } else {
                 mv.table = t;
+                mv.framegen = start.framegen != 0;
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
@@ -776,6 +817,17 @@ public:
                         "ace multiview: focus dlss: off: this core has no set_focus_upscaler (FSR only); no NGX hook "
                         "of ours");
                     simqvfr::focus_ngx::forbid();
+                }
+                if (mv.framegen && !sd.on) {
+                    mv.framegen = false;
+                    simqvfr::log_line(
+                        "ace framegen: multi-view: frame generation's inputs off: our observer after ACE's DLSS didn't "
+                        "start (focus dlss off above); frame generation gets no vectors on this path");
+                } else if (mv.framegen) {
+                    ace::set_framegen_ini(ini);
+                    simqvfr::log_line(
+                        "ace framegen: multi-view: the core supplies frame generation's inputs (ACE's DLSS vectors, "
+                        "depth and bias mask copied at its call; the focus views' from focus_aa)");
                 }
                 if (focusAa) {
                     simqvfr::logf(
