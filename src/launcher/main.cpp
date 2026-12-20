@@ -619,10 +619,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                     L" (Run with anti-cheat is on): verify the game's files in Steam");
     // A game whose own start is another program beside its exe (GameInfo::launchExe, a mod's mod.json): that program
     // is started, and the exe it starts is followed. Through the anti-cheat, the bootstrapper stays the start.
-    const fs::path launchProgram = info.launchExe && !viaAntiCheat ? exe.parent_path() / info.launchExe : fs::path();
+    // It may sit above the exe's folder (ACC: ..\..\..\acc.exe): normalized, so logs and errors name the real file.
+    const fs::path launchProgram =
+        info.launchExe && !viaAntiCheat ? (exe.parent_path() / info.launchExe).lexically_normal() : fs::path();
     if (!launchProgram.empty() && !fs::exists(launchProgram, ec))
-        return fail(std::wstring(info.launchExe) + L" not found next to " + exe.wstring() +
-                    L": verify the game's files in Steam");
+        return fail(launchProgram.wstring() + L" not found (it starts " + exe.wstring() +
+                    L"): verify the game's files in Steam");
 
     const std::wstring mode = ini_string(settings.wstring(), L"experiment", L"mode");
     // ACE: its Single pass stereo on for a QVFR launch (the route needs it; ACE reads the file when it starts)

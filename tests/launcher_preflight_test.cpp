@@ -318,6 +318,13 @@ int SIM_QVFR_TEST_MAIN() {
                       le->title.find(L"Starter.exe") != std::wstring::npos &&
                       le->detail.find(L"AssettoCorsaEVO.exe") != std::wstring::npos,
                   "preflight: the starting program missing: both files named, Choose folder");
+            // Above the exe's folder (ACC's ..\..\..\acc.exe): named by its file name, no relative path.
+            stub.launchExe = L"..\\..\\..\\Starter.exe";
+            checks = preflight_checks(in);
+            le = find(checks, "launch_exe");
+            check(le && le->title.find(L"Starter.exe") != std::wstring::npos &&
+                      le->title.find(L"..") == std::wstring::npos && le->detail.find(L"..") == std::wstring::npos,
+                  "preflight: a starting program above the exe's folder is named by its file name");
             simqvfr::games::set_launcher_game(ace::kGame);
             check(!find(preflight_checks(in), "launch_exe"), "preflight: a game with no launchExe never checks one");
             in.launchExeFound = true;

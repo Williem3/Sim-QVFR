@@ -30,6 +30,12 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // build: true.)
     nullptr, nullptr, {}, false,
     simqvfr::games::QvfrImage::SeparateViews,  // adapter.cpp qvfr_separate_views
+    false,  // quietGameOutput
+    false,  // fingerprinted
+    // launchExe: started as Steam starts ACC, through acc.exe in the game's root (Unreal's BootstrapPackagedGame, which
+    // starts AC2-Win64-Shipping.exe with the same arguments and waits for it). Wheel software such as Simagic SimPro
+    // only sees ACC running while acc.exe runs (issue 151).
+    L"..\\..\\..\\acc.exe",
 };
 
 }  // namespace acc
