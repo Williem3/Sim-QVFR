@@ -525,9 +525,9 @@ Card own_fg_card() {
         else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
-        else if (games::wide_id(games::launcher_game()) == L"ace")  // its D3D12 replay composition
-            b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
-                      L"make the frames between). Don’t use another frame "
+        else if (games::wide_id(games::launcher_game()) == L"ace")  // ACE's DLSS vectors on either render path
+            b.note(tr(L"Assetto Corsa EVO with DLSS on in the game: at DLAA on Four views (the default), or in any DLSS "
+                      L"mode on the classic replay (its motion vectors make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
         else if (games::wide_id(games::launcher_game()) == L"ac")  // its mod's vectors (camera, cars' learned motion)
             b.note(
