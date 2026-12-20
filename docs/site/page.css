@@ -216,3 +216,4 @@ header { border-bottom: 3px solid var(--color-ink); }
 .ill .core { fill: color-mix(in oklab, var(--color-accent) 18%, transparent); }
 .figs > div .fig small { color: inherit; }
 .foot .foot__meta, .foot .foot__meta a { color: var(--color-paper); }
+.trust li a { display: inline; margin-top: 0; }
