@@ -441,23 +441,27 @@ void glyph(int tone, float x, float y, Color c) {
     } else if (tone == 2) {  // danger: circle + x
         app.canvas.circle(x + 6, y + 6, 5, c, false, 1.3f);
         app.canvas.path("M4.25 4.25l3.5 3.5M7.75 4.25l-3.5 3.5", r, 12, c, 1.3f);
-    } else {
-        app.canvas.circle(x + 6, y + 6, 2.5f, c, true);
-    }
+    }  // neutral: no glyph, a dot would stand in for no state
+}
+
+// Where a badge's text starts: after its glyph, or near the edge for a neutral one (no glyph).
+float badge_lead(int tone) {
+    return tone == 3 ? 10.0f : 25.0f;
 }
 
 }  // namespace
 
 // StatusBadge: tone 0 success, 1 warning, 2 danger, 3 neutral. Returns its width.
 float badge(float x, float y, int tone, const std::wstring& text, float maxWidth) {
-    const float w = std::min(maxWidth, badge_width(text));
+    const float lead = badge_lead(tone);
+    const float w = std::min(maxWidth, badge_width(text) - (25 - lead));
     const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
     const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label};
     app.canvas.fill({x, y - 1, w, 22}, col(bg[tone]), t::kRadiusControl);
     glyph(tone, x + 8, y + 4, col(fg[tone]));
     // Cut to its width with an ellipsis when maxWidth narrows it.
-    const float textW = w - 25 - 9;
-    app.canvas.text(fit(text, kBadgeStyle, textW), kBadgeStyle, {x + 25, y - 1, textW, 22}, col(fg[tone]));
+    const float textW = w - lead - 9;
+    app.canvas.text(fit(text, kBadgeStyle, textW), kBadgeStyle, {x + lead, y - 1, textW, 22}, col(fg[tone]));
     return w;
 }
 
@@ -487,11 +491,13 @@ float badge_wrapped(float x, float y, int tone, const std::wstring& text, float 
     float textW = 0;
     for (const std::wstring& l : lines)
         textW = std::max(textW, std::ceil(app.canvas.measure(l, kBadgeStyle)));
-    const float w = std::min(maxWidth, 25 + textW + 10), h = badge_height(text, maxWidth);
+    const float lead = badge_lead(tone);
+    const float w = std::min(maxWidth, lead + textW + 10), h = badge_height(text, maxWidth);
     app.canvas.fill({x, y - 1, w, h}, col(bg[tone]), t::kRadiusControl);
     glyph(tone, x + 8, y + 4, col(fg[tone]));  // level with the first line
     for (size_t i = 0; i < lines.size(); ++i)
-        app.canvas.text(lines[i], kBadgeStyle, {x + 25, y - 1 + kBadgeStyle.lineHeight * i, w - 25 - 9, 22}, col(fg[tone]));
+        app.canvas.text(lines[i], kBadgeStyle, {x + lead, y - 1 + kBadgeStyle.lineHeight * i, w - lead - 9, 22},
+                        col(fg[tone]));
     return h;
 }
 

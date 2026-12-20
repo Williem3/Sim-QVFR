@@ -1,6 +1,6 @@
 // The Overview tab (docs/ui/OVERHAUL_PLAN.md §2), where the launcher opens: the selected game's panel (its profile, what
 // the picture is, the last session and its chart) beside summary cards grouped by section, each saying its settings in
-// plain words and opening its card on the other tabs, with the Ko-fi tile among them.
+// plain words and opening its card on the other tabs; the Ko-fi line closes the panel.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -184,6 +184,31 @@ std::wstring picture_summary() {
     return s;
 }
 
+// What the picture is, drawn as three label-over-value cells (Foveation, Periphery, Focus density) across r's width; a
+// label wraps where a language needs it. Returns their height. Read as picture_summary().
+float picture_cells(const Rect& r, bool draw) {
+    Canvas& cv = app.canvas;
+    const std::wstring labels[3] = {tr(L"Foveation"), tr(L"Periphery"), tr(L"Focus density")};
+    const std::wstring values[3] = {app.s.eyeTracking ? tr(L"Eye tracked") : tr(L"Fixed"), percent_of(app.s.outer),
+                                    percent_of(app.s.inner)};
+    constexpr float kCellGap = 12;
+    const float cw = std::floor((r.w - 2 * kCellGap) / 3);
+    float labelH = 0, valueH = 0;
+    for (int i = 0; i < 3; ++i) {
+        labelH = std::max(labelH, cv.measure_height(labels[i], t::kFootnote, cw));
+        valueH = std::max(valueH, cv.measure_height(values[i], t::kCallout, cw));
+    }
+    if (draw)
+        for (int i = 0; i < 3; ++i) {
+            const float cx = r.x + i * (cw + kCellGap);
+            cv.text(labels[i], t::kFootnote, {cx, r.y, cw + 2, labelH + 2}, col(app.c->label_muted), Align::Leading,
+                    false, true);
+            cv.text(values[i], t::kCallout, {cx, r.y + labelH + 2, cw + 2, valueH + 2}, col(app.c->label),
+                    Align::Leading, false, true);
+        }
+    return labelH + 2 + valueH;
+}
+
 // A saved profile in use, under the summary ("Profile: Night race, changed since"); empty for a preset or none.
 std::wstring saved_profile_line() {
     if (app.profileCurrent.empty() || is_preset_name(app.profileCurrent))
@@ -225,6 +250,25 @@ void session_chart(const Rect& r, const std::vector<const SessionRecord*>& sessi
     app.hits.push_back({kNone, r, -1, tip, tip});
 }
 
+// Ko-fi, at the panel's foot: one quiet line and a secondary button whose heart is the only red there. Returns its
+// height.
+float kofi_block(float x, float y, float w, bool draw) {
+    Canvas& cv = app.canvas;
+    const std::wstring line = tr(L"Made by one sim racer, in spare time.");
+    const std::wstring label = tr(L"Support on Ko-fi");
+    const float lh = cv.measure_height(line, t::kCallout, w);
+    if (draw) {
+        cv.text(line, t::kCallout, {x, y, w, lh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+        reader_text({x, y, w, lh}, line);
+        const float bw = std::min(w, button_width(label) + 16 + 8);
+        button(kKofiTile, {x, y + lh + 10, bw, t::kControlHeight}, label, Btn::Support, kIconHeart);
+        // As the tile it replaces read: where it goes, and its name.
+        app.hits.back().tip = tr(L"Support Sim-QVFR on Ko-fi (opens ko-fi.com)");
+        app.hits.back().name = tr(L"Support Sim-QVFR on Ko-fi");
+    }
+    return lh + 10 + t::kControlHeight;
+}
+
 // The panel: the yellow header with the game's name, the profile and the summary, then the last session (its numbers
 // and the chart), or what fills it in.
 float game_panel(float x, float y, float w, bool draw) {
@@ -244,7 +288,8 @@ float game_panel(float x, float y, float w, bool draw) {
         const std::wstring choose = tr(L"Choose games");
         const float titleH = cv.measure_height(title, kGameTitle, inner);
         const float textH = cv.measure_height(text, t::kCallout, inner);
-        const float h = kPad + titleH + 10 + textH + 16 + t::kControlHeight + kPad;
+        const float kofiY = y + kPad + titleH + 10 + textH + 16 + t::kControlHeight + 24;
+        const float h = kofiY + kofi_block(x + kPad, kofiY, inner, draw) + kPad - y;
         if (draw) {
             cv.text(title, kGameTitle, {x + kPad, y + kPad, inner, titleH + 2}, col(app.c->label), Align::Leading, false, true);
             reader_text({x + kPad, y + kPad, inner, titleH}, title, 1);
@@ -259,17 +304,13 @@ float game_panel(float x, float y, float w, bool draw) {
     // The header.
     const std::wstring name = game.name;
     const float nameH = cv.measure_height(name, kGameTitle, inner);
-    const float headH = kPad + 14 + 8 + nameH + kPad;
+    // No eyebrow and no ornament: the rail already marks the selected game.
+    const float headH = kPad + nameH + kPad;
     if (draw) {
         const Rect head{x, y, w, headH};
         cv.fill(head, col(app.c->yellow), t::kRadiusGroup);
         cv.fill({x, y + headH - t::kRadiusGroup, w, t::kRadiusGroup}, col(app.c->yellow));  // square at the bottom
-        cv.push_clip(head);
-        cv.circle(x + w - 36, y + 36, 74, col(app.c->ink, 0.07f), true);
-        cv.pop_clip();
-        cv.path("M0 10L5 0.5L10 10Z", {x + kPad, y + kPad + 2, 10, 10}, 10, col(app.c->ink), 0, true);
-        cv.text(tr(L"Selected game"), t::kFootnote, {x + kPad + 16, y + kPad, inner - 16, 14}, col(app.c->ink));
-        cv.text(name, kGameTitle, {x + kPad, y + kPad + 22, inner, nameH + 2}, col(app.c->ink), Align::Leading, false, true);
+        cv.text(name, kGameTitle, {x + kPad, y + kPad, inner, nameH + 2}, col(app.c->ink), Align::Leading, false, true);
         reader_text(head, trf(L"Selected game: {game}", {{L"game", name}}), 1);
     }
     float by = y + headH + kPad;
@@ -279,19 +320,16 @@ float game_panel(float x, float y, float w, bool draw) {
         profile_segments({x + kPad, by, inner, profileH});
     by += profileH + 4;
     // The presets' trade-off, in words (on two lines where a language needs them).
-    // (Its parts whole and one separator spacing, " · ", as every summary line’s.)
-    const std::wstring tradeOff = part_lines(tr(L"Performance: more frames  ·  Quality: sharper"), t::kSubheadline, inner);
+    const std::wstring tradeOff = tr(L"Performance: more frames. Quality: sharper.");
     const float th = std::max(16.0f, cv.measure_height(tradeOff, t::kSubheadline, inner));
     if (draw)
         cv.text(tradeOff, t::kSubheadline, {x + kPad, by, inner, th + 2}, col(app.c->label_muted), Align::Leading, false, true);
     by += th + 10;
     const std::wstring summary = picture_summary(), saved = saved_profile_line();
-    const std::wstring summaryShown = whole_parts(summary, t::kCallout, inner);
-    const float sh = cv.measure_height(summaryShown, t::kCallout, inner);
+    const float sh = picture_cells({x + kPad, by, inner, 0}, false);
     if (draw) {
         reader_text({x + kPad, by, inner, sh}, summary);
-        cv.text(summaryShown, t::kCallout, {x + kPad, by, inner, sh + 2}, col(app.c->label_secondary), Align::Leading,
-                false, true);
+        picture_cells({x + kPad, by, inner, sh}, true);
     }
     by += sh;
     if (!saved.empty()) {
@@ -306,6 +344,7 @@ float game_panel(float x, float y, float w, bool draw) {
     {  // racing online: the same sentence as the Game tab's card, which it opens
         int tone = 3;
         const std::wstring online = online_status(tone);
+        tone = 1;  // offline only or at your own risk: both a caution here, not a neutral dot
         if (draw) {
             // It opens a card, so it reads as a control: an outline round the badge and a chevron, always.
             const float bw = std::min(inner - kChevronW - 4, badge_width(online));
@@ -477,6 +516,8 @@ float game_panel(float x, float y, float w, bool draw) {
             }
         }
     }
+    by += 24;
+    by += kofi_block(x + kPad, by, inner, draw);
     return by + kPad - y;
 }
 
@@ -495,15 +536,15 @@ std::vector<Tile> picture_tiles() {
     std::vector<Tile> out;
     const Readouts ro = readouts(app.s, app.runtime);
     const bool known = app.runtime.known();
-    const std::wstring periphery = trf(L"Periphery {percent}", {{L"percent", percent_of(app.s.outer)}});
-    const std::wstring density = trf(L"Focus density {percent}", {{L"percent", percent_of(app.s.inner)}});
-    out.push_back({tr(L"Resolution"), periphery + L" · " + density,
+    out.push_back({tr(L"Resolution"),
+                   trf(L"Periphery {periphery}, focus density {density}",
+                       {{L"periphery", percent_of(app.s.outer)}, {L"density", percent_of(app.s.inner)}}),
                    known ? trf(L"{size} periphery", {{L"size", px(ro.outer)}})
                          : std::wstring(tr(L"Pixel sizes after the first launch")),
                    L"", 3, I18N(L"Resolution")});
     const std::wstring focusSize = std::to_wstring(app.s.width) + L" × " + std::to_wstring(app.s.height) + L"%";
     Tile fov{tr(L"Foveation"),
-             std::wstring(app.s.eyeTracking ? tr(L"Follows your eyes") : tr(L"Fixed in the middle")) + L" · " +
+             std::wstring(app.s.eyeTracking ? tr(L"Follows your eyes") : tr(L"Fixed in the middle")) + L", " +
                  trf(L"focus {size}", {{L"size", focusSize}}),
              L"", app.s.outline ? tr(L"Outline on") : tr(L"Outline off"), 3, I18N(L"Foveation")};
     if (eye_warning()) {
@@ -513,17 +554,20 @@ std::vector<Tile> picture_tiles() {
     out.push_back(fov);
     const bool crop = game_has(&games::GameFeatures::fovCrop), helmet = game_has(&games::GameFeatures::helmet);
     if (crop || helmet) {
-        std::wstring line = crop ? (app.s.crop ? tr(L"Crop on") : tr(L"Crop off")) : L"";
-        if (helmet)
-            line += (line.empty() ? L"" : L" · ") +
-                    std::wstring(app.s.helmet.on ? tr(L"Helmet on") : tr(L"Helmet off"));
+        // One sentence where the game has both (commas within a fact).
+        static const wchar_t* const kBoth[2][2] = {{I18N(L"Crop off, helmet off"), I18N(L"Crop off, helmet on")},
+                                                   {I18N(L"Crop on, helmet off"), I18N(L"Crop on, helmet on")}};
+        const std::wstring line = crop && helmet ? std::wstring(tr(kBoth[app.s.crop ? 1 : 0][app.s.helmet.on ? 1 : 0]))
+                                  : crop         ? std::wstring(app.s.crop ? tr(L"Crop on") : tr(L"Crop off"))
+                                                 : std::wstring(app.s.helmet.on ? tr(L"Helmet on") : tr(L"Helmet off"));
         out.push_back({tr(L"View & helmet"), line, crop && app.s.crop ? tr(L"Edges cropped") : tr(L"Whole view rendered"),
                        L"", 3, I18N(L"View & helmet")});
     }
     const bool ownDlss = game_has(&games::GameFeatures::sideLoadedDlss), multiView = multi_view_game();
     if (ownDlss || multiView) {
         std::wstring line;
-        const auto add = [&line](const std::wstring& part) { line += (line.empty() ? L"" : L" · ") + part; };
+        // A line each: the focus view's way and the upscaler are separate facts.
+        const auto add = [&line](const std::wstring& part) { line += (line.empty() ? L"" : L"\n") + part; };
         if (multiView)
             add(trf(L"Focus view by {way}", {{L"way", multi_view_way()}}));
         if (ownDlss)
@@ -578,7 +622,7 @@ std::vector<Tile> headset_tiles() {
     }
     // No key of its own opens the menu by default: a menu key's first press does.
     out.push_back({tr(L"Hotkeys"),
-                   open.empty() ? menu_keys() : trf(L"{key} opens the menu", {{L"key", open}}) + L" · " + menu_keys(),
+                   open.empty() ? menu_keys() : trf(L"{key} opens the menu", {{L"key", open}}) + L"\n" + menu_keys(),
                    pads == 0   ? std::wstring(tr(L"No wheel buttons set"))
                                : trn(pads, L"{count} wheel button set", L"{count} wheel buttons set",
                                      {{L"count", std::to_wstring(pads)}}),
@@ -718,44 +762,6 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.hits.push_back({kOverviewCard, r, index, L"", spoken});
 }
 
-// The Ko-fi tile's call to action: across the tile's width after the heart, on two lines where a language needs them.
-std::vector<std::wstring> kofi_label_lines(float w) {
-    return break_lines(tr(L"Support on Ko-fi"), t::kTabLabel, std::max(40.0f, w - 2 * kTilePad - 22));
-}
-
-float kofi_height(float w) {
-    const float inner = w - 2 * kTilePad;
-    const float lh = app.canvas.measure_height(tr(L"Made by one sim racer, in spare time."), t::kCallout, inner - 20);
-    return std::max(96.0f, kTilePad + lh + 14 + t::kTabLabel.lineHeight * kofi_label_lines(w).size() + kTilePad);
-}
-
-// The Ko-fi tile: dark and quiet, among the Game cards.
-void kofi_tile(const Rect& r) {
-    Canvas& cv = app.canvas;
-    cv.fill(r, col(app.dark ? app.c->surface : app.c->ink), t::kRadiusGroup);
-    // The red circle low in the corner, under the call to action's line (never behind it), clipped to the tile's corners.
-    cv.push_rounded_clip(r, t::kRadiusGroup);
-    cv.circle(r.right() - 14, r.bottom() + 22, 38, col(app.c->red), true);
-    cv.pop_layer();
-    if (pointer_in(r) || app.dark)
-        cv.stroke(r, col(pointer_in(r) ? app.c->rail_text_muted : app.c->line), 1, t::kRadiusGroup);
-    const float inner = r.w - 2 * kTilePad;
-    const std::wstring line = tr(L"Made by one sim racer, in spare time.");  // its hit's name says what it does
-    const float lh = cv.measure_height(line, t::kCallout, inner - 20);
-    cv.text(line, t::kCallout, {r.x + kTilePad, r.y + kTilePad, inner - 20, lh + 2}, col(app.c->rail_text), Align::Leading, false,
-            true);
-    const std::vector<std::wstring> lines = kofi_label_lines(r.w);
-    const float lineH = t::kTabLabel.lineHeight, by = r.bottom() - kTilePad - lineH * lines.size();
-    cv.path(kIconHeart, {r.x + kTilePad, by + (lineH - 14) / 2, 14, 14}, 16, col(app.c->yellow), 0, true);
-    const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - kTilePad - labelX);
-    for (size_t i = 0; i < lines.size(); ++i)
-        cv.text(lines[i], t::kTabLabel, {labelX, by + lineH * i, labelW + 4, lineH}, col(app.c->rail_text));
-    if (focused(kKofiTile))
-        focus_ring(r, t::kRadiusGroup);
-    app.hits.push_back(
-        {kKofiTile, r, -1, tr(L"Support Sim-QVFR on Ko-fi (opens ko-fi.com)"), tr(L"Support Sim-QVFR on Ko-fi")});
-}
-
 // A group's header: its section's shape, its name and a rule in its colour to the right edge.
 float group_header(Tab tab, float x, float y, float w, bool draw) {
     if (draw) {
@@ -769,10 +775,9 @@ float group_header(Tab tab, float x, float y, float w, bool draw) {
     return 22;
 }
 
-// A group's cards in rows (4 across where they fit, 1 at the narrowest), each row as high as its tallest; the Ko-fi
-// tile last when `kofi`.
-float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, float w, bool draw) {
-    const size_t n = tiles.size() + (kofi ? 1 : 0);
+// A group's cards in rows (4 across where they fit, 1 at the narrowest), each row as high as its tallest.
+float tile_grid(const std::vector<Tile>& tiles, float x, float y, float w, bool draw) {
+    const size_t n = tiles.size();
     const int cols = std::clamp(static_cast<int>((w + kGap) / (kTileMinW + kGap)), 1, 4);
     const float tw = std::floor((w - kGap * (cols - 1)) / cols);
     float h = 0;
@@ -780,16 +785,12 @@ float tile_grid(const std::vector<Tile>& tiles, bool kofi, float x, float y, flo
         float rh = 0;
         for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {
             const size_t i = row * cols + c;
-            rh = std::max(rh, i < tiles.size() ? tile_height(tiles[i], tw) : kofi_height(tw));
+            rh = std::max(rh, tile_height(tiles[i], tw));
         }
         if (draw)
             for (size_t c = 0; c < static_cast<size_t>(cols) && row * cols + c < n; ++c) {
                 const size_t i = row * cols + c;
-                const Rect r{x + c * (tw + kGap), y + h, tw, rh};
-                if (i < tiles.size())
-                    draw_tile(tiles[i], r);
-                else
-                    kofi_tile(r);
+                draw_tile(tiles[i], {x + c * (tw + kGap), y + h, tw, rh});
             }
         h += rh + kGap;
     }
@@ -867,15 +868,14 @@ float overview_page(float x, float y, float w, bool draw) {
     const struct {
         Tab tab;
         std::vector<Tile> tiles;
-        bool kofi;
-    } groups[] = {{Tab::Picture, picture_tiles(), false}, {Tab::Headset, headset_tiles(), false}, {Tab::Game, game_tiles(), true}};
+    } groups[] = {{Tab::Picture, picture_tiles()}, {Tab::Headset, headset_tiles()}, {Tab::Game, game_tiles()}};
     bool custom = false;
     layout_page(Tab::Picture, custom);
     for (const auto& g : groups) {
         if (custom && g.tab != Tab::Game)  // a mod's own tabs: their cards aren't Sim-QVFR's tiles
             continue;
         ry += group_header(g.tab, rx, ry, rw, draw) + 12;
-        ry += tile_grid(g.tiles, g.kofi, rx, ry, rw, draw) + 24;
+        ry += tile_grid(g.tiles, rx, ry, rw, draw) + 24;
     }
     ry -= 24;
     return std::max(side ? ph : 0.0f, ry - y);
