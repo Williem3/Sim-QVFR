@@ -201,12 +201,16 @@ void paint() {
     const float railW = rail_width();
     cv.fill({0, 0, W, Hh}, col(app.c->bg));
 
-    // The page, right of the rail and under the top bar (and a page strip, for a tab of several pages), the whole width.
+    // The page, right of the rail and under the top bar (and a page strip, for a tab of several pages): at most
+    // kContentMaxW wide, centred in the room (a wide window's cards don't stretch into long columns); the rail, the top
+    // bar and the page strip's background stay the window's width, and the page scrolls from anywhere beside it.
+    constexpr float kContentMaxW = 1680;
     const float pad = t::kSpace7;
     const float stripH = tab_pages(tab_of(app.pane)).size() > 1 ? 44.0f : 0.0f;
     const float mainX = railW, bodyTop = t::kTopbarHeight + stripH, bodyH = Hh - bodyTop;
     const float mainW = W - mainX;
-    const float contentX = mainX + pad, contentW = mainW - 2 * pad;
+    const float contentW = std::min(mainW - 2 * pad, kContentMaxW);
+    const float contentX = mainX + pad + std::floor((mainW - 2 * pad - contentW) / 2);
     // Find a setting indexes every page's labels once per opening, drawn where nothing shows (search.cpp).
     app.cardTitles.clear();
     app.cardResets.clear();
@@ -237,7 +241,7 @@ void paint() {
     // Where the page is, when it is taller than the window: a thumb at the window's right edge, a fade at a cut edge.
     scroll_marks(app.scrollArea, app.scroll, app.scrollMax, app.c->bg, W - 6, kScrollPage);
 
-    page_strip(mainX + pad - 12, W);
+    page_strip(contentX - 12, W);  // its pages line up with the content
     topbar(W);
     rail(Hh);  // last: its notch reaches over the page
     undo_bar(W, Hh);
