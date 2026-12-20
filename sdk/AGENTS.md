@@ -884,14 +884,29 @@ pass and switches them in. What each side does:
   rect(s) ...`, `... as a UAV ...`); `ace_multiview_flags_two_viewports=1` keeps the game's two viewports for the
   pass's eyes and binds the four only around its focus draws (`flags: a widened flags pass keeps two viewports ...`).
   `ace_multiview_ghost_probe=1` (a diagnostic) names each flags room's clears and copies once a second (`ghost probe:
-  clears: flags room R (...): last second <kind> xN <rects> in list L (...), <order>; ...`) and, every 60 frames, copies
-  a pair of frames on the GPU (exact states only, readback buffers read 8 frames later on a thread of its own): the
-  flags at their last draw and at their reader, the depth fade, the scene depth and the AA's depth (`ghost probe:
-  flags: px changed between the producer and the reader N, px the reader sees matching last frame and not this one M
-  ...; fade depth: ...; AA depth: ...; scene depth: ...`). `ace_multiview_ghost_bisect=1` changes one switch at a time
-  from the first flags pass, 20 s a phase (all on, flags widening off, whole clear on, two viewports on, depth-fade
-  substitution off, per-eye focus redraws off, composite redraw off) and logs each phase with the probe's sums
-  (`ghost bisect: phase P<n> begins (...) at T s; the last phase ...: probes K: flags M ...`).
+  clears: flags room R (...): last second <kind> xN <rects> in list L (...), <order>; ...`), counts our writes to
+  slice 0 of any room each second (`ghost probe: our writes to slice 0 of a room, last second: N -> PASS (none)`, or
+  `-> CHECK` naming the site and room; the flags clear keys' writes counted apart, on purpose), and, every 60 frames,
+  copies a window of 4 frames on the GPU (exact states only, the left eye's central half into readback buffers read 8
+  frames later on a thread of its own): the flags at their last draw and at their reader, the scene depth where each
+  pass that writes it ends and again at the reader (a multisampled one by sample 0, our compute), the depth fade, the
+  AA's depth (the MSAA resolve's t2, the upscaler's depth input, or a copy of a depth room: `ghost probe: the AA's
+  depth: <route>: ...`), and at the packing pass ACE's eye velocity and the pass's projection rows. Each copy takes
+  ACE's frame by GPU order: a flags room's whole clear (once an ACE frame) is the marker, numbered as its list is
+  submitted (`ghost probe: frame marker: ...`); only copies of one ACE frame are paired (`ghost probe: window W (...):
+  flags at their reader against their last draw (...): P pair(s) of one ACE frame (dropped D: ...), differ N, matching
+  the frame before's and not this one M, unchanged while the truth changed U a pair (...); by our frame counter K of J
+  pair(s) would mix ACE frames`; `... against the scene depth of the same ACE frame: fade depth ...; scene depth at the
+  flags' reader ...; AA depth (<route>) ...`; `... velocity: ... disagreeing with the camera motion rebuilt from the
+  scene depth and the packing rows by more than 1 eye px D, their mean offset ...`). Each temporal pass's history and
+  inputs are named once (`ghost probe: temporal pass <the MSAA resolve | the upscaler>: <binding> <texture> a room
+  (...), our writes to its slice 0 so far N | not a room; ...`). `ace_multiview_ghost_bisect=1` changes one switch at a
+  time from the first flags pass, 20 s a phase, 10 phases (all on, flags widening off, whole clear on, two viewports
+  on, depth-fade substitution off, per-eye focus redraws off, composite redraw off, focus views off entirely (each list
+  latches the GPU profile's P2: the eyes alone, the rooms still made), the rooms' slice-1 copies, resolves, clears and
+  fills off, focus AA off (the GPU profile's P1)) and logs each phase with the probe's sums (`ghost bisect: phase P<n>
+  begins (...) at T s; the last phase ...: windows K: flags P pair(s) ...: N / M / U a pair; fade depth M / U ...;
+  scene depth at the reader ...; AA depth ...; velocity ...`).
   **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
   rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
   a target (any render target or the depth, not only the first: ACE's per-eye transparents write accumulation and

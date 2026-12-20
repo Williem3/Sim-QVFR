@@ -519,8 +519,12 @@ void set_ghost_phase_test(int phase);  // (the tests: the bisect's phase forced,
 void set_four_around_test(bool off);   // (the tests' control: a two-viewport flags pass's focus draws get no four)
 struct GhostCounts {
     uint64_t wholeClears = 0, dsvWhole = 0, uavWhole = 0, twoVpPasses = 0, probes = 0, shots = 0;
+    uint64_t slice0Ours = 0,
+             slice0Game = 0;  // the probe's audit: our writes to slice 0 of a room; the game's we issued
 };
 GhostCounts ghost_counts();
+// (the tests: a write of ours into subresource `sub` of `room` noted by the probe's audit, as a slice copy's would be)
+void ghost_audit_test(ID3D12Resource* room, uint32_t sub);
 void set_periphery_mip_twins(bool on);
 struct PeripheryMipCounts {
     bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)

@@ -1013,6 +1013,11 @@ enum Site {
 const char* const kSiteNames[kSites] = {
     "slice copy", "slice resolve",     "narrowed CopyResource", "debug copy", "veil resample",    "remade view",
     "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier", "slice fill"};
+// (the ghost probe's audit of our slice-0 writes: the sites above, then our clears that write a room whole on purpose)
+enum AuditSite : int { kAuditRectWhole = kSites, kAuditDsvWhole, kAuditUavWhole, kAuditWholeClear, kAuditSites };
+const char* const kAuditNames[static_cast<int>(kAuditSites) - static_cast<int>(kSites)] = {
+    "the game's rect clear of a flags room made whole", "a flags depth room's rect clear made whole (the fix key)",
+    "a flags room's UAV rect clear made whole (the fix key)", "a flags room's whole clear (the fix key)"};
 std::atomic<bool> siteSaid[kSites] = {};
 std::atomic<uint64_t> validateTicks{0}, validated{0}, validateRefused{0};  // (not mv12::Count: the ABI mirrors it)
 bool is_typeless(DXGI_FORMAT f);
@@ -1037,9 +1042,16 @@ std::string desc_text(ID3D12Resource* r, const D3D12_RESOURCE_DESC& d, UINT sub)
                   d.MipLevels, d.SampleDesc.Count, static_cast<unsigned>(d.Flags), sub);
     return t;
 }
+// The ghost probe's audit of our writes to slice 0 of a room (each copy, resolve and UAV view of ours passes here before
+// it is issued; below): `sub` the subresource written, UINT_MAX a UAV view (`array`, `first`, `n`: its slices).
+extern std::atomic<bool> ghostProbeOn;
+void slice0_audit(int site, ID3D12Resource* r, UINT sub, bool viewHasDesc = false, bool array = false, UINT first = 0,
+                  UINT n = 0);
 // True: the copy may be issued (or validation is off).
 bool safe_copy(Site site, const D3D12_TEXTURE_COPY_LOCATION& dst, UINT x, UINT y, UINT z,
                const D3D12_TEXTURE_COPY_LOCATION& src, const D3D12_BOX* box) {
+    if (ghostProbeOn.load(std::memory_order_relaxed) && dst.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        slice0_audit(site, dst.pResource, dst.SubresourceIndex);
     if (!opts.validate) return true;
     ValidateClock clock;
     if (!dst.pResource || !src.pResource || src.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
@@ -1063,6 +1075,7 @@ bool safe_copy(Site site, const D3D12_TEXTURE_COPY_LOCATION& dst, UINT x, UINT y
     return !refused(site, why, what);
 }
 bool safe_resolve(Site site, ID3D12Resource* dst, UINT dstSub, ID3D12Resource* src, UINT srcSub, DXGI_FORMAT f) {
+    if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(site, dst, dstSub);
     if (!opts.validate) return true;
     ValidateClock clock;
     const D3D12_RESOURCE_DESC dd = real_desc(dst), sd = real_desc(src);
@@ -1084,6 +1097,11 @@ bool safe_srv(Site site, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DES
     return !refused(site, why, what.c_str());
 }
 bool safe_uav(Site site, ID3D12Resource* r, const D3D12_UNORDERED_ACCESS_VIEW_DESC* v) {
+    if (ghostProbeOn.load(std::memory_order_relaxed) && r) {
+        const bool array = v && v->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        slice0_audit(site, r, UINT_MAX, v != nullptr, array || (v && v->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D),
+                     array ? v->Texture2DArray.FirstArraySlice : 0, array ? v->Texture2DArray.ArraySize : 1);
+    }
     if (!opts.validate || !r) return true;
     ValidateClock clock;
     const D3D12_RESOURCE_DESC d = real_desc(r);
@@ -3645,6 +3663,9 @@ struct ListState {
     uint32_t ghostPassDraws = 0, ghostFlagsDraws = 0;
     ID3D12PipelineState* ghostPso = nullptr;
     bool ghostReader = false;
+    // (the probe's frame marker: the marker room's whole clears in this recording; the bisect's slice-1 phase latched)
+    uint32_t ghostMarkers = 0;
+    bool ghostNoSlice1 = false;
     std::shared_ptr<CullSetup> cullSetup;  // (stage 3) the setup whose counts' template this list copied last
     // (stage 3) what this list did to a setup's commands, in its order, checked at its submission: our finalize into
     // them, whole or not; a write by another pipeline (ours then differ); a focus draw from ours.
@@ -3785,6 +3806,12 @@ void note_draw(ListState& s, bool keptSingle) {
         note_write(&s, s.targetRooms[i], false, s.gamePso, s.postWhy, s.postFrom);
 }
 void drop_probe(const std::shared_ptr<Probe>& p);
+extern std::atomic<int> ghostPhase;  // (the ghost bisect's phase now, below)
+// Slice 1 kept by this list's copies, resolves, clears and fills: not in the GPU profile's P2 nor the ghost bisect's
+// slice-1 phase (both latched at the list's reset).
+bool slice1_kept(const ListState& s) {
+    return !prof::phase_eyes_only(s.profPhase) && !s.ghostNoSlice1;
+}
 // A list reset (or made): slots its last recording took and never submitted go back to the ring.
 void new_list(List* l, ID3D12PipelineState* initial) {
     if (aa_auto()) {
@@ -3802,6 +3829,10 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s = ListState{};
     s.gamePso = initial;
     s.profPhase = prof::phase();  // (P2: no stereo draw doubled in this list, the all-or-none switch's off)
+    // (the ghost bisect's phases: focus views off as the profile's P2, focus AA off as its P1, slice-1 writes off)
+    const int ghostNow = ghostPhase.load(std::memory_order_relaxed);
+    s.profPhase = ghost::list_phase(ghostNow, s.profPhase);
+    s.ghostNoSlice1 = !ghost::effective(ghostNow, ghost::Switches{}).slice1;
     s.doubling = doublingOn.load(std::memory_order_acquire) && !prof::phase_eyes_only(s.profPhase);
     s.split = s.doubling && focusCullMode.load(std::memory_order_relaxed) && !splitOff.load(std::memory_order_relaxed);
     // (the eyes by the flag twin only while the player's periphery texture detail is on: else the game's pipeline,
@@ -4739,6 +4770,7 @@ void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* s
                bool whole);
 void ao_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z);  // (focus screen masks' diagnostics)
 void msaa_again(List* l, ListState& s);                           // (below)
+void ghost_dispatch(List* l, ListState& s);                       // (the spray ghost's probe, below)
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -4769,6 +4801,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     post_after(l, s, true, 0, 0, groups,
                [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
+    if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);
     cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
@@ -5218,7 +5251,7 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
     d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
     s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
-    if (prof::phase_eyes_only(state_of(l).profPhase)) return false;  // (the GPU profile's P2: slice 1 not kept)
+    if (!slice1_kept(state_of(l))) return false;  // (the GPU profile's P2 or the ghost bisect: slice 1 not kept)
     if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return false;
     const uint64_t timed = prof_begin(l, state_of(l));
     {
@@ -5268,7 +5301,8 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     if (!(opts.stages & kStagePost) || !is_active() || !room_of(dst, &rd) || !room_of(src, &rs) || dstSub >= rd.mips ||
         srcSub >= rs.mips)
         return single("a resolve from a texture outside the room (slice 1 not written)");
-    if (prof::phase_eyes_only(state_of(l).profPhase)) return single("the GPU profile's P2 (slice 1 not kept)");
+    if (!slice1_kept(state_of(l)))
+        return single("the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not kept)");
     const UINT dst1 = subresource(dstSub, 1, 0, rd.mips, 2), src1 = subresource(srcSub, 1, 0, rs.mips, 2);
     if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format))
         return single("a resolve from a room texture not made for slice 1 (refused by the validation)");
@@ -5601,6 +5635,7 @@ bool per_eye_switch() {
 }
 std::atomic<uint64_t> ghostWholeClears{0}, ghostDsvWhole{0}, ghostUavWhole{0}, ghostTwoVpPasses{0};
 std::atomic<ID3D12Resource*> ghostFadeTex{nullptr};  // the depth fade (a depth derivative screen masks named), if any
+std::atomic<const void*> ghostMarker{nullptr};  // the probe's frame marker: a flags colour room the game clears whole
 std::atomic<uint64_t> ghostProbes{0}, ghostShotsTaken{0};
 // The clears log: each flags room's clears (and copies into it) this second, by kind, rects, list and order.
 struct GhostClear {
@@ -5659,6 +5694,7 @@ void ghost_colour_value(const void* r, const FLOAT c[4]) {  // (the game's RTV c
     g.colourSeen = true;
     std::memcpy(g.colour, c, sizeof(g.colour));
 }
+void ghost_marker_clear(ListState& s, const void* r);                  // (the probe's frame marker, below)
 void ghost_depth_value(const void* r, float depth, uint8_t stencil) {  // (the game's DSV clear of a flags depth room)
     if (!is_flags_room(r)) return;
     std::lock_guard<std::mutex> lock(ghostLogLock);
@@ -5673,6 +5709,8 @@ void forget_flags_room(const void* r) {
     flagsRoomsN.store(static_cast<uint32_t>(flagsRooms.rooms.size()), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&flagsLock);
     if (was) {
+        const void* marker = r;  // (the probe's frame marker released: the next whole-cleared flags room takes over)
+        ghostMarker.compare_exchange_strong(marker, nullptr);
         std::lock_guard<std::mutex> lock(ghostLogLock);
         ghostRooms.erase(
             std::remove_if(ghostRooms.begin(), ghostRooms.end(), [&](const GhostRoomLog& g) { return g.room == r; }),
@@ -5710,6 +5748,7 @@ void flags_rect_clear(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], 
     ReleaseSRWLockShared(&flagsLock);
     if (!flags) return;
     clearRtvOriginal(l, h, c, 0, nullptr);
+    if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(kAuditRectWhole, v.resource, 0);
     flagsRectClears.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<bool> rectSaid{false};
     if (!rectSaid.exchange(true))
@@ -5728,6 +5767,7 @@ void flags_dsv_clear(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f
     if (f & D3D12_CLEAR_FLAG_DEPTH) ghost_depth_value(v.resource, depth, stencil);
     if (!n || !r || !switches_now().widen || !switches_now().wholeClear) return;
     clearDsvOriginal(l, h, f, depth, stencil, 0, nullptr);
+    if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(kAuditDsvWhole, v.resource, 0);
     if (ghostDsvWhole.fetch_add(1, std::memory_order_relaxed) == 0)
         logf(
             "d3d12 multiview: flags: the game clears its flags depth room %p with %u rect(s) (the first "
@@ -5742,6 +5782,7 @@ bool flags_uav_clear(List* l, ID3D12Resource* res, int kind, UINT n, const D3D12
     ghost_clear_seen(l, state_of(l), res, kind, n, r);
     if (!n || !r || !switches_now().widen || !switches_now().wholeClear) return false;
     whole();
+    if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(kAuditUavWhole, res, 0);
     if (ghostUavWhole.fetch_add(1, std::memory_order_relaxed) == 0)
         logf(
             "d3d12 multiview: flags: the game clears its flags room %p as a UAV with %u rect(s) (the first "
@@ -5965,6 +6006,7 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         if (View gv; view_of(h, gv) && !gv.depth) {
             ghost_clear_seen(l, state_of(l), gv.resource, kClearRtv, n, r);
             ghost_colour_value(gv.resource, c);
+            if (!n) ghost_marker_clear(state_of(l), gv.resource);  // (the probe's frame marker)
         }
     if (!ownCalls && n && r && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
         flags_rect_clear(l, h, c, n, r);
@@ -5974,9 +6016,10 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         mask_writer_seen(l, state_of(l), mask_writer_view(h), "a render target clear", nullptr, false);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && !v.depth) {
-        if (prof::phase_eyes_only(state_of(l).profPhase)) {  // (the GPU profile's P2: slice 1 not kept)
+        if (!slice1_kept(state_of(l))) {  // (the GPU profile's P2 or the ghost bisect: slice 1 not kept)
             flush_writes(state_of(l));
-            return note_write(&state_of(l), v.resource, false, nullptr, "the GPU profile's P2 (slice 1 not cleared)");
+            return note_write(&state_of(l), v.resource, false, nullptr,
+                              "the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not cleared)");
         }
         clearRtvOriginal(l, v.second, c, 0, nullptr);
         bump(kSliceClears);
@@ -5994,9 +6037,10 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
-        if (prof::phase_eyes_only(state_of(l).profPhase)) {  // (the GPU profile's P2: slice 1 not kept)
+        if (!slice1_kept(state_of(l))) {  // (the GPU profile's P2 or the ghost bisect: slice 1 not kept)
             flush_writes(state_of(l));
-            return note_write(&state_of(l), v.resource, false, nullptr, "the GPU profile's P2 (slice 1 not cleared)");
+            return note_write(&state_of(l), v.resource, false, nullptr,
+                              "the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not cleared)");
         }
         clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
         bump(kSliceClears);
@@ -10169,9 +10213,11 @@ void aa_drop_jobs(const void* list) {
 // is a room texture (`outState` its state now, -1: as this list's barriers left it), else into the room texture the
 // colour input came from (the final pass reads that slice 1 while the post chain is off), in the state this list's
 // barriers left it in (never another). Once per eye and list; the game's state put back after.
+void ghost_upscaler(List* l, ListState& s, ID3D12Resource* const (&in)[3], ID3D12Resource* out);  // (below)
 int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D12Resource* out, int32_t outState,
            int site, const ListState::AaArm* arm = nullptr) {
     if (s.aaRan[eye]) return aa_count("already run on this list"), 0;
+    if (eye == 0) ghost_upscaler(l, s, in, out);  // (the spray ghost's probe: the upscaler's inputs, its depth)
     s.aaRan[eye] = true;
     s.aaArm[eye].on = false;
     aaSiteSeen[site].fetch_add(1, std::memory_order_relaxed);
@@ -10499,46 +10545,86 @@ bool state_in_flight(const ListState& s, ID3D12Resource* r, UINT sub) {
 
 // ---- the spray ghost's probe (ace_multiview_ghost_probe; recon: ace/multiview-spray-ghost) ----
 //
-// Every 60 frames a probe pair (two frames running): GPU copies of the left eye (slice 0) of the flags room right
-// after its last flags draw and right before its reader (the composite) reads it, of the depth fade and of our copy of
-// the scene depth (its slice 0, taken where each stereo pass that wrote it ends) at that reader, and of the depth the
-// game hands its AA (its copy out of a depth room). Into readback buffers of ours, read 8 frames later on a worker
-// thread (no Map on the render thread, no wait). Exact states only: a reader's from its list's own barriers, a bound
-// target's as D3D12 asks for at a draw (RENDER_TARGET, DEPTH_WRITE); anything else isn't copied and says why. Nothing
-// of ours inside a render pass.
-enum GhostShotKind : int { kShotFlagsMade, kShotFlagsSeen, kShotFade, kShotScene, kShotAa, kShots };
+// Every 60 frames a window of 4 frames: GPU copies (the left eye's central half) of the flags right after a flags pass
+// and at their reader (the composite), of the scene depth where each pass that writes it ends and again at that
+// reader, of the depth fade at the reader, of the AA's depth where the AA takes it, and at the packing pass of ACE's
+// eye velocity and the pass's projection rows. Each copy is tagged with ACE's frame on the GPU (ghost::shot_frame: the
+// marker room's whole clears numbered in submission order) and compared 8 frames after the window closes, on a thread
+// of its own, only a frame's truth against the same frame's reader (ghost::pair_by_frame). Into readback buffers of
+// ours (no Map on the render thread). Exact states only: a state this list's barriers set, or the one D3D12 asks of a
+// bound target at a draw; anything else isn't copied and says why. Nothing of ours inside a render pass.
+enum GhostShotKind : int {
+    kShotFlagsMade,
+    kShotFlagsSeen,
+    kShotFade,
+    kShotScene,
+    kShotSceneSeen,
+    kShotAa,
+    kShotVel,
+    kShotRows,
+    kShots
+};
+const char* const kShotNames[kShots] = {"the flags at their last draw",
+                                        "the flags at their reader",
+                                        "the depth fade",
+                                        "the scene depth",
+                                        "the scene depth at the reader",
+                                        "the AA's depth",
+                                        "ACE's eye velocity",
+                                        "the packing pass's rows"};
+constexpr int kGhostSlots = 4;
+constexpr uint32_t kGhostRowsBytes = 512;  // one packing dispatch's rows (kProjCopyCs: 20 rows and its stamp)
 struct GhostShot {
-    ComPtr<ID3D12Resource> rb;
+    ComPtr<ID3D12Resource> rb;  // our readback buffer (kept across windows)
     uint64_t bytes = 0;
     UINT w = 0, h = 0, bpp = 0, pitch = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     bool taken = false;
-    const char* why = nullptr;  // not taken: why
-    const void* src = nullptr;  // (naming only)
+    const void* src = nullptr;   // (naming only)
+    const void* list = nullptr;  // the list and its recording it was taken in
+    uint64_t gen = 0;
+    uint32_t marker = 0;  // the list's marker clears before it
+    uint64_t ourFrame = 0, record = 0;
+    uint64_t frame = 0, submit = 0;  // ACE's frame by GPU order and its list's submission (0: not submitted)
+    uint32_t rows = 0;               // (kShotRows) packing dispatches copied
 };
-struct GhostSet {
-    GhostShot shot[kShots];
-    int stage = 0;  // 0 armed (waiting for a flags pass to end), 1 its last draw copied, 2 its reader copied
-    uint64_t armed = 0;
-    ID3D12Resource* flagsRoom = nullptr;  // the flags room its last draw was copied from
-};
-struct GhostPhaseStats {
-    uint32_t probes = 0, fadeProbes = 0, aaProbes = 0;
-    uint64_t flagsN = 0, flagsM = 0, fadeM = 0, fadeU = 0, aaM = 0, aaU = 0, sceneChanged = 0;
+struct GhostWindow {
+    GhostShot shot[kShots][kGhostSlots];
+    int n[kShots] = {};
+    const char* why[kShots] = {};  // the last reason one wasn't taken
+    uint64_t opened = 0;
+    int phase = -1;                                         // the bisect's phase (-2: it changed within the window)
+    UINT x0 = 0, y0 = 0, w = 0, h = 0, eyeW = 0, eyeH = 0;  // the region: the left eye's central half
+    const char* aaRoute = nullptr;                          // how the AA's depth was taken
+    dxil::CameraMotionEncoding enc;                         // the packing pass's (its rows' meaning)
+    bool encSet = false;
+    const void* otherQueue = nullptr;  // a list with shots submitted on a queue other than the marker's
 };
 std::mutex ghostLock;
-GhostSet ghostSets[2];  // (ghostLock; the worker's alone while ghostSetNow is 3)
-int ghostSetNow = -1;   // -1 idle, 0/1 the set being taken, 2 both taken (read back later), 3 on the worker
-std::atomic<bool> ghostTaking{false};  // ghostSetNow 0 or 1 (the hooks' quick look)
-int ghostPairPhase = -1;               // the bisect's phase the pair was taken in (-2: it changed between its frames)
-uint64_t ghostDone = 0, ghostNext = 0;
-ComPtr<ID3D12Resource> ghostScene;  // our R32F copy of the scene depth's slice 0 (COPY_DEST at rest)
-uint64_t ghostSceneW = 0;
-UINT ghostSceneH = 0;
-const void* ghostSceneRoom = nullptr;
-uint32_t ghostSceneCopies = 0;               // in the set being taken
-const char* ghostSceneWhy = nullptr;         // the last scene depth not copied: why
-GhostPhaseStats ghostStats[ghost::kPhases];  // (ghostLock) this phase's probes, read at its end
-uint64_t ghostSkippedNoFlags = 0, ghostSkippedNoReader = 0;
+GhostWindow ghostWin;  // (ghostLock; the worker's alone in state 3)
+int ghostState = 0;    // 0 idle, 1 open (copies taken), 2 closed (its lists submitted, read later), 3 on the worker
+std::atomic<bool> ghostTaking{false};  // state 1 (the hooks' quick look)
+uint64_t ghostClosedAt = 0, ghostNext = 0, ghostRecord = 0;
+uint64_t ghostAceBase = 0, ghostSubmits = 0;  // (ghostLock) marker clears submitted so far; lists submitted
+const void* ghostQueue = nullptr;             // (ghostLock) the queue the marker's lists are submitted on
+ComPtr<ID3D12Resource> ghostCopyTex;          // R32F, a depth's slice 0 copied whole (COPY_DEST at rest)
+ComPtr<ID3D12Resource> ghostDepthTex;         // R32F UAV, the region written by our depth compute (COPY_SOURCE at rest)
+ComPtr<ID3D12Resource> ghostRowsBuf;          // the packing rows (UNORDERED_ACCESS at rest)
+ComPtr<ID3D12RootSignature> ghostDepthRoot;
+ComPtr<ID3D12PipelineState> ghostDepthPso[2];  // single-sample, multisampled
+bool ghostDepthTried = false;
+ID3D12Resource* ghostSceneRoom = nullptr;  // (ghostLock) the scene depth room last copied
+struct GhostPhaseStats {
+    uint32_t windows = 0;
+    uint32_t flagsPairs = 0, flagsDropped = 0, crossFrame = 0;
+    uint64_t flagsN = 0, flagsM = 0, flagsU = 0;
+    uint32_t depthPairs[3] = {};  // fade, scene at the reader, AA
+    uint64_t depthM[3] = {}, depthU[3] = {}, depthD[3] = {};
+    uint32_t velFrames = 0;
+    uint64_t velCompared = 0, velDisagree = 0;
+    double velMag = 0;
+};
+GhostPhaseStats ghostStats[ghost::kPhases];  // (ghostLock) this phase's windows, read at its end
 
 uint32_t ghost_bpp(DXGI_FORMAT f) {
     switch (f) {
@@ -10568,6 +10654,7 @@ uint32_t ghost_bpp(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_TYPELESS:
             return 8;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
         case DXGI_FORMAT_R32G32B32A32_TYPELESS:
@@ -10576,54 +10663,78 @@ uint32_t ghost_bpp(DXGI_FORMAT f) {
             return 0;
     }
 }
-bool ghost_eye_size(UINT& w, UINT& h) {  // the left eye of the atlas
-    Geometry g;
-    if (!geometry_now(g) || !g.eyeW || !g.eyeH) return false;
-    w = g.eyeW, h = g.eyeH;
+// The window's region: the left eye's central half (even sizes). (ghostLock)
+bool ghost_region(GhostWindow& g) {
+    Geometry geo;
+    if (!geometry_now(geo) || geo.eyeW < 8 || geo.eyeH < 8) return false;
+    g.eyeW = geo.eyeW, g.eyeH = geo.eyeH;
+    g.w = (geo.eyeW / 2) & ~1u, g.h = (geo.eyeH / 2) & ~1u;
+    g.x0 = geo.eyeW / 4, g.y0 = geo.eyeH / 4;
     return true;
 }
-// The w x h texels at 0,0 of `src`'s subresource `sub`, in state `st`, into the shot's readback buffer. (ghostLock)
-bool ghost_shot(List* l, ID3D12Resource* src, UINT sub, D3D12_RESOURCE_STATES st, UINT w, UINT h, GhostShot& sh) {
+// The slot of kind `k` for this list's recording at its marker count: the one taken already (`again`: copied again over
+// it, as a later pass of the same frame overwrites; else null: the first stays), or a new one; null when full. (ghostLock)
+GhostShot* ghost_slot(int k, List* l, const ListState& s, bool again) {
+    GhostWindow& g = ghostWin;
+    for (int i = 0; i < g.n[k]; ++i) {
+        GhostShot& sh = g.shot[k][i];
+        if (sh.list == l && sh.gen == s.recordGen && sh.marker == s.ghostMarkers) return again ? &sh : nullptr;
+    }
+    if (g.n[k] >= kGhostSlots) {
+        g.why[k] = "the window's slots were full";
+        return nullptr;
+    }
+    GhostShot& sh = g.shot[k][g.n[k]++];
+    sh.taken = false, sh.src = nullptr, sh.list = l, sh.gen = s.recordGen, sh.marker = s.ghostMarkers;
+    sh.ourFrame = frames.load(std::memory_order_relaxed) + 1, sh.frame = 0, sh.submit = 0, sh.rows = 0;
+    return &sh;
+}
+// Our readback buffer of at least `bytes` for the shot. (ghostLock)
+bool ghost_rb(GhostShot& sh, uint64_t bytes, const char*& why) {
+    if (sh.rb && sh.bytes >= bytes) return true;
+    if (!device) return why = "no device yet", false;
+    const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> made;
+    Own own;
+    if (FAILED(device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&made))))
+        return why = "our readback buffer not made", false;
+    bury(std::move(sh.rb));  // (a list recorded before may still copy into it)
+    sh.rb = made, sh.bytes = bytes;
+    return true;
+}
+void ghost_tagged(GhostShot& sh) {  // (ghostLock) a copy recorded into the shot
+    sh.taken = true;
+    sh.record = ++ghostRecord;
+    ghostShotsTaken.fetch_add(1, std::memory_order_relaxed);
+}
+// The region of `src`'s subresource `sub` (a texture that isn't a depth or multisampled one), in state `st`, into the
+// shot's readback buffer. (ghostLock)
+bool ghost_shot(List* l, ID3D12Resource* src, UINT sub, D3D12_RESOURCE_STATES st, GhostShot& sh, const char*& why) {
+    const GhostWindow& g = ghostWin;
     sh.src = src;
     const D3D12_RESOURCE_DESC d = real_desc(src);
     const uint32_t bpp = ghost_bpp(d.Format);
-    if (!device) return sh.why = "no device yet", false;
-    if (!bpp) return sh.why = "a format the probe doesn't read", false;
-    if (d.SampleDesc.Count != 1) return sh.why = "multisampled", false;
-    if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) return sh.why = "a depth texture (copied only whole)", false;
-    w = std::min<UINT>(w, static_cast<UINT>(d.Width)), h = std::min<UINT>(h, d.Height);
+    if (!bpp) return why = "a format the probe doesn't read", false;
+    if (d.SampleDesc.Count != 1) return why = "multisampled", false;
+    if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) return why = "a depth texture (copied only whole)", false;
+    if (d.Width <= g.x0 || d.Height <= g.y0) return why = "smaller than the eye's region", false;
+    const UINT w = std::min<UINT>(g.w, static_cast<UINT>(d.Width) - g.x0), h = std::min<UINT>(g.h, d.Height - g.y0);
     const UINT pitch = (w * bpp + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-    const uint64_t bytes = static_cast<uint64_t>(pitch) * h;
-    if (!sh.rb || sh.bytes < bytes) {
-        const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
-        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
-                                     0,
-                                     bytes,
-                                     1,
-                                     1,
-                                     1,
-                                     DXGI_FORMAT_UNKNOWN,
-                                     {1, 0},
-                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                     D3D12_RESOURCE_FLAG_NONE};
-        ComPtr<ID3D12Resource> made;
-        Own own;
-        if (FAILED(device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                   nullptr, IID_PPV_ARGS(&made))))
-            return sh.why = "our readback buffer not made", false;
-        sh.rb = made;
-        sh.bytes = bytes;
-    }
+    if (!ghost_rb(sh, static_cast<uint64_t>(pitch) * h, why)) return false;
     D3D12_TEXTURE_COPY_LOCATION dst{sh.rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
         from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dst.PlacedFootprint = {0, {d.Format, w, h, 1, pitch}};
     from.SubresourceIndex = sub;
-    const D3D12_BOX box{0, 0, 0, w, h, 1};
+    const D3D12_BOX box{g.x0, g.y0, 0, g.x0 + w, g.y0 + h, 1};
     D3D12_RESOURCE_BARRIER b{};
     b.Transition = {src, sub, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
     const bool move = st != D3D12_RESOURCE_STATE_COPY_SOURCE;
     if ((move && !safe_barriers(kSiteProbe, &b, 1)) || !safe_copy(kSiteProbe, dst, 0, 0, 0, from, &box))
-        return sh.why = "refused by the copy's validation", false;
+        return why = "refused by the copy's validation", false;
     {
         Own own;
         if (move) barrierOriginal(l, 1, &b);
@@ -10631,121 +10742,544 @@ bool ghost_shot(List* l, ID3D12Resource* src, UINT sub, D3D12_RESOURCE_STATES st
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         if (move) barrierOriginal(l, 1, &b);
     }
-    sh.taken = true, sh.why = nullptr, sh.w = w, sh.h = h, sh.bpp = bpp, sh.pitch = pitch;
-    ghostShotsTaken.fetch_add(1, std::memory_order_relaxed);
+    sh.w = w, sh.h = h, sh.bpp = bpp, sh.pitch = pitch, sh.format = d.Format;
+    ghost_tagged(sh);
     return true;
 }
-// A pass ended in a probe frame: the flags room's last draw (each flags pass overwrites: the last one stays), and the
-// scene depth's slice 0 into our texture where a pass that wrote it ends.
+
+// ---- the probe's depth copies: slice 0 of a depth (a room or not), single-sample or multisampled ----
+
+bool ghost_depth_setup() {  // (ghostLock)
+    if (ghostDepthPso[0] && ghostDepthPso[1]) return true;
+    if (ghostDepthTried || !device) return false;
+    ghostDepthTried = true;
+    Own own;
+    ComPtr<ID3DBlob> code[2], errors, blob;
+    for (int ms = 0; ms < 2; ++ms) {
+        const D3D_SHADER_MACRO defs[] = {{"GHOST_MS", ms ? "1" : "0"}, {nullptr, nullptr}};
+        if (FAILED(D3DCompile(ghost::kDepthCs, sizeof(ghost::kDepthCs) - 1, "mv12_ghost_depth", defs, nullptr, "main",
+                              "cs_5_0", 0, 0, &code[ms], &errors))) {
+            log_line("d3d12 multiview: ghost probe: our depth copy's shader didn't compile: no compute depth copies");
+            return false;
+        }
+    }
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+    D3D12_ROOT_PARAMETER p[2] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants = {0, 0, 4};
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[1].DescriptorTable = {2, ranges};
+    const D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                            IID_PPV_ARGS(&ghostDepthRoot))))
+        return false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = ghostDepthRoot.Get();
+    for (int ms = 0; ms < 2; ++ms) {
+        pd.CS = {code[ms]->GetBufferPointer(), code[ms]->GetBufferSize()};
+        if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&ghostDepthPso[ms])))) return false;
+    }
+    return true;
+}
+// An R32F texture of ours, made (again) at `w` x `h` with `flags`, in `rest`. (ghostLock)
+bool ghost_tex(ComPtr<ID3D12Resource>& t, UINT64 w, UINT h, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES rest) {
+    if (t) {
+        const D3D12_RESOURCE_DESC d = t->GetDesc();
+        if (d.Width == w && d.Height == h) return true;
+    }
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,    w, h, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,       flags};
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> made;
+    Own own;
+    if (!device || !vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramProbe) ||
+        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, rest, nullptr, IID_PPV_ARGS(&made))))
+        return false;
+    bury(std::move(t));  // (lists recorded before may still use it)
+    t = made;
+    return true;
+}
+// The visible heap this list has set, with a tail of ours (our depth compute's two descriptors), or null.
+std::shared_ptr<HeapRec> ghost_heap(const ListState& s) {
+    std::shared_ptr<HeapRec> heap;
+    AcquireSRWLockShared(&descRecordLock);
+    for (const auto& h : recHeaps)
+        for (UINT i = 0; i < s.heapN; ++i)
+            if (h->visible && h->tail && h->heap == s.heaps[i]) heap = h;
+    ReleaseSRWLockShared(&descRecordLock);
+    return heap;
+}
+std::atomic<int> ghostDepthRoutesSaid{0};
+// Slice 0 of depth `r` (a room or the AA's own), in state `st` (exact), over the region, into the shot: copied whole
+// then its region (single-sample 32-bit float), or sample 0 by our compute (ghost::depth_route). (ghostLock)
+bool ghost_depth_shot(List* l, ListState& s, ID3D12Resource* r, D3D12_RESOURCE_STATES st, GhostShot& sh,
+                      const char*& why) {
+    const GhostWindow& g = ghostWin;
+    sh.src = r;
+    if (l->GetType() == D3D12_COMMAND_LIST_TYPE_COPY) return why = "on a copy list", false;
+    const D3D12_RESOURCE_DESC rd = real_desc(r);
+    DXGI_FORMAT srvFormat{};
+    const ghost::DepthRoute route = ghost::depth_route(rd.SampleDesc.Count, rd.Format, srvFormat, why);
+    if (route == ghost::kDepthRefused) return false;
+    if (rd.Width <= g.x0 || rd.Height <= g.y0) return why = "smaller than the eye's region", false;
+    const UINT w = std::min<UINT>(g.w, static_cast<UINT>(rd.Width) - g.x0), h = std::min<UINT>(g.h, rd.Height - g.y0);
+    const UINT pitch = (w * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    if (!ghost_rb(sh, static_cast<uint64_t>(pitch) * h, why)) return false;
+    D3D12_TEXTURE_COPY_LOCATION into{sh.rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    into.PlacedFootprint = {0, {DXGI_FORMAT_R32_FLOAT, w, h, 1, pitch}};
+    if (ghostDepthRoutesSaid.fetch_add(1) < 4)
+        logf(
+            "d3d12 multiview: ghost probe: depth %p (%llux%u fmt %d, %u sample(s)): slice 0 %s, the eye's central "
+            "half into our readback",
+            static_cast<void*>(r), static_cast<unsigned long long>(rd.Width), rd.Height, static_cast<int>(rd.Format),
+            rd.SampleDesc.Count,
+            route == ghost::kDepthCopy ? "copied whole into our R32F texture, then its region"
+                                       : "sample 0 read by our compute shader into our R32F texture");
+    if (route == ghost::kDepthCopy) {
+        if (!ghost_tex(ghostCopyTex, rd.Width, rd.Height, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST))
+            return why = "our depth copy texture not made (the memory guard, or refused)", false;
+        D3D12_RESOURCE_BARRIER to[2] = {}, mid{}, back[2] = {};
+        UINT n = 0;
+        if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) to[n++].Transition = {r, 0, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        for (UINT i = 0; i < n; ++i)
+            back[i] = to[i], std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+        mid.Transition = {ghostCopyTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        D3D12_RESOURCE_BARRIER rest = mid;
+        std::swap(rest.Transition.StateBefore, rest.Transition.StateAfter);
+        D3D12_TEXTURE_COPY_LOCATION whole{ghostCopyTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            from{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            ours{ghostCopyTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{g.x0, g.y0, 0, g.x0 + w, g.y0 + h, 1};
+        if (!safe_barriers(kSiteProbe, to, n) || !safe_copy(kSiteProbe, whole, 0, 0, 0, from, nullptr) ||
+            !safe_copy(kSiteProbe, into, 0, 0, 0, ours, &box))
+            return why = "refused by the copy's validation", false;
+        Own own;
+        if (n) barrierOriginal(l, n, to);
+        copyRegionOriginal(l, &whole, 0, 0, 0, &from, nullptr);  // (a depth texture: whole)
+        barrierOriginal(l, 1, &mid);
+        copyRegionOriginal(l, &into, 0, 0, 0, &ours, &box);
+        barrierOriginal(l, 1, &rest);
+        if (n) barrierOriginal(l, n, back);
+    } else {
+        if (!ghost_depth_setup()) return why = "our depth copy's pipelines aren't there", false;
+        const std::shared_ptr<HeapRec> heap = ghost_heap(s);
+        if (!heap) return why = "no heap with a tail of ours set on this list", false;
+        if (!ghost_tex(ghostDepthTex, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_SOURCE))
+            return why = "our depth texture not made (the memory guard, or refused)", false;
+        const bool ms = rd.SampleDesc.Count > 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
+        dv.Format = srvFormat;
+        dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (ms) {
+            dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            dv.Texture2DMSArray = {0, 1};
+        } else {
+            dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            dv.Texture2DArray = {0, 1, 0, 1, 0, 0.0f};
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
+        du.Format = DXGI_FORMAT_R32_FLOAT;
+        du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        if (!safe_srv(kSiteProbe, r, &dv) || !safe_uav(kSiteProbe, ghostDepthTex.Get(), &du))
+            return why = "safe validation refused our depth copy's views", false;
+        // (readable by a compute shader: a read state gets the shader read added, a write state is moved to it)
+        const D3D12_RESOURCE_STATES reads = D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ;
+        const bool readOnly = st != D3D12_RESOURCE_STATE_COMMON && !(st & ~reads);
+        D3D12_RESOURCE_BARRIER to[2] = {}, mid{}, back[2] = {};
+        UINT n = 0;
+        if (!(st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            to[n++].Transition = {r, 0, st,
+                                  readOnly ? st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                           : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        to[n++].Transition = {ghostDepthTex.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        for (UINT i = 0; i < n; ++i)
+            back[i] = to[i], std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+        mid.Transition = back[n - 1].Transition;  // (ours: UNORDERED_ACCESS -> COPY_SOURCE before the copy)
+        D3D12_TEXTURE_COPY_LOCATION ours{ghostDepthTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        if (!safe_barriers(kSiteProbe, to, n) || !safe_copy(kSiteProbe, into, 0, 0, 0, ours, nullptr))
+            return why = "refused by the copy's validation", false;
+        uint32_t at = 0;
+        if (!ring_take(s, heap, 2, at)) return why = "our heap tail is full (slots in flight)", false;
+        const D3D12_CPU_DESCRIPTOR_HANDLE c0{heap->cpu + static_cast<SIZE_T>(heap->count + at) * heap->step},
+            c1{c0.ptr + heap->step};
+        const UINT64 gpu = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
+        const uint32_t k[4] = {g.x0, g.y0, w, h};
+        Own own;
+        srvOriginal(device.Get(), r, &dv, c0);
+        uavOriginal(device.Get(), ghostDepthTex.Get(), nullptr, &du, c1);
+        barrierOriginal(l, n, to);
+        psoOriginal(l, ghostDepthPso[ms ? 1 : 0].Get());
+        computeRootSigOriginal(l, ghostDepthRoot.Get());
+        computeConstsOriginal(l, 0, 4, k, 0);
+        computeTableOriginal(l, 1, {gpu});
+        dispatchOriginal(l, (w + 7) / 8, (h + 7) / 8, 1);
+        barrierOriginal(l, 1, &mid);  // (ours readable by the copy; the depth put back after it)
+        copyRegionOriginal(l, &into, 0, 0, 0, &ours, nullptr);
+        if (n > 1) barrierOriginal(l, n - 1, back);
+        restore_compute(l, s);  // (the game's pipeline and compute bindings back)
+        s.boundTwin = nullptr;
+    }
+    sh.w = w, sh.h = h, sh.bpp = 4, sh.pitch = pitch, sh.format = DXGI_FORMAT_R32_FLOAT;
+    ghost_tagged(sh);
+    return true;
+}
+
+// The frame marker: the game's whole clear of the marker room (the first flags colour room it clears whole; once an
+// ACE frame), counted in its list's recording; numbered when the list is submitted (ghost_submitted).
+void ghost_marker_clear(ListState& s, const void* r) {
+    if (!ghostProbeOn.load(std::memory_order_relaxed) || !is_flags_room(r)) return;
+    const void* m = ghostMarker.load(std::memory_order_relaxed);
+    if (!m && ghostMarker.compare_exchange_strong(m, r)) {
+        m = r;
+        logf(
+            "d3d12 multiview: ghost probe: frame marker: flags room %p's whole clear (once an ACE frame) numbers ACE's "
+            "frames in the order their lists are submitted; each copy of the probe takes the frame its list's GPU "
+            "order gives it",
+            r);
+    }
+    if (m == r) ++s.ghostMarkers;
+}
+// The game's ExecuteCommandLists (before it runs), the probe on: each list's marker clears numbered after every one
+// submitted before (in the array's order), and the window's copies in those lists given their ACE frame.
+void ghost_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+    struct One {
+        const void* list;
+        uint64_t gen;
+        uint32_t markers;
+    };
+    std::vector<One> ones;
+    ones.reserve(n);
+    AcquireSRWLockShared(&listLock);
+    for (UINT i = 0; i < n; ++i) {
+        const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
+        if (it != lists.end() && it->second)
+            ones.push_back({cmds[i], it->second->recordGen, it->second->ghostMarkers});
+        else
+            ones.push_back({cmds[i], 0, 0});
+    }
+    ReleaseSRWLockShared(&listLock);
+    std::lock_guard<std::mutex> lock(ghostLock);
+    for (const One& o : ones) {
+        if (o.markers && !ghostQueue) ghostQueue = q;
+        const uint64_t base = ghostAceBase, submit = ++ghostSubmits;
+        if (ghostState == 1 || ghostState == 2)
+            for (int k = 0; k < kShots; ++k)
+                for (int i = 0; i < ghostWin.n[k]; ++i) {
+                    GhostShot& sh = ghostWin.shot[k][i];
+                    if (sh.list != o.list || sh.gen != o.gen || sh.submit) continue;
+                    sh.submit = submit;
+                    if (ghostQueue && q != ghostQueue) {
+                        ghostWin.otherQueue = q;  // (another queue's order against the marker's isn't known)
+                        continue;
+                    }
+                    sh.frame = ghost::shot_frame(base, sh.marker);
+                }
+        if (!ghostQueue || q == ghostQueue) ghostAceBase += o.markers;
+    }
+}
+
+// ---- the audit of our writes to slice 0 of a room (the probe on) ----
+std::mutex ghostAuditLock;
+std::unordered_map<const void*, uint64_t> ghostSlice0Of;  // a room -> our writes to its slice 0 (session)
+uint64_t ghostAuditSecond[kAuditSites] = {};              // (ghostAuditLock) this second, by site
+const void* ghostAuditLast[kAuditSites] = {};
+std::unordered_set<const void*> ghostTemporalTex;  // (ghostAuditLock) textures a temporal pass reads or writes
+std::atomic<uint64_t> ghostSlice0Ours{0}, ghostSlice0Game{0};  // session totals (the tests)
+bool audit_is_game(int site) {  // the game's own write, issued by us (its CopyResource per mip of slice 0)
+    return site == kSiteNarrowCopy;
+}
+bool audit_on_purpose(int site) {  // a fix of ours that clears slice 0 on purpose (the flags keys)
+    return site >= kAuditRectWhole;
+}
+void slice0_audit(int site, ID3D12Resource* r, UINT sub, bool viewHasDesc, bool array, UINT first, UINT n) {
+    if (!r || site < 0 || site >= kAuditSites) return;
+    Room info{};
+    if (!room_of(r, &info)) return;
+    const bool slice0 = sub == UINT_MAX ? ghost::view_covers_slice0(viewHasDesc, array, first, n)
+                                        : ghost::slice_of(sub, info.mips, 2) == 0;
+    if (!slice0) return;
+    (audit_is_game(site) ? ghostSlice0Game : ghostSlice0Ours).fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(ghostAuditLock);
+    ++ghostAuditSecond[site];
+    ghostAuditLast[site] = r;
+    if (!audit_is_game(site)) ++ghostSlice0Of[r];
+}
+// A texture a temporal pass reads or writes: named, a room or not, and our slice-0 writes to it so far.
+std::string ghost_tex_text(ID3D12Resource* r) {
+    if (!r) return "none";
+    Room info{};
+    char t[192];
+    if (!room_of(r, &info)) {
+        const D3D12_RESOURCE_DESC d = real_desc(r);
+        std::snprintf(t, sizeof(t), "%p (%llux%u fmt %d) not a room", static_cast<void*>(r),
+                      static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
+        return t;
+    }
+    uint64_t ours = 0;
+    {
+        std::lock_guard<std::mutex> lock(ghostAuditLock);
+        ghostTemporalTex.insert(r);
+        if (const auto it = ghostSlice0Of.find(r); it != ghostSlice0Of.end()) ours = it->second;
+    }
+    std::snprintf(t, sizeof(t), "%p a room (fmt %d, %u sample(s)), our writes to its slice 0 so far %llu",
+                  static_cast<void*>(r), static_cast<int>(info.format), info.samples,
+                  static_cast<unsigned long long>(ours));
+    return t;
+}
+// Once per temporal pass and textures: its history and inputs, each a room or not, and our slice-0 writes to them.
+void ghost_temporal(const char* pass, const char* const* names, ID3D12Resource* const* tex, int n) {
+    uint64_t key = 1469598103934665603ull;
+    for (const char* c = pass; *c; ++c) key = (key ^ static_cast<uint8_t>(*c)) * 1099511628211ull;
+    for (int i = 0; i < n; ++i) key = (key ^ reinterpret_cast<uintptr_t>(tex[i])) * 1099511628211ull;
+    {
+        static std::mutex saidLock;
+        static SeenOnce<uint64_t, 32> passSaid;
+        std::lock_guard<std::mutex> lock(saidLock);
+        if (!passSaid.first(key)) return;
+    }
+    std::string text;
+    for (int i = 0; i < n; ++i) text += std::string(i ? "; " : "") + names[i] + " " + ghost_tex_text(tex[i]);
+    logf("d3d12 multiview: ghost probe: temporal pass %s: %s", pass, text.c_str());
+}
+// The state of `r`'s slice 0 set by this list's barriers (exact), or why not.
+const char* ghost_exact(const ListState& s, ID3D12Resource* r, D3D12_RESOURCE_STATES& st) {
+    if (!r) return "not known";
+    if (!is_live(r)) return "released";
+    if (state_in_flight(s, r, 0)) return "a split barrier in flight on it";
+    if (!state_in_list(s, r, 0, st)) return "its state not set by a barrier in this list (not exact)";
+    return nullptr;
+}
+// The AA's depth, taken where the AA takes it (`route` names how), into the window. (not under ghostLock)
+void ghost_aa_depth(List* l, ListState& s, ID3D12Resource* r, const char* route) {
+    if (!ghostTaking.load(std::memory_order_relaxed) || !r) return;
+    std::lock_guard<std::mutex> lock(ghostLock);
+    if (ghostState != 1) return;
+    GhostWindow& g = ghostWin;
+    if (s.renderPass) return void(g.why[kShotAa] = "inside a render pass");
+    D3D12_RESOURCE_STATES st{};
+    if (const char* why = ghost_exact(s, r, st)) return void(g.why[kShotAa] = why);
+    GhostShot* sh = ghost_slot(kShotAa, l, s, false);
+    if (!sh) return;
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    const char* why = nullptr;
+    const bool ok = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || d.SampleDesc.Count > 1
+                        ? ghost_depth_shot(l, s, r, st, *sh, why)
+                        : ghost_shot(l, r, 0, st, *sh, why);
+    if (!ok) return void(g.why[kShotAa] = why);
+    if (g.aaRoute != route) {
+        g.aaRoute = route;
+        static SeenOnce<const char*, 8> routeSaid;
+        if (routeSaid.first(route))
+            logf("d3d12 multiview: ghost probe: the AA's depth: %s: texture %p (%llux%u fmt %d, %u sample(s), %s)",
+                 route, static_cast<void*>(r), static_cast<unsigned long long>(d.Width), d.Height,
+                 static_cast<int>(d.Format), d.SampleDesc.Count, room_of(r) ? "a room" : "not a room");
+    }
+}
+// focus_aa's trigger (aa_run): the game's upscaler inputs (DLSS / FSR): the temporal pass named, its depth taken.
+void ghost_upscaler(List* l, ListState& s, ID3D12Resource* const (&in)[3], ID3D12Resource* out) {
+    if (!ghostProbeOn.load(std::memory_order_relaxed)) return;
+    static const char* const names[4] = {"colour", "depth", "motion", "output (history kept by the upscaler)"};
+    ID3D12Resource* const tex[4] = {in[0], in[1], in[2], out};
+    ghost_temporal("the upscaler (DLSS / FSR, its inputs as the game hands them)", names, tex, 4);
+    bool copied = false;
+    {
+        AcquireSRWLockShared(&freshLock);
+        copied = in[1] && copiedFrom.count(in[1]) != 0;
+        ReleaseSRWLockShared(&freshLock);
+    }
+    ghost_aa_depth(l, s, in[1],
+                   room_of(in[1]) ? "the upscaler's depth input, a room itself"
+                   : copied       ? "the upscaler's depth input, made by a copy out of a room"
+                                  : "the upscaler's depth input, made by a pass (no copy into it seen)");
+}
+// After a dispatch: the game's MSAA resolve (its t2 depth, t3 history: named; its depth taken), the packing pass (ACE's
+// eye velocity and its projection rows taken).
+void ghost_dispatch(List* l, ListState& s) {
+    if (!ghostProbeOn.load(std::memory_order_relaxed) || !s.gamePso || s.renderPass) return;
+    if (const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso); pipe && pipe->shape.found && s.computeRoot) {
+        const dxil::MsaaResolveShape& r = pipe->shape;
+        const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
+        MsaaPlaces places;
+        if (!shape || msaa_places(*shape, r.msReg, r.depthReg, r.historyReg, r.uavReg, places)) return;
+        ID3D12Resource* tex[4] = {};
+        for (int k = 0; k < 4; ++k) {
+            const int param = places.param[k];
+            if (param < 0 || param >= 64 || !s.computeTables[param]) return;
+            UINT base = 0;
+            const std::shared_ptr<HeapRec> heap = heap_at_gpu(s.computeTables[param], base);
+            ViewRec rec;
+            const UINT at = base + places.at[k];
+            if (!heap || at >= heap->count || !rec_of(heap->ids[at].load(std::memory_order_relaxed), rec)) return;
+            tex[k] = rec.resource;
+        }
+        static const char* const names[4] = {"multisampled scene (t0)", "depth (t2)", "history (t3)", "output (u0)"};
+        char pass[96];
+        std::snprintf(pass, sizeof(pass), "the MSAA resolve (cs %016llx)", static_cast<unsigned long long>(pipe->hash));
+        ghost_temporal(pass, names, tex, 4);
+        ghost_aa_depth(l, s, tex[1],
+                       tex[1] == msaaDepthRoom.load(std::memory_order_relaxed)
+                           ? "the MSAA resolve's t2, the multisampled scene depth room itself (a pass reads it)"
+                           : "the MSAA resolve's t2");
+        return;
+    }
+    if (!ghostTaking.load(std::memory_order_relaxed)) return;
+    const std::shared_ptr<const PackingPass> pp = packing_of(s.gamePso);
+    if (!pp || !s.computeRoot) return;
+    const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    for (size_t i = 0; shape && i < shape->params.size() && i < 64; ++i)
+        if (shape->params[i].rootCbv && shape->params[i].cbvReg == pp->enc.cbReg &&
+            shape->params[i].cbvSpace == pp->enc.cbSpace && s.computeKind[i] == 3)
+            va = s.computeVa[i];
+    std::lock_guard<std::mutex> lock(ghostLock);
+    if (ghostState != 1) return;
+    GhostWindow& g = ghostWin;
+    g.enc = pp->enc, g.encSet = true;
+    // ACE's eye velocity (the vectors room, slice 0) as the packing pass reads it: once a list and frame.
+    if (ID3D12Resource* vectors = aaRoleRoom[2].load(std::memory_order_relaxed)) {
+        D3D12_RESOURCE_STATES st{};
+        if (const char* why = ghost_exact(s, vectors, st)) {
+            g.why[kShotVel] = why;
+        } else if (GhostShot* sh = ghost_slot(kShotVel, l, s, false)) {
+            const char* why2 = nullptr;
+            if (!ghost_shot(l, vectors, 0, st, *sh, why2)) g.why[kShotVel] = why2;
+        }
+    } else {
+        g.why[kShotVel] = "no vectors room known (focus AA's triggers name it: DLAA / FSR)";
+    }
+    // Its rows (inverse, current, previous, the pixel offset) out of its constant buffer by address: both dispatches.
+    if (!va) return void(g.why[kShotRows] = "its constant buffer isn't a root CBV set on this list");
+    GhostShot* sh = ghost_slot(kShotRows, l, s, true);
+    if (!sh || sh->rows >= 2) return;
+    const char* why = nullptr;
+    if (!proj_setup()) return void(g.why[kShotRows] = "the projections' copy pipeline isn't there");
+    if (!ghost_rb(*sh, 2 * kGhostRowsBytes, why)) return void(g.why[kShotRows] = why);
+    if (!ghostRowsBuf) {
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     uint64_t(kGhostSlots) * 2 * kGhostRowsBytes,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        Own own;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                   IID_PPV_ARGS(&ghostRowsBuf))))
+            return void(g.why[kShotRows] = "our rows buffer not made");
+    }
+    const dxil::CameraMotionEncoding& e = pp->enc;
+    if (e.inverse < 0 || e.current < 0 || e.previous < 0 || e.pixelOffsetRow < 0)
+        return void(g.why[kShotRows] = "the packing pass's encoding names no rows");
+    uint32_t k[24] = {};
+    for (uint32_t i = 0; i < 20; ++i)
+        k[i] = static_cast<uint32_t>(i < 4    ? e.inverse + static_cast<int>(i)
+                                     : i < 8  ? e.current + static_cast<int>(i - 4)
+                                     : i < 12 ? e.previous + static_cast<int>(i - 8)
+                                              : e.pixelOffsetRow);
+    const uint64_t slot = static_cast<uint64_t>(sh - g.shot[kShotRows]);
+    const uint64_t at = (slot * 2 + sh->rows) * kGhostRowsBytes;
+    Own own;
+    l->SetPipelineState(proj.pso.Get());
+    l->SetComputeRootSignature(proj.root.Get());
+    l->SetComputeRootConstantBufferView(0, va);
+    l->SetComputeRoot32BitConstants(1, 24, k, 0);
+    l->SetComputeRootUnorderedAccessView(2, ghostRowsBuf->GetGPUVirtualAddress() + at);
+    l->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {ghostRowsBuf.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, &b);
+    l->CopyBufferRegion(sh->rb.Get(), uint64_t(sh->rows) * kGhostRowsBytes, ghostRowsBuf.Get(), at, kGhostRowsBytes);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    l->ResourceBarrier(1, &b);
+    restore_compute(l, s);
+    s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+    sh->src = s.gamePso;
+    if (++sh->rows == 2) ghost_tagged(*sh);
+}
+
+// A pass ended in the window: the flags room's last draw (each flags pass overwrites: the last one stays), and the scene
+// depth's slice 0 where a pass that wrote it ends (the last pass in the frame stays).
 void ghost_pass_end(List* l, ListState& s) {
     if (!ghostTaking.load(std::memory_order_relaxed) || !s.ghostPassDraws || s.renderPass) return;
     std::lock_guard<std::mutex> lock(ghostLock);
-    if (ghostSetNow != 0 && ghostSetNow != 1) return;
-    GhostSet& set = ghostSets[ghostSetNow];
-    if (set.stage > 1) return;
-    UINT w = 0, h = 0;
-    if (!ghost_eye_size(w, h)) return;
+    if (ghostState != 1) return;
+    GhostWindow& g = ghostWin;
+    const void* marker = ghostMarker.load(std::memory_order_relaxed);
     for (uint32_t i = 0; i < s.rtN && i < s.targetRoomsN; ++i) {
         ID3D12Resource* r = s.targetRooms[i];
-        if (!is_flags_room(r)) continue;
+        if (!is_flags_room(r) || (marker && r != marker)) continue;
+        if (state_in_flight(s, r, 0)) return void(g.why[kShotFlagsMade] = "a split barrier in flight on it");
         // (bound and drawn into: RENDER_TARGET, the state D3D12 asks of a render target at a draw)
         D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        if (state_in_flight(s, r, 0)) {
-            set.shot[kShotFlagsMade].why = "a split barrier in flight on it";
-            continue;
-        }
         state_in_list(s, r, 0, st);
-        if (ghost_shot(l, r, 0, st, w, h, set.shot[kShotFlagsMade])) {
-            set.stage = 1;
-            set.flagsRoom = r;
-        }
+        GhostShot* sh = ghost_slot(kShotFlagsMade, l, s, true);
+        if (!sh) return;
+        const char* why = nullptr;
+        if (!ghost_shot(l, r, 0, st, *sh, why)) g.why[kShotFlagsMade] = why;
         return;
     }
-    // The scene depth: a writable single-sample depth room of the atlas's width (the last pass's in the frame stays).
+    // The scene depth: a writable depth room of the atlas's width, not a flags one.
     if (!s.dsRoom || s.dsReadOnly || !s.dsRoomResource || is_flags_room(s.dsRoomResource)) return;
     ID3D12Resource* room = s.dsRoomResource;
-    Room info;
-    if (!room_of(room, &info)) return;
-    const D3D12_RESOURCE_DESC rd = real_desc(room);
-    if (rd.Width != 2ull * w) return;
-    if (info.samples != 1) return void(ghostSceneWhy = "the scene depth is multisampled (MSAA): no copy of it");
-    if (info.format != DXGI_FORMAT_R32_TYPELESS && info.format != DXGI_FORMAT_D32_FLOAT)
-        return void(ghostSceneWhy = "the scene depth isn't a 32-bit float depth");
-    if (state_in_flight(s, room, 0)) return void(ghostSceneWhy = "a split barrier in flight on the scene depth");
+    if (real_desc(room).Width != 2ull * g.eyeW) return;
+    if (state_in_flight(s, room, 0)) return void(g.why[kShotScene] = "a split barrier in flight on the scene depth");
     D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_DEPTH_WRITE;  // (a writable depth view bound at a draw)
     state_in_list(s, room, 0, st);
-    if (!ghostScene || ghostSceneW != rd.Width || ghostSceneH != rd.Height) {
-        const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                                    0,
-                                    rd.Width,
-                                    rd.Height,
-                                    1,
-                                    1,
-                                    DXGI_FORMAT_R32_FLOAT,
-                                    {1, 0},
-                                    D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                                    D3D12_RESOURCE_FLAG_NONE};
-        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-        ComPtr<ID3D12Resource> made;
-        Own own;
-        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramProbe) ||
-            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                   nullptr, IID_PPV_ARGS(&made))))
-            return void(ghostSceneWhy = "our scene depth copy not made (the memory guard, or refused)");
-        bury(std::move(ghostScene));
-        ghostScene = made, ghostSceneW = rd.Width, ghostSceneH = rd.Height;
-    }
-    D3D12_RESOURCE_BARRIER b{};
-    b.Transition = {room, 0, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    D3D12_TEXTURE_COPY_LOCATION dst{ghostScene.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        from{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    if (!safe_barriers(kSiteProbe, &b, 1) || !safe_copy(kSiteProbe, dst, 0, 0, 0, from, nullptr))
-        return void(ghostSceneWhy = "the scene depth copy refused by validation");
-    {
-        Own own;
-        barrierOriginal(l, 1, &b);
-        copyRegionOriginal(l, &dst, 0, 0, 0, &from, nullptr);  // (a depth texture: whole)
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        barrierOriginal(l, 1, &b);
-    }
-    ghostSceneRoom = room;
-    ++ghostSceneCopies;
+    GhostShot* sh = ghost_slot(kShotScene, l, s, true);
+    if (!sh) return;
+    const char* why = nullptr;
+    if (!ghost_depth_shot(l, s, room, st, *sh, why))
+        g.why[kShotScene] = why;
+    else
+        ghostSceneRoom = room;
 }
-// The flags' reader (a draw by a pipeline that reads a flags room, not into one) after their last draw was copied:
-// the flags room, the depth fade and our scene depth copy, each from a state this list's barriers set.
+// The flags' reader (a draw by a pipeline that reads a flags room, not into one), its first in this list's frame: the
+// flags room, the depth fade and the scene depth, each from a state this list's barriers set.
 void ghost_reader(List* l, ListState& s) {
     std::lock_guard<std::mutex> lock(ghostLock);
-    if (ghostSetNow != 0 && ghostSetNow != 1) return;
-    GhostSet& set = ghostSets[ghostSetNow];
-    if (set.stage != 1) return;
-    set.stage = 2;
-    UINT w = 0, h = 0;
-    if (!ghost_eye_size(w, h)) return;
+    if (ghostState != 1) return;
+    GhostWindow& g = ghostWin;
+    GhostShot* seen = ghost_slot(kShotFlagsSeen, l, s, false);
+    if (!seen) return;  // (taken already in this list's frame)
     if (s.renderPass) {
-        set.shot[kShotFlagsSeen].why = set.shot[kShotFade].why = set.shot[kShotScene].why = "inside a render pass";
+        g.why[kShotFlagsSeen] = g.why[kShotFade] = g.why[kShotSceneSeen] = "inside a render pass";
         return;
     }
-    const auto from_list = [&](ID3D12Resource* r, GhostShot& sh) {
+    const auto take = [&](int k, ID3D12Resource* r, GhostShot* sh, bool depth) {
         D3D12_RESOURCE_STATES st{};
-        if (!r) return void(sh.why = "not known");
-        if (!is_live(r)) return void(sh.why = "released");
-        if (!state_in_list(s, r, 0, st))
-            return void(sh.why = "its state at the reader not set by a barrier in the reader's list (not exact)");
-        ghost_shot(l, r, 0, st, w, h, sh);
+        const char* why = ghost_exact(s, r, st);
+        if (!why && !sh) sh = ghost_slot(k, l, s, false);
+        if (!why && sh) {
+            if (depth)
+                ghost_depth_shot(l, s, r, st, *sh, why);
+            else
+                ghost_shot(l, r, 0, st, *sh, why);
+        }
+        if (why) g.why[k] = why;
     };
-    from_list(set.flagsRoom, set.shot[kShotFlagsSeen]);
-    ID3D12Resource* fade = ghostFadeTex.load(std::memory_order_relaxed);
-    if (!fade)
-        set.shot[kShotFade].why = "no depth fade named (focus_screen_masks and focus_aa on find it)";
+    ID3D12Resource* flags =
+        static_cast<ID3D12Resource*>(const_cast<void*>(ghostMarker.load(std::memory_order_relaxed)));
+    if (!flags)
+        g.why[kShotFlagsSeen] = "no marker room yet";
     else
-        from_list(fade, set.shot[kShotFade]);
-    if (!ghostSceneCopies || !ghostScene) {
-        set.shot[kShotScene].why = ghostSceneWhy ? ghostSceneWhy : "no pass wrote the scene depth since the set began";
-    } else {
-        GhostShot& sh = set.shot[kShotScene];
-        ghost_shot(l, ghostScene.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, w, h, sh);
-        sh.src = ghostSceneRoom;
-    }
+        take(kShotFlagsSeen, flags, seen, false);
+    if (ID3D12Resource* fade = ghostFadeTex.load(std::memory_order_relaxed))
+        take(kShotFade, fade, nullptr, false);
+    else
+        g.why[kShotFade] = "no depth fade named (a single-sample 32-bit float room an index names: focus_screen_masks)";
+    if (ghostSceneRoom)
+        take(kShotSceneSeen, ghostSceneRoom, nullptr, true);
+    else
+        g.why[kShotSceneSeen] = "no scene depth copied yet";
 }
 // A draw: the flags draws noted (the clears' order), the frame's reader found, and a widened flags pass's whole clear
 // at its first draw (ace_multiview_flags_whole_clear: the room and its depth room, both slices, once a frame each; the
@@ -10804,6 +11338,7 @@ void flags_whole_clear(List* l, ListState& s) {
                 clearRtvOriginal(l, s.rtBoth[i], colour, 0, nullptr);
             }
         }
+        if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(kAuditWholeClear, r, 0);
         if (ghostWholeClears.fetch_add(1, std::memory_order_relaxed) < 2)
             logf(
                 "d3d12 multiview: flags: whole clear (ace_multiview_flags_whole_clear or the ghost bisect): flags %s "
@@ -10839,8 +11374,8 @@ void ghost_draw(List* l, ListState& s) {
     if (ghostCompositeFrame.load(std::memory_order_relaxed) != now) ghostCompositeFrame.store(now);
     if (ghostTaking.load(std::memory_order_relaxed)) ghost_reader(l, s);
 }
-// A copy the game made: into a flags room (the clears log), or the game's AA depth (a depth room's left eye copied
-// into a texture outside the room, in COPY_DEST by this list's barrier: exact) in a probe frame.
+// A copy the game made: into a flags room (the clears log), or the AA's depth (a depth room's left eye copied into a
+// texture outside the room, taken after the copy in the COPY_DEST its list's barrier set: exact) in the window.
 void ghost_copy_seen(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, const D3D12_TEXTURE_COPY_LOCATION* src,
                      const D3D12_BOX* box) {
     if (!dst || !src || !dst->pResource || !src->pResource) return;
@@ -10860,136 +11395,225 @@ void ghost_copy_seen(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, const D3D1
         return f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_D32_FLOAT;
     };
     if (!r32(info.format) || !r32(real_desc(dst->pResource).Format)) return;
-    std::lock_guard<std::mutex> lock(ghostLock);
-    if (ghostSetNow != 0 && ghostSetNow != 1) return;
-    GhostSet& set = ghostSets[ghostSetNow];
-    GhostShot& sh = set.shot[kShotAa];
-    if (set.stage < 1 || sh.taken) return;
-    D3D12_RESOURCE_STATES st{};
-    if (!state_in_list(s, dst->pResource, 0, st) || st != D3D12_RESOURCE_STATE_COPY_DEST) {
-        sh.why = "its state not set to COPY_DEST by a barrier in its list (promoted: not exact)";
-        sh.src = dst->pResource;
-        return;
-    }
-    UINT w = 0, h = 0;
-    if (ghost_eye_size(w, h)) ghost_shot(l, dst->pResource, 0, st, w, h, sh);
+    ghost_aa_depth(l, s, dst->pResource, "a copy of a depth room's left eye into a texture outside the room");
 }
 
-// The pair read back and compared (a worker thread of its own, once both sets are 8 frames old).
+// The bisect's clock and the probe's windows (each frame: ghost_frame).
+constexpr uint32_t kGhostPhaseMs = 20000;
+constexpr uint64_t kGhostEvery = 60, kGhostReadAfter = 8, kGhostWindowFrames = 4;
+// The window read back and compared (a worker thread of its own, 8 frames after it closed): a frame's truth only
+// against the same ACE frame's reader (ghost::pair_by_frame), how many the pairing before would have mixed.
+struct GhostMeasure {
+    ghost::Pairing p;
+    uint32_t pairs = 0, cross = 0, oursPairs = 0;
+    uint64_t n = 0, m = 0, u = 0, texels = 0;
+    const char* why = nullptr;
+};
 void ghost_compare() {
-    struct Mapped {
-        const uint8_t* p = nullptr;
-        const GhostShot* sh = nullptr;
-    } m[2][kShots];
-    for (int i = 0; i < 2; ++i)
-        for (int k = 0; k < kShots; ++k) {
-            const GhostShot& sh = ghostSets[i].shot[k];
-            m[i][k].sh = &sh;
+    GhostWindow& g = ghostWin;  // (ours alone while ghostState is 3)
+    const uint8_t* mapped[kShots][kGhostSlots] = {};
+    ghost::Tagged tag[kShots][kGhostSlots];
+    int slotOf[kShots][kGhostSlots] = {}, tn[kShots] = {};
+    for (int k = 0; k < kShots; ++k)
+        for (int i = 0; i < g.n[k]; ++i) {
+            GhostShot& sh = g.shot[k][i];
             if (!sh.taken || !sh.rb) continue;
-            const D3D12_RANGE range{0, static_cast<SIZE_T>(sh.pitch) * sh.h};
+            const D3D12_RANGE range{0, k == kShotRows ? 2 * kGhostRowsBytes : static_cast<SIZE_T>(sh.pitch) * sh.h};
             void* q = nullptr;
-            if (SUCCEEDED(sh.rb->Map(0, &range, &q))) m[i][k].p = static_cast<const uint8_t*>(q);
+            if (FAILED(sh.rb->Map(0, &range, &q))) continue;
+            mapped[k][i] = static_cast<const uint8_t*>(q);
+            slotOf[k][tn[k]] = i;
+            tag[k][tn[k]++] = {sh.frame, (sh.submit << 24) | (sh.record & 0xFFFFFF), sh.ourFrame};
         }
-    const auto both = [&](int k) { return m[0][k].p && m[1][k].p; };
-    // truth `t`, seen `v`: over the texels all four images hold
-    const auto cmp = [&](int t, int v, bool& ok) {
-        ok = both(t) && both(v) && m[0][t].sh->bpp == m[0][v].sh->bpp;
-        if (!ok) return ghost::Compare{};
-        UINT w = UINT_MAX, h = UINT_MAX;
-        for (int i = 0; i < 2; ++i)
-            for (const int k : {t, v}) w = std::min(w, m[i][k].sh->w), h = std::min(h, m[i][k].sh->h);
-        return ghost::compare({m[0][t].p, m[0][t].sh->pitch}, {m[0][v].p, m[0][v].sh->pitch},
-                              {m[1][t].p, m[1][t].sh->pitch}, {m[1][v].p, m[1][v].sh->pitch}, w, h, m[0][t].sh->bpp);
-    };
-    bool flagsOk = false, fadeOk = false, aaOk = false, sceneOk = false;
-    const ghost::Compare flags = cmp(kShotFlagsMade, kShotFlagsSeen, flagsOk);
-    const ghost::Compare fade = cmp(kShotScene, kShotFade, fadeOk);
-    const ghost::Compare aa = cmp(kShotScene, kShotAa, aaOk);
-    // (the scene depth against itself a frame later: how much the view moved between the two frames)
-    uint64_t sceneChanged = 0;
-    if (both(kShotScene)) {
-        sceneOk = true;
-        const GhostShot& a = *m[0][kShotScene].sh;
-        const GhostShot& b = *m[1][kShotScene].sh;
-        sceneChanged =
-            ghost::compare({m[0][kShotScene].p, a.pitch}, {m[0][kShotScene].p, a.pitch}, {m[1][kShotScene].p, b.pitch},
-                           {m[0][kShotScene].p, a.pitch}, std::min(a.w, b.w), std::min(a.h, b.h), 4)
-                .differ;
-    }
-    const auto why = [&](int k) {
-        for (int i = 1; i >= 0; --i)
-            if (!m[i][k].p) return m[i][k].sh->why ? m[i][k].sh->why : "not seen in the set";
-        return "different texel sizes";
-    };
-    char fadeText[256], aaText[256];
-    if (fadeOk)
-        std::snprintf(fadeText, sizeof(fadeText),
-                      "differ from the scene depth %llu, matching last frame's depth and not this one %llu, unchanged "
-                      "while the depth changed %llu (of %llu px, texture %p)",
-                      static_cast<unsigned long long>(fade.differ), static_cast<unsigned long long>(fade.stale),
-                      static_cast<unsigned long long>(fade.frozen), static_cast<unsigned long long>(fade.texels),
-                      m[1][kShotFade].sh->src);
-    else
-        std::snprintf(fadeText, sizeof(fadeText), "not compared (%s)",
-                      !both(kShotFade) ? why(kShotFade) : why(kShotScene));
-    if (aaOk)
-        std::snprintf(aaText, sizeof(aaText),
-                      "differ from the scene depth %llu, matching last frame's depth and not this one %llu, unchanged "
-                      "while the depth changed %llu (of %llu px, texture %p)",
-                      static_cast<unsigned long long>(aa.differ), static_cast<unsigned long long>(aa.stale),
-                      static_cast<unsigned long long>(aa.frozen), static_cast<unsigned long long>(aa.texels),
-                      m[1][kShotAa].sh->src);
-    else
-        std::snprintf(aaText, sizeof(aaText), "not compared (%s)", !both(kShotAa) ? why(kShotAa) : why(kShotScene));
-    char flagsText[320];
-    if (flagsOk)
-        std::snprintf(flagsText, sizeof(flagsText),
-                      "px changed between the producer and the reader %llu, px the reader sees matching last frame and "
-                      "not this one %llu (of %llu px, the left eye of room %p)",
-                      static_cast<unsigned long long>(flags.differ), static_cast<unsigned long long>(flags.stale),
-                      static_cast<unsigned long long>(flags.texels), m[1][kShotFlagsMade].sh->src);
-    else
-        std::snprintf(flagsText, sizeof(flagsText), "not compared (%s)",
-                      !both(kShotFlagsMade) ? why(kShotFlagsMade) : why(kShotFlagsSeen));
-    const int phase = ghostPairPhase;
-    logf("d3d12 multiview: ghost probe: flags: %s; fade depth: %s; AA depth: %s; scene depth: %s; bisect phase %s",
-         flagsText, fadeText, aaText,
-         sceneOk ? (std::to_string(sceneChanged) + " px changed between the two frames").c_str() : why(kShotScene),
-         phase >= 0    ? (std::string("P") + std::to_string(phase) + " (" + ghost::kPhaseNames[phase] + ")").c_str()
-         : phase == -2 ? "changed between the pair's frames (not counted)"
-                       : "none");
-    for (int i = 0; i < 2; ++i)
-        for (int k = 0; k < kShots; ++k)
-            if (m[i][k].p) {
-                const D3D12_RANGE none{0, 0};
-                m[i][k].sh->rb->Unmap(0, &none);
+    const auto shotAt = [&](int k, int t) -> const GhostShot& { return g.shot[k][slotOf[k][t]]; };
+    const auto image = [&](int k, int t) { return ghost::Image{mapped[k][slotOf[k][t]], shotAt(k, t).pitch}; };
+    const auto measure = [&](int truthK, int seenK) {
+        GhostMeasure r;
+        r.p = ghost::pair_by_frame(tag[truthK], tn[truthK], tag[seenK], tn[seenK]);
+        for (const ghost::Quad& q : r.p.quads) {
+            const GhostShot *t1 = &shotAt(truthK, q.truth1), *s1 = &shotAt(seenK, q.seen1),
+                            *t0 = &shotAt(truthK, q.truth0), *s0 = &shotAt(seenK, q.seen0);
+            if (t1->bpp != s1->bpp || t0->bpp != s0->bpp || t0->bpp != t1->bpp) {
+                r.why = "different texel sizes";
+                continue;
             }
-    ghostProbes.fetch_add(1, std::memory_order_relaxed);
+            const UINT w = std::min({t1->w, s1->w, t0->w, s0->w}), h = std::min({t1->h, s1->h, t0->h, s0->h});
+            const ghost::Compare c = ghost::compare(image(truthK, q.truth0), image(seenK, q.seen0),
+                                                    image(truthK, q.truth1), image(seenK, q.seen1), w, h, t1->bpp);
+            ++r.pairs;
+            r.n += c.differ, r.m += c.stale, r.u += c.frozen, r.texels += c.texels;
+        }
+        const ghost::Pairing ours = ghost::pair_by_our_frame(tag[truthK], tn[truthK], tag[seenK], tn[seenK]);
+        r.oursPairs = static_cast<uint32_t>(ours.quads.size());
+        r.cross = ghost::cross_frame_pairs(ours, tag[truthK], tag[seenK]);
+        return r;
+    };
+    const auto whyNone = [&](int k) { return g.why[k] ? g.why[k] : "none taken in the window"; };
+    const auto pairText = [&](const GhostMeasure& r, int truthK, int seenK) {
+        char t[400];
+        if (!r.pairs) {
+            std::snprintf(t, sizeof(t),
+                          "not compared (%s; %u frame(s) seen, dropped %u: %u unresolved, %u without "
+                          "the truth's frame, %u without the frame before)",
+                          !tn[seenK]    ? whyNone(seenK)
+                          : !tn[truthK] ? whyNone(truthK)
+                          : r.why       ? r.why
+                                        : "no ACE frame with both and the frame before",
+                          r.p.seenFrames, r.p.dropped(), r.p.unresolved, r.p.noTruth, r.p.noBefore);
+            return std::string(t);
+        }
+        const double per = static_cast<double>(r.texels) / r.pairs;
+        std::snprintf(t, sizeof(t),
+                      "%u pair(s) of one ACE frame (dropped %u: %u unresolved, %u without the truth's frame, %u "
+                      "without the frame before): differ %.0f, matching the frame before's and not this one M %.0f, "
+                      "unchanged while the truth changed U %.0f a pair (of %.0f px); by our frame counter %u of %u "
+                      "pair(s) would mix ACE frames",
+                      r.pairs, r.p.dropped(), r.p.unresolved, r.p.noTruth, r.p.noBefore,
+                      static_cast<double>(r.n) / r.pairs, static_cast<double>(r.m) / r.pairs,
+                      static_cast<double>(r.u) / r.pairs, per, r.cross, r.oursPairs);
+        return std::string(t);
+    };
+    const GhostMeasure flags = measure(kShotFlagsMade, kShotFlagsSeen);
+    const GhostMeasure fade = measure(kShotScene, kShotFade);
+    const GhostMeasure sceneSeen = measure(kShotScene, kShotSceneSeen);
+    const GhostMeasure aa = measure(kShotScene, kShotAa);
+    // The velocity check: each ACE frame with the scene depth, ACE's eye velocity and both packing rows.
+    ghost::Velocity vel;
+    uint32_t velFrames = 0;
+    const char* velWhy = nullptr;
+    if (!g.encSet) velWhy = "no packing pass dispatched in the window";
+    for (int v = 0; v < tn[kShotVel] && !velWhy; ++v) {
+        const uint64_t f = tag[kShotVel][v].frame;
+        if (!f) continue;
+        int scene = -1, rows = -1;
+        for (int t = 0; t < tn[kShotScene]; ++t)
+            if (tag[kShotScene][t].frame == f && (scene < 0 || tag[kShotScene][t].order > tag[kShotScene][scene].order))
+                scene = t;
+        for (int t = 0; t < tn[kShotRows]; ++t)
+            if (tag[kShotRows][t].frame == f) rows = t;
+        if (scene < 0 || rows < 0) continue;
+        const GhostShot& vs = shotAt(kShotVel, v);
+        const GhostShot& ds = shotAt(kShotScene, scene);
+        if (vs.format != DXGI_FORMAT_R16G16_FLOAT && vs.format != DXGI_FORMAT_R16G16_TYPELESS &&
+            vs.format != DXGI_FORMAT_R32G32_FLOAT && vs.format != DXGI_FORMAT_R32G32_TYPELESS) {
+            velWhy = "a velocity format the check doesn't read";
+            break;
+        }
+        // The rows of both dispatches; the left eye's has the lower pixel offset x (row 12).
+        const uint8_t* rp = mapped[kShotRows][slotOf[kShotRows][rows]];
+        float block[2][20][4];
+        std::memcpy(block[0], rp, sizeof(block[0]));
+        std::memcpy(block[1], rp + kGhostRowsBytes, sizeof(block[1]));
+        if (block[0][12][0] == block[1][12][0]) {
+            velWhy = "the two packing dispatches' eyes can't be told apart";
+            break;
+        }
+        const int left = block[0][12][0] < block[1][12][0] ? 0 : 1;
+        ghost::MotionRows m;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                m.inv[r][c] = block[left][r][c], m.cur[r][c] = block[left][4 + r][c],
+                m.prev[r][c] = block[left][8 + r][c];
+        m.factor[0] = g.enc.factor[0], m.factor[1] = g.enc.factor[1], m.yNeg = g.enc.yNegated;
+        const UINT w = std::min(vs.w, ds.w), h = std::min(vs.h, ds.h);
+        std::vector<float> vf(static_cast<size_t>(w) * h * 2);
+        const uint8_t* vp = mapped[kShotVel][slotOf[kShotVel][v]];
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x)
+                for (int c = 0; c < 2; ++c) {
+                    float& o = vf[(static_cast<size_t>(y) * w + x) * 2 + c];
+                    if (vs.bpp == 4) {
+                        uint16_t hv;
+                        std::memcpy(&hv, vp + static_cast<size_t>(y) * vs.pitch + x * 4 + c * 2, 2);
+                        o = ghost::half_to_float(hv);
+                    } else {
+                        std::memcpy(&o, vp + static_cast<size_t>(y) * vs.pitch + x * 8 + c * 4, 4);
+                    }
+                }
+        const ghost::Velocity one = ghost::velocity_check(
+            m, reinterpret_cast<const float*>(mapped[kShotScene][slotOf[kShotScene][scene]]), ds.pitch / 4, vf.data(),
+            static_cast<size_t>(w) * 2, g.x0, g.y0, w, h, g.eyeW, g.eyeH, 1.0f);
+        ++velFrames;
+        vel.texels += one.texels, vel.zero += one.zero, vel.compared += one.compared, vel.disagree += one.disagree;
+        vel.noPosition += one.noPosition, vel.dx += one.dx, vel.dy += one.dy, vel.mag += one.mag;
+        vel.camera += one.camera;
+    }
+    for (int k = 0; k < kShots; ++k)
+        for (int t = 0; t < tn[k]; ++t) {
+            const D3D12_RANGE none{0, 0};
+            g.shot[k][slotOf[k][t]].rb->Unmap(0, &none);
+        }
+    uint64_t lo = 0, hi = 0;
+    for (int k = 0; k < kShots; ++k)
+        for (int t = 0; t < tn[k]; ++t)
+            if (const uint64_t f = tag[k][t].frame) lo = lo ? std::min(lo, f) : f, hi = std::max(hi, f);
+    const uint64_t window = ghostProbes.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int phase = g.phase;
+    const std::string phaseText =
+        phase >= 0    ? std::string("P") + std::to_string(phase) + " (" + ghost::kPhaseNames[phase] + ")"
+        : phase == -2 ? std::string("changed within the window (not counted)")
+                      : std::string("none");
+    logf(
+        "d3d12 multiview: ghost probe: window %llu (our frames %llu-%llu, ACE frames %llu-%llu by GPU order%s; bisect "
+        "phase %s): flags at their reader against their last draw (the eye's central half of room %p): %s",
+        static_cast<unsigned long long>(window), static_cast<unsigned long long>(g.opened),
+        static_cast<unsigned long long>(g.opened + kGhostWindowFrames - 1), static_cast<unsigned long long>(lo),
+        static_cast<unsigned long long>(hi), g.otherQueue ? ", some lists on another queue: unresolved" : "",
+        phaseText.c_str(), ghostMarker.load(), pairText(flags, kShotFlagsMade, kShotFlagsSeen).c_str());
+    logf(
+        "d3d12 multiview: ghost probe: window %llu: against the scene depth of the same ACE frame: fade depth %s; "
+        "scene depth at the flags' reader %s; AA depth (%s) %s",
+        static_cast<unsigned long long>(window), pairText(fade, kShotScene, kShotFade).c_str(),
+        pairText(sceneSeen, kShotScene, kShotSceneSeen).c_str(), g.aaRoute ? g.aaRoute : "not found",
+        pairText(aa, kShotScene, kShotAa).c_str());
+    if (velFrames && vel.compared)
+        logf(
+            "d3d12 multiview: ghost probe: window %llu: velocity: %u ACE frame(s), %llu px: ACE's eye velocity zero "
+            "(the packing pass fills camera motion there) %llu, no position %llu, compared %llu: disagreeing with the "
+            "camera motion rebuilt from the scene depth and the packing rows by more than 1 eye px %llu, their mean "
+            "offset %.2f,%.2f eye px (mean length %.2f); the rebuilt camera motion's mean %.2f eye px (head motion)",
+            static_cast<unsigned long long>(window), velFrames, static_cast<unsigned long long>(vel.texels),
+            static_cast<unsigned long long>(vel.zero), static_cast<unsigned long long>(vel.noPosition),
+            static_cast<unsigned long long>(vel.compared), static_cast<unsigned long long>(vel.disagree),
+            vel.disagree ? vel.dx / vel.disagree : 0.0, vel.disagree ? vel.dy / vel.disagree : 0.0,
+            vel.disagree ? vel.mag / vel.disagree : 0.0, vel.camera / static_cast<double>(vel.compared));
+    else
+        logf("d3d12 multiview: ghost probe: window %llu: velocity: not checked (%s)",
+             static_cast<unsigned long long>(window),
+             velWhy           ? velWhy
+             : !tn[kShotVel]  ? whyNone(kShotVel)
+             : !tn[kShotRows] ? whyNone(kShotRows)
+             : velFrames      ? "no texel ACE's velocity names (all zero, or no position)"
+                              : "no ACE frame with the scene depth, the velocity and both packing rows");
     std::lock_guard<std::mutex> lock(ghostLock);
     if (phase >= 0) {
         GhostPhaseStats& p = ghostStats[phase];
-        ++p.probes;
-        if (flagsOk) p.flagsN += flags.differ, p.flagsM += flags.stale;
-        if (fadeOk) ++p.fadeProbes, p.fadeM += fade.stale, p.fadeU += fade.frozen;
-        if (aaOk) ++p.aaProbes, p.aaM += aa.stale, p.aaU += aa.frozen;
-        p.sceneChanged += sceneChanged;
+        ++p.windows;
+        p.flagsPairs += flags.pairs, p.flagsDropped += flags.p.dropped(), p.crossFrame += flags.cross;
+        p.flagsN += flags.n, p.flagsM += flags.m, p.flagsU += flags.u;
+        const GhostMeasure* d[3] = {&fade, &sceneSeen, &aa};
+        for (int i = 0; i < 3; ++i)
+            p.depthPairs[i] += d[i]->pairs, p.depthM[i] += d[i]->m, p.depthU[i] += d[i]->u, p.depthD[i] += d[i]->n;
+        p.velFrames += velFrames, p.velCompared += vel.compared, p.velDisagree += vel.disagree, p.velMag += vel.mag;
     }
-    ghostSetNow = -1;
+    ghostState = 0;
 }
-// The bisect's clock and the probe's sets, each frame (the frame's tick).
-constexpr uint32_t kGhostPhaseMs = 20000;
-constexpr uint64_t kGhostEvery = 60, kGhostReadAfter = 8;
 ULONGLONG ghostBisectStart = 0;
 std::string ghost_phase_summary(int p) {  // (ghostLock)
     const GhostPhaseStats& s = ghostStats[p];
-    char t[512];
     const auto per = [](uint64_t v, uint32_t n) { return n ? static_cast<double>(v) / n : 0.0; };
+    char t[768];
     std::snprintf(t, sizeof(t),
-                  "probes %u: flags M %llu (%.0f a probe; N %.0f a probe); fade depth M %.0f / U %.0f a probe (%u "
-                  "compared); AA depth M %.0f / U %.0f a probe (%u compared); scene depth changed %.0f px a probe",
-                  s.probes, static_cast<unsigned long long>(s.flagsM), per(s.flagsM, s.probes), per(s.flagsN, s.probes),
-                  per(s.fadeM, s.fadeProbes), per(s.fadeU, s.fadeProbes), s.fadeProbes, per(s.aaM, s.aaProbes),
-                  per(s.aaU, s.aaProbes), s.aaProbes, per(s.sceneChanged, s.probes));
+                  "windows %u: flags %u pair(s) of one ACE frame (dropped %u; %u the pairing by our counter would "
+                  "have mixed): N %.0f / M %.0f / U %.0f a pair; fade depth M %.0f / U %.0f a pair (%u); scene depth "
+                  "at the reader M %.0f / U %.0f (%u); AA depth M %.0f / U %.0f (%u); velocity %u frame(s): %.0f of "
+                  "%.0f px disagreeing a frame (mean %.2f eye px)",
+                  s.windows, s.flagsPairs, s.flagsDropped, s.crossFrame, per(s.flagsN, s.flagsPairs),
+                  per(s.flagsM, s.flagsPairs), per(s.flagsU, s.flagsPairs), per(s.depthM[0], s.depthPairs[0]),
+                  per(s.depthU[0], s.depthPairs[0]), s.depthPairs[0], per(s.depthM[1], s.depthPairs[1]),
+                  per(s.depthU[1], s.depthPairs[1]), s.depthPairs[1], per(s.depthM[2], s.depthPairs[2]),
+                  per(s.depthU[2], s.depthPairs[2]), s.depthPairs[2], s.velFrames, per(s.velDisagree, s.velFrames),
+                  per(s.velCompared, s.velFrames), s.velDisagree ? s.velMag / static_cast<double>(s.velDisagree) : 0.0);
     return t;
 }
 void ghost_bisect_tick() {
@@ -11009,8 +11633,7 @@ void ghost_bisect_tick() {
             order += (p ? ", P" : "P") + std::to_string(p) + " " + ghost::kPhaseNames[p];
         logf(
             "d3d12 multiview: ghost bisect: ON (ace_multiview_ghost_bisect=1) from the first flags pass: one switch at "
-            "a "
-            "time, %u s a phase, a cycle %u s, round and round: %s",
+            "a time, %u s a phase, a cycle %u s, round and round: %s",
             kGhostPhaseMs / 1000, kGhostPhaseMs / 1000 * ghost::kPhases, order.c_str());
     }
     const int p = ghost::phase_at(now - ghostBisectStart, kGhostPhaseMs);
@@ -11022,64 +11645,83 @@ void ghost_bisect_tick() {
         if (was >= 0) last = ghost_phase_summary(was);
         ghostStats[p] = {};
     }
-    logf("d3d12 multiview: ghost bisect: phase P%d begins (%s) at %.0f s; %s", p, ghost::kPhaseNames[p],
+    // (the phases latched by each list at its reset: lists recorded before keep the phase they began in)
+    const char* latched = p == ghost::kNoFocusViews ? " (lists recorded from now take the GPU profile's P2)"
+                          : p == ghost::kNoFocusAa  ? " (lists recorded from now take the GPU profile's P1)"
+                          : p == ghost::kNoSlice1   ? " (lists recorded from now keep no slice 1: copies, resolves, "
+                                                      "clears and fills)"
+                                                    : "";
+    logf("d3d12 multiview: ghost bisect: phase P%d begins (%s)%s at %.0f s; %s", p, ghost::kPhaseNames[p], latched,
          (now - ghostBisectStart) / 1000.0,
          was >= 0
              ? (std::string("the last phase P") + std::to_string(was) + " (" + ghost::kPhaseNames[was] + "): " + last)
                    .c_str()
              : "the first phase");
 }
-void ghost_arm(int set, uint64_t n) {  // (ghostLock)
-    GhostSet& g = ghostSets[set];
-    for (GhostShot& sh : g.shot) sh.taken = false, sh.why = nullptr, sh.src = nullptr;
-    g.stage = 0, g.armed = n, g.flagsRoom = nullptr;
-    ghostSceneCopies = 0;
-    ghostSceneWhy = nullptr;
-    ghostSetNow = set;
-}
 void ghost_frame() {
     ghost_bisect_tick();
     const uint64_t n = frames.load(std::memory_order_relaxed);
-    std::unique_lock<std::mutex> lock(ghostLock);
+    std::lock_guard<std::mutex> lock(ghostLock);
     if (!ghostProbeOn.load(std::memory_order_relaxed)) {
-        if (ghostSetNow == 0 || ghostSetNow == 1) ghostSetNow = -1;
+        if (ghostState == 1 || ghostState == 2) ghostState = 0;
         ghostTaking.store(false);
         return;
     }
     const int phase = ghostPhase.load(std::memory_order_relaxed);
-    if (ghostSetNow == -1) {
-        if (n < ghostNext || (!flagsRoomsN.load(std::memory_order_relaxed) && !flagsTestAll.load())) return;
-        ghost_arm(0, n);
-        ghostPairPhase = phase;
-    } else if (ghostSetNow == 0 || ghostSetNow == 1) {
-        GhostSet& g = ghostSets[ghostSetNow];
-        if (g.stage >= 2) {  // (its reader copied: the set closes at the frame's end; the AA's copy came before it)
-            if (ghostSetNow == 0) {
-                ghost_arm(1, n);
-                if (ghostPairPhase != phase) ghostPairPhase = -2;
-            } else {
-                ghostSetNow = 2;
-                ghostDone = n;
+    GhostWindow& g = ghostWin;
+    if (ghostState == 0) {
+        if (n >= ghostNext && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load())) {
+            for (int k = 0; k < kShots; ++k) g.n[k] = 0, g.why[k] = nullptr;
+            g.opened = n, g.phase = phase, g.aaRoute = nullptr, g.encSet = false, g.otherQueue = nullptr;
+            if (ghost_region(g))
+                ghostState = 1;
+            else
                 ghostNext = n + kGhostEvery;
-            }
-        } else if (n > g.armed + 3) {  // (no flags pass, or no reader after it, within 3 frames: given up)
-            uint64_t& skipped = g.stage == 0 ? ghostSkippedNoFlags : ghostSkippedNoReader;
-            if (skipped++ < 3 || skipped % 100 == 0)
-                logf("d3d12 multiview: ghost probe: a probe frame given up (%llu so far): %s within 3 frames",
-                     static_cast<unsigned long long>(skipped),
-                     g.stage == 0 ? "no flags pass drawn" : "no draw reading the flags room after their last draw");
-            ghostSetNow = -1;
-            ghostNext = n + kGhostEvery;
         }
-    } else if (ghostSetNow == 2 && n >= ghostDone + kGhostReadAfter) {
-        ghostSetNow = 3;
+    } else if (ghostState == 1) {
+        if (g.phase != phase) g.phase = -2;
+        if (n >= g.opened + kGhostWindowFrames) ghostState = 2, ghostClosedAt = n, ghostNext = n + kGhostEvery;
+    } else if (ghostState == 2 && n >= ghostClosedAt + kGhostReadAfter) {
+        ghostState = 3;
         std::thread(ghost_compare).detach();
     }
-    ghostTaking.store(ghostSetNow == 0 || ghostSetNow == 1, std::memory_order_relaxed);
+    ghostTaking.store(ghostState == 1, std::memory_order_relaxed);
 }
-// Each second with the probe on: each flags room's clears (and copies into it) in the last second.
+// Each second with the probe on: each flags room's clears (and copies into it) in the last second, and our writes to
+// slice 0 of any room (there must be none but the flags keys' clears).
 void ghost_second() {
     if (!ghostProbeOn.load(std::memory_order_relaxed)) return;
+    {
+        uint64_t sec[kAuditSites];
+        const void* last[kAuditSites];
+        size_t temporal = 0;
+        {
+            std::lock_guard<std::mutex> lock(ghostAuditLock);
+            std::memcpy(sec, ghostAuditSecond, sizeof(sec));
+            std::memcpy(last, ghostAuditLast, sizeof(last));
+            std::memset(ghostAuditSecond, 0, sizeof(ghostAuditSecond));
+            for (int i = 0; i < kAuditSites; ++i)
+                if (sec[i] && !audit_is_game(i) && ghostTemporalTex.count(ghostAuditLast[i])) ++temporal;
+        }
+        uint64_t ours = 0, purpose = 0, game = 0;
+        std::string text;
+        for (int i = 0; i < kAuditSites; ++i) {
+            if (!sec[i]) continue;
+            (audit_is_game(i) ? game : audit_on_purpose(i) ? purpose : ours) += sec[i];
+            if (audit_is_game(i)) continue;
+            char one[200];
+            std::snprintf(one, sizeof(one), "%s%s x%llu (room %p)", text.empty() ? "" : ", ",
+                          i < kSites ? kSiteNames[i] : kAuditNames[i - kSites], static_cast<unsigned long long>(sec[i]),
+                          last[i]);
+            text += one;
+        }
+        logf(
+            "d3d12 multiview: ghost probe: our writes to slice 0 of a room, last second: %llu -> %s; on purpose (the "
+            "flags clear keys) %llu; %s%s; the game's own CopyResource issued by us per mip of slice 0: %llu",
+            static_cast<unsigned long long>(ours), ours ? "CHECK (ours wrote slice 0)" : "PASS (none)",
+            static_cast<unsigned long long>(purpose), text.empty() ? "no site" : text.c_str(),
+            temporal ? " (into a texture a temporal pass reads)" : "", static_cast<unsigned long long>(game));
+    }
     std::vector<GhostRoomLog> logs;
     {
         std::lock_guard<std::mutex> lock(ghostLogLock);
@@ -12907,6 +13549,7 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
                      const Room& dr, const std::shared_ptr<HeapRec>& heap, const char*& why) {
     Geometry g;
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return why = "its list isn't a direct one", false;
+    if (!slice1_kept(s)) return why = "the GPU profile's P2 or the ghost bisect's slice-1 phase", false;
     // (no barrier, dispatch or copy of ours inside a render pass; nor on a texture the draw has bound as a target)
     if (s.renderPass) return why = "inside a render pass", false;
     if (s.dsRoomResource == msDepth || s.dsRoomResource == r)
@@ -13618,6 +14261,13 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
     if (depthRoom == named) return;  // (the depth room itself: its own slice 1)
     const bool r32 = info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS;
     const D3D12_RESOURCE_DESC a = real_desc(named), b = copy ? copy->GetDesc() : D3D12_RESOURCE_DESC{};
+    // (the ghost probe's depth fade: a single-sample 32-bit float room an index names, taken or not, under every AA)
+    static SeenOnce<const void*, 16> fadeSaid;  // (maskLock)
+    if (info.samples == 1 && r32 && ghostFadeTex.exchange(named, std::memory_order_relaxed) != named &&
+        ghostProbeOn.load(std::memory_order_relaxed) && fadeSaid.first(named))
+        logf("d3d12 multiview: ghost probe: depth fade: texture %p (%llux%u fmt %d, %u mips), named by an index",
+             static_cast<void*>(named), static_cast<unsigned long long>(a.Width), a.Height,
+             static_cast<int>(info.format), static_cast<unsigned>(a.MipLevels));
     bool drawn = false;
     std::vector<const void*> path;
     const void* up = nullptr;
@@ -13644,7 +14294,6 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
                 static_cast<int>(info.format), info.samples, static_cast<unsigned>(a.MipLevels), why);
         return;
     }
-    ghostFadeTex.store(named, std::memory_order_relaxed);  // (the ghost probe's depth fade)
     if (!switches_now().fadeSubst) {  // (the ghost bisect's phase: the focus views read the eye's, its slot unresolved)
         static std::atomic<bool> fadeHeldSaid{false};
         if (!fadeHeldSaid.exchange(true))
@@ -14069,6 +14718,7 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     used = nullptr;
     Room to{}, fr{};
     if (!room_of(r, &to)) return why = "no room texture now", false;
+    if (!slice1_kept(s)) return why = "the GPU profile's P2 or the ghost bisect's slice-1 phase", false;
     const void* path[kFillHops] = {};
     uint32_t hops = 0;
     const char* walkWhy = nullptr;
@@ -17918,6 +18568,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     std::unique_lock<std::recursive_mutex> ordered;
     if (aa_auto()) ordered = std::unique_lock<std::recursive_mutex>(submit_lock(q));
     note_submitted(q, n, cmds);  // (the states those lists' barriers leave: the queue's book, for our deferred list)
+    if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_submitted(q, n, cmds);  // (the probe's frames: GPU order)
     // The game's whole submission as it made it, then focus_aa's deferred list (before our fence's signal: the ring
     // slots our redraw's tables use stay ours until it ran).
     const auto run = [&] {
@@ -20398,10 +21049,11 @@ void set_ghost_probe(bool on) {
     if (on && aaListVtable) aa_state_hooks(true);  // (the UAV clears seen: the clears log names them)
     logf(
         "d3d12 multiview: ghost probe: %s (ace_multiview_ghost_probe=%d)%s", on ? "ON" : "off", on ? 1 : 0,
-        on ? ": each flags room's clears once a second; every 60 frames a pair of frames copied on the GPU (the flags "
-             "at "
-             "their last draw and at their reader, the depth fade, the scene depth, the AA's depth), compared 8 frames "
-             "later on a thread of its own"
+        on ? ": each flags room's clears and our writes to slice 0 of any room once a second; every 60 frames a window "
+             "of 4 frames copied on the GPU (the flags at their last draw and at their reader, the scene depth at its "
+             "passes' ends and at the reader, the depth fade, the AA's depth, ACE's eye velocity and the packing "
+             "rows), each copy tagged with ACE's frame by GPU submission order, compared 8 frames later on a thread "
+             "of its own (only copies of one ACE frame paired)"
            : "");
 }
 void set_ghost_bisect(bool on) {
@@ -20432,7 +21084,12 @@ GhostCounts ghost_counts() {
     c.twoVpPasses = ghostTwoVpPasses.load();
     c.probes = ghostProbes.load();
     c.shots = ghostShotsTaken.load();
+    c.slice0Ours = ghostSlice0Ours.load();
+    c.slice0Game = ghostSlice0Game.load();
     return c;
+}
+void ghost_audit_test(ID3D12Resource* room, uint32_t sub) {
+    if (ghostProbeOn.load()) slice0_audit(kSiteSliceCopy, room, sub);
 }
 void set_flags_eyes_game(bool on) {
     if (flagsEyesGame.exchange(on) != on)
