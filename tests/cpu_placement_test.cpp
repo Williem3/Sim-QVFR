@@ -10,6 +10,7 @@
 
 #include "probe/cpu_isolation.h"
 #include "probe/cpu_placement.h"
+#include "probe/wine.h"
 #include "test_util.h"
 
 using namespace simqvfr;
@@ -33,9 +34,36 @@ std::vector<LogicalCpu> layout(int cores, int perL3, uint64_t firstL3Mb, uint64_
     return cpus;
 }
 
+void raise_wine_stub(void*) { RaiseException(kWineStubException, 0, 0, nullptr); }
+void raise_other(void*) { RaiseException(0xE0001234, 0, 0, nullptr); }
+void set_flag(void* flag) { *static_cast<bool*>(flag) = true; }
+
+// call_guarding_wine_stub on raise_other: true when that exception went past it (caught out here).
+bool other_exception_passes() {
+    __try {
+        call_guarding_wine_stub(raise_other, nullptr);
+        return false;
+    } __except (GetExceptionCode() == 0xE0001234 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    {  // Wine's stub exception (probe/wine.h): caught and read as a failure; any other exception left alone.
+        bool ran = false;
+        check(call_guarding_wine_stub(set_flag, &ran) && ran, "wine: a call that returns runs and succeeds");
+        check(!call_guarding_wine_stub(raise_wine_stub, nullptr),
+              "wine: the stub exception (0x80000100) caught as a failure");
+        check(other_exception_passes(), "wine: control: any other exception goes on up, not caught");
+        // On Windows: not Wine, and the wrapper answers as the call itself does.
+        ULONG raw = 99, wrapped = 98;
+        const BOOL rawOk = GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &raw);
+        const BOOL wrappedOk = get_process_default_cpu_sets(GetCurrentProcess(), nullptr, 0, &wrapped);
+        check(!running_on_wine() && wine_version()[0] == 0 && rawOk == wrappedOk && raw == wrapped,
+              "wine: on Windows not Wine, and the CPU-set wrapper answers as Windows does");
+    }
     {  // 5800X3D: one CCD, one kind
         const CpuKinds k = cpu_kinds_from(layout(8, 8, 96, 96), true);
         check(k.labels.size() == 1, "one CCD: one kind");
