@@ -211,7 +211,8 @@ void Body::popup(Ctl id, const std::wstring& label, const std::wstring& value, c
                  Applies applies) {
     gap();
     const float cw = popup_width(items.data(), static_cast<int>(items.size()), 120),
-                lw = std::ceil(app.canvas.measure(label, t::kBody)) + 26 + (applies != Applies::None ? 90.0f : 0.0f);
+                lw = std::ceil(app.canvas.measure(label, t::kBody)) + 26 +
+                             (applies != Applies::None && applies != Applies::Live ? 90.0f : 0.0f);  // Live draws no tag
     const bool oneLine = lw + cw <= w_;
     const float y = y_ + h_, h = oneLine ? kChoiceH : kLineH + 6 + kChoiceH;
     if (draw_) {
@@ -600,9 +601,9 @@ Header card_header(const Card& card, float w) {
     float right = w - kPad;
     if (card.reset)
         right -= 28 + 8;
-    if (card.applies != Applies::None)
+    if (card.applies != Applies::None && card.applies != Applies::Live)  // Live draws no tag (applies_tag)
         right -= std::ceil(app.canvas.measure(applies_text(card.applies), kBadgeStyle)) + 16 + 8;
-    const float room = std::max(40.0f, right - (kPad + 18)), fullRoom = std::max(40.0f, w - kPad - (kPad + 18));
+    const float room = std::max(40.0f, right - kPad), fullRoom = std::max(40.0f, w - 2 * kPad);  // no shape before the title
     Header h;
     h.lines = break_lines(card.title, t::kTitle2, room);
     if (h.lines.size() > 1) {  // the first line beside the tag and menu, the rest across the card
@@ -648,7 +649,7 @@ void draw_card(const Card& card, const Rect& r, int index) {
                                                                                   : tr(L"at the next game start"));
         reader_text({r.x, r.y, r.w, header.h}, spoken, 2);
     }
-    section_shape(card.section, r.x + kPad + 5, hy + 11, 10);
+    // Polish: no section shape before each card title: the rule under the header and the tab already carry the colour.
     float right = r.right() - kPad;
     if (card.reset) {  // the ⋯ menu
         const Rect m{right - 28, hy - 3, 28, 28};
@@ -656,19 +657,20 @@ void draw_card(const Card& card, const Rect& r, int index) {
                           app.popup.actions[0] == index;
         if (open || pointer_in(m))
             cv.fill(m, col(app.c->control_hover), t::kRadiusControl);
-        for (int i = -1; i <= 1; ++i)
-            cv.circle(m.x + 14 + i * 5.5f, m.y + 14, 1.6f, col(app.c->label_secondary), true);
+        if (open || pointer_in(r) || (focused(kCardMenu) && app.focusOption == index))  // Polish: shown on hover or focus
+            for (int i = -1; i <= 1; ++i)
+                cv.circle(m.x + 14 + i * 5.5f, m.y + 14, 1.6f, col(app.c->label_secondary), true);
         if (focused(kCardMenu) && app.focusOption == index)
             focus_ring(m, t::kRadiusControl);
         app.hits.push_back({kCardMenu, m, index, tr(L"Card menu: reset this card")});
         right = m.x - 8;
     }
-    if (card.applies != Applies::None) {
+    if (card.applies != Applies::None && card.applies != Applies::Live) {
         const float tw = std::ceil(cv.measure(applies_text(card.applies), kBadgeStyle)) + 16;
         applies_tag(right - tw, hy + 2, card.applies);
         right -= tw + 8;
     }
-    const float tx = r.x + kPad + 18;
+    const float tx = r.x + kPad;
     // Its title on as many lines as it needs before its tag and ⋯ menu (a narrow card, a longer language).
     for (size_t i = 0; i < header.lines.size(); ++i)
         cv.text(header.lines[i], t::kTitle2, {tx, hy + 22 * i, std::max(0.0f, (i == 0 ? right : r.right() - kPad) - tx), 22},

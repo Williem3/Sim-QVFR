@@ -261,7 +261,7 @@ float meter(float x, float y, float w, double share, uint32_t color, bool draw, 
 
 }  // namespace
 
-// An upper-case group label (the sidebar's, a card's: kFootnote upper-cases it). Returns its height.
+// A group label (the sidebar's, a card's), in kFootnote. Returns its height.
 float eyebrow(float x, float y, float w, const std::wstring& text, bool draw) {
     if (draw)
         app.canvas.text(text, t::kFootnote, {x, y, w, t::kFootnote.lineHeight}, col(app.c->label_muted));

@@ -39,19 +39,14 @@ float row_height(const Row& row, float w) {
 }  // namespace
 
 float applies_tag(float x, float y, Applies applies) {
-    const bool live = applies != Applies::NextLaunch;
-    const std::wstring text = applies == Applies::Live          ? tr(L"Changes now")
-                              : applies == Applies::LiveLowered ? tr(L"Now when lowered")
-                                                                : tr(L"Next game start");
+    // Polish (docs/ui/POLISH_PLAN.md): changing now is the default, so it draws nothing; only the exceptions are tagged,
+    // filled and without a status dot. The screen reader still hears "changes now" from the card's heading.
+    if (applies == Applies::Live)
+        return 0;
+    const std::wstring text = applies == Applies::LiveLowered ? tr(L"Now when lowered") : tr(L"Next game start");
     const Rect r{x, y, std::ceil(app.canvas.measure(text, kBadgeStyle)) + 16, 18};
-    if (live) {  // the usual case, quiet: a green dot and the words, no fill (the card's title stays what the eye finds)
-        constexpr t::TypeStyle kQuiet{12.0f, 16.0f, 500, false, t::Family::Inter};
-        app.canvas.circle(r.x + 7, r.y + r.h / 2, 3, col(app.c->success), true);
-        app.canvas.text(text, kQuiet, {r.x + 14, r.y, r.w - 14, r.h}, col(app.c->success));
-    } else {  // Next game start: the exception worth noticing, filled
-        app.canvas.fill(r, col(app.c->segment_track), t::kRadiusControl);
-        app.canvas.text(text, kBadgeStyle, r, col(app.c->label_secondary), Align::Center);
-    }
+    app.canvas.fill(r, col(app.c->segment_track), t::kRadiusControl);
+    app.canvas.text(text, kBadgeStyle, r, col(app.c->label_secondary), Align::Center);
     const int index = help_index(text);
     app.hits.push_back({kHelpIcon, r, index});
     if (app.tip == index)

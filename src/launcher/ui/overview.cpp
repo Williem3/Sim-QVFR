@@ -98,7 +98,7 @@ ProfileLayout profile_layout(float x, float y, float w, const std::vector<std::w
 float profile_height(float w) {
     std::vector<std::wstring> items;
     choice_items(kOverviewProfile, items);
-    return items.empty() ? 14 + 8 + 34 : profile_layout(0, 0, w, items).h;
+    return items.empty() ? t::kFootnote.lineHeight + 8 + 34 : profile_layout(0, 0, w, items).h;
 }
 
 // The "Profile" label, Custom at the end of its row, the presets under them, in r (profile_height high).
@@ -107,7 +107,7 @@ void profile_segments(const Rect& r) {
     std::vector<std::wstring> items;
     const int selected = choice_items(kOverviewProfile, items);
     if (items.empty()) {
-        cv.text(tr(L"Profile"), t::kFootnote, {r.x, r.y, r.w, 14}, col(app.c->label_muted));
+        cv.text(tr(L"Profile"), t::kFootnote, {r.x, r.y, r.w, t::kFootnote.lineHeight}, col(app.c->label_muted));
         return;
     }
     const size_t presets = items.size() - 1;
@@ -334,7 +334,7 @@ float game_panel(float x, float y, float w, bool draw) {
     // The last session.
     const std::vector<const SessionRecord*> sessions = game_sessions();
     if (draw) {
-        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 2, inner, 14}, col(app.c->label_muted));  // as Profile
+        cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 1, inner, t::kFootnote.lineHeight}, col(app.c->label_muted));  // as Profile
         // When, and how long it covers: the stint since the last settings change, the headset menu's moments left out.
         const std::wstring when = sessions.empty() ? L""
                                   : stint_text(*sessions.front(), true).empty()
@@ -726,7 +726,7 @@ std::vector<std::wstring> kofi_label_lines(float w) {
 float kofi_height(float w) {
     const float inner = w - 2 * kTilePad;
     const float lh = app.canvas.measure_height(tr(L"Made by one sim racer, in spare time."), t::kCallout, inner - 20);
-    return std::max(96.0f, kTilePad + lh + 14 + 18 * kofi_label_lines(w).size() + kTilePad);
+    return std::max(96.0f, kTilePad + lh + 14 + t::kTabLabel.lineHeight * kofi_label_lines(w).size() + kTilePad);
 }
 
 // The Ko-fi tile: dark and quiet, among the Game cards.
@@ -745,25 +745,25 @@ void kofi_tile(const Rect& r) {
     cv.text(line, t::kCallout, {r.x + kTilePad, r.y + kTilePad, inner - 20, lh + 2}, col(app.c->rail_text), Align::Leading, false,
             true);
     const std::vector<std::wstring> lines = kofi_label_lines(r.w);
-    const float by = r.bottom() - kTilePad - 18 * lines.size();
-    cv.path(kIconHeart, {r.x + kTilePad, by + 2, 14, 14}, 16, col(app.c->yellow), 0, true);
+    const float lineH = t::kTabLabel.lineHeight, by = r.bottom() - kTilePad - lineH * lines.size();
+    cv.path(kIconHeart, {r.x + kTilePad, by + (lineH - 14) / 2, 14, 14}, 16, col(app.c->yellow), 0, true);
     const float labelX = r.x + kTilePad + 22, labelW = std::max(0.0f, r.right() - kTilePad - labelX);
     for (size_t i = 0; i < lines.size(); ++i)
-        cv.text(lines[i], t::kTabLabel, {labelX, by + 18 * i, labelW + 4, 18}, col(app.c->rail_text));
+        cv.text(lines[i], t::kTabLabel, {labelX, by + lineH * i, labelW + 4, lineH}, col(app.c->rail_text));
     if (focused(kKofiTile))
         focus_ring(r, t::kRadiusGroup);
     app.hits.push_back(
         {kKofiTile, r, -1, tr(L"Support Sim-QVFR on Ko-fi (opens ko-fi.com)"), tr(L"Support Sim-QVFR on Ko-fi")});
 }
 
-// A group's header: its section's shape, its name in capitals and a rule in its colour to the right edge.
+// A group's header: its section's shape, its name and a rule in its colour to the right edge.
 float group_header(Tab tab, float x, float y, float w, bool draw) {
     if (draw) {
         reader_text({x, y, w, 22}, tab_label(tab), 2);
         section_shape(tab, x + 6, y + 11, 12);
         const std::wstring label = tab_label(tab);
         const float lw = std::ceil(app.canvas.measure(label, t::kTabLabel));
-        app.canvas.text(label, t::kTabLabel, {x + 20, y + 2, lw + 4, 18}, col(app.c->label));
+        app.canvas.text(label, t::kTabLabel, {x + 20, y + 11 - t::kTabLabel.lineHeight / 2, lw + 4, t::kTabLabel.lineHeight}, col(app.c->label));
         app.canvas.fill({x + 20 + lw + 14, y + 10, std::max(0.0f, w - (20 + lw + 14)), 2}, col(section_color(tab)));
     }
     return 22;
