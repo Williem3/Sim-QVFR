@@ -48,7 +48,7 @@ bool key_set(const wchar_t* ini, const wchar_t* key) {
     return GetPrivateProfileStringW(L"experiment", key, L"", v, 8, ini) > 0;
 }
 
-// [experiment] ace_multiview=1 (gate F1a, a test): the core's D3D12 multi-view service (SqvfrHost::d3d12_multiview) draws
+// [experiment] ace_multiview (1 by default; 0 the replay): the core's D3D12 multi-view service (SqvfrHost::d3d12_multiview) draws
 // the focus views from ACE's own single-pass stereo draws instead of the replay. ace_multiview_debug=1: the compositor
 // gets its debug image (the focus views from ACE's scene colour before its post, tonemapped by us).
 const SqvfrD3D12MultiView* multiview_table() {
@@ -673,8 +673,15 @@ public:
         if (!s.apiPath)
             simqvfr::ace_fingerprints_start(ini);
         // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
-        // read ACE's root signatures as ACE made them, before our parameter is appended.
-        const bool multiview = read_uint(ini, L"ace_multiview", 0) != 0;
+        // read ACE's root signatures as ACE made them, before our parameter is appended. On unless 0 (0: the replay, the
+        // launcher's Render path card on the Game tab). Left unset with Sim-QVFR's frame generation on, the replay runs:
+        // frame generation takes ACE's DLSS vectors through the replay's NGX hooks, which the multi-view path doesn't have.
+        const bool fgWanted = s.mode == 3 && simqvfr::framegen_wanted(ini);
+        const bool multiview = read_uint(ini, L"ace_multiview", fgWanted ? 0 : 1) != 0;
+        if (fgWanted && !key_set(ini, L"ace_multiview"))
+            simqvfr::log_line(
+                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and needs the replay's NGX "
+                "hooks; the replay runs (ace_multiview=1 asks for the multi-view path all the same)");
         // The multi-view path's own defaults (focus aa with our DLSS) apply only where it can start; a key the player
         // set is taken as set. A default that the path then doesn't use is dropped below, so the replay runs as before.
         const bool mvWanted = multiview && s.mode == 3 && s.compose && !simqvfr::ace_fingerprints_closed() &&

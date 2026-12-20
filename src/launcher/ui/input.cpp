@@ -333,6 +333,7 @@ void activate(Ctl id, int option) {
     case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
     case kTrayOnGameStart: app.s.trayOnGameStart = !app.s.trayOnGameStart; changed(); return;
     case kFocusLayerToggle: app.s.focusLayer = !app.s.focusLayer; changed(); return;
+    case kAceFourViews: app.s.aceFourViews = !app.s.aceFourViews; changed(); return;
     // Settings > Streaming: saved, and a running game follows within half a second ([mirror] is live).
     case kStreamOn: app.s.mirror.on = !app.s.mirror.on; changed(); return;
     case kStreamWindow: app.s.mirror.window = !app.s.mirror.window; changed(); return;
@@ -604,6 +605,7 @@ bool space_control(Ctl id) {
     case kCloseToTray:
     case kTrayOnGameStart:
     case kFocusLayerToggle:
+    case kAceFourViews:
     case kStreamOn:
     case kStreamWindow:
     case kStreamSpout:

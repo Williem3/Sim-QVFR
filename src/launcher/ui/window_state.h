@@ -193,7 +193,7 @@ enum Ctl {
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
-    kCloseToTray, kTrayOnGameStart, kFocusLayerToggle,
+    kCloseToTray, kTrayOnGameStart, kFocusLayerToggle, kAceFourViews,
     // Settings > Streaming (pane_streaming.cpp): its Open… in the Settings panel, then the panel's controls ([mirror]:
     // enabled, window, spout, eye, fov, feed_width, unorm_srgb).
     kStreamingOpen, kStreamOn, kStreamWindow, kStreamSpout, kStreamEye, kStreamFov, kStreamFeed, kStreamColor,
