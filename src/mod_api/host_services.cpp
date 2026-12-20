@@ -910,15 +910,15 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
         o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
-        // The focus views' temporal AA (focus_aa): off unless 1; on, the upscaler inputs' tracing (stage 3's) runs.
-        o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 0, ini) != 0;
+        // The focus views' temporal AA (focus_aa): on unless 0; on, the upscaler inputs' tracing (stage 3's) runs.
+        o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 1, ini) != 0;
         o.focusAaJumpPercent =
             std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
         o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
         // (only for a mod that asked the core to trigger it: no other mod sees any change)
         if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
-        // Focus screen masks: the mod's opt-in and the player's key (off unless 1).
-        o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 0, ini) != 0;
+        // Focus screen masks: the mod's opt-in and the player's key (on unless 0).
+        o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 1, ini) != 0;
         // The GPU profile (a diagnostic, off unless 1): its A/B phases' timing and pipeline statistics on request.
         o.gpuProfile = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile", 0, ini) != 0;
         o.gpuProfileStats = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_stats", 0, ini) != 0;
@@ -929,8 +929,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.gpuProfilePhaseS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_phase_s", 20, ini);
         o.gpuProfileCycles = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_cycles", 2, ini);
         o.eiBatch = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ei_batch", 1, ini) != 0;
-        // Focus culling (off unless 1 or 2) and its proofs (off unless 1 or 2): diagnostics of an experiment.
-        o.focusCull = std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull", 0, ini), 2);
+        // Focus culling (1 unless 0 or 2) and its proofs (off unless 1 or 2: diagnostics).
+        o.focusCull = std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull", 1, ini), 2);
         o.focusCullProof =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_proof", 0, ini), 2);
         o.focusCullMarginPercent = std::clamp<uint32_t>(

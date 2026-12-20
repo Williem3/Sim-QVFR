@@ -128,7 +128,7 @@ struct Options {
     // resolve; 0 the focus views off while the game's resolve feeds the final pass (as before).
     int msaaFocus = 2;
     // Focus screen masks (a mod's opt-in, SqvfrD3D12MultiViewStart::screenMasks, with the player's [experiment]
-    // focus_screen_masks=1; off by default): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
+    // focus_screen_masks, on unless 0): a screen-space mask's producer (a per-eye full-screen pass rebuilding positions
     // from depth, dxil::producer_shape) made again per eye into its focus view with its eye-atlas reads in slice 1, and
     // the focus twins' reads of a mask through its bindless index (dxil screenMasks) pointed at that slice 1 through a
     // table of ours (a root table appended to every root signature, kFrames x 8 slots at the end of a heap tail, only past
@@ -147,7 +147,7 @@ struct Options {
     // off, one dispatch and its barriers before each (as before).
     bool eiBatch = true;
     uint32_t gpuProfileStartS = 60, gpuProfilePhaseS = 20, gpuProfileCycles = 2;
-    // Focus culling ([experiment] ace_multiview_focus_cull, 0 off by default; d3d12_focus_cull_logic.h): 1, the game's
+    // Focus culling ([experiment] ace_multiview_focus_cull, 1 unless 0; d3d12_focus_cull_logic.h): 1, the game's
     // GPU instance culling found by its shader's reflection is run again after each of its dispatches with its
     // frustums remapped to the focus boxes (a margin wider: ace_multiview_focus_cull_margin_percent, 115), into
     // buffers of ours (compute only: the draws don't read them yet). ace_multiview_focus_cull_proof: 1 the frustums

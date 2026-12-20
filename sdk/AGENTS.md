@@ -260,8 +260,8 @@ pass and switches them in. What each side does:
   ace_multiview_ei_batch=0` copies each call alone (one dispatch and its barriers each, as before). Lines: `a run of
   batched ExecuteIndirects opened: ...` (the first two), and each second `ExecuteIndirect copies: last second N
   doubled, B batch(es), D dispatch(es) and K barrier(s) of ours (...); runs ended by ...` (by reason). **Focus
-  culling** (an experiment, off by default; 2026-12-18):
-  `[experiment] ace_multiview_focus_cull=1` finds a game's GPU instance culling by its compute shader's reflection
+  culling** (on by default since 2026-12-20; `[experiment] ace_multiview_focus_cull=0` takes it out; 2026-12-18):
+  `[experiment] ace_multiview_focus_cull=1` (the default) finds a game's GPU instance culling by its compute shader's reflection
   (a cbuffer with `viewProjectionTransform`, `mainViewProjectionTransform`, `dualFrustumCull`; UAVs `instanceOutputs`,
   `perActorLodInstanceCount`, `stats`; its finalize by an SRV `perActorLodInstanceCount` and a UAV `outputCommands`
   with `instanceCount`) and runs each dispatch again in the game's list into buffers of the core's, a dual-frustum
@@ -606,8 +606,8 @@ pass and switches them in. What each side does:
   waits for ... / dropped`, `dlss: last second ...` (`SQVFR_MV12_FOCUS_SOURCES`, `_FOCUS_COPIES`, `_HAND_BACKS`,
   `_HANDS_READ`, `_HAND_BACKS_DROPPED`).
   Not yet: an upscaler below DLAA on the focus views, placed (heap) targets, multisampled final copies.
-  **The focus views' temporal AA by the core** (`focus_aa`, appended to ABI 1 2026-12-17; off unless the player's
-  `[experiment] focus_aa=1`, which also turns the upscaler inputs' tracing above on): a mod that knows where the game
+  **The focus views' temporal AA by the core** (`focus_aa`, appended to ABI 1 2026-12-17; on unless the player's
+  `[experiment] focus_aa=0` since 2026-12-20; on, it also turns the upscaler inputs' tracing above on): a mod that knows where the game
   hands its own temporal AA or upscaler its inputs for an eye calls `focus_aa(&in)` with a `SqvfrFocusAaInputs`
   (sized; a field beyond `size` takes its default): `list`, `eye`, the game's `colour`, `depth` and `motion` textures
   for that eye, `gameOutput` (where the game's AA output for that eye goes), the eye's projection `jitter` this frame
@@ -741,9 +741,11 @@ pass and switches them in. What each side does:
   mod's upscaler N / by FSR M / not K; right: ...`, and `focus aa: focus view E not anti-aliased: a room texture's
   state only carried from a closed list (exact states only)`. A core before it doesn't reach `set_focus_upscaler` and
   drops the flag: FSR as before. ACE's mod: `[experiment] focus_aa_dlss=1` (with `focus_aa=1`) makes its DLSS this
-  upscaler (`ace multiview: focus dlss: ...` lines).
-  **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; off unless the mod
-  sets 1 and the player's `[experiment] focus_screen_masks=1`; needs stages POST and PER_EYE). Many deferred renderers
+  upscaler (`ace multiview: focus dlss: ...` lines). ACE's mod defaults both to 1 when its multi-view path can start,
+  and drops those defaults (not a key the player set) when it then doesn't, so the replay runs as before
+  (`ace multiview: defaults: ...`, `ace multiview: focus aa: its default ... dropped ...`).
+  **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
+  sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
   bindless index in a constant buffer; a focus twin then reads the eye's mask at the eye position, so shadows in the
   focus area come out at eye resolution, magnified, and differ per eye. With it the core, by structure only (no
@@ -842,7 +844,7 @@ pass and switches them in. What each side does:
   no slot resolved: they read the eye masks, and the draw is no blocker (`focus cull: a split draw whose twin reads
   masks, with no mask slot of ours to read here (<why>): ...`, twice per why). Only a draw with no shader-visible heap
   set at all is left to the eyes.
-  ACE's mod sets it from `[experiment] focus_screen_masks=1`.
+  ACE's mod sets it from `[experiment] focus_screen_masks` (1 unless 0).
   **Lower periphery texture detail** (`SqvfrD3D12MultiViewStart.peripheryMip`, appended to ABI 1 2026-12-18; 0 and
   a mod built before it: none). The mod sets 1 and the core does the rest: every stereo twin's pixel shader adds a
   per-view mip bias to its implicit-LOD samples (Sample becomes SampleBias, a SampleBias adds it to its own bias, a

@@ -42,6 +42,11 @@ using simqvfr::FocusImage;
 using simqvfr::FocusImagesStart;
 
 UINT read_uint(const wchar_t* ini, const wchar_t* key, UINT def) { return GetPrivateProfileIntW(L"experiment", key, def, ini); }
+// True: the player's ini has this [experiment] key (any value), so a default doesn't apply to it.
+bool key_set(const wchar_t* ini, const wchar_t* key) {
+    wchar_t v[8] = {};
+    return GetPrivateProfileStringW(L"experiment", key, L"", v, 8, ini) > 0;
+}
 
 // [experiment] ace_multiview=1 (gate F1a, a test): the core's D3D12 multi-view service (SqvfrHost::d3d12_multiview) draws
 // the focus views from ACE's own single-pass stereo draws instead of the replay. ace_multiview_debug=1: the compositor
@@ -663,13 +668,6 @@ public:
     void early(const FocusImagesStart& s) override {
         const wchar_t* ini = s.ini ? s.ini : L"";
         const UINT api = s.apiPath ? 1u : 0u;
-        // [experiment] focus_aa=1: no NGX hook of ours anywhere in ACE for the process (the multi-view path, the
-        // replay's DLSS and frame generation's alike): the core's FSR anti-aliases the focus views instead.
-        const bool focusAa = read_uint(ini, L"focus_aa", 0) != 0;
-        // [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as focus_aa's upscaler (StrictDlss), NGX's exports
-        // detoured as the replay route has them (ACE's exposure read from its evaluations); FSR its fallback.
-        const bool focusDlss = focusAa && read_uint(ini, L"focus_aa_dlss", 0) != 0;
-        if (focusAa && !focusDlss) simqvfr::focus_ngx::forbid();
         // ACE's fingerprints (fingerprint_gate.h): already started by `allowed` on the API path, here for the replay
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
@@ -677,6 +675,24 @@ public:
         // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
         // read ACE's root signatures as ACE made them, before our parameter is appended.
         const bool multiview = read_uint(ini, L"ace_multiview", 0) != 0;
+        // The multi-view path's own defaults (focus aa with our DLSS) apply only where it can start; a key the player
+        // set is taken as set. A default that the path then doesn't use is dropped below, so the replay runs as before.
+        const bool mvWanted = multiview && s.mode == 3 && s.compose && !simqvfr::ace_fingerprints_closed() &&
+                              multiview_table() != nullptr;
+        const bool aaSet = key_set(ini, L"focus_aa");
+        // [experiment] focus_aa=1: no NGX hook of ours anywhere in ACE for the process (the multi-view path, the
+        // replay's DLSS and frame generation's alike): the core's FSR anti-aliases the focus views instead.
+        bool focusAa = read_uint(ini, L"focus_aa", mvWanted ? 1 : 0) != 0;
+        // [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as focus_aa's upscaler (StrictDlss), NGX's exports
+        // detoured as the replay route has them (ACE's exposure read from its evaluations); FSR its fallback.
+        bool focusDlss = focusAa && read_uint(ini, L"focus_aa_dlss", mvWanted ? 1 : 0) != 0;
+        simqvfr::logf(
+            "ace multiview: defaults: focus_aa=%d (%s), focus_aa_dlss=%d, ace_multiview=%d (%s)", focusAa ? 1 : 0,
+            aaSet      ? "set by the player"
+            : mvWanted ? "on with the multi-view path"
+                       : "off: the replay runs",
+            focusDlss ? 1 : 0, multiview ? 1 : 0, key_set(ini, L"ace_multiview") ? "set by the player" : "the default");
+        if (focusAa && !focusDlss && (aaSet || !mvWanted)) simqvfr::focus_ngx::forbid();
         if (multiview && (s.mode != 3 || !s.compose)) {
             simqvfr::logf(
                 "ace multiview: ace_multiview=1 ignored: it needs the API path composing (mode %d, compose %d)", s.mode,
@@ -713,9 +729,9 @@ public:
             }
             if (focusDlss && reaches(t, &SqvfrD3D12MultiView::set_focus_upscaler))
                 start.focusAa |= SQVFR_FOCUS_AA_MOD_UPSCALER;
-            // Focus screen masks ([experiment] focus_screen_masks=1, off by default): ACE's deferred shadows drawn for
+            // Focus screen masks ([experiment] focus_screen_masks, on unless 0): ACE's deferred shadows drawn for
             // the focus views and its materials' shadow reads pointed there (the core finds both by structure).
-            start.screenMasks = read_uint(ini, L"focus_screen_masks", 0) != 0 ? 1 : 0;
+            start.screenMasks = read_uint(ini, L"focus_screen_masks", 1) != 0 ? 1 : 0;
             // Lower periphery texture detail: the twins carry the per-view mip bias; the player's switch and levels
             // are the core's, live (0 until on: ACE's own detail).
             start.peripheryMip = 1;
@@ -798,6 +814,14 @@ public:
                     (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
             }
         }
+        if (focusAa && !mv.table && !aaSet) {  // (a default of the multi-view path, which didn't start: dropped)
+            focusAa = focusDlss = false;
+            simqvfr::log_line(
+                "ace multiview: focus aa: its default (on with the multi-view path) dropped: the path didn't start, "
+                "the replay runs as before (its DLSS and frame generation as they were)");
+        }
+        if (focusAa && mv.table && !focusDlss && !aaSet)  // (the default's FSR only: no NGX hook of ours)
+            simqvfr::focus_ngx::forbid();
         if (focusAa && !mv.table &&
             focusDlss)  // (focus_aa=1 without the service: no NGX hook of ours, as without dlss)
             simqvfr::focus_ngx::forbid();
