@@ -415,19 +415,21 @@ std::wstring games_line(const ModEntry& m) {
     return line;
 }
 
-// A pill: its text in a tone's colour on that tone's tint. Tones: 0 green, 1 amber, 2 red, 3 grey; `bare`: no fill
-// (the green "Approved"). Returns its width; draws only with `draw`.
+// A pill: its text in a tone's colour on that tone's tint. Tones: 0 green, 1 amber, 2 red, 3 grey, 4 muted text with a
+// green icon (Official: a fact, not an alarm); `bare`: no fill (the green "Approved"). Returns its width; draws only
+// with `draw`.
 float pill(float x, float y, int tone, const std::wstring& text, const char* icon, bool bare, bool draw) {
     const float iconW = icon ? 16.0f : 0.0f;
     const float padX = bare ? 4.0f : 10.0f;
     const float w = std::ceil(app.canvas.measure(text, t::kBadge)) + 2 * padX + iconW + 2;
     if (draw) {
-        const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
-        const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label_secondary};
-        if (!bare)  // as every chip: its tint, the control radius, no edge
+        const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track, 0};
+        const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label_secondary,
+                               app.c->text_muted};
+        if (!bare && tone != 4)  // as every chip: its tint, the control radius, no edge
             app.canvas.fill({x, y, w, 22}, col(bg[tone]), t::kRadiusControl);
         if (icon)
-            app.canvas.path(icon, {x + padX, y + 5, 12, 12}, 16, col(fg[tone]), 1.6f);
+            app.canvas.path(icon, {x + padX, y + 5, 12, 12}, 16, col(tone == 4 ? app.c->success : fg[tone]), 1.6f);
         app.canvas.text(text, t::kBadge, {x + padX + iconW, y, w - 2 * padX - iconW, 22}, col(fg[tone]), Align::Center);
     }
     return w;
@@ -502,8 +504,8 @@ std::vector<PillSpec> row_pills(size_t i) {
     }
     if (m.patchesGameCode)  // whatever else it is: said first
         p.push_back({1, tr(L"Patches game code"), kIconWarn, false});
-    if (m.experimental)
-        p.push_back({1, tr(L"Experimental"), nullptr, false});
+    if (m.experimental)  // a caution in words, no fill: the fill is kept for what patches the game
+        p.push_back({1, tr(L"Experimental"), nullptr, true});
     if (m.developer) {
         p.push_back({1, tr(L"Developer folder · offline only"), nullptr, false});
         return p;
@@ -511,7 +513,7 @@ std::vector<PillSpec> row_pills(size_t i) {
     if (update_available(i))
         p.push_back({1, tr(L"Update available"), nullptr, false});
     switch (st.offline.trust) {
-    case ModTrust::Official: p.push_back({0, tr(L"Official"), kIconCheck, true}); break;
+    case ModTrust::Official: p.push_back({4, tr(L"Official"), kIconCheck, true}); break;
     case ModTrust::FirstPartyUnsignedBuild:
         p.push_back({3, channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly ? tr(L"Nightly · unsigned") : tr(L"Unsigned build"),
                      nullptr, false});
@@ -519,7 +521,7 @@ std::vector<PillSpec> row_pills(size_t i) {
     case ModTrust::Community:
         p.push_back({0, tr(L"Approved"), kIconCheck, true});
         if (!st.facts.signatureTrusted)
-            p.push_back({1, tr(L"Unsigned · offline only"), nullptr, false});
+            p.push_back({1, tr(L"Unsigned, offline only"), nullptr, true});
         else
             p.push_back(st.approval.online ? PillSpec{1, tr(L"Online allowed"), nullptr, false}
                                            : PillSpec{3, tr(L"Signed · offline"), nullptr, false});
@@ -559,7 +561,7 @@ void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, 
                 app.canvas.fill(row.inset(1, 1), col(app.c->control_hover, 0.6f), t::kRadiusGroup - 1);
             if (k > 0)
                 app.canvas.line(row.x + 12, row.y + 0.5f, row.right() - 12, row.y + 0.5f, col(app.c->separator), 1);
-            icon_tile({row.x + 12, row.y + 12, 32, 32});
+            // No icon: a mod's row has none of its own to show, and the same default on every row says nothing.
             // Pills and the chevron, trailing.
             const std::vector<PillSpec> pills = row_pills(i);
             float px = row.right() - 14 - 12;
@@ -573,12 +575,12 @@ void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, 
                 px -= 6;
                 spoken = it->text + (spoken.empty() ? L"" : L", " + spoken);
             }
-            const float tx = row.x + 56, tw = std::max(40.0f, px - tx - 8);
+            const float tx = row.x + 16, tw = std::max(40.0f, px - tx - 8);
             const std::wstring name = m.name.empty() ? m.id : m.name;
             app.canvas.text(fit(name, t::kBodyStrong, tw), t::kBodyStrong, {tx, row.y + 9, tw, 20}, col(app.c->label));
             std::wstring sub = m.error.empty() ? games_line(m) : m.error;
             if (m.error.empty() && !mod_api::first_party_mod(m.id) && !m.version.empty())
-                sub += (sub.empty() ? L"" : L" · ") + trf(L"v{version}", {{L"version", m.version}});
+                sub += (sub.empty() ? L"" : L", ") + trf(L"v{version}", {{L"version", m.version}});
             app.canvas.text(fit(sub, t::kSubheadline, tw), t::kSubheadline, {tx, row.y + 29, tw, 17}, col(app.c->label_secondary));
             reader_text(row, name + L". " + sub + L". " + spoken);
             app.hits.push_back({static_cast<Ctl>(kModDetails0 + static_cast<int>(i)), row, -1, {}, name});
@@ -1902,7 +1904,7 @@ float settings_pane(float x, float y, float w, bool draw) {
         if (!first.version.empty())
             ownCaption = trf(L"v{version}", {{L"version", first.version}});
         if (!first.sdk.empty())
-            ownCaption += (ownCaption.empty() ? L"" : L" · ") + trf(L"SDK {version}", {{L"version", first.sdk}});
+            ownCaption += (ownCaption.empty() ? L"" : L", ") + trf(L"SDK {version}", {{L"version", first.sdk}});
     }
     mod_group(b, tr(L"Sim-QVFR’s own"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
