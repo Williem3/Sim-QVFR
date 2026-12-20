@@ -21,6 +21,9 @@ itself off until a new Sim-QVFR comes out.
 - **Changes while you drive:** you can lower the periphery's resolution while you drive, and raise it back to what the
   game started with. Above that, it waits for the next start (the card's **Now when lowered** label; see
   [Settings guide](settings.md#the-launchers-tabs)).
+- **AMD and Intel GPUs:** the four views (the Game tab's **Render path** card) run on every GPU, but were tested most
+  on NVIDIA. If the sharp area looks wrong on your GPU, turn off **Four views in the game's own pass** on that card to
+  go back to the classic replay.
 - **View crop and the helmet overlay** work in ACE.
 - **Online play** is at your own risk: see [Online play and anti-cheat](online-play.md).
 

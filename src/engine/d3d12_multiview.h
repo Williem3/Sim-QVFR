@@ -418,7 +418,8 @@ bool hold_in_capture_for_tests(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 void deferred_image_counts(uint64_t& matched, uint64_t& waits);
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState, int32_t known);
-// Stage 1 on any adapter (the tests on WARP; else NVIDIA only until its slice-1 views are proven elsewhere).
+// Stage 1 on any adapter (the tests on WARP; the core at a mod's start, unless [experiment]
+// ace_multiview_post_any_gpu=0; else NVIDIA only). False leaves a block already made as it is.
 void post_any_adapter(bool any);
 bool post_on();  // stage 1 not held off (the adapter, a failed slice probe)
 // Safe validation (Options::validate): our calls checked and refused so far; set_validate for the tests.

@@ -1,7 +1,10 @@
 # A signed release, made by hand on the maintainer's PC (docs/RELEASING.md). Since 2.0.0 the release is the mod line
 # under the stable name:
 #
-#   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <DLSS SDK folder> [-FfxSdk <folder>] [-DryRun]
+#   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <DLSS SDK folder> -DxcDir <DXC folder> [-FfxSdk <folder>] [-DryRun]
+#
+# -DxcDir: Microsoft's DirectX Shader Compiler release, unzipped (package.ps1 explains the folder): its dxcompiler.dll and
+# dxil.dll ship beside the layer, for ACE's four views. A release needs it (or -NoDxc, to leave them out on purpose).
 #
 # -Stable: version <release> (SIM_QVFR_RELEASE's numbers), tag v<release>, the package sim-qvfr-<release>.zip (what
 # every launcher's update check takes, 1.2.x ones too), the installer sim-qvfr-setup-<release>.exe and
@@ -30,6 +33,8 @@
 # -NotesFile <file.md> publishes a hand-written summary instead.
 param([string]$NgxSdk = '',
       [string]$FfxSdk = '',
+      [string]$DxcDir = '',  # Microsoft's DirectX Shader Compiler (package.ps1 -DxcDir)
+      [switch]$NoDxc,
       [string]$Branch = 'feature/mod-manager',
       [string]$NotesFile = '',  # a hand-written summary, in place of the generated notes (Markdown)
       [string]$OutputDirectory = '',
@@ -44,6 +49,10 @@ if ($IncludeMods) { throw '-IncludeMods is for local test packages only: a publi
 # A dry run builds unsigned unless asked: it needs no SimplySign login. A real run always signs.
 $NoSign = $DryRun -and -not $SignDryRun
 if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: a signed nightly ships with DLSS (package.ps1 explains the folder)' }
+if ($DxcDir -and $NoDxc) { throw 'Pass -DxcDir or -NoDxc, not both' }
+if (-not $DxcDir -and -not $NoDxc) {
+    throw 'Pass -DxcDir <folder>: a release ships the shader compiler ACE''s four views need (package.ps1 explains the folder), or -NoDxc to leave it out'
+}
 
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist\nightly-release' }
@@ -111,6 +120,7 @@ $lastTag = if ($tags.Count) { $tags[0] } else { '' }
 $package = Join-Path $repo 'package.ps1'
 $common = @('-Commit', $commit, '-NgxSdk', $NgxSdk)
 if ($FfxSdk) { $common += @('-FfxSdk', $FfxSdk) }
+$common += $(if ($DxcDir) { @('-DxcDir', $DxcDir) } else { @('-NoDxc') })
 # The two channels build the same code since 2.0.0 (the channel only names the package), so a nightly still builds the
 # stable configuration once as a check, and a stable release builds only itself.
 if (-not $Stable) {
@@ -135,6 +145,11 @@ $packaged = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt')
 if ($packaged -ne $version) { throw "The package says $packaged, not $version" }
 
 if (Test-Path -LiteralPath (Join-Path $stage.FullName 'mods')) { throw "The $kind package has mods\ in it: it must be core only" }
+if ($DxcDir) {  # (2.0.5 went out without them: ACE's four views found no shader compiler on players' PCs)
+    foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $stage.FullName "layer\$dll"))) { throw "The $kind package has no layer\$($dll): nothing is published" }
+    }
+}
 # The mods from their own zips (sqvfr-mod-<id>-<version>.zip), unpacked to be checked: <modsRoot>\mods\<id>.
 $modsRoot = Join-Path $OutputDirectory 'mods-unpacked'
 foreach ($modZip in Get-ChildItem -LiteralPath $OutputDirectory -Filter 'sqvfr-mod-*.zip') {

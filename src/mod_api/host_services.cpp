@@ -976,6 +976,15 @@ bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, d
 int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
     if (!start) return 0;
     const mv12::Options o = mv12_start_options(start);
+    // Stage 1 (post) on every GPU by default since 2.0.6, not NVIDIA's only: with it off, a player elsewhere got the
+    // four views' cost and the eye's blurry image in the focus area. Still guarded by the slice probe (a slice-0 write
+    // turns it off for the session). A player falls back to the classic replay with ace_multiview=0 (the launcher's
+    // Render path card); [experiment] ace_multiview_post_any_gpu=0 brings back the NVIDIA-only lock (a test switch).
+    if (o.stages & mv12::kStagePost) {
+        const wchar_t* ini = host_ini_path();
+        mv12::post_any_adapter(!*ini ||
+                               GetPrivateProfileIntW(L"experiment", L"ace_multiview_post_any_gpu", 1, ini) != 0);
+    }
     try {
         return mv12::early(o) ? 1 : 0;
     } catch (...) {

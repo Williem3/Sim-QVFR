@@ -52,6 +52,7 @@ this guide with it.
 | Windows SDK's `signtool.exe` | signing | Comes with the Windows SDK above. The scripts look for it under `C:\Program Files (x86)\Windows Kits\10\bin`. |
 | NVIDIA DLSS SDK **310.9.1** | DLSS in releases | From [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) (commit `3749594`). **Never commit it.** Lay it out as [CONTRIBUTING.md](../CONTRIBUTING.md#requirements) says; pass the folder as `-NgxSdk <your DLSS SDK folder>`. |
 | AMD FidelityFX SDK **v2.4.0** | AMD FSR in releases | From [GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (tag `v2.4.0`). Keep `Kits\FidelityFX\...` as AMD has it and put the two signed DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, from `Kits\FidelityFX\signedbin`) in a `bin\` folder beside `Kits\`. Pass it as `-FfxSdk <your FSR SDK folder>`. |
+| Microsoft DirectX Shader Compiler (DXC) | AC EVO's four views in releases | A release zip from [github.com/microsoft/DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler/releases), unzipped as it is (`bin\x64\dxcompiler.dll`, `bin\x64\dxil.dll`, the `LICENSE*.txt` files beside `bin\`). Pass the folder as `-DxcDir <your DXC folder>`. Both DLLs ship beside the layer with Microsoft's signatures; without them a player's PC (no Windows SDK) has no compiler for the four views' shader rewrites, as in 2.0.5. |
 | Inno Setup 6 | the nightly's installer | [jrsoftware.org/isdl.php](https://jrsoftware.org/isdl.php). `package.ps1 -Installer` finds `ISCC.exe` in Program Files, `%LOCALAPPDATA%\Programs\Inno Setup 6` or `PATH`. |
 | GitHub CLI (`gh`) | publishing | `gh auth login` as the repository's owner. |
 | A code-signing certificate (e.g. Certum via SimplySign Desktop) | signing | Sign in to the certificate's signing tool before any signing step, so the certificate shows in `CurrentUser\My` and `signtool` can use it. |
@@ -251,7 +252,7 @@ publishes only this mod's zip. Same checks, same typed `yes`.
 1. **Dry runs first.** The nightly, and any mod you'll release on its own:
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DryRun
+   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder> -DryRun
    ```
 
 2. **Mods released on their own first** (optional, section 8), e.g. one you want built on GitHub. The nightly
@@ -259,7 +260,7 @@ publishes only this mod's zip. Same checks, same typed `yes`.
 3. **Then the nightly:**
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder>
+   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder>
    ```
 
 4. **Check it on GitHub.** Download the zip and the installer; compare their SHA-256 with what the script printed.
@@ -308,8 +309,8 @@ pre-releases, which the launcher reads all the same), version `<release>` (no `-
 since the last 2.x tag released on their own. `-Branch` names the branch it is cut from (default `feature/mod-manager`).
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DryRun
-powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder>
+powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder> -DryRun
+powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder>
 ```
 
 Before the real run, on top of section 9's steps:
@@ -334,13 +335,13 @@ There is no publish script for the 1.2.x line: it is done by hand. It never cont
 4. Unsigned release candidate, to test:
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version>-rc1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder>
+   powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version>-rc1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder>
    ```
 
 5. Signed package (signing tool signed in):
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version> -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -Sign
+   powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version> -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder> -Sign
    ```
 
 6. Check: every binary's signature valid (ours with the pinned thumbprint; NVIDIA's and AMD's DLLs keep their own),

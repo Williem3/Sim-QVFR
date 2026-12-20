@@ -16,6 +16,13 @@
 # SDK 2.x: Kits\FidelityFX\..., never in this repository) and ships AMD's signed amd_fidelityfx_loader_dx12.dll and
 # amd_fidelityfx_upscaler_dx12.dll from its bin\ beside the layer (AMD's signatures kept), AMD's licence
 # (Kits\FidelityFX\docs\license.md) in licenses\. Optional: without it the layer has no FSR.
+# The shader compiler for ACE's four views (src/engine/dxil_rewrite.h dxc_load: the core's folder, else the Windows SDK,
+# which players don't have): -DxcDir <folder> ships Microsoft's signed dxcompiler.dll and dxil.dll (a DirectX Shader
+# Compiler release from github.com/microsoft/DirectXShaderCompiler, unzipped: bin\x64\ and its LICENSE files; or a
+# folder with the two DLLs and the licence files side by side) beside the layer, Microsoft's signatures kept, its
+# licences in licenses\. Or -NoDxc for a package without them. A release (no -Nightly, no -FromBuild) needs one of the
+# two, so no release leaves them out by accident again (2.0.5 did: ACE's four views had no compiler on players' PCs).
+#   powershell -ExecutionPolicy Bypass -File package.ps1 -NgxSdk E:\path\to\dlss-sdk -DxcDir E:\path\to\dxc [-Sign]
 # Since 2.0.0 every package is the mod line's: the SCS games, X-Plane, ACE, LMU, rF2 and ACC are their own mods, and
 # the zip dist\sim-qvfr-<version>.zip (the name launchers' update checks take, 1.2.x ones too) is the core only
 # (no mods\, none in its SHA256.txt). Players pick their games from the mods index at the first start; each mod is
@@ -41,6 +48,8 @@ param([string]$Version = '',
       [string]$NgxSdk = '',
       [switch]$NoDlss,
       [string]$FfxSdk = '',
+      [string]$DxcDir = '',  # Microsoft's DirectX Shader Compiler (dxcompiler.dll, dxil.dll, its licences): see above
+      [switch]$NoDxc,
       [string]$NvofSdk = '',  # test builds: NVIDIA's Optical Flow SDK headers (its NvOFInterface folder); the driver's DLL at run time
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
@@ -125,6 +134,34 @@ if ($FfxSdk) {
         }
         '{0} {1}' -f $dll, (Get-Item -LiteralPath $path).VersionInfo.ProductVersion
     }
+}
+
+# The shader compiler (ACE's four views rewrite the game's shaders at run time): Microsoft's two signed DLLs and the
+# release's licence files checked before anything is built.
+$dxcDlls = @('dxcompiler.dll', 'dxil.dll')
+if ($DxcDir -and $NoDxc) { throw 'Pass -DxcDir or -NoDxc, not both' }
+if (-not $DxcDir -and -not $NoDxc -and -not $Nightly -and -not $FromBuild) {
+    throw 'Pass -DxcDir <folder> (a DirectX Shader Compiler release unzipped: bin\x64\dxcompiler.dll, bin\x64\dxil.dll and its LICENSE files) for a release whose ACE four views have their shader compiler, or -NoDxc for one without'
+}
+$dxcFiles = @{}
+$dxcLicences = @()
+if ($DxcDir) {
+    $DxcDir = [IO.Path]::GetFullPath($DxcDir)
+    $dxcBin = @((Join-Path $DxcDir 'bin\x64'), $DxcDir) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'dxcompiler.dll') } |
+        Select-Object -First 1
+    if (-not $dxcBin) { throw "The shader compiler folder $DxcDir has no dxcompiler.dll (in bin\x64\ or beside the licences)" }
+    foreach ($dll in $dxcDlls) {
+        $path = Join-Path $dxcBin $dll
+        if (-not (Test-Path -LiteralPath $path)) { throw "The shader compiler folder $dxcBin has no $dll (both ship: dxil.dll validates and signs the rewritten shaders)" }
+        $signature = Get-AuthenticodeSignature -LiteralPath $path
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "$path isn't signed by Microsoft ($($signature.Status))"
+        }
+        $dxcFiles[$dll] = $path
+    }
+    $dxcLicences = @(Get-ChildItem -LiteralPath $DxcDir -File | Where-Object { $_.Name -match '^LICENSE.*\.(txt|md)$' })
+    if (-not $dxcLicences) { throw "The shader compiler folder $DxcDir has no LICENSE*.txt (the release's licences ship with its DLLs)" }
+    $dxcVersions = foreach ($dll in $dxcDlls) { '{0} {1}' -f $dll, (Get-Item -LiteralPath $dxcFiles[$dll]).VersionInfo.FileVersion }
 }
 
 if ($Sign) {
@@ -415,6 +452,17 @@ try {
         Copy-Item -LiteralPath (Join-Path $FfxSdk 'Kits\FidelityFX\docs\license.md') -Destination (Join-Path $stage 'licenses\AMD-FidelityFX-SDK-LICENSE.md')
         Write-Host "  FSR: built with AMD's FSR SDK headers; $($fsrVersions -join ', ') in layer\, AMD's licence in licenses\"
     }
+    # The shader compiler beside the layer (dxil_rewrite.cpp dxc_load: the core's own folder), Microsoft's signatures
+    # kept (not ours to sign), its licences in licenses\.
+    if ($DxcDir) {
+        foreach ($dll in $dxcDlls) { Copy-Item -LiteralPath $dxcFiles[$dll] -Destination (Join-Path $stage "layer\$dll") }
+        foreach ($licence in $dxcLicences) {
+            Copy-Item -LiteralPath $licence.FullName -Destination (Join-Path $stage "licenses\DXC-$($licence.Name)")
+        }
+        Write-Host "  shader compiler: $($dxcVersions -join ', ') in layer\, $($dxcLicences.Count) licence file(s) in licenses\"
+    } else {
+        Write-Warning 'No shader compiler in this package (-NoDxc, or none given): ACE''s four views rewrite no shader on a PC without the Windows SDK'
+    }
     # Of the SDK, only what its licence lets a release carry: its library compiled into sim-qvfr.dll, nvngx_dlss.dll
     # and the licence. No header, no .lib, no other NVIDIA file.
     $dlssShipped = Join-Path $stage 'layer\nvngx_dlss.dll'
@@ -444,6 +492,7 @@ try {
     $versionText += $(if ($IncludeMods) { "`r`nmods: in this package (a test package, -IncludeMods)" } else { "`r`nmods: none (core only; each from its own release)" })
     if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in (test-releases.txt beside the launcher); never published" }
     if ($FfxSdk) { $versionText += "`r`nFSR (experiment): AMD's $($fsrVersions -join ', ') included" }
+    $versionText += $(if ($DxcDir) { "`r`nshader compiler: Microsoft's $($dxcVersions -join ', ') included" } else { "`r`nshader compiler: not included" })
     if ($SkipTest) { $versionText += "`r`ntests skipped: $($SkipTest -join ', ')" }
     if ($FromBuild) { $versionText += "`r`n$fromBuildNote" }
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value $versionText -Encoding ASCII

@@ -19425,7 +19425,8 @@ bool early(const Options& o) {
 }
 
 // Stage 1 reaches slice 1 through views of first slice 1 where the game's shaders declare one layer: proven on WARP and
-// NVIDIA. On any other adapter it stays off (logged), until proven there.
+// NVIDIA. The engine's own default is NVIDIA only (the tests check the lock); the core lifts it for every GPU at a
+// mod's start unless [experiment] ace_multiview_post_any_gpu=0 (host_services.cpp mv12_early: post_any_adapter).
 void post_adapter(ID3D12Device* d) {
     const LUID luid = d->GetAdapterLuid();
     ComPtr<IDXGIFactory4> f;
@@ -19439,9 +19440,10 @@ void post_adapter(ID3D12Device* d) {
     logf("d3d12 multiview: post: adapter %ls (vendor 0x%04x): stage 1 %s", known ? desc.Description : L"unknown",
          known ? desc.VendorId : 0u,
          nvidia ? "on (its slice-1 views proven on NVIDIA)"
-         : any  ? "on (the tests' override: any adapter)"
-                : "OFF on this adapter (its slice-1 views are proven on NVIDIA only; the focus image held, the eyes "
-                  "as the game draws them)");
+         : any  ? "on (every GPU, the default since 2.0.6; its slice-1 views proven on NVIDIA, the slice probe turns "
+                  "it off for the session if slice 0 is touched; ace_multiview=0 runs the classic replay)"
+                : "OFF on this adapter (ace_multiview_post_any_gpu=0: NVIDIA only; the focus image held, the eyes as "
+                  "the game draws them; ace_multiview=0 runs the classic replay)");
 }
 
 namespace {

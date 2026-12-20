@@ -23,6 +23,11 @@
   this repository. Licensed to Sim-QVFR under the NVIDIA RTX SDKs License, shipped with those releases as
   `licenses/NVIDIA-RTX-SDKs-LICENSE.txt`.
 
+- Microsoft DirectX Shader Compiler (github.com/microsoft/DirectXShaderCompiler): Copyright (c) Microsoft
+  Corporation. Releases contain its `layer/dxcompiler.dll` and `layer/dxil.dll` as Microsoft ships them (signed by
+  Microsoft, unchanged), for Assetto Corsa EVO's four views, which rewrite the game's shaders at run time. Neither is
+  in this repository. Their licences ship with those releases as `licenses/DXC-LICENSE*.txt`.
+
 **Your terms for the NVIDIA components.** They are NVIDIA's, and the project's licence (PolyForm Noncommercial)
 does not cover them. You may use them under these terms, which keep NVIDIA's licence above in force for them:
 - Use them only as part of Sim-QVFR, on your own PC: not to provide a hosted or cloud service to others.
