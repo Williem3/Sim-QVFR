@@ -760,6 +760,119 @@ void draw_tile(const Tile& tile, const Rect& r) {
     app.hits.push_back({kOverviewCard, r, index, L"", spoken});
 }
 
+// ---- Recent sessions ------------------------------------------------------------------------------
+
+// The selected game's last sessions as a table under the card groups: when, the frame rate (with a bar against the best
+// of them, amber below the headset's rate), the slow frames (90th percentile) and the pixels saved. Each row opens the
+// Diagnostics card (its own Recent sessions). Narrow: the bars go first, then the times wrap. None yet: no table (the
+// game's panel says so). Returns its height.
+constexpr size_t kRecentSessions = 5;
+constexpr float kRecentRowH = 40, kRecentNumberPad = 20, kRecentBarMin = 60, kRecentBarMax = 160, kRecentWhenMin = 150;
+
+float recent_sessions(float x, float y, float w, bool draw) {
+    Canvas& cv = app.canvas;
+    const std::vector<const SessionRecord*> all = game_sessions();
+    const size_t n = std::min(all.size(), kRecentSessions);
+    if (n == 0)
+        return -1;
+    const double target = target_hz();
+    const float inner = w - 2 * kTilePad;
+    // Each row's words, from the history already in memory (readouts: a computation, no file read).
+    struct Row {
+        std::wstring when, fps, slow, saved;
+        double rate = 0;
+        bool below = false;
+    };
+    std::vector<Row> rows;
+    double best = target;
+    for (size_t k = 0; k < n; ++k) {
+        const SessionRecord& r = *all[k];
+        Row row;
+        row.when = session_when(r, k == 0);
+        row.fps = fixed(L"%.1f", r.fps);
+        row.slow = r.frameP90 > 0 ? trf(L"{ms} ms", {{L"ms", fixed(L"%.1f", r.frameP90)}}) : std::wstring(L"—");
+        const double saved = r.baseline ? 0 : readouts(r.settings, app.runtime).saved;
+        row.saved = r.baseline ? std::wstring(tr(L"Without QVFR")) : percent_of(static_cast<int>(std::lround(saved * 100)));
+        row.rate = r.fps;
+        row.below = target > 0 && r.fps < target * 0.97;
+        best = std::max(best, r.fps);
+        rows.push_back(row);
+    }
+    const std::wstring heads[3] = {tr(L"Frame rate"), tr(L"Slow frames"), tr(L"Pixels saved")};
+    // The number columns as wide as their head or widest value; the bar and the times share what is left.
+    float numW[3] = {};
+    for (int c = 0; c < 3; ++c) {
+        numW[c] = cv.measure(heads[c], t::kFootnote);
+        for (const Row& row : rows)
+            numW[c] = std::max(numW[c], cv.measure(c == 0 ? row.fps : c == 1 ? row.slow : row.saved, t::kBodyStrong));
+        numW[c] = std::ceil(std::min(numW[c], inner / 4)) + kRecentNumberPad;
+    }
+    const float numbers = numW[0] + numW[1] + numW[2];
+    float bar = std::clamp(std::floor(inner * 0.12f), kRecentBarMin, kRecentBarMax);
+    if (inner - numbers - bar - 12 < kRecentWhenMin)
+        bar = 0;  // narrow: the bars go first
+    const float barGap = bar > 0 ? 12.0f : 0.0f;
+    const float whenW = std::max(80.0f, inner - numbers - bar - barGap);
+    // Heads (wrapped where a language's is longer than its column), then the rows (taller where a time wraps).
+    float headH = 0;
+    for (int c = 0; c < 3; ++c)
+        headH = std::max(headH, cv.measure_height(heads[c], t::kFootnote, numW[c] - 8));
+    std::vector<float> rowH;
+    float h = kTilePad + t::kTitle2.lineHeight + 8 + headH + 4;
+    for (const Row& row : rows) {
+        rowH.push_back(std::max(kRecentRowH, cv.measure_height(row.when, t::kCallout, whenW - 12) + 16));
+        h += rowH.back();
+    }
+    h += kTilePad - 8;
+    if (!draw)
+        return h;
+    cv.fill({x, y, w, h}, col(app.c->surface), t::kRadiusGroup);
+    if (app.dark)
+        cv.stroke({x, y, w, h}, col(app.c->line), 1, t::kRadiusGroup);
+    const std::wstring title = tr(L"Recent sessions");
+    cv.text(title, t::kTitle2, {x + kTilePad, y + kTilePad, inner, t::kTitle2.lineHeight}, col(app.c->label));
+    reader_text({x + kTilePad, y + kTilePad, inner, t::kTitle2.lineHeight}, title, 3);
+    const float left = x + kTilePad, fpsX = left + whenW, barX = fpsX + numW[0], slowX = barX + bar + barGap,
+                savedX = slowX + numW[1];
+    const float colX[3] = {fpsX, slowX, savedX};
+    float ry = y + kTilePad + t::kTitle2.lineHeight + 8;
+    for (int c = 0; c < 3; ++c)
+        cv.text(heads[c], t::kFootnote, {colX[c], ry, numW[c] - 8 + (c == 0 ? bar + barGap : 0), headH + 2},
+                col(app.c->label_muted), Align::Leading, false, true);
+    ry += headH + 4;
+    for (size_t k = 0; k < rows.size(); ++k) {
+        const Row& row = rows[k];
+        const Rect r{x + 4, ry, w - 8, rowH[k]};
+        const int index = static_cast<int>(app.overviewTargets.size());
+        const std::wstring opens = tr(L"Diagnostics");  // the card it opens, by its title as drawn
+        app.overviewTargets.push_back({opens, opens, Pane::Game});
+        if (pointer_in(r))
+            cv.fill(r, col(app.c->control_hover), t::kRadiusControl);
+        if (k > 0)
+            cv.line(left, ry + 0.5f, left + inner, ry + 0.5f, col(app.c->line), 1);
+        const float wh = cv.measure_height(row.when, t::kCallout, whenW - 12);
+        cv.text(row.when, t::kCallout, {left, ry + (rowH[k] - wh) / 2, whenW - 12, wh + 2}, col(app.c->label_secondary),
+                Align::Leading, false, true);
+        cv.text(row.fps, t::kBodyStrong, {fpsX, ry, numW[0], rowH[k]}, col(app.c->label));
+        if (bar > 0) {
+            const float share = best > 0 ? static_cast<float>(row.rate / best) : 0;
+            const float by = ry + rowH[k] / 2 - 4;
+            cv.fill({barX, by, bar, 8}, col(app.c->segment_track), 4);
+            cv.fill({barX, by, std::max(8.0f, bar * share), 8}, col(row.below ? app.c->warning : app.c->blue), 4);
+        }
+        cv.text(row.slow, t::kBodyStrong, {slowX, ry, numW[1], rowH[k]}, col(app.c->label));
+        cv.text(row.saved, t::kBodyStrong, {savedX, ry, numW[2], rowH[k]}, col(app.c->blue_text));
+        if (focused(kOverviewCard) && app.focusOption == index)
+            focus_ring(r, t::kRadiusControl);
+        const std::wstring spoken =
+            trf(L"{when}: {fps} fps, slow frames {slow}, pixels saved {saved}",
+                {{L"when", row.when}, {L"fps", row.fps}, {L"slow", row.slow}, {L"saved", row.saved}});
+        app.hits.push_back({kOverviewCard, r, index, tr(L"Open Diagnostics"), spoken});
+        ry += rowH[k];
+    }
+    return h;
+}
+
 // A group's header: its section's shape, its name and a rule in its colour to the right edge.
 float group_header(Tab tab, float x, float y, float w, bool draw) {
     if (draw) {
@@ -889,6 +1002,8 @@ float overview_page(float x, float y, float w, bool draw) {
         ry += group_header(g.tab, rx, ry, rw, draw) + 12;
         ry += tile_grid(g.tiles, rx, ry, rw, draw) + 24;
     }
+    if (const float sh = recent_sessions(rx, ry, rw, draw); sh >= 0)  // under the groups: the last sessions
+        ry += sh + 24;
     ry -= 24;
     return std::max(side ? ph : 0.0f, ry - y);
 }
