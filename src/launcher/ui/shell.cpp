@@ -634,7 +634,7 @@ void rail(float H) {
 // ---- Top bar -----------------------------------------------------------------------------------
 
 // The top bar: the tabs at the left; the theme button, Find a setting, the profile menu, the status and Launch at the
-// right. Narrow windows (or a language with longer words) drop the profile button's "Profile:", then tighten the tabs,
+// right. Narrow windows (or a language with longer words) drop the profile button's "Profile", then tighten the tabs,
 // then drop the game's name from Launch, then shorten the status; still too narrow for every tab at its full name, the
 // tabs become one select (the current tab, its mark and name, and a chevron; open, every tab): names are never cut.
 void topbar(float W) {
@@ -663,11 +663,13 @@ void topbar(float W) {
                                  : is_preset_name(app.profileCurrent)              ? tr(app.profileCurrent)
                                                                                    : app.profileCurrent;
     const float chevronW = 8 + 12;
-    const float prefixW = std::ceil(cv.measure(tr(L"Profile: "), t::kBody));
+    const float prefixW = std::ceil(cv.measure(tr(L"Profile"), t::kBody)) + 6;  // its label, then a space's gap
     const float nameW = std::ceil(cv.measure(profile, t::kBodyStrong));
     const std::wstring detailsLabel = tr(L"Details");
     const float detailsW = status.details ? 10 + std::ceil(cv.measure(detailsLabel, t::kBodyMedium)) + 4 + 8 : 0;
-    const float markW = status.details ? 14.0f : 8.0f;  // the warning sign, else the dot
+    // A warning or a problem is a filled badge with the warning sign (it says what to look at); else a dot and the word.
+    const bool statusBadge = status.tone == 1 || status.tone == 2;
+    const float markW = status.details || statusBadge ? 14.0f : 8.0f;  // the warning sign, else the dot
     const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium)) + detailsW + (markW - 8);
     // Tabs' widths at full spacing.
     const auto tabs_width = [&](float tabPad) {
@@ -709,10 +711,14 @@ void topbar(float W) {
     float x = launchR.x - 16 - statusW;
     {
         const Rect sr{x - 6, (H - 32) / 2, statusW + 12, 32};
-        if (status.link != kNone && pointer_in(sr))
+        if (statusBadge) {  // under the pointer a shade darker: it opens what it names
+            cv.fill(sr.inset(0, 3), col(status.tone == 2 ? app.c->danger_bg : app.c->warning_bg), t::kRadiusControl);
+            if (status.link != kNone && pointer_in(sr))
+                cv.fill(sr.inset(0, 3), col(0, 0.06f), t::kRadiusControl);
+        } else if (status.link != kNone && pointer_in(sr))
             cv.fill(sr, col(app.c->control_hover), t::kRadiusControl);
         const Color c = col(tone_color(status.tone));
-        if (status.details)
+        if (status.details || statusBadge)
             cv.path(kIconWarning, {x - 1, H / 2 - 7, 14, 14}, 16, c, 1.5f);
         else
             cv.circle(x + 4, H / 2, 4, c, true);
@@ -740,7 +746,7 @@ void topbar(float W) {
         cv.fill(pr, col(open || pointer_in(pr) ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
         float tx = pr.x + 12;
         if (withPrefix) {
-            cv.text(tr(L"Profile: "), t::kBody, {tx, pr.y, prefixW + 2, pr.h}, col(app.c->label_secondary));
+            cv.text(tr(L"Profile"), t::kBody, {tx, pr.y, prefixW + 2, pr.h}, col(app.c->text_muted));
             tx += prefixW;
         }
         cv.text(profile, t::kBodyStrong, {tx, pr.y, nameW + 2, pr.h}, col(app.c->label));
