@@ -171,7 +171,12 @@ struct Watch {
     std::atomic<ID3D12Resource*> r{nullptr};
     std::atomic<int> state{-1};
 };
-Watch watched[6];
+// ACE 0.9 hands DLSS one double-wide texture for both eyes, 0.10 textures of each eye's own (dlss_velocity_view0 / _view1
+// and the like): with one slot for both, each eye's evaluation put the other's state back to -1, and frame generation never
+// copied an eye's vectors. So eye 1's colour, motion, depth, output and bias mask have slots of their own (6-10).
+constexpr int kWatchOpaque = 5, kWatchEye1 = 6;
+Watch watched[kWatchEye1 + 5];
+constexpr int eye_watch(int eye, int slot) { return eye == 1 ? kWatchEye1 + slot : slot; }
 std::atomic<bool> watchOn{false};
 // The state `r` was last transitioned to (watching it from now on if it wasn't); -1 not known yet.
 int watched_state(int slot, ID3D12Resource* r) {
@@ -1050,11 +1055,17 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     if (md.SampleDesc.Count != 1)
         return;
     // The states the game left its textures in (its last transitions): not assumed; skipped until seen.
-    const int ms = watched_state(1, e.motion), ds = depthOk ? watched_state(2, e.depth) : 0;
+    const int ms = watched_state(eye_watch(eye, 1), e.motion);
+    const int ds = depthOk ? watched_state(eye_watch(eye, 2), e.depth) : 0;
     if (ms < 0 || ds < 0) {
         static std::atomic<int> waited{0};
-        if (waited.fetch_add(1) < 2)
+        const int waits = waited.fetch_add(1);
+        if (waits < 2)
             log_line("ace framegen: waiting for the game's transitions of its vectors and depth (states not seen yet)");
+        else if (waits == 1800)
+            logf("ace framegen: still waiting after %d evaluations: eye %d's vectors %s state %d, depth %s state %d (-1: no "
+                 "transition of it seen): no copies, so frame generation shows frame N again",
+                 waits, eye, e.motionName.c_str(), ms, e.depthName.c_str(), ds);
         return;
     }
     // The reactive mask: the game's bias mask (NGX's "bias current colour"), its eye's part as the vectors' (the same
@@ -1078,7 +1089,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
             reactiveWhy = "the bias mask can't be copied in part (multisampled, depth-stencil or a format not read)";
         else if (rb[0] + w > bd.Width || rb[1] + h > bd.Height)
             reactiveWhy = "the eye's region is past the bias mask";
-        else if ((bs = watched_state(4, e.bias)) < 0)
+        else if ((bs = watched_state(eye_watch(eye, 4), e.bias)) < 0)
             reactiveWhy = "the bias mask's state not seen yet";
     }
     // The glass inputs (FramegenGlass): the opaque scene (the game's refraction source, mip 0) and the colour the game's
@@ -1129,9 +1140,9 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
                            static_cast<unsigned>(std::lround(static_cast<double>(cd.Width) * liveFx))) + w > od.Width) ||
                  gb[0] + w > cd.Width || gb[1] + h > cd.Height)
             glassWhy = "the eye's region is past the colour";
-        else if ((cs = watched_state(0, e.color)) < 0)
+        else if ((cs = watched_state(eye_watch(eye, 0), e.color)) < 0)
             glassWhy = "the colour's state not seen yet";
-        else if ((os = watched_state(5, opaque)) < 0)
+        else if ((os = watched_state(kWatchOpaque, opaque)) < 0)
             glassWhy = "the opaque scene's state not seen yet";
         else if (!readableState(cs) || !readableState(os))
             glassWhy = "the colour's or the opaque scene's last transition isn't to a readable state (not read as it is)";
