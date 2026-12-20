@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "dev_build.h"
 #include "layer/config.h"
 #include "layer/layer.h"
 #include "log.h"
@@ -57,8 +58,10 @@ int SIM_QVFR_TEST_MAIN() {
         size_sweep_tick();
     size_sweep_session_end();
     const std::string log = read_text(simqvfr::log_file()).substr(logStart);
-    check(same(views4_sizes(ini.c_str(), 0.35, 0.30), before) &&
-              log.find("size sweep: [experiment] size_sweep=5: not run:") != std::string::npos &&
+    // A release build ignores the key before it looks at the four views (live_ini.cpp): its line says so instead.
+    const char* why = simqvfr::kDevBuild ? "size sweep: [experiment] size_sweep=5: not run:"
+                                         : "size sweep: [experiment] size_sweep=5 ignored: development builds only";
+    check(same(views4_sizes(ini.c_str(), 0.35, 0.30), before) && log.find(why) != std::string::npos &&
               log.find("size sweep: armed") == std::string::npos && log.find("size sweep: step") == std::string::npos,
           "the sweep off, or its key set with the four views off: nothing armed or applied, one line why");
     experiment.views4 = views4;
