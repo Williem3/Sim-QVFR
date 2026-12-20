@@ -128,6 +128,12 @@ void plan_once() {
     iso.cpus = cpu_topology();
     iso.plan = isolation_plan(iso.cpus);
     iso.ids.assign(iso.cpus.size(), 0);
+    if (running_on_wine()) {  // its CPU-set calls are stubs (wine.h): nothing to isolate with
+        iso.plan.valid = false;
+        iso.plan.why = "Wine or Proton: no CPU sets to isolate with";
+        logf("cpu isolation: off on this PC (%s); nothing changes", iso.plan.why);
+        return;
+    }
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
     std::vector<uint8_t> buffer(length);
@@ -150,10 +156,6 @@ void plan_once() {
     }
     for (ULONG id : iso.ids)
         iso.plan.valid &= id != 0;
-    if (running_on_wine()) {  // its CPU-set calls are stubs (wine.h): nothing to isolate with
-        iso.plan.valid = false;
-        iso.plan.why = "Wine or Proton: no CPU sets to isolate with";
-    }
     if (!iso.plan.valid)
         logf("cpu isolation: off on this PC (%s); nothing changes",
              iso.plan.why ? iso.plan.why : "its CPU sets are unknown");

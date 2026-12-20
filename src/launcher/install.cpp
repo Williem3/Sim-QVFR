@@ -48,6 +48,31 @@ std::map<std::wstring, std::string> read_hash_list(const fs::path& file) {
     return read_file(file.wstring(), text) ? parse_sha256_list(text) : std::map<std::wstring, std::string>{};
 }
 
+// The fallback's one line in logs\install.log beside the launcher (the launcher keeps no log of its own; the layer's
+// session logs are the game's).
+void log_install(const std::wstring& line) {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
+        return;
+    const fs::path logs = fs::path(exe).parent_path() / L"logs";
+    std::error_code ec;
+    fs::create_directories(logs, ec);
+    const HANDLE file =
+        CreateFileW((logs / L"install.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u  ", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+               now.wSecond);
+    const std::string text = narrow(stamp + line) + "\r\n";
+    DWORD written = 0;
+    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
 }  // namespace
 
 bool download_asset(const std::string& url, const std::wstring& fileText, unsigned long long size,
@@ -117,31 +142,6 @@ bool download_asset(const std::string& url, const std::wstring& fileText, unsign
     if (!ok && error.empty())
         error = tr(L"the download failed");
     return ok;
-}
-
-// The fallback's one line in logs\install.log beside the launcher (the launcher keeps no log of its own; the layer's
-// session logs are the game's).
-void log_install(const std::wstring& line) {
-    wchar_t exe[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
-        return;
-    const fs::path logs = fs::path(exe).parent_path() / L"logs";
-    std::error_code ec;
-    fs::create_directories(logs, ec);
-    const HANDLE file =
-        CreateFileW((logs / L"install.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return;
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    wchar_t stamp[32];
-    swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u  ", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
-               now.wSecond);
-    const std::string text = narrow(stamp + line) + "\r\n";
-    DWORD written = 0;
-    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-    CloseHandle(file);
 }
 
 // Windows' own tar.exe (System32) unpacks the zip; nothing is run from the download.

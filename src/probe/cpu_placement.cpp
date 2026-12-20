@@ -258,6 +258,8 @@ std::vector<uint64_t> idle_cycles(const std::vector<LogicalCpu>& cpus) {
 // under Game Mode.
 std::vector<int> parked_per_kind() {
     std::vector<int> parked(placement.kinds.labels.size(), 0);
+    if (running_on_wine())
+        return parked;  // CPU sets left alone under Wine (wine.h)
     ULONG length = 0;
     GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
     if (!length)

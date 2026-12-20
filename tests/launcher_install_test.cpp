@@ -1,5 +1,6 @@
 // Offline check of the launcher's update check (update_check.h) and install (install.h): versions compared, the
 // newest release, the hash lists, a staged release installed into a folder and put back on a failure.
+#include "lang.h"  // before the kit: its parameter names would hide the kit's globals
 #include "launcher_test_kit.h"
 #include "launcher/game_picker.h"
 #include "launcher/mod_catalog.h"
@@ -1144,6 +1145,10 @@ int SIM_QVFR_TEST_MAIN() {
         refused("\\evil.txt", "zip reader: a rooted (backslash) path refused");
         refused("ok.txt:stream", "zip reader: an alternate data stream (':') refused");
         refused("NUL.txt", "zip reader: a device name refused");
+        refused("NUL .txt", "zip reader: a device name with spaces before its extension refused");
+        refused("sub/COM1 .log", "zip reader: COM1 with a space before its extension refused");
+        refused("COM\u00B9.txt", "zip reader: COM with a superscript one refused");
+        refused("LPT\u00B3", "zip reader: LPT with a superscript three refused");
         refused(".. /evil.txt", "zip reader: a part Windows would trim to .. refused");
 
         std::wstring relative;
@@ -1152,24 +1157,42 @@ int SIM_QVFR_TEST_MAIN() {
                   !zip_entry_path(L"", relative),
               "zip reader: either separator, '.' dropped, absolute and empty refused");
 
+        // The fallback's lines in logs\install.log beside this program (install.cpp log_install).
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const std::wstring installLog = (fs::path(exe).parent_path() / L"logs" / L"install.log").wstring();
+        const auto fallback_lines = [&installLog] {
+            const std::string text = read_text(installLog);
+            size_t n = 0;
+            for (size_t at = text.find("install: tar.exe couldn't start"); at != std::string::npos;
+                 at = text.find("install: tar.exe couldn't start", at + 1))
+                ++n;
+            return n;
+        };
+
         // The fallback itself: a tar.exe that can't start (not there) unpacks with the built-in reader; logged.
         const fs::path fallback = zips / L"fallback";
+        size_t before = fallback_lines();
         error.clear();
         check(unpack_zip_using((zips / L"no-tar.exe").wstring(), good.wstring(), fallback.wstring(), error) &&
-                  read_text((fallback / L"sub" / L"deeper" / L"big.bin").wstring()) == big,
-              "zip reader: unpack_zip falls back to it when tar.exe can't start");
-        // Control: Windows' tar.exe still does the work where it is (the built-in reader isn't used).
+                  read_text((fallback / L"sub" / L"deeper" / L"big.bin").wstring()) == big &&
+                  fallback_lines() == before + 1,
+              "zip reader: unpack_zip falls back to it when tar.exe can't start, one install.log line");
+        // Windows' tar.exe still does the work where it is: no fallback line logged.
         const fs::path withTar = zips / L"with-tar";
         fs::create_directories(withTar);
+        before = fallback_lines();
         error.clear();
-        check(unpack_zip(good.wstring(), withTar.wstring(), error) && read_text((withTar / L"mod.json").wstring()) ==
-                                                                          "{\"id\": \"cool\"}",
-              "zip reader: Windows' tar.exe used first where it is");
-        // A tar that started and failed keeps its error (no fallback): a zip that isn't one.
+        check(unpack_zip(good.wstring(), withTar.wstring(), error) &&
+                  read_text((withTar / L"mod.json").wstring()) == "{\"id\": \"cool\"}" && fallback_lines() == before,
+              "zip reader: Windows' tar.exe used first where it is (no fallback line)");
+        // A tar that started and failed keeps its own error (no fallback): a zip that isn't one.
         const fs::path junk = zips / L"junk.zip";
         std::ofstream(junk, std::ios::binary) << "not a zip";
+        before = fallback_lines();
         error.clear();
-        check(!unpack_zip(junk.wstring(), withTar.wstring(), error) && !error.empty(),
+        check(!unpack_zip(junk.wstring(), withTar.wstring(), error) &&
+                  error == simqvfr::lang::tr(L"the zip couldn't be unpacked") && fallback_lines() == before,
               "zip reader: a tar that ran and failed keeps its error");
     }
 

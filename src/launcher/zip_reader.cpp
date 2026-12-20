@@ -54,12 +54,13 @@ std::wstring decode_name(const char* name, bool utf8) {
 
 bool device_name(const std::wstring& part) {
     std::wstring stem = part.substr(0, part.find(L'.'));
+    stem.erase(stem.find_last_not_of(L' ') + 1);  // Windows ignores spaces before the extension: "NUL .txt" is NUL
     for (wchar_t& c : stem)
         c = static_cast<wchar_t>(std::towupper(c));
     if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" || stem == L"CONIN$" || stem == L"CONOUT$")
         return true;
     return stem.size() == 4 && (stem.compare(0, 3, L"COM") == 0 || stem.compare(0, 3, L"LPT") == 0) &&
-           stem[3] >= L'0' && stem[3] <= L'9';
+           wcschr(L"0123456789\u00B9\u00B2\u00B3", stem[3]) != nullptr;  // COM\u00B9..\u00B3 are devices too
 }
 
 bool part_ok(const std::wstring& part) {
@@ -93,6 +94,7 @@ struct Archive {
 struct Output {
     HANDLE file;
     mz_uint64 left;  // the entry's own size: miniz never gives more, but a lie is stopped here too
+    DWORD writeError = 0;  // WriteFile's, when it failed
 };
 
 size_t write_out(void* opaque, mz_uint64, const void* buffer, size_t bytes) {
@@ -100,8 +102,11 @@ size_t write_out(void* opaque, mz_uint64, const void* buffer, size_t bytes) {
     if (bytes > out.left || bytes > MAXDWORD)
         return 0;
     DWORD written = 0;
-    if (!WriteFile(out.file, buffer, static_cast<DWORD>(bytes), &written, nullptr) || written != bytes)
+    if (!WriteFile(out.file, buffer, static_cast<DWORD>(bytes), &written, nullptr) || written != bytes) {
+        const DWORD code = GetLastError();
+        out.writeError = code ? code : ERROR_HANDLE_DISK_FULL;  // a short write without an error: the disk is full
         return 0;
+    }
     out.left -= bytes;
     return bytes;
 }
@@ -131,10 +136,9 @@ bool list_entries(mz_zip_archive& zip, std::vector<Entry>& entries, std::wstring
         Entry e{i, {}, stat.m_is_directory != MZ_FALSE, stat.m_uncomp_size};
         const std::wstring name = decode_name(stat.m_filename, (stat.m_bit_flag & kZipUtf8Flag) != 0);
         if (!zip_entry_path(name, e.relative)) {
-            error =
-                trf(L"the zip couldn't be unpacked: its entry \"{entry}\" would land outside its folder; it isn't safe "
-                    L"to install",
-                    {{L"entry", name}});
+            error = trf(L"the zip couldn't be unpacked: its entry \"{entry}\" has a name Windows can't safely use or "
+                        L"would land outside its folder; it isn't safe to install",
+                        {{L"entry", name}});
             return false;
         }
         total += e.bytes;
@@ -157,15 +161,21 @@ bool write_entry(mz_zip_archive& zip, const Entry& e, const fs::path& into, std:
         return true;  // a failed folder shows when a file in it can't be written
     const HANDLE file =
         CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    const auto unwritable = [&](DWORD code) {
         error = trf(L"the zip couldn't be unpacked: {file} couldn't be written (error {code})",
-                    {{L"file", target.wstring()}, {L"code", std::to_wstring(GetLastError())}});
+                    {{L"file", target.wstring()}, {L"code", std::to_wstring(code)}});
+    };
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        unwritable(code);
         return false;
     }
     Output out{file, e.bytes};
     const bool ok = mz_zip_reader_extract_to_callback(&zip, e.index, write_out, &out, 0) && out.left == 0;
     CloseHandle(file);
-    if (!ok)
+    if (!ok && out.writeError)
+        unwritable(out.writeError);
+    else if (!ok)
         error = unreadable();
     return ok;
 }
