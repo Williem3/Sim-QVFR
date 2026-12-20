@@ -1,4 +1,5 @@
 // The Diagnostics card: the last session's verdict, compared with the ones before it, and its helpers.
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -188,6 +189,23 @@ bool report_edit_fits() {
     return r.w > 0 && r.y >= app.panelBody.y && r.bottom() <= app.panelBody.bottom();
 }
 
+namespace {
+
+// A recent session's row label: "14 Dec, 16:21, stint 2, 9 min (last)", commas within the one fact.
+std::wstring session_when(const SessionRecord& r, bool last) {
+    std::wstring when = short_time(r.time);
+    if (r.stint > 1)
+        when += L", " + trf(L"stint {number}", {{L"number", std::to_wstring(r.stint)}});
+    if (r.seconds >= 0) {
+        const bool minutes = r.seconds >= 60;
+        const std::wstring count = std::to_wstring(static_cast<int>(std::lround(minutes ? r.seconds / 60 : r.seconds)));
+        when += L", " + trf(minutes ? I18N(L"{count} min") : I18N(L"{count} s"), {{L"count", count}});
+    }
+    return last ? trf(L"{when} (last)", {{L"when", when}}) : when;
+}
+
+}  // namespace
+
 // The Diagnostics card: the verdict first (frame rate against the headset's, slow frames against the frame's budget, what
 // limits the frame), then the sessions before it, the details behind a More, and the capture switches.
 Card diagnostics_card() {
@@ -202,10 +220,10 @@ Card diagnostics_card() {
             b.note(tr(L"No session measured yet. Launch the game from here: this fills in while it runs, and keeps the "
                       L"last session’s numbers after it closes."));
         } else {
-            std::wstring head = short_time(s.time) + L" · " + s.mode;
-            if (s.refreshHz > 0)
-                head += formatted(L" · %.0f Hz", s.refreshHz);
-            b.note(head);
+            b.note(s.refreshHz > 0 ? trf(L"{time}, {mode} at {hz} Hz", {{L"time", short_time(s.time)},
+                                                                        {L"mode", s.mode},
+                                                                        {L"hz", formatted(L"%.0f", s.refreshHz)}})
+                                   : short_time(s.time) + L", " + s.mode);
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),
                   s.refreshHz > 0
@@ -313,14 +331,8 @@ Card diagnostics_card() {
                         desc = changes_text(changes, 4, true) + L".";
                     std::wstring value = formatted(L"%.1f fps", r.fps);
                     if (r.frameP90 > 0)
-                        value += formatted(L" · %.2f ms", r.frameP90);
-                    const std::wstring stint = stint_text(r, true);
-                    std::wstring when = short_time(r.time);
-                    if (!stint.empty())
-                        when += L" · " + stint;
-                    if (static_cast<int>(i) == now)
-                        when += L" · " + std::wstring(tr(L"last"));
-                    b.row(when, desc, value);
+                        value += formatted(L", %.2f ms", r.frameP90);
+                    b.row(session_when(r, static_cast<int>(i) == now), desc, value);
                 }
             }
         }

@@ -344,20 +344,29 @@ void Body::trailing(const std::wstring& label, const std::wstring& desc, float t
 
 void Body::row(const std::wstring& label, const std::wstring& desc, const std::wstring& value) {
     const float vw = value.empty() ? 0 : std::ceil(app.canvas.measure(value, t::kValue)) + 2;
-    if (vw > w_ * 0.45f) {  // a long value (a comparison): on its own line under the label, the line under it after
+    // A long value (a comparison) wraps, right-aligned, in at most 48% of the row: the label and its line keep the rest.
+    if (const float vmax = std::floor(w_ * 0.48f); vw > vmax) {
         gap();
         const float y = y_ + h_;
-        const float vh = app.canvas.measure_height(value, t::kValue, w_);
-        const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, w_);
-        const float h = kLineH + 2 + vh + (dh > 0 ? 2 + dh : 0);
+        const float textW = std::max(60.0f, w_ - vmax - 12);
+        const float vh = app.canvas.measure_height(value, t::kValue, vmax);
+        const float dh = desc.empty() ? 0 : app.canvas.measure_height(desc, t::kCallout, textW);
+        const LabelBlock block = label_block(label, textW);
+        const std::vector<std::wstring>& lines = block.lines;
+        const float lh = kLineH * static_cast<float>(lines.size());
+        const float h = std::max(lh + (dh > 0 ? 2 + dh : 0), vh);
         if (draw_) {
             reader_text({x_, y, w_, h}, label + L": " + value + (desc.empty() ? L"" : L". " + desc));
-            app.canvas.text(label, t::kBody, {x_, y, w_, kLineH}, col(app.c->label));
-            help_icon(label, x_ + std::ceil(app.canvas.measure(label, t::kBody)) + 6, y);
-            app.canvas.text(value, t::kValue, {x_, y + kLineH + 2, w_, vh + 2}, col(app.c->label), Align::Leading, false, true);
+            for (size_t i = 0; i < lines.size(); ++i)
+                app.canvas.text(lines[i], block.style, {x_, y + kLineH * i, textW, kLineH},
+                                col(mutedLabel_ ? app.c->label_secondary : app.c->label));
+            help_icon(label, x_ + std::min(textW - 14, std::ceil(app.canvas.measure(lines.back(), block.style)) + 6),
+                      y + lh - kLineH);
             if (dh > 0)
-                app.canvas.text(desc, t::kCallout, {x_, y + kLineH + 4 + vh, w_, dh + 2}, col(app.c->label_secondary),
+                app.canvas.text(desc, t::kCallout, {x_, y + lh + 2, textW, dh + 2}, col(app.c->label_secondary),
                                 Align::Leading, false, true);
+            app.canvas.text(value, t::kValue, {x_ + w_ - vmax, y, vmax, vh + 2}, col(app.c->label), Align::Trailing,
+                            false, true);
             record(label, {x_, y, w_, h});
         }
         h_ += h;
