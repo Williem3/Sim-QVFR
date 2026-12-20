@@ -507,7 +507,7 @@ std::vector<PillSpec> row_pills(size_t i) {
     if (m.experimental)  // a caution in words, no fill: the fill is kept for what patches the game
         p.push_back({1, tr(L"Experimental"), nullptr, true});
     if (m.developer) {
-        p.push_back({1, tr(L"Developer folder · offline only"), nullptr, false});
+        p.push_back({1, tr(L"Developer folder, offline only"), nullptr, false});
         return p;
     }
     if (update_available(i))
@@ -515,7 +515,7 @@ std::vector<PillSpec> row_pills(size_t i) {
     switch (st.offline.trust) {
     case ModTrust::Official: p.push_back({4, tr(L"Official"), kIconCheck, true}); break;
     case ModTrust::FirstPartyUnsignedBuild:
-        p.push_back({3, channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly ? tr(L"Nightly · unsigned") : tr(L"Unsigned build"),
+        p.push_back({3, channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly ? tr(L"Nightly, unsigned") : tr(L"Unsigned build"),
                      nullptr, false});
         break;
     case ModTrust::Community:
@@ -524,7 +524,7 @@ std::vector<PillSpec> row_pills(size_t i) {
             p.push_back({1, tr(L"Unsigned, offline only"), nullptr, true});
         else
             p.push_back(st.approval.online ? PillSpec{1, tr(L"Online allowed"), nullptr, false}
-                                           : PillSpec{3, tr(L"Signed · offline"), nullptr, false});
+                                           : PillSpec{3, tr(L"Signed, offline"), nullptr, false});
         break;
     case ModTrust::Refused:
         if (st.approvable)
@@ -772,7 +772,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                                                     : tr(L"Not approved");
                                 const std::wstring sub =
                                     approved ? tr(L"If the file changes, it stops loading until you approve it again.")
-                                    : changed ? trf(L"Approved {old}… · now {now}…", {{L"old", short_hash(st.approval.sha256)},
+                                    : changed ? trf(L"Approved {old}…, now {now}…", {{L"old", short_hash(st.approval.sha256)},
                                                                                      {L"now", short_hash(st.facts.sha256)}})
                                               : tr(L"It won’t run until you approve it.");
                                 const t::TypeStyle& subStyle = changed ? t::kMono : t::kCallout;
@@ -895,7 +895,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
         if (!m.sdk.empty())
             built = trf(L"SDK {version}", {{L"version", m.sdk}});
         if (m.abi > 0)
-            built += (built.empty() ? L"" : L" · ") + trf(L"ABI {abi}", {{L"abi", std::to_wstring(m.abi)}});
+            built += (built.empty() ? L"" : L", ") + trf(L"ABI {abi}", {{L"abi", std::to_wstring(m.abi)}});
         if (!built.empty())
             rows.push_back({tr(L"Built with"), [built](float vx, float vy, float vw, bool d) {
                                 if (d)
@@ -1010,7 +1010,7 @@ void mod_details_overlay() {
     reader_text({card.x + pad + 48, card.y + 17, inner - 90, 20}, name, 1);
     std::wstring sub = trf(L"by {author}", {{L"author", m.author.empty() ? std::wstring(tr(L"an unknown author")) : m.author}});
     if (!m.version.empty())
-        sub += L" · " + trf(L"v{version}", {{L"version", m.version}});
+        sub += L", " + trf(L"v{version}", {{L"version", m.version}});
     cv.text(fit(sub, t::kSubheadline, inner - 90), t::kSubheadline, {card.x + pad + 48, card.y + 39, inner - 90, 17},
             col(app.c->label_secondary));
     const Rect close{card.right() - pad - 24, card.y + 18, 24, 24};

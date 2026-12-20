@@ -119,9 +119,9 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     // Two crashes in a row with this community mod: one launch without it is offered (safe_mode.h).
     const bool offerSafe = seen.thirdPartyLoaded() && seen.crashStreak >= kSafeModeCrashes;
     const std::wstring safe =
-        offerSafe ? L" · " + trf(L"Launch once without {mod}?", {{L"mod", loadedName}}) : std::wstring();
-    const std::wstring openxr = seen.loaderError.empty() ? L"" : L" · OpenXR: " + seen.loaderError;
-    const std::wstring report = L" · " + std::wstring(tr(L"Report an issue"));
+        offerSafe ? L". " + trf(L"Launch once without {mod}?", {{L"mod", loadedName}}) : std::wstring();
+    const std::wstring openxr = seen.loaderError.empty() ? L"" : L". OpenXR: " + seen.loaderError;
+    const std::wstring report = L". " + std::wstring(tr(L"Report an issue"));
     if (!seen.exited) {
         if (seen.layerLoaded)
             return {LaunchState::Running, 0, trf(L"{game} is running with Sim-QVFR", {{L"game", name}}),
@@ -172,12 +172,12 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
         const std::wstring closed = trf(L"{game} closed after {time}", {{L"game", name}, {L"time", ran}});
         if (seen.blame.owner == CrashOwner::TheirMod)
             return {LaunchState::Closed, 1,
-                    closed + L" · " +
+                    closed + L", " +
                         trf(L"the mod {mod} by {author} faulted and was turned off",
                             {{L"mod", modName}, {L"author", author}}),
                     LaunchLink::Mod, tr(L"Mod problem"), true};
         return {LaunchState::Closed, 1,
-                closed + L" · " +
+                closed + L". " +
                     trf(L"Sim-QVFR stopped a fault in {mod} and turned it off",
                         {{L"mod", modName.empty() ? widen(seen.modLog.guard.modId) : modName}}) +
                     report,
@@ -185,7 +185,7 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     }
     return {LaunchState::Closed, 0,
             trf(L"{game} closed after {time}", {{L"game", name}, {L"time", ran}}) +
-                (seen.fps > 0 ? L" · " + fps_text(seen.fps) : L""),
+                (seen.fps > 0 ? L", " + fps_text(seen.fps) : L""),
             LaunchLink::Diagnostics};
 }
 

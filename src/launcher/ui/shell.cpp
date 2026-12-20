@@ -249,7 +249,7 @@ StatusNow status_now() {
     }
     const auto checks_text = [&](const Check& first) {
         return first.title +
-               (bad + warn > 1 ? L" · " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
+               (bad + warn > 1 ? L", " + trn(static_cast<long long>(bad + warn - 1), L"{count} more",
                                                   L"{count} more", {{L"count", std::to_wstring(bad + warn - 1)}})
                                : L"");
     };
@@ -260,7 +260,7 @@ StatusNow status_now() {
     if (!app.iniFound)
         return {2, tr(L"No settings file"), tr(L"sim-qvfr.ini not found next to the launcher.")};
     if (app.undoRestore)
-        return {3, tr(L"Defaults restored · Undo"),
+        return {3, tr(L"Defaults restored. Undo"),
                 trf(L"Defaults restored for {game}. Click or press Ctrl+Z to undo.", {{L"game", short_name()}}),
                 kUndoBadge};
     if (launchFirst)
@@ -277,7 +277,7 @@ StatusNow status_now() {
     if (const Check* w = first_with(app.checks, CheckTone::Warn))
         return {1, trf(L"{count} to check", {{L"count", std::to_wstring(warn)}}), checks_text(*w), kChecksBadge};
     if (app.live == Live::NextLaunch)
-        return {1, tr(L"Partly live"), tr(L"Applied live up to the launch resolution · the rest at the next launch")};
+        return {1, tr(L"Partly live"), tr(L"Applied live up to the launch resolution, the rest at the next launch")};
     if (app.live == Live::Applied)
         return {0, tr(L"Applied live"), tr(L"Applied to the running game")};
     if (watching)
@@ -286,7 +286,7 @@ StatusNow status_now() {
         return {3, app.installing ? tr(L"Installing…") : tr(L"Update available"),
                 app.installing ? trf(L"Installing Sim-QVFR {version}…", {{L"version", app.release.tag}})
                                : trf(L"Sim-QVFR {version} is available", {{L"version", app.release.tag}}) +
-                                     (installable() ? L" · " + std::wstring(tr(L"Install")) : L""),
+                                     (installable() ? L". " + std::wstring(tr(L"Install")) : L""),
                 kUpdateBadge};
     return {0, tr(L"Ready"), tr(L"Ready to launch")};
 }

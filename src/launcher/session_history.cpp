@@ -120,7 +120,7 @@ std::wstring stint_text(const SessionRecord& r, bool shown) {
     if (r.stint <= 1)
         return length;
     const std::wstring stint = lang::trf(L"Stint {number}", {{L"number", std::to_wstring(r.stint)}});
-    return length.empty() ? stint : stint + L" · " + length;
+    return length.empty() ? stint : stint + L", " + length;
 }
 
 SessionRecord session_record(const SessionInfo& s, const std::wstring& game, const Settings& settings) {

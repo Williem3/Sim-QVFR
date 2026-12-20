@@ -239,7 +239,7 @@ Card layers_card() {
                     // Cheeky's layer, left from an install of Cheeky Foveated DLSS: say what it is.
                     if (l.name == kCheekyLayer && l.lock.empty())
                         desc = std::wstring(tr(L"Cheeky’s VR add-on: Sim-QVFR no longer uses it")) +
-                               (desc.empty() ? L"" : L" · " + desc);
+                               (desc.empty() ? L"" : L". " + desc);
                     const bool on = l.on, locked = !l.lock.empty();
                     const std::wstring name = friendly_layer(l.name);
                     b.trailing(name, desc, kLayerControlsW, 32,
@@ -263,7 +263,7 @@ Card layers_card() {
                         // Its manifest's path is its switch's tip, not its line (no developer paths in the text).
                         std::wstring desc = l.lock.empty() ? std::wstring() : widen(l.lock);
                         if (l.name.empty())
-                            desc += (desc.empty() ? L"" : L" · ") + std::wstring(tr(L"Its manifest can’t be read"));
+                            desc += (desc.empty() ? L"" : L". ") + std::wstring(tr(L"Its manifest can’t be read"));
                         const bool on = l.on;
                         const std::wstring name = friendly_layer(l.name, l.manifest), manifest = l.manifest;
                         b.trailing(name, desc, kLayerControlsW, 32,

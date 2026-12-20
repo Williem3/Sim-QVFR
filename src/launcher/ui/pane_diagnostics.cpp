@@ -189,23 +189,6 @@ bool report_edit_fits() {
     return r.w > 0 && r.y >= app.panelBody.y && r.bottom() <= app.panelBody.bottom();
 }
 
-namespace {
-
-// A recent session's row label: "14 Dec, 16:21, stint 2, 9 min (last)", commas within the one fact.
-std::wstring session_when(const SessionRecord& r, bool last) {
-    std::wstring when = short_time(r.time);
-    if (r.stint > 1)
-        when += L", " + trf(L"stint {number}", {{L"number", std::to_wstring(r.stint)}});
-    if (r.seconds >= 0) {
-        const bool minutes = r.seconds >= 60;
-        const std::wstring count = std::to_wstring(static_cast<int>(std::lround(minutes ? r.seconds / 60 : r.seconds)));
-        when += L", " + trf(minutes ? I18N(L"{count} min") : I18N(L"{count} s"), {{L"count", count}});
-    }
-    return last ? trf(L"{when} (last)", {{L"when", when}}) : when;
-}
-
-}  // namespace
-
 // The Diagnostics card: the verdict first (frame rate against the headset's, slow frames against the frame's budget, what
 // limits the frame), then the sessions before it, the details behind a More, and the capture switches.
 Card diagnostics_card() {
@@ -223,7 +206,7 @@ Card diagnostics_card() {
             b.note(s.refreshHz > 0 ? trf(L"{time}, {mode} at {hz} Hz", {{L"time", short_time(s.time)},
                                                                         {L"mode", s.mode},
                                                                         {L"hz", formatted(L"%.0f", s.refreshHz)}})
-                                   : short_time(s.time) + L", " + s.mode);
+                                   : trf(L"{time}, {mode}", {{L"time", short_time(s.time)}, {L"mode", s.mode}}));
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),
                   s.refreshHz > 0
@@ -245,7 +228,7 @@ Card diagnostics_card() {
                     std::wstring desc = short_time(p.time);
                     if (!r.baseline) {
                         const std::vector<std::wstring> changes = setting_changes(p.settings, r.settings, true);
-                        desc += L" · ";
+                        desc += L", ";
                         desc += changes.empty() ? std::wstring(tr(L"same settings"))
                                                 : trf(L"after {changes}", {{L"changes", changes_text(changes, 3, true)}});
                     }
@@ -254,7 +237,7 @@ Card diagnostics_card() {
                 if (const int other = other_kind_session(app.sessions, now); other >= 0) {
                     const SessionRecord& o = app.sessions[other];
                     b.row(r.baseline ? tr(L"With QVFR") : tr(L"Without QVFR"),
-                          r.baseline ? short_time(o.time) : short_time(o.time) + L" · " + tr(L"the game’s own two views"),
+                          r.baseline ? short_time(o.time) : short_time(o.time) + L", " + tr(L"the game’s own two views"),
                           difference_text(r, o, true));
                 }
             }
@@ -267,7 +250,7 @@ Card diagnostics_card() {
                        const std::wstring none = L"—";
                        const double ms = si.refreshHz > 0 ? 1000 / si.refreshHz : 0;
                        m.row(tr(L"Frame time"), tr(L"Median and 90th percentile."),
-                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L" · %.2f ms", si.frameP90) : none);
+                             si.frameP50 > 0 ? formatted(L"%.2f ms", si.frameP50) + formatted(L", %.2f ms", si.frameP90) : none);
                        m.row(tr(L"Late frames"), tr(L"Frames that missed the headset’s refresh."),
                              si.latePercent >= 0 ? formatted(L"%.1f%%", si.latePercent) : none);
                        m.row(tr(L"CPU frame time"),
@@ -276,7 +259,7 @@ Card diagnostics_card() {
                                     : L"",
                              si.cpuMs >= 0 ? formatted(L"%.2f ms", si.cpuMs) : none);
                        m.row(tr(L"GPU frame time"), tr(L"The whole GPU per game frame."),
-                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L" · " +
+                             si.gpuMs >= 0 ? formatted(L"%.2f ms", si.gpuMs) + L", " +
                                                  trf(L"{percent}% busy", {{L"percent", formatted(L"%.0f", si.gpuBusy)}})
                                            : none);
                        m.row(tr(L"CPU in use"), tr(L"All of the game’s threads together."),

@@ -310,7 +310,9 @@ float readouts_card(float x, float y, float w, bool draw) {
         std::snprintf(budget, sizeof(budget), "%.1f GB", vram.budgetMb / 1024);
     const bool vramKnown = known && vram.mb > 0;
     const std::wstring ofBudget = vramKnown && budget[0] ? trf(L"of {total}", {{L"total", widen(budget)}}) : L"";
-    h += readout(x, y + h, w, tr(L"VRAM, estimated"), vramKnown ? widen(gb) : dash, draw, ofBudget) + 6;
+    // No measurement yet: said in words, not a dash that reads as a broken value.
+    const std::wstring vramText = vramKnown ? widen(gb) : std::wstring(tr(L"Not measured yet"));
+    h += readout(x, y + h, w, tr(L"VRAM, estimated"), vramText, draw, ofBudget) + 6;
     const double share = vram.budgetMb > 0 ? vram.mb / vram.budgetMb : 0;
     h += meter(x, y + h, w, vramKnown ? share : 0,
                share > 0.9 ? app.c->danger : share > 0.75 ? app.c->warning : app.c->accent_fill, draw, vramKnown);

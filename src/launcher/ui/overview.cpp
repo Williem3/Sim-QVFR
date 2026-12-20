@@ -176,12 +176,12 @@ void profile_segments(const Rect& r) {
     }
 }
 
-// What the picture is, in a line: "Eye tracked · Outer 20% · Focus 150%".
+// What the picture is, in words (read for the cells): "Eye tracked. Periphery 40%, focus density 100%."
 std::wstring picture_summary() {
-    std::wstring s = app.s.eyeTracking ? tr(L"Eye tracked") : tr(L"Fixed");
-    s += L" · " + trf(L"Periphery {percent}", {{L"percent", percent_of(app.s.outer)}});
-    s += L" · " + trf(L"Focus density {percent}", {{L"percent", percent_of(app.s.inner)}});
-    return s;
+    return std::wstring(app.s.eyeTracking ? tr(L"Eye tracked") : tr(L"Fixed")) + L". " +
+           trf(L"Periphery {periphery}, focus density {density}",
+               {{L"periphery", percent_of(app.s.outer)}, {L"density", percent_of(app.s.inner)}}) +
+           L".";
 }
 
 // What the picture is, drawn as three label-over-value cells (Foveation, Periphery, Focus density) across r's width; a
@@ -376,10 +376,7 @@ float game_panel(float x, float y, float w, bool draw) {
     if (draw) {
         cv.text(tr(L"Last session"), t::kFootnote, {x + kPad, by + 1, inner, t::kFootnote.lineHeight}, col(app.c->label_muted));  // as Profile
         // When, and how long it covers: the stint since the last settings change, the headset menu's moments left out.
-        const std::wstring when = sessions.empty() ? L""
-                                  : stint_text(*sessions.front(), true).empty()
-                                      ? short_time(sessions.front()->time)
-                                      : stint_text(*sessions.front(), true) + L" · " + short_time(sessions.front()->time);
+        const std::wstring when = sessions.empty() ? L"" : session_when(*sessions.front(), false);
         reader_text({x + kPad, by, inner, 18},
                     sessions.empty() ? std::wstring(tr(L"Last session"))
                                      : trf(L"Last session, {when}", {{L"when", when}}),
@@ -411,7 +408,7 @@ float game_panel(float x, float y, float w, bool draw) {
         };
         const Figure figures[3] = {
             {fixed(L"%.1f", last.fps),
-             target > 0 ? trf(L"fps · target {fps}", {{L"fps", fixed(L"%.0f", target)}}) : L"fps", app.c->label},
+             target > 0 ? trf(L"fps, target {fps}", {{L"fps", fixed(L"%.0f", target)}}) : L"fps", app.c->label},
             {last.frameP90 > 0 ? fixed(L"%.1f", last.frameP90) : L"—", tr(L"ms, slow frames"), app.c->label},
             {saving ? percent_of(static_cast<int>(std::lround(ro.saved * 100))) : L"—",
              last.baseline ? tr(L"pixels saved (QVFR was off)") : tr(L"pixels saved"), app.c->blue_text},
@@ -814,6 +811,20 @@ std::wstring short_time(const std::wstring& time) {
                {{L"day", std::to_wstring(d)}, {L"month", tr(kMonths[mo - 1])}, {L"time", clock}});
 }
 
+
+
+// A session's time, stint and length as one fact: "14 Dec, 16:21, stint 2, 9 min (last)", commas within the one fact.
+std::wstring session_when(const SessionRecord& r, bool last) {
+    std::wstring when = short_time(r.time);
+    if (r.stint > 1)
+        when += L", " + trf(L"stint {number}", {{L"number", std::to_wstring(r.stint)}});
+    if (r.seconds >= 0) {
+        const bool minutes = r.seconds >= 60;
+        const std::wstring count = std::to_wstring(static_cast<int>(std::lround(minutes ? r.seconds / 60 : r.seconds)));
+        when += L", " + trf(minutes ? I18N(L"{count} min") : I18N(L"{count} s"), {{L"count", count}});
+    }
+    return last ? trf(L"{when} (last)", {{L"when", when}}) : when;
+}
 
 
 // The profile segments' items (the presets of this foveated mode, then Custom) and the one chosen: a preset in use and

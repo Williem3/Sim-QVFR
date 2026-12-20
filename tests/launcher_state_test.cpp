@@ -129,19 +129,19 @@ void crash_blame_checks() {
           "launch status: a crash in a community mod sends the player to its author");
     s.crashStreak = 2;
     o = launch_outcome(s, game);
-    check(o.link == LaunchLink::Mod && o.text == L"Test Game crashed in the mod Hello by Ann · Launch once without Hello?",
+    check(o.link == LaunchLink::Mod && o.text == L"Test Game crashed in the mod Hello by Ann. Launch once without Hello?",
           "launch status: the second crash in a row offers a launch without the mod");
     s.crashStreak = 1;
     s.blame = blame_fault(CrashFault{CrashFault::From::Dump, L"E:\\pkg\\layer\\sim-qvfr.dll", 0xC0000005, 0x10}, mods);
     o = launch_outcome(s, game);
-    check(o.link == LaunchLink::Report && o.text == L"Test Game crashed in Sim-QVFR (sim-qvfr.dll) after 2 min · Report an issue",
+    check(o.link == LaunchLink::Report && o.text == L"Test Game crashed in Sim-QVFR (sim-qvfr.dll) after 2 min. Report an issue",
           "launch status: a crash in the core stays ours");
     s.exitCode = 0;
     s.modLog = l;
     s.blame = blame_fault(l.guard, mods);
     o = launch_outcome(s, game);
     check(o.state == LaunchState::Closed && o.tone == 1 && o.link == LaunchLink::Mod &&
-              o.text == L"Test Game closed after 2 min · the mod Hello by Ann faulted and was turned off" &&
+              o.text == L"Test Game closed after 2 min, the mod Hello by Ann faulted and was turned off" &&
               o.word == L"Mod problem" && o.details,
           "launch status: a fault the guard stopped, the game ran on");
     s.modLog = ours;
@@ -202,7 +202,7 @@ void launch_status_checks() {
     s.loaderError = L"xrCreateInstance failed";
     o = launch_outcome(s, ace);
     check(o.state == LaunchState::NoLayer && o.tone == 2 && o.link == LaunchLink::Report &&
-              o.text == L"Assetto Corsa EVO started without Sim-QVFR · OpenXR: xrCreateInstance failed",
+              o.text == L"Assetto Corsa EVO started without Sim-QVFR. OpenXR: xrCreateInstance failed",
           "launch status: the OpenXR loader's error and no layer: started without Sim-QVFR, with the loader's reason");
     s = {};
     s.seconds = kLayerLoadSeconds - 1;
@@ -221,32 +221,32 @@ void launch_status_checks() {
               o.link == LaunchLink::Diagnostics,
           "launch status: closed, how long it ran");
     s.fps = 88.24;
-    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO closed after 23 min · 88.2 fps",
+    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO closed after 23 min, 88.2 fps",
           "launch status: closed, with this launch's frame rate");
     s.exitCode = 0xC0000005;
     o = launch_outcome(s, ace);
     check(o.state == LaunchState::Crashed && o.tone == 2 && o.link == LaunchLink::Report &&
-              o.text == L"Assetto Corsa EVO crashed after 23 min · Report an issue",
+              o.text == L"Assetto Corsa EVO crashed after 23 min. Report an issue",
           "launch status: an access violation is a crash");
     s.exitCode = 0xC000013A;
     check(launch_outcome(s, ace).state == LaunchState::Closed, "launch status: a closed console isn't a crash");
     s.exitCode = 0;
     s.hang = true;
-    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO stopped responding after 23 min · Report an issue",
+    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO stopped responding after 23 min. Report an issue",
           "launch status: a hang dump: stopped responding");
     s.hang = false;
     s.layerLoaded = false;
     s.crashReport = true;
     o = launch_outcome(s, ace);
-    check(o.state == LaunchState::Crashed && o.text == L"Assetto Corsa EVO crashed while starting · Report an issue",
+    check(o.state == LaunchState::Crashed && o.text == L"Assetto Corsa EVO crashed while starting. Report an issue",
           "launch status: the game's crash report before Sim-QVFR loaded: crashed while starting");
     s.crashReport = false;
     o = launch_outcome(s, ace);
     check(o.state == LaunchState::ClosedNoLayer && o.tone == 1 && o.link == LaunchLink::Report &&
-              o.text == L"Assetto Corsa EVO closed without loading Sim-QVFR · Report an issue",
+              o.text == L"Assetto Corsa EVO closed without loading Sim-QVFR. Report an issue",
           "launch status: closed without Sim-QVFR ever loading");
     s.loaderError = L"failed to find layer";
-    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO closed without loading Sim-QVFR · OpenXR: failed to find layer",
+    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO closed without loading Sim-QVFR. OpenXR: failed to find layer",
           "launch status: closed without it, with the loader's reason");
 
     check(duration_text(45) == L"45 s" && duration_text(23 * 60 + 5) == L"23 min" && duration_text(65 * 60) == L"1 h 05 min" &&

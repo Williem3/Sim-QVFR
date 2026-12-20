@@ -165,7 +165,7 @@ void row_badges(const App::GameRow& row, float x, float y, float w) {
         return;
     }
     float bx = x;
-    const std::wstring size = trf(L"v{version} · {size}", {{L"version", e.version}, {L"size", download_size(e.size)}});
+    const std::wstring size = trf(L"v{version}, {size}", {{L"version", e.version}, {L"size", download_size(e.size)}});
     cv.text(size, t::kCallout, {bx, y, w, 20}, col(app.c->label_secondary));
     bx += std::ceil(cv.measure(size, t::kCallout)) + 10;
     if (e.found)
@@ -558,7 +558,7 @@ void more_games_group(Body& b) {
             else if (!e.needsNewer.empty())
                 desc = e.needsNewer;
             else
-                desc += L" · " + download_size(e.size);
+                desc += L", " + download_size(e.size);
             std::wstring backupFolder, backupVersion;
             const bool backup = find_mod_backup(launcher_mods_folder(), e.id, backupFolder, backupVersion);
             const std::wstring install = row.state == 4 ? tr(L"Retry") : tr(L"Install");

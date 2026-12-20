@@ -851,6 +851,8 @@ std::wstring friendly_layer(const std::string& name, const std::wstring& manifes
 std::wstring limited_text(const std::wstring& reason);
 // overview.cpp: a session's time ("2026-11-12 14:35") as the launcher shows it ("12 Nov, 14:35").
 std::wstring short_time(const std::wstring& time);
+// overview.cpp: a session's time, stint and length ("14 Dec, 16:21, stint 2, 9 min"; `last`: "… (last)").
+std::wstring session_when(const SessionRecord& r, bool last);
 void edit_launcher_layers(const std::function<void(LauncherLayers&)>& change);
 void toggle_layer(int i);
 void move_layer(int i, int step);
