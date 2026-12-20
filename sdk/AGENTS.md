@@ -897,10 +897,16 @@ pass and switches them in. What each side does:
   objects' packed together, never a velocity texture of the objects alone), `depth`, `reactive` (the upscaler's "bias
   current colour" mask, or null) with `reactiveBits` (how frame generation reads its bits), and `inputBase[3][2]`, each
   input's eye region base as the upscaler's subrect (`[0]` depth, `[1]` motion, `[2]` reactive; a struct cut before
-  it: x = eye x the eye's width in a texture holding both eyes, else 0). What the core does: right after that call, on
-  the game's list, it copies each input's eye region out of slice 0 into a ring of 3 textures of its own per view
-  (resting in `NON_PIXEL_SHADER_RESOURCE`), from the state that list's own barriers left it in, never another (not
-  exact: nothing copied, that frame not fresh); a depth-stencil depth is copied whole into a stage first. The reactive
+  it: x = eye x the eye's width in a texture holding both eyes, else 0), and `inputSize[2]`, the region's width and
+  height (the upscaler's render subrect, below the eye's size in an upscaling mode; 0 or a struct cut before it: the
+  eye's). What the core does: right after that call, on the game's list, it copies each input's eye region out of
+  slice 0 into a ring of 3 textures of its own per view (resting in `NON_PIXEL_SHADER_RESOURCE`), from the state that
+  list's own barriers left it in, never another (not exact: nothing copied, that frame not fresh); a depth-stencil
+  depth (D32 or D16) is copied whole into a stage first. The rings are optional memory: the core's memory guard
+  refuses them past its share and lets them go when it sheds (`framegen: the memory guard sheds: frame generation's
+  rings let go ...`, `... restored ...`); frame generation then repeats the real frame. No eye copied within 90
+  frames: no focus view is copied either (`framegen: focus view E's copy skipped: eye N not copied within 90 frames
+  ...`). The reactive
   mask is copied there and then (a game may clear its flags at the frame's end). The focus views' (views 2-3): focus_aa's
   own vectors (RG16F, focus pixels, towards the frame before with the box's move in: they end in the previous box) and
   depth, copied in its deferred list right after it ran; a frame whose focus history was reset (a box jump, a size

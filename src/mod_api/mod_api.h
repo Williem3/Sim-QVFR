@@ -615,6 +615,9 @@ typedef struct SqvfrFocusAaInputs {
     void* reactive;
     int32_t reactiveBits;
     uint32_t inputBase[3][2];
+    /* Appended to ABI 1 (2026-12-20), with the fields above: the inputs' region size, width then height (the
+     * upscaler's render subrect: smaller than the eye in an upscaling mode). 0, and a mod built before it: the eye's. */
+    uint32_t inputSize[2];
 } SqvfrFocusAaInputs;
 enum {
     SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */

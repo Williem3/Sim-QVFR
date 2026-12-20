@@ -70,6 +70,7 @@ struct Fg12 {
 // multi-view service passes it through untouched (no root signature appended, no heap tail, no room, no submission
 // hook's work), as for the compositor. Held from a slot's begin to its end, and around every other call into it.
 using OwnScope = mv12::OwnScope;
+std::atomic<uint64_t> ownSites[kFg12OwnSites] = {};  // Fg12Own's scopes by site, since the stats line
 
 // A typeless or depth format as its shader resource view reads it.
 DXGI_FORMAT srv_format(DXGI_FORMAT f) {
@@ -322,6 +323,19 @@ void framegen_d3d12_release(XrSwapchain chain) {
     fg12.releasedThisSlot = fg12.slotOpen;
 }
 
+Fg12Own::Fg12Own(Fg12OwnSite site) {
+    if (!framegen_d3d12_active())
+        return;
+    mv12::own_begin();
+    on_ = true;
+    ownSites[site].fetch_add(1, std::memory_order_relaxed);
+}
+
+Fg12Own::~Fg12Own() {
+    if (on_)
+        mv12::own_end();
+}
+
 int framegen_d3d12_out_index(ID3D11Texture2D* image) {
     for (const Wrapped& w : fg12.wraps)
         if (w.output && w.texture.Get() == image)
@@ -507,6 +521,11 @@ void framegen_d3d12_log_stats() {
          static_cast<unsigned long long>(skippedViews), skipped.empty() ? "" : ": ", skipped.c_str(),
          static_cast<unsigned long long>(fg12.flushesSkipped),
          static_cast<unsigned long long>(fg12.ranSlots - std::min(fg12.ranSlots, fg12.flushesSkipped)));
+    logf("framegen: D3D12: outside slots, inside the multi-view service's own scope: %llu frame GPU marks, %llu cost "
+         "timer starts, %llu dumps",
+         static_cast<unsigned long long>(ownSites[kFg12OwnGpuMark].exchange(0)),
+         static_cast<unsigned long long>(ownSites[kFg12OwnCost].exchange(0)),
+         static_cast<unsigned long long>(ownSites[kFg12OwnDump].exchange(0)));
     fg12.ranSlots = fg12.inPlaceSlots = fg12.warped = fg12.copied = 0;
     fg12.flushesSkipped = 0;
 }

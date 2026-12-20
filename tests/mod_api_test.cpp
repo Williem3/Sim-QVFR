@@ -3371,7 +3371,11 @@ void d3d12_multiview_append() {
         fgIn.reactive = reinterpret_cast<void*>(0x80);
         fgIn.reactiveBits = 0xff;
         fgIn.inputBase[1][0] = 2076;
+        fgIn.inputSize[0] = 1800, fgIn.inputSize[1] = 1500;
         const simqvfr::mv12::FocusAaInputs inFull = simqvfr::mod_api::mv12_focus_aa_args(&fgIn);
+        SqvfrFocusAaInputs fgNoSize = fgIn;
+        fgNoSize.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, inputSize));
+        const simqvfr::mv12::FocusAaInputs inNoSize = simqvfr::mod_api::mv12_focus_aa_args(&fgNoSize);
         SqvfrFocusAaInputs fgOld = fgIn;
         fgOld.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, reactive));
         const simqvfr::mv12::FocusAaInputs inOld = simqvfr::mod_api::mv12_focus_aa_args(&fgOld);
@@ -3400,6 +3404,10 @@ void d3d12_multiview_append() {
             inFull.basesGiven && inFull.inputBase[1][0] == 2076 && inOld.reactive == nullptr &&
             inOld.reactiveBits == 0 && !inOld.basesGiven && inOld.exposure == reinterpret_cast<ID3D12Resource*>(0x70) &&
             inOld.eye == 1 && inNoBase.reactive == reinterpret_cast<ID3D12Resource*>(0x80) && !inNoBase.basesGiven &&
+            inFull.sizeGiven && inFull.inputSize[0] == 1800 && inFull.inputSize[1] == 1500 && !inNoSize.sizeGiven &&
+            inNoSize.basesGiven && !inOld.sizeGiven &&
+            offsetof(SqvfrFocusAaInputs, inputSize) ==
+                offsetof(SqvfrFocusAaInputs, inputBase) + sizeof(fgIn.inputBase) &&
             offsetof(SqvfrFocusAaInputs, reactive) == offsetof(SqvfrFocusAaInputs, exposure) + sizeof(fgIn.exposure);
         const bool capsOk = noCaps.vectors == 0 && noCaps.depth == 0 && noCaps.focusVectors == 0;
         const bool olderOk = offsetof(SqvfrD3D12MultiView, framegen_view) + sizeof(preFg->framegen_view) > preFg->size;

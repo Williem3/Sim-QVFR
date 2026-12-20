@@ -354,11 +354,14 @@ struct FocusAaInputs {
     bool exposureWanted = false;
     // Frame generation's (at the trigger, focus_aa_arm with Options::framegen): the game's reactive mask for the eye
     // (null: none), how its bits read (SqvfrFramegenView::reactiveBits), each input's eye base (depth, motion,
-    // reactive; basesGiven false: fg_default_base_x).
+    // reactive; basesGiven false: fg_default_base_x), and the inputs' region size (the upscaler's render size; sizeGiven
+    // false: the eye's).
     ID3D12Resource* reactive = nullptr;
     int32_t reactiveBits = 0;
     uint32_t inputBase[3][2] = {};
     bool basesGiven = false;
+    uint32_t inputSize[2] = {};
+    bool sizeGiven = false;
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
@@ -395,6 +398,8 @@ struct FramegenCounts {
 FramegenCounts framegen_counts();
 // (the tests) the frame the focus image handed last was drawn in (+1, as the service counts), 0: none.
 uint64_t framegen_image_frame();
+// (the tests) view `view`'s newest ring entry as copied (depth too, whatever the depth terms), fresh or not.
+bool framegen_entry_for_tests(int view, FramegenView& out);
 // (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
 void set_focus_aa_for_tests(bool on, int32_t flags);
 void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);

@@ -3240,6 +3240,90 @@ std::vector<float> read_slice(Run& r, ID3D12Resource* t, UINT slice,
     return px;
 }
 
+// Subresource 0 of `t` (in `state`, put back) read back row by row, `bpp` bytes a texel; w, h its size.
+std::vector<uint8_t> read_sub0(Run& r, ID3D12Resource* t, D3D12_RESOURCE_STATES state, UINT bpp, UINT& w, UINT& h) {
+    const D3D12_RESOURCE_DESC d = t->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 rowBytes = 0, total = 0;
+    r.device->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowBytes, &total);
+    const D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> back;
+    r.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      IID_PPV_ARGS(&back));
+    r.allocator->Reset();
+    r.list->Reset(r.allocator.Get(), nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {t, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    r.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    r.list->ResourceBarrier(1, &b);
+    r.list->Close();
+    ID3D12CommandList* lists[] = {r.list.Get()};
+    r.queue->ExecuteCommandLists(1, lists);
+    r.wait();
+    w = static_cast<UINT>(d.Width), h = d.Height;
+    std::vector<uint8_t> out(size_t(w) * h * bpp);
+    void* m = nullptr;
+    back->Map(0, nullptr, &m);
+    for (UINT y = 0; y < h; ++y)
+        std::memcpy(&out[size_t(y) * w * bpp], static_cast<uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch,
+                    size_t(w) * bpp);
+    back->Unmap(0, nullptr);
+    return out;
+}
+// A w x h texture of `f` (no flags) holding `fill(x, y, texel)`, left in COPY_DEST.
+ComPtr<ID3D12Resource> make_filled(Run& r, DXGI_FORMAT f, UINT w, UINT h, UINT bpp,
+                                   const std::function<void(UINT, UINT, uint8_t*)>& fill) {
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 w,
+                                 h,
+                                 1,
+                                 1,
+                                 f,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> t, u;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      IID_PPV_ARGS(&t));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 rowBytes = 0, total = 0;
+    r.device->GetCopyableFootprints(&td, 0, 1, 0, &fp, &rows, &rowBytes, &total);
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&u));
+    void* m = nullptr;
+    u->Map(0, nullptr, &m);
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x)
+            fill(x, y, static_cast<uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch + size_t(x) * bpp);
+    u->Unmap(0, nullptr);
+    r.allocator->Reset();
+    r.list->Reset(r.allocator.Get(), nullptr);
+    D3D12_TEXTURE_COPY_LOCATION dst{t.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{u.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    src.PlacedFootprint = fp;
+    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    r.list->Close();
+    ID3D12CommandList* lists[] = {r.list.Get()};
+    r.queue->ExecuteCommandLists(1, lists);
+    r.wait();
+    return t;
+}
+
 // Slice 1 against the projection: each focus view's pixels covered where the eye's square (clip -0.5..0 both ways)
 // falls in its box, the colour its eye's pixel (as the eye pass would see it), cleared elsewhere.
 int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
@@ -10318,6 +10402,202 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                         static_cast<unsigned long long>(fc3.focusCopies - fc2.focusCopies), handedOff ? 1 : 0,
                         copiedOff || handedOff ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
                     check(!copiedOff && !handedOff, "framegen control: off, nothing copied or handed (today's core)");
+                    // 2c: the eye copies' contents and states on our own textures, through focus_aa_arm as a mod's
+                    // observer calls it (eye 1): the right region and base, the upscaler's size; the source's state
+                    // put back (a barrier from it after, the debug layer clean); a depth-stencil depth (D32, D16)
+                    // through the stage; a reactive mask; a state the list didn't set refused.
+                    mv::set_framegen_for_tests(true);
+                    const UINT tw = kAtlasW, th = kEye;
+                    ComPtr<ID3D12Resource> mot =
+                        make_filled(r, DXGI_FORMAT_R32G32_FLOAT, tw, th, 8, [](UINT x, UINT y, uint8_t* t) {
+                            const float v[2] = {float(x), float(y + 1000)};
+                            std::memcpy(t, v, 8);
+                        });
+                    ComPtr<ID3D12Resource> dep =
+                        make_filled(r, DXGI_FORMAT_R32_FLOAT, tw, th, 4, [](UINT x, UINT y, uint8_t* t) {
+                            const float v = float(x) * 0.001f + float(y);
+                            std::memcpy(t, &v, 4);
+                        });
+                    ComPtr<ID3D12Resource> rea =
+                        make_filled(r, DXGI_FORMAT_R8_UNORM, tw, th, 1,
+                                    [](UINT x, UINT y, uint8_t* t) { *t = static_cast<uint8_t>((x * 3 + y) & 0xff); });
+                    const auto armOn = [&](ID3D12Resource* depth, D3D12_RESOURCE_STATES depthWas,
+                                           D3D12_RESOURCE_STATES depthAs, ID3D12Resource* reactive, bool bases,
+                                           bool setStates, D3D12_RESOURCE_STATES motionWas) {
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        D3D12_RESOURCE_BARRIER b[3] = {};
+                        UINT nb = 0;
+                        if (setStates) {
+                            b[nb++].Transition = {mot.Get(), 0, motionWas,
+                                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                            b[nb++].Transition = {depth, 0, depthWas, depthAs};
+                            if (reactive)
+                                b[nb++].Transition = {reactive, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(nb, b);
+                        }
+                        mv::FocusAaInputs in;
+                        in.list = r.list.Get();
+                        in.eye = 1;
+                        in.colour = in.motion = mot.Get();
+                        in.depth = depth;
+                        in.gameOutput = mot.Get();
+                        in.reactive = reactive;
+                        in.reactiveBits = 0xff;
+                        if (bases) {
+                            for (auto& base : in.inputBase) base[0] = kEye, base[1] = 0;
+                            in.basesGiven = true;
+                            in.inputSize[0] = 48, in.inputSize[1] = 40;
+                            in.sizeGiven = true;
+                        }
+                        mv::focus_aa_arm(in);
+                        if (setStates) {  // (from the states set above: our copies must have put them back)
+                            for (UINT i = 0; i < nb; ++i)
+                                b[i].Transition = {b[i].Transition.pResource, 0, b[i].Transition.StateAfter,
+                                                   D3D12_RESOURCE_STATE_COPY_SOURCE};
+                            r.list->ResourceBarrier(nb, b);
+                        }
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                    };
+                    (void)errors("framegen contents before");
+                    const mv::FramegenCounts k0 = mv::framegen_counts();
+                    armOn(dep.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          rea.Get(), true, true, D3D12_RESOURCE_STATE_COPY_DEST);
+                    const int errA = errors("framegen contents");
+                    const mv::FramegenCounts k1 = mv::framegen_counts();
+                    mv::FramegenView ea;
+                    const bool gotA = mv::framegen_entry_for_tests(1, ea);
+                    int wrongM = -1, wrongD = -1, wrongR = -1;
+                    UINT rw = 0, rh = 0;
+                    if (gotA && ea.motion && ea.depth && ea.reactive) {
+                        const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        const std::vector<uint8_t> m = read_sub0(r, ea.motion, rest, 8, rw, rh);
+                        const std::vector<uint8_t> d = read_sub0(r, ea.depth, rest, 4, rw, rh);
+                        const std::vector<uint8_t> q = read_sub0(r, ea.reactive, rest, 1, rw, rh);
+                        wrongM = wrongD = wrongR = 0;
+                        for (UINT y = 0; y < rh; ++y)
+                            for (UINT x = 0; x < rw; ++x) {
+                                float mv2[2], fgDv;
+                                std::memcpy(mv2, &m[(size_t(y) * rw + x) * 8], 8);
+                                std::memcpy(&fgDv, &d[(size_t(y) * rw + x) * 4], 4);
+                                const UINT sx = x + kEye;
+                                wrongM += mv2[0] == float(sx) && mv2[1] == float(y + 1000) ? 0 : 1;
+                                wrongD += fgDv == float(sx) * 0.001f + float(y) ? 0 : 1;
+                                wrongR += q[size_t(y) * rw + x] == static_cast<uint8_t>((sx * 3 + y) & 0xff) ? 0 : 1;
+                            }
+                    }
+                    const bool contentsOk = gotA && k1.eyeCopies == k0.eyeCopies + 1 && rw == 48 && rh == 40 &&
+                                            wrongM == 0 && wrongD == 0 && wrongR == 0 && ea.reactiveBits == 0xff &&
+                                            errA == 0;
+                    std::printf(
+                        "ace gate p1-eye-contents: eye 1 base 64,0 size %ux%u; wrong vectors=%d depth=%d "
+                        "reactive=%d (bits 0x%x); source states put back, debug errors=%d -> %s\n",
+                        rw, rh, wrongM, wrongD, wrongR, static_cast<unsigned>(ea.reactiveBits), errA,
+                        contentsOk ? "PASS" : "CHECK (a region, base, size or state wrong)");
+                    check(contentsOk,
+                          "framegen: eye 1's vectors, depth and reactive mask copied from its base at the "
+                          "upscaler's size, the sources' states put back (debug layer clean)");
+                    // Depth-stencil depths (rooms: atlas-sized), cleared to 0.25: through the stage, D32 and D16.
+                    ComPtr<ID3D12DescriptorHeap> fgDsvHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+                    r.device->CreateDescriptorHeap(&dhd, IID_PPV_ARGS(&fgDsvHeap));
+                    const auto dsDepth = [&](DXGI_FORMAT f) {
+                        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+                        const D3D12_RESOURCE_DESC dd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                                     0,
+                                                     tw,
+                                                     th,
+                                                     1,
+                                                     1,
+                                                     f,
+                                                     {1, 0},
+                                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+                        D3D12_CLEAR_VALUE cv{};
+                        cv.Format = f;
+                        cv.DepthStencil.Depth = 0.25f;
+                        ComPtr<ID3D12Resource> t;
+                        r.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd,
+                                                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&t));
+                        if (!t) return t;
+                        D3D12_DEPTH_STENCIL_VIEW_DESC fgDv{};
+                        fgDv.Format = f;
+                        fgDv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                        r.device->CreateDepthStencilView(t.Get(), &fgDv,
+                                                         fgDsvHeap->GetCPUDescriptorHandleForHeapStart());
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        r.list->ClearDepthStencilView(fgDsvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                                      D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                        return t;
+                    };
+                    const auto stagedCase = [&](DXGI_FORMAT f, UINT bpp, int& wrong, bool& copied, int& errs) {
+                        ComPtr<ID3D12Resource> ds = dsDepth(f);
+                        wrong = -1, copied = false, errs = -1;
+                        if (!ds) return;
+                        const mv::FramegenCounts c0 = mv::framegen_counts();
+                        armOn(ds.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ, nullptr,
+                              false, true, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        errs = errors(f == DXGI_FORMAT_D16_UNORM ? "framegen D16 staged" : "framegen D32 staged");
+                        copied = mv::framegen_counts().eyeCopies == c0.eyeCopies + 1;
+                        mv::FramegenView e;
+                        if (!copied || !mv::framegen_entry_for_tests(1, e) || !e.depth) return;
+                        UINT w = 0, h = 0;
+                        const std::vector<uint8_t> v =
+                            read_sub0(r, e.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, bpp, w, h);
+                        wrong = 0;
+                        for (UINT i = 0; i < w * h; ++i) {
+                            if (bpp == 4) {
+                                float x;
+                                std::memcpy(&x, &v[size_t(i) * 4], 4);
+                                wrong += x == 0.25f ? 0 : 1;
+                            } else {
+                                uint16_t x;
+                                std::memcpy(&x, &v[size_t(i) * 2], 2);
+                                wrong += std::abs(int(x) - 16384) <= 1 ? 0 : 1;
+                            }
+                        }
+                        // (mot is left in COPY_SOURCE by armOn: the next case moves it from there)
+                    };
+                    int wrong32 = 0, wrong16 = 0, err32 = 0, err16 = 0;
+                    bool copied32 = false, copied16 = false;
+                    // (mot rests in COPY_SOURCE after the first case)
+                    stagedCase(DXGI_FORMAT_D32_FLOAT, 4, wrong32, copied32, err32);
+                    stagedCase(DXGI_FORMAT_D16_UNORM, 2, wrong16, copied16, err16);
+                    const bool stagedOk =
+                        copied32 && wrong32 == 0 && err32 == 0 && copied16 && wrong16 == 0 && err16 == 0;
+                    std::printf(
+                        "ace gate p1-eye-staged: D32 copied=%d wrong=%d errors=%d; D16 copied=%d wrong=%d "
+                        "errors=%d -> %s\n",
+                        copied32 ? 1 : 0, wrong32, err32, copied16 ? 1 : 0, wrong16, err16,
+                        stagedOk ? "PASS" : "CHECK (a depth-stencil depth not copied through the stage)");
+                    check(stagedOk,
+                          "framegen: depth-stencil depths (D32, D16) copied whole into the stage, the eye's "
+                          "region from there, debug layer clean");
+                    // A state the list's own barriers didn't set: refused (by state), nothing copied.
+                    const mv::FramegenCounts n0 = mv::framegen_counts();
+                    armOn(dep.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, true,
+                          false, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    const int errN = errors("framegen not exact");
+                    const mv::FramegenCounts n1 = mv::framegen_counts();
+                    const bool refusedOk =
+                        n1.refusedState == n0.refusedState + 1 && n1.eyeCopies == n0.eyeCopies && errN == 0;
+                    std::printf("ace gate p1-eye-not-exact: refused by state +%llu, copies +%llu, errors=%d -> %s\n",
+                                static_cast<unsigned long long>(n1.refusedState - n0.refusedState),
+                                static_cast<unsigned long long>(n1.eyeCopies - n0.eyeCopies), errN,
+                                refusedOk ? "FAIL as it must (no exact state: no copy)"
+                                          : "CHECK (copied from a state "
+                                            "not set by the list)");
+                    check(refusedOk, "framegen: an input whose state the list didn't set is refused, nothing copied");
+                    mv::set_framegen_for_tests(false);
                 }
                 // 3: the work queued in A, submitted in an earlier call than B's final pass
                 fake.pattern = pat[0].Get();

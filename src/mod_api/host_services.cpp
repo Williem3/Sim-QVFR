@@ -1101,6 +1101,9 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
     f.reactiveBits = a.reactiveBits;
     f.basesGiven = in && in->size >= offsetof(SqvfrFocusAaInputs, inputBase) + sizeof(a.inputBase);
     if (f.basesGiven) std::memcpy(f.inputBase, a.inputBase, sizeof(f.inputBase));
+    f.sizeGiven = in && in->size >= offsetof(SqvfrFocusAaInputs, inputSize) + sizeof(a.inputSize) && a.inputSize[0] &&
+                  a.inputSize[1];
+    if (f.sizeGiven) std::memcpy(f.inputSize, a.inputSize, sizeof(f.inputSize));
     return f;
 }
 int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {

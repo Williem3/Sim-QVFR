@@ -437,6 +437,8 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
     in.reactiveBits = simqvfr::focus_ngx::kAceReactiveBits;
     const unsigned* bases[3] = {e.depthBase, e.motionBase, e.biasBase};
     for (int i = 0; i < 3; ++i) in.inputBase[i][0] = bases[i][0], in.inputBase[i][1] = bases[i][1];
+    in.inputSize[0] = e.renderW;  // (the subrect NGX was given: ACE's render size, below the eye's when it upscales)
+    in.inputSize[1] = e.renderH;
     const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 2)
@@ -700,18 +702,36 @@ public:
         const SqvfrD3D12MultiView* offered = multiview_table();
         const bool coreFramegen = reaches(offered, &SqvfrD3D12MultiView::framegen_view) &&
                                   reaches(offered, &SqvfrD3D12MultiView::framegen_caps);
-        const bool replayForFramegen = fgWanted && !coreFramegen;
+        // What the core's inputs need (the core checks them again at its start): stage post, its focus aa (the
+        // player's focus_aa, on by default on this path) and our observer after ACE's DLSS (focus_aa_dlss, through
+        // set_focus_upscaler). Any missing: the multi-view path can't hand frame generation vectors, so the default is
+        // the replay, whose NGX hooks copy ACE's DLSS vectors.
+        const char* providerWhy = !offered        ? "this core has no multi-view service"
+                                  : !coreFramegen ? "this core has no framegen_view (an older core)"
+                                  : !reaches(offered, &SqvfrD3D12MultiView::set_focus_upscaler)
+                                      ? "this core has no set_focus_upscaler"
+                                  : read_uint(ini, L"ace_multiview_post", 1) == 0 ? "ace_multiview_post=0"
+                                  : read_uint(ini, L"focus_aa", 1) == 0           ? "focus_aa=0"
+                                  : read_uint(ini, L"focus_aa_dlss", 1) == 0      ? "focus_aa_dlss=0"
+                                                                                  : nullptr;
+        const bool replayForFramegen = fgWanted && providerWhy;
         const bool multiview = read_uint(ini, L"ace_multiview", replayForFramegen ? 0 : 1) != 0;
         if (replayForFramegen && !key_set(ini, L"ace_multiview"))
+            simqvfr::logf(
+                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and the multi-view path "
+                "can't supply its inputs (%s); the replay runs, its NGX hooks copy ACE's DLSS vectors (ace_multiview=1 "
+                "asks for the multi-view path all the same, without frame generation's vectors)",
+                providerWhy);
+        else if (replayForFramegen && multiview)
+            simqvfr::logf(
+                "ace multiview: ace_multiview=1 set with Sim-QVFR's frame generation on, but the multi-view path can't "
+                "supply its inputs (%s): frame generation gets NO vectors this launch (ace_multiview=0, or the "
+                "default, runs the replay with them)",
+                providerWhy);
+        else if (fgWanted && multiview)
             simqvfr::log_line(
-                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and this core doesn't supply "
-                "its inputs on the multi-view path (no framegen_view: an older core); the replay runs (ace_multiview=1 "
-                "asks for the multi-view path all the same)");
-        else if (fgWanted)
-            simqvfr::log_line(
-                "ace multiview: Sim-QVFR's frame generation is on: the multi-view path runs, the core supplies its "
-                "inputs "
-                "(framegen_view)");
+                "ace multiview: Sim-QVFR's frame generation is on: the multi-view path runs and asks the core for its "
+                "inputs (the \"ace framegen: multi-view:\" lines below say whether it supplies them)");
         // The multi-view path's own defaults (focus aa with our DLSS) apply only where it can start; a key the player
         // set is taken as set. A default that the path then doesn't use is dropped below, so the replay runs as before.
         const bool mvWanted = multiview && s.mode == 3 && s.compose && !simqvfr::ace_fingerprints_closed() &&
@@ -777,19 +797,16 @@ public:
             start.widenQuarterStereo = 1;
             // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, which needs
             // focus_aa_dlss: the focus views' from focus_aa).
-            start.framegen = fgWanted && focusDlss && coreFramegen ? 1 : 0;
+            start.framegen = fgWanted && !providerWhy && focusDlss ? 1 : 0;
             if (fgWanted && !start.framegen)
                 simqvfr::logf(
                     "ace framegen: multi-view: the core's frame generation inputs NOT asked: %s; frame generation gets "
-                    "no "
-                    "vectors on this path",
-                    !coreFramegen ? "this core has no framegen_view"
-                                  : "they need focus_aa=1 and focus_aa_dlss=1 (our "
-                                    "observer after ACE's DLSS)");
-            simqvfr::log_line(
-                "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
-                "says "
-                "whether they run");
+                    "NO vectors on this path",
+                    providerWhy ? providerWhy : "focus_aa_dlss off (our observer after ACE's DLSS)");
+            if (start.screenMasks)
+                simqvfr::log_line(
+                    "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
+                    "says whether they run");
             if (!t) {
                 simqvfr::log_line(
                     "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
@@ -819,10 +836,13 @@ public:
                     simqvfr::focus_ngx::forbid();
                 }
                 if (mv.framegen && !sd.on) {
+                    // (the core's start already has framegen=1: with no eye copy ever made it copies no focus view
+                    // either, and its caps say no vectors)
                     mv.framegen = false;
                     simqvfr::log_line(
                         "ace framegen: multi-view: frame generation's inputs off: our observer after ACE's DLSS didn't "
-                        "start (focus dlss off above); frame generation gets no vectors on this path");
+                        "start (focus dlss off above); frame generation gets NO vectors on this path (the core copies "
+                        "nothing without its eye inputs)");
                 } else if (mv.framegen) {
                     ace::set_framegen_ini(ini);
                     simqvfr::log_line(

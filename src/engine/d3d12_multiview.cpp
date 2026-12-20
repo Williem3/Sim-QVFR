@@ -1271,7 +1271,8 @@ uint64_t cull_shed(bool on);             // (below)
 // The focus views' own: a room's second slice and every texture of ours without which a focus view, or a pass of it, is
 // lost or wrong. Only the debug images, the slice probe and focus culling's buffers are optional.
 bool vram_focus_own(VramWhat what) {
-    return what != kVramDebugRaw && what != kVramDebugImage && what != kVramProbe && what != kVramCull;
+    return what != kVramDebugRaw && what != kVramDebugImage && what != kVramProbe && what != kVramCull &&
+           what != kVramFramegen;
 }
 bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = nullptr) {
     if (past) *past = false;
@@ -10576,11 +10577,19 @@ void aa_sites_log() {
 }
 
 int aa_arm(const FocusAaInputs& in) {
+    if (ownCalls && opts.framegen && say(kSayFramegen, 12))
+        logf("d3d12 multiview: framegen: eye %d: the upscaler trigger came inside our own scope: not armed, no copy",
+             in.eye);
     if (!aa_auto() || !in.list || in.eye < 0 || in.eye > 1 || !in.colour || !in.depth || !in.motion || ownCalls ||
         in.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return 0;
     ListState& s = state_of(in.list);
-    if (s.aaRan[in.eye]) return 0;
+    if (s.aaRan[in.eye]) {
+        if (say(kSayFocusAaNotRun, 16))
+            logf("d3d12 multiview: focus aa: eye %d's trigger after its focus aa already ran on this list: not armed%s",
+                 in.eye, opts.framegen ? ", no frame generation copy" : "");
+        return 0;
+    }
     ListState::AaArm& m = s.aaArm[in.eye];
     m.on = true;
     m.site = kAaSiteAfterUpscaler;
@@ -22003,7 +22012,8 @@ struct Fg {
     std::mutex lock;
     FgView views[4];
     FgNote notes[2];
-    ComPtr<ID3D12Resource> stage[2];  // a depth-stencil depth copied whole first (D3D12 copies those only whole)
+    ComPtr<ID3D12Resource> stage;  // a depth-stencil depth copied whole first (D3D12 copies those only whole; one for
+                                   // both eyes: each use ends in COPY_DEST on one queue)
     uint64_t imageFrame = 0;          // the frame the focus image handed last was drawn in (+1)
     // since the process started, and since the last per-second line
     uint64_t eyeCopies = 0, focusCopies = 0, refusedState = 0, refusedOther = 0, handed[4] = {}, freshN[4] = {};
@@ -22012,8 +22022,45 @@ struct Fg {
     std::string lastRefusal;
     ULONGLONG secondStart = 0;
     uint64_t ownSeen[5] = {};
-    bool saidOff = false;
+    bool shedding = false;  // the memory guard shed our rings (until it restores)
+    uint64_t sheds = 0, focusWithoutEyes = 0;
 } fg;
+
+// The memory guard shedding (over the OS's budget): our rings are optional, let go at once (buried: a list may still
+// read them), nothing made until it restores. (under fg.lock) True: shedding now.
+bool fg_shed_check() {
+    const bool over = vramOver.load(std::memory_order_relaxed);
+    if (over && !fg.shedding) {
+        uint64_t bytes = 0;
+        for (FgView& v : fg.views)
+            for (FgEntry& e : v.ring) {
+                e.tag.made = false;
+                for (ComPtr<ID3D12Resource>* t :
+                     {std::addressof(e.motion), std::addressof(e.depth), std::addressof(e.reactive)})
+                    if (*t) {
+                        const uint64_t b = alloc_bytes(device.Get(), (*t)->GetDesc());
+                        bytes += b;
+                        vram_unmade(kVramFramegen, b);
+                        bury(std::move(*t));
+                    }
+            }
+        if (fg.stage) {
+            const uint64_t b = alloc_bytes(device.Get(), fg.stage->GetDesc());
+            bytes += b;
+            vram_unmade(kVramFramegen, b);
+            bury(std::move(fg.stage));
+        }
+        ++fg.sheds;
+        logf(
+            "d3d12 multiview: framegen: the memory guard sheds: frame generation's rings let go (%llu MB); no copies "
+            "until it restores (frame generation repeats the real frame meanwhile)",
+            static_cast<unsigned long long>(bytes >> 20));
+    } else if (!over && fg.shedding) {
+        log_line("d3d12 multiview: framegen: the memory guard restored: frame generation's copies made again");
+    }
+    fg.shedding = over;
+    return over;
+}
 
 void fg_refuse(int eye, bool byState, const char* why) {  // (under fg.lock)
     ++(byState ? fg.refusedState : fg.refusedOther);
@@ -22048,12 +22095,29 @@ bool fg_texture(ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t h, DXGI_FORMAT f
                                  D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                  D3D12_RESOURCE_FLAG_NONE};
     Own own;
-    if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), rd), kVramFramegen) ||
-        FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&t)))) {
+    const uint64_t bytes = alloc_bytes(device.Get(), rd);
+    if (!vram_room_for(device.Get(), bytes, kVramFramegen)) {
+        t.Reset();
+        return false;
+    }
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&t)))) {
+        vram_unmade(kVramFramegen, bytes);  // (booked above, never made)
         t.Reset();
         return false;
     }
     return true;
+}
+
+// A depth-stencil depth's stage: its typeless family, never a depth format (a texture without the depth flag).
+DXGI_FORMAT fg_stage_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return DXGI_FORMAT_R16_TYPELESS;
+        default:
+            return format_family(f);
+    }
 }
 
 // `from` (its subresource 0: slice 0, mip 0, in `was`) at `base`, w x h, into `to` (ours, resting in `rest`) at 0,0.
@@ -22098,15 +22162,26 @@ void fg_early() {
 }
 
 void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
-    if (!opts.framegen || ownCalls || !l || in.eye < 0 || in.eye > 1) return;
+    if (!opts.framegen || !l || in.eye < 0 || in.eye > 1) return;
+    if (ownCalls) {
+        if (say(kSayFramegen, 12))
+            logf(
+                "d3d12 multiview: framegen: eye %d: the trigger came inside our own scope (our own work, not the "
+                "game's upscaler call): no copy",
+                in.eye);
+        return;
+    }
     const int eye = in.eye;
     std::lock_guard<std::mutex> lock(fg.lock);
+    if (fg_shed_check()) return fg_refuse(eye, false, "the memory guard sheds (frame generation's rings let go)");
     if (!is_active()) return fg_refuse(eye, false, "the focus views aren't drawn now (the session not running)");
     if (s.renderPass) return fg_refuse(eye, false, "the upscaler call is inside a render pass");
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return fg_refuse(eye, false, "a list that isn't a direct one");
     Geometry g;
     if (!geometry_now(g) || !g.eyeW || !g.eyeH) return fg_refuse(eye, false, "no eye size yet");
-    const uint32_t w = g.eyeW, h = g.eyeH;
+    // The upscaler's input region (its render size: smaller than the eye in an upscaling mode), else the eye's.
+    const bool sized = in.sizeGiven && in.inputSize[0] && in.inputSize[1];
+    const uint32_t w = sized ? in.inputSize[0] : g.eyeW, h = sized ? in.inputSize[1] : g.eyeH;
     ID3D12Resource* src[3] = {in.depth, in.motion, in.reactive};
     static const char* kName[3] = {"depth", "vectors", "reactive mask"};
     D3D12_RESOURCE_STATES st[3] = {};
@@ -22159,19 +22234,19 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     if (!src[0] || !src[1]) return fg_refuse(eye, false, "the mod gave no depth or no vectors");
     FgView& v = fg.views[eye];
     FgEntry& e = v.ring[v.next];
+    e.tag.made = false;  // (its textures may be made again below: nothing handed from it until recorded)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (!fg_texture(e.depth, w, h, ours[0], rest) || !fg_texture(e.motion, w, h, ours[1], rest) ||
         (src[2] && !fg_texture(e.reactive, w, h, ours[2], rest)))
         return fg_refuse(eye, false, "a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
     const D3D12_RESOURCE_DESC dd = real_desc(src[0]);
-    if (staged && !fg_texture(fg.stage[eye], static_cast<uint32_t>(dd.Width), dd.Height, format_family(dd.Format),
+    if (staged && !fg_texture(fg.stage, static_cast<uint32_t>(dd.Width), dd.Height, fg_stage_format(dd.Format),
                               D3D12_RESOURCE_STATE_COPY_DEST))
         return fg_refuse(eye, false, "the depth stage of ours not made");
-    e.tag.made = false;  // (until recorded)
     {
         Own own;
         if (staged) {  // the depth-stencil slice 0 whole into the stage, then the eye's region from there
-            ID3D12Resource* stage = fg.stage[eye].Get();
+            ID3D12Resource* stage = fg.stage.Get();
             D3D12_RESOURCE_BARRIER b{};
             const bool move = (st[0] & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
             b.Transition = {src[0], 0, st[0], D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -22230,8 +22305,22 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     FgNote& n = fg.notes[eye];
     if (!n.fresh || !n.vectors || !n.depth || !n.w || !n.h) return;
     n.fresh = false;
+    if (fg_shed_check()) return;
+    // (no eye copied lately: nothing would hand these; no ring of the focus views booked for nothing)
+    const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
+    for (int i = 0; i < 2; ++i)
+        if (!fg.views[i].lastMade || fg.views[i].lastMade + kFgRecentFrames < now) {
+            if (fg.focusWithoutEyes++ % 600 == 0)
+                logf(
+                    "d3d12 multiview: framegen: focus view %d's copy skipped: eye %d not copied within %llu frames "
+                    "(no eye inputs reach the core: the mod's trigger not seen; %llu skipped so far)",
+                    eye, i, static_cast<unsigned long long>(kFgRecentFrames),
+                    static_cast<unsigned long long>(fg.focusWithoutEyes));
+            return;
+        }
     FgView& v = fg.views[2 + eye];
     FgEntry& e = v.ring[v.next];
+    e.tag.made = false;  // (its textures may be made again below)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT df = n.depth->GetDesc().Format, vf = n.vectors->GetDesc().Format;
     if (!fg_texture(e.motion, n.w, n.h, vf, rest) || !fg_texture(e.depth, n.w, n.h, df, rest)) {
@@ -22244,7 +22333,6 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
                 eye);
         return;
     }
-    e.tag.made = false;
     {
         Own own;
         const uint32_t zero[2] = {0, 0};
@@ -22330,6 +22418,7 @@ void fg_second() {
     if (!fg.secondStart) fg.secondStart = now;
     if (now - fg.secondStart < 1000) return;
     fg.secondStart = now;
+    fg_shed_check();
     const uint64_t own[5] = {ownScopes.load(), ownExecutes.load(), ownRoots.load(), ownLists.load(), ownHeaps.load()};
     uint64_t ownSec[5];
     for (int i = 0; i < 5; ++i) ownSec[i] = own[i] - fg.ownSeen[i], fg.ownSeen[i] = own[i];
@@ -22462,6 +22551,22 @@ FramegenCounts framegen_counts() {
     c.ownScopes = ownScopes.load(), c.ownExecutes = ownExecutes.load(), c.ownRoots = ownRoots.load();
     c.ownLists = ownLists.load(), c.ownHeaps = ownHeaps.load();
     return c;
+}
+
+bool framegen_entry_for_tests(int view, FramegenView& out) {
+    out = FramegenView{};
+    if (view < 0 || view > 3) return false;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    const FgView& v = fg.views[view];
+    int newest = -1;
+    for (int i = 0; i < kFgRing; ++i)
+        if (v.ring[i].tag.made && (newest < 0 || v.ring[i].tag.seq > v.ring[newest].tag.seq)) newest = i;
+    if (newest < 0) return false;
+    const FgEntry& e = v.ring[newest];
+    out.motion = e.motion.Get(), out.depth = e.depth.Get(), out.reactive = e.reactive.Get();
+    out.width = e.w, out.height = e.h;
+    out.reactiveBits = e.reactiveBits;
+    return true;
 }
 
 uint64_t framegen_image_frame() {
