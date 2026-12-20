@@ -41,6 +41,7 @@ The core owns everything that isn't game-specific. A mod supplies only what only
 
 | Game | Game id | Exe | Mod id |
 | --- | --- | --- | --- |
+| Assetto Corsa | `ac` | `acs.exe` | `ac` |
 | Assetto Corsa Competizione | `acc` | `AC2-Win64-Shipping.exe` | `acc` |
 | Assetto Corsa EVO | `ace` | `AssettoCorsaEVO.exe` | `ace` |
 | American Truck Simulator | `ats` | `amtrucks.exe` | `scs` |
@@ -223,7 +224,7 @@ pass and switches them in. What each side does:
   `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
   `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
   call is then not passed on). Not asked, those functions aren't hooked.
-- **D3D12 single-pass stereo to four views** (appended 2026-12-15, experimental; nothing happens until you call it). For a
+- **D3D12 single-pass stereo to four views** (appended 2026-12-20, experimental; nothing happens until you call it). For a
   D3D12 game that draws both eyes in one draw (`SV_InstanceID & 1` written to `SV_ViewportArrayIndex`, two viewports
   side by side in one double-wide target): `sqvfr::d3d12_multiview(host)` (mod.hpp; null from a core without it) gives
   a sized `SqvfrD3D12MultiView` table. Call its
@@ -1206,9 +1207,9 @@ default and when it's called. Any method you don't override answers "the core's 
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
 | **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
-| **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views | Your views need what the upscaler needs: colour, depth and motion vectors per view, and sub-pixel jitter. Apply `qvfr_jitter_views` to the cameras you draw with, and `qvfr_set_dlss` for the settings. `qvfr_target_sizes` reports render and output sizes. |
-| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 composition through D3D11On12, its replay or the multi-view path) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game (on the D3D12 multi-view path with its start's `framegen` 1 the core supplies them: section 2, "Frame generation's inputs from the service"). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. Planned: a vector helper in the core (vectors from your depth and the camera matrices of this frame and the last), so a game without motion vectors of its own needs less code. "Frame generation: is it running?" below has the log lines that say why it isn't. |
-| **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. |
+| **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views, by NVIDIA DLSS or AMD FSR as the player's `[dlss]` settings say | The core runs the upscaler for you (appended to ABI 1 on 2026-12-16): hand `sqvfr::upscale_evaluate` each view's colour, depth, motion vectors and the jitter it was drawn with; the core picks DLSS or FSR from the player's `[dlss]` settings and the GPU, makes and remakes the features, and writes the result where you say. Each frame ask `sqvfr::upscale_state` (on, the render scale to draw a focus view at, the mip bias) and `sqvfr::upscale_jitter` (the jitter to draw with). No motion vectors of your own: `sqvfr::vectors_make` with `SQVFR_VECTORS_UPSCALER` makes them, and its `motionTexture` passes straight in. "The upscaler service: the details" below. (Older ways, kept: apply `qvfr_jitter_views` to the cameras you draw with and `qvfr_set_dlss` for the settings, and run your own upscaler; `qvfr_target_sizes` reports render and output sizes.) |
+| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 composition through D3D11On12, its replay or the multi-view path) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game (on the D3D12 multi-view path with its start's `framegen` 1 the core supplies them: section 2, "Frame generation's inputs from the service"). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. A game without motion vectors of its own can have the core make them (appended to ABI 1 on 2026-12-12): hand `sqvfr::vectors_make` each view's depth and its camera of this frame and the last, and `sqvfr::framegen_view_from` turns the result into this entry's answer ("The vector helper: the details" below). "Frame generation: is it running?" below has the log lines that say why it isn't. |
+| **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. The mask's triangles are the core's (appended to ABI 1 on 2026-12-12): hand `sqvfr::focus_mask_mesh(host, area, margin, width, height, out, &share)` the area and margin `qvfr_set_focus_mask` gave you, with the four values of the last `qvfr_set_focus_visible` copied into `area.visible` (that area always says the whole box; the part the headset shows comes separately, and only differs where the runtime composes the views itself: leave it out and you mask less than the compositor leaves out), and your focus view's size in texels; you get a triangle list in the focus view's clip space (exactly what the compositor leaves out, the margin kept) and the share of its texels saved. Ask when the shape, the margin, the visible part or the focus view's size changes and keep the mesh, not every frame. Draw it into the focus viewport's depth at the nearest depth (a viewport whose MinDepth and MaxDepth are both the near value), depth only, before the pass's first depth-tested draw, and put the game's state back. The core clamps what you hand over as its own path does (a radius 0..1, an outline's points 0..1) and treats a value that isn't finite as nothing to mask. The log says `focus mask mesh (<modId>): asked for ...` for a set of inputs not among the last few asked (32 lines a process). An older core answers 0 (no mesh): go on without a mask. |
 | **View crop** | The game stops drawing the edges a helmet would hide | Turn on `fovCrop` (section 7). Nothing else when the game renders the field of view OpenXR gives it: the core narrows it. A game with fixed cameras has to apply the layout's `cropWidth` / `cropHeight`. |
 | **Helmet overlay** (racing-style games) | A visor round the view, lit by the scene | Nothing: the core draws it over the composed eyes. Turn on `helmet` in your game's `features` (section 7) so the launcher offers it. |
 | **CAS sharpening, feather, colour correction** | A crisper focus area, a soft blend at its edge, exposure, contrast and saturation | Turn on `sharpening` (section 7): it covers sharpening and colour correction. The feather is always on. Nothing else when the core composes (the default). If your game composes the views itself, these are yours to match. |
@@ -1272,6 +1273,503 @@ What the Convergence row leaves out, for `sqvfr::Fixation` (`host->fixation_*`):
 | --- | --- |
 | `<tag>: on (the scene depth along the left eye's gaze converges the focus boxes)` | `start` worked. `<tag>: the depth probe is unavailable: the focus boxes stay parallel` instead: the device can't run the reader, and `start` answered false. |
 | `<tag>: <n> reads of <n> queued (<n> refused), <n> at the sky, <n> left out as outliers (...) over the last 900 frames; distance now 0.72 m (0.70-0.74); read at texel 812,540` | Every 900 frames. **No such line:** `frame_end` isn't called. **Queued 0:** `request` isn't called, or `start` failed. **Refused as many as queued:** the texture can't be read (the `depth probe:` line says why). **Reads 0 with requests queued:** the reads never come back; check the thread. **Nearly all at the sky** while looking at the dash: wrong depth terms, or the texel is outside the eye. **A distance that isn't the dash's** (a dash is 0.5 to 1 m away): the terms or the units. **The texel:** it should sit inside `rect`, where the box is. |
+
+### The vector helper: the details
+
+`sqvfr::vectors_make(host, context, in, out)` (`host->vectors_make`, appended to ABI 1 on 2026-12-12) makes one view's
+motion vectors for you, from what any renderer has: the view's depth and its camera. It is the static world's motion
+(the camera's and the head's); anything that moves in the world on its own (other cars, their wheels, people) gets
+its own motion only where you hand it as **moving volumes** (below; appended 2026-12-16).
+
+**What you hand over** (`SqvfrVectorsView`, sized; `mod_api.h` has the convention in full above the struct):
+
+- `api` 0 (D3D11; anything else is refused), `view` (0-1 the eyes, 2-3 their focus views) and `purpose`:
+  `SQVFR_VECTORS_FRAMEGEN` or `SQVFR_VECTORS_UPSCALER`. The core keeps one result per view and purpose, so asking for
+  frame generation's vectors never wipes an upscaler's.
+- `depth`: the view's depth texture (the `ID3D11Texture2D`), one sample, bound as a shader resource, `R32_FLOAT` or a
+  typeless depth format (`R32_TYPELESS`, `R24G8_TYPELESS`, `R32G8X24_TYPELESS`, `R16_TYPELESS`), and `rect`: the view's
+  x, y, width and height in it (the view's render size). A multisampled depth, or one no shader can read, is refused
+  with a line that names its format, samples and bind flags: resolve or copy it into one first.
+- `depthTerms`: depth = a + b / distance, the same terms as convergence's (the table above) and `SqvfrFramegenView`'s.
+- `viewMatrix`, `projection` (this frame's) and `viewMatrixBefore`, `projectionBefore` (the frame before's; on a view's
+  first frame, this frame's again): 4x4 doubles, row-major, row vectors (clip = [x y z 1] x view x projection),
+  **without jitter**. The projection's clip z / w must be the value in `depth`. A game with column vectors hands the transposes.
+- `jitter`: the sub-pixel shift this frame's image was drawn with, in render pixels, x right, y down (0, 0 without).
+  The core adds it as the clip shift (2 jx / width, -2 jy / height) itself. The frame before's jitter isn't needed.
+- Optional, off when 0: `headBoxOn` with `headBox` (metres to the left, right, down, up, front and back of the eye in
+  the tracking space): what lies inside moves with the head alone, as if fixed to the seat. `removeHead`: the head's own
+  motion taken out of every pixel, as frame generation wants it (the runtime's reprojection of a generated frame already
+  moves the image with the head); what is in the box then comes out still. For both, the core uses the eyes' poses from
+  the game's last stereo xrLocateViews in a scene space (LOCAL, STAGE...), and its view space is x right, y up, with +z
+  forward (w = z) or -z forward (w = -z); a projection of neither shape leaves them off, and the line says so. Call each
+  focus view after its eye in the same frame: the core then follows a focus camera turned against its eye (a focus view
+  called without its eye is taken to look where its eye looks, said once).
+- **What the head's options need beyond the world's vectors.** Both `projection` and `projectionBefore` must be the
+  real projections, of the same shape: the head's path is the head's view times `projectionBefore`, so a mod that
+  hands the frame before's view x projection as `viewMatrixBefore` with an identity `projectionBefore` gets the world's
+  vectors right and the head's wrong. The core checks the frame before's projection's shape and leaves the options off
+  when it fails (`asked, the frame before's projection isn't w = z or w = -z like this frame's ...`). And the view
+  space is in metres, as the tracking space is: a game in other units folds the scale into both matrices, view x
+  diag(s, s, s, 1) and diag(1/s, 1/s, 1/s, 1) x projection, with s the metres per game unit (0.01 for centimetres), so
+  the clip coordinates stay the same, and hands its depth terms in metres.
+- **The frame before's head, frames skipped, a pause.** The frame before's head pose is the one at your call for that
+  view and purpose in the frame before (the core counts frames at its xrEndFrame). On a frame you skip there is nothing
+  to do. The first call after a gap of one frame or more (a pause, a loading screen, a menu), like a view's very first
+  call, has no frame before's pose: for that one frame the box takes the head as still and the head's motion is left
+  in (`headRemoved` 0; frame generation then takes it out itself from its own poses). The next consecutive frame has
+  it again. `viewMatrixBefore` / `projectionBefore` are always the camera of the frame just before this one, whether
+  or not you called then. Call before your xrEndFrame of the frame the view belongs to. The core checks it: a call
+  that sees a newer eye pose than its call before with no xrEndFrame between them (a call for the next frame made
+  before the xrEndFrame of this one, or the game locating the next frame before drawing this one) is out of step,
+  treated as after a gap for that call, and logged. Two calls for the same view and purpose in one frame are fine:
+  the second uses the first's frame before. A refused call counts as a frame without a call.
+- **A game that locates its views in a VIEW space.** Poses in a head-locked space carry no head motion. A game that
+  locates in a scene space as well (OpenComposite's second call) is fine: the core takes the scene space's poses. One
+  that locates only in VIEW space gets the head's options off, and the state line says `asked, the game locates its
+  views only in a head-locked (VIEW) space: no head motion known (off)`.
+
+**Cameras on the GPU** (the same struct's last fields; all 0 or null: the matrices as numbers, as above). For a game
+that writes its camera through write-only mapped memory, a mod can read the camera back only frames late, too late
+for `vectors_make`. Hand the camera where it is instead:
+
+- `cameraBuffer`: the constant buffer (`ID3D11Buffer`, at most 16384 bytes) holding this view's camera as it was at
+  the view's draw. If the game writes one buffer per eye and rewrites it for the next eye, copy it on the GPU at the
+  view's draw (`CopyResource` into a default-usage constant buffer of yours) and hand the copy. A larger game buffer is
+  refused: copy the two 64-byte matrices it holds into a small default-usage constant buffer of yours on the GPU
+  (`CopySubresourceRegion` with a box over them; the core does the same into its own 16 KB buffers, which works on
+  D3D11 devices that allow partial constant buffer copies; where one doesn't, copy them with a small shader pass of
+  your own) and hand that, with the offsets in it. The cap keeps the shader's compile near half a second (64 KB took
+  about 1.4 s).
+- `viewOffset`, `projectionOffset`: where the two 4x4 float matrices sit in it, in bytes (multiples of 16);
+  `cameraLayout` `SQVFR_VECTORS_CAMERA_COLUMN_MAJOR` when the game stores them transposed (column-major). They are
+  the same matrices as above: the view takes the world into the camera's view space, the projection that into clip
+  space, without jitter (the jitter still goes in `jitter`).
+- `cameraBufferBefore`: the same for the frame before, or null: the core keeps its own GPU copy of the buffer you
+  handed at this view and purpose's call in the frame before. Without one (the first call, after a gap or out of step)
+  this frame's camera stands for both, as a first frame's matrices do: the world's vectors are zero for that frame
+  (said once: `cameras on the GPU: no camera for the frame before ...`).
+- `projectionForward`: 1 when the projection's w is z, -1 when it is -z. The core can't read the buffer to see it,
+  and the head's options need it: 0 leaves them off (`asked, cameras on the GPU without projectionForward ...`).
+- `postProjection`, `postProjectionBefore` (both paths; all zero is identity): a matrix after the projection,
+  clip' = clip x postProjection. A focus view drawn through a remap of its eye's clip hands the remap here. With
+  cameras on the GPU a focus view's head is its eye's, so a focus camera turned against its eye needs its matrices as
+  numbers.
+- `depthTerms` stay numbers you hand over (near and far change rarely: a late read-back serves).
+
+The core never maps or reads these buffers. At each call it copies `cameraBuffer` on the GPU into the start of a
+16 KB buffer of its own (the next frame's "before"; every buffer its shader reads is the size the shader declares, so
+the debug layer has no "buffer too small" to say), binds them to its vertex shader, and builds the reprojection
+there, once per vertex of its one triangle: the products, the inverse, and the head's path from its own head poses.
+For a view whose last column is 0, 0, 0, 1 (an affine view: every ordinary camera) it forms the frame before's view
+as seen from this frame's without ever letting the two cameras' absolute translations meet: their difference, exact
+in floats for nearby cameras, and the small rotation between them. So a camera kilometres from the origin keeps its
+precision: in the tests, a 2048-pixel focus-like view 10 km from the origin, a cockpit 0.3-1 m away and the world
+5-50 m away, the car at 60 m/s and 72 frames a second with a head turn, the GPU path is within 0.01 real pixels of
+the numbers path beyond the half floats' own rounding (the old whole-matrix inverse was off by 1.2 pixels on the
+cockpit with the head alone moving). A view that isn't affine is inverted whole: right, but less precise far from
+the origin, and the probe line below says so.
+
+A wrong offset or a matrix with no inverse can't be refused at the call (the core never reads the buffer back), so
+the vectors are zero for it. The core checks it without waiting: at a view and purpose's first call with buffers, and
+whenever the buffer's size, the offsets or the layout change (with `[experiment] vectors_service_log=1` also every
+90 calls), its vertex shader's verdict is read back a few calls later, and the log says either
+`cameras on the GPU: the matrices at +<v> and +<p> invert (determinants <dv> and <dp>)` or `cameras on the GPU: the
+matrix at +<off> can't be inverted (all zero? a wrong offset?): the vectors are zero until it can`. A wrong offset
+shows as that second line. The shaders for
+this path are compiled once per process for Shader Model 5 (a feature level 11 device: its bytecode carries the
+`precise` that keeps the relative translation exact to the driver), on a thread of their own (about half a second),
+started by the first call
+that hands buffers; until then such calls are refused (`the GPU cameras' shaders are being made ...`): no vectors for
+those frames, and no stall on the game's thread. The compiled code outlives the session: a later session (or device)
+only makes the shaders from it, at once. Refusals with their own reasons: a buffer that isn't a constant
+buffer, one larger than 16384 bytes, an offset past the buffer or not a multiple of 16, a `cameraLayout` bit the core
+doesn't know, a buffer or depth texture of another device than the context's. The state line ends `; cameras on the GPU (a <n>-byte buffer, view at byte <v>, projection at <p>[,
+column-major]; the frame before's handed over|the core's copy)`.
+
+**Moving volumes** (the struct's last fields, appended to ABI 1 on 2026-12-16; all 0 or null: none, the vectors exactly
+as before). Other vehicles, their wheels and people move on their own; without help they get the world's vectors and
+smear or double under frame generation and an upscaler. Hand them as volumes: shapes in each object's own space,
+with the object's world matrix this frame and the frame before. A pixel whose point (from the depth and this frame's
+camera) lies inside a volume, in that object's space this frame, takes the object's rigid motion: where that point of
+the object was in the frame before, through the frame before's world matrix and camera, in the vectors' own convention
+(render pixels, to where it was, no jitter) and for both purposes (frame generation's with the head's motion taken out
+as for the world, the upscaler's with it in).
+
+**Units.** The helper's unit is your world's: whatever `viewMatrix` maps (metres where the head's options are used,
+since the tracking space is in metres). Extents, `volumeMaxMove` and the log's distances ("units") are in it. Nothing
+in the volumes assumes metres or car sizes: the move limit's default is relative to each volume's size, and which
+volume is the smaller is decided on a log scale of its size (2^-20 to 2^40 cubic units, about 1e-6 to 1e12).
+
+- **A volume** (`SqvfrVectorsVolume`, an array of `volumeCount`, at most `SQVFR_VECTORS_MAX_VOLUMES` = 256; the first
+  one's `size` is the array's stride, as every sized array, from 40 bytes (up to `extents`: no `axis`, so boxes and
+  ellipsoids only) to 4096; outside that range none are taken): `shape`, `centre`, `extents` and `axis` in the object's
+  own space and units, numbers on the CPU; `group`; `flags`; `matrix`; `parent`.
+  - `SQVFR_VOLUME_BOX`: centre +- extents along the object's x, y, z. `SQVFR_VOLUME_ELLIPSOID`: semi-axes
+    `extents[0..2]` along x, y, z. `SQVFR_VOLUME_CAPSULE`: the points within `extents[0]` of the segment centre +-
+    `extents[1]` x `axis` (a length of 0 is a sphere). `SQVFR_VOLUME_CYLINDER`: radius `extents[0]` about `axis`
+    through the centre, `extents[1]` each way along it. `axis` any length above 0 (the core normalises it).
+  - A shape the core doesn't know, an extent not above 0, a value that isn't finite, an axis of length 0, a `matrix`
+    past the matrices handed, or a `parent` that can't be (below) skips that volume (counted, said once); the others
+    are taken. More than 256: the first 256 taken.
+  - `group`: one number per object model and part ("model 12's body", "model 12's left wheel"). Pairing by nearest
+    (below) stays within a group.
+  - `flags`: `SQVFR_VOLUME_OVER_HEAD_BOX`: this volume wins over the head box (by default the head box wins). Other bits
+    are reserved: set them 0 (the core ignores them).
+  - `matrix` (0: the matrix at this volume's own index; n: the one at index n - 1): several volumes of one body can
+    share the body's matrix.
+  - `parent` (0: none; n: the volume at index n - 1 of the same call): parts of one vehicle: give each its body as
+    parent. Used by pairing by nearest (below).
+- **The world matrices** (`volumeMatrixCount` of them; 0: one per volume): 4x4, row-major, row vectors, the object's
+  space into the same world as `viewMatrix`, affine: the last column exactly 0, 0, 0, 1, as a rigid object's motion is
+  (one that isn't is not paired, counted in `volumesNoInverse`: with kilometres of translation a last column off by
+  a float's rounding would move the object by centimetres). A view that isn't exactly affine is inverted whole, as
+  the world's pass does it (right, less precise far from the origin, counted in `volumesGeneral`). Either as numbers
+  or on the GPU:
+  - `volumeMatrices`: 16 doubles per matrix, this frame's; `volumeMatricesBefore` the frame before's by the same index,
+    or null: the core's own copy (below). With `volumeMatrices` set the buffers aren't read. Doubles are kept as two
+    floats each on the GPU, so a game with double-precision positions keeps them.
+  - `volumeBuffer`: an `ID3D11Buffer` (a constant buffer, a vertex buffer, a shader resource buffer; not a structured
+    one) with this frame's matrices as 4x4 floats, matrix i at byte `volumeOffset + i x volumeStride` (multiples of 16,
+    the stride at least 64), `volumeLayout` `SQVFR_VECTORS_CAMERA_COLUMN_MAJOR` when stored transposed (another bit:
+    the buffer refused). The core copies the range on the GPU (`CopySubresourceRegion`, never read back), at most
+    1 MB: a game's per-object constant buffer copied whole for each object works while matrices x stride stays under
+    that (256 objects at up to 4 KB each); with a larger stride copy just each object's 64-byte matrix into a compact
+    buffer of your own (stride 64). For a game that writes its object matrices through write-only mapped memory (as
+    the GPU cameras above), copy each object's buffer on the GPU at its draw into your own buffer. `volumeBufferBefore`
+    the frame before's in the same layout, or null: the core's own copy. The documentation of `CopySubresourceRegion`
+    names no limit on partial copies out of a constant buffer, and the cameras' path does the same; a copy can't report
+    failure, so a buffer that didn't copy shows in the late probe as matrices that can't be used.
+- **The frame before.** Handed by you (numbers or buffer): pairs by index, volume i with matrix i before; a matrix of all
+  zeros there means "none for this one". Null: the core's own copy, kept **per view and purpose** as the cameras' is:
+  the volumes and matrices of this view and purpose's call in the frame before (frames counted at the core's
+  xrEndFrame). So each view may hand its own, culled list: view 1's frame before is view 1's own last call. There is
+  none at a view's first call, after a frame without one (a gap), after a call with no volumes, and for a call **out
+  of step**: one that sees a newer eye pose than its call before with no xrEndFrame between (a call for the next frame
+  made before your xrEndFrame of this one), or a second, different volume input for the same view and purpose in one
+  frame. Those have no frame before (the world's vectors on them), said once; they are never paired with the frame
+  before last. A second call with the same input in one frame pairs as the first did.
+- **Pairing.** By index (the default): volume i with the frame before's volume i. With
+  `SQVFR_VECTORS_VOLUMES_PAIR_NEAREST` in `volumeFlags` (only with the core's own copy): on the GPU, with no read-back,
+  each volume without a parent takes the nearest usable volume of the frame before in its group (by the distance
+  between their centres in the world; a volume skipped, singular, not affine or all zero is never a candidate), kept
+  only if that one's nearest usable volume of this frame in the group is this volume again (mutual nearest; ties to the
+  lower index). A volume with a `parent` is paired after its parent, among the frame before's volumes of its group
+  whose parent is its parent's pair, by nearest place **in the parent's own space** (one to one as above): a part keeps
+  its place on its body from one frame to the next, so repeated parts along the motion pair right at any speed (a front
+  and a rear wheel of one model 2.7 units apart on a car moving 1.67 a frame: by nearest in the world the rear wheel
+  takes the front wheel's place, a mutual and wrong pair; through the body each takes its own). A part whose parent has
+  no pair has none. Parents may nest 4 deep; a parent index past the call's volumes, its own, or a loop skips that
+  volume. Either way a pair further apart than the move allows counts as no frame before: `volumeMaxMove` world units a
+  frame, or (0) 10 times the volume's own size (its bounding radius in the world: a 0.35 m wheel 3.5 m, a 2.5 m car
+  body 25 m; for a part, its movement in its parent's space). What pairing by nearest gets wrong, by design:
+  - Several of one group in a tight bunch moving more than about half their spacing a frame: mutual nearest can make a
+    wrong pair (three boxes 1.2 apart moving 0.7: the first pairs with the second's place, the second is left without
+    a pair). Give each vehicle's parts its body as parent, and keep groups per model.
+  - Where nearest isn't mutual a volume is left without a pair for that frame (an enclosing volume's motion, or the
+    world's) rather than paired wrongly.
+  - Cost, once per call whose input or frame before differs from the others' (shared otherwise): a draw of 256 pixels
+    per parent depth (one without parents), each volume testing the frame before's volumes and this frame's: about
+    131,000 distances for 256 volumes.
+- **Which motion a pixel takes.** The head box (when on) first, unless the volume holding the point has
+  `SQVFR_VOLUME_OVER_HEAD_BOX` (your own vehicle stays with the head box); then the smallest volume (by its volume in the
+  world: shape volume x the matrix's scale, compared on a log scale) that holds the point and has a frame before; then
+  the world's. A volume without a frame before takes no part: its pixels keep what they would have without it (an
+  enclosing volume's motion, or the world's). Membership is by the pixel's own depth: the background seen past an
+  object's silhouette lies far behind it, outside its volumes, and keeps the world's motion. Only what is physically
+  inside a volume moves with it (the road under a body volume that reaches too low, a second car touching it): fit
+  volumes close.
+- **Cameras on the GPU without a camera for the frame before** (the first call, after a gap or out of step, and no
+  `cameraBufferBefore`): the world's vectors are zero that frame, and the volumes sit it out (said); their set is still
+  kept, so the next frame pairs them.
+- **Precision.** The object's place in the camera is formed as world matrix x view with its translation (t_world x
+  A_view + t_view) in two-float arithmetic, so kilometres from the origin cancel exactly before anything meets the
+  projection, and each volume's depth is re-based at its own centre so ordinary depth near 1 keeps its precision. The
+  shaders are compiled for Shader Model 5 (a feature level 11 device; below it volumes are skipped, said), whose
+  bytecode carries `precise` to the driver's compiler (Shader Model 4's has no such mark); a self-test of the
+  shaders' own two-float functions on each device (and one of the GPU cameras' own `relative_view`, with the cameras)
+  checks it and says so in the log. In the tests (a 2048-pixel narrow view, ordinary depth to 15 km, 10 km from the
+  origin, the camera at 60 m/s turning, a car 12 m ahead at 60 m/s with its wheel at 80 rad/s, every matrix a float)
+  the vectors are within 0.0001 pixels of the answer worked out in doubles beyond the half floats' own rounding, from
+  numbers and from a buffer alike, over every pixel of the car (a point within its own depth's precision of a volume's
+  boundary may be decided either way).
+- **Cost, per view.** The first call of a frame that hands volumes: the world's draw, the pairing (one draw of 256 x 1
+  pixels per parent depth), one prep draw (257 x 14 pixels: each volume's matrices for this view), one instanced draw
+  of a rectangle per volume (4 vertices each; volumes without a frame before draw nothing) with a depth clear, and the
+  uploads (the shapes; the matrices as numbers, or one GPU copy of your buffer's range). Every later call in the frame
+  with the same input and frame before (another view, the other purpose) shares the uploads and the pairing: three
+  draws, a clear and one constant upload. The rectangle's pixels test the pixel's point against the shape (about 15
+  loads each, the same addresses across a volume's pixels); overlapping volumes each run, and the depth test keeps the
+  smallest. So the cost follows how much of the view the volumes' rectangles cover, not their count. Per call, while
+  none is pending, the core copies two rows of 256 texels (8 KB: the pairing and this view's validity) into a staging
+  texture and maps it at a later call without waiting: the late counts and the probe line. The depth target of the
+  proxy pass is one per view size in use (D3D11 binds a depth view only with render targets of its size).
+- **What the call says.** `SqvfrVectorsOut` (appended): check `volumesTaken` first (a core built before the volumes
+  leaves every count 0). At the call: `volumesTaken`, `volumesSkipped`, `volumesWithBefore`. Late, from a read-back
+  `volumesLateCalls` calls old (-1 until the first on this core): `volumesPaired`, `volumesJumped` (further than the
+  move allows), `volumesUnpaired` (no one-to-one pair, no frame before, or a parent without a pair),
+  `volumesNoInverse` (a world matrix that can't be inverted or isn't affine, or a camera that can't be inverted),
+  `volumesGeneral` (paired through a view that isn't affine: the
+  general inverse), `volumesThroughParent` (paired through their parent).
+- **Bad input never fails the call.** A count with no array, an element size outside 40 to 4096, a stride below 64 or
+  not a multiple of 16, a buffer too small for the count or past the 1 MB copy, a structured buffer, one of another
+  device, an unknown layout bit: none taken, the world's vectors made, one line. A bad `volumeBufferBefore`: the core's
+  own copy used instead, one line. Each reason is said once per view and purpose (and every 1000th time), whatever
+  numbers it carries. The volumes' shaders are compiled once a process on a thread of their own (one to two seconds),
+  started by the first call that hands volumes (GPU cameras alone never make them); until then volumes are skipped (`the
+  volume shaders are
+  being made ...`), the world's vectors made. `volumeReserved` must be 0 (another value is ignored, said).
+
+An example, in general terms. A vehicle: one box for the body (its floor a little above the road, so the road under
+it isn't taken), and one cylinder per wheel with the wheel's own world matrix (its spin is in that matrix) and the body
+as its `parent`: centre the hub, `axis` the axle, `extents[0]` the tyre's radius, `extents[1]` half its width. The
+wheel is smaller than the body, so where they overlap the wheel wins and the spokes get the wheel's rotation. With
+several vehicles of one model whose draw order changes, `SQVFR_VECTORS_VOLUMES_PAIR_NEAREST`, a group per model for the
+bodies and a group per wheel model. Your own vehicle: no volumes, the head box (or volumes with
+`SQVFR_VOLUME_OVER_HEAD_BOX` if you want them to win). Far vehicles: the body alone. A person: a capsule per limb with
+the torso as parent, or one for the whole body far away. Known limit: spokes that turn more than half their spacing
+between two real frames (the wagon-wheel effect) can't be made right by any vector; giving fast wheels no volume of
+their own (they follow the body) is the honest fallback, and that choice stays in your mod.
+
+**What you get** (`SqvfrVectorsOut`): `motion` and `depth` as shader views (`R16G16_FLOAT` vectors, `R32_FLOAT` depth
+copied from your rect), their textures (`motionTexture`, `depthTexture`), `width` and `height` (the view's render size,
+also `viewWidth`, `viewHeight`), the `depthTerms` and `jitter` you gave, `fresh` 1, `headRemoved` 1 when the head's
+motion is out (0 on a view's first frame, before the core has a pose for its frame before, or when the projection's
+shape doesn't allow it: frame generation then takes it out itself), and `headBox` 1 when the box was applied. The
+vectors are in render pixels, x right, y down, from where a pixel's point is now to where it was in the frame before,
+both places without jitter. They are the core's textures on your device: valid until your next `vectors_make` for the
+same view and purpose, or the session's end; never release them. For frame generation, fill your `framegen_view`
+answer with `sqvfr::framegen_view_from(out, view)` (it sets motion, depth, sizes, terms, `fresh`, `headRemoved`,
+`jitter` and `api` 0, and leaves your reactive and glass fields as they are; pass `fresh` false for a result from an
+earlier frame).
+
+**How to call it.** Once a frame for each view and purpose you use, on the thread that draws with the game's immediate
+context, after the view's depth is complete. The core draws with its D3D11 hooks bypassed (your observers don't see
+its calls), sets your predicate off for its draw (it can't skip the draw and leave old vectors marked fresh), puts the
+context's state back before it returns and never waits on the GPU. Put back: the input assembler, the vertex and pixel
+shaders, the pixel shader's constant buffer and resource in slot 0, the output merger's targets and depth (your depth
+bound as a depth target again included) with its UAVs, blend, depth-stencil and rasterizer state, the viewports and
+the predicate; with volumes also the vertex shader's resources 0-2, the pixel shader's constant buffers 0-2 and
+resources 0-6. Not touched: stream-output targets (no geometry shader in its draw). The geometry, hull and domain
+shaders are set off for its draw and come back without class instances (only a game using class linkage on those
+stages would notice). It holds no reference on your depth after the call. Everything is let go at the session's end.
+
+**What stays in your mod.** Your game's tuning: the box's size (how far the cockpit reaches), which views you hand
+over, when your depth is complete, any jitter you draw with, which draws are other objects, how their volumes are
+fitted and grouped, and how far away they get detail. The core only does the maths every game shares.
+
+**The log lines** (in the game's session log):
+
+| The line | What it tells you |
+| --- | --- |
+| `vectors: <modId>: view <n> (<purpose>): <w>x<h> at <x>,<y> of a <W>x<H> depth (<format>), depth terms <a> + <b> / distance; head box <state>; head's motion taken out: <state>` | The first call for that view and purpose, and each change of size, format or what the head's options could do. A state is `not asked`, `applied`, `applied, the head taken as still this frame (...)`, or `asked, ...` with why it is off (no located eye pose yet; no pose for this view's frame before, normal on the first call, after a gap or out of step; the projection, or the frame before's, isn't w = z or w = -z; the game locates its views only in a head-locked (VIEW) space). The first call's one-frame states don't log again when the next frame has the pose. |
+| `vectors: <modId>: view <n> (<purpose>): a gap of <n> frames since its last call: the head taken as still in the box and its motion left in for this frame (<n> gaps so far)` | Once at the first gap of a view and purpose that asks for a head option, then every 1000th. Expected after a pause or a menu; many in a row mean the mod skips frames, or calls after its xrEndFrame. |
+| `vectors: <modId>: view <n> (<purpose>): out of step: a new eye pose arrived since its last call while the core saw no xrEndFrame between them: ... (call vectors_make before your xrEndFrame of the frame its views were located for; <n> so far)` | Once at the first such call of a view and purpose that asks for a head option, then every 1000th. The mod calls for the next frame before the xrEndFrame of this one, or the game locates a frame ahead: move the call. |
+| `vectors: <modId>: view <n> (<purpose>): no call for its eye (view <e>) in this pose sample: the focus camera is taken to look where its eye looks ...` | Once per focus view and purpose with a head option on. Right for a focus view drawn off-axis from its eye's camera; for a focus camera turned against its eye, call the eye first each frame. |
+| `vectors: <modId>: view <n> (<purpose>): the depth terms handed over (...) aren't the projection's (...)` | Once a view and purpose: your `depthTerms` don't match your projection's. The vectors read the depth through the projection, frame generation through the terms: fix whichever is wrong. |
+| `vectors: the GPU cameras' shaders made on this device (compiled in <n> ms on a thread of their own)` | Once per device and session, at the first call that hands its cameras as buffers once the shaders are compiled (the compile itself is once per process). |
+| `vectors: the GPU cameras' shaders couldn't be made on this device: <compiler errors>` | Once per device and session: the GPU cameras' calls are refused (`the GPU cameras' shaders couldn't be made on this device`). Hand the matrices as numbers. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the matrices at +<v> and +<p> invert (determinants <dv> and <dp>[; the view isn't affine: ...])` | A few calls after the first call with buffers, and after each change of the buffer's size, offsets or layout: the camera checked. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the matrix at +<off> can't be inverted (all zero? a wrong offset?): the vectors are zero until it can` | The same check failed: most often a wrong `viewOffset` or `projectionOffset`, or the wrong buffer. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: the focus camera is taken to look where its eye (view <e>) looks (...)` | Once per focus view and purpose with a head option on and cameras on the GPU: right for a focus view drawn as a remap of its eye's clip (`postProjection`); a focus camera turned against its eye needs its matrices as numbers. |
+| `vectors: <modId>: view <n> (<purpose>): cameras on the GPU: no camera for the frame before (...)` | Once per view and purpose: a call with buffers and no frame before's camera (its first, after a gap or out of step); the world's vectors are zero that frame. |
+| `vectors: <modId>: view <n> (<purpose>): refused: <why> (<n> refused so far)` | Not made (`vectors_make` false, `out` untouched). Logged when the reason changes, and every 1000th time. A head box side below 0 has its own reason (`a head box side below 0 ...`). |
+| `vectors: <modId>: view <n> (<purpose>): volumes: <h> handed, <t> taken, <s> skipped (<m> matrices); matrices as numbers\|matrices in a GPU buffer (from byte <o>, every <s> bytes[, column-major])\|no matrices taken; the frame before's handed over\|the core's copy (this view and purpose's last call); paired by index\|by nearest within a group (one to one); at most <x> units\|10 times each volume's size a frame` | At the first call that hands volumes and whenever the way they're handed changes (the counts are in the line but not compared: a count that changes every frame doesn't log again): what the core took and how it pairs them. `no matrices taken`: the input was set aside (the issue line says why). |
+| `vectors: <modId>: view <n> (<purpose>): volumes: <why> (<n> so far)` | Something about the volumes was wrong or missing; the vectors were still made. Each reason once per view and purpose, then every 1000th time (the count is per reason; the numbers in the line are the call's it was said at). The reasons: `a volume skipped: <why>` with `<why>` one of `a shape the core doesn't know`, `a centre, extent or axis that isn't finite`, `an extent not above 0`, `a capsule's or cylinder's axis of length 0`, `a matrix index past the matrices handed`, `a world matrix that isn't finite`, `a parent index past the volumes, or its own`, `a parent chain that loops or runs deeper than 4`; `volumeCount <n> is over the 256 the core takes: the first 256 taken`; `<n> matrices are over the 1024 the core takes: the volumes naming the others skipped`; `a volume flag the core doesn't know (ignored)`; `volumeMaxMove below 0 or not finite: the default (10 times each volume's size) taken`; `volumeCount <n> but no volumes array: none taken`; `the first volume's size <n> (the array's stride) is outside 40 to 4096 bytes: none taken`; `a volume layout bit the core doesn't know: none taken`; `volumes without world matrices (neither volumeMatrices nor volumeBuffer): none taken`; for the volume buffer (`the volume buffer ...: none taken`) or the frame before's (`the frame before's volume buffer ...: the core's own copy used instead`): `isn't an ID3D11Buffer`, `belongs to another device than the context's`, `is a structured buffer (the core copies from a plain one)`, `'s offset <o> or stride <s> isn't usable (multiples of 16, the stride at least 64)`, `'s <n> matrices every <s> bytes span <b> bytes (the core copies at most 1048576: copy just the matrices into a compact buffer of your own)`, `is <n> bytes: <m> matrices from byte <o> every <s> bytes don't fit`; `out of step: a new eye pose since this view and purpose's last call with no xrEndFrame between (call vectors_make before your xrEndFrame of the frame its views were located for): no frame before for it`; `a second, different volume input for this view and purpose in one frame (the next frame's, made before the core's xrEndFrame of this one?): no frame before for it`; `no camera for the frame before (cameras on the GPU: the first call, after a gap or out of step, and no cameraBufferBefore): the world's vectors are zero this frame, the volumes sit it out (kept as the next frame's frame before)`; `volumeReserved is <n>, not 0: ignored`; `the volume shaders are being made (on a thread of their own, at the first call that hands volumes): none taken this frame`; `the volume shaders couldn't be made on this device: none taken`; `the volumes' textures couldn't be made: none taken`; `the volume set or its pairing couldn't be made (32 sets in use?): none taken`. |
+| `vectors: <modId>: view <n> (<purpose>): volumes (read back <k> calls late): <n> in the set, <p> paired (<a> through a parent, <g> through the general inverse), <j> moved further than <x> units\|10 times its size a frame, <u> without a pair, <x> with a matrix that can't be used; #0 (group <g>): <d> units away, <w> units a frame against the world, <c> against the camera, world matrix scale <s>[, through a view that isn't affine (inverted whole)][ (moved further than allowed: no frame before)\| (no one-to-one pair)\| (its parent has no pair)]; ...` | The late probe, never waited for: at its first read-back, when the form above changes, when matrices that can't be used, the general inverse, parents or the first pairs appear, and every 90 calls with `vectors_service_log`. Up to 8 volumes: their distance from the camera, their speeds against the world (for a part, in its parent's space) and against the camera, and their world matrix's scale (the cube root of its determinant: 1 for a rigid object; 0 or a strange number means a wrong offset, stride or layout). A volume that can't be used shows as `its world matrix can't be inverted or isn't affine, or the camera can't be inverted (world matrix scale <s>: all zero? a wrong offset, stride or layout?)`; one without a frame before as `no frame before`. |
+| `vectors: the volume shaders made on this device (compiled in <n> ms on a thread of their own)` / `... couldn't be made on this device: <errors>` / `vectors: the volume shaders need a feature level 11 device (...): this device is below it, volumes are skipped` | Once per device and session. |
+| `vectors: the volume shaders' precise arithmetic holds on this device (10 km from the origin: <e> units off)` / `vectors: the volume shaders' precise arithmetic does not hold on this device: object vectors far from the origin lose precision (about <n> px at 10 km for an object 10 units away in a 2600-pixel eye; <e> units off; an error-free sum's error gave <v>, wanted 1)` | Once per device and session, a few calls after the first call that hands volumes: the shaders' own two-float functions run on values that show a driver reassociating or fusing what `precise` forbids. The second line means objects far from the origin are less precise on this driver; near the origin nothing changes. |
+| `vectors: the GPU cameras' precise arithmetic holds on this device (10 km from the origin: <e> units off)` / `vectors: the GPU cameras' precise arithmetic does not hold on this device: cameras far from the origin lose precision (their relative translation <e> units off at 10 km)` | Once per device and session, a few calls after the first call with GPU cameras: the cameras' shader's own `relative_view` on two views 10 km out. |
+| `vectors: the GPU cameras' shaders need a feature level 11 device (...): this device is below it` | Once: GPU cameras are refused on a device below feature level 11 (their shaders are Shader Model 5, for `precise`). |
+
+`[experiment] vectors_service_log=1` in the launch's ini adds a line every 90 calls per view and purpose with the
+jitter, the clip shift, the head options' state and the gaps and out-of-step calls counted (off by default). An older
+core has no entry: `sqvfr::vectors_offered` is false and `sqvfr::vectors_make` answers false without touching `out`.
+
+### The upscaler service: the details
+
+`sqvfr::upscale_*` (`host->upscale_start`, `_state`, `_jitter`, `_evaluate`, `_stop`, appended to ABI 1 on 2026-12-16)
+run your views through NVIDIA DLSS (DLAA, or super resolution on a focus view drawn smaller) or AMD FSR (its native AA,
+or upscaling). You find the views in your game and draw them with the jitter the core gives; the core does the
+upscaler. Every fix for your own game (glass, lights, a TAA chain of the game's own, anything about its cars) stays
+in your mod, around these calls: the service is the same for every game. On a core without the entries
+`sqvfr::upscale_offered` is false and every wrapper answers false and leaves your structs as they were: draw as
+without an upscaler.
+
+**One convention for everything** (`mod_api.h` above `SqvfrUpscaleStart` has it in full):
+
+- Views: 0-1 the eyes, 2-3 their focus views. One feature each.
+- **Jitter**: the projection's sub-pixel jitter in the view's render pixels, x right, y down: the image is moved by it.
+  Put it into your projection as the clip shift (2 jx / renderWidth, -2 jy / renderHeight), added to clip x and y
+  (times w) after the projection; `upscale_jitter` hands you that shift too. The same convention as
+  `SqvfrVectorsView::jitter`. The phase moves on once a frame, at the core's xrEndFrame.
+- **Motion vectors**: `R16G16_FLOAT`, render pixels, x right, y down, from where a pixel's point is now to where it
+  was in the frame before, both places **without** jitter (no jitter, and no jitter difference, in them). That is
+  exactly what `vectors_make` with `SQVFR_VECTORS_UPSCALER` makes: pass its `motionTexture` as `motion`, origin 0, 0,
+  and its `jitter` field is the jitter you gave it.
+- **Depth**: `depthTerms` as for convergence and the vector helper, depth = a + b / distance in metres (the table in
+  "Convergence: the details"). The core reads from them whether your depth is reversed (1 near) or ordinary, whether
+  the far plane is infinite, and the near and far planes FSR asks for. A change of convention makes the feature again.
+- **Frames**: the core's xrEndFrame is the frame boundary: live settings are taken there, the jitter's phase moves on,
+  and a view's history counts frames evaluated one after the other. Call `upscale_evaluate` before your xrEndFrame of
+  the frame the view belongs to, on the same thread. (A game whose xrEndFrame isn't on its drawing thread isn't served
+  in this version; an entry for its own frame boundary can be appended.)
+- **Sizes**: a new render or output size is taken once it has held 500 ms; the view is left as drawn meanwhile, with or
+  without a feature made before (after a refusal too, and a return to an earlier size whose feature couldn't be made
+  again waits the same), and one view's feature is made a frame. One exception: a focus view drawn at its full size
+  right after its super resolution was refused (`renderScale` 1, the core's own answer) gets its DLAA at once. A render
+  size that changes every frame (a game's own dynamic resolution) therefore stays as drawn: hold the size, or wait for
+  the appendable optional largest render size (a feature made once at that size; 0 keeps today's behaviour).
+
+**Each frame, per view, in this order**
+
+1. `upscale_state`: whether it is on, and the size to draw at.
+2. `upscale_jitter` with the sizes you will draw at and upscale to: true, draw with `j.jitter`; false, draw with none.
+3. `upscale_evaluate` once the view is drawn, **whatever `upscale_jitter` answered**. False from `upscale_jitter`
+   means "draw without jitter this frame", not "skip the evaluation": it is false on a view's first frame, after a frame
+   without an evaluation, at a new size, mode or upscaler, and after a refusal or a failed evaluation, and it turns true
+   the frame after an evaluation was done. A mod that calls `upscale_evaluate` only when the jitter is true never gets
+   its first evaluation.
+
+**What you hand over**
+
+- `upscale_start(host, device, start)` once a session, with the game's `ID3D11Device`: `api` 0 (D3D11), `views` (bit n
+  for view n: `0x3` the eyes, `0xF` the eyes and the focus views) and `colourRange`: `SQVFR_UPSCALE_COLOUR_HDR` (linear
+  HDR, the scene before tone mapping: the upscaler's own exposure) or `SQVFR_UPSCALE_COLOUR_LDR` (already in 0..1).
+  True: the service is yours for the session (on or off now, as the player's `[dlss] on` says). False: it isn't, one
+  line says why; draw as without. Either way the headset menu offers its DLSS page for your game this session.
+- `upscale_state(host, state)` each frame before you draw, `state.view` set: `on`, `upscaler`
+  (`SQVFR_UPSCALE_DLSS` / `_FSR`), `renderScale` (1 for the eyes and DLAA; a focus view the player's focus mode, such
+  as 0.5 at Performance: draw it at `sqvfr::upscale_render_size(outputSize, renderScale)` each way), `mipBias` (the
+  player's texture sharpening: sample textures with it while the view is upscaled; 0 otherwise) and `jitterPhases`
+  (written on or off). While off: `on`, `upscaler` and `mipBias` 0, `renderScale` 1. Any thread, cheap.
+- `upscale_jitter(host, j)` each frame before you draw the view (above). Any thread.
+- `upscale_evaluate(host, context, view)` once per view and frame, on the thread that draws with the game's immediate
+  context, after the view's colour, depth and vectors are complete: `colour` and `colourRect` (x, y, width, height at
+  the render size), `depth` and `motion` with the render rectangle's top-left in each (`depthOrigin`, `motionOrigin`),
+  `output` and `outputRect` (any size at or above the render size: equal is DLAA / FSR's native AA, larger is
+  upscaling), `depthTerms`, `jitter` as you drew it, `reset` 1 when the history must go (a camera cut, a teleport, back
+  from a pause; the core also resets on its own after a frame without an evaluation and at every feature it makes or
+  makes again), and `fovY`, the view's vertical field of view in radians (FSR asks; 0: 90 degrees, said once). Your
+  depth may still be bound as the depth-stencil view: the core takes it off the output merger for its read and binds it
+  back. True: the output rectangle holds the result. False: the output is untouched; show the view as drawn (or
+  stretched, for a focus view drawn smaller). (On x64 `SqvfrUpscaleView` has 4 bytes of padding after `view`: unused.)
+- `upscale_stop(host, context)` at your session's end, on the thread that draws with the game's immediate context.
+  `context` is the start's `api`'s context (D3D11: the immediate context of the device you started with); null, or a
+  context of another device (one line says so), and the core uses that device's own immediate context. A new device
+  (the game made its device again) needs `upscale_stop`, then `upscale_start` with the new one. Not called, the core
+  does the same at the session's end on its own, on the thread that ends the session (the core's own DLSS is shut down
+  there too).
+
+**The format contract** (anything else is refused with a line naming the texture's size, format, samples and bind
+flags): every input a single-sample `ID3D11Texture2D` on the context's device. The colour bound as a shader resource
+in a typed format other than sRGB (an sRGB colour isn't taken in this version); the depth bound as a shader resource,
+`R32_FLOAT` or a typeless depth format (`R32_TYPELESS`, `R24G8_TYPELESS`, `R32G8X24_TYPELESS`, `R16_TYPELESS`); the
+vectors `R16G16_FLOAT` (copied, so no binding is needed); the output single-sample, default usage, in the colour's
+format family (the same typeless group: an `R16G16B16A16_FLOAT` colour into an `R16G16B16A16_*` output), and it may be
+the colour texture itself (the result lands over the view in place). Every rectangle inside its texture. NGX and FSR
+take whole textures, so the core copies your depth (through a small draw: a depth-stencil texture can't be box-copied)
+and vectors (and, under FSR, the colour) into its own at the render size, and the result back into your output
+rectangle. Under DLSS the colour is read where it is, and NGX writes the core's output texture in the colour's format
+as a typed unordered-access texture: a colour format the device can't write that way is refused up front under DLSS,
+the line naming the format (`R16G16B16A16_FLOAT`, `R11G11B10_FLOAT`, `R10G10B10A2_UNORM`, `R8G8B8A8_UNORM` and, where
+the device has it, `B8G8R8A8_UNORM` work). Under FSR the format goes to AMD's runtime, which says itself whether it
+takes it (a refusal is that view's feature line).
+
+**What the core does**: picks the upscaler and logs why: DLSS where the player's `[dlss] upscaler` is `dlss` and the
+GPU is NVIDIA's; FSR where the player asks for it, or where DLSS can't run (not an NVIDIA GPU, NGX refusing to start,
+a build without NGX). It makes a feature per view at its sizes, mode, the player's preset (the eyes' `eye_preset`, the
+focus views' `focus_preset`; NGX's default for the mode where the DLL lacks one), the FSR version and the depth's
+convention, and makes it again when any of them changes: sizes as above, a change of the player's settings once they
+have held 500 ms (texture sharpening alone at once). A focus view whose super resolution can't be made goes to DLAA
+until the focus mode, the upscaler or `on` changes (`renderScale` 1, said).
+
+The player's `[dlss]` settings drive it, live: `on`, `upscaler`, `focus_scale`, `focus_preset`, `eye_preset`,
+`texture_sharpening`, `fsr_version`, and `folder` (another `nvngx_dlss.dll`, read at the start). Its other keys (the
+light glow, the cars' motion) are other games' and change nothing here. They are each game's own (the launcher keeps a
+copy per game). Both places below offer only these controls.
+
+**Declare the service in `mod.json`**: a game whose mod calls `upscale_start` sets `"upscaler": true` in its `features`
+(section 7). The launcher can't know otherwise, before the launch, that the game uses it: with the key it shows the DLSS
+card (FSR's on a PC without an NVIDIA RTX card) on the game's Picture tab, and the game's first settings copy starts
+with DLSS off (the default; players turn it on per game) instead of as another game left it. Without the key,
+`upscale_start` still works, and the log says once `upscale: <modId>: the game <id>'s mod.json doesn't declare
+"features": {"upscaler": true}: ...`. With a `layout.json` of your own, list the core cards `dlss` and `fsr` on a page
+as well (a layout shows only the cards it names; without a layout, the default list has both): the launcher shows
+whichever of the two fits the player's PC.
+
+**The headset menu's DLSS page** shows for your game once your mod has called `upscale_start` this session, whether the
+start was done or not: after a start that failed (`[dlss] on=1` but no upscaler could start) the player can still turn
+DLSS off or pick the other upscaler there. While no upscaler runs, its changes are only saved; your next `upscale_start`
+(a later session, or one you call again) takes them. It stays offered across an `upscale_stop` followed by a start in
+the same session (a device change), and goes at the session's end.
+
+Within the core, NGX and FSR have one user: the service, or Sim-QVFR's own DLSS for the games it runs itself (those
+games never run beside a mod's game in one process). Whichever starts second is refused with a line naming the other,
+and neither shuts the other's down. It works with its D3D11 hooks bypassed (NGX's and FSR's starts, its per-frame work
+and its shutdown too: your observers see none of its calls), never waits on the GPU, keeps no reference on your textures
+after a call, and puts the context's state back after an evaluation. Put back: the input assembler (layout, topology,
+vertex and index buffers), the vertex, pixel and compute shaders with their class instances and, for those three stages,
+constant buffers 0-13, shader resources 0-31 and samplers 0-15, the compute UAVs 0-7, the geometry, hull and domain
+shaders (without class instances: only a game using class linkage on those stages would notice), the output merger's
+targets, depth view, UAVs, blend state with its factor and mask, depth-stencil state with its reference, the rasterizer
+state, viewports, scissors and the predicate (set off for its work). Not touched: stream-output targets; the geometry,
+hull and domain stages' constant buffers, resources and samplers; shader resource slots 32-127. Everything is let go at
+`upscale_stop` or the session's end: the features released, NGX and FSR shut down (also after a start of theirs that
+failed, so a later session in the same process tries again).
+
+**What stays in your mod**: finding the views, their colour and depth in your game, and where the scene is complete;
+drawing with the jitter (your projection, your way); your game's vectors, or `vectors_make`'s; every fix for your
+game's artefacts and every tuning value, in your settings. Section 11 has the upscaler's own pitfalls a mod meets: a
+game that resolves its scene two ways, a focus mask's hole in the inputs, a target still bound when you read it.
+
+**Driven by the player's switch**: the service is the player's `[dlss] on` at your `upscale_start` and live after it.
+A mod that starts it only when the launch's `[dlss] on` is 1 (reading the launch's ini, `host->ini_path`) costs nothing
+in a game played without it; one that starts it always lets the player turn it on live from the headset. Either way,
+when your game can't feed the service on a setup (its anti-aliasing off, a resolve you don't recognise), stop it with
+`upscale_stop`, say so in one log line, and draw as without it: never a picture half upscaled.
+
+**Not in this version** (each can be appended as an optional input whose default is today's behaviour): moving
+objects' own motion (object slots), half-size vectors, a bias / reactive mask, an exposure scale, a largest render size
+for dynamic resolution, D3D12 games, DLSS-NR, a frame-boundary entry for a game that ends frames on another thread.
+
+**The log lines** (in the game's session log):
+
+- `upscale: <modId>: started: views <list>; colour <range>; [dlss] on=<0|1>, ...; jitter <n> phases`: `upscale_start`
+  true, with the player's settings; ends `; off now (...)` when it is off.
+- `upscale: <modId>: not started: <why>`: `upscale_start` false, the one line: api, no views, a second start, NGX and
+  FSR held by the core's own DLSS views, a build without NGX and FSR, or `no upscaler could start: <why>`.
+- `upscale: <modId>: <NVIDIA DLSS|AMD FSR> runs the views (<why>)`: Which upscaler, and why (the player's `upscaler`, or
+  `AMD FSR where DLSS can't run: ...`).
+- `upscale: <modId>: no upscaler runs: <why>: the views left as drawn until the settings change`: Later in the session
+  (a live change), neither could start.
+- `upscale: <modId>: view <n>: feature made in <ms> ms: <w>x<h> to <ow>x<oh> (<mode>), ...`: A feature made; `remade ...
+  (<what> changed)` when made again. The milliseconds are the hitch.
+- `upscale: <modId>: view <n>: its feature at ... couldn't be made (<NGX|FSR> 0x<code>): ...`: NGX or FSR refused those
+  sizes and settings; not tried again until they change.
+- `upscale: <modId>: view <n>: the core's textures for its feature at ... couldn't be made on this device (...)`: Its
+  own copies couldn't be made (memory, or the output's format): not tried again until they change.
+- `upscale: <modId>: super resolution on the focus views off until the settings change: ...`: A focus view's upscale
+  couldn't be made: their render scale is 1.
+- `upscale: <modId>: view <n>: a new size <w>x<h> to <ow>x<oh>: left as drawn until it holds 500 ms`: A new size
+  settling.
+- `upscale: <modId>: view <n>: refused: <why> (<n> refused so far)`: `upscale_evaluate` false, the output untouched:
+  when the reason changes and every 1000th.
+- `upscale: <modId>: view <n>: the evaluation failed (<NGX|FSR> 0x<code>; <n> failed so far): ...`: NGX or FSR failed
+  the evaluation (the first five, then every 1000th).
+- `upscale: <modId>: settings taken at the frame boundary: [dlss] ...`: The player changed the DLSS page; `off (the
+  player's [dlss] on=0): ...` when turned off.
+- `upscale: <modId>: view <n>: no fovY handed over: AMD FSR is told 90 degrees`: Once per view under FSR.
+- `upscale: <modId>: upscale_stop's context isn't of upscale_start's device: ...`: `upscale_stop` got another device's
+  context: the start's device's own was used.
+- `upscale: <modId>: view <n>: <e> evaluated, <f> failed, <r> remade, <x> refused, ...`: Each view you declared, at
+  `upscale_stop` or the session's end, then `stopped (...): features released, ...`.
+
+`[experiment] upscale_service_log=1` in the launch's ini adds a line every 90 evaluations per view (its feature, the
+jitter, whether the history was kept, the near and far planes, fovY, the frame time and the counters); off by default.
+
+**With frame generation**: the same `vectors_make` serves both, one result per purpose: ask
+`SQVFR_VECTORS_UPSCALER` for `upscale_evaluate` and `SQVFR_VECTORS_FRAMEGEN` for `framegen_view`. Hand frame
+generation the jitter you drew with (its `jitter` field), as before.
 
 ### Frame generation: is it running?
 
@@ -1339,7 +1837,10 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
 | `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
 | `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
-| `d3d12_multiview` | Appended to ABI 1 (2026-12-15), experimental. The D3D12 single-pass stereo to four views service's table (section 2, "D3D12 single-pass stereo to four views"). Null or beyond `size` from an older core: not offered. |
+| `focus_mask_mesh` | Appended to ABI 1 (2026-12-12). The focus mask's triangles for your focus view's size, from the area and margin `qvfr_set_focus_mask` gave you with `qvfr_set_focus_visible`'s four values in `area.visible`, and the share of the view's texels they cover (`sqvfr::focus_mask_mesh`; section 5, "Focus mask and corner radius"). Ask when an input changes, not every frame (the core keeps the last few meshes, so the wrapper's count-then-fill builds one). Any thread; a brief lock. Logs `focus mask mesh (<modId>): asked for <shape>, margin <n> texels, a <w>x<h> focus view: <v> vertices (<t> triangles), <p>% of its texels saved` for a set of inputs not among the last few asked (32 lines a process). 0 and an empty mesh from an older core (`sqvfr::focus_mask_mesh_offered` false): draw no mask. |
+| `vectors_make` | Appended to ABI 1 (2026-12-12). The vector helper: one view's motion vectors made by the core from its depth and its camera of this frame and the frame before, into the core's own textures (`sqvfr::vectors_make`, `sqvfr::framegen_view_from`; section 5, "The vector helper: the details"). Once a frame per view and purpose, on the thread that draws with the game's immediate context. Logs `vectors: <modId>: view <n> (<purpose>): ...` at the first call and each change, `... refused: <why>` when it can't. 0 from an older core (`sqvfr::vectors_offered` false): make your own vectors or report none. Appended to its structs (2026-12-16): moving volumes (`SqvfrVectorsView::volumes` to `volumeMatrixCount`, `SqvfrVectorsVolume`, `SqvfrVectorsOut::volumesTaken` to `volumesThroughParent`); a core built before them ignores them and leaves the counts 0. |
+| `upscale_start`, `upscale_state`, `upscale_jitter`, `upscale_evaluate`, `upscale_stop` | Appended to ABI 1 (2026-12-16). The upscaler service: your views through DLSS or FSR by the player's `[dlss]` settings (`sqvfr::upscale_*`; section 5, "The upscaler service: the details"). `_state` and `_jitter` from any thread; `_evaluate` once per view and frame on the thread that draws with the game's immediate context. Logs `upscale: <modId>: ...`. False from an older core (`sqvfr::upscale_offered` false): draw without an upscaler. |
+| `d3d12_multiview` | Appended to ABI 1 (2026-12-20), experimental. The D3D12 single-pass stereo to four views service's table (section 2, "D3D12 single-pass stereo to four views"). Null or beyond `size` from an older core: not offered. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |
@@ -1455,6 +1956,7 @@ for your game. Turn one on only once your mod supports it:
 | `eyeOff` | one eye off, for a player who sees with one eye (`host->eye_off` says which) |
 | `multiView` | NVIDIA multi-view rendering |
 | `layerMultiView` | multi-view through the D3D11 layer alone (each eye's pass draws its focus view) |
+| `upscaler` | your mod uses the upscaler service: the DLSS (or FSR) card, the game's first settings copy with DLSS off (section 5; 2026-12-16) |
 
 **`image`** says how the core offers the game its views. Answer the matching query in your mod as well: the core
 follows the queries, and the launcher uses `image` to show the right eye size. When they disagree, the launcher shows
@@ -1490,6 +1992,21 @@ is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named i
 can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
 (section 9: signed with your certificate).
 
+`accept` (optional, in `openvr`) names files you accept there in place of what `provide` names, for a game whose
+standalone release of your mod puts its own proxy `openvr_api.dll` there (one that, started by the launcher, passes
+through to OpenComposite):
+
+```json
+"openvr": { "dll": "x64\\openvr_api.dll", "provide": "openvr_api.dll",
+            "accept": [{ "contains": "ams2_qvfr_proxy_mode" }] }
+```
+
+Each entry is a text the file has (ASCII, 8 to 64 characters, found as ASCII or as UTF-16; up to 4 entries): pick one
+only those files have, such as an export name of your proxy. Such a file is checked before OpenComposite's name (a
+proxy that loads OpenComposite may name it): the launch check says it is one your mod accepts and offers no Fix, the
+Fix never copies over it, and removing your mod leaves it, SteamVR's backup beside it. Without `accept`, a proxy that
+names OpenComposite counts as another OpenComposite build: the check warns, and its Fix replaces the proxy.
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe
@@ -1522,8 +2039,9 @@ line doesn't appear in ATS or ETS2. To see it, give `hello` your own game's entr
 | `text` | static words, or with `"status": true` and a `key` a live line your mod writes (below) | `text`, `status` |
 | `image` | a PNG of your mod's folder (512 KB and 1024 x 1024 at most), shown up to 200 px high | `file`, `caption` |
 
-Every entry can also have `label`, `help` (the line under it), `tooltip` (shown on hover), and `show_if` / `enable_if`
-naming another toggle, choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
+Every entry can also have `label`, `help` (the line under it), `tooltip` (an ⓘ after the label shows it, as Sim-QVFR's
+own settings show their help; its control shows it on hover too), and `show_if` / `enable_if` naming another toggle,
+choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
 `"show_if": { "key": "mode", "equals": "fine" }`. A hidden entry isn't shown; a disabled one is greyed out with what
 it waits for. A section's condition applies to every entry in it. Keys are a-z, 0-9 and `_`, up to 32; a section, a
 static text and an image need none. Labels are shown as you write them (not translated). A value is read back up to
@@ -1735,6 +2253,13 @@ The workflow:
   session (`mod: <id> faulted in <entry>` in the log). After a crash in your DLL the launcher sends players to your
   `source` link, and after two in a row it offers them a launch without your mod (README.md, "When it crashes").
 - Keep a mod's own tests runnable without the game: pure maths in headers, tested on their own.
+- **"Any resolution works" without clicking through sizes: the scripted size sweep.** In a development build,
+  `[experiment] size_sweep=<seconds per step>` walks the focus box and the focus density through a fixed table once
+  a session composes (the headset menu's smallest and largest box, densities from the least to 400%, your launch's
+  own values last), each step applied exactly as a headset-menu change is, then puts your values back. One line per
+  step: `size sweep: step N of M: focus W% x H%, density D%: applied` (or `clamped`, with what landed). It runs
+  for a game composed through the layer's four views and says `not run` otherwise; a release build ignores the key.
+  The periphery's size is not walked: where your game takes it at its start, that is one launch per size.
 - **Measure before you change anything.** Capture a frame with RenderDoc and go pass by pass: which pass draws the
   eyes, at what size, into which target, with which cameras. Write down what you found before you write code.
 - **Short headset runs, one question each.** "Is the box in the middle, sharp, and does it stay put when you turn
@@ -1963,6 +2488,25 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   and the last frame's matrices. Optical flow is no substitute here: too coarse, and it smears.
 - **Field:** `SqvfrFramegenView::motion` (what goes into it).
 
+### Other vehicles or characters smear: they get the world's vectors: hand volumes
+
+- **See it:** with the vector helper's vectors (`vectors_make`), the road and scenery are clean, but other vehicles,
+  their wheels, or people smear or double under frame generation, and blur or ghost under DLSS or FSR (worst at a lower
+  render size and far away); with `framegen_debug=1` they show cyan.
+- **Log:** no `vectors: <modId>: view <n> (<purpose>): volumes: ...` line at all (no volumes handed), or the late
+  probe line says `0 paired`, many `without a pair`, `further than <m> m a frame`, or `can't be used`.
+- **Cause:** the helper's vectors are the static world's (the camera's and the head's). Anything that moves on its own
+  takes the world's motion there.
+- **Fix:** hand the movers as moving volumes (`SqvfrVectorsView::volumes`, "Moving volumes" in the vector helper's
+  section): per object a box or capsule for the body, a cylinder per wheel with the wheel's own matrix, the matrices
+  as numbers or a GPU buffer of copies made at the objects' draws. Read the late probe line: speeds against the world
+  of tens of metres a frame or matrices that can't be inverted mean a wrong offset, stride or layout; `without a pair`
+  for objects of one model whose draw order swaps means `SQVFR_VECTORS_VOLUMES_PAIR_NEAREST` with a group per model
+  and part; wheels (or any repeated part) that smear only at speed, as if taking a neighbour's motion, mean the parts
+  need their body as `parent` (pairing by nearest in the world swaps repeated parts along the motion once the vehicle
+  moves more than about half their spacing a frame).
+- **Field:** `SqvfrVectorsView::volumes` and the fields after it; `SqvfrVectorsOut::volumes*`.
+
 ### The frame rate halves and frame generation looks off: heavy work on the render thread
 
 - **See it:** with your per-object vectors on, the game drops to half the refresh and nothing seems generated.
@@ -2009,6 +2553,87 @@ Most early bugs are a wrong convention. Check each of these in your own log line
 - **Fix:** in the core (confirmed in the headset in LMU): a colour check that allows the neighbours' range, a
   colour-guided edge blend, and a still cutoff of 0.01 px. Nothing for your mod. A very low periphery makes doubling
   more likely: its vectors are coarse.
+
+### See-through geometry flashes now and then: two ways to resolve the multisampled scene
+
+- **See it:** fences, foliage or other alpha-to-coverage geometry turn pale or solid for a single frame, every few
+  seconds, in both eyes; with frame generation or an upscaler the flash is dragged or smeared into the next frames.
+- **Log:** count, per eye and frame, how the scene was resolved: a draw of the game's own, or `ResolveSubresource`.
+  The flashing frames are the ones resolved the other way.
+- **Cause:** a game may resolve its multisampled scene with its own draw in most frames (a weighted, tone-aware
+  average) and with `ResolveSubresource` (a plain average) in a few. A mod that replaces or redoes the resolve for its
+  own views (a focus view, an upscaler's input) followed only one of the two, so those frames came out different.
+- **Fix:** give both frames the same result: replay the game's own resolve (its shader and state, recorded at its last
+  draw) in the frames it used `ResolveSubresource`, and take the upscaler's input from wherever the resolved colour
+  lands in either case.
+- **Field:** what you hand `upscale_evaluate` (`colour`) and the vectors' depth; nothing in the core.
+
+### Some vehicles get the wrong motion: one axis convention assumed for every model
+
+- **See it:** with moving volumes, most vehicles are clean but some models smear or tear, as if their volume sat
+  rotated or beside them.
+- **Log:** the late probe line (`vectors: ... volumes (read back ...)`): those models' volumes are paired, but their
+  objects' texels don't move with them.
+- **Cause:** a mod built every volume in one assumed body space (y up, z forward). Models come from different tools:
+  one is z up, another y up, another scaled, and a box in the wrong axes misses the body.
+- **Fix:** never assume a convention: take each model's box from its own meshes (their vertex bounds, in that model's
+  own space), and its up and forward from those bounds and its wheels' hubs, per model.
+- **Field:** `SqvfrVectorsView::volumes` (`centre`, `axis`, `extents` in the object's own space).
+
+### Wheels spin the wrong way, or too slowly, at speed
+
+- **See it:** wheels look right when slow, but at speed they turn backwards or barely at all in generated frames.
+- **Log:** the spin you measured between two frames, against the vehicle's speed over the wheel's radius.
+- **Cause:** a wheel's turn read from two frames' matrices is known only up to whole turns, and a turn of more than
+  about half a revolution a frame reads as a smaller one the other way (aliasing).
+- **Fix:** unwrap the measured angle from the rolling direction: the vehicle's travel this frame over the wheel's radius
+  says how many whole turns (and which way) to add; above what the frame rate can show, give the wheel no volume of its
+  own (it follows its body).
+- **Field:** the wheel's world matrices you hand (`volumeMatrices` or `volumeBuffer`).
+
+### The focus area shimmers or darkens at its edge under an upscaler: the mask's hole in its inputs
+
+- **See it:** with a focus mask and DLSS or FSR on the focus views, a flicker or a dark seam just inside the rounded
+  corners or along the mask's edge.
+- **Log:** the upscaler's inputs around the mask: depth 0 and unshaded colour where the mask kept the scene from
+  drawing.
+- **Cause:** the focus mask skips pixels outside the shape by writing the nearest depth there. The upscaler reads that
+  hole as real pixels: a surface at depth 0 with an unshaded colour, and its history and vectors go wrong around it.
+- **Fix:** before the evaluation, fill the hole in the upscaler's inputs: its depth from the eye's depth at the same
+  place, its colour from the eye's colour there (or keep the margin wide enough that the upscaler never reads it).
+- **Field:** what you hand `upscale_evaluate` (`colour`, `depth`) and `vectors_make` (the depth texture).
+
+### A pass of yours reads black: the texture is still bound as a render target
+
+- **See it:** a copy, a replay or a check of yours reads all zeros from a texture the game (or you) just drew.
+- **Log:** the D3D11 debug layer says the shader resource was unbound because it is also bound for output.
+- **Cause:** D3D11 never lets one texture be a render target and a shader input at once: binding it as an input while
+  it is still an output (or as an output while it is an input) silently unbinds the other side, and the read gives
+  zeros.
+- **Fix:** unbind it from the output merger (or bind your own target) before you read it, and put the game's targets
+  back after; read the copy you made, not the live target.
+- **Field:** none: your own draws.
+
+### The HUD still smears with a UI mask: it has several shaders
+
+- **See it:** with `uiMask` handed, part of the HUD is held (yellow with `framegen_debug=1`), but some gauges or text
+  still smear.
+- **Log:** your UI mask's coverage misses whole HUD elements.
+- **Cause:** the mod recognised the HUD by one pixel shader, but the game draws its HUD with several (text, gauges,
+  icons), each reading the same UI texture or target.
+- **Fix:** recognise every shader that reads the HUD's UI texture (or draws into the HUD's target), not just the first
+  one found, and draw each into your coverage.
+- **Field:** `qvfr_ui_mask`.
+
+### Your clears are skipped now and then: the game's occlusion predicate
+
+- **See it:** a target of yours keeps old content in some frames: stale vectors, a mask from the frame before.
+- **Log:** the frames where it happens have the game's predicate set (`ID3D11DeviceContext::GetPredication`).
+- **Cause:** a game may leave an occlusion predicate set while it draws. Your own clears and draws inside its pass run
+  under that predicate and are skipped when it says so.
+- **Fix:** set the predicate off (`SetPredication(nullptr, FALSE)`) around your own clears, copies and draws, and put
+  the game's back after (the core's own services already do this for their work).
+- **Field:** none: your own draws.
 
 ## 12. When working on this as an agent
 

@@ -27,6 +27,11 @@ public:
     // linear space with an sRGB format); used for typeless images.
     bool initialize(ID3D11Device* device, DXGI_FORMAT viewFormat);
     bool ready() const { return ready_; }
+    DXGI_FORMAT view_format() const { return viewFormat_; }
+    // Ready for swapchain images viewed as `viewFormat`: true at once when made for it; made again when made for
+    // another format (`*remade` true then: its helmet pieces went with it), since typeless images are read and
+    // written through that format. False: it couldn't be made.
+    bool ready_for(ID3D11Device* device, DXGI_FORMAT viewFormat, bool* remade = nullptr);
     // Draws both eyes into `output` (double-wide: eye e into its half; an array image of two slices: eye e into slice
     // e, the whole width) from `views` (eyes[e].outerSource and focusSource are regions of it). With the helmet in either eye (EyeComposition::helmet), the frame's light
     // is taken from the eyes' outer views first. Both images stay bound to nothing afterwards.
@@ -45,6 +50,12 @@ public:
     // (x, y). The eyes' copies of the periphery the runtime shows, so they match the graded focus views.
     bool draw_graded(ID3D11Texture2D* const (&sources)[2], const int (&from)[2][4], ID3D11RenderTargetView* output,
                      const int (&to)[2][2], const float (&grade)[3]);
+    // wmr fixed output (layer/views4_d3d11.cpp): each eye's region of `sources[e]` (from: x, y, width, height in texels)
+    // drawn enlarged (compose_shader.h UpscalePS, bicubic) over dst[e] (x, y, width, height in pixels) of `output`
+    // (an array image of two slices: eye e into slice e). The regions are copied into a texture of the compositor's
+    // own first, so the sources need no shader-resource binding (the game's swapchain images: LMU asks for none).
+    bool draw_scaled(ID3D11Texture2D* const (&sources)[2], const int (&from)[2][4], ID3D11Texture2D* output,
+                     const int (&dst)[2][4]);
     void request_light() override { lightWanted_ = true; }
     bool read_light(float (&rgb)[2][4][3]) override;
     void shutdown();
@@ -71,7 +82,9 @@ private:
     Com<ID3D11Device> device_;
     Com<ID3D11DeviceContext> immediate_, deferred_;
     Com<ID3D11VertexShader> vs_;
-    Com<ID3D11PixelShader> ps_, lightPs_, helmetPs_, focusPs_, gradePs_;
+    Com<ID3D11PixelShader> ps_, lightPs_, helmetPs_, focusPs_, gradePs_, scalePs_;
+    // draw_scaled's copy of the two eyes' regions side by side (made at its first use, again at another size or format).
+    Com<ID3D11Texture2D> scaleSource_;
     static constexpr int kLightBuffer = 2, kLayerBuffer = 3;
     Com<ID3D11Buffer> constants_[4];  // one per eye, the light pass, the helmet layer
     Com<ID3D11SamplerState> sampler_;

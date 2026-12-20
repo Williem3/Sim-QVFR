@@ -10,12 +10,15 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "../dev_build.h"
 #include "../engine/code_patch.h"
@@ -25,6 +28,9 @@
 #include "../engine/multi_view_shaders.h"
 #include "../engine/d3d12_multiview.h"
 #include "../engine/texture_widen.h"
+#include "../engine/upscale_service.h"
+#include "../engine/vectors_service.h"
+#include "../games/game.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -40,6 +46,7 @@
 #include "../quad/car_lighting.h"
 #include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
+#include "../quad/focus_mask.h"
 #include "../quad/showcase.h"
 #include "compare_regions.h"
 #include "mod.hpp"
@@ -1294,6 +1301,217 @@ int32_t host_save_region(void* context, void* texture, const int32_t rect[4], co
     }
 }
 
+// The focus mask's mesh (quad/focus_mask.h: the compositor's own shape and margin) for a mod drawing it
+// (SqvfrHost::focus_mask_mesh). What the mod hands over is clamped as the core's own path does (focus_area_from: the
+// radius 0..1, an outline's radius 0) and a non-finite value is nothing to mask. The last few input sets' meshes are
+// kept (a mod's count-then-fill asks build one mesh), their share made only when asked for; a set not among them logs
+// one line (kMeshLines a process), formatted and written outside the lock. Nothing thrown crosses the table.
+namespace focus_mask_cache {
+
+constexpr size_t kSlots = 8;
+constexpr int kMeshLines = 32;
+struct Key {
+    std::string mod;
+    FocusArea area;
+    unsigned margin = 0;
+    uint32_t width = 0, height = 0;
+    bool operator==(const Key& o) const {
+        return mod == o.mod && area == o.area && margin == o.margin && width == o.width && height == o.height;
+    }
+};
+struct Slot {
+    bool used = false;
+    Key key;
+    std::shared_ptr<const std::vector<float>> mesh;
+    bool shareMade = false;
+    double share = 0;
+};
+std::mutex mutex;
+Slot slots[kSlots];
+size_t next = 0;
+int lines = 0;
+
+// The area as the core would compose it, or false for one with a non-finite value (nothing to mask).
+bool sanitize(const SqvfrFocusArea* in, uint32_t width, uint32_t height, FocusArea& a) {
+    const SqvfrFocusArea c = sqvfr::read_sized(in);
+    const auto finite = [](float v) { return std::isfinite(v); };
+    a = FocusArea();
+    a.points = std::clamp(c.points, 0, kFocusPointsMax);
+    for (int i = 0; i < 2 * a.points; ++i) {
+        if (!finite(c.point[i]))
+            return false;
+        a.point[i] = std::clamp(c.point[i], 0.0f, 1.0f);  // shares of the box
+    }
+    if (!finite(c.radius))
+        return false;
+    a.radius = a.outline() ? 0.0f : std::clamp(c.radius, 0.0f, 1.0f);
+    a.aspect = static_cast<float>(width) / static_cast<float>(height);  // square texels
+    if (in->size >= offsetof(SqvfrFocusArea, visible) + sizeof(c.visible)) {
+        for (int i = 0; i < 4; ++i) {
+            if (!finite(c.visible[i]))
+                return false;
+            a.visible[i] = std::clamp(c.visible[i], 0.0f, 1.0f);
+        }
+        if (!(a.visible[2] > a.visible[0]) || !(a.visible[3] > a.visible[1]))
+            return false;  // a box shown nowhere: nothing it could follow
+    }  // (an older struct without `visible`: the whole box shown, FocusArea's default)
+    return true;
+}
+
+}  // namespace focus_mask_cache
+
+static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
+                                    uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved) {
+    namespace fc = focus_mask_cache;
+    try {
+        if (shareSaved)
+            *shareSaved = 0;
+        if (!area || area->size < sizeof(uint32_t) || !width || !height)
+            return 0;
+        fc::Key key;
+        key.mod = host && host->modId ? host->modId : "";
+        key.margin = static_cast<unsigned>(std::clamp(marginTexels, 0, 4096));
+        key.width = width;
+        key.height = height;
+        if (!fc::sanitize(area, width, height, key.area))
+            return 0;
+        std::shared_ptr<const std::vector<float>> mesh;
+        double share = 0;
+        bool known = false, shareKnown = false;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key) {
+                    known = true;
+                    mesh = s.mesh;
+                    shareKnown = s.shareMade;
+                    share = s.share;
+                    break;
+                }
+        }
+        if (!known)
+            mesh = std::make_shared<const std::vector<float>>(
+                focus_mask_mesh(key.area, focus_mask_margin(key.margin, width, height)));
+        const auto vertices = static_cast<int32_t>(mesh->size() / 2);
+        const bool wantShare = shareSaved || !known;  // (the log line of a new set says it too)
+        if (wantShare && !shareKnown) {
+            share = vertices ? focus_mask_share(key.area, width, height, key.margin) : 0.0;
+            shareKnown = true;
+        }
+        if (shareSaved)
+            *shareSaved = share;
+        if (out && vertices && capacity >= mesh->size())
+            std::memcpy(out, mesh->data(), mesh->size() * sizeof(float));
+        int line = 0;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            fc::Slot* slot = nullptr;
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key)
+                    slot = &s;
+            if (!slot) {
+                slot = &fc::slots[fc::next];
+                fc::next = (fc::next + 1) % fc::kSlots;
+                slot->used = true;
+                slot->key = key;
+                slot->mesh = mesh;
+                slot->shareMade = false;
+                if (fc::lines <= fc::kMeshLines)
+                    line = ++fc::lines;
+            }
+            if (shareKnown) {
+                slot->shareMade = true;
+                slot->share = share;
+            }
+        }
+        if (line) {  // (formatted and written outside the lock)
+            const char* id = key.mod.empty() ? "a mod" : key.mod.c_str();
+            if (line > fc::kMeshLines) {
+                logf("focus mask mesh (%s): further new asks not logged (%d said)", id, fc::kMeshLines);
+            } else {
+                const FocusArea& a = key.area;
+                char shape[64];
+                if (a.outline())
+                    std::snprintf(shape, sizeof(shape), "an outline of %d points", a.points);
+                else if (a.radius > 0)
+                    std::snprintf(shape, sizeof(shape), "a box rounded %.0f%%", a.radius * 100);
+                else
+                    std::snprintf(shape, sizeof(shape), "the plain box");
+                logf("focus mask mesh (%s): asked for %s%s, margin %u texels, a %ux%u focus view: %d vertices (%d "
+                     "triangles), %.1f%% of its texels saved%s",
+                     id, shape, a.clipped() ? " shown only in part (the runtime's focus region)" : "", key.margin, width,
+                     height, vertices, vertices / 3, 100.0 * share, vertices ? "" : " (nothing to mask)");
+            }
+        }
+        return vertices;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make). [experiment] vectors_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 calls per view and purpose. Nothing thrown crosses the table.
+static int32_t host_vectors_make(const SqvfrHost* host, void* context, const SqvfrVectorsView* in,
+                                 SqvfrVectorsOut* out) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"vectors_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::vectors::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        return simqvfr::vectors::make(host && host->modId ? host->modId : "", context, in, out);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*). [experiment] upscale_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 evaluations per view. Nothing thrown crosses the table.
+static const char* host_mod_id(const SqvfrHost* host) {
+    return host && host->modId ? host->modId : "";
+}
+static int32_t host_upscale_start(const SqvfrHost* host, void* device, const SqvfrUpscaleStart* start) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"upscale_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::upscale::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        // The game's mod.json should declare the service ("features": {"upscaler": true}): only then does the launcher
+        // show its DLSS card and start the game's first settings copy with DLSS off. Said once a process.
+        static std::atomic<bool> said{false};
+        const char* gameId = host && host->gameId ? host->gameId : "";
+        const games::GameInfo* game = *gameId ? games::game_by_id(gameId) : nullptr;
+        if (game && !game->features.upscalerService && !game->features.sideLoadedDlss && !said.exchange(true))
+            logf(
+                "upscale: %s: the game %s's mod.json doesn't declare \"features\": {\"upscaler\": true}: the "
+                "launcher shows no DLSS card for it and its first settings copy keeps DLSS as another game left it "
+                "(declare the key)",
+                host_mod_id(host), gameId);
+        return simqvfr::upscale::start(host_mod_id(host), host_ini_path(), device, start);
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t host_upscale_state(const SqvfrHost*, SqvfrUpscaleState* state) {
+    return simqvfr::upscale::state(state);
+}
+static int32_t host_upscale_jitter(const SqvfrHost*, SqvfrUpscaleJitter* jitter) {
+    return simqvfr::upscale::jitter(jitter);
+}
+static int32_t host_upscale_evaluate(const SqvfrHost* host, void* context, const SqvfrUpscaleView* view) {
+    return simqvfr::upscale::evaluate(host_mod_id(host), context, view);
+}
+static void host_upscale_stop(const SqvfrHost* host, void* context) {
+    simqvfr::upscale::stop(host_mod_id(host), context);
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -1344,6 +1562,13 @@ const SqvfrHost& host_table() {
         h.save_region = host_save_region;
         h.texture_widen = host_texture_widen;
         h.texture_widened = host_texture_widened;
+        h.focus_mask_mesh = host_focus_mask_mesh;
+        h.vectors_make = host_vectors_make;
+        h.upscale_start = host_upscale_start;
+        h.upscale_state = host_upscale_state;
+        h.upscale_jitter = host_upscale_jitter;
+        h.upscale_evaluate = host_upscale_evaluate;
+        h.upscale_stop = host_upscale_stop;
         h.d3d12_multiview = host_d3d12_multiview;
         return h;
     }();

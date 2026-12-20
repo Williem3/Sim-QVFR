@@ -9,8 +9,9 @@
 
 namespace ats {
 
-// 1.62.2.2 (file version), Steam build.
-inline constexpr const char* kBuilds[] = {"63ecae85a070934530d9fd971d4d56e5479f1214d7077b403f79b8981c613e08"};
+// 1.62.2.2 and 1.62.3.2 (file versions), Steam builds.
+inline constexpr const char* kBuilds[] = {"63ecae85a070934530d9fd971d4d56e5479f1214d7077b403f79b8981c613e08",
+                                           "5b464cd13bfe4a1602de1bb9fdad8ef23f2b7a371ae48e9bfcb3634f326291c0"};
 
 inline constexpr simqvfr::games::GameInfo kGame = {
     "ats", L"American Truck Simulator", L"ATS", L"amtrucks.exe", L"American Truck Simulator", L"bin\\win_x64", L"270880",
@@ -25,6 +26,10 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     false,                     // no early load
     nullptr, nullptr, nullptr, // no crash reporter of its own, no anti-cheat
     {40, 150, 25, 25},         // a fresh install: periphery 40%, focus density 150%, focus box 25% x 25%
+    true,                      // anyBuild: nothing at one build's addresses (the corner works from D3D11 binds) ...
+    simqvfr::games::QvfrImage::DoubleWide,
+    false,                     // quietGameOutput
+    true,                      // fingerprinted: ... and runs on any build whose fingerprints pass (../fingerprint.h)
 };
 
 }  // namespace ats

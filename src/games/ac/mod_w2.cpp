@@ -53,9 +53,16 @@ constexpr const char* kFocusTag[2] = {"ac W2 focus picture vs the eye's final, v
                                       "ac W2 focus picture vs the eye's final, view 1"};
 constexpr const char* kSceneTag[2] = {"ac W2 room vs the eye's scene colour, eye 0",
                                       "ac W2 room vs the eye's scene colour, eye 1"};
-constexpr uint32_t kAccWords = 384;  // the fit's sums (3 x 64) and counts (3 x 64)
+// The fit's words: the mean fit's sums (3 x 64) and counts (3 x 64) at the start; the low-quantile fit's
+// (mod_w2_logic.h w2_accumulate's layout) over the whole buffer.
+constexpr uint32_t kAccWords = kW2QAccWords;
+static_assert(kAccWords >= 384, "the mean fit's words");
+// The shaders' constants for the low-quantile fit (QUANT, POSTL, PRES, PREBASE below).
+static_assert(kW2Quantile == 0.25f && kW2PostLevels == 64 && kW2PreSubs == 16 && kW2QPreBase == 24576 && kW2Bins == 64,
+              "kW2Shaders' low-quantile constants");
 
-// The transfer's shaders (the bins and the fill as mod_w2_logic.h's reference).
+// The transfer's shaders (the bins and the fill as mod_w2_logic.h's reference: Fit/Curve its mean fit, FitQ/CurveQ its
+// low-quantile fit).
 constexpr char kW2Shaders[] = R"(
 #define LMIN (-14.0)
 #define LMAX (8.0)
@@ -64,7 +71,8 @@ cbuffer K : register(b0) {
     int4 src;     // Resolve: the source pixel offset; Fit/Residual: the eye's final's offset in the atlas
     int4 region;  // Fit/Residual: the focus rectangle's size on the eye (the "before" at 0,0); Apply: the focus size
     float4 grid;  // Apply: a focus pixel's grid coordinate = p * grid.xy + grid.zw (the residual's cells)
-    float4 misc;  // Apply: x the residual's strength; Upscale: the destination's x, y, width, height
+    float4 misc;  // Apply: x the residual's strength; Curve/CurveQ: y 1 the curves made non-decreasing (ac_w2_monotone);
+                  // Upscale: the destination's x, y, width, height
 };
 float4 VS(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -131,7 +139,138 @@ void Curve(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
         else if (r < BINS) y = gy[r];
         else y = saturate(exp2(LMIN + (b + 0.5) * (LMAX - LMIN) / BINS));
     }
-    curveOut[ch * BINS + b] = y;
+    gv[b] = y;
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0 && misc.y > 0.5)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    curveOut[ch * BINS + b] = gv[b];
+}
+// The low-quantile fit (ac_w2_fit 1): per channel, bin and level of 4 8-bit steps a count and the sum of the values'
+// offsets in the level; per channel, bin and sixteenth of the bin a count. A group: 64 x 64 pixels (each thread 16,
+// keyed once: bin, sixteenth and 8-bit value a channel), one channel at a time in groupshared (a count of at most 4096
+// in the low 16 bits, the offsets' sum, at most 12288, in the high 16): the clear and the flush shared by 4096 pixels.
+#define QUANT 0.25
+#define POSTL 64
+#define PRES 16
+#define PREBASE 24576
+groupshared uint gq[BINS * POSTL + BINS * PRES];
+[numthreads(16, 16, 1)]
+void FitQ(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    uint key[48];  // pixel k, channel ch at k * 3 + ch: bin | sixteenth << 6 | value << 10; ~0: outside
+    [unroll] for (uint k = 0; k < 16; ++k) {
+        int2 p = int2(gid.xy * 64 + gt.xy + 16 * uint2(k & 3, k >> 2));
+        bool inside = p.x < region.x && p.y < region.y;
+        float3 c = inside ? pre.Load(int3(p, 0)).rgb : 0;
+        uint3 o = inside ? (uint3)(saturate(post.Load(int3(p + src.xy, 0)).rgb) * 255.0 + 0.5) : 0;
+        [unroll] for (uint ch = 0; ch < 3; ++ch) {
+            float t = (log2(max(c[ch], 1e-7)) - LMIN) / (LMAX - LMIN) * BINS;
+            uint b = (uint)clamp(floor(t), 0, BINS - 1);
+            uint s = (uint)clamp(floor((t - b) * PRES), 0, PRES - 1);
+            key[k * 3 + ch] = inside ? (b | (s << 6) | (o[ch] << 10)) : 0xffffffff;
+        }
+    }
+    [unroll] for (uint ch = 0; ch < 3; ++ch) {
+        for (uint i = gi; i < BINS * (POSTL + PRES); i += 256)
+            gq[i] = 0;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint j = 0; j < 16; ++j) {
+            uint e = key[j * 3 + ch], was;
+            if (e != 0xffffffff) {
+                uint b = e & 63, s = (e >> 6) & 15, q = e >> 10;
+                InterlockedAdd(gq[b * POSTL + (q >> 2)], 1 + ((q & 3) << 16), was);
+                InterlockedAdd(gq[BINS * POSTL + b * PRES + s], 1, was);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        for (uint m = gi; m < BINS * (POSTL + PRES); m += 256) {
+            uint v = gq[m], was;
+            if (!v)
+                continue;
+            if (m < BINS * POSTL) {
+                uint at = (ch * BINS * POSTL + m) * 2;
+                acc.InterlockedAdd(at * 4, v & 0xffff, was);
+                if (v >> 16)
+                    acc.InterlockedAdd((at + 1) * 4, v >> 16, was);
+            } else {
+                acc.InterlockedAdd((PREBASE + ch * BINS * PRES + (m - BINS * POSTL)) * 4, v, was);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+// The value (8-bit steps) at share f of level l's pixels (mod_w2_logic.h w2_in_level).
+float InLevel(uint l, float meanOff, float f, bool spread) {
+    float m = 4.0 * l + meanOff;
+    if (spread) {
+        float h = min(m - (4.0 * l - 0.5), (4.0 * l + 3.5) - m);
+        return m - h + 2 * h * f;
+    }
+    float lo = floor(m), wLo = 1 - (m - lo);
+    return f < wLo ? lo - 0.5 + f / wLo : lo + 0.5 + (f - wLo) / (1 - wLo);
+}
+groupshared float gx[BINS];
+[numthreads(64, 1, 1)]
+void CurveQ(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
+    uint ch = gid.x;
+    uint base = (ch * BINS + b) * POSTL * 2;
+    uint n = 0;
+    for (uint l = 0; l < POSTL; ++l)
+        n += sums.Load((base + l * 2) * 4);
+    bool ok = n >= 4;
+    float x = b + 0.5, y = 0;
+    if (ok) {
+        float target = QUANT * n, cum = 0;
+        for (uint l = 0; l < POSTL; ++l) {
+            float k = (float)sums.Load((base + l * 2) * 4);
+            if (k == 0)
+                continue;
+            if (cum + k > target) {
+                bool spread = (l > 0 && sums.Load((base + (l - 1) * 2) * 4) != 0) ||
+                              (l + 1 < POSTL && sums.Load((base + (l + 1) * 2) * 4) != 0);
+                y = InLevel(l, (float)sums.Load((base + l * 2 + 1) * 4) / k, (target - cum) / k, spread) / 255.0;
+                break;
+            }
+            cum += k;
+        }
+        uint pb = PREBASE + (ch * BINS + b) * PRES;
+        cum = 0;
+        for (uint s = 0; s < PRES; ++s) {
+            float k = (float)sums.Load((pb + s) * 4);
+            if (k == 0)
+                continue;
+            if (cum + k > target) {
+                x = b + (s + (target - cum) / k) / PRES;
+                break;
+            }
+            cum += k;
+        }
+    }
+    gx[b] = x;
+    gy[b] = y;
+    gok[b] = ok ? 1 : 0;
+    GroupMemoryBarrierWithGroupSync();
+    float centre = b + 0.5;
+    int lo = -1, hi = -1;
+    if (ok) {
+        if (x <= centre) lo = (int)b;
+        else hi = (int)b;
+    }
+    for (int i = (int)b - 1; lo < 0 && i >= 0; --i)
+        if (gok[i]) lo = i;
+    for (int j = (int)b + 1; hi < 0 && j < BINS; ++j)
+        if (gok[j]) hi = j;
+    float v;
+    if (lo >= 0 && hi >= 0) v = gy[lo] + (gy[hi] - gy[lo]) * (centre - gx[lo]) / (gx[hi] - gx[lo]);
+    else if (lo >= 0) v = gy[lo];
+    else if (hi >= 0) v = gy[hi];
+    else v = saturate(exp2(LMIN + centre * (LMAX - LMIN) / BINS));
+    gv[b] = v;
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0 && misc.y > 0.5)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    curveOut[ch * BINS + b] = gv[b];
 }
 Buffer<float> curve : register(t2);
 float CurveAt(uint ch, float v) {
@@ -195,7 +334,7 @@ cbuffer M : register(b0) {
     int4 amap;     // A's texel = eye pixel + amap.xy; amap.z the cell's size; amap.w 1: tone map (HDR)
     int4 abounds;  // A valid over eye pixels x0, y0, x1, y1
     float4 f;      // the focus rectangle on the eye: x, y, width, height
-    float4 taps;   // x: B's taps a side
+    float4 taps;   // x: B's taps a side; yz: B's uv shift (0.9.13: the scene compare's jitter difference)
 };
 Texture2D<float4> A : register(t0);
 Texture2D<float4> B : register(t1);
@@ -235,7 +374,7 @@ void Measure(uint3 id : SV_DispatchThreadID) {
         for (int j = 0; j < n; ++j)
             for (int i = 0; i < n; ++i) {
                 float2 e = e0 + (float2(i, j) + 0.5) / n * L;
-                b += Dec(B.SampleLevel(lin, (e - f.xy) / f.zw, 0).rgb);
+                b += Dec(B.SampleLevel(lin, (e - f.xy) / f.zw + taps.yz, 0).rgb);
             }
         b = Enc(b / (n * n));
     }
@@ -265,8 +404,9 @@ static_assert(sizeof(W2K) == 64, "four rows");
 
 bool w2_compile(const char* entry, const char* profile, ID3DBlob** out) {
     ID3DBlob* errors = nullptr;
-    const HRESULT hr = D3DCompile(kW2Shaders, sizeof(kW2Shaders) - 1, "ac_w2", nullptr, nullptr, entry, profile, 0, 0,
-                                  out, &errors);
+    static const std::string source = std::string(kW2IsotonicHlsl) + kW2Shaders;  // (Curve's and CurveQ's Isotonic)
+    const HRESULT hr =
+        D3DCompile(source.data(), source.size(), "ac_w2", nullptr, nullptr, entry, profile, 0, 0, out, &errors);
     drop(errors);
     return SUCCEEDED(hr) && *out;
 }
@@ -457,13 +597,20 @@ void W0::w2_session_start() {
         "projection narrowed to the focus box by the twins' remap) into the room: viewport %g,%g %gx%g (the focus view "
         "%ux%u: ceil(the native eye x focus_percent x focus_density), from the launch's layout; the room %u wide, %u taller; "
         "the box %.3f x %.3f of each eye's tangents, %s); its final picture a colour transfer of the eye's own post (64 "
-        "log2 bins a channel fitted on the focus rectangle each frame, a 16 x 16 residual at %u%%); the four views handed "
+        "log2 bins a channel fitted on the focus rectangle each frame, %s, a 16 x 16 residual at %u%%); the four views "
+        "handed "
         "to the core's compositor (an atlas of the mod's own and the record of the tangents drawn with); %s; A/B frames "
         "without the focus view %s",
         sessions_, fv.x, fv.y, fv.w, fv.h, room_.focusW, room_.focusH, room_.width, room_.height, w2Fx_, w2Fy_,
         w2Settings_.follow ? "where the core puts it (ac_w2_follow 1: converged by the scene depth; on the gaze with eye "
                              "tracking)"
                            : "centred on each eye's view axis (fixed, parallel: ac_w2_follow 0)",
+        (std::string(w2Settings_.lowQuantile ? "the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)"
+                                             : "the curve each bin's mean (ac_w2_fit 0)") +
+         (w2Settings_.monotone ? ", each channel's curve made non-decreasing (ac_w2_monotone 1: a brighter colour never "
+                                 "comes out darker)"
+                               : ", the curves as fitted (ac_w2_monotone 0)"))
+            .c_str(),
         w2Settings_.residualPercent,
         w2Capable_ ? "compute shaders available (feature level 11+)"
                    : "NO compute shaders (feature level under 11): nothing composed, the eyes as stock",
@@ -507,6 +654,8 @@ void W0::w2_release() {
     drop(w2UpscalePs_);
     drop(w2FitCs_);
     drop(w2CurveCs_);
+    drop(w2FitQCs_);
+    drop(w2CurveQCs_);
     drop(w2ResidualCs_);
     drop(w2K_);
     drop(w2Sampler_);
@@ -584,14 +733,16 @@ void W0::w2_frame_begin(ID3D11DeviceContext* context) {
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     w2_pass_done();
-    w2_collect(context);
+    if (!quiet_)
+        w2_collect(context);
     w4_frame_begin();
     if (w2Settings_.follow || w3Settings_.on)
         w2Fixation_.frame_end();
     ++w2c_.frames;
     ++w2Since_.frames;
     if (w3Settings_.on)
-        w3_read(context, false);
+        if (!quiet_)
+            w3_read(context, false);
     w2_take_box(false);
     w2_projection_check();
     w2_crop_check();
@@ -715,11 +866,15 @@ void W0::w2_take_box(bool again) {
         w2_focus_tan(g.eyeTan, centre[g.view][0], centre[g.view][1], fx, fy, g.focusTan);
         g.f = w2_on_eye(g.eyeTan, g.focusTan, static_cast<float>(W), static_cast<float>(H));
         g.fv = fv;
+        // 0.9.11: a focus view the upscaler enlarges is drawn at its render size in the same place (even sizes).
+        if (upFocusScale_[e] < 1)
+            g.fv = w2_focus_viewport(W, up_render_size(fw, upFocusScale_[e]), up_render_size(fh, upFocusScale_[e]));
         const W2Rect full = {0, 0, static_cast<float>(W), static_cast<float>(H)};
         if (!w2_remap(full, g.f, g.remap))
             continue;
+        std::memcpy(g.remap0, g.remap, sizeof(g.remap0));
         sqvfr::MultiViewPixelRemap r;
-        const float vp[4] = {fv.x, fv.y, fv.w, fv.h}, onEye[4] = {g.f.x, g.f.y, g.f.w, g.f.h};
+        const float vp[4] = {g.fv.x, g.fv.y, g.fv.w, g.fv.h}, onEye[4] = {g.f.x, g.f.y, g.f.w, g.f.h};
         sqvfr::multi_view_pixel_remap(r, 0, vp, onEye);
         static_assert(sizeof(r) == sizeof(g.pixel), "the pixel remap's four rows");
         std::memcpy(g.pixel, &r, sizeof(r));
@@ -728,9 +883,11 @@ void W0::w2_take_box(bool again) {
         // (W4 0.8.0: a chain found by structure waits for a replay check to be shown: one every 30 frames until then;
         // 0.9.0: that replay check alone, the self-checks' compares only with ac_checks)
         g.compare = w1CompareFrame_;
-        g.proof = !g.compare && w4_wants_check();
+        g.proof = !g.compare && !quiet_ && w4_wants_check();
         g.save = w1SaveFrame_;
     }
+    if (!again && w2Frame_[0].valid)
+        gateSweep_.frame(w2Frame_[0].fw, w2Frame_[0].fh);  // (0.9.5: the sizes the session drew, for the gate's sweep)
     if (again) {  // (the move measured from the frame before's box again, not from this frame's first take)
         std::memcpy(w3PrevCentre_, w3PrevCentreFrame_, sizeof(w3PrevCentre_));
         w3HavePrev_ = w3HavePrevFrame_;
@@ -901,6 +1058,7 @@ void W0::w2_eye_start(ID3D11DeviceContext* context) {
         w3_eye_latency(e);
     if (e < 0 || e > 1 || !w2Frame_[e].valid || !w2_buffers())
         return;
+    up_eye_start(e);  // (0.9.11: the upscaler's jitter: the focus remap shifted to the focus view's own jitter)
     const W2Eye& g = w2Frame_[e];
     context->UpdateSubresource(w2RemapCb_, 0, nullptr, g.remap, 0, 0);
     context->UpdateSubresource(w2PixelCb_, 0, nullptr, g.pixel, 0, 0);
@@ -910,8 +1068,9 @@ void W0::w2_eye_start(ID3D11DeviceContext* context) {
         const W2Rect full = {0, 0, static_cast<float>(offeredW_.load()), static_cast<float>(offeredH_.load())};
         const W2Rect onEye = w2_on_eye(g.eyeTan, g.focusTan, full.w, full.h);
         float back[4];
-        if (w2_remap(full, onEye, back) && std::fabs(back[0] - g.remap[0]) < 1e-4f && std::fabs(back[1] - g.remap[1]) < 1e-4f &&
-            std::fabs(back[2] - g.remap[2]) < 1e-4f && std::fabs(back[3] - g.remap[3]) < 1e-4f) {
+        if (w2_remap(full, onEye, back) && std::fabs(back[0] - g.remap0[0]) < 1e-4f &&
+            std::fabs(back[1] - g.remap0[1]) < 1e-4f && std::fabs(back[2] - g.remap0[2]) < 1e-4f &&
+            std::fabs(back[3] - g.remap0[3]) < 1e-4f) {
             std::memcpy(w3Drawn_[e], g.focusTan, sizeof(w3Drawn_[e]));
             w3DrawnValid_[e] = true;
         } else {
@@ -943,6 +1102,13 @@ bool W0::w2_draw(ID3D11DeviceContext* context, const float (&vp)[6], D3D11_VIEWP
         float abcd[4];
         if (!w2_remap({vp[0], vp[1], vp[2], vp[3]}, g.f, abcd))
             return false;
+        // 0.9.11: the upscaler's jitter: this remap's own scale takes the eye's clip shift (mod_upscale_logic.h).
+        const int fv = 2 + (g.view & 1);
+        if (up_on() && upView_[fv].frame == current_) {
+            const float plain[4] = {abcd[0], abcd[1], abcd[2], abcd[3]};
+            up_focus_remap(plain, upView_[fv].clip[0], upView_[fv].clip[1], upView_[fv].j[0], upView_[fv].j[1],
+                           upView_[fv].rw, upView_[fv].rh, abcd);
+        }
         context->UpdateSubresource(w2RemapDrawCb_, 0, nullptr, abcd, 0, 0);
         remap = w2RemapDrawCb_;
         ++w2c_.otherViewportDraws;
@@ -986,11 +1152,20 @@ bool W0::w2_tools() {
     if (!device_ || !make_check_tools())
         return false;
     ID3DBlob *vs = nullptr, *resolve = nullptr, *apply = nullptr, *upscale = nullptr, *fit = nullptr, *curve = nullptr,
-             *residual = nullptr;
+             *residual = nullptr, *fitQ = nullptr, *curveQ = nullptr;
     bool ok = w2_compile("VS", "vs_5_0", &vs) && w2_compile("Resolve", "ps_5_0", &resolve) &&
               w2_compile("Apply", "ps_5_0", &apply) && w2_compile("Upscale", "ps_5_0", &upscale) &&
               w2_compile("Fit", "cs_5_0", &fit) && w2_compile("Curve", "cs_5_0", &curve) &&
               w2_compile("Residual", "cs_5_0", &residual);
+    // The low-quantile fit's own: without them the mean fit (W2 stays on).
+    w2QuantileOk_ = w2_compile("FitQ", "cs_5_0", &fitQ) && w2_compile("CurveQ", "cs_5_0", &curveQ) &&
+                    SUCCEEDED(device_->CreateComputeShader(fitQ->GetBufferPointer(), fitQ->GetBufferSize(), nullptr,
+                                                           &w2FitQCs_)) &&
+                    SUCCEEDED(device_->CreateComputeShader(curveQ->GetBufferPointer(), curveQ->GetBufferSize(), nullptr,
+                                                           &w2CurveQCs_));
+    if (!w2QuantileOk_ && w2Settings_.lowQuantile)
+        log("W2: the low-quantile fit's shaders couldn't be made: the curve each bin's mean (ac_w2_fit 0's fit) "
+            "instead");
     ok = ok && SUCCEEDED(device_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w2Vs_)) &&
          SUCCEEDED(device_->CreatePixelShader(resolve->GetBufferPointer(), resolve->GetBufferSize(), nullptr, &w2ResolvePs_)) &&
          SUCCEEDED(device_->CreatePixelShader(apply->GetBufferPointer(), apply->GetBufferSize(), nullptr, &w2ApplyPs_)) &&
@@ -999,7 +1174,7 @@ bool W0::w2_tools() {
          SUCCEEDED(device_->CreateComputeShader(curve->GetBufferPointer(), curve->GetBufferSize(), nullptr, &w2CurveCs_)) &&
          SUCCEEDED(device_->CreateComputeShader(residual->GetBufferPointer(), residual->GetBufferSize(), nullptr,
                                                 &w2ResidualCs_));
-    for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual})
+    for (ID3DBlob* b : {vs, resolve, apply, upscale, fit, curve, residual, fitQ, curveQ})
         if (b)
             b->Release();
     if (ok) {
@@ -1094,7 +1269,8 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
     QueryPerformanceCounter(&t0);
     const W2Eye& g = w2Frame_[e];
     ID3D11ShaderResourceView* scene = w2_tools() ? w2_scene_view() : nullptr;
-    const uint32_t fw = g.fw, fh = g.fh;
+    // The room's focus view as drawn (0.9.12: drawn smaller for the upscaler, its render size; else the focus view's).
+    const uint32_t fw = static_cast<uint32_t>(g.fv.w), fh = static_cast<uint32_t>(g.fv.h);
     if (!scene || !w2_texture(w2FocusPre_[e], fw, fh, DXGI_FORMAT_R16G16B16A16_FLOAT, true) ||
         !w2_texture(w2EyePre_[e], g.fit[2], g.fit[3], DXGI_FORMAT_R16G16B16A16_FLOAT, true))
         return;
@@ -1129,7 +1305,9 @@ void W0::w2_snapshot(ID3D11DeviceContext* context, int e) {
                                    static_cast<int32_t>(g.fit[0] + g.fit[2]), static_cast<int32_t>(g.fit[1] + g.fit[3])};
         const int32_t region[4] = {static_cast<int32_t>(g.fit[0]), static_cast<int32_t>(g.fit[1]),
                                    static_cast<int32_t>(g.fit[2]), static_cast<int32_t>(g.fit[3])};
-        w3_measure(d, false, e, w2EyePre_[e].srv, shift, bounds, w2FocusPre_[e].srv, g, region);
+        float jitterShift[2] = {};  // (0.9.13: the two views' jitters taken out of the comparison)
+        up_scene_shift(e, jitterShift);
+        w3_measure(d, false, e, w2EyePre_[e].srv, shift, bounds, w2FocusPre_[e].srv, g, region, -1, jitterShift);
     }
     ID3D11CommandList* list = nullptr;
     if (SUCCEEDED(d->FinishCommandList(FALSE, &list)) && list) {
@@ -1313,6 +1491,7 @@ bool W0::w2_take_frame(SqvfrViews4Frame& f, bool take) {
 }
 
 void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) {
+    uiAtlasAt_ = UINT64_MAX;  // (0.9.9: the UI mask's layout: set below for a fresh frame)
     if (!w2Settings_.on || !device_ || gaveUp_.load())  // (0.9.0: given up: the eyes as drawn)
         return nullptr;
     const bool reuse = w2Reuse_;
@@ -1451,12 +1630,14 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             k.src[1] = static_cast<int32_t>(g.fit[1]);
             k.region[0] = static_cast<int32_t>(g.fit[2]);
             k.region[1] = static_cast<int32_t>(g.fit[3]);
-            // A focus pixel p: on the eye at f.xy + p * f.wh / fv.wh; its grid coordinate over the fit's rectangle.
-            k.grid[0] = g.f.w / g.fv.w / static_cast<float>(g.fit[2]) * kW2Grid;
-            k.grid[1] = g.f.h / g.fv.h / static_cast<float>(g.fit[3]) * kW2Grid;
+            // A focus pixel p: on the eye at f.xy + p * f.wh / (fw, fh) (0.9.12: the focus picture's size, not the
+            // room's drawn one, which is smaller for the upscaler); its grid coordinate over the fit's rectangle.
+            k.grid[0] = g.f.w / static_cast<float>(g.fw) / static_cast<float>(g.fit[2]) * kW2Grid;
+            k.grid[1] = g.f.h / static_cast<float>(g.fh) / static_cast<float>(g.fit[3]) * kW2Grid;
             k.grid[2] = (g.f.x - static_cast<float>(g.fit[0])) / static_cast<float>(g.fit[2]) * kW2Grid - 0.5f;
             k.grid[3] = (g.f.y - static_cast<float>(g.fit[1])) / static_cast<float>(g.fit[3]) * kW2Grid - 0.5f;
             k.misc[0] = strength;
+            k.misc[1] = w2Settings_.monotone ? 1.0f : 0.0f;
             // W4: the focus picture by the game's own post, replayed in the eye's post this frame (else the transfer).
             const bool replayed = w4_compose(d, v, e, g);
             ID3D11ShaderResourceView* none[4] = {};
@@ -1465,16 +1646,20 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->UpdateSubresource(w2K_, 0, nullptr, &k, 0, 0);
             // The fit: the eye's "before" against its final over the focus rectangle.
             d->ClearUnorderedAccessViewUint(w2AccUav_, zeros);
-            d->CSSetShader(w2FitCs_, nullptr, 0);
+            const bool quantile = w2Settings_.lowQuantile && w2QuantileOk_;
+            d->CSSetShader(quantile ? w2FitQCs_ : w2FitCs_, nullptr, 0);
             d->CSSetConstantBuffers(0, 1, &w2K_);
             ID3D11ShaderResourceView* fitIn[2] = {w2EyePre_[e].srv, w2AtlasPostSrv_};
             d->CSSetShaderResources(0, 2, fitIn);
             d->CSSetUnorderedAccessViews(0, 1, &w2AccUav_, nullptr);
-            d->Dispatch((g.fit[2] + 15) / 16, (g.fit[3] + 15) / 16, 1);
+            if (quantile)  // (64 x 64 pixels a group)
+                d->Dispatch((g.fit[2] + 63) / 64, (g.fit[3] + 63) / 64, 1);
+            else
+                d->Dispatch((g.fit[2] + 15) / 16, (g.fit[3] + 15) / 16, 1);
             d->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             d->CSSetShaderResources(0, 4, none);
             // The curve.
-            d->CSSetShader(w2CurveCs_, nullptr, 0);
+            d->CSSetShader(quantile ? w2CurveQCs_ : w2CurveCs_, nullptr, 0);
             d->CSSetShaderResources(0, 1, &w2AccSrv_);
             d->CSSetUnorderedAccessViews(0, 1, &w2CurveUav_, nullptr);
             d->Dispatch(3, 1, 1);
@@ -1497,7 +1682,10 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->VSSetShader(w2Vs_, nullptr, 0);
             d->PSSetShader(w2ApplyPs_, nullptr, 0);
             d->PSSetConstantBuffers(0, 1, &w2K_);
-            ID3D11ShaderResourceView* applyIn[4] = {w2FocusPre_[e].srv, nullptr, w2CurveSrv_, w2ResidSrv_};
+            // (0.9.12: the focus colour the upscaler made at the eye's resolve, the one W4 reads too)
+            ID3D11ShaderResourceView* focusIn = up_focus_picture(d, e, fw, fh, w2Snap_[e].frame);
+            ID3D11ShaderResourceView* applyIn[4] = {focusIn ? focusIn : w2FocusPre_[e].srv, nullptr, w2CurveSrv_,
+                                                    w2ResidSrv_};
             d->PSSetShaderResources(0, 4, applyIn);
             const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(fw), static_cast<float>(fh), 0, 1};
             d->RSSetViewports(1, &vp);
@@ -1506,6 +1694,7 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
             d->OMSetRenderTargets(0, nullptr, nullptr);
             d->PSSetShaderResources(0, 4, none);
             }
+            fence_focus_marker(d, v, e, fw, fh);  // (0.9.17: the fence cycle's marker, before the atlas takes it)
             d->CopySubresourceRegion(w2Atlas_, 0, v * layout.cw, layout.ch, 0, w2FocusFinal_[v].tex, 0, nullptr);
             // The eye's final over the focus rectangle, for the check and the pictures.
             if ((g.compare || g.save) && w2_texture(w2EyeCrop_[v], g.fit[2], g.fit[3], unorm, false)) {
@@ -1539,6 +1728,8 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
     context->ExecuteCommandList(list, TRUE);
     list->Release();
     w1_stamp(context, 9);
+    if (!reuse && fenceOn_)  // (0.9.17: eye 0's focus picture into the fence measure)
+        fence_focus_final(context, w2Snap_[0].g.view, w2Snap_[0].frame);
     if (!reuse) {
         w2ComposedFrame_ = w2Snap_[0].frame;
         for (int v = 0; v < 2 && compare; ++v) {
@@ -1568,6 +1759,12 @@ void* W0::w2_atlas(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (
         ++w2Since_.reused;
     }
     std::memcpy(uv, layout.uv, sizeof(layout.uv));
+    if (!reuse) {  // (0.9.9: the UI mask laid out as this atlas)
+        uiAtlas_ = layout;
+        uiAtlasEyeOf_[0] = eyeOf[0];
+        uiAtlasEyeOf_[1] = eyeOf[1];
+        uiAtlasAt_ = current_;
+    }
     ++w2c_.composed;
     ++w2Since_.composed;
     if (w2c_.composed == 1)
@@ -1840,8 +2037,13 @@ bool W0::w3_tools() {
 
 W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
                            const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
-                           const W2Eye& g, const int32_t (&region)[4], int kind) {
-    if (!a || !b || !w3_tools() || w3Reads_.size() >= 8 || region[2] < 16 || region[3] < 16)
+                           const W2Eye& g, const int32_t (&region)[4], int kind, const float* bShift) {
+    // (0.9.14: W4's pass checks, kind 3, have their own room: two eyes' chains, so the compares keep theirs)
+    const bool passCheck = kind == 3;
+    const auto inFlight =
+        std::count_if(w3Reads_.begin(), w3Reads_.end(), [&](const W3Read& q) { return (q.kind == 3) == passCheck; });
+    if (!a || !b || !w3_tools() || inFlight >= (passCheck ? 2 * (kW4Roles + kW4MaxExtra) : 8) || region[2] < 16 ||
+        region[3] < 16)
         return nullptr;
     const uint32_t gw = static_cast<uint32_t>(region[2]) / kW3Cell, gh = static_cast<uint32_t>(region[3]) / kW3Cell;
     W3Read r;
@@ -1851,6 +2053,18 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     r.focus = focus;
     r.view = view;
     r.kind = kind >= 0 ? kind : focus ? 1 : 0;
+    // 0.9.5: where the grid lies, and the room's compares (the scene colour, the focus picture) over the shape alone
+    // while the mask was drawn for this view this frame (or the one before: the atlas comes at the frame's end).
+    r.origin[0] = region[0];
+    r.origin[1] = region[1];
+    r.f[0] = g.f.x;
+    r.f[1] = g.f.y;
+    r.f[2] = g.f.w;
+    r.f[3] = g.f.h;
+    r.fw = g.fw;
+    r.fh = g.fh;
+    if (r.kind != 2 && view >= 0 && view <= 1 && maskDrawnView_[view] != UINT64_MAX && maskDrawnView_[view] + 1 >= current_)
+        r.maskOutside = maskOutside_;
     D3D11_TEXTURE2D_DESC td = {2 * gw, gh, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_UNORDERED_ACCESS, 0, 0};
     ID3D11UnorderedAccessView* uav = nullptr;
@@ -1886,6 +2100,10 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     k.f[2] = g.f.w;
     k.f[3] = g.f.h;
     k.taps[0] = static_cast<float>(taps);
+    if (bShift) {
+        k.taps[1] = r.bShift[0] = bShift[0];
+        k.taps[2] = r.bShift[1] = bShift[1];
+    }
     d->UpdateSubresource(w3K_, 0, nullptr, &k, 0, 0);
     d->CSSetShader(w3MeasureCs_, nullptr, 0);
     d->CSSetConstantBuffers(0, 1, &w3K_);
@@ -1903,7 +2121,7 @@ W0::W3Read* W0::w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11S
     drop(uav);
     // W4 with ac_save: the pair this measure compares (A over its region, B whole), kept until its result, saved if it
     // fails (kW4SaveFailMax a session).
-    if (w4Settings_.on && settings_.save && r.kind != 0 && w4SavedFails_ < 3)
+    if (w4Settings_.on && settings_.save && (r.kind == 1 || r.kind == 2) && w4SavedFails_ < 3)
         w3_keep_pair(d, r, a, aShift, aBounds, b, region);
     w3Reads_.push_back(r);
     return &w3Reads_.back();
@@ -1978,16 +2196,32 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
                 }
             }
             context->Unmap(r.staging, 0);
+            const uint64_t cut = r.maskOutside ? mask_restrict_cells(cells.data(), r.gw, r.gh, r.origin, kW3Cell, r.f,
+                                                                     *r.maskOutside)
+                                               : 0;
             const W3Measure ms = acmod::w3_measure(cells.data(), r.gw, r.gh, r.focus);
             std::string why;
-            if (r.kind == 2) {  // W4's replay check: its own rule
-                const bool ok = w4_check_pass(ms, &why);
+            if (r.kind == 3) {  // 0.9.14: W4's pass check (log only)
+                const std::string pass = r.passSlot < kW4Roles
+                                             ? std::string(w4_role_name(static_cast<W4Role>(r.passSlot)))
+                                             : printf_string("extra %d", r.passSlot - kW4Roles + 1);
+                log(printf_string(
+                    "W4 pass check (session %u, frame %llu, view %d, chain %016llx): %s %s (pixel shader, "
+                    "%s): mean %.2f, 95th percentile %.2f, worst %.1f 8-bit steps (%s); pass %d of %d, the "
+                    "game's output at its draw vs the replay check's, %zu cells, the game's eye %d",
+                    sessions_, static_cast<unsigned long long>(r.frame), r.view, static_cast<unsigned long long>(r.sig),
+                    pass.c_str(), w4_name_of(r.passHash).c_str(), w4_by_name(r.passBy), ms.mean, ms.p95, ms.worst,
+                    r.passHdr ? "tone mapped" : "as stored", r.passIndex, r.passOf, ms.cells, r.eye));
+            } else if (r.kind == 2) {  // W4's replay check: its own rule
+                const bool ok = w4_check_pass(ms, &why, r.extras);
                 w4Check_.add(ms, ok);
-                w4_prove(r.sig, r.known, ok, ms);
-                log(printf_string("W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
-                                  "own scene over the focus rectangle vs the eye's final): %s -> %s",
-                                  static_cast<unsigned long long>(r.frame), r.view, r.eye, w3_measure_text(true, ms).c_str(),
-                                  ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+                w4_prove(r.sig, r.known, ok, ms, r.frame);
+                log(printf_string(
+                    "W4 replay check (frame %llu, view %d = the game's eye %d, the post replayed on the eye's "
+                    "own scene%s over the focus rectangle vs the eye's final): %s -> %s",
+                    static_cast<unsigned long long>(r.frame), r.view, r.eye,
+                    r.upEye ? " as its post read it (upscaled in place)" : "", w3_measure_text(true, ms).c_str(),
+                    ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
                 w4_result(r, ms, ok);
                 if (!ok)
                     w3_save_pair(context, r, "W4-replay-check");
@@ -1995,12 +2229,25 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
             const bool ok = w3_measure_pass(r.focus, ms, &why);
             (r.focus ? w3FocusC_ : w3SceneC_).add(ms, ok);
             w5_compare(r.frame, ok);  // (W5: per backend)
-            log(printf_string("W3 compare (frame %llu, %s %d, %s): %s -> %s", static_cast<unsigned long long>(r.frame),
-                              r.focus ? "view" : "eye", r.view,
+            gateSweep_.compare(r.fw, r.fh, ok);  // (0.9.5: per live size)
+            if (r.maskOutside)
+                (ok ? maskT_.comparesPass : maskT_.comparesFail) += 1;
+            log(printf_string("W3 compare (frame %llu, %s %d, %s%s%s): %s -> %s",
+                              static_cast<unsigned long long>(r.frame), r.focus ? "view" : "eye", r.view,
                               r.focus ? "the focus picture vs the eye's final, as displayed"
                                       : "the room vs the eye's scene colour, tone mapped",
-                              w3_measure_text(r.focus, ms).c_str(),
-                              ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
+                              !r.focus && (r.bShift[0] != 0 || r.bShift[1] != 0)
+                                  ? printf_string(", the views' jitter difference taken out (the room read %+.5f,%+.5f "
+                                                  "of the box)",
+                                                  r.bShift[0], r.bShift[1])
+                                        .c_str()
+                                  : "",
+                              r.maskOutside
+                                  ? printf_string(", masked: the shape's cells only, %llu outside it left out",
+                                                  static_cast<unsigned long long>(cut))
+                                        .c_str()
+                                  : "",
+                              w3_measure_text(r.focus, ms).c_str(), ok ? "PASS" : ("FAIL (" + why + ")").c_str()));
             w4_result(r, ms, ok);
             if (!ok && r.focus)
                 w3_save_pair(context, r, "focus-picture");
@@ -2012,7 +2259,11 @@ void W0::w3_read(ID3D11DeviceContext* context, bool all) {
         drop(r.out);
         drop(r.saveA);
         drop(r.saveB);
+        const bool passCheck = r.kind == 3;
         it = w3Reads_.erase(it);
+        // (the pass checks' copies kept only while a measure may still read them)
+        if (passCheck && std::none_of(w3Reads_.begin(), w3Reads_.end(), [](const W3Read& q) { return q.kind == 3; }))
+            w4_drop_snaps();
     }
 }
 

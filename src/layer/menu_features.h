@@ -26,4 +26,32 @@ inline void menu_game_features(MenuLaunch& m, const games::GameFeatures& feature
     m.cropNextStart = features.fovCrop && features.peripheryNextStart;
 }
 
+// What the DLSS page's flags are computed from (layer/menu.cpp menu_open), so the tests run the same computation.
+struct MenuDlssInputs {
+    bool views4Room = false;          // QVFR on the multi-view path with room beside each eye (views4's layout)
+    bool ngxBuilt = false;            // a build with the NGX SDK
+    bool fsrBuilt = false;            // a build with AMD's FSR SDK
+    bool servicePage = false;         // a mod called upscale_start this session (engine/upscale_service.h page_offered)
+    bool lmuFsr = false;              // [experiment] lmu_fsr=1 (LMU's FSR experiment)
+    bool rtx = false;                 // an NVIDIA RTX card (nvapi::two_views_gpu)
+    bool sharpeningAtLaunch = false;  // texture sharpening on at launch (its hook made)
+};
+
+// The DLSS page's flags: Sim-QVFR's own DLSS for a game with it (sideLoadedDlss: LMU, the SCS games), or the upscaler
+// service's for a game a mod brings (its controls only: no light glow, no DLSS-NR).
+inline void menu_dlss_flags(MenuLaunch& m, const games::GameFeatures& f, const MenuDlssInputs& in) {
+    m.ownDlss = f.sideLoadedDlss && (in.views4Room || f.layerMultiView) && in.ngxBuilt;
+    m.serviceDlss = !m.ownDlss && !f.sideLoadedDlss && in.servicePage && (in.ngxBuilt || in.fsrBuilt);
+    m.ownDlss = m.ownDlss || m.serviceDlss;
+    m.noTextureSharpening = m.ownDlss && f.noTextureSharpening;  // (the mod applies no mip bias)
+    m.dlssInGameChain = m.ownDlss && games::dlss_in_game_chain(f);
+    // (the service's mip bias is the mod's to apply, live)
+    m.sharpeningReady = m.ownDlss && (in.sharpeningAtLaunch || m.serviceDlss);
+    // AMD FSR in DLSS's place: the Upscaler row. The SCS games offer it to every player (their DLSS and FSR run in the
+    // game's TAA chain alike); LMU as an experiment; the service where the build has FSR.
+    m.fsr = m.ownDlss && (m.dlssInGameChain || (m.serviceDlss && in.fsrBuilt) || in.lmuFsr);
+    m.fsrPc = m.ownDlss && !in.rtx;  // no NVIDIA RTX card: AMD FSR runs those views, the page is FSR's
+    m.nrPage = m.ownDlss && !m.dlssInGameChain && !m.fsrPc && !m.serviceDlss;  // DLSS-NR's page
+}
+
 }  // namespace simqvfr::layer

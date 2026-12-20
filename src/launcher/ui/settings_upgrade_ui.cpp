@@ -123,6 +123,7 @@ std::wstring choose_folder() {
 
 // The window from the settings just imported: the game they hold, its settings, profiles and session history.
 void reload_after_import() {
+    reset_new_switches(app.ini);  // (an imported ini has no marker: Assetto Corsa's switches reset now)
     choose_launcher_game();
     app.s = load_settings(app.ini);
     app.iniText = ini_text();

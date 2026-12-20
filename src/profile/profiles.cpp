@@ -187,6 +187,25 @@ std::wstring launcher_game_id(const wchar_t* ini) {
     return selected;
 }
 
+const std::vector<OwnSwitchesGame>& own_switches_games() {
+    static const std::vector<OwnSwitchesGame> games = {{L"ac", L"switches_reset_ac"}};
+    return games;
+}
+
+const OwnSwitchesGame* own_switches_game(const std::wstring& gameId) {
+    for (const OwnSwitchesGame& g : own_switches_games())
+        if (_wcsicmp(g.game, gameId.c_str()) == 0) return &g;
+    return nullptr;
+}
+
+void own_switches_off_where_missing(const std::wstring& gameId, const std::wstring& copy, const std::wstring& into) {
+    if (!own_switches_game(gameId)) return;
+    const bool hasCopy = GetFileAttributesW(copy.c_str()) != INVALID_FILE_ATTRIBUTES;
+    for (const auto& sw : kOwnSwitches)
+        if (!hasCopy || read_value(copy.c_str(), sw[0], sw[1]) == kIniAbsent)
+            WritePrivateProfileStringW(sw[0], sw[1], L"0", into.c_str());
+}
+
 std::wstring game_settings_target(const std::wstring& settingsIni, const std::wstring& gameId) {
     if (settingsIni.empty() || gameId.empty())
         return settingsIni;

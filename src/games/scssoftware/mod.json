@@ -20,7 +20,7 @@
       "shortName": "ATS",
       "exe": "amtrucks.exe",
       "steam": { "appId": "270880", "folder": "American Truck Simulator", "exeFolder": "bin\\win_x64" },
-      "builds": ["63ecae85a070934530d9fd971d4d56e5479f1214d7077b403f79b8981c613e08"]
+      "builds": ["63ecae85a070934530d9fd971d4d56e5479f1214d7077b403f79b8981c613e08", "5b464cd13bfe4a1602de1bb9fdad8ef23f2b7a371ae48e9bfcb3634f326291c0"]
     },
     {
       "id": "ets2",
@@ -28,7 +28,7 @@
       "shortName": "ETS2",
       "exe": "eurotrucks2.exe",
       "steam": { "appId": "227300", "folder": "Euro Truck Simulator 2", "exeFolder": "bin\\win_x64" },
-      "builds": ["055ec5343d53bd427de54b06eca74937f0d348dbb0c5d71862edddcf45e2db66"]
+      "builds": ["055ec5343d53bd427de54b06eca74937f0d348dbb0c5d71862edddcf45e2db66", "a94f930a4321ec4f1e984e4550b72667af50e8ae0a0cb9057c22dfa69755c485"]
     }
   ]
 }

@@ -199,7 +199,7 @@ set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp
   src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
   src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp
-  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp)
+  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp src/games/scssoftware/fingerprint.cpp)
 
 # X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
 # Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
@@ -265,7 +265,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -592,7 +592,10 @@ endif()
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
-  src/games/ac/mod_layout_probe.cpp)
+  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
+  src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
+  src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp
+  src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp src/games/ac/mod_player.cpp)
 add_library(sim_qvfr_ac SHARED ${SIM_QVFR_AC_SOURCES})
 target_include_directories(sim_qvfr_ac PRIVATE src/mod_api)
 target_compile_features(sim_qvfr_ac PRIVATE cxx_std_17)
@@ -760,6 +763,17 @@ if(SIM_QVFR_NGX)
     target_compile_options(${glow_check} PRIVATE /W4 /permissive- /utf-8)
     target_link_libraries(${glow_check} PRIVATE sim_qvfr_core d3d11 d3dcompiler)
   endforeach()
+endif()
+
+# Hardware check of the upscaler service with the real NGX and FSR (tests/upscale_service_check.cpp): not in the suite,
+# NGX SDK builds only; needs an NVIDIA RTX GPU (and AMD's FSR DLLs beside the layer for its FSR half).
+#   build\Release\sim_qvfr_tests.exe upscale_service_check [folder with nvngx_dlss.dll] [frames]
+if(SIM_QVFR_NGX)
+  sim_qvfr_test(upscale_service_check tests/upscale_service_check.cpp)
+  target_include_directories(upscale_service_check PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(upscale_service_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(upscale_service_check PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(upscale_service_check PRIVATE sim_qvfr_core d3d11)
 endif()
 
 # Hardware check of DLSS-NR on the views (tests/nr_views_check.cpp): not in the suite, NGX SDK builds only; needs the
@@ -1149,6 +1163,43 @@ target_include_directories(framegen_vectors_test PRIVATE src ${THIRD_PARTY}/open
 target_compile_definitions(framegen_vectors_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make) on a WARP device: vectors against the analytic
+# answer for a camera that moves, turns and both, the head's box and removal, refusals, two purposes, the state put back
+# (tests/vectors_service_test.cpp).
+sim_qvfr_test(vectors_service_test tests/vectors_service_test.cpp)
+target_include_directories(vectors_service_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(vectors_service_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(vectors_service_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(vectors_service_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# sdk/schemas/mod.schema.json against every shipped mod.json and the SDK's examples, and its optional keys
+# (tools/check_mod_schema.py): only where Python with jsonschema is found at configure time.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import jsonschema" RESULT_VARIABLE _sqvfr_jsonschema
+                  OUTPUT_QUIET ERROR_QUIET)
+  if(_sqvfr_jsonschema EQUAL 0)
+    add_test(NAME mod_schema_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_mod_schema.py)
+  endif()
+  # tools/triage_exe.py's own string rules (which strings count as an OpenXR extension, an engine's name, a game's own
+  # integrity or anti-cheat code), with their controls: only where Python has pefile, which the tool imports.
+  execute_process(COMMAND ${Python3_EXECUTABLE} -c "import pefile" RESULT_VARIABLE _sqvfr_pefile
+                  OUTPUT_QUIET ERROR_QUIET)
+  if(_sqvfr_pefile EQUAL 0)
+    add_test(NAME triage_exe_test
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/triage_exe.py --self-test)
+  endif()
+endif()
+
+# The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*) on a WARP device with NGX and FSR faked: the
+# state machine, the jitter's convention, the format contract's refusals, live settings, sizes settling, the state put
+# back and nothing held after stop (tests/upscale_service_test.cpp).
+sim_qvfr_test(upscale_service_test tests/upscale_service_test.cpp)
+target_include_directories(upscale_service_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(upscale_service_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(upscale_service_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(upscale_service_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)
 target_include_directories(quad_flow_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1390,6 +1441,41 @@ add_dependencies(ac_w3b_warp_test sim_qvfr_ac)
 target_include_directories(ac_w3b_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
 target_compile_options(ac_w3b_warp_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ac_w3b_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.4: the same with the focus mask on (a box rounded 50%): the mask drawn into each eye's depth through the mod's own
+# hooks, its checks, W3's compares over the shape, and the gate's lines (mask and its control, sweep, restart, cost).
+sim_qvfr_test(ac_w3m_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_w3m_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_W3_MASK=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_w3m_warp_test sim_qvfr_ac)
+target_include_directories(ac_w3m_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_w3m_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_w3m_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.4: the off test ([experiment] qvfr_off_test=1): QVFR refused with the notice, the game drawn as stock, its stock
+# numbers timed and written for the cost line.
+sim_qvfr_test(ac_off_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_off_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_off_warp_test sim_qvfr_ac)
+target_include_directories(ac_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_off_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# 0.9.13, the look probe (ac_look_probe=1) in a stock launch: its numbers, a flicker window, its saves, its gate.
+sim_qvfr_test(ac_look_off_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_look_off_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  SQVFR_AC_OFF_TEST_CORE_SKIP=1 SQVFR_AC_LOOK=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_look_off_warp_test sim_qvfr_ac)
+target_include_directories(ac_look_off_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_look_off_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_look_off_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# ... and as a real off-test launch goes: the core skips the mod's qvfr_start (xr_layer.cpp), the mod hears only
+# instance_created, views_offered and the sessions; the stock numbers must still be timed and written.
+sim_qvfr_test(ac_off_skip_warp_test tests/ac_w3_warp_test.cpp)
+target_compile_definitions(ac_off_skip_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\"" SQVFR_AC_OFF_TEST=1
+  SQVFR_AC_OFF_TEST_CORE_SKIP=1 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_off_skip_warp_test sim_qvfr_ac)
+target_include_directories(ac_off_skip_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_off_skip_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_off_skip_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
 # Stage W4 (mod 0.7.0): W4's pure parts (tests/ac_w4_test.cpp): the shaders' names and roles (ac_w4_shaders), the
 # chain's rule, the probe's maps, the replay check's rule, the split and the verdict.
 sim_qvfr_test(ac_w4_test tests/ac_w4_test.cpp)
@@ -1403,6 +1489,151 @@ target_compile_options(ac_w4_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ac_w5_test tests/ac_w5_test.cpp)
 target_include_directories(ac_w5_test PRIVATE src src/mod_api)
 target_compile_options(ac_w5_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.4, the focus mask and phase 7's gate lines (tests/ac_mask_test.cpp): the mask placed into the room, its scissor,
+# the compare it needs, the check's maths and its control; on WARP the core's mesh drawn with the game's state put back and
+# the eye's part untouched, read back as the run reads it; the gate's lines (backends, refusal, sweep, restart, cost).
+sim_qvfr_test(ac_mask_test tests/ac_mask_test.cpp)
+target_include_directories(ac_mask_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_mask_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_mask_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_mask_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.7, frame generation's inputs (tests/ac_framegen_test.cpp): cbCamera's convention and its controls, the depth
+# terms, the focus view's remap as the helper's postProjection against the twins', the head box's key; on WARP the
+# sample-0 depth copy against the multisampled depth with the caller's state put back, the luminance copy, the check's
+# grid on a known shift; the gate's maths (fg-vectors and its control, no motion, fg-on, fg-masks).
+sim_qvfr_test(ac_framegen_test tests/ac_framegen_test.cpp)
+target_include_directories(ac_framegen_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_framegen_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_framegen_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_framegen_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.7 on WARP through the core's hooks and its real vector helper (tests/ac_framegen_warp_test.cpp), the pre-flight
+# test of the live path: cbCamera written by Map as the game writes it, a known camera move, every texel of an eye and its
+# focus view against the analytic vector, the camera still giving zero, the helper's first refusals answered 0, the gate's
+# lines (fg-vectors PASS, its control FAIL as it must, fg-on), ac_framegen=0 and a restarted session. The _off variant:
+# [experiment] framegen=0: nothing offered, answered or asked of the helper.
+foreach(_fg ac_framegen_warp_test ac_framegen_off_warp_test)
+  sim_qvfr_test(${_fg} tests/ac_framegen_warp_test.cpp)
+  target_compile_definitions(${_fg} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_dependencies(${_fg} sim_qvfr_ac)
+  target_include_directories(${_fg} PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+  target_compile_options(${_fg} PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(${_fg} PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+endforeach()
+target_compile_definitions(ac_framegen_off_warp_test PRIVATE SQVFR_FG_NOT_WANTED=1)
+# Mod 0.9.11, the upscaler's live path on WARP (tests/ac_dlss_warp_test.cpp) through the core's hooks, its real vector
+# helper and its real upscaler service with NGX replaced by the service's fake: the four evaluations a frame in order,
+# their rectangles and jitter, the result where the post reads it, the game's state, the focus views drawn smaller, the
+# gates, the refusing and off sessions, frame generation on beside it.
+sim_qvfr_test(ac_dlss_warp_test tests/ac_dlss_warp_test.cpp)
+target_compile_definitions(ac_dlss_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_dlss_warp_test sim_qvfr_ac)
+target_include_directories(ac_dlss_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_dlss_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_dlss_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Mod 0.9.22, DLSS / FSR and frame generation as the player's features (tests/ac_player_warp.inl, on that file's game):
+# an empty [mod_ac] with the player's switches on, both together in ordinary and ResolveSubresource frames, each switched
+# off live, the surface gate and its CHECK, the player's DLSS off, MSAA 2x and 8x, every refusal with its line and
+# notice and its control. ac_old_core_warp_test: the mod on Sim-QVFR 2.0.4's host table (plain QVFR, neither feature).
+foreach(_pl ac_player_warp_test ac_old_core_warp_test)
+  sim_qvfr_test(${_pl} tests/ac_dlss_warp_test.cpp)
+  target_compile_definitions(${_pl} PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  add_dependencies(${_pl} sim_qvfr_ac)
+  target_include_directories(${_pl} PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+  target_compile_options(${_pl} PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(${_pl} PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+endforeach()
+target_compile_definitions(ac_player_warp_test PRIVATE SQVFR_AC_PLAYER=1)
+target_compile_definitions(ac_old_core_warp_test PRIVATE SQVFR_AC_OLD_CORE=1)
+# Mod 0.9.14, other cars' volumes, the pure parts (tests/ac_cars_test.cpp): learning from fake read-backs (cars of one
+# model in a line, a second model, far one-matrix cars, the player's car; wheels, radius from speed over spin, the box from
+# the hubs), contiguity and its verdict, the frame's volumes, when to learn, the fg-objects gate; 0.9.15: models of their
+# own axis conventions and scale (y up, z up, 0.959) boxed from their own meshes' bounds, the floor, wheels merged over
+# learnings and found by shape, a brake disc and a steering wheel left out, the bounds reader's budget.
+sim_qvfr_test(ac_cars_test tests/ac_cars_test.cpp)
+target_include_directories(ac_cars_test PRIVATE src src/mod_api)
+target_compile_options(ac_cars_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.16, the stall watch (tests/ac_stall_test.cpp): a section made to sleep 300 ms named in the stall line with its
+# time; nested sections counted once in the sum; with the key off nothing is timed.
+sim_qvfr_test(ac_stall_test tests/ac_stall_test.cpp)
+target_include_directories(ac_stall_test PRIVATE src src/mod_api)
+target_compile_options(ac_stall_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.21, the upscaler watch and the tone-map trial's numbers (tests/ac_upscale_watch_test.cpp): a synthetic drive at
+# 200 km/h judged right, against the camera two frames old judged wrong, a 500 m jump named, a standstill's changes
+# counted, the FP16 round trip within its bound; on WARP (tests/ac_upscale_tonemap_warp_test.cpp) the map's passes: the
+# round trip from 0.001 to 60, one L for the eye and its focus view, the control with a second level.
+sim_qvfr_test(ac_upscale_watch_test tests/ac_upscale_watch_test.cpp)
+target_include_directories(ac_upscale_watch_test PRIVATE src src/mod_api)
+target_compile_options(ac_upscale_watch_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(ac_upscale_tonemap_warp_test tests/ac_upscale_tonemap_warp_test.cpp)
+target_compile_definitions(ac_upscale_tonemap_warp_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(ac_upscale_tonemap_warp_test PRIVATE src src/mod_api)
+target_compile_options(ac_upscale_tonemap_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_upscale_tonemap_warp_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.17, the fence measure and plain QVFR's cycle (tests/ac_fence_test.cpp): the keys and phases, flips and solid
+# events on synthetic tiles with their control, the census's disassembly scan, the capture's crop; on WARP the tile pass
+# against the CPU reference with the game's state put back.
+sim_qvfr_test(ac_fence_test tests/ac_fence_test.cpp)
+target_include_directories(ac_fence_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_fence_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_fence_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_fence_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.18, the resolve watch (tests/ac_resolve_test.cpp): the keys, the eye-frame's classification, the calls'
+# differences, gaps, periods and work shares, the diff measure's statistics and gate with its control; on WARP a 4x fence
+# against a sky of 40 resolved by a tone-weighted draw and by ResolveSubresource every 10th frame: the watch names those,
+# the diff measure (against the CPU reference) sets them apart, phase j and phase k (W0's own box: mod_asked_copy.cpp,
+# linked once into the runner by ac_asked_copy_test).
+sim_qvfr_test(ac_resolve_test tests/ac_resolve_test.cpp)
+target_include_directories(ac_resolve_test PRIVATE src src/mod_api)
+target_compile_definitions(ac_resolve_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ac_resolve_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_resolve_test PRIVATE d3d11 d3dcompiler)
+# Mod 0.9.14 on WARP (tests/ac_cars_warp_test.cpp): two moving cars (0.9.15: one model y up, one z up, their meshes' bounds
+# read back by the mod) with four spinning wheels each and a static
+# world through the real mod DLL, the core's real hooks, vector helper and upscaler service (NGX faked): learned, handed as
+# volumes to frame generation's and the upscaler's calls, the vectors on the cars against the analytic answer; ac_cars=0
+# the control (the world's vectors there).
+sim_qvfr_test(ac_cars_warp_test tests/ac_cars_warp_test.cpp)
+target_compile_definitions(ac_cars_warp_test PRIVATE "SQVFR_AC_DLL=L\"$<TARGET_FILE:sim_qvfr_ac>\""
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_dependencies(ac_cars_warp_test sim_qvfr_ac)
+target_include_directories(ac_cars_warp_test PRIVATE src src/mod_api ${THIRD_PARTY}/openxr/include)
+target_compile_options(ac_cars_warp_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ac_cars_warp_test PRIVATE sim_qvfr_layer d3d11 d3dcompiler)
+# Mod 0.9.4, the frame generation probe's pure parts (tests/ac_fg_probe_test.cpp): the previous camera against the frame
+# before's in both orders of the product, the other eye's and the current; the draw keys' stability and motion; the UI
+# target's test.
+# Mod 0.9.5, the jitter-follow probe's maths (tests/ac_jitter_test.cpp): its phases, the FOV moved by a sub-pixel offset,
+# the judge of a game that follows (with its lag) or read its projection once.
+# Mod 0.9.6, the draw path's last-lookup memo (tests/ac_draw_path_test.cpp).
+sim_qvfr_test(ac_draw_path_test tests/ac_draw_path_test.cpp)
+target_include_directories(ac_draw_path_test PRIVATE src src/mod_api)
+target_compile_options(ac_draw_path_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.13, the look probe's pure parts (tests/ac_look_test.cpp): a final's and a scene's numbers on known pictures,
+# the flicker measure, the stillness rule, the gate's lines and their control.
+sim_qvfr_test(ac_look_test tests/ac_look_test.cpp)
+target_include_directories(ac_look_test PRIVATE src src/mod_api)
+target_compile_options(ac_look_test PRIVATE /W4 /permissive- /utf-8)
+# Mod 0.9.11, the upscaler's pure parts (tests/ac_dlss_test.cpp): the focus view's jitter through the shifted remap
+# against the jitter handed to the service, the vectors' postProjection, sizes, reset and switch rules, the gates with
+# their controls; the UI mask's HUD shaders; the cars census.
+sim_qvfr_test(ac_dlss_test tests/ac_dlss_test.cpp)
+# Mod 0.9.22, the player's features' pure parts (tests/ac_player_test.cpp, src/games/ac/mod_player_logic.h): the
+# developer keys over the player's switches, the sample counts taken, the upscaler's verdicts, each refusal's notice, the
+# surface gate with its control.
+sim_qvfr_test(ac_player_test tests/ac_player_test.cpp)
+target_include_directories(ac_player_test PRIVATE src src/mod_api)
+target_compile_options(ac_player_test PRIVATE /W4 /permissive- /utf-8)
+target_include_directories(ac_dlss_test PRIVATE src src/mod_api)
+target_compile_options(ac_dlss_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(ac_jitter_test tests/ac_jitter_test.cpp)
+target_include_directories(ac_jitter_test PRIVATE src src/mod_api)
+target_compile_options(ac_jitter_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(ac_fg_probe_test tests/ac_fg_probe_test.cpp)
+target_include_directories(ac_fg_probe_test PRIVATE src src/mod_api)
+target_compile_options(ac_fg_probe_test PRIVATE /W4 /permissive- /utf-8)
 # Mod 0.9.0, a player's launch (tests/ac_release_test.cpp, src/games/ac/mod_release_logic.h): CSP's vr_tweaks.ini read
 # as CSP writes it, the setups QVFR refuses before it starts (no multi-view service, no CSP, CSP's single-pass stereo),
 # the session's give-up (targets not widened, partly widened, nothing composed), the health line.
@@ -1491,6 +1722,17 @@ target_link_libraries(rf2_compositor_test PRIVATE sim_qvfr_core d3d11 d3dcompile
 sim_qvfr_test(focus_mask_test tests/focus_mask_test.cpp)
 target_include_directories(focus_mask_test PRIVATE src)
 target_compile_definitions(focus_mask_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# The scripted size sweep's table and stepping ([experiment] size_sweep; tests/size_sweep_test.cpp).
+sim_qvfr_test(size_sweep_test tests/size_sweep_test.cpp)
+target_include_directories(size_sweep_test PRIVATE src)
+target_compile_definitions(size_sweep_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# ... and its layer entry points: off does nothing, views4_sizes as the ini says with the override at 0
+# (tests/size_sweep_layer_test.cpp).
+sim_qvfr_test(size_sweep_layer_test tests/size_sweep_layer_test.cpp)
+target_include_directories(size_sweep_layer_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(size_sweep_layer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(size_sweep_layer_test PRIVATE sim_qvfr_layer)
 
 # Offline check of LMU's multi-view recovery rule (tests/lmu_mvr_recovery_test.cpp).
 sim_qvfr_test(lmu_mvr_recovery_test tests/lmu_mvr_recovery_test.cpp)
@@ -1738,6 +1980,11 @@ sim_qvfr_test(scs_launch_sizes_test tests/scs_launch_sizes_test.cpp)
 target_include_directories(scs_launch_sizes_test PRIVATE src)
 target_compile_definitions(scs_launch_sizes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(scs_launch_sizes_test PRIVATE /W4 /permissive- /utf-8)
+# The SCS games' fingerprints on an untested build: the corner's first window judged (tests/scs_fingerprint_test.cpp).
+sim_qvfr_test(scs_fingerprint_test tests/scs_fingerprint_test.cpp)
+target_include_directories(scs_fingerprint_test PRIVATE src)
+target_compile_definitions(scs_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
 # The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
 sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
 target_include_directories(scs_game_config_test PRIVATE src)
@@ -2065,7 +2312,9 @@ set(SIM_QVFR_GPU_TESTS
   ac_w0_csp_real_warp_test sample_scale_twin_test ac_w0_sample_scale_warp_test ac_w3_warp_test
   ac_layout_probe_warp_test ac_w3b_warp_test
   # Assetto Corsa's other WARP tests (mod 0.9.0: ac_w4_warp_test's clean-ini session took it near 120 s under the suite)
-  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test)
+  ac_w1_warp_test ac_w2_warp_test ac_w4_warp_test ac_w0_vs_texel_warp_test ac_mask_test ac_w3m_warp_test ac_off_warp_test ac_off_skip_warp_test ac_look_off_warp_test
+  ac_framegen_test ac_framegen_warp_test ac_framegen_off_warp_test ac_dlss_warp_test ac_cars_warp_test
+  ac_resolve_test upscale_service_test ac_upscale_tonemap_warp_test ac_player_warp_test ac_old_core_warp_test)
 foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
   if(TEST ${_test})
     set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
@@ -2073,6 +2322,9 @@ foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
 endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
+# Assetto Corsa's player features: 15 sessions, eight of them past the verdict's 600 scene frames (about two minutes
+# alone).
+set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

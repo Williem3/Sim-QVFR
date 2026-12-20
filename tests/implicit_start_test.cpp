@@ -304,6 +304,59 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "implicit: the launcher showing the game: its ini copied as it is");
         check(!implicit::copy_settings((dir / L"copy" / L"none.ini").wstring(), L"ac", (dir / L"copy" / L"none-run.ini").wstring()),
               "implicit: no launcher settings, no copy");
+        // 2026-12-17 (Assetto Corsa's mod 0.9.23): Content Manager's start carries the ini's [launcher]
+        // switches_reset_ac, the game's own copy laid over it or not; without it the mod counts neither DLSS nor frame
+        // generation (an older copy's [dlss] on=1 turns nothing on).
+        put_file(settings, "[launcher]\r\ngame=lmu\r\nswitches_reset_ac=1\r\n[dlss]\r\non=1\r\n");
+        put_file(dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini", "[dlss]\r\non=0\r\n[experiment]\r\nframegen=0\r\n");
+        const bool reset = implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                           ini_value(into, L"launcher", L"switches_reset_ac") == L"1" && ini_value(into, L"dlss", L"on") == L"0";
+        put_file(settings, "[launcher]\r\ngame=lmu\r\n[dlss]\r\non=1\r\n");
+        put_file(dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini", "[dlss]\r\non=1\r\n");
+        const bool older = implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                           ini_value(into, L"launcher", L"switches_reset_ac") == L"<none>" && ini_value(into, L"dlss", L"on") == L"1";
+        check(reset && older,
+              "implicit: the run copy carries [launcher] switches_reset_ac=1 after the launcher's reset (its DLSS off), "
+              "and none from an older launcher (its DLSS on=1 then not counted by the mod)");
+        // 0.9.24: Assetto Corsa's switches its copy doesn't hold are off in the run copy, never the shown game's.
+        const fs::path acCopy = dir / L"copy" / L"games" / L"ac" / L"sim-qvfr-ac.ini";
+        const char* lmuShown =
+            "[launcher]\r\ngame=lmu\r\nswitches_reset_ac=1\r\n[dlss]\r\non=1\r\n[experiment]\r\nframegen=1\r\n";
+        const auto both = [&](const wchar_t* on, const wchar_t* fg) {
+            return implicit::copy_settings(settings.wstring(), L"ac", into.wstring()) &&
+                   ini_value(into, L"dlss", L"on") == on && ini_value(into, L"experiment", L"framegen") == fg &&
+                   ini_value(into, L"launcher", L"switches_reset_ac") == L"1";
+        };
+        put_file(settings, lmuShown);
+        fs::remove(acCopy, ec);
+        const bool noCopy = both(L"0", L"0");
+        put_file(acCopy, "[quad]\r\nsharpen_percent=30\r\n");
+        const bool partial = both(L"0", L"0");
+        put_file(acCopy, "[dlss]\r\non=1\r\n");
+        const bool ownOn = both(L"1", L"0");
+        put_file(settings,
+                 "[launcher]\r\ngame=ac\r\nswitches_reset_ac=1\r\n[dlss]\r\non=1\r\n[experiment]\r\nframegen=1\r\n");
+        const bool shown = both(L"1", L"1");
+        check(noCopy && partial && ownOn && shown,
+              "implicit: Assetto Corsa's run copy, LMU shown with both on: no copy, both 0; a copy without the keys, "
+              "both 0; its copy's on=1 kept (framegen 0); Assetto Corsa itself shown: the ini's values kept");
+        // Control: another game's run copy exactly as before (the ini, its copy's keys over it, [launcher] game).
+        put_file(settings, lmuShown);
+        const fs::path accCopy = dir / L"copy" / L"games" / L"acc" / L"sim-qvfr-acc.ini",
+                       ref = dir / L"copy" / L"ref.ini";
+        bool same = true;
+        for (const bool withCopy : {false, true}) {
+            fs::remove(accCopy, ec);
+            if (withCopy) put_file(accCopy, "[quad]\r\nsharpen_percent=30\r\n");
+            CopyFileW(settings.c_str(), ref.c_str(), FALSE);
+            if (withCopy) WritePrivateProfileStringW(L"quad", L"sharpen_percent", L"30", ref.c_str());
+            WritePrivateProfileStringW(L"launcher", L"game", L"acc", ref.c_str());
+            same = same && implicit::copy_settings(settings.wstring(), L"acc", into.wstring()) &&
+                   read_text(into.wstring()) == read_text(ref.wstring()) && ini_value(into, L"dlss", L"on") == L"1";
+        }
+        check(same,
+              "implicit control: another game's run copy byte for byte as before (the shown game's [dlss] on=1 "
+              "carried, with and without a partial copy)");
     }
 
     // The logs folder kept as a launch from the launcher keeps it (log_prune.h), at most kImplicitPruneMax removals a

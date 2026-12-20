@@ -16,6 +16,9 @@ std::atomic<W0*> g_w0{nullptr};
 std::atomic<Probe*> g_probe{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_w4{false};  // W4 (ac_w4 with ac_w2) or W5 (ac_w5 with ac_w1): W0 takes draw_call_after too
+std::atomic<bool> g_fg{false};  // 0.9.5: the frame generation probe (ac_fg_probe): W0 takes update and unmap too
+std::atomic<bool> g_cars{false};  // 0.9.14: other cars' volumes (ac_cars): W0 takes draw_call_after for them
+std::atomic<bool> g_watch{false};  // 0.9.18: the resolve watch (ac_resolve_watch): W0 takes map and update too
 
 template <class F> void to_w0(const char* where, F&& f) {
     W0* w = g_w0.load(std::memory_order_acquire);
@@ -73,6 +76,8 @@ void t_draw_call_after(void* c, const SqvfrDrawCall* call) {
     to_probe("draw", [&](Probe& p) { p.on_draw(c, call); });
     if (g_w4.load(std::memory_order_acquire))
         to_w0("draw_call_after", [&](W0& x) { x.on_draw_call_after(c, call); });
+    if (g_cars.load(std::memory_order_acquire))  // (0.9.14: other cars' representative draws, ac_cars)
+        to_w0("cars", [&](W0& x) { x.on_cars_draw(c, call); });
 }
 // The probe reads W0's tracker (its pass notes, its frame's eyes): W0's frame moves on first, at any call.
 void w0_first(void* c) {
@@ -86,10 +91,19 @@ int32_t t_viewports(void* c, uint32_t count, const void* in, void*) {
 void t_unmap(void* c, void* resource, uint32_t) {
     w0_first(c);
     to_probe("unmap", [&](Probe& p) { p.on_unmap(c, resource); });
+    if (g_fg.load(std::memory_order_acquire))
+        to_w0("unmap", [&](W0& x) { x.on_unmap(resource); });
 }
-void t_update(void* c, void* resource, uint32_t, const void*, const void*, uint32_t, uint32_t) {
+void t_update(void* c, void* resource, uint32_t, const void* box, const void* data, uint32_t, uint32_t) {
     w0_first(c);
     to_probe("update", [&](Probe& p) { p.on_update(c, resource); });
+    if (g_fg.load(std::memory_order_acquire))
+        to_w0("update", [&](W0& x) { x.on_update(resource, box, data); });
+    if (g_watch.load(std::memory_order_acquire)) to_w0("update", [&](W0& x) { x.on_update_call(c, resource); });
+}
+// 0.9.18: the resolve watch's Map calls (before they go on).
+void t_map_before(void* c, void* resource, uint32_t, uint32_t type) {
+    to_w0("map", [&](W0& x) { x.on_map(c, resource, type); });
 }
 void t_resolve(void* c, void* dst, uint32_t, void* src, uint32_t, uint32_t) {
     to_w0("resolve", [&](W0& x) { x.on_resolve(c, dst, src); });
@@ -107,6 +121,10 @@ void t_clear_target(void* c, void* rtv, const float*) {
         to_w0("clear_target", [&](W0& x) { x.on_clear_target(c, rtv); });  // (W0's frame moves on there too)
     to_probe("clear_target", [&](Probe& p) { p.on_clear(c, rtv, false); });
 }
+// 0.9.13, the look probe (ac_look_probe): a compute dispatch reading or writing a widened texture.
+void t_dispatch(void* c, uint32_t, uint32_t, uint32_t) {
+    to_w0("dispatch", [&](W0& x) { x.on_dispatch(c); });
+}
 void t_clear_depth(void* c, void* dsv, uint32_t flags, float, uint32_t) {
     to_w0("clear_depth", [&](W0& x) { x.on_clear_depth(c, dsv, flags); });
     if (flags & D3D11_CLEAR_DEPTH)
@@ -117,8 +135,12 @@ constexpr uint32_t bit(int entry) { return 1u << entry; }
 
 }  // namespace
 
-uint32_t hooks_wanted(bool w0, bool probe, bool w1) {
+uint32_t hooks_wanted(bool w0, bool probe, bool w1, bool fg, bool look, bool watch) {
     uint32_t w = 0;
+    if (w0 && (look || watch)) w |= bit(SQVFR_D3D11_DISPATCH) | bit(SQVFR_D3D11_DISPATCH_INDIRECT);
+    if (w0 && watch) w |= bit(SQVFR_D3D11_MAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
+    if (w0 && fg)
+        w |= bit(SQVFR_D3D11_UNMAP) | bit(SQVFR_D3D11_UPDATE_SUBRESOURCE);
     if (w0 && w1)
         w |= bit(SQVFR_D3D11_EXECUTE_COMMAND_LIST);
     if (w0)
@@ -160,12 +182,23 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     // W4 (ac_w4 with ac_w2): after each draw with all its arguments (its replay redraws the game's tone pass and final
     // once into a 2x2 probe). Off: as before.
     // W5 (ac_w5 with ac_w1): the redraw of a scene draw the backend can't double, right after the game's own.
-    const bool w4 = w0 && ((w0->w4_settings().on && w0->w2_settings().on) ||
-                           (w0->w5_settings().on && w0->w1_settings().on));
+    // 0.9.5, the frame generation probe (ac_fg_probe): its draws after they went on, the game's buffer writes seen.
+    const bool fg = w0 && w0->fg_on();
+    g_fg.store(fg, std::memory_order_release);
+    // 0.9.9: the UI mask's redraw of the HUD's draw (ac_framegen with ac_fg_ui_mask).
+    const bool w4 =
+        w0 && ((w0->w4_settings().on && w0->w2_settings().on) || (w0->w5_settings().on && w0->w1_settings().on) || fg ||
+               w0->jitter_on() || w0->fgen_ui_wanted() || w0->upscale_wanted());  // (0.9.11: the eye's resolve)
     g_w4.store(w4, std::memory_order_release);
-    o.draw_call_after = probe || w4 ? t_draw_call_after : nullptr;
-    o.unmap = probe ? t_unmap : nullptr;
-    o.update = probe ? t_update : nullptr;
+    const bool cars = w0 && w0->cars_wanted();
+    g_cars.store(cars, std::memory_order_release);
+    o.draw_call_after = probe || w4 || cars ? t_draw_call_after : nullptr;
+    // 0.9.18, the resolve watch (ac_resolve_watch, ini only): Map, UpdateSubresource and Dispatch seen too.
+    const bool watch = w0 && w0->resolve_watch_on();
+    g_watch.store(watch, std::memory_order_release);
+    o.unmap = probe || fg ? t_unmap : nullptr;
+    o.update = probe || fg || watch ? t_update : nullptr;
+    o.map_before = watch ? t_map_before : nullptr;
     o.resolve = t_resolve;
     o.bind = t_bind;
     o.clear_target = t_clear_target;
@@ -176,10 +209,16 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
     const bool w1 = w0 && w0->w1_settings().on;
     o.draw_replace = w1 ? t_draw_replace : nullptr;
     o.execute = w1 ? t_execute : nullptr;
-    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1), &o) != 1) {
+    const bool look = w0 && w0->look_on();  // (0.9.13: the dispatches only with the look probe)
+    o.dispatch = look || watch ? t_dispatch : nullptr;
+    if (host->d3d11_hooks_install(context, hooks_wanted(w0 != nullptr, probe != nullptr, w1, fg, look, watch), &o) !=
+        1) {
         g_w0.store(nullptr);
         g_probe.store(nullptr);
         g_w4.store(false);
+        g_fg.store(false);
+        g_cars.store(false);
+        g_watch.store(false);
         return false;
     }
     g_installed.store(true);
@@ -191,6 +230,9 @@ void hooks_uninstall(const SqvfrHost* host) {
         return;
     host->d3d11_hooks_uninstall();  // the observers waited out: the parts may be let go after this
     g_w4.store(false);
+    g_fg.store(false);
+    g_cars.store(false);
+    g_watch.store(false);
     g_w0.store(nullptr);
     g_probe.store(nullptr);
 }

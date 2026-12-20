@@ -641,6 +641,87 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         c.launch = {50, 39, 39};
         check(menu_pages(c).size() == 5 && menu_subtitle(c).empty(), "five pages, nothing under the title");
         {
+            // The upscaler service's page (a game a mod brings, its mod's upscale_start done: layer/menu.cpp sets
+            // ownDlss with serviceDlss): on, the focus views' mode, the presets and texture sharpening under DLSS; the
+            // Upscaler row and FSR's version under FSR; never the light glow (one game's tuning). Before a start
+            // (ownDlss false) no DLSS section. Control: Sim-QVFR's own DLSS page (serviceDlss false) keeps its light glow.
+            SettingsMenu none = c;
+            SettingsMenu svc = c;
+            svc.launch.ownDlss = svc.launch.serviceDlss = svc.launch.fsr = svc.launch.sharpeningReady = true;
+            svc.values.dlss.on = true;
+            SettingsMenu own = svc;
+            own.launch.serviceDlss = false;
+            const bool pagesOk =
+                go(none, MenuPage::Picture) && go(svc, MenuPage::Picture) && go(own, MenuPage::Picture);
+            check(pagesOk && !has(none, MenuItem::HeadDlss) && has(svc, MenuItem::HeadDlss) &&
+                      has(svc, MenuItem::DlssOn) && has(svc, MenuItem::DlssUpscaler) &&
+                      has(svc, MenuItem::DlssFocusMode) && has(svc, MenuItem::DlssFocusPreset) &&
+                      has(svc, MenuItem::DlssEyePreset) && has(svc, MenuItem::DlssSharpening) &&
+                      !has(svc, MenuItem::DlssLightGlow) && !has(svc, MenuItem::DlssFsrVersion),
+                  "the upscaler service's DLSS page: on, upscaler, focus mode, presets, texture sharpening; no light "
+                  "glow; none before a mod's start");
+            svc.values.dlss.upscaler = 1;
+            check(has(svc, MenuItem::DlssFsrVersion) && has(svc, MenuItem::DlssFocusMode) &&
+                      has(svc, MenuItem::DlssSharpening) && !has(svc, MenuItem::DlssFocusPreset) &&
+                      !has(svc, MenuItem::DlssLightGlow),
+                  "the upscaler service under FSR: FSR's version, focus mode, texture sharpening; no presets, no light "
+                  "glow");
+            check(has(own, MenuItem::DlssLightGlow), "control: Sim-QVFR's own DLSS page keeps its light glow");
+            // The flags as layer/menu.cpp computes them (layer/menu_features.h menu_dlss_flags), not set by hand.
+            layer::MenuDlssInputs in;
+            in.ngxBuilt = in.fsrBuilt = in.rtx = true;
+            in.views4Room = true;
+            MenuLaunch lmuL{}, atsL{}, acOff{}, acOn{}, acNone{}, lmuSvc{};
+            layer::menu_dlss_flags(lmuL, lmu::kGame.features, in);
+            games::GameFeatures scs{};
+            scs.sideLoadedDlss = scs.layerMultiView = true;  // the SCS games' DLSS in their TAA chain
+            layer::menu_dlss_flags(atsL, scs, in);
+            layer::menu_dlss_flags(acOff, ac::kGame.features, in);  // no mod's start yet
+            layer::MenuDlssInputs svcIn = in;
+            svcIn.servicePage = true;
+            layer::menu_dlss_flags(acOn, ac::kGame.features, svcIn);
+            layer::menu_dlss_flags(lmuSvc, lmu::kGame.features, svcIn);
+            layer::MenuDlssInputs bare = svcIn;
+            bare.ngxBuilt = bare.fsrBuilt = false;
+            layer::menu_dlss_flags(acNone, ac::kGame.features, bare);
+            check(lmuL.ownDlss && !lmuL.serviceDlss && lmuL.nrPage && !lmuL.fsr && !lmuL.fsrPc && atsL.ownDlss &&
+                      atsL.dlssInGameChain && atsL.fsr && !atsL.nrPage && !atsL.serviceDlss && lmuSvc.ownDlss &&
+                      !lmuSvc.serviceDlss && lmuSvc.nrPage,
+                  "menu_dlss_flags: LMU's own page with DLSS-NR, the SCS games' in their chain with FSR, as before (a "
+                  "mod's start in LMU's process changes nothing)");
+            check(!acOff.ownDlss && !acOff.serviceDlss && acOn.ownDlss && acOn.serviceDlss && acOn.fsr &&
+                      acOn.sharpeningReady && !acOn.nrPage && !acOn.dlssInGameChain && !acNone.ownDlss,
+                  "menu_dlss_flags: a mod's game gets the service's page only after a start (FSR's row, texture "
+                  "sharpening live, no DLSS-NR); none in a build without NGX and FSR");
+            SettingsMenu fromFlags = c;
+            layer::menu_dlss_flags(fromFlags.launch, ac::kGame.features, svcIn);
+            fromFlags.values.dlss.on = true;
+            check(go(fromFlags, MenuPage::Picture) && has(fromFlags, MenuItem::DlssOn) &&
+                      has(fromFlags, MenuItem::DlssUpscaler) && !has(fromFlags, MenuItem::DlssLightGlow),
+                  "the service's page from the computed flags: on, the Upscaler row, no light glow");
+            // 2026-12-17: Assetto Corsa's mod applies no mip bias: no Texture sharpening row, and the rebuild note
+            // doesn't except it. Control: a service game whose mod may apply it (svc above) keeps the row.
+            const auto names_sharpening = [](SettingsMenu m) {  // the DLSS section's notes
+                bool named = false;
+                if (pick(m, MenuItem::DlssOn))
+                    for (const std::wstring& n : menu_notes(m))
+                        named |= n.find(L"texture sharpening") != std::wstring::npos;
+                return named;
+            };
+            bool sharpeningNoted = names_sharpening(fromFlags);
+            fromFlags.values.dlss.upscaler = 1;
+            const bool fsrRow = has(fromFlags, MenuItem::DlssSharpening);
+            sharpeningNoted |= names_sharpening(fromFlags);
+            fromFlags.values.dlss.upscaler = 0;
+            SettingsMenu withRow = fromFlags;
+            withRow.launch.noTextureSharpening = false;
+            check(acOn.noTextureSharpening && !lmuL.noTextureSharpening && !has(fromFlags, MenuItem::DlssSharpening) &&
+                      !fsrRow && !sharpeningNoted && has(svc, MenuItem::DlssSharpening) &&
+                      has(withRow, MenuItem::DlssSharpening) && names_sharpening(withRow),
+                  "Assetto Corsa's DLSS page: no Texture sharpening under DLSS or FSR, no note naming it; a service "
+                  "game's page without the flag keeps it");
+        }
+        {
             // A game without the FOV crop, the helmet or live resolution (ACC): no View page, and a note
             // that resolution changes apply at the next launch.
             SettingsMenu g = c;
@@ -671,6 +752,27 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             g.launch.liveResolution = false;
             check(!noted(g, kNote) && noted(g, L"Resolution changes apply at the next launch in this game"),
                   "no live resolution: the old note, not the periphery's");
+            // 2026-12-17 (Assetto Corsa 0.9.25): the periphery at the next start: any value other than the launch's
+            // (50%) says what is drawn now, smaller too; the launch's itself says nothing more. Control: a game whose
+            // periphery is live only says it above the launch size (as before).
+            g.launch.liveResolution = true;
+            const auto value = [](SettingsMenu m, int periphery) {
+                m.values.periphery = periphery;
+                return go(m, MenuPage::Picture) ? line_of(m, MenuItem::Periphery).value : std::wstring(L"?");
+            };
+            const std::wstring smaller = value(g, 30), larger = value(g, 70), same = value(g, 50);
+            SettingsMenu live = g;
+            live.launch.peripheryNextStart = false;
+            const std::wstring liveSmaller = value(live, 30), liveLarger = value(live, 70);
+            std::printf("    next start: %ls | %ls | %ls; live: %ls | %ls\n", smaller.c_str(), larger.c_str(),
+                        same.c_str(), liveSmaller.c_str(), liveLarger.c_str());
+            SettingsMenu low = g;
+            low.values.periphery = 30;
+            check(smaller == L"30%  (50% now)" && larger.find(L"(50% now)") != std::wstring::npos && same == L"50%" &&
+                      noted(low, kNote) && !noted(low, L"does not fit this launch") && menu_fit(low).periphery == 50,
+                  "the periphery at the next start: 30% shows (50% now), 70% too, 50% plain; its note, no fit note");
+            check(liveSmaller == L"30%" && liveLarger.find(L"(50% now)") != std::wstring::npos,
+                  "control: a game with a live periphery: 30% plain, 70% capped (as before)");
         }
         {
             // Assetto Corsa (2026-12-09), its menu from its GameFeatures as the layer takes them (menu_features.h), its

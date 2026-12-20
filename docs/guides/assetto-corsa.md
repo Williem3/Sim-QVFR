@@ -69,6 +69,66 @@ Updates and **Go back** keep it working (the folder stays the same).
   **Detailed logs** (Game tab, Diagnostics) stay on for every race until you switch them off: races started from
   Content Manager don't count them down.
 
+## DLSS / FSR and frame generation
+
+Both are **off until you turn them on**, and each is Assetto Corsa's own setting (your other games keep theirs).
+After updating Sim-QVFR, **open the launcher once** before your next race: it switches both off for Assetto Corsa once
+(settings from before this update may hold another game's choice). Until then a race runs without them, and the
+headset says *"Open Sim-QVFR's launcher once, then turn on what you want for Assetto Corsa."*
+
+**What the game needs:** Custom Shaders Patch with single-pass stereo off (as for Sim-QVFR itself), **anti-aliasing
+(MSAA) on** in the game's video settings (2x, 4x or 8x; we have tested 4x), and **post-processing on**. We have run
+them with Custom Shaders Patch 0.3.0 (preview 622) and Pure 3.59.
+
+### DLSS (or FSR)
+
+NVIDIA DLSS on an RTX card, AMD FSR on other cards: it smooths the whole picture (DLAA), and can draw the sharp area
+smaller and upscale it if you pick a faster mode for it.
+
+- **To switch it on:** in the launcher, pick **Assetto Corsa**, open the **Picture** tab, and turn on **Use DLSS** on
+  the **DLSS** card (**Use FSR** on the **FSR** card on a PC without an NVIDIA RTX card). It applies at the next race.
+- **In the headset:** a race started with it on shows its rows on the headset menu's **Picture** page: switch it off
+  and on again, pick DLSS or FSR, the sharp area's mode and the presets, while you drive. A race started with it off
+  has no DLSS rows: turn it on in the launcher for the next race.
+
+### Frame generation
+
+The game runs at half your headset's refresh rate and Sim-QVFR makes the frame between from the game's motion, so the
+headset still gets its full rate.
+
+- **To switch it on:** in the launcher, pick **Assetto Corsa**, open the **Picture** tab, and turn on **Frame
+  generation** on its card. It applies at the next race. **Fixed 2x** (the default) makes every other frame;
+  **Automatic** makes frames only while the game can't hold the headset's refresh. Fixed 2x is what we have tested in
+  Assetto Corsa so far.
+- **In the headset:** a race started with it on has a **Frame generation** section on the headset menu's **Perf.
+  Enhancers** page: Off, Fixed 2x or Automatic, while you drive.
+- **Don't use another frame generation** (VectorXR, the headset's own) at the same time.
+
+DLSS and frame generation work together; switching one off in the headset leaves the other running.
+
+### When one of them can't run
+
+Sim-QVFR then leaves it off for that race, shows a short notice in the headset, and the game looks as it does without
+it (never a broken picture). The notices:
+
+- **"DLSS and FSR are off for this race"**, with one of:
+  - *"Assetto Corsa doesn't draw its picture the way Sim-QVFR expects. Turn on post-processing in the game's video
+    settings."*
+  - *"Assetto Corsa draws its picture in a format Sim-QVFR can't upscale. The race runs without it."*
+  - *"Sim-QVFR couldn't read the game's camera or depth. The race runs without it."*
+  - *"NVIDIA DLSS and AMD FSR couldn't run on this PC. Sim-QVFR's log says why."*
+- **"Frame generation is off for this race"**, with *"Sim-QVFR couldn't read the game's camera or depth."*
+- **"DLSS, FSR and frame generation are off for this race"**: both stopped in the same race, with the reason for each.
+- With **anti-aliasing (MSAA) off**, Sim-QVFR itself stays off for the race ("Sim-QVFR is off", below), and both with
+  it.
+
+### Known issues
+
+- **With DLSS on,** faint road detail such as tyre marks can fade in and out where you look, and the sharp area can look
+  very slightly brighter than around it.
+- **With frame generation on,** other cars can smear for the first seconds of a race, until Sim-QVFR has learned them.
+  Cars Sim-QVFR can't measure, and wheels, can show artefacts in the frames it makes.
+
 ## When the headset says "Sim-QVFR is off"
 
 The game then runs as it would without Sim-QVFR, and the notice says why. For Assetto Corsa:

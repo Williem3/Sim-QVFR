@@ -567,6 +567,10 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
         }
+        if (l.serviceDlss)  // the upscaler service honours no light glow (one game's own tuning)
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssLightGlow), items.end());
+        if (l.noTextureSharpening)  // a mod that applies no mip bias (Assetto Corsa): the row would do nothing
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssSharpening), items.end());
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
     }
@@ -1054,6 +1058,13 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.focusCapped = fit.focusCapped;
     f.densityX = f.focusWidth * 100 / v.width;
     f.densityY = f.focusHeight * 100 / v.height;
+    // The game draws the launch's periphery until its next start, whatever is asked (display only: what is saved and
+    // handed stays the asked value).
+    if (menu.launch.peripheryNextStart && !f.peripheryCapped &&
+        std::lround(v.periphery) != std::lround(menu.launch.outer)) {
+        f.periphery = menu.launch.outer;
+        f.peripheryCapped = f.peripheryHeld = true;
+    }
     return f;
 }
 
@@ -1226,7 +1237,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds FSR: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening  // (no such row to except)
+                                     ? I18N(L"Each change rebuilds FSR: a short stutter")
+                                     : I18N(L"Each change rebuilds FSR: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss) {
@@ -1236,7 +1249,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
                                          : I18N(L"Periphery K: steadier; F is cheaper and suits eye tracking")));
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening
+                                     ? I18N(L"Each change rebuilds DLSS: a short stutter")
+                                     : I18N(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadNr) {
@@ -1348,7 +1363,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     const auto periphery = [&](double density) {
         return pixels(l, density * menu.values.crop_width() / 100, density * menu.values.crop_height() / 100);
     };
-    if (f.peripheryCapped && f.peripheryByRoom)
+    if (f.peripheryHeld) {
+        // (the Resolution section's note above says it applies at the next launch)
+    } else if (f.peripheryCapped && f.peripheryByRoom)
         notes.push_back(
             known ? lang::trf(L"Periphery needs {needed} px, the focus area leaves {left}: lower Focus density or "
                               L"size to make room",

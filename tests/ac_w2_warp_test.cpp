@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "games/ac/game.h"
+#include "games/ac/mod_w2_logic.h"
 #include "layer/views4_internal.h"
 #include "log.h"
 #include "mod_api/host_services.h"
@@ -92,6 +93,13 @@ float4 PsFinal(float4 p : SV_Position) : SV_Target {
     float2 d = p.xy / cam[14].xy - float2(0.2, 0.3);
     return float4(Tone(c) * (1 - 1.2 * dot(d, d)), 1);
 }
+// issue 126: the same with a strong green glow added over a disc (map: its centre in eye pixels, its radius, the
+// glow): an emissive light's glare over a quarter of the focus box.
+float4 PsFinalGlow(float4 p : SV_Position) : SV_Target {
+    float4 o = PsFinal(p);
+    o.g = saturate(o.g + map.w * saturate((map.z - length(p.xy - map.xy)) / 4));
+    return o;
+}
 )";
 
 std::vector<uint8_t> compile(const char* entry, const char* profile) {
@@ -136,13 +144,15 @@ struct Gpu {
     ID3D11Device* d = nullptr;
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs;
-    ComPtr<ID3D11PixelShader> planePs, screenPs, screenRefPs, resolvePs, finalPs;
+    ComPtr<ID3D11PixelShader> planePs, screenPs, screenRefPs, resolvePs, finalPs, finalGlowPs;
     ComPtr<ID3D11Buffer> camera, obj, refMap;
     bool make() {
         const auto pv = compile("VsPlane", "vs_5_0"), fv = compile("VsFull", "vs_5_0"), pp = compile("PsPlane", "ps_5_0"),
                    sp = compile("PsScreen", "ps_5_0"), sr = compile("PsScreenRef", "ps_5_0"),
-                   rp = compile("PsResolve", "ps_5_0"), fp = compile("PsFinal", "ps_5_0");
-        if (pv.empty() || fv.empty() || pp.empty() || sp.empty() || sr.empty() || rp.empty() || fp.empty())
+                   rp = compile("PsResolve", "ps_5_0"), fp = compile("PsFinal", "ps_5_0"),
+                   gp = compile("PsFinalGlow", "ps_5_0");
+        if (pv.empty() || fv.empty() || pp.empty() || sp.empty() || sr.empty() || rp.empty() || fp.empty() ||
+            gp.empty())
             return false;
         D3D11_BUFFER_DESC cb = {320, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         D3D11_BUFFER_DESC ob = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
@@ -154,6 +164,7 @@ struct Gpu {
                SUCCEEDED(d->CreatePixelShader(sr.data(), sr.size(), nullptr, &screenRefPs)) &&
                SUCCEEDED(d->CreatePixelShader(rp.data(), rp.size(), nullptr, &resolvePs)) &&
                SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
+               SUCCEEDED(d->CreatePixelShader(gp.data(), gp.size(), nullptr, &finalGlowPs)) &&
                SUCCEEDED(d->CreateBuffer(&cb, nullptr, &camera)) && SUCCEEDED(d->CreateBuffer(&ob, nullptr, &obj)) &&
                SUCCEEDED(d->CreateBuffer(&rb, nullptr, &refMap));
     }
@@ -213,6 +224,7 @@ struct Game {
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> sceneSrv, resolveSrv;
     int frames = 0;
+    bool glow = false;  // issue 126: the final with PsFinalGlow
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -266,7 +278,14 @@ struct Game {
             r = finalRtv[eye].Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
-            c->PSSetShader(g->finalPs.Get(), nullptr, 0);
+            if (glow) {  // the disc over the left half of the focus box (centred on the view axis, 0.735 tangents wide)
+                const float* e = kEye[viewOf[eye]];
+                const float bw = 0.735f / (e[1] - e[0]) * W, bh = 0.735f / (e[2] - e[3]) * H;
+                const float map[4] = {-e[0] / (e[1] - e[0]) * W - 0.25f * bw, e[2] / (e[2] - e[3]) * H,
+                                      0.28f * std::sqrt(bw * bh), 0.4f};
+                c->UpdateSubresource(g->refMap.Get(), 0, nullptr, map, 0, 0);
+            }
+            c->PSSetShader(glow ? g->finalGlowPs.Get() : g->finalPs.Get(), nullptr, 0);
             s = resolveSrv.Get();
             c->PSSetShaderResources(0, 1, &s);
             c->Draw(3, 0);
@@ -281,9 +300,120 @@ struct Game {
 
 std::string log_text() { return read_text(simqvfr::log_file()); }
 
+// ac_w2_monotone (recon: ac/pure-exposure): the shaders' Isotonic (mod_w2_logic.h kW2IsotonicHlsl, the code Curve and
+// CurveQ run) on WARP against the CPU's w2_isotonic, over curves with dips, flats and noise: the same within rounding.
+void isotonic_parity() {
+    const auto need = [](bool ok, const char* what) {
+        check(ok, what);
+        return ok;
+    };
+    ComPtr<ID3D11Device> d;
+    ComPtr<ID3D11DeviceContext> c;
+    if (!need(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d,
+                                          nullptr, &c)),
+              "the monotone curves' parity: a WARP device"))
+        return;
+    const std::string src = std::string(acmod::kW2IsotonicHlsl) + R"(
+Buffer<float> inCurve : register(t0);
+RWBuffer<float> outCurve : register(u0);
+[numthreads(BINS, 1, 1)]
+void Main(uint3 gid : SV_GroupID, uint b : SV_GroupIndex) {
+    gv[b] = inCurve[gid.x * BINS + b];
+    GroupMemoryBarrierWithGroupSync();
+    if (b == 0)
+        Isotonic();
+    GroupMemoryBarrierWithGroupSync();
+    outCurve[gid.x * BINS + b] = gv[b];
+}
+)";
+    ComPtr<ID3DBlob> code, errors;
+    const bool compiled = SUCCEEDED(
+        D3DCompile(src.data(), src.size(), "ac_w2_isotonic", nullptr, nullptr, "Main", "cs_5_0", 0, 0, &code, &errors));
+    if (!compiled && errors) std::printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+    ComPtr<ID3D11ComputeShader> cs;
+    if (!need(compiled &&
+                  SUCCEEDED(d->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cs)),
+              "the monotone curves' parity: Isotonic compiles"))
+        return;
+    constexpr int kCurves = 16, n = kCurves * acmod::kW2Bins;
+    std::vector<float> in(n);
+    uint32_t seed = 7;
+    const auto rnd = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / 16777216.0f;
+    };
+    for (int k = 0; k < kCurves; ++k)
+        for (int b = 0; b < acmod::kW2Bins; ++b) {
+            const float t = static_cast<float>(b) / (acmod::kW2Bins - 1);
+            float v = k == 0 ? t : k == 1 ? 1 - t : k == 2 ? 0.5f : t + (rnd() - 0.5f) * 0.02f * static_cast<float>(k);
+            if (k >= 8 && b >= 20 && b < 30) v -= 0.3f * rnd();  // (a channel bent down over a bright sky's bins)
+            in[k * acmod::kW2Bins + b] = std::clamp(v, 0.0f, 1.0f);
+        }
+    const D3D11_BUFFER_DESC bd = {
+        n * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA init = {in.data(), 0, 0};
+    ComPtr<ID3D11Buffer> bin, bout, staging;
+    D3D11_BUFFER_DESC sd = bd;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srd = {};
+    srd.Format = DXGI_FORMAT_R32_FLOAT;
+    srd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    srd.Buffer.NumElements = n;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC urd = {};
+    urd.Format = DXGI_FORMAT_R32_FLOAT;
+    urd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    urd.Buffer.NumElements = n;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    if (!need(SUCCEEDED(d->CreateBuffer(&bd, &init, &bin)) && SUCCEEDED(d->CreateBuffer(&bd, nullptr, &bout)) &&
+                  SUCCEEDED(d->CreateBuffer(&sd, nullptr, &staging)) &&
+                  SUCCEEDED(d->CreateShaderResourceView(bin.Get(), &srd, &srv)) &&
+                  SUCCEEDED(d->CreateUnorderedAccessView(bout.Get(), &urd, &uav)),
+              "the monotone curves' parity: its buffers"))
+        return;
+    c->CSSetShader(cs.Get(), nullptr, 0);
+    c->CSSetShaderResources(0, 1, srv.GetAddressOf());
+    c->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+    c->Dispatch(kCurves, 1, 1);
+    c->CopyResource(staging.Get(), bout.Get());
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (!need(SUCCEEDED(c->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)), "the monotone curves' parity: read back"))
+        return;
+    std::vector<float> gpu(static_cast<const float*>(m.pData), static_cast<const float*>(m.pData) + n);
+    c->Unmap(staging.Get(), 0);
+    double worst = 0;
+    int changed = 0;
+    bool up = true;
+    for (int k = 0; k < kCurves; ++k) {
+        float cpu[acmod::kW2Bins];
+        std::copy(in.begin() + k * acmod::kW2Bins, in.begin() + (k + 1) * acmod::kW2Bins, cpu);
+        acmod::w2_isotonic(cpu);
+        bool moved = false;
+        for (int b = 0; b < acmod::kW2Bins; ++b) {
+            worst = std::max(worst, static_cast<double>(std::fabs(gpu[k * acmod::kW2Bins + b] - cpu[b])));
+            up = up && (b == 0 || gpu[k * acmod::kW2Bins + b] >= gpu[k * acmod::kW2Bins + b - 1]);
+            moved = moved || cpu[b] != in[k * acmod::kW2Bins + b];
+        }
+        changed += moved ? 1 : 0;
+    }
+    char what[256];
+    std::snprintf(what, sizeof(what), "ac_w2 gate monotone: curves=%d changed=%d worst_gpu_cpu=%.2e non_decreasing=%s",
+                  kCurves, changed, worst, up ? "yes" : "NO");
+    check(worst < 1e-5 && up && changed >= 8 && changed < kCurves, what);
+    // The control: the input's own bent curves aren't non-decreasing (the check above can fail).
+    bool inUp = true;
+    for (int k = 8; k < kCurves; ++k)
+        for (int b = 1; b < acmod::kW2Bins; ++b)
+            inUp = inUp && in[k * acmod::kW2Bins + b] >= in[k * acmod::kW2Bins + b - 1];
+    check(!inUp, "ac_w2 gate monotone control: the bent input curves are not non-decreasing -> FAIL as it must");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    isotonic_parity();
     const std::wstring ini = temp_path(L"simqvfr-ac-w2-warp-test.ini");
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_ac", L"ac_w2", L"1", ini.c_str());
@@ -628,13 +758,100 @@ int SIM_QVFR_TEST_MAIN() {
                       mean0 * 255, mean * 255);
         check(mean0 > 1.5 * mean && mean0 * 255 > 2, what);
     }
+    // ac_w2_fit=0: the mean fit (0.9.3's shaders): on this glow-free post the same transfer as the low-quantile fit's.
+    {
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", L"0", ini.c_str());
+        const size_t logFit0 = log_text().size();
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game g3;
+        g3.g = &gpu;
+        g3.W = W;
+        g3.H = H;
+        check(g3.make(), "ac_w2_fit=0: a fresh game");
+        composed = 0;
+        run(g3, 150);  // (long enough for the transfer to be timed)
+        check(composed >= 140, "ac_w2_fit=0: composed");
+        UINT w0 = 0, h0 = 0;
+        const std::vector<uint8_t> px = gpu.read(atlas, 4, w0, h0);
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", nullptr, ini.c_str());
+        double meanM = 1, p99M = 1;
+        if (px.size() == static_cast<size_t>(w0) * h0 * 4 && w0 == 2 * W)
+            transfer_error(px, w0, meanM, p99M);
+        std::snprintf(what, sizeof(what),
+                      "ac_w2_fit=0 (the mean fit): mean %.2f, 99th percentile %.2f 8-bit steps (the low-quantile "
+                      "fit's %.2f, %.2f)",
+                      meanM * 255, p99M * 255, mean * 255, p99 * 255);
+        check(meanM * 255 < 2.5 && p99M * 255 < 10 && std::fabs(meanM - mean) * 255 < 1, what);
+        // The transfer's GPU time a frame (stamps 8-9 round the atlas's work: the fit, the curve, the residual, the
+        // apply), each fit's session (WARP: a CPU rasteriser, so only the ratio means anything).
+        const auto transfer_ms = [](const std::string& l) {
+            const size_t at = l.rfind(", the transfer ");
+            return at == std::string::npos ? std::string("(none)") : l.substr(at + 2, l.find(';', at) - at - 2);
+        };
+        const std::string all = log_text();
+        for (size_t at = all.find("W2: the focus view ", logStart); at != std::string::npos;
+             at = all.find("W2: the focus view ", at + 1))
+            std::printf("the transfer's GPU time (ac_w2_fit %d): %s\n", at >= logFit0 ? 0 : 1,
+                        transfer_ms(all.substr(at, all.find('\n', at) - at)).c_str());
+    }
+    // issue 126 on the GPU: a strong green glow over a disc in the focus box's left half. The focus picture's right
+    // part, away from it, against the glow-free reference, each pixel's green over its red and blue (8-bit steps, its
+    // size averaged: the residual cancels a cell's mean, not the tint of the pixels whose bins the glow lifted): the
+    // mean fit (ac_w2_fit 0) tints them, the low-quantile fit (the default) stays at the glow-free picture's.
+    const auto right_tint = [&](const std::vector<uint8_t>& px, UINT stride) {
+        double s = 0;
+        size_t n = 0;
+        for (UINT y = 0; y < FH; ++y)
+            for (UINT x = FW * 13 / 20; x < FW; ++x, ++n) {
+                double er[3];
+                for (int ch = 0; ch < 3; ++ch)
+                    er[ch] = px[(static_cast<size_t>(H + y) * stride + x) * 4 + ch] - 255.0 * expected(x, y, ch);
+                s += std::fabs(er[1] - (er[0] + er[2]) / 2);
+            }
+        return n ? s / static_cast<double>(n) : 99.0;
+    };
+    const double clean =
+        atlasPx.size() == static_cast<size_t>(aw) * ah * 4 && aw == 2 * W ? right_tint(atlasPx, aw) : 99;
+    double tint[2] = {99, 99};
+    for (int fit = 0; fit < 2; ++fit) {
+        if (fit == 0)
+            WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", L"0", ini.c_str());
+        a->d3d11_session(device.Get());
+        a->views_offered(W, H);
+        Game gg;
+        gg.g = &gpu;
+        gg.W = W;
+        gg.H = H;
+        gg.glow = true;
+        check(gg.make(), "the glow: a fresh game");
+        composed = 0;
+        run(gg, 30);
+        UINT w0 = 0, h0 = 0;
+        const std::vector<uint8_t> px = gpu.read(atlas, 4, w0, h0);
+        a->session_destroyed();
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w2_fit", nullptr, ini.c_str());
+        if (composed >= 25 && px.size() == static_cast<size_t>(w0) * h0 * 4 && w0 == 2 * W)
+            tint[fit] = right_tint(px, w0);
+    }
+    std::snprintf(what, sizeof(what),
+                  "a green glow over the box's left half: its right part's pixels tinted by %.2f 8-bit steps with "
+                  "the mean fit, %.2f with the low-quantile fit (%.2f without the glow)",
+                  tint[0], tint[1], clean);
+    check(tint[0] > tint[1] + 0.5 && tint[1] < clean + 0.3, what);
 
     const std::string log = log_text().substr(logStart, logMain - logStart);
     const auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
     check(has("ac: W2: ac_w2 1, ac_w2_follow 0, ac_w2_residual 100, ac_w2_ab 1 (the box 0.350 x 0.350 of each eye's "
               "tangents) (W1's doubling on with it") &&
-              has("W2 on (ac_w2 1, session ") && has("viewport 408,0 280x224 (the focus view 280x224"),
-          "W2 on: its settings, the focus viewport beside the eye past the gap");
+              has("W2 on (ac_w2 1, session ") && has("viewport 408,0 280x224 (the focus view 280x224") &&
+              has(", ac_w2_fit 1") && has("the curve each bin's 25th percentile (ac_w2_fit 1: glow-robust)") &&
+              log_text().find("the curve each bin's mean (ac_w2_fit 0)", logMain) != std::string::npos,
+          "W2 on: its settings, the focus viewport beside the eye past the gap, the fit (ac_w2_fit 0 in its own run)");
+    check(has(", ac_w2_fit 1, ac_w2_monotone 1") && has("each channel's curve made non-decreasing (ac_w2_monotone 1: a "
+                                                        "brighter colour never comes out darker)"),
+          "ac_w2_monotone unset: 1, said in the settings line and W2's");
     check(has("W2 geometry (session ") && has("(2.000x the eye's density across, 2.000x down)"),
           "the geometry line: the focus view at twice the eye's density");
     check(has("W2 projection check (eye 0 = view 1): ") && has("-> MATCH (the record's eye edges are the frustum the game "

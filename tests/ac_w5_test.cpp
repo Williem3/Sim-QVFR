@@ -53,7 +53,20 @@ struct Chain {
         if (!m.miss.empty() && c.miss.empty())
             c.miss = m.miss;
         roles.push_back(m.role);
-        if (m.role >= 0 && !c.seen[m.role]) {
+        if (m.role == kW4Extra && c.extras < kW4MaxExtra) {
+            const int k = c.extras++;
+            c.extraOrder[k] = order;
+            c.extraLinked[k] = true;
+            c.extraHash[k] = d.psHash;
+            c.extraLayout[k] = w4_extra_layout(d.facts);
+            c.extraParent[k] = m.from;
+            latest = kW4Extra;
+        } else if (m.role >= 0 && m.role < kW4Roles && !c.seen[m.role]) {
+            if (m.role == static_cast<int>(W4Role::Tone)) {  // (the runtime's w4_prune_extras)
+                int keep[kW4MaxExtra];
+                const int n = w4_extra_path(c, m.from, keep);
+                w4_keep_extras(c, keep, n);
+            }
             c.seen[m.role] = true;
             c.linked[m.role] = true;
             c.order[m.role] = order;
@@ -66,6 +79,12 @@ struct Chain {
 };
 
 constexpr uint64_t kOther = 0x1111111111111111ull;  // shaders of another build (not in the table)
+
+// A draw after the input pass reading extra pass `node`'s output (-1: the input pass's).
+W4DrawFacts reads(W4DrawFacts d, int node) {
+    d.chainNode = node;
+    return d;
+}
 
 }  // namespace
 
@@ -144,18 +163,157 @@ int SIM_QVFR_TEST_MAIN() {
         check(!w4_chain_ok(old.c, W4Role::Final, &why) && why.find("no resolve pass seen") == 0,
               "0.7.0's case: no resolve pass seen");
     }
-    // A pass in between (YEBIS's DOF, CSP's extra effects): a third per-pixel pass before the tone pass breaks the chain,
-    // said; the tone pass then reads that pass (not the chain's latest): not taken; W3's transfer, the near miss named.
+    // A pass in between (CSP's extra effects, a weather mod's post; issue 126): an extra pass between the input and the
+    // tone pass, replayed in order; the chain by structure (shown once a replay check proves it), the tone linked.
     {
         Chain k;
         k.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
         k.draw(pass(kOther + 2, W4Target::Float, 0), table);
         k.draw(pass(kOther + 3, W4Target::Float, 0), table);
-        k.draw(pass(kOther + 7, W4Target::Float, 0), table);  // the extra pass
-        k.draw(pass(kOther + 5, W4Target::Unorm8, -1), table);  // the tone reads the extra pass's output
-        check(!w4_chain_ok(k.c, W4Role::Final, &why) && why.find("no tone pass seen") == 0 &&
-                  why.find("a third per-pixel pass") != std::string::npos,
-              ("a pass in between: CHECKed with the near miss: " + why).c_str());
+        k.draw(pass(kOther + 7, W4Target::Float, 0, -1, kW4FactExamined | kW4FactPosition), table);  // the extra pass
+        k.draw(reads(pass(kOther + 5, W4Target::Unorm8, 0), 0), table);  // the tone reads the extra pass's output
+        k.draw(pass(kOther + 6, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        bool ok = w4_chain_ok(k.c, W4Role::Final, &why);
+        check(ok && !w4_chain_known(k.c) && k.c.extras == 1 &&
+                  k.roles == std::vector<int>({0, 1, 2, kW4Extra, 3, 4}) && k.c.extraOrder[0] == 3 &&
+                  k.c.extraHash[0] == kOther + 7 && k.c.extraLayout[0] == W4Layout::PosUv && k.c.miss.empty(),
+              ("resolve -> brightness -> input -> extra -> tone -> final: complete, one extra pass, by structure " +
+               why)
+                  .c_str());
+        // The same without the extra pass: another signature (a proof of one isn't the other's).
+        Chain s;
+        s.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
+        s.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        s.draw(pass(kOther + 3, W4Target::Float, 0), table);
+        s.draw(pass(kOther + 5, W4Target::Unorm8, 0), table);
+        s.draw(pass(kOther + 6, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        check(w4_chain_ok(s.c, W4Role::Final) && s.c.extras == 0 && w4_chain_signature(s.c) != w4_chain_signature(k.c),
+              "the extra pass enters the chain's signature");
+        // An extra pass that doesn't read the pass before's output (the runtime's link): the chain refused, said.
+        W4ChainSeen u = k.c;
+        u.extraLinked[0] = false;
+        ok = w4_chain_ok(u, W4Role::Tone, &why);
+        check(!ok && why.find("the extra pass 1 doesn't read the output") == 0,
+              ("an extra pass not linked: " + why).c_str());
+    }
+    // The reporter's chain (Custom Shaders Patch with Pure): an unknown effect after the brightness pass, then YEBIS's
+    // known input copy (its role already taken: an extra pass), then the tone pass and the final.
+    {
+        Chain k;
+        k.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
+        k.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        k.draw(pass(kOther + 7, W4Target::Float, 0), table);   // the effect: taken as the input
+        k.draw(pass(hInput, W4Target::Other, 1), table);        // YEBIS's input copy: an extra pass
+        k.draw(pass(kOther + 4, W4Target::Float, 0, -1, kW4FactExamined, false), table);  // glare at half size: alone
+        k.draw(reads(pass(kOther + 5, W4Target::Unorm8, 0), 0), table);
+        k.draw(pass(hFinal, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        const bool ok = w4_chain_ok(k.c, W4Role::Final, &why);
+        check(ok && !w4_chain_known(k.c) && k.c.extras == 1 &&
+                  k.c.extraHash[0] == hInput && k.c.extraLayout[0] == W4Layout::Tex &&
+                  k.roles == std::vector<int>({0, 1, 2, kW4Extra, -1, 3, 4}),
+              ("a known shader whose role is taken, after the input: an extra pass (" + why + ")").c_str());
+        // Off by structure (ac_w4_structure 0): never an extra pass.
+        Chain off;
+        off.draw(pass(hResolve, W4Target::Float, -1, 0, ms), table, false);
+        off.draw(pass(hBright, W4Target::Float, 0), table, false);
+        off.draw(pass(hInput, W4Target::Other, 1), table, false);
+        off.draw(pass(hInput, W4Target::Other, 1), table, false);
+        check(off.c.extras == 0 && off.roles == std::vector<int>({0, 1, 2, -1}), "ac_w4_structure 0: no extra pass");
+    }
+    // More passes in between than kW4MaxExtra: the one past them breaks the chain, said (the near miss as before);
+    // the tone pass then reads that pass (not the chain's latest): not taken; W3's transfer, the near miss named.
+    {
+        Chain k;
+        k.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
+        k.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        k.draw(pass(kOther + 3, W4Target::Float, 0), table);
+        for (int x = 0; x <= kW4MaxExtra; ++x)
+            k.draw(reads(pass(kOther + 0x70 + x, W4Target::Float, 0), x - 1), table);
+        k.draw(pass(kOther + 5, W4Target::Unorm8, -1), table);  // the tone reads the last pass's output
+        const bool ok = w4_chain_ok(k.c, W4Role::Final, &why);
+        check(!ok && why.find("no tone pass seen") == 0 &&
+                  why.find("a third per-pixel pass") != std::string::npos &&
+                  why.find(": more than 3 extra passes (") != std::string::npos && k.c.extras == kW4MaxExtra,
+              ("more passes in between than kW4MaxExtra: CHECKed with the near miss: " + why).c_str());
+    }
+    // A side pass (a mask or luminance pass of the eye's size reading the input pass's output that the tone pass
+    // doesn't read): a candidate, dropped at the tone pass; the game's known chain stays known (shown at once), its
+    // signature and its roles as 0.9.3's.
+    {
+        Chain k, plain;
+        for (Chain* ch : {&k, &plain}) {
+            ch->draw(pass(hResolve, W4Target::Float, -1, 0, ms), table);
+            ch->draw(pass(hBright, W4Target::Float, 0), table);
+            ch->draw(pass(hInput, W4Target::Other, 1), table);
+            if (ch == &k)
+                ch->draw(reads(pass(kOther + 9, W4Target::Float, 0), -1), table);  // the side pass
+            ch->draw(reads(pass(hTone, W4Target::Unorm8, 0), -1), table);              // the tone reads the input's
+            ch->draw(pass(hFinal, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        }
+        const bool ok = w4_chain_ok(k.c, W4Role::Final, &why);
+        check(ok && w4_chain_known(k.c) && k.c.extras == 0 && w4_chain_signature(k.c) == w4_chain_signature(plain.c) &&
+                  k.roles == std::vector<int>({0, 1, 2, kW4Extra, 3, 4}),
+              ("a side pass after the input: dropped at the tone pass, the known chain shown at once as before " + why)
+                  .c_str());
+        // By structure too, and after a real extra pass: the effect kept, the side pass (reading the input) dropped.
+        Chain e;
+        e.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
+        e.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        e.draw(pass(kOther + 3, W4Target::Float, 0), table);
+        e.draw(reads(pass(kOther + 7, W4Target::Float, 0), -1), table);  // the effect
+        e.draw(reads(pass(kOther + 9, W4Target::Float, 0), -1), table);  // a side pass reading the input's
+        e.draw(reads(pass(kOther + 5, W4Target::Unorm8, 0), 0), table);  // the tone reads the effect's
+        e.draw(pass(kOther + 6, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        const bool eok = w4_chain_ok(e.c, W4Role::Final, &why);
+        check(eok && e.c.extras == 1 && e.c.extraHash[0] == kOther + 7 && e.c.extraOrder[0] == 3 &&
+                  e.c.extraParent[0] == -1,
+              ("an effect then a side pass: the effect kept, the side pass dropped " + why).c_str());
+        // Two effects in a row with a side pass between: the path through both kept, in order.
+        Chain t;
+        t.draw(pass(kOther + 1, W4Target::Float, -1, 0, ms), table);
+        t.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        t.draw(pass(kOther + 3, W4Target::Float, 0), table);
+        t.draw(reads(pass(kOther + 7, W4Target::Float, 0), -1), table);  // effect 1
+        t.draw(reads(pass(kOther + 9, W4Target::Float, 0), 0), table);   // a side pass reading effect 1's
+        t.draw(reads(pass(kOther + 8, W4Target::Float, 0), 0), table);   // effect 2 reads effect 1's
+        t.draw(reads(pass(kOther + 5, W4Target::Unorm8, 0), 2), table);  // the tone reads effect 2's
+        t.draw(pass(kOther + 6, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        const bool tok = w4_chain_ok(t.c, W4Role::Final, &why);
+        check(tok && t.c.extras == 2 && t.c.extraHash[0] == kOther + 7 && t.c.extraHash[1] == kOther + 8 &&
+                  t.c.extraParent[1] == 0 && t.c.extraOrder[1] == 5,
+              ("two effects with a side pass between: both effects kept in order " + why).c_str());
+    }
+    // A chain without extra passes keeps 0.9.3's signature (its proofs and the logs' chain ids unchanged).
+    {
+        const auto old_signature = [](const W4ChainSeen& c) {
+            uint64_t h = 1469598103934665603ull;
+            for (int r = 0; r < kW4Roles; ++r) {
+                const uint64_t v =
+                    c.seen[r] ? (c.hash[r] ^ (static_cast<uint64_t>(c.by[r]) << 60) ^ static_cast<uint64_t>(r + 1)) : 0;
+                for (int b = 0; b < 8; ++b) {
+                    h ^= (v >> (8 * b)) & 0xff;
+                    h *= 1099511628211ull;
+                }
+            }
+            return h;
+        };
+        Chain a, b;
+        a.draw(pass(hResolve, W4Target::Float, -1, 0, ms), table);
+        a.draw(pass(hBright, W4Target::Float, 0), table);
+        a.draw(pass(hInput, W4Target::Other, 1), table);
+        a.draw(pass(hTone, W4Target::Unorm8, 0), table);
+        a.draw(pass(hFinal, W4Target::Unorm8, 0, -1, kW4FactExamined, true, true), table);
+        b.seed_hardware_resolve();
+        b.draw(pass(kOther + 2, W4Target::Float, 0), table);
+        b.draw(pass(kOther + 5, W4Target::Unorm8, 0), table);
+        check(w4_chain_signature(a.c) == old_signature(a.c) && w4_chain_signature(b.c) == old_signature(b.c) &&
+                  w4_chain_known(a.c),
+              "no extra pass: the signature as before");
+        check(w4_extra_layout(kW4FactExamined | kW4FactPosition) == W4Layout::PosUv &&
+                  w4_extra_layout(kW4FactExamined) == W4Layout::Tex &&
+                  w4_extra_layout(kW4FactPosition) == W4Layout::Tex &&
+                  w4_extra_layout(0) == W4Layout::Tex,
+              "an extra pass's layout: SV_Position then TEXCOORD0 when it reads SV_Position, else TEXCOORD0.. first");
     }
     // Post-processing off (no YEBIS): the resolve and CSP's brightness pass, no 8-bit tone pass: no tone, the transfer.
     {

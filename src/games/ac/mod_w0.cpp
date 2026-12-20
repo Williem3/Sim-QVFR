@@ -159,6 +159,13 @@ void W0::started(const LayoutScales& layout) {
 std::string W0::offered(uint32_t width, uint32_t height) {
     offeredW_.store(width);
     offeredH_.store(height);
+    if (stock_.load()) {  // 0.9.5: the off test: nothing widened, the game as stock
+        sqvfr::texture_widen(host_, nullptr);
+        armed_.store(false);
+        return printf_string("the off test: the eye-size textures made as the game asks (%ux%u), nothing widened (the "
+                             "stock cost measured)",
+                             width, height);
+    }
     if (!settings_.widen) {
         sqvfr::texture_widen(host_, nullptr);
         armed_.store(false);
@@ -223,6 +230,14 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     context_ = context;
     context_->AddRef();
     current_ = UINT64_MAX;
+    stall_.reset();  // (0.9.16)
+    if (stall_.on)
+        log(printf_string(
+            "ac stall: watch on (ac_stall_watch 1, session %u): the wall clock inside the mod's own heavier "
+            "entry points (each frame's start and end work, the scene's end, the eyes' upscaler work, the "
+            "cars' learning and bounds reads, the checks' read-backs), a line for any frame over %.0f ms "
+            "from start to start (at most %u); not covered: the per-draw hooks and the core's own work",
+            sessions_ + 1, kStallOverMs, kStallLines));
     boundKind_ = BindKind::None;
     boundRtv_ = boundResource_ = nullptr;
     sceneResource_ = depthResource_ = nullptr;
@@ -265,8 +280,36 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     midEye_ = -1;
     gaveUp_.store(false);
     gaveUpWhy_.clear();
+    costC_ = CostCounts();
+    costCpuMark_ = 0;
+    costWallMark_ = 0;
+    costWritten_ = 0;
+    costEyeW_ = costEyeH_ = 0;
+    costSeen_ = CostWindowSeen();
+    quiet_ = quietSaid_ = false;
+    costOwn_[0] = costOwn_[1] = costOwn_[2] = costOwn_[3] = 0;
+    costSizeChanges_ = 0;
+    gateSweep_ = GateSweep();
+    w5EyeAloneAfter_ = 0;
+    w5EyeAloneFrame_ = UINT64_MAX;
+    offTestDue_.store(false);
+    mask_session_start();
+    fg_session_start();
+    fgen_session_start();
+    up_session_start();  // (0.9.11: after frame generation's: it shares its depth copy and cbCamera copies)
+    cars_session_start();
+    look_session_start();  // (0.9.13: ac_look_probe)
+    fence_session_start();  // (0.9.17: ac_qvfr_ab, stock launches too)
+    resolve_session_start();  // (0.9.18: ac_resolve_watch, the cycle's j and k; after the fence's cycle is known)
+    jitter_session_start();
     w1_session_start();
     w2_session_start();
+    player_session_start();  // (0.9.22: what this session runs of the player's features, and why)
+    if (stock_.load())
+        log(printf_string("stock cost (session %u): the off test ([experiment] qvfr_off_test): QVFR refused at the start, "
+                          "the game drawn as stock at %ux%u; W0 only times its eyes' scene parts and its render thread "
+                          "(the cost's stock numbers, written to %s in the log's folder)",
+                          sessions_, offeredW_.load(), offeredH_.load(), kStockFile));
 }
 
 void W0::clear_ps_cache() {
@@ -276,6 +319,8 @@ void W0::clear_ps_cache() {
         release(info.posTwin);
     }
     psInfo_.clear();
+    psLast_.forget();
+    uiShaders_.clear();  // (0.9.11: the HUD shaders by address: a new shader may sit at one now)
 }
 
 void W0::clear_vs_cache() {
@@ -284,6 +329,7 @@ void W0::clear_vs_cache() {
         release(info.instTwin);
     }
     vsInfo_.clear();
+    vsLast_.forget();
 }
 
 void W0::release_caches() {
@@ -294,8 +340,21 @@ void W0::release_caches() {
 void W0::detach() {
     if (!device_)
         return;
-    if (counts_.sceneFrames)
+    if (counts_.sceneFrames && !stock_.load())
         settings_.checks ? summary() : log(health() + " [at the session's end]");
+    if (stall_.on) log(stall_.session_line(sessions_));  // (0.9.16)
+    look_session_end();  // (0.9.13: the look probe's summary and gate lines, stock launches too)
+    fence_session_end();  // (0.9.17: the fence measure's last read-backs and its lines, stock launches too)
+    resolve_session_end();  // (0.9.18: the watch's session lines, stock launches too)
+    player_surface();       // (0.9.22: a session shorter than the verdict's frames says it here)
+    gate_lines();  // (0.9.5: before W5's tally goes with W1's end)
+    cost_release();
+    mask_session_end();
+    fg_session_end();
+    up_session_end();  // (before frame generation's: its textures are let go there)
+    fgen_session_end();
+    cars_session_end();
+    jitter_session_end();
     w1_session_end();  // (no D3D11 call: detach may run off the render thread)
     w2_session_end();
     release_caches();
@@ -439,8 +498,16 @@ void W0::tick(ID3D11DeviceContext* context) {
     const uint64_t frame = frame_.load(std::memory_order_acquire);
     if (frame == current_)
         return;
-    if (current_ != UINT64_MAX)
+    if (current_ != UINT64_MAX) {
+        const StallScope ss(stall_, "the frame's end (finish_frame, look_eye_end)");
+        look_eye_end(context, 1);  // (0.9.13: the second eye's post is over at the frame's end)
+        resolve_eye_end(context, 1);  // (0.9.18)
         finish_frame();
+    }
+    if (stall_.on) {  // (0.9.16: the frame before's own sections, when it stalled)
+        const std::string line = stall_.frame_start(counts_.sceneFrames + 1, stall_now_ms());
+        if (!line.empty()) log(line);
+    }
     begin_frame(frame, context);
 }
 
@@ -451,16 +518,81 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
     tracker_.begin_frame();
     finalResource_ = nullptr;
     finalPending_ = false;
-    sqvfr::compare_regions_poll(host_, context);
-    collect_results(context);
-    w1_frame_begin(context);
-    w2_frame_begin(context);
+    // 0.9.5: the quiet window (ac_cost_window): nothing of the checks' in this frame.
+    quiet_ = costWindow_.contains(counts_.sceneFrames + 1);
+    if (quiet_ && !quietSaid_) {
+        quietSaid_ = true;
+        log(printf_string("cost: the quiet window opens at scene frame %llu for %llu frames (session %u): no compares, "
+                          "read-backs, A/B switch, refusal or probe work; the cost line's numbers from it alone",
+                          static_cast<unsigned long long>(costWindow_.first),
+                          static_cast<unsigned long long>(costWindow_.frames), sessions_));
+    }
+    costOwnMark_[0] = counts_.checkMs;
+    costOwnMark_[1] = w1c_.cpuMs;
+    costOwnMark_[2] = w2c_.cpuMs;
+    costOwnMark_[3] = w4c_.cpuMs;
+    costSizeMark_ = w3c_.sizeChanges;
+    if (!quiet_) {
+        const StallScope ss(stall_, "the checks' compares and read-backs (compare_regions_poll, collect_results)");
+        sqvfr::compare_regions_poll(host_, context);
+        collect_results(context);
+    }
+    // (0.9.16: each frame-start step its own section of the stall watch)
+    {
+        const StallScope ss(stall_, "w1_frame_begin");
+        w1_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "up_frame_begin (the upscaler's state, the measure's read-backs)");
+        up_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "w2_frame_begin");
+        w2_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "cost_begin_frame (the cost window)");
+        cost_begin_frame(context);
+    }
+    {
+        const StallScope ss(stall_, "mask_collect");
+        mask_collect(context);
+    }
+    {
+        const StallScope ss(stall_, "fg_frame_begin");
+        fg_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "fgen_frame_begin (frame generation's inputs)");
+        fgen_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "cars_frame_begin (learning, census, the bounds reader)");
+        cars_frame_begin(context);
+    }
+    player_frame_begin(context);  // (0.9.22: the scene's sample count, the verdict, the surface gate)
+    {
+        const StallScope ss(stall_, "look_frame_begin");
+        look_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "jitter_frame_begin");
+        jitter_frame_begin(context);
+    }
+    {
+        const StallScope ss(stall_, "fence_frame_begin (the fence cycle's phase, the measure's read-backs)");
+        fence_frame_begin(context);
+    }
+    if (resolveOn_) {
+        const StallScope ss(stall_, "resolve_frame_begin (the resolve watch's read-backs and lines)");
+        resolve_frame_begin(context);
+    }
     // The core marks the shaders it sees: an unmarked one was made before it saw the device (an unseen reader's test).
     marksSeen_ = count(host_, SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN) > 0;
     // Each frame redraws the eyes: every copy stale (and the GPU timings that came back taken).
     copies_.all_written();
     copies_.poll(context);
-    if (!cameraReads_.empty())
+    if (!cameraReads_.empty() && !quiet_)
         read_cameras(context);
     if (!dumps_.empty())
         read_dumps(context);
@@ -468,8 +600,9 @@ void W0::begin_frame(uint64_t frame, ID3D11DeviceContext* context) {
         read_grids(context);
     if (!measures_.empty())
         read_measures(context);
-    if (frame && frame % kSummaryEvery == 0)
+    if (frame && frame % kSummaryEvery == 0 && !quiet_)
         settings_.checks ? summary() : log(health());  // (0.9.0: the summaries only with ac_checks)
+    resolve_fix_frame_begin();                         // (0.9.19: the fix's line so far with W0's summary)
     // The service's shaders made since the caches were filled: an address may hold a new shader now.
     const uint64_t psGen = count(host_, SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION),
                    vsGen = count(host_, SQVFR_MVS_COUNT_SHADER_GENERATION);
@@ -516,6 +649,7 @@ void W0::finish_frame() {
     ++counts_.sceneFrames;
     ++sinceSummary_.sceneFrames;
     ++sceneFramesTotal_;
+    cost_frame();
     give_up_check();
     if (tracker_.shape_changes() != shapeChangesSaid_ && shapeChangesSaid_ < 8) {
         shapeChangesSaid_ = tracker_.shape_changes();
@@ -586,6 +720,17 @@ W0Tally W0::tally() const {
 void W0::give_up_check() {
     if (gaveUp_.load() || !w2Settings_.on)
         return;
+    // 0.9.5: [experiment] qvfr_off_test=N's time came (the mod asks it once a frame): a give-up as any other.
+    if (offTestDue_.load()) {
+        gaveUpWhy_ = "forced by [experiment] qvfr_off_test";
+        gaveUp_.store(true);
+        w1_views_off(context_);
+        log(printf_string("QVFR given up for session %u: %s; the game's eyes shown as it drew them (at the periphery's "
+                          "size) until the next race start",
+                          sessions_, gaveUpWhy_.c_str()));
+        sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, ("ac: " + gaveUpWhy_).c_str());
+        return;
+    }
     const std::string why = ac_give_up(true, sceneSaid_, sceneWide_.widened, depthWide_.widened, counts_.sceneFrames,
                                        w2c_.composed, w2Refused_.empty() ? std::string() : w2Refused_.front());
     if (why.empty())
@@ -867,6 +1012,8 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     tracker_.bind(kind, {colour.format, colours, dsv != nullptr});
     w1_targets(count, rtvs, dsv, kind);
     if (kind == BindKind::Scene) {
+        costEyeW_ = boundW_;  // (0.9.5: the eye size drawn, for the cost's lines)
+        costEyeH_ = boundH_;
         if (boundResource_ != sceneResource_ || !sceneWide_.known) {
             sceneResource_ = boundResource_;
             sceneWide_ = widened_of(sceneResource_);
@@ -920,6 +1067,8 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
     // W2: each eye's final (the last eye-size 8-bit target its post binds), to know it in OpenComposite's copies.
     if (tracker_.phase() == Phase::Post && kind == BindKind::Final8)
         w2_note_final(boundResource_);
+    look_targets(kind, static_cast<DXGI_FORMAT>(colour.format));
+    if (resolveOn_) resolve_bind(kind);  // (0.9.18: the eye's binds counted, its final known)
 }
 
 void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
@@ -929,6 +1078,7 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     if (!(flags & D3D11_CLEAR_DEPTH) || !dsv)
         return;
     const Target cleared = describe(dsv, true);
+    if (resolveOn_) resolve_call(ResolveCallKind::ClearDepth, const_cast<void*>(cleared.resource), 0);
     copies_.written(cleared.resource);
     if (w1Settings_.on && widened_of(const_cast<void*>(cleared.resource)).widened) {
         ++w1c_.clearsDepth;
@@ -937,10 +1087,15 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
     const int before = tracker_.eye();
     if (!tracker_.depth_clear(cleared))
         return;
-    if (before == 0 && tracker_.eye() == 1)
+    if (before == 0 && tracker_.eye() == 1) {
         eye0_final_done(context);
+        look_eye_end(context, 0);
+        resolve_eye_end(context, 0);  // (0.9.18)
+    }
     w1_eye_start(context);
     w2_eye_start(context);
+    cost_eye_start(context);
+    mask_eye_start(tracker_.eye());
     if (tracker_.eye() == 0) {
         // The self-check's frames (the process's scene frames, counted at the frame's end: this frame is the next), and
         // the mid-scene check tried again where its grid couldn't judge.
@@ -948,10 +1103,10 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
         for (uint64_t at : kSelfCheckAt)
             selfCheckPending_ = selfCheckPending_ || sceneFramesTotal_ + 1 == at;
         selfCheckPending_ = selfCheckPending_ || (midRetryAt_ && sceneFramesTotal_ + 1 == midRetryAt_);
-        selfCheckPending_ = selfCheckPending_ && settings_.checks;  // (0.9.0: only with ac_checks)
+        selfCheckPending_ = selfCheckPending_ && settings_.checks && !quiet_;  // (0.9.0: only with ac_checks)
         dustPending_ = settings_.save && is_dust_frame(sceneFramesTotal_ + 1);
         midDone_ = postDone_ = false;
-        cameraWanted_ = settings_.checks && cameraReads_.size() < 8 &&
+        cameraWanted_ = settings_.checks && !quiet_ && cameraReads_.size() < 8 &&
                         (!cameraRead_ || (current_ % kSummaryEvery) == kSummaryEvery - 3);
     }
 }
@@ -959,6 +1114,12 @@ void W0::on_clear_depth(void* c, void* dsv, uint32_t flags) {
 void W0::on_clear_target(void* c, void* rtv) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     w1_views_off(static_cast<ID3D11DeviceContext*>(c));
+    if (resolveOn_ && rtv) {  // (0.9.18: the watch's window)
+        ID3D11Resource* cleared = nullptr;
+        static_cast<ID3D11View*>(rtv)->GetResource(&cleared);
+        resolve_call(ResolveCallKind::ClearTarget, cleared, 0);
+        release(cleared);
+    }
     if (w1Settings_.on && rtv) {
         ID3D11Resource* cleared = nullptr;
         static_cast<ID3D11View*>(rtv)->GetResource(&cleared);
@@ -1007,8 +1168,11 @@ void W0::note_writes(uint32_t count, void* const* rtvs, void* dsv) {
 void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     tick(context);
-    LARGE_INTEGER start;
-    QueryPerformanceCounter(&start);
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER start = {};
+    if (timed)
+        QueryPerformanceCounter(&start);
     unseenDraw_ = false;
     w1Draw_ = false;
     if (!drawnSinceBind_) {
@@ -1022,7 +1186,13 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         if (tracker_.phase() == Phase::Post && tracker_.eye() >= 0 && tracker_.eye() != w1PostEye_) {
             w1PostEye_ = tracker_.eye();
             w1_views_off(context);
+            cost_scene_end(context);
             w1_scene_end(context);
+            fence_scene_end(context, tracker_.eye());  // (0.9.17: before the upscaler's evaluation changes it)
+            up_hw_resolve(context, tracker_.eye());  // (0.9.11: after a ResolveSubresource, the depth complete now)
+            fence_post_start(context, tracker_.eye());  // (0.9.17: the cycle's marker after a ResolveSubresource)
+            look_scene_end(context, tracker_.eye());
+            resolve_post_start(tracker_.eye());  // (0.9.18: a ResolveSubresource after this is said so)
         }
         w2_pass_start();
         // The eyes' scene passes keep the game's own viewport: the whole eye at 0,0.
@@ -1041,6 +1211,10 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
         }
     }
     w2_census_draw();
+    look_draw(context);
+    if (resolveOn_) resolve_draw(context);  // (0.9.18: scene draws counted, the resolve's window, the post's shaders)
+    if ((fgenLive_ || upLive_) && boundKind_ == BindKind::Scene)  // (0.9.8: cbCamera at each eye's first scene draw)
+        fgen_scene_draw(context);
     if (cameraWanted_ && boundKind_ == BindKind::Scene && tracker_.eye() == 0) {  // cbCamera bound at eye 0's first draw
         cameraWanted_ = false;
         camera_copy(context);
@@ -1088,16 +1262,29 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
     }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
-    const double ms = ms_since(start);
+    if (uiLive_)
+        fgen_ui_draw(context);  // (0.9.9: the UI mask: is this the HUD's draw? Before W1 binds its twins)
+    const double ms = (timed ? ms_since(start) : 0.0);
     counts_.checkMs += ms;
     sinceSummary_.checkMs += ms;
+    if (fenceOn_)
+        fence_draw_before(context);  // (0.9.17: before W1 reads fenceA2c_)
+    else
+        fenceA2c_ = false;
     w1_before(context, entry);  // (timed on its own)
+    carsDoubled_ = w1Draw_;     // (0.9.11: the cars census: this draw doubled into the focus view)
+    if (fenceOn_) fence_draw_after_w1(context);  // (0.9.17: the census's path, phase i's guard: right before the draw)
 }
 
 void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
     auto* context = static_cast<ID3D11DeviceContext*>(c);
     if (w1Draw_)
         w1_after(context);
+    if (fenceOn_)
+        fence_draw_after(context);  // (0.9.17: phase i's sample mask put back; the marker after a resolve draw)
+    if (resolveOn_ || resolveRecord_)
+        resolve_draw_after(context);  // (0.9.18: the resolve draw recorded; phase k's box after it; 0.9.19: the fix)
+    look_draw_after(context);
     if (check_ == Check::None && !swapped_ && unseenSwaps_.empty() && measureCandidate_ < 0)
         return;
     if (check_ != Check::None)
@@ -1119,8 +1306,12 @@ void W0::on_draw_after(void* c, int32_t entry, uint32_t count, uint32_t start) {
 }
 
 const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
-    if (const auto it = psInfo_.find(ps); it != psInfo_.end())
+    if (const PsInfo* last = psLast_.find(ps))
+        return *last;
+    if (const auto it = psInfo_.find(ps); it != psInfo_.end()) {
+        psLast_.remember(ps, &it->second);  // (node-based map: the reference stays until the cache is cleared)
         return it->second;
+    }
     PsInfo info;
     UINT seen = 0, seenSize = sizeof(seen);
     info.seen = SUCCEEDED(ps->GetPrivateData(sqvfr::kMultiViewShaderSeen, &seenSize, &seen)) && seen == 1;
@@ -1162,12 +1353,18 @@ const W0::PsInfo& W0::ps_info(ID3D11PixelShader* ps) {
     }
     if (psInfo_.size() >= kCacheMax)
         clear_ps_cache();
-    return psInfo_.emplace(ps, info).first->second;
+    const PsInfo& made = psInfo_.emplace(ps, info).first->second;
+    psLast_.remember(ps, &made);
+    return made;
 }
 
 const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
-    if (const auto it = vsInfo_.find(vs); it != vsInfo_.end())
+    if (const VsInfo* last = vsLast_.find(vs))
+        return *last;
+    if (const auto it = vsInfo_.find(vs); it != vsInfo_.end()) {
+        vsLast_.remember(vs, &it->second);
         return it->second;
+    }
     const int32_t backend = host_ && host_->size >= offsetof(SqvfrHost, multi_view_shaders_backend) + sizeof(void*) &&
                                     host_->multi_view_shaders_backend
                                 ? host_->multi_view_shaders_backend()
@@ -1192,7 +1389,9 @@ const W0::VsInfo& W0::vs_info(ID3D11VertexShader* vs) {
     }
     if (vsInfo_.size() >= kCacheMax)
         clear_vs_cache();
-    return vsInfo_.emplace(vs, info).first->second;
+    const VsInfo& made = vsInfo_.emplace(vs, info).first->second;
+    vsLast_.remember(vs, &made);
+    return made;
 }
 
 // The draw about to go on: a pixel shader that asks a widened multisampled texture its size draws with its MS-dims
@@ -1697,6 +1896,7 @@ void W0::on_clear_state(void* c) {
     tick(static_cast<ID3D11DeviceContext*>(c));
     w1_views_off(static_cast<ID3D11DeviceContext*>(c));
     finalPending_ = false;
+    if (resolveOn_) resolve_call(ResolveCallKind::ClearState, nullptr, 0);
     boundRtv_ = boundResource_ = nullptr;
     boundW_ = boundH_ = 0;
     boundKind_ = BindKind::None;
@@ -1848,6 +2048,7 @@ bool W0::on_copy(void* c, const SqvfrCopyCall* call) {
     if (!call || !call->dst || !call->src)
         return false;
     w2_note_copy(call->src, call->dst);  // (W2: an eye's final copied into OpenComposite's swapchain image)
+    if (resolveOn_) resolve_call(ResolveCallKind::Copy, call->dst, call->entry == SQVFR_D3D11_COPY_RESOURCE ? 0 : 1);
     copies_.written(call->dst);  // an asked-size copy of the destination is stale
     LARGE_INTEGER start;
     QueryPerformanceCounter(&start);
@@ -1900,10 +2101,13 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
     const CopySide src = side_of(srcRes), dst = side_of(dstRes);
     const uint32_t W = offeredW_.load(), H = offeredH_.load();
     const auto eyeMs = [&](const CopySide& s) { return s.samples > 1 && s.askedW == W && s.askedH == H; };
+    if (resolveOn_) resolve_rs(dstRes, srcRes);  // (0.9.18: the resolve watch's note)
     bool replaced = false;
     if (src.texture && dst.texture && (src.widened || dst.widened || eyeMs(src))) {
         const bool drawable = (src.bind & D3D11_BIND_SHADER_RESOURCE) && (dst.bind & D3D11_BIND_RENDER_TARGET);
         const CopyPlan plan = plan_resolve(src, dst, settings_.copyFix, drawable);
+        if (fenceOn_ && srcRes == sceneResource_ && dst.samples == 1)  // (0.9.17: the resolve's kind, the marker)
+            fence_resolve_seen(tracker_.eye(), dstRes, format);
         std::string note;
         if (plan == CopyPlan::ThroughStockFails)
             note = "the game's own sizes or sample counts differ";
@@ -1913,15 +2117,29 @@ bool W0::on_resolve_replace(void* c, void* dstRes, uint32_t dstSub, void* srcRes
                        : printf_string("destination has bind 0x%x (no render target)", dst.bind);
         if (plan == CopyPlan::Replace) {
             const uint32_t w = std::min(src.askedW, dst.askedW), h = std::min(src.askedH, dst.askedH);
+            const bool sceneEye = srcRes == sceneResource_ && dst.samples == 1;
+            // 0.9.19 (ac_resolve_fix): the eye's scene resolved with the game's own resolve draw instead of W0's plain
+            // average, which flashes alpha-to-coverage fences pale (recon: ac/fence-flicker-resolve).
+            const bool fixed = sceneEye && dstSub == 0 && srcSub == 0 &&
+                               resolve_fix_rs(context, tracker_.eye(), dstRes, srcRes, format, w, h);
             std::string why;
-            replaced = copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
-                                            static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
-            note = replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
-                                            format_name(format).c_str())
-                            : why;
-            // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame.
-            if (replaced && srcRes == sceneResource_ && dst.samples == 1)
+            replaced = fixed || copies_.resolve_part(context, static_cast<ID3D11Resource*>(dstRes), dstSub,
+                                                     static_cast<ID3D11Resource*>(srcRes), srcSub, format, w, h, why);
+            note = fixed      ? printf_string("the game's resolve draw replayed over the eye's part 0,0 %ux%u", w, h)
+                   : replaced ? printf_string("W0 resolved the eye's part 0,0 %ux%u as %s, the samples averaged", w, h,
+                                              format_name(format).c_str())
+                              : why;
+            // W4 (0.8.0): the eye's scene colour resolved by the game itself: its post's resolve this frame (the box; a
+            // fixed frame's seed, resolve_w4_seed, goes first at the chain's reset).
+            if (replaced && sceneEye) {
                 w4_note_resolve(dstRes, format);
+                const int e = tracker_.eye();
+                if (upStarted_ && (e == 0 || e == 1)) {  // (0.9.11: evaluated at the post's first draw)
+                    upHwTarget_[e] = dstRes;
+                    upHwFrame_[e] = current_;
+                    upHwFormat_[e] = static_cast<DXGI_FORMAT>(format);
+                }
+            }
         }
         copy_seen("ResolveSubresource", src, dst, plan, replaced, note);
     }

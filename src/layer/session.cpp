@@ -5,6 +5,7 @@
 #include <cmath>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,8 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/texture_widen.h"
+#include "engine/upscale_service.h"
+#include "engine/vectors_service.h"
 #include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/cpu_load.h"
@@ -129,10 +132,21 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
                         type == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     uint32_t maxSwapW = 0, maxSwapH = 0;
     if (stereo) runtime_swapchain_max(instance, system, maxSwapW, maxSwapH);
+    // The runtime's own eye sizes, before any scaling: with an uneven IPD (Pimax) they differ in width.
+    const bool twoEyes = stereo && *countOutput >= 2 && capacity >= 2;
+    const OfferSize native0{stereo ? views[0].recommendedImageRectWidth : 0,
+                            stereo ? views[0].recommendedImageRectHeight : 0};
+    const OfferSize native1 =
+        twoEyes ? OfferSize{views[1].recommendedImageRectWidth, views[1].recommendedImageRectHeight} : native0;
+    const bool unevenEyes = native0.w != native1.w || native0.h != native1.h;
+    if (twoEyes)
+        logf("views: the runtime's native eye sizes: view 0 %ux%u, view 1 %ux%u%s", native0.w, native0.h, native1.w,
+             native1.h, unevenEyes ? " (they differ)" : "");
     if (stereo) {
         std::lock_guard guard(quad.mutex);
-        quad.nativeW = views[0].recommendedImageRectWidth;
-        quad.nativeH = views[0].recommendedImageRectHeight;
+        // The larger eye on each axis: the game is offered one size for both (offer_common_size below).
+        quad.nativeW = std::max(native0.w, native1.w);
+        quad.nativeH = std::max(native0.h, native1.h);
         quad.maxW = views[0].maxImageRectWidth;
         quad.maxH = views[0].maxImageRectHeight;
         quad.maxSwapW = maxSwapW;
@@ -209,6 +223,7 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
             "its largest swapchain image %ux%u",
             views[0].maxImageRectWidth, views[0].maxImageRectHeight, separate ? "" : " (not half of it)", maxSwapW,
             maxSwapH);
+    OfferSize offerMax[2] = {{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}};  // each eye's clamp (resized)
     if (resized)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) {
             // ACE's swapchain is double-wide, so twice the width must stay within the runtime's maximum (a game with
@@ -234,7 +249,33 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
                      "periphery_scale or focus_density", wanted, maxW);
             views[i].recommendedImageRectWidth = std::clamp(wanted, 64u, maxW);
             views[i].recommendedImageRectHeight = std::clamp(wantedH, 64u, maxH);
+            if (i < 2) offerMax[i] = {maxW, maxH};
         }
+    // Both stereo eyes one size on every path (quad/output_density.h offer_common_size): the game paths take one view
+    // size from view 0, and LMU refuses unequal views itself. Not resized (eye_scale 100%, QVFR off): the runtime's own
+    // sizes, the larger of each axis within the smaller of the views' largest image rects. FOVs stay per eye.
+    if (twoEyes) {
+        const OfferSize max0 =
+            resized ? offerMax[0] : offer_rect_limit(views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+        const OfferSize max1 =
+            resized ? offerMax[1] : offer_rect_limit(views[1].maxImageRectWidth, views[1].maxImageRectHeight);
+        const OfferSize both =
+            offer_common_size({views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight},
+                              {views[1].recommendedImageRectWidth, views[1].recommendedImageRectHeight}, max0, max1);
+        for (uint32_t i = 0; i < 2; ++i) {
+            views[i].recommendedImageRectWidth = both.w;
+            views[i].recommendedImageRectHeight = both.h;
+        }
+        static std::atomic<bool> commonLogged[2] = {};  // once each: not resized, resized
+        if (!commonLogged[resized ? 1 : 0].exchange(true))
+            logf(
+                "views: both eyes offered one size (%s): view 0 %ux%u, view 1 %ux%u natively%s; offered view 0 %ux%u, "
+                "view 1 %ux%u (the larger of each axis, within the smaller maximum), the FOVs per eye",
+                resized ? "resized" : "not resized: eye_scale 100% or QVFR off", native0.w, native0.h, native1.w,
+                native1.h, unevenEyes ? " (they differ: uneven IPD?)" : "", views[0].recommendedImageRectWidth,
+                views[0].recommendedImageRectHeight, views[1].recommendedImageRectWidth,
+                views[1].recommendedImageRectHeight);
+    }
     if (offNative && stereo)
         logf(
             "qvfr off: the game is offered the native eye size %ux%u (eye_scale %.0f%% not applied: Sim-QVFR is off "
@@ -334,6 +375,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     if (XR_SUCCEEDED(r))
         profile_events_session_created(*session);  // before the game can poll an event for it
     if (XR_SUCCEEDED(r))
+        size_sweep_session_start();  // ([experiment] size_sweep: starts again in each session)
+    if (XR_SUCCEEDED(r))
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
@@ -420,6 +463,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
 }
 
 XrResult XRAPI_CALL layerDestroySession(XrSession session) {
+    size_sweep_session_end();  // ([experiment] size_sweep: no swept step kept past the session)
     deferred_destroys_flush("before the session goes");
     deferred_destroys_frame_thread(0);
     game->session_running(false);
@@ -441,6 +485,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     eye_off_session_ended();
     submit_trace_session_ended();
     game->session_destroyed();
+    simqvfr::upscale::session_ended();  // the upscaler service's features and NGX / FSR, if the mod didn't stop it
+    simqvfr::vectors::session_ended();  // the vector helper's textures, after the mod let go of what it handed out
     dred_stop();
     d3d11_capture_stop();
     {
@@ -455,6 +501,14 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.retiredFrames = 0;
         v4d3d11.growFailed = false;
         v4d3d11.failed = false;
+        if (v4d3d11.fixedUpscaled || v4d3d11.fixedResubmitted || v4d3d11.fixedGameChain)
+            logf("wmr fixed output: this session's D3D11 frames: %llu with the game's eyes enlarged (nothing composed), "
+                 "%llu with our chain's last image again, %llu on the game's own chain",
+                 static_cast<unsigned long long>(v4d3d11.fixedUpscaled),
+                 static_cast<unsigned long long>(v4d3d11.fixedResubmitted),
+                 static_cast<unsigned long long>(v4d3d11.fixedGameChain));
+        v4d3d11.fixedLastValid = false;  // our chain goes with the session
+        v4d3d11.fixedUpscaled = v4d3d11.fixedResubmitted = v4d3d11.fixedGameChain = 0;
         v4d3d11.focusChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.focusImages.clear();
         v4d3d11.focusW = v4d3d11.focusH = 0;
@@ -808,6 +862,10 @@ XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCre
         std::lock_guard guard(v4d3d11.mutex);
         v4d3d11.chains[*swapchain].format = info->format;
     }
+    // wmr fixed output: the compositor's shaders now (seconds before FOCUSED on WMR), not in the first frame the
+    // runtime shows (issue 32).
+    if (XR_SUCCEEDED(r) && v4d3d11_tracks_chains() && (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
+        v4d3d11_prepare(info->format);
     if (XR_SUCCEEDED(r) && (experiment.views4Compose || experiment.replayCompose) &&
         (info->usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT))
         quad_adopt_chain(session, info, *swapchain);
@@ -830,6 +888,25 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
             for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
                 it->second.images.push_back(d3d11Images[i].texture);
         }
+    }
+    // Every other chain (D3D11, ...) once, the first time its images are handed over (D3D12's line is below, each time).
+    if (XR_SUCCEEDED(r) && capacity > 0 && images && countOutput && images->type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR) {
+        static std::mutex seenMutex;
+        static std::set<XrSwapchain> seen;  // (a handle reused after a destroy is not logged again)
+        std::pair<uint32_t, uint32_t> size{0, 0};
+        {
+            std::lock_guard guard(chainMutex);
+            if (auto it = chainSizes.find(swapchain); it != chainSizes.end()) size = it->second;
+        }
+        bool first = false;
+        {
+            std::lock_guard guard(seenMutex);
+            first = seen.insert(swapchain).second;
+        }
+        if (first)
+            logf("xrEnumerateSwapchainImages chain=%p %ux%u images=%u type=%s", static_cast<void*>(swapchain),
+                 size.first, size.second, *countOutput,
+                 images->type == XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR ? "D3D11" : "other");
     }
     if (XR_FAILED(r) || capacity == 0 || !images || images->type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR)
         return r;

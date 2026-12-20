@@ -325,6 +325,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,
                      XrTime displayTime = 0);
+// wmr fixed output: the D3D11 compositor made at the game's first colour swapchain (`format` its), before FOCUSED.
+void v4d3d11_prepare(int64_t format);
 
 // views.cpp
 XrResult XRAPI_CALL layerLocateViews(XrSession session, const XrViewLocateInfo* info, XrViewState* state,
@@ -334,6 +336,12 @@ XrResult XRAPI_CALL layerLocateViews(XrSession session, const XrViewLocateInfo* 
 uint64_t ini_write_later(std::function<void()> write, IniWrite kind = IniWrite::Once);
 void ini_worker_sync();
 void live_reload();
+// [experiment] size_sweep=<seconds per step> (development builds; quad/size_sweep.h): the key read again and the sweep
+// reset at each xrCreateSession; stepped after live_reload once the session composes (frame.cpp).
+void size_sweep_session_start();
+void size_sweep_tick();
+// At xrDestroySession: a sweep cut short puts the launch's values back and the density override off.
+void size_sweep_session_end();
 // [launcher] language (lang.h) made current when it changed: at start-up (config), then on every ini worker pass.
 void follow_language(const wchar_t* ini);
 // How long the headset menu stays after the last press: kMenuHideOverlayMs with the performance overlay on, else

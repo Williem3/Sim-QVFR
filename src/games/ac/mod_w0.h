@@ -73,7 +73,9 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <chrono>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -94,6 +96,25 @@
 #include "mod_w3_logic.h"
 #include "mod_w4_logic.h"
 #include "mod_w5_logic.h"
+#include "mod_gate_logic.h"
+#include "mod_mask_draw.h"
+#include "mod_fg_probe_logic.h"
+#include "mod_fgen_draw.h"
+#include "mod_fgen_logic.h"
+#include "mod_jitter_logic.h"
+#include "mod_player_logic.h"
+#include "mod_upscale_logic.h"
+#include "mod_cars_live_logic.h"
+#include "mod_upscale_measure.h"
+#include "mod_upscale_watch_logic.h"
+#include "mod_stall_logic.h"
+#include "mod_cars_logic.h"
+#include "mod_look_logic.h"
+#include "mod_draw_memo.h"
+#include "mod_fence_draw.h"
+#include "mod_fence_logic.h"
+#include "mod_resolve_draw.h"
+#include "mod_resolve_logic.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -213,7 +234,83 @@ public:
     // (only where the session started with ac_w4 1: the observer it needs goes in at the session's start). -1: as is.
     void w4_set_live(int on);
 
-private:
+    // ---- 0.9.5: the focus mask (mod_mask.cpp, mod_mask_logic.h), the gate's lines and the cost (mod_gate.cpp) ----
+    // The core's threads (qvfr_set_focus_mask, at launch and live): the shape, the margin, on or off.
+    void mask_set(bool on, const SqvfrFocusArea& area, int32_t marginTexels);
+    // ... and the part of the box the headset shows (qvfr_set_focus_visible), folded into the area asked for.
+    void mask_set_visible(const float (&visible)[4]);
+    // The off-test launch (qvfr_off_test at the start): the game drawn as stock, W0 only observing it to time its eyes'
+    // scene parts and its render thread (the cost's stock numbers, kStockFile). Before the session's attach.
+    void measure_stock();
+    bool stock() const { return stock_.load(); }
+    // [experiment] qvfr_off_test=N: from N s on, QVFR passes through for the rest of the session (as a give-up).
+    void off_test_running();
+
+    // ---- 0.9.5: the frame generation probe (mod_fg_probe.cpp, mod_fg_probe_logic.h; ac_fg_probe, off by default) ----
+    void configure_fg(bool on) { fgOn_ = on; }
+    bool fg_on() const { return fgOn_; }
+    // The thread an OpenXR entry came on (any thread): 0 the frame's end (frame_end), 1 a locate (qvfr_note_views).
+    void fg_thread(int which);
+    // ---- 0.9.6: the jitter-follow probe (mod_jitter.cpp, mod_jitter_logic.h; ac_jitter_probe, off by default) ----
+    void configure_jitter(bool on) { jitterOn_ = on; }
+    bool jitter_on() const { return jitterOn_; }
+    // qvfr_jitter_views (the core's locate thread): inside the window, the located FOV moved by the phase's offset.
+    void jitter_views(SqvfrView* views, uint32_t count);
+    // The game's buffer writes (the update and unmap observers, installed with the probe on).
+    void on_update(void* resource, const void* box, const void* data);
+    void on_unmap(void* resource);
+
+    // ---- 0.9.8: frame generation's inputs (mod_fgen.cpp, mod_fgen_logic.h, mod_fgen_draw.h; ac_framegen, off) ----
+    // The settings and what the core offers (sqvfr::framegen_wanted, sqvfr::vectors_offered), after configure_w2.
+    void configure_fgen(const FgenSettings& s, bool wanted, bool offered);
+    // framegen_caps (any thread): vectors and depth for the four views this launch.
+    bool fgen_caps() const { return fgenCaps_.load(); }
+    // framegen_view (xrEndFrame, the game's thread): view `view`'s inputs made for the frame being submitted.
+    bool fgen_view(int32_t view, SqvfrFramegenView& out);
+    // 0.9.9, the UI mask (mod_fgen.cpp; ac_fg_ui_mask, default 1 with ac_framegen). qvfr_ui_mask (xrEndFrame, right after
+    // the atlas, the game's thread): this frame's mask laid out as the atlas, or null.
+    void* fgen_ui_mask();
+    // framegen_caps' uiMask (any thread): the HUD's draw recognised this session, the mask being made.
+    bool fgen_ui_caps() const { return uiCaps_.load(); }
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool fgen_ui_wanted() const { return fgenCaps_.load() && fgenSettings_.uiMask; }
+
+    // ---- 0.9.11: the upscaler service (mod_upscale.cpp, mod_upscale_logic.h; ac_upscale, ini only, off by default) ----
+    // The settings and what the core offers (sqvfr::upscale_offered, sqvfr::vectors_offered), after configure_w4.
+    void configure_upscale(const UpscaleSettings& s, bool offered, bool vectors);
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool upscale_wanted() const { return upWanted_; }
+
+    // ---- 0.9.22: the player's features (mod_player.cpp, mod_player_logic.h) ----
+    // The developer keys [mod_ac] sets ("key=value") and how many of the player's own settings it sets: the surface gate.
+    void configure_surface(const std::vector<std::string>& devKeys, int settings) {
+        surface_.devKeys = devKeys;
+        surface_.settings = settings;
+    }
+    // 0.9.24: what the launcher's one-time reset turned off ([launcher] switches_reset_ac_did; empty: not said).
+    void configure_reset_did(const std::string& did) { resetDid_ = did; }
+
+    // ---- 0.9.13: the look probe (mod_look.cpp, mod_look_logic.h; ac_look_probe, ini only, off by default) ----
+    void configure_look(const LookSettings& s) { lookSettings_ = s; }
+    // ac_w4_check_resolve 1 (ini only, the control of 0.9.13's W4 check): the check replays the game's resolve even where
+    // the eye was upscaled in place (unlike pictures: the 0.9.12 check).
+    void configure_w4_check_resolve(bool on) { w4CheckResolve_ = on; }
+    // ac_w4_side_whole 1 (ini only, the control of 0.9.13's side-input crop): a replayed pass's screen-space side inputs
+    // bound whole, as 0.9.12 did.
+    void configure_w4_side_whole(bool on) { w4SideWhole_ = on; }
+    bool look_on() const { return lookSettings_.on; }
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h; ac_qvfr_ab, ini only) ----
+    void configure_fence(const FenceSettings& s) { fenceSettings_ = s; }
+    // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
+    void on_dispatch(void* context);
+    // ---- 0.9.18: the resolve watch (mod_gate.cpp, mod_resolve_logic.h; ac_resolve_watch, ini only) ----
+    void configure_resolve(const ResolveSettings& s) { resolveSettings_ = s; }
+    bool resolve_watch_on() const { return resolveSettings_.watch; }
+    // The watch's device calls (the map and update observers, installed with ac_resolve_watch).
+    void on_map(void* context, void* resource, uint32_t type);
+    void on_update_call(void* context, void* resource);
+
+  private:
     struct PsInfo {
         bool seen = false;         // the service saw it made (kMultiViewShaderSeen)
         bool identified = false;   // carries kMultiViewShaderIdentity (its hash and facts below)
@@ -463,6 +560,8 @@ private:
     // Caches by object address, dropped when the service says shaders were made since (a new object may sit there).
     std::unordered_map<const void*, PsInfo> psInfo_;
     std::unordered_map<const void*, VsInfo> vsInfo_;
+    LastLookup<PsInfo> psLast_;  // 0.9.7: the last lookup of each (forgotten with its cache)
+    LastLookup<VsInfo> vsLast_;
     uint64_t psGeneration_ = UINT64_MAX, vsGeneration_ = UINT64_MAX;
     // The self-check's own objects.
     bool checkTried_ = false;
@@ -732,6 +831,7 @@ private:
         float eyeTan[4] = {}, focusTan[4] = {};
         W2Rect f, fv;
         float remap[4] = {1, 0, 1, 0};
+        float remap0[4] = {1, 0, 1, 0};  // 0.9.11: the remap before the upscaler's jitter shift (equal without it)
         float pixel[16] = {};  // sqvfr::MultiViewPixelRemap
         uint32_t fit[4] = {};
         bool fitOk = false;
@@ -861,6 +961,9 @@ private:
     ID3D11PixelShader* w2UpscalePs_ = nullptr;
     ID3D11ComputeShader* w2FitCs_ = nullptr;
     ID3D11ComputeShader* w2CurveCs_ = nullptr;
+    ID3D11ComputeShader* w2FitQCs_ = nullptr;  // the low-quantile fit's (ac_w2_fit 1)
+    ID3D11ComputeShader* w2CurveQCs_ = nullptr;
+    bool w2QuantileOk_ = false;  // FitQ and CurveQ made (else the mean fit, said once)
     ID3D11ComputeShader* w2ResidualCs_ = nullptr;
     ID3D11Buffer* w2K_ = nullptr;
     ID3D11SamplerState* w2Sampler_ = nullptr;
@@ -933,19 +1036,38 @@ private:
         int eye = -1;  // the game's eye the measured view is (W4's split)
         uint64_t sig = 0;  // W4's replay check: the chain's signature (w4_chain_signature) it proves or refuses
         bool known = true; // ... a chain of known shaders (else found by structure)
+        bool extras = false;  // ... with extra passes (w4_check_pass's stricter rule)
+        bool upEye = false;   // ... replayed on the eye's scene upscaled in place, as its post read it (0.9.13)
+        float bShift[2] = {};  // B's uv shift (0.9.13: the scene compare's jitter difference, the views' own)
+        // 0.9.14, kind 3 (W4's pass check): the pass (its slot in w4Pass_, its pixel shader, how it was found), its place
+        // in the chain, and whether its output is HDR (tone mapped by the measure) or 8-bit.
+        int passSlot = -1;
+        uint64_t passHash = 0;
+        W4By passBy = W4By::None;
+        int passIndex = 0, passOf = 0;
+        bool passHdr = false;
         ID3D11Texture2D* saveA = nullptr;
         ID3D11Texture2D* saveB = nullptr;
         int32_t saveARect[4] = {}, saveBRect[4] = {};
+        // 0.9.5: where the grid lies (its first cell's eye pixel, the focus rectangle on the eye), the focus view's size,
+        // and the shape's map while the mask was on (null: the whole box compared, as before).
+        int32_t origin[2] = {};
+        float f[4] = {};
+        uint32_t fw = 0, fh = 0;
+        std::shared_ptr<const MaskMap> maskOutside;
     };
     std::vector<W3Read> w3Reads_;
     bool w3_tools();
     // Records W3's measure on the deferred context `d` (executed with W2's list): A `a` (texel = eye pixel + aShift, valid
     // inside aBounds x0, y0, x1, y1 in eye pixels), B `b` (the focus view's texture over g's focus rectangle), over
     // `region` (eye pixels x, y, width, height).
-    // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check. Returns the read queued (null: none).
-    W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
-                       const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b, const W2Eye& g, const int32_t (&region)[4],
-                       int kind = -1);
+    // `kind` (W3Read's): 0 the scene, 1 the focus picture, 2 W4's replay check, 3 W4's pass check (0.9.14). Returns the
+    // read queued (null: none).
+    W3Read* w3_measure(ID3D11DeviceContext* d, bool focus, int view, ID3D11ShaderResourceView* a,
+                       const int32_t (&aShift)[2], const int32_t (&aBounds)[4], ID3D11ShaderResourceView* b,
+                       const W2Eye& g, const int32_t (&region)[4], int kind = -1, const float* bShift = nullptr);
+    // 0.9.13: B's uv shift for W3's scene compare of tracker eye e this frame (the jitter difference; 0, 0 unjittered).
+    void up_scene_shift(int e, float (&uv)[2]) const;
     void w3_read(ID3D11DeviceContext* context, bool all);
     // ac_save with W4: a measure's pair copied (A over its region, B whole) on the deferred context, kept in its read.
     void w3_keep_pair(ID3D11DeviceContext* d, W3Read& r, ID3D11ShaderResourceView* a, const int32_t (&aShift)[2],
@@ -977,6 +1099,8 @@ private:
         DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN, rtvFormat = DXGI_FORMAT_UNKNOWN;
         bool box = false;  // 0.8.0: the resolve as the game's ResolveSubresource (W4's own box average of the samples)
         W4By by = W4By::None;
+        W4Layout layout = W4Layout::Tex;  // an extra pass's (w4_pass_layout); a role's from w4_role_facts
+        uint64_t vs = 0;                  // 0.9.14: the game's vertex shader at its draw (its hash, else its pointer)
     };
     // 0.8.0: a ResolveSubresource of the eye's widened scene colour this frame (before its post): the chain's resolve.
     struct W4HwResolve {
@@ -1005,22 +1129,35 @@ private:
     void w4_release();
     void w4_frame_begin();
     void w4_drop_passes();
+    void w4_drop_pass(W4Pass& p);  // its references released
+    void w4_prune_extras(int from);
     bool w4_tools();
     bool w4_image(W4Img& img, uint32_t w, uint32_t h, DXGI_FORMAT format, DXGI_FORMAT rtvFormat);
     ID3D11ShaderResourceView* w4_view(W4Img& img, DXGI_FORMAT format);
-    void w4_record(ID3D11DeviceContext* context, W4Role role, int eye, ID3D11PixelShader* ps, const PsInfo& info);
+    // `slot`: a role's (its index), or an extra pass's (kW4Roles + k, `role` W4Role::Count).
+    void w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye, ID3D11PixelShader* ps,
+                   const PsInfo& info);
+    // The slots replayed up to the tone pass, in order (the roles seen, the extra passes before the tone pass).
+    int w4_replay_order(int (&slots)[kW4Roles + kW4MaxExtra]) const;
     bool w4_probe(ID3D11DeviceContext* context, int which, const SqvfrDrawCall* call, uint32_t texcoords);
     // Records `role`'s replay on the deferred context into `out` from `in` (null: the resolve's multisampled source).
     bool w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* in, W4Img& out, int probe);
     void w4_after_tone(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
     void w4_after_final(ID3D11DeviceContext* context, int eye, const SqvfrDrawCall* call);
+    // 0.9.14, the pass check (a chain by structure not proven yet, on its replay check's frames): each pass's output over
+    // the check's rectangle copied right after its draw (w4_snap), measured against the check replay's (w4_pass_measures).
+    bool w4_pass_check_on(int eye) const;
+    void w4_snap(ID3D11DeviceContext* context, int eye, int slot);
+    void w4_pass_measures(int eye);
+    void w4_drop_snaps();
     void w4_fall_back(int eye, const std::string& why);
     // 0.8.0: the game's ResolveSubresource of the eye's scene colour (on_resolve_replace); a draw's facts for w4_match;
     // the chain reset for an eye's post (the hardware resolve seeded); a replay check's verdict on a chain by structure.
     void w4_note_resolve(void* dst, uint32_t format);
     bool w4_facts(ID3D11DeviceContext* context, const PsInfo& info, int eye, W4DrawFacts& d);
     void w4_chain_reset(int eye);
-    void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m);
+    void w4_draw_after(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // a post draw: W4's recognition
+    void w4_prove(uint64_t sig, bool known, bool ok, const W3Measure& m, uint64_t frame);
     bool w4_wants_check() const;
     // w2_atlas's part: view `v`'s focus picture from eye `e`'s replay into W2's focus final (true), or not this frame.
     bool w4_compose(ID3D11DeviceContext* d, int v, int e, const W2Eye& g);
@@ -1035,7 +1172,7 @@ private:
     std::vector<W4Shader> w4Shaders_;
     bool w4ShadersBad_ = false;
     std::string w4ShadersWhy_;
-    W4Pass w4Pass_[kW4Roles];       // the current eye's (the eyes run one after the other)
+    W4Pass w4Pass_[kW4Roles + kW4MaxExtra];  // the current eye's (one eye after the other): the roles, the extras
     W4ChainSeen w4Chain_;
     W4ChainSeen w4EyeChain_[2];     // each eye's this frame (why an eye wasn't replayed, said at the atlas)
     int w4ChainEye_ = -1;
@@ -1046,12 +1183,14 @@ private:
     uint64_t w4CheckDone_[2] = {UINT64_MAX, UINT64_MAX};  // ... and its replay check
     uint32_t w4DoneW_[2] = {}, w4DoneH_[2] = {};
     W4Geometry w4CheckGeo_[2];
-    ID3D11Buffer* w4Cb_[kW4Roles][14] = {};
-    uint32_t w4CbBytes_[kW4Roles][14] = {};
-    W4Img w4Img_[kW4Roles];         // resolve, brightness, input, tone (shared by the eyes); final per eye below
+    ID3D11Buffer* w4Cb_[kW4Roles + kW4MaxExtra][14] = {};
+    uint32_t w4CbBytes_[kW4Roles + kW4MaxExtra][14] = {};
+    W4Img w4Img_[kW4Roles + kW4MaxExtra];  // the roles' and extras' (shared by the eyes); the final per eye below
     W4Img w4Final_[2];
-    W4Img w4ChkImg_[kW4Roles];
+    W4Img w4ChkImg_[kW4Roles + kW4MaxExtra];
     W4Img w4ChkFinal_[2];
+    W4Img w4Snap_[2][kW4Roles + kW4MaxExtra];  // 0.9.14: the pass check's copies of the game's outputs, by eye and slot
+    uint32_t w4SnapMask_[2] = {};              // ... the slots copied this frame
     ID3D11Texture2D* w4Probe_[2][3] = {};  // [0] the tone pass's, [1] the final's: 2x2 RGBA32F, TEXCOORD0..4
     ID3D11RenderTargetView* w4ProbeRtv_[2][3] = {};
     ID3D11ShaderResourceView* w4ProbeSrv_[2][3] = {};
@@ -1061,6 +1200,12 @@ private:
     ID3D11PixelShader* w4Probe5Ps_ = nullptr;
     ID3D11PixelShader* w4Probe4Ps_ = nullptr;
     ID3D11PixelShader* w4CopyPs_ = nullptr;
+    ID3D11PixelShader* w4CropPs_ = nullptr;  // 0.9.13: a side input over the part of the eye drawn
+    std::map<std::pair<const void*, int>, W4Img> w4Crops_;
+    std::vector<std::string> w4CropSaid_;
+    std::vector<std::string> w4LayoutSaid_;  // 0.9.14: passes whose layout their vertex shader decided, said once
+    static constexpr uint32_t kW4CropMinW = 64;
+    void w4_crop_sides(const W4Pass& p, const W4Geometry& geo, const void* key, ID3D11ShaderResourceView* (&crops)[16]);
     ID3D11PixelShader* w4BoxPs_ = nullptr;          // 0.8.0: the box resolve (the hardware resolve's replay)
     ID3D11ShaderResourceView* w4MsSrv_ = nullptr;   // ... its view of the eye's widened multisampled scene colour
     void* w4MsSrvFor_ = nullptr;
@@ -1077,14 +1222,15 @@ private:
         double gpuMs = 0, cpuMs = 0;
     } w4c_, w4Since_;
     W4HwResolve w4Hw_[2];
-    int w4Latest_ = -1;                 // the last role seen in the current eye's post
+    int w4Latest_ = -1;                 // the last pass seen in the current eye's post (a role, or kW4Roles + k)
     W4Reasons w4Reasons_;               // why focus pictures took the transfer, counted (0.8.0)
     std::string w4Why_[2];              // eye e's reason this frame (w4_fall_back), with its frame
     uint64_t w4WhyFrame_[2] = {UINT64_MAX, UINT64_MAX};
     uint64_t w4DoneSig_[2] = {};        // the chain eye e's replay ran with (its signature), known shaders or not
     bool w4DoneKnown_[2] = {true, true};
+    bool w4DoneExtras_[2] = {};
     bool w4DoneHw_[2] = {};
-    std::vector<uint64_t> w4Proven_, w4Refused_;  // chains by structure a replay check proved / refused this session
+    W4Proof w4Proof_;  // chains by structure: proven, failing (checked again later) or refused this session
     W3Compares w4Judge_, w4Check_;
     uint64_t w4SavedFails_ = 0;
     // The split: the latest measures by frame, view (and the scene's by eye), joined into one line when all are in.
@@ -1095,6 +1241,1074 @@ private:
         bool said = false;
     };
     std::vector<W4SplitAt> w4Splits_;
+
+    // ---- 0.9.5: the focus mask ----
+    void mask_session_start();
+    void mask_session_end();
+    void mask_eye_start(int eye);
+    void mask_before_draw(ID3D11DeviceContext* context);  // at a scene draw in an eye's pass (w1_before)
+    void mask_scene_end(ID3D11DeviceContext* context, int eye);
+    void mask_collect(ID3D11DeviceContext* context);
+    bool mask_mesh(ID3D11DeviceContext* context, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh);
+    bool mask_active() const { return maskT_.on && maskMeshVertices_ > 0; }
+    std::mutex maskMutex_;  // the core's threads' (mask_set) against the render thread's
+    bool maskOn_ = false;
+    SqvfrFocusArea maskArea_ = {};
+    int32_t maskMargin_ = 16;
+    float maskVisible_[4] = {0, 0, 1, 1};
+    uint64_t maskGen_ = 0;
+    // The render thread's.
+    MaskDraw maskDraw_;
+    uint64_t maskMeshGen_ = UINT64_MAX;
+    uint32_t maskMeshW_ = 0, maskMeshH_ = 0, maskMeshVertices_ = 0;
+    std::shared_ptr<const MaskMap> maskOutside_, maskPlanned_;  // the margin-0 mesh's map (the shape), the drawn one's
+    // ... and both on the check's own cells at this size (mask_cell_grid: exact at any size)
+    std::shared_ptr<const MaskCellGrid> maskOutsideCells_, maskPlannedCells_;
+    bool maskPending_[2] = {};
+    uint64_t maskDrawnView_[2] = {UINT64_MAX, UINT64_MAX};  // the frame the mask was drawn for view v
+    bool maskSkipSaid_ = false, maskFirstSaid_ = false, maskNoServiceSaid_ = false;
+    uint32_t maskMeshSaid_ = 0;
+    MaskTally maskT_;
+    struct MaskRead {
+        ID3D11Texture2D* staging = nullptr;
+        MaskCells cells;
+        std::shared_ptr<const MaskCellGrid> outside, planned;
+        uint64_t frame = 0;
+        int eye = -1;
+    };
+    std::vector<MaskRead> maskReads_;
+
+    // ---- 0.9.5: the gate's lines and the cost ----
+    void gate_lines();
+    void cost_frame();                                  // finish_frame: the render thread's CPU, the frame's wall time
+    void cost_eye_start(ID3D11DeviceContext* context);  // an eye's depth clear
+    void cost_scene_end(ID3D11DeviceContext* context);  // its post's first draw
+    void cost_begin_frame(ID3D11DeviceContext* context);
+    void cost_release();
+    GateCost cost_now() const;
+    void stock_write();
+    std::atomic<bool> stock_{false};
+    struct CostTiming {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[4] = {};
+        bool stamped[4] = {};
+        bool busy = false, ended = false, quiet = false;
+        uint64_t frame = 0;
+    };
+    std::vector<CostTiming> costTimings_;
+    CostTiming* costTiming_ = nullptr;
+    struct CostCounts {
+        double gpuMs = 0, cpuMs = 0, wallMs = 0;
+        uint64_t gpuFrames = 0, frames = 0;
+    } costC_;
+    uint64_t costCpuMark_ = 0;  // the render thread's user + kernel time (100 ns) at the last frame's end
+    int64_t costWallMark_ = 0;  // QueryPerformanceCounter then
+    uint64_t costWritten_ = 0;  // stock: the frames written to kStockFile last
+    uint32_t costEyeW_ = 0, costEyeH_ = 0;  // the eye's scene target as the game bound it (the eye size drawn)
+    // The quiet window ([mod_ac] ac_cost_window): this frame is in it (no compares, read-backs, A/B switch, refusal or
+    // probe work), what it counted, the mod's own CPU parts and the live size changes at the frame's start.
+    CostWindow costWindow_;
+    CostWindowSeen costSeen_;
+    bool quiet_ = false, quietSaid_ = false;
+    double costOwnMark_[4] = {}, costOwn_[4] = {};
+    uint64_t costSizeMark_ = 0, costSizeChanges_ = 0;
+public:
+    void configure_cost_window(const CostWindow& w) { costWindow_ = w; }
+    // 0.9.16: the stall watch (ac_stall_watch, ini only, off by default; mod_stall_logic.h)
+    void configure_stall_watch(bool on) { stall_.on = on; }
+    StallWatch stall_;
+
+  private:
+    GateSweep gateSweep_;
+    uint64_t sweepWanted_ = 1;  // [mod_ac] ac_sweep_sizes (8 with the core's [experiment] size_sweep on, else 1)
+    std::string sweepWhy_;      // what set it (said in the gate's CHECK)
+public:
+    void sweep_wanted(uint64_t n, const std::string& why) {
+        sweepWanted_ = n ? n : 1;
+        sweepWhy_ = why;
+    }
+private:
+    uint64_t w5EyeAloneAfter_ = 0, w5EyeAloneFrame_ = UINT64_MAX;  // the refusal: frames with a draw for the eye alone
+    std::atomic<bool> offTestDue_{false};
+
+    // ---- 0.9.6: the jitter-follow probe ----
+    void jitter_session_start();
+    void jitter_session_end();
+    void jitter_frame_begin(ID3D11DeviceContext* context);
+    void jitter_draw(ID3D11DeviceContext* context);
+    bool jitterOn_ = false, jitterSaid_ = false, jitterDone_ = false;
+    std::atomic<bool> jitterActive_{false};
+    uint64_t jitterFrom_ = 0;
+    std::mutex jitterMutex_;                 // the locate thread's samples against the render thread's
+    std::vector<JitterSample> jitterSamples_;
+    struct JitterRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;
+    };
+    std::vector<JitterRead> jitterReads_;
+    bool jitterTaken_[2] = {};
+
+    // ---- 0.9.5: the frame generation probe ----
+    void fg_session_start();
+    void fg_session_end();
+    void fg_frame_begin(ID3D11DeviceContext* context);
+    void fg_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);
+    void fg_lines(const char* when);
+    bool fgOn_ = false, fgWindow_ = false, fgWindowSaid_ = false, fgDoneSaid_ = false;
+    std::atomic<unsigned long> fgEndThread_{0}, fgLocateThread_{0};
+    struct FgCamRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+    };
+    std::vector<FgCamRead> fgCamReads_;
+    FgCamera fgCams_[2][2];  // [frame & 1][eye]
+    FgCameraStats fgCam_;
+    bool fgCamTaken_[2] = {};
+    struct FgBuf {
+        uint32_t bytes = 0;
+        int write = 0;  // 0 none seen, 1 UpdateSubresource (its world hash kept), 2 Map
+        uint64_t world = 0;
+    };
+    std::unordered_map<const void*, FgBuf> fgBufs_;  // the game's buffers by address (80-byte ones tracked)
+    struct FgTex {
+        bool tex2d = false, rt = false;
+        uint32_t format = 0, samples = 0, w = 0, h = 0;
+    };
+    std::unordered_map<const void*, FgTex> fgTex_;  // shader resources' textures by address (this frame's)
+    FgObjects fgObj_;
+    FgKeys fgKeys_;
+    struct FgHud {
+        uint64_t frames = 0, found = 0;
+        uint32_t w = 0, h = 0, format = 0;
+        uint64_t index = 0, draws = 0;  // the last found one's place among its eye's scene draws, and their count
+    } fgHud_[2];
+    bool fgHudNow_[2] = {};
+    uint32_t fgHudW_[2] = {}, fgHudH_[2] = {}, fgHudFormat_[2] = {};
+    uint64_t fgHudIndex_[2] = {}, fgEyeDraws_[2] = {};
+    uint64_t fgWindowFrames_ = 0;  // qvfr_off_test=N's time came (give_up_check acts on it)
+    // The HUD draw's blend and depth states as the probe found them (what a UI mask would need), per eye.
+    std::string fgHudStates_[2];
+    // 0.9.10: the HUD draw over the whole session (outside the window only the pass's last draws are looked at) and
+    // the census frames (mod_fg_probe_logic.h, part 5).
+    void fg_hud_frame();
+    void fg_census_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);
+    void fg_record(ID3D11DeviceContext* context, uint64_t index, const SqvfrDrawCall* call, FgDrawRecord& r);
+    FgTexInfo fg_tex_info(ID3D11View* view, const void** resource = nullptr);
+    bool fg_eye_size(uint32_t w, uint32_t h) const;
+    std::string fg_mask_text() const;
+    FgHudWatch fgWatch_;
+    FgCensus fgCensus_;
+    bool fgCensusNow_ = false;
+    FgCensusPick fgCensusPick_;        // the census armed this frame (which, and why)
+    uint64_t fgCensusFrameDraws_ = 0;  // the census frame's draws so far (all of them)
+    uint64_t fgEyeDrawsPrev_[2] = {};  // each eye's scene draws in the frame before (where its pass's tail starts)
+    uint64_t fgHudPs_[2] = {};
+    bool fgHudPsHash_[2] = {};
+    uint64_t fgLastFrame_ = 0;  // the frame fg_frame_begin last began
+
+    // ---- 0.9.8: frame generation's inputs ----
+    void fgen_log(const std::string& line) const;
+    std::string fgen_off_why() const;
+    void fgen_session_start();
+    void fgen_session_end();
+    void fgen_frame_begin(ID3D11DeviceContext* context);
+    void fgen_scene_draw(ID3D11DeviceContext* context);  // at an eye's scene draw: its cbCamera copied once a frame
+    void fgen_scene_end(ID3D11DeviceContext* context, int eye);
+    void fgen_read_cameras(ID3D11DeviceContext* context);
+    void fgen_read_checks(ID3D11DeviceContext* context);
+    bool fgen_tools();
+    bool fgen_texture(ID3D11Texture2D*& tex, ID3D11RenderTargetView*& rtv, ID3D11ShaderResourceView** srv, uint32_t& tw,
+                      uint32_t& th, uint32_t w, uint32_t h, DXGI_FORMAT format);
+    SqvfrVectorsView fgen_in(int eye, int view, const int32_t (&rect)[4], int32_t purpose) const;
+    bool fgen_make(ID3D11DeviceContext* context, const SqvfrVectorsView& in);
+    void fgen_gate_lines();
+    FgenSettings fgenSettings_;
+    bool fgenWanted_ = false, fgenOffered_ = false;
+    std::atomic<bool> fgenCaps_{false};  // the launch's answer (framegen_caps)
+    bool fgenLive_ = false;              // this session's (the render thread's)
+    FgenDraw fgenDraw_;
+    bool fgenToolsTried_ = false;
+    ID3D11Buffer* fgenCam_[2] = {};  // each tracker eye's cbCamera as at its first scene draw (GPU copies)
+    uint64_t fgenCamFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    struct FgenCamRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = -1;
+    };
+    std::vector<FgenCamRead> fgenCamReads_;
+    uint64_t fgenCamReadAt_ = 0;  // the frame the next read-back may be taken from
+    FgenConvention fgenConv_;
+    double fgenTerms_[2] = {};
+    float fgenNearFar_[2] = {};
+    bool fgenSettled_ = false;  // the convention and the depth terms known: the helper may be called
+    ID3D11Texture2D* fgenDepth_ = nullptr;  // sample 0 of the eye's depth, the widened target's size
+    ID3D11RenderTargetView* fgenDepthRtv_ = nullptr;
+    uint32_t fgenDepthW_ = 0, fgenDepthH_ = 0;
+    ID3D11Texture2D* fgenLuma_ = nullptr;  // the check's frame before: eye 0's luminance
+    ID3D11RenderTargetView* fgenLumaRtv_ = nullptr;
+    ID3D11ShaderResourceView* fgenLumaSrv_ = nullptr;
+    uint32_t fgenLumaW_ = 0, fgenLumaH_ = 0;
+    SqvfrVectorsOut fgenOut_[4] = {};  // the helper's results per view (its textures)
+    uint64_t fgenMade_[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};  // the frame each was made in
+    SqvfrVectorsOut fgenCheckOut_ = {};
+    float fgenRemap_[2][4] = {};  // each view's focus remap of the frame it was drawn in
+    uint64_t fgenRemapFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    uint32_t fgenFrameMask_ = 0, fgenViewsEver_ = 0;
+    bool fgenFrameSeen_ = false;
+    FgenGate fgenGate_;
+    FgenAsks fgenAsks_;
+    uint64_t fgenAskFrame_ = UINT64_MAX, fgenRefusedFrame_ = UINT64_MAX, fgenRefusedCounted_ = UINT64_MAX;
+    bool fgenAskFresh0_ = false;
+    uint64_t fgenPrimed_ = UINT64_MAX;  // the check's first frame (its luminance kept)
+    float fgenPrimedJitter_[2] = {};    // 0.9.12: the jitter eye 0 was drawn with on that frame (pixels)
+    uint64_t fgenJitteredChecks_ = 0;   // 0.9.12: checks whose two frames were drawn with different jitters
+    double fgenJitterShiftMax_ = 0;     // ... the largest shift taken out (pixels)
+    struct FgenFitRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        uint32_t gx = 0, gy = 0, x0 = 0, y0 = 0, sx = 0, sy = 0;
+        FgenGeometry geo;
+        bool head = false, headRemoved = false, world = false;  // 0.9.10: the misses' alternatives bound
+    };
+    std::vector<FgenFitRead> fgenFitReads_;
+    ID3D11Buffer* fgenCamBefore_ = nullptr;  // 0.9.10: eye 0's cbCamera at the check's first frame (a GPU copy)
+    uint64_t fgenCamBeforeFrame_ = UINT64_MAX;
+    bool fgenNoCameraSaid_ = false, fgenMadeSaid_ = false, fgenRefusedSaid_ = false, fgenNoDepthSaid_ = false;
+    bool fgenReadFailSaid_ = false;
+
+    // ---- 0.9.9: the UI mask (mod_fgen.cpp) ----
+    void fgen_ui_session_start();
+    void fgen_ui_session_end();
+    void fgen_ui_draw(ID3D11DeviceContext* context);  // before a scene draw: is it the HUD's?
+    void fgen_ui_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // after it: drawn again
+    void fgen_ui_scene_end(int eye);
+    void fgen_ui_read(ID3D11DeviceContext* context);
+    bool fgen_ui_reads_target(ID3D11DeviceContext* context, ID3D11PixelShader* ps, bool learn);
+    bool fgen_ui_targets();
+    bool uiLive_ = false;
+    std::atomic<bool> uiCaps_{false};
+    ID3D11PixelShader* uiPs_ = nullptr;  // the HUD's pixel shader, once recognised (held)
+    ID3D11Resource* uiTex_ = nullptr;    // the UI target it reads (held)
+    uint32_t uiTexW_ = 0, uiTexH_ = 0, uiTexFormat_ = 0;
+    const void* uiCandidate_ = nullptr;  // until recognised: the last scene draw's pixel shader (compared only)
+    const void* uiLastPs_[2] = {};       // each eye's latest scene draw's pixel shader (compared only)
+    uint32_t uiScans_ = 0;               // the candidate's draws looked at this frame
+    uint64_t uiScansFrame_ = UINT64_MAX;
+    std::unordered_map<const void*, bool> uiTexSeen_;  // while learning: textures by address, a UI target or not
+    bool uiHudDraw_ = false, uiGridTaken_ = false;     // this draw is the HUD's; its cross-check's "before" taken
+    FgenDraw::UiGrid uiGrid_;
+    uint64_t uiDrawnFrame_[2] = {UINT64_MAX, UINT64_MAX}, uiClearedFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    ID3D11Texture2D* uiCov_[2] = {};  // each eye's coverage, the room's layout
+    ID3D11RenderTargetView* uiCovRtv_[2] = {};
+    ID3D11ShaderResourceView* uiCovSrv_[2] = {};
+    uint32_t uiCovW_ = 0, uiCovH_ = 0;
+    ID3D11Texture2D* uiMask_ = nullptr;  // R8, 1 - coverage, the atlas's layout (qvfr_ui_mask)
+    ID3D11RenderTargetView* uiMaskRtv_ = nullptr;
+    uint32_t uiMaskW_ = 0, uiMaskH_ = 0;
+    W2Atlas uiAtlas_;  // w2_atlas's layout this frame, its views' eyes, and the frame (UINT64_MAX: none fresh)
+    int uiAtlasEyeOf_[2] = {0, 1};
+    uint64_t uiAtlasAt_ = UINT64_MAX;
+    FgenUiGate uiGate_;
+    struct FgenUiRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        uint32_t gx = 0, gy = 0;
+    };
+    std::vector<FgenUiRead> uiReads_;
+    uint64_t uiStreak_ = 0;  // frames in a row with both eyes' HUD drawn into the mask
+    bool uiOnSaid_ = false, uiLostSaid_ = false, uiStateSaid_ = false, uiFailSaid_ = false, uiReadFailSaid_ = false;
+    FgenUiShaders uiShaders_;  // 0.9.11: every HUD shader reading the learned UI target
+    uint64_t uiShadersSaid_ = 0;
+
+    // ---- 0.9.11: the upscaler service ----
+    // The jitter of the views as drawn and the vectors' postProjection (the eye's jitter taken out of cbCamera; a focus
+    // view's unshifted remap after it), for either purpose, from the records of the calls in the frame before.
+    void up_vectors_jitter(SqvfrVectorsView& in, int e, bool focus);
+    void up_vectors_done(const SqvfrVectorsView& in, int e, bool focus);
+    void up_session_start();
+    void up_session_end();
+    void up_frame_begin(ID3D11DeviceContext* context);
+    void up_frame_state(ID3D11DeviceContext* context);        // 0.9.23: up_frame_begin's work, the focus scales from 1
+    void up_eye_start(int e);                                 // w2_eye_start: the eye's jitter, its focus's remap
+    void up_scene_end(ID3D11DeviceContext* context, int e);   // the vectors (UPSCALER), after the depth copy
+    void up_post_draw(ID3D11DeviceContext* context);          // draw_call_after in a post: the eye's resolve
+    void up_hw_resolve(ID3D11DeviceContext* context, int e);  // the post's first draw after a ResolveSubresource
+    void up_eye_evaluate(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT rtvFormat,
+                         const char* where);
+    // 0.9.12: the focus view's colour made and upscaled every frame at its eye's resolve, whatever W4 does after it:
+    // the game's resolve replayed by W4 over the focus view where W4 saw it this frame, else W2's own box resolve of the
+    // room; upscaled into upFocusOut_[e] (FP16, the focus view's size), which W4's replay and W3's transfer both read.
+    bool up_focus_wanted(int e) const;
+    void up_focus_frame(ID3D11DeviceContext* context, int e);
+    bool up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D* colour, ID3D11ShaderResourceView* src,
+                           DXGI_FORMAT format, const std::string& source, W4Img& out);
+    bool up_focus_ready(int e, uint64_t frame) const;
+    // The transfer's focus colour for eye e's snapshot of `frame`: the upscaled image, or the room's drawn-smaller
+    // colour stretched to the focus view's size (recorded on `d`); null: W2's snapshot as it is.
+    ID3D11ShaderResourceView* up_focus_picture(ID3D11DeviceContext* d, int e, uint32_t fw, uint32_t fh, uint64_t frame);
+    void up_stretch(ID3D11DeviceContext* d, ID3D11ShaderResourceView* src, W4Img& out);
+    bool up_tools();
+    bool up_grid(ID3D11DeviceContext* context, ID3D11Texture2D* colour, ID3D11ShaderResourceView* motion,
+                 ID3D11Texture2D*& staging, bool out);
+    void up_read(ID3D11DeviceContext* context);
+    void up_gate_lines();
+    void up_log(const std::string& line) const { fgen_log(line); }
+    std::string up_off_why() const;
+    UpscaleSettings upSettings_;
+    bool upWanted_ = false, upOffered_ = false, upVectors_ = false;
+    bool upLive_ = false, upStarted_ = false, upTried_ = false, upOffSaid_ = false, upProbeSaid_ = false;
+    std::string upOff_;
+    struct UpLocate {  // the locate thread's (under upMutex_)
+        uint64_t frame = UINT64_MAX;
+        bool on[2] = {};
+        float j[2][2] = {};
+        uint32_t w = 0, h = 0;
+        bool own[2] = {};  // 0.9.15, ac_jitter_always: jittered by the mod's own sequence (nothing evaluated)
+        uint32_t phase[2] = {};  // the service's jitter phase (the measure's flips by phase)
+    };
+    std::mutex upMutex_;
+    UpLocate upLocate_;
+    std::atomic<bool> upJitterLive_{false};  // the locate thread may jitter
+    struct UpView {
+        SqvfrUpscaleState st = {};
+        bool stOk = false;
+        bool jitterOn = false;
+        float j[2] = {};       // as drawn (pixels of the view's render size)
+        float handed[2] = {};  // as handed to the service (the selftest's window negates it)
+        uint32_t phase = 0;    // 0.9.15: the service's jitter phase as located
+        double clip[2] = {};   // the eye's clip shift as drawn (the eyes; a focus view: its eye's)
+        uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+        uint64_t frame = UINT64_MAX;     // the frame these were set for
+        uint64_t lastEval = UINT64_MAX;  // the last frame evaluated
+        uint64_t vectorsFrame = UINT64_MAX;
+        SqvfrVectorsOut out = {};
+        bool said = false;
+        std::string lastState;
+        uint64_t zero = 0;  // answers of 0 said
+    } upView_[4];
+    struct UpCall {  // a view and purpose's last call of the helper: its jitter's clip shift and unshifted remap
+        uint64_t frame = UINT64_MAX;
+        double clip[2] = {};
+        float remap0[4] = {1, 0, 1, 0};
+    } upCall_[2][4];
+    double upFocusScale_[2] = {1, 1};  // per tracker eye, this frame: its focus view drawn smaller (W2's viewport)
+    bool upEyeDone_[2] = {};
+    uint64_t upEyeFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    void* upHwTarget_[2] = {};
+    uint64_t upHwFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    DXGI_FORMAT upHwFormat_[2] = {};
+    uint64_t upDepthFrame_ = UINT64_MAX;  // the frame the mod's depth copy was made in (by eye: the last)
+    int upDepthEye_ = -1;
+    bool upInputsSaid_[4] = {};
+    std::string upInputsKey_[4];
+    // ---- 0.9.15: the variants (ac_upscale_* developer keys, the ac_upscale_ab cycle), the focus mask hole's repair, the
+    // foreign-pixel measure (mod_upscale_measure.h) ----
+    UpVariant upVar_, upVarLast_;  // this frame's, the frame before's
+    bool upVarReset_[4] = {};      // the variant's input changed: each view's next evaluation resets its history
+    std::atomic<bool> upVarJitterEyes_{true}, upVarOff_{false};
+    std::atomic<float> upVarJitterScale_{1.0f};  // (read at the locate)
+    UpMeasureDraw upMeasure_;
+    bool upMeasureFailSaid_ = false;
+    struct UmPending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int phase = 0, slot = 0;
+        uint32_t jitterPhase = 0;  // the jitter's phase of the frame before (the frame a flip is counted at)
+        int64_t qpc = 0;           // 0.9.16: when it was measured (the episodes' rate a minute)
+    };
+    int64_t upUmLastQpc_[2] = {};  // 0.9.16: the last measure read per view, and its phase
+    int upUmLastPhase_[2] = {-1, -1};
+    bool upBypass_ = false;  // 0.9.16, phase N: this frame the mod's upscale path isn't entered (as ac_upscale=0)
+    // 0.9.22: the scene seen and its sample count taken (the service starts at the session's first frame, before it)
+    bool upSceneOk_ = false;
+    bool up_on() const { return upStarted_ && upSceneOk_ && !upBypass_; }
+    // ---- 0.9.22: the player's features (mod_player.cpp) ----
+    void player_session_start();
+    void player_frame_begin(ID3D11DeviceContext* context);  // the scene check, the verdict, the surface gate
+    void player_notice(const PlayerNotice& n, bool upscaler);  // 0.9.24: one card for every refusal this session
+    bool player_show(const std::wstring& title, const std::wstring& lines, const char* why);  // the notice card
+    void player_surface();  // the surface gate line and its control (once a session)
+    void up_refuse(ID3D11DeviceContext* context, UpRefusal r, const std::string& why);
+    void fg_refuse(FgRefusal r, const std::string& why);
+    void player_cars_check();  // the cars' learning stopped once neither feature runs
+    UpRefusal upRefusal_ = UpRefusal::None;
+    FgRefusal fgRefusal_ = FgRefusal::None;
+    UpWatchdog upWd_;
+    bool upAllOff_ = false;         // every view off (the player's switch off live): the path not entered
+    PlayerNotice noticeUp_, noticeFg_;  // 0.9.23: each feature's refusal notice this session (0.9.24: one card for all)
+    std::string resetDid_;              // 0.9.24: [launcher] switches_reset_ac_did of the launch's settings
+    bool uncountedNoticed_ = false;     // 0.9.24: the "not counted" notice shown (once a process)
+    bool playerSceneSeen_ = false;  // the scene's sample count judged this session
+    bool playerVerdict_ = false;    // the verdict taken this session
+    bool surfaceSaid_ = false;
+    uint64_t fgenMadeFrames_ = 0;  // frames with an eye's frame generation vectors made
+    SurfaceGate surface_;
+    W4Img upMixed_;  // 0.9.16: the mixed-sample map over the depth copy (the measure's see-through tiles)
+    uint64_t upMixedFrame_ = UINT64_MAX;
+    bool upMixedSaid_ = false;
+    ID3D11Resource* upMarkRes_[2] = {};  // the marker's render target views of the eyes' colour (cached)
+    ID3D11RenderTargetView* upMarkRtv_[2] = {};
+    DXGI_FORMAT upMarkFmt_[2] = {};
+    bool upMarkSaid_ = false;
+    void up_marker_eye(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format);
+    UmMarker up_marker_now(int view) const;
+    uint32_t upPhaseLast_[2] = {};
+    std::vector<UmPending> upUmPending_;
+    UmTally upUm_[kUpAbPhases + 1][2];     // by phase (the last: the keys' variant), eye 0 and its focus view
+    ID3D11Texture2D* upMeasIn_ = nullptr;  // eye 0's input kept before its evaluation (the measure's)
+    ID3D11ShaderResourceView* upMeasInSrv_ = nullptr;
+    uint32_t upMeasInW_ = 0, upMeasInH_ = 0;
+    DXGI_FORMAT upMeasInFmt_ = DXGI_FORMAT_UNKNOWN;
+    ID3D11Resource* upSrvRes_[3] = {};  // shader views of the eyes' colour targets and the mod's eye copy (cached)
+    ID3D11ShaderResourceView* upSrv_[3] = {};
+    DXGI_FORMAT upSrvFmt_[3] = {};
+    ID3D11ShaderResourceView* upEyeColour_[2] = {};  // this frame's eye colour after its evaluation (the hole's fill)
+    uint64_t upEyeColourFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    W4Img upClamp_[3];    // the clamped colour handed: [0] the eyes', [1 + e] eye e's focus view's
+    W4Img upFocusIn_[2];  // the focus view's input with its mask hole filled
+    W4Img upHole_[2];     // the focus view's mask hole (R8, 1 inside), made at its eye's scene end
+    uint64_t upHoleFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    bool upRectsSaid_[4] = {};
+    bool upHoleSaid_[2] = {}, upHoleFailed_[2] = {};
+    uint64_t upHoleFills_ = 0, upClamps_ = 0, upSkipped_[4] = {}, upMeasured_[2] = {};
+    void up_variant_frame();
+    ID3D11ShaderResourceView* up_view_of(ID3D11Resource* r, DXGI_FORMAT f, int slot);
+    void up_measure_read(ID3D11DeviceContext* context, bool wait);
+    void up_measure_lines();
+    void up_measure_drop();
+    W4Img upFocusOut_[2];                                  // per tracker eye (0.9.12: the transfer reads it too)
+    // 0.9.13: the eye's scene as its post read it (upscaled in place) over the fit's rectangle, on W4's check frames: the
+    // check replays the post on it (the game's post ran on the upscaled image, not on the resolve W4's twin would make).
+    W4Img upEyeChk_[2];
+    // ---- 0.9.13: the look probe (mod_look.cpp) ----
+    LookSettings lookSettings_;
+    bool look_tools();
+    void look_session_start();
+    void look_session_end();  // (its summary and gate lines; may run off the render thread: no D3D11 call but releases)
+    void look_frame_begin(ID3D11DeviceContext* context);
+    void look_targets(BindKind kind, DXGI_FORMAT rtvFormat);
+    void look_draw(ID3D11DeviceContext* context);        // a draw about to go on (its reads; cbCamera for stillness)
+    void look_draw_after(ID3D11DeviceContext* context);  // ... gone on (a small target or the brightness pass written)
+    void look_scene_end(ID3D11DeviceContext* context, int e);
+    void look_eye_end(ID3D11DeviceContext* context, int e);
+    // One grid read queued: `kind` LookKind's; `rect` x, y, w, h of `res` (its view `srv`, multisampled or not).
+    bool look_grid(ID3D11DeviceContext* context, ID3D11Resource* res, DXGI_FORMAT viewFormat, const uint32_t (&rect)[4],
+                   uint32_t gw, uint32_t gh, int kind, int eye, const std::string& what);
+    void look_collect(ID3D11DeviceContext* context, bool all);
+    struct LookSlot {
+        ID3D11Texture2D* out = nullptr;
+        ID3D11UnorderedAccessView* uav = nullptr;
+        ID3D11Texture2D* staging = nullptr;
+        uint32_t gw = 0, gh = 0;
+    };
+    struct LookRead {
+        LookSlot slot;
+        int kind = 0, eye = -1;
+        uint64_t frame = 0, sceneFrame = 0;
+        uint32_t texW = 0, texH = 0, rect[4] = {}, eyeRect[4] = {};
+        std::string what;
+    };
+    struct LookSample {  // one eye's numbers at one sample frame, filled as its reads come back
+        uint64_t sceneFrame = 0;
+        int eye = -1;
+        bool final = false, scene = false, whole = false, wantWhole = false;
+        LookPicture all, top, bottom;
+        LookScene sc, wholeEye, wholeRest;
+        uint32_t finalW = 0, finalH = 0, sceneW = 0, sceneH = 0, eyeW = 0, eyeH = 0;
+        std::string exposure;  // the exposure measures' means (eye 0)
+    };
+    std::vector<LookSlot> lookFree_;
+    std::vector<LookRead> lookReads_;
+    std::vector<LookSample> lookSamples_;
+    ID3D11ComputeShader* lookCsFlat_ = nullptr;
+    ID3D11ComputeShader* lookCsMs_ = nullptr;
+    ID3D11Buffer* lookCb_ = nullptr;
+    ID3D11DeviceContext* lookDeferred_ = nullptr;
+    bool lookTried_ = false, lookToolsOk_ = false;
+    ID3D11Texture2D* lookCopy_ = nullptr;  // a final without a shader-resource bind, copied whole first
+    D3D11_TEXTURE2D_DESC lookCopyDesc_ = {};
+    void* lookFinal_[2] = {};
+    DXGI_FORMAT lookFinalFormat_[2] = {};
+    uint32_t lookFinalW_[2] = {}, lookFinalH_[2] = {};
+    bool lookSampleFrame_ = false, lookFlickerFrame_ = false;
+    uint64_t lookSceneFrame_ = 0;  // this frame's scene frame (counts_.sceneFrames + 1 at its start)
+    uint32_t lookSmallThisFrame_ = 0;
+    bool lookSmallPending_ = false, lookBrightPending_ = false;
+    // the flicker window: eye 0's final and scene means a frame (NaN: not back)
+    uint64_t lookWindowStart_ = 0;
+    std::vector<double> lookWinFinal_, lookWinScene_;
+    uint64_t lookWindows_ = 0, lookWindowsIncomplete_ = 0;
+    LookSpread lookWinFinalSd_, lookWinSceneSd_, lookWinFinalAlt_, lookWinSceneAlt_, lookWinFinalStep_,
+        lookWinSceneStep_;
+    // the session's spreads
+    LookSpread lookS_[2][16];
+    LookTally lookT_;
+    // stillness and the saves
+    ID3D11Buffer* lookCamCopy_[2] = {};  // two staging copies of cbCamera, frame by frame in turn
+    uint64_t lookCamFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    float lookCamPrev_[52] = {};
+    uint64_t lookCamPrevFrame_ = UINT64_MAX;
+    bool lookCamTaken_ = false;
+    uint64_t lookSaveAt_ = 0;   // the scene frame the next save is due at the first still moment from (0: none)
+    bool lookSaveNow_ = false;  // a still moment seen (or given up waiting): save at eye 0's end
+    bool lookSaveStill_ = false;
+    int lookSaves_ = 0;
+    uint64_t lookFocusSaveFrame_ = UINT64_MAX;  // the focus picture saved at the next frame's start
+    // the widened texture's readers (B.2): per frame, textures read from a widened one; the counters
+    std::unordered_map<void*, bool> lookWidenedCache_;
+    std::vector<void*> lookDerived_;
+    uint64_t lookDispatches_ = 0, lookDispatchesWidened_ = 0, lookSmallWidened_ = 0;
+    std::vector<std::string> lookReaders_;  // the first 8 distinct (fingerprint, target, source), with their counts
+    std::vector<uint64_t> lookReaderCounts_;
+    void look_reader(const std::string& key);
+    bool look_widened(void* resource);
+
+    uint64_t upEyeChkFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    bool w4CheckUpEye_[2] = {};
+    bool w4CheckResolve_ = false;
+    bool w4SideWhole_ = false;
+    uint64_t upFocusFrame_[2] = {UINT64_MAX, UINT64_MAX};  // the frame upFocusOut_[e] was made in
+    uint64_t upFocusStretched_ =
+        0;                          // transfer frames whose drawn-smaller focus view was only stretched (not evaluated)
+    std::string upFocusSource_[2];  // the last source said, per eye
+    bool w4TypedResolve_ = false;           // w4_replay makes the resolve's image in its typed (RTV) format
+    ID3D11Texture2D* upEyeCopy_ = nullptr;  // a typeless eye target's typed copy (evaluated in place, copied back)
+    uint32_t upEyeCopyW_ = 0, upEyeCopyH_ = 0;
+    DXGI_FORMAT upEyeCopyFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool upToolsTried_ = false, upToolsOk_ = false;
+    ID3D11PixelShader* upGridPs_ = nullptr;
+    ID3D11PixelShader* upStretchPs_ = nullptr;
+    ID3D11SamplerState* upSampler_ = nullptr;
+    ID3D11Buffer* upCb_ = nullptr;
+    ID3D11Texture2D* upGridTex_ = nullptr;
+    ID3D11RenderTargetView* upGridRtv_ = nullptr;
+    // The gates.
+    UpEvalTally upT_[4];
+    UpFocusModes upModes_;
+    UpSwitch upSw_[4];
+    UpSwitchTally upSwT_;
+    UpInputsGate upIn_;
+    UpSteadyTally upSteady_, upSteadyCtl_;
+    // 0.9.20: the focus views' motion against their vectors (mod_upscale_logic.h up_motion_sample): one point a frame
+    // per focus view, its eye's vector and its own copied into a staging texture, read back frames later.
+    void up_motion_take(ID3D11DeviceContext* context, int e);
+    void up_motion_read(ID3D11DeviceContext* context);
+    void up_motion_end();
+    struct UpMotionPrev {
+        uint64_t frame = UINT64_MAX;
+        float f[4] = {};
+    } upMotionPrev_[2];  // per tracker eye: the box of its last scene
+    struct UpMotionRead {
+        ID3D11Texture2D* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;  // 2 or 3
+        float now[4] = {}, before[4] = {};
+        float rw = 0, rh = 0;
+    };
+    std::vector<UpMotionRead> upMotionReads_;
+    std::vector<ID3D11Texture2D*> upMotionFree_;
+    UpMotionWindow upMotionWin_[2], upMotionAll_;  // per focus view's line; the session's, both views
+    bool upMotionSaid_ = false;
+    // 0.9.21: the watch (ac_upscale_watch; mod_upscale_watch.cpp, mod_upscale_watch_logic.h): eye 0's and its focus
+    // view's inputs a frame, copied into staging resources at the scene's end and the focus view's evaluation, read
+    // back frames later and judged in frame order.
+    struct UpWatchTake {
+        uint64_t frame = UINT64_MAX;
+        ID3D11Buffer* cam = nullptr;        // eye 0's cbCamera copy (320 bytes)
+        ID3D11Texture2D* vec = nullptr;     // 10 x 1 R16G16_FLOAT: the eye's vectors at the points, then the focus's
+        ID3D11Texture2D* depth = nullptr;   // 10 x 1 R32_FLOAT: the depth there (eye, then focus)
+        ID3D11Texture2D* colour = nullptr;  // (5 + 64) x 1: the focus colour at the points, then an 8 x 8 grid
+        DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN;
+        bool camTaken = false, pointsTaken = false, colourTaken = false;
+        UwSample s;
+    };
+    void up_watch_mark(const char* token, int e);
+    void up_watch_take(ID3D11DeviceContext* context, int e);  // at the scene's end, after the vectors
+    void up_watch_eye(int e, bool reset, bool ok, bool hw);
+    void up_watch_focus(ID3D11DeviceContext* context, int e, ID3D11Texture2D* colour, DXGI_FORMAT format, bool reset,
+                        bool ok);
+    void up_watch_frame();  // at the frame's start: the frame before's take queued
+    void up_watch_read(ID3D11DeviceContext* context, bool wait);
+    void up_watch_end(ID3D11DeviceContext* context);
+    void up_watch_drop(UpWatchTake& t);
+    UpWatchTake upWatchNow_;
+    std::vector<UpWatchTake> upWatchReads_;
+    std::vector<UpWatchTake> upWatchFree_;  // resources kept for reuse
+    UwWatch upWatch_;
+    bool upWatchSaid_ = false;
+    uint64_t upWatchQuiet_ = 0, upWatchLost_ = 0;
+    std::string upWatchOrder_;
+    uint64_t upWatchOrderFrame_ = UINT64_MAX;
+    uint64_t upWatchPrevCall_ = UINT64_MAX;  // eye 0's focus view's UPSCALER call before this frame's
+    // 0.9.21: the tone-map trial (ac_upscale_tonemap): each view's colour mapped into upTmIn_ (FP16, the render size),
+    // the service's output into upTmOut_ (FP16), mapped back into the view's own output. [0] eyes, [1 + e] eye e's
+    // focus view.
+    bool up_tm_forward(ID3D11DeviceContext* context, ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, W4Img& in);
+    bool up_tm_inverse(ID3D11DeviceContext* context, W4Img& out, ID3D11RenderTargetView* target, uint32_t w,
+                       uint32_t h);
+    void up_tm_read(ID3D11DeviceContext* context, bool wait);
+    W4Img upTmIn_[3], upTmOut_[3];
+    uint64_t upTmLevelFrame_ = UINT64_MAX;  // the frame the trial's level was last measured in
+    uint64_t upTmSame_ = 0, upTmOther_ = 0, upTmInverses_ = 0, upTmFailed_ = 0, upTmFrames_ = 0;
+    bool upTmFailSaid_ = false;
+    ID3D11Resource* upTmRes_[2] = {};  // render target views of the eyes' colour (cached)
+    ID3D11RenderTargetView* upTmRtv_[2] = {};
+    DXGI_FORMAT upTmFmt_[2] = {};
+    struct UpTmRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+    };
+    std::vector<UpTmRead> upTmReads_;
+    struct UpFollowRead {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        UpFollowSample s;
+    };
+    std::vector<UpFollowRead> upFollowReads_;
+    struct UpGridRead {
+        ID3D11Texture2D* in = nullptr;
+        ID3D11Texture2D* out = nullptr;
+        uint64_t frame = 0;
+        uint64_t sessionFrame = 0;  // 0.9.12: the session's frame it was taken in (the selftest window's trigger)
+        bool selftest = false;
+    };
+    std::vector<UpGridRead> upGridReads_;
+    UpSelftestWindow upSelftest_;  // 0.9.12: the steady control's window, started at the session's first still moment
+    std::vector<std::vector<float>> upGridPrev_;  // the frame before's grid (in, out, v) when its pair is pending
+    uint64_t upGridPrevFrame_ = UINT64_MAX;
+    bool upGridPrevSelftest_ = false;
+    uint64_t upGridPrevSession_ = 0;
+    // 0.9.12: whether any of the next `frames` scene frames falls in the cost's quiet window.
+    bool cost_window_within(uint64_t frames) const {
+        for (uint64_t k = 1; k <= frames; ++k)
+            if (costWindow_.contains(counts_.sceneFrames + k)) return true;
+        return false;
+    }
+    struct UpTiming {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* ts[2] = {};
+        uint64_t frame = 0;
+        bool busy = false;
+    };
+    std::vector<UpTiming> upTimings_;
+    UpTiming* upTiming_ = nullptr;
+    double upMs_ = 0;
+    uint64_t upMsFrames_ = 0;
+    uint64_t upSessionFrames_ = 0;
+    bool upMipSaid_ = false;
+
+    // ---- 0.9.11: the cars census (mod_cars.cpp, mod_cars_logic.h; with ac_fg_probe=1, log only) ----
+    void cars_session_start();
+    void cars_session_end();
+    void cars_frame_begin(ID3D11DeviceContext* context);
+    void cars_draw(ID3D11DeviceContext* context, const SqvfrDrawCall* call);  // draw_call_after, a scene draw
+    void cars_map(void* resource);                                            // the game's Map/Unmap of a buffer
+    void cars_read(ID3D11DeviceContext* context);
+    CarsCensus cars_;
+    bool carsFrame_ = false;              // this frame is a census frame
+    bool carsDoubled_ = false;            // the draw in flight was doubled into the focus view (W1)
+    int carsFrameNo_ = -1;                // which (kCarsAt's index), its pair's second frame +100
+    std::vector<CarsDraw> carsDraws_[2];  // this census frame's scene draws, eye 0 and eye 1
+    std::vector<CarsDraw> carsFirst_;     // the pair's first frame's eye 0 draws
+    int64_t carsQpc_[2] = {};             // the pair's frames' starts
+    uint64_t carsSceneFrame_ = 0;
+    void cars_lines(int frameNo, bool second);
+    std::unordered_map<const void*, uint32_t> carsMaps_;  // per buffer: Maps this frame (census frames only)
+    // 0.9.12: each census frame's copy (cbCamera at 0, every eye 0 scene draw's cbPerObject after it), read back
+    // without waiting; the pair classed once both came back (mod_cars_logic.h cars_pair).
+    struct CarsFrameCopy {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        uint32_t n = 0;       // draws copied
+        bool cam = false;     // cbCamera copied
+        bool capHit = false;  // more draws with a per-object buffer than kCarsWorldMax
+        bool done = false;    // read back (or given up)
+        bool ok = false;      // read back
+        std::vector<CarsWorld> worlds;
+        float camPos[3] = {};
+        float camUp[3] = {};  // 0.9.15: cbCamera's view row 1 (the live learning's world-up check)
+    } carsCopy_[2];
+    CarsPairIn carsPair_;  // the pair waiting for its copies
+    bool carsPairWaiting_ = false;
+    int carsPairNo_ = -1;                // its census number (0-3 fixed, 4 + the extra)
+    uint32_t carsPairsTaken_ = 0;        // pairs started this session
+    uint64_t carsExtraAt_ = UINT64_MAX;  // the extra pair's first scene frame
+    CarsMotionTally carsMotion_;
+    void cars_pair_lines(int no, const CarsPairIn& in, const CarsPairOut& o);
+    void cars_copy_drop();
+    // 0.9.13: the meshes' bounds (mod_cars_logic.h "the meshes' bounds"): the pair's second frame's distinct meshes (the
+    // game's buffers held only during that frame), the car-like ones copied at its end, read back without waiting.
+    struct CarsMesh {
+        uint64_t key = 0;
+        ID3D11Buffer* vb = nullptr;  // the game's (references held during the census frame only)
+        ID3D11Buffer* ib = nullptr;
+        ID3D11Buffer* vbCopy = nullptr;  // staging
+        ID3D11Buffer* ibCopy = nullptr;
+        uint32_t stride = 0, vbOffset = 0, ibOffset = 0, start = 0, count = 0, vbBytes = 0, ibBytes = 0;
+        uint32_t usage = 0, bind = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false, car = false, done = false;
+        uint8_t cls = 0;  // 0.9.14: its motion class (carsMotionMeshes_)
+        uint64_t indices = 0, frame = 0;
+        CarsBounds bounds;
+    };
+    std::vector<CarsMesh> carsMeshes_;
+    std::unordered_map<uint64_t, size_t> carsMeshAt_;
+    std::unordered_map<uint64_t, CarsBounds> carsMeshBounds_;
+    struct CarsMeshTally {
+        uint64_t distinct = 0, car = 0, own = 0, copied = 0, capSkipped = 0, byteSkipped = 0, refused = 0,
+                 notFloat3 = 0, bytes = 0, largest = 0, read = 0, notBack = 0;
+        double cpuMs = 0;
+        std::string usages, strides;
+    } carsMeshT_;
+    bool carsBoundsPair_ = false;  // a pair classed, waiting for its meshes' bounds
+    int carsBoundsNo_ = 0;
+    CarsPairIn carsBoundsIn_;
+    CarsPairOut carsBoundsOut_;
+    void cars_mesh_note(ID3D11DeviceContext* context, const CarsDraw& d, const SqvfrDrawCall* call);
+    void cars_mesh_copies(ID3D11DeviceContext* context, int no);
+    void cars_mesh_read(ID3D11DeviceContext* context);
+    void cars_mesh_drop(bool all);
+    void cars_bounds_lines();
+    // 0.9.14: a draw's constant buffers recorded (and, with a copy, cbCamera and its cbPerObject copied); the meshes'
+    // motion classes the bounds census chooses by (1 the player's car, 2 another moving object).
+    void cars_cbs(ID3D11DeviceContext* context, CarsDraw& d, CarsFrameCopy* copy);
+    void cars_motion_mesh(uint64_t key, CarsClass c);
+    std::unordered_map<uint64_t, uint8_t> carsMotionMeshes_;
+
+    // ---- 0.9.14: other cars' own motion (mod_cars_live.cpp, mod_cars_live_logic.h; ac_cars) ----
+  public:
+    void configure_cars(const CarsLiveSettings& s) { carsSettings_ = s; }
+    // The hooks take draw_call_after for it (the launch's settings).
+    bool cars_wanted() const { return carsSettings_.on && (fgenCaps_.load() || upWanted_); }
+    // draw_call_after (any draw): eye 0's scene draws looked up; a representative draw's world matrix copied.
+    void on_cars_draw(void* context, const SqvfrDrawCall* call);
+
+  private:
+    void cars_live_session_start();
+    void cars_live_session_end();
+    void cars_live_frame_begin(ID3D11DeviceContext* context);
+    void cars_live_scene_end();  // eye 0's scene is complete: this frame's volumes made
+    void cars_live_read(ID3D11DeviceContext* context);
+    void cars_live_learned(const CarsLearnOut& o, double analysisMs);
+    void cars_live_in(SqvfrVectorsView& in) const;  // the frame's volumes into a helper call (none: as before)
+    void cars_live_out(const SqvfrVectorsView& in, const SqvfrVectorsOut& out);  // the helper's counts tallied
+    void cars_live_summary();
+    void cars_gate_lines();
+    CarsLiveSettings carsSettings_;
+    bool carsLive_ = false;
+    CarsKnowledge carsK_;
+    CarsTrigger carsTrig_;
+    CarsTally carsT_;
+    ID3D11Buffer* carsMatrices_ = nullptr;  // the representative draws' world matrices, 64 bytes each (never read back)
+    uint32_t carsSlots_ = 0;                // used this frame
+    std::vector<CarsRec> carsRecs_;
+    std::vector<SqvfrVectorsVolume> carsVols_;
+    CarsVolStats carsVs_;
+    uint64_t carsPassFrame_ = UINT64_MAX, carsVolsFrame_ = UINT64_MAX;
+    uint32_t carsDrawNo_ = 0, carsUncovered_ = 0, carsUncoveredLast_ = 0;
+    double carsPassMs_ = 0;
+    std::unordered_map<uint64_t, bool> carsCandidate_;  // an unknown mesh: does its bound-buffer set mark it moving
+    int carsLearn_ = 0;  // 0 idle, 1 recording the pair's first frame, 2 its second, 3 waiting for the read-backs
+    CarsFrameCopy carsLCopy_[2];
+    std::vector<CarsDraw> carsLDraws_[2];
+    int64_t carsLQpc_[2] = {};
+    uint64_t carsLScene_[2] = {};
+    double carsLRecMs_ = 0;
+    std::string carsLWhy_;
+    int carsContiguousSaid_ = -2;
+    CarsWheelMode carsModeSaid_ = CarsWheelMode::Unknown;
+    bool carsCopyFailSaid_ = false;
+    // 0.9.15: the bounds reader (mod_cars_live_logic.h "the bounds reader's budget").
+    struct CarsBoundsCandRec {
+        CarsBoundsCand c;
+        ID3D11Buffer* vb = nullptr;  // the game's (referenced until the pass's end)
+        ID3D11Buffer* ib = nullptr;
+        uint32_t stride = 0, vbOffset = 0, ibOffset = 0, start = 0, count = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false;
+        uint32_t model = 0;
+    };
+    struct CarsBoundsJob {
+        uint64_t mesh = 0;
+        size_t vbCopy = 0;
+        ID3D11Buffer* ibCopy = nullptr;
+        uint32_t vbBytes = 0, ibBytes = 0, vbOffset = 0, stride = 0, start = 0, count = 0;
+        int32_t baseVertex = 0;
+        bool indexed = false, index32 = false;
+        double maxM = kCarsPartMaxM;
+    };
+    struct CarsBoundsBatch {
+        uint64_t frame = 0;
+        std::vector<ID3D11Buffer*> vbCopies;
+        std::vector<CarsBoundsJob> jobs;
+    };
+    std::vector<CarsBoundsCandRec> carsBCands_;
+    std::vector<CarsBoundsBatch> carsBBatches_;
+    uint32_t carsNoVol_ = 0, carsBodies_ = 0;  // this frame's body draws of models without / with a volume
+    uint32_t carsModeSkips_ = 0;  // 0.9.16: this frame's wheel draws not copied (the wheel mode not measured yet)
+    void cars_bounds_scene_end(ID3D11DeviceContext* context);
+    void cars_bounds_read(ID3D11DeviceContext* context);
+    void cars_bounds_drop();
+    void cars_models_said();  // a line per model whose volumes changed source
+
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h, mod_fence_draw.h) ----
+    void fence_session_start();
+    void fence_session_end();
+    void fence_frame_begin(ID3D11DeviceContext* context);
+    void fence_draw_before(ID3D11DeviceContext* context);    // an eye's scene draw: the census, the guard (phase i)
+    void fence_draw_after_w1(ID3D11DeviceContext* context);  // right before the draw: the census's path, the guard
+    void fence_draw_after(ID3D11DeviceContext* context);
+    void fence_scene_end(ID3D11DeviceContext* context, int e);   // the eye's and its focus view's scene measured
+    void fence_resolve_seen(int e, void* dst, uint32_t format);  // the game's ResolveSubresource of the scene colour
+    void fence_post_start(ID3D11DeviceContext* context, int e);  // the marker after a ResolveSubresource
+    void fence_post_draw_after(ID3D11DeviceContext* context);    // the marker after a resolve draw
+    void fence_focus_marker(ID3D11DeviceContext* d, int v, int e, uint32_t fw, uint32_t fh);  // in W2's atlas list
+    void fence_focus_final(ID3D11DeviceContext* context, int v, uint64_t frame);  // eye 0's focus picture measured
+    void fence_read(ID3D11DeviceContext* context, bool wait);
+    void fence_phase_apply(int phase);
+    void fence_lines(int phase, bool final);
+    void fence_census_line(bool final);
+    void fence_event_line(int view, uint64_t frame, const FenceStep& s, uint32_t tw);
+    void fence_capture_take(ID3D11DeviceContext* context, uint64_t frame, const FenceStep& s, uint32_t tw);
+    void fence_capture_read(ID3D11DeviceContext* context, bool wait);
+    UmMarker fence_marker_now(int view) const;
+    bool fence_marker_into(ID3D11DeviceContext* context, int e, ID3D11Resource* target, DXGI_FORMAT format);
+    ID3D11ShaderResourceView* fence_scene_view();
+    FenceSettings fenceSettings_;
+    bool fenceOn_ = false;            // the measure runs this session (ac_qvfr_ab, not set aside)
+    bool fenceCycle_ = false;         // ... and the phases switch (a QVFR session)
+    FenceVariant fenceVar_;           // this frame's switches (all off outside the cycle)
+    int fencePhase_ = -1;             // this frame's phase (kFenceStock in the off test)
+    uint64_t fenceFrames_ = 0;        // the session's frames the cycle counted
+    bool fenceA2c_ = false;           // the draw about to go on is an eye scene draw with alpha-to-coverage
+    bool fenceGuardRestore_ = false;  // phase i changed this draw's sample mask: put back after it
+    ID3D11BlendState* fenceGuardBlend_ = nullptr;
+    float fenceGuardFactor_[4] = {};
+    UINT fenceGuardMask_ = 0xffffffffu;
+    bool fenceSavedFollow_ = true, fenceSavedW4_ = true;  // phases b, g: the values put back
+    FenceDraw fenceDraw_;
+    struct FencePending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int view = 0;  // 0 the eye, 1 its focus view's scene, 2 its focus picture
+        int phase = 0;
+        uint32_t tw = 0, th = 0;
+        int64_t qpc = 0;
+    };
+    std::vector<FencePending> fencePending_;
+    uint64_t fenceDropped_ = 0, fenceWaited_ = 0;
+    FenceTracker fenceTrack_[3];
+    FenceTally fenceTally_[kFencePhases + 1][3];
+    int64_t fenceLastQpc_[3] = {};
+    int fenceLastPhase_[3] = {-1, -1, -1};
+    std::vector<FenceTile> fenceFocusMixed_;  // the focus view's scene tiles' mixed shares (its picture's)
+    uint64_t fenceFocusMixedFrame_ = UINT64_MAX;
+    // A frame's record for the event lines (indexed by frame % kFenceRec).
+    static constexpr int kFenceRec = 64;
+    struct FenceRec {
+        uint64_t frame = UINT64_MAX;
+        double intervalMs = 0, boxDeg = 0;
+        int phase = -1;
+        uint32_t a2c = 0;        // eye 0's alpha-to-coverage scene draws
+        uint32_t masks[4] = {};  // sample masks seen on them (the first 4 distinct)
+        uint32_t nMasks = 0;
+        const void* blends[4] = {};  // blend state objects seen on them
+        uint32_t nBlends = 0;
+        std::string work;      // the mod's periodic work that frame
+        uint32_t resolve = 0;  // eye 0's scene resolved by: 1 ResolveSubresource, 2 a draw (both: 3)
+    };
+    FenceRec fenceRec_[kFenceRec];
+    int64_t fenceFrameQpc_ = 0;
+    float fenceBoxLast_[2] = {};
+    bool fenceBoxKnown_ = false;
+    uint32_t fenceEventsSaid_ = 0;
+    uint64_t fenceSizeMark_ = 0;
+    // The census: per alpha-to-coverage pixel shader of eye 0's scene (the first kFenceCensusMax).
+    static constexpr size_t kFenceCensusMax = 24;
+    struct FenceCensus {
+        const void* ps = nullptr;
+        uint64_t hash = 0;
+        bool identified = false;
+        uint32_t facts = 0;
+        bool posTwin = false, scaleTwin = false, msDims = false, seen = false;
+        uint64_t vsHash = 0;
+        bool vsIdentified = false, vsNvTwin = false, vsInstTwin = false;
+        uint64_t draws = 0, doubled = 0, redrawn = 0, alone = 0;
+        uint32_t masks = 0;  // OR of the sample masks seen
+        std::string asmText;
+    };
+    std::vector<FenceCensus> fenceCensus_;
+    int fenceCensusAt_ = -1;  // this draw's census entry
+    // The scene colour's view, the resolve targets the marker goes into, their views.
+    ID3D11ShaderResourceView* fenceSceneSrv_ = nullptr;
+    const void* fenceSceneSrvOf_ = nullptr;
+    void* fenceResolve_[2] = {};
+    DXGI_FORMAT fenceResolveFmt_[2] = {};
+    uint64_t fenceResolveFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    uint64_t fenceMarked_[2] = {UINT64_MAX, UINT64_MAX};
+    ID3D11RenderTargetView* fenceMarkRtv_[2] = {};
+    const void* fenceMarkRes_[2] = {};
+    DXGI_FORMAT fenceMarkFmt_[2] = {};
+    bool fenceMarkSaid_ = false, fenceFocusMarkSaid_ = false, fenceMeasureSaid_ = false;
+    int32_t fenceFocusMarkRect_[2][4] = {};  // the marker in each focus picture (w 0: none), left out of its measure
+    uint64_t fenceFocusUnmatched_ = 0;       // focus pictures measured without their scene's mixed shares
+    uint64_t fenceResolves_[4] = {};         // eye 0's frames by how its scene was resolved (none, RS, a draw, both)
+    uint64_t fenceOffThread_ = 0;            // focus pictures composed off the render thread (not measured)
+    // ac_fence_capture: a ring of eye 0's tone-mapped pixels and mixed flags, crops of the first large events.
+    static constexpr int kFenceRing = 6, kFenceCaptures = 3, kFenceCropMax = 512;
+    struct FenceRingSlot {
+        ID3D11Texture2D* colour = nullptr;
+        ID3D11Texture2D* mixed = nullptr;
+        ID3D11UnorderedAccessView* colourUav = nullptr;
+        ID3D11UnorderedAccessView* mixedUav = nullptr;
+        uint64_t frame = UINT64_MAX;
+        uint32_t w = 0, h = 0;
+    };
+    FenceRingSlot fenceRing_[kFenceRing];
+    struct FenceCaptureRead {
+        ID3D11Texture2D* colour = nullptr;
+        ID3D11Texture2D* mixed = nullptr;
+        uint64_t frame = 0, eventFrame = 0;
+        int32_t rect[4] = {};
+        int index = 0;
+    };
+    std::vector<FenceCaptureRead> fenceCaptureReads_;
+    int fenceCaptures_ = 0;
+    std::wstring fenceCaptureDir_;
+
+    // ---- 0.9.18: the resolve watch, its diff measure and capture, its trial (mod_gate.cpp, mod_resolve_draw.h) ----
+    static constexpr int kResolveRec = 8;
+    struct ResolveFrame {
+        uint64_t frame = UINT64_MAX;
+        double intervalMs = 0;
+        int64_t qpc = 0;
+        int phase = -1;
+        uint32_t work = 0;
+        ResolveEyeRec eye[2];
+    };
+    struct ResolveSeed {  // phase j: the eye's ResolveSubresource done by the game's resolve draw this frame
+        uint64_t frame = UINT64_MAX;
+        void* dst = nullptr;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, texFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    struct ResolveLuma {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        uint64_t frame = UINT64_MAX;
+        uint32_t w = 0, h = 0;
+    };
+    struct ResolvePending {
+        ID3D11Buffer* staging = nullptr;
+        uint64_t frame = 0;
+        int eye = 0;
+        uint32_t n = 0, total = 0;
+    };
+    struct ResolveMeasured {
+        uint64_t frame = 0;
+        ResolveDiff d;
+    };
+    struct ResolveWaiting {
+        uint64_t frame = 0;
+        int eye = 0;
+        uint32_t by = 0;
+    };
+    struct ResolveCapture {
+        int index = 0, eye = -1;
+        uint64_t frame = UINT64_MAX, tilesFrame = 0;
+        ID3D11Texture2D* before = nullptr;  // the eye's copy of the frame before
+        ID3D11Texture2D* now = nullptr;     // ... of the frame
+        ID3D11Buffer* tiles = nullptr;      // the tile differences, read back for the crops
+        uint32_t tw = 0, th = 0, w = 0, h = 0;
+        bool beforeSaved = false, nowSaved = false, afterDone = false, afterSaved = false, tilesBack = false;
+        bool cropBefore = false, cropNow = false;  // the crops queued
+        std::vector<uint32_t> tileSums;
+        std::string tag;
+    };
+    void resolve_session_start();
+    void resolve_session_end();
+    void resolve_frame_begin(ID3D11DeviceContext* context);
+    ResolveEyeRec* resolve_eye(int e);  // this frame's record of eye `e` (null: off, or no eye)
+    void resolve_bind(BindKind kind);
+    void resolve_post_start(int e);
+    void resolve_draw(ID3D11DeviceContext* context);        // a draw about to go on: scene draws, the window's draws
+    void resolve_draw_after(ID3D11DeviceContext* context);  // the resolve draw found and recorded; phase k
+    void resolve_rs(void* dst, void* src);                  // the watch's note of the game's ResolveSubresource
+    void resolve_call(ResolveCallKind kind, void* resource, uint32_t type);
+    void resolve_describe(void* resource, ResolveCall& c) const;
+    bool resolve_w4_seed(int e);  // in w4_chain_reset: phase j's resolve as W4's resolve pass
+    void resolve_eye_end(ID3D11DeviceContext* context, int e);
+    uint32_t resolve_work(int e) const;
+    std::string resolve_w4_text(int e) const;
+    void resolve_watch_line(int e, const ResolveEyeRec& r, const ResolveFrame& f, int64_t qpc);
+    void resolve_measure(ID3D11DeviceContext* context, int e, bool watched);
+    void resolve_capture_step(ID3D11DeviceContext* context, int e, bool watched, void* fin,
+                              const D3D11_TEXTURE2D_DESC& fd, const ResolveLuma& before);
+    void resolve_capture_crops(ID3D11DeviceContext* context, const std::vector<uint32_t>& tiles);
+    void resolve_cap_drop();
+    uint64_t resolve_cap_bytes() const;
+    void resolve_read(ID3D11DeviceContext* context, bool wait);
+    void resolve_diff_lines(bool final);
+
+    // ---- 0.9.19: the resolve fix (mod_resolve_fix.cpp; ac_resolve_fix, ini only, default 1) ----
+    void resolve_fix_session_start();
+    void resolve_fix_session_end();
+    void resolve_fix_frame_begin();
+    bool resolve_fix_now() const;  // this frame's: the setting, phase j forcing it on, phases k and l off
+    // After the eye's resolve draw (found by resolve_draw_after): recorded for the fix and phase j.
+    void resolve_fix_record(ID3D11DeviceContext* context, int e);
+    // The game's ResolveSubresource of eye `e`'s scene that W0 would replace by its plain average (w x h its part):
+    // true when it was resolved the game's way instead.
+    bool resolve_fix_rs(ID3D11DeviceContext* context, int e, void* dst, void* src, uint32_t format, uint32_t w,
+                        uint32_t h);
+    void resolve_fix_eye_end(int e);          // the eye's counts (the focus picture followed or not)
+    bool resolve_fix_pass(int e, W4Pass& p);  // the upscaler's focus input: the recording as W4's resolve pass
+    void resolve_fix_why_line(int e, ResolveFixWhy why, const ResolveFixCall& call);
+    bool resolveRecord_ = false;    // the game's resolve draw recorded this session (the fix or phase j)
+    bool resolveFixLines_ = false;  // a session where W0 replaces the eye's ResolveSubresource: the fix's lines
+    ResolveFix resolveFix_;
+    ResolveFixCounts resolveFixC_;
+    uint64_t resolveDrawFrame_[2] = {UINT64_MAX, UINT64_MAX};   // the eye's resolve draw found this frame
+    uint64_t resolveFixFrame_[2] = {UINT64_MAX, UINT64_MAX};    // the eye resolved the game's way this frame
+    uint64_t resolveFixRsFrame_[2] = {UINT64_MAX, UINT64_MAX};  // a ResolveSubresource of the eye's scene this frame
+    uint64_t resolveFixPost_[2] = {UINT64_MAX, UINT64_MAX};     // the eye's post started this frame
+    bool resolveFixSaid_[static_cast<int>(ResolveFixWhy::Count)] = {};
+    bool resolveFixNoneSaid_ = false, resolveFixFocusSaid_ = false;
+    uint32_t resolveFixRecordLines_ = 0;
+    ResolveFixKey resolveFixKey_;  // what the last recording was made for (a change said)
+    ResolveSettings resolveSettings_;
+    bool resolveOn_ = false;                              // the record runs this session (the watch or a trial phase)
+    bool resolveTrialJ_ = false, resolveTrialK_ = false, resolveTrialL_ = false;  // the cycle names phase j / k / l
+    ResolveDraw resolveDraw_;
+    ResolveFrame resolveRec_[kResolveRec];
+    ResolveSession resolveSession_;
+    uint64_t resolveLast_[2] = {UINT64_MAX, UINT64_MAX};
+    int64_t resolveLastQpc_[2] = {};
+    bool resolvePostStarted_[2] = {};
+    void* resolveFinal_[2] = {};       // each eye's final (compared and described only)
+    uint64_t resolveGameVs_ = 0;       // the recorded resolve draw's vertex shader (W4's pass record)
+    ResolveSeed resolveSeed_[2];
+    ResolveTrialCounts resolveTrial_[3];  // [0] phase j, [1] phase k, [2] phase l
+    ResolveLuma resolveLuma_[2][3];
+    ID3D11ShaderResourceView* resolveFinalSrv_[2] = {};
+    const void* resolveFinalSrvOf_[2] = {};
+    ID3D11Texture2D* resolveFinalCopy_[2] = {};
+    std::vector<ResolvePending> resolvePending_;
+    std::vector<ResolveMeasured> resolveDiffs_[2];
+    std::vector<ResolveWaiting> resolveWaiting_;
+    size_t resolveMeasured_ = 0, resolveApart_ = 0, resolveControlJudged_ = 0, resolveControlApart_ = 0;
+    ResolveCapture resolveCap_;
+    ID3D11Texture2D* resolvePrev_[2] = {};  // the capture's copy of each eye's final, the frame before's
+    uint64_t resolvePrevFrame_[2] = {UINT64_MAX, UINT64_MAX};
+    int resolveCaptures_ = 0;
+    bool resolveCapStopped_ = false, resolveLumaSaid_ = false;
+    std::string resolveCapStamp_;
+    int64_t resolveFrameQpc_ = 0, resolveSessionQpc_ = 0;
+    int resolvePhase_ = -1;
+    uint64_t resolvePhaseSwitch_ = UINT64_MAX, resolveCapWork_ = UINT64_MAX, resolveSizeMark_ = 0;
 };
 
 }  // namespace acmod

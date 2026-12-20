@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -125,6 +126,19 @@ cbuffer Yebis : register(b0) {
     float4 tonemap;  // x: max mapping, y: the curve's second term, z: gamma
     float4 misc;     // z: the dither's scale, w: its offset
 };
+// Another setup's extra per-pixel effect (Custom Shaders Patch's extra effects, a weather mod's post): a saturation
+// lift, reading its input at its pixel (SV_Position then TEXCOORD0, as Custom Shaders Patch's passes).
+float4 PsEffect(float4 p : SV_Position, float4 uv : TEXCOORD0) : SV_Target {
+    float4 c = tA.Load(int3(p.xy, 0));
+    float l = dot(c.rgb, float3(0.3, 0.59, 0.11));
+    return float4(max(lerp(l.xxx, c.rgb, 1.2), 0) * 0.95, c.a);
+}
+// ... or a vignette by its own UV (a screen-position effect: W4's replay can't place it, its check must refuse it).
+float4 PsVig(float4 uv : TEXCOORD0) : SV_Target {
+    float4 c = tA.SampleLevel(s0, uv.xy, 0);
+    float2 d = uv.xy - 0.5;
+    return float4(c.rgb * saturate(1 - 1.5 * dot(d, d)), c.a);
+}
 float4 PsInput(float4 uv : TEXCOORD0) : SV_Target {
     float a = tA.SampleLevel(s0, uv.xy, 0).a;
     return float4(tB.SampleLevel(s1, uv.xy, 0).rgb * modulate.rgb, a);
@@ -230,6 +244,7 @@ struct Gpu {
     ID3D11DeviceContext* c = nullptr;
     ComPtr<ID3D11VertexShader> planeVs, fullVs, uvFirstVs, vb5Vs, vb4Vs;
     ComPtr<ID3D11PixelShader> planePs, screenPs, resolvePs, brightPs, inputPs, downPs, blurPs, tonePs, finalPs;
+    ComPtr<ID3D11PixelShader> effectPs, vigPs;  // issue 126: another setup's extra effect
     ComPtr<ID3D11InputLayout> layout5, layout4;
     ComPtr<ID3D11Buffer> camera, obj, cbData[2], yebis, blur[2], args;
     ComPtr<ID3D11SamplerState> linClamp, pointClamp, pointWrap;
@@ -241,8 +256,10 @@ struct Gpu {
                    v5 = compile("VsVb5", "vs_5_0"), v4 = compile("VsVb4", "vs_5_0"), pp = compile("PsPlane", "ps_5_0"),
                    sp = compile("PsScreen", "ps_5_0"), rp = compile("PsResolveW", "ps_5_0"),
                    bp = compile("PsBright", "ps_5_0"), ip = compile("PsInput", "ps_5_0"), dp = compile("PsGlareDown", "ps_5_0"),
-                   blp = compile("PsBlur", "ps_5_0"), tp = compile("PsTone", "ps_5_0"), fp = compile("PsFinal", "ps_5_0");
-        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp})
+                   blp = compile("PsBlur", "ps_5_0"), tp = compile("PsTone", "ps_5_0"),
+                   fp = compile("PsFinal", "ps_5_0"), ep = compile("PsEffect", "ps_5_0"),
+                   vg = compile("PsVig", "ps_5_0");
+        for (const auto* b : {&pv, &fv, &uvv, &v5, &v4, &pp, &sp, &rp, &bp, &ip, &dp, &blp, &tp, &fp, &ep, &vg})
             if (b->empty())
                 return false;
         names[0] = shader_name(rp);
@@ -263,7 +280,9 @@ struct Gpu {
                   SUCCEEDED(d->CreatePixelShader(dp.data(), dp.size(), nullptr, &downPs)) &&
                   SUCCEEDED(d->CreatePixelShader(blp.data(), blp.size(), nullptr, &blurPs)) &&
                   SUCCEEDED(d->CreatePixelShader(tp.data(), tp.size(), nullptr, &tonePs)) &&
-                  SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs));
+                  SUCCEEDED(d->CreatePixelShader(fp.data(), fp.size(), nullptr, &finalPs)) &&
+                  SUCCEEDED(d->CreatePixelShader(ep.data(), ep.size(), nullptr, &effectPs)) &&
+                  SUCCEEDED(d->CreatePixelShader(vg.data(), vg.size(), nullptr, &vigPs));
         const D3D11_INPUT_ELEMENT_DESC e5[6] = {{"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
                                                 {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -384,14 +403,19 @@ struct Game {
     UINT W = 0, H = 0;
     int viewOf[2] = {1, 0};
     bool swapImages = true;
-    ComPtr<ID3D11Texture2D> scene, depth, res, bri, yin, glare[2], tone, finalTex[2], swap[2][3];
-    ComPtr<ID3D11RenderTargetView> sceneRtv, resRtv, briRtv, yinRtv, glareRtv[2], toneRtv, finalRtv[2];
+    ComPtr<ID3D11Texture2D> scene, depth, res, bri, yin, glare[2], tone, finalTex[2], swap[2][3], ext;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, resRtv, briRtv, yinRtv, glareRtv[2], toneRtv, finalRtv[2], extRtv;
     ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11ShaderResourceView> sceneSrv, resSrv, briSrv, yinSrv, glareSrv[2], toneSrv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv, resSrv, briSrv, yinSrv, glareSrv[2], toneSrv, extSrv;
     ComPtr<ID3D11Buffer> vb5, vb4, ib;
     int frames = 0;
     bool hwResolve = false;  // 0.8.0: the resolve by ResolveSubresource (no resolve pass)
     bool indirect = false;   // W5: a scene plane by DrawInstancedIndirect
+    // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 3 PsVig after it; 4 PsEffect
+    // after it as a side pass (its output read by nothing); 0 none
+    int effectAt = 0;
+    bool a2c = false;  // 0.9.17: the scene's planes drawn with alpha-to-coverage (a fence's state)
+    ComPtr<ID3D11BlendState> a2cBlend;
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -404,7 +428,8 @@ struct Game {
                   g->texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, glare[1]) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1, rs, tone) &&
                   g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[0]) &&
-                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]);
+                  g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1, rs, finalTex[1]) &&
+                  g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, ext);
         for (int v = 0; v < 2 && swapImages; ++v)
             for (int i = 0; i < 3; ++i)
                 ok = ok && g->texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, rs, swap[v][i]);
@@ -438,7 +463,9 @@ struct Game {
              SUCCEEDED(d->CreateRenderTargetView(tone.Get(), &tr, &toneRtv)) &&
              SUCCEEDED(d->CreateShaderResourceView(tone.Get(), &ts, &toneSrv)) &&
              SUCCEEDED(d->CreateRenderTargetView(finalTex[0].Get(), nullptr, &finalRtv[0])) &&
-             SUCCEEDED(d->CreateRenderTargetView(finalTex[1].Get(), nullptr, &finalRtv[1]));
+             SUCCEEDED(d->CreateRenderTargetView(finalTex[1].Get(), nullptr, &finalRtv[1])) &&
+             SUCCEEDED(d->CreateRenderTargetView(ext.Get(), nullptr, &extRtv)) &&
+             SUCCEEDED(d->CreateShaderResourceView(ext.Get(), nullptr, &extSrv));
         // YEBIS's full-screen triangle: positions (-1,-1), (-1,3), (3,-1), UV (0,1), (0,-1), (2,1); TEXCOORD0 and 1 the
         // eye UV, 2 the vignette's coordinates, 3 the 1x1's, 4 the eye pixel / 4 (the 4x4 dither, wrapped).
         const float pos[3][2] = {{-1, -1}, {-1, 3}, {3, -1}}, uv[3][2] = {{0, 1}, {0, -1}, {2, 1}};
@@ -479,7 +506,17 @@ struct Game {
         viewport(W, H);
         c->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         c->ClearRenderTargetView(sceneRtv.Get(), black);
+        if (a2c) {
+            if (!a2cBlend) {
+                D3D11_BLEND_DESC bd = {};
+                bd.AlphaToCoverageEnable = TRUE;
+                bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                g->d->CreateBlendState(&bd, &a2cBlend);
+            }
+            c->OMSetBlendState(a2cBlend.Get(), nullptr, 0xffffffffu);
+        }
         g->planes(cam, indirect);
+        if (a2c) c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
         // The resolve (its weight in cbData at b10, a dynamic buffer the game maps for each draw), or ResolveSubresource.
         const float k[4] = {0.065f, 0, 0, 0}, bright[4] = {1.6f, 0, 0, 0};
         g->put(g->cbData[0].Get(), k, sizeof(k));
@@ -507,6 +544,8 @@ struct Game {
         c->PSSetSamplers(0, 4, samplers);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
+        if (effectAt == 2)
+            effect(briSrv.Get());
         // YEBIS's constants (one buffer, mapped again for each of its draws).
         const float yeb[36] = {1, 1, 1, 1,                                      // modulate
                                0.768f, 0.0286f, 0.0029f, 0, 0.0085f, 0.789f, 0.0029f, 0, 0.0085f, 0.0286f, 0.763f, 0,
@@ -519,15 +558,21 @@ struct Game {
         target(yinRtv.Get(), W, H);
         c->VSSetShader(g->uvFirstVs.Get(), nullptr, 0);
         c->PSSetShader(g->inputPs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* in2[2] = {resSrv.Get(), briSrv.Get()};
+        ID3D11ShaderResourceView* in2[2] = {resSrv.Get(), effectAt == 2 ? extSrv.Get() : briSrv.Get()};
         c->PSSetShaderResources(0, 2, in2);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
+        ID3D11ShaderResourceView* yinOut = yinSrv.Get();
+        if (effectAt == 1 || effectAt == 3 || effectAt == 4) {
+            effect(yinSrv.Get(), effectAt == 3);
+            if (effectAt != 4)
+                yinOut = extSrv.Get();
+        }
         // The glare: a bright pass at half size, a blur across and down (its own buffer at b2).
         c->VSSetShader(g->fullVs.Get(), nullptr, 0);
         target(glareRtv[0].Get(), W / 2, H / 2);
         c->PSSetShader(g->downPs.Get(), nullptr, 0);
-        c->PSSetShaderResources(0, 1, yinSrv.GetAddressOf());
+        c->PSSetShaderResources(0, 1, &yinOut);
         c->Draw(3, 0);
         c->PSSetShaderResources(0, 4, none);
         for (int pass = 0; pass < 2; ++pass) {
@@ -550,7 +595,7 @@ struct Game {
         c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);
         c->VSSetShader(g->vb5Vs.Get(), nullptr, 0);
         c->PSSetShader(g->tonePs.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* in4[4] = {yinSrv.Get(), glareSrv[0].Get(), g->exposureSrv.Get(), g->ditherSrv.Get()};
+        ID3D11ShaderResourceView* in4[4] = {yinOut, glareSrv[0].Get(), g->exposureSrv.Get(), g->ditherSrv.Get()};
         c->PSSetShaderResources(0, 4, in4);
         c->DrawIndexed(3, 0, 0);
         c->PSSetShaderResources(0, 4, none);
@@ -569,6 +614,17 @@ struct Game {
         c->IASetInputLayout(nullptr);
         ID3D11Buffer* noVb = nullptr;
         c->IASetVertexBuffers(0, 1, &noVb, &stride5, &offset);
+    }
+    // The effect from `in` into ext (a full-screen pass of the eye's size, SV_Position then TEXCOORD0).
+    void effect(ID3D11ShaderResourceView* in, bool vignette = false) {
+        ID3D11DeviceContext* c = g->c;
+        ID3D11ShaderResourceView* none[4] = {};
+        target(extRtv.Get(), W, H);
+        c->VSSetShader(vignette ? g->uvFirstVs.Get() : g->fullVs.Get(), nullptr, 0);
+        c->PSSetShader(vignette ? g->vigPs.Get() : g->effectPs.Get(), nullptr, 0);
+        c->PSSetShaderResources(0, 1, &in);
+        c->Draw(3, 0);
+        c->PSSetShaderResources(0, 4, none);
     }
     int image() const { return frames % 3; }
     void frame() {
@@ -895,6 +951,48 @@ int SIM_QVFR_TEST_MAIN() {
         const size_t at = log.find(s);
         return at == std::string::npos ? std::string("(none)") : log.substr(at, log.find('\n', at) - at);
     };
+    // 0.9.14: the first pass check of a session (one eye's): each pass's name and mean, in the chain's order; the first
+    // one over 0.5 8-bit steps ("none": every pass the game's).
+    struct PassCheck {
+        std::string names, first = "none";
+        int count = 0;
+    };
+    const auto pass_checks = [&](const std::string& log) {
+        PassCheck pc;
+        const size_t q = log.find("W4 pass checks queued (session");
+        const size_t frameAt = q == std::string::npos ? q : log.find(", frame ", q);
+        const size_t eyeAt = q == std::string::npos ? q : log.find(", eye ", q);
+        if (frameAt == std::string::npos || eyeAt == std::string::npos) return pc;
+        // (that check's lines: its frame, its eye; read back in any order, put in the chain's)
+        const std::string frame = log.substr(frameAt, log.find(',', frameAt + 1) - frameAt + 1);
+        const std::string eye = ", the game's eye " + log.substr(eyeAt + 6, 1);
+        std::string role[9];
+        double mean[9] = {};
+        bool seen[9] = {};
+        for (size_t at = log.find("W4 pass check (session", q); at != std::string::npos;
+             at = log.find("W4 pass check (session", at + 1)) {
+            const std::string l = log.substr(at, log.find('\n', at) - at);
+            const size_t n0 = l.find("): "), n1 = l.find(" (pixel shader"), m0 = l.find(": mean "),
+                         p0 = l.find("; pass ");
+            if (l.find(eye) == std::string::npos || l.find(frame) == std::string::npos || n0 == std::string::npos ||
+                n1 == std::string::npos || m0 == std::string::npos || p0 == std::string::npos)
+                continue;
+            const int index = std::atoi(l.c_str() + p0 + 7);
+            if (index < 1 || index > 9) continue;
+            role[index - 1] = l.substr(n0 + 3, l.rfind(' ', n1 - 1) - (n0 + 3));  // ("extra 1": two words)
+            mean[index - 1] = std::atof(l.c_str() + m0 + 7);
+            seen[index - 1] = true;
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (!seen[i]) continue;
+            char num[32];
+            std::snprintf(num, sizeof(num), "=%.2f", mean[i]);
+            pc.names += (pc.names.empty() ? "" : " ") + role[i] + num;
+            if (pc.first == "none" && mean[i] > 0.5) pc.first = role[i];
+            ++pc.count;
+        }
+        return pc;
+    };
 
     // 4. (0.8.0) No shader named: the real game's hashes (none of them WARP's): every pass by its structure; W3's transfer
     // until the first replay check (scene frame 75) proves the chain, then the replay.
@@ -1028,6 +1126,366 @@ int SIM_QVFR_TEST_MAIN() {
               has(log8, "[at the session's end]"),
           "a clean ini: the health line (at the session's end; also every 600 frames and at scene frame 600)");
     check(!has(log8, "an exception in") && !has(log8, "QVFR given up"), "a clean ini: no exception, nothing given up");
+
+    // 9-10. (issue 126) Another setup's extra per-pixel effect in the post, a clean [mod_ac]: 9 between YEBIS's input
+    // pass and the tone pass (an extra pass); 10 between the brightness and the input pass, YEBIS's input known by its
+    // shader (the reporter's chain: the effect takes the input's place, the known input copy is the extra pass). Each
+    // chain found by structure, proven by its replay check (the effect replayed in order), then shown.
+    for (int variant = 1; variant <= 2; ++variant) {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        if (variant == 2) {
+            const std::wstring input = L"input=" + std::wstring(gpu.names[2].begin(), gpu.names[2].end());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", input.c_str(), ini.c_str());
+        }
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = variant;
+        composed = refused = 0;
+        check(session(gx), "the extra effect's session: its targets");
+        run(gx, 200);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const std::string chain = line_of(logx, "W4 chain (session");
+        const std::string proven = line_of(logx, "found by structure PROVEN");
+        std::printf("%s\n%s\n%s\n", chain.c_str(), proven.c_str(), line_of(logx, "W4 replay check (frame").c_str());
+        const char* name = variant == 1 ? "an effect after the input pass" : "an effect before the known input pass";
+        std::snprintf(what, sizeof(what), "%s: the chain with one extra pass (%s layout), by structure", name,
+                      variant == 1 ? "its SV_Position+TEXCOORD0" : "YEBIS's input copy's TEXCOORD0..+SV_Position");
+        check(chain.find(" -> extra ") != std::string::npos &&
+                  chain.find(variant == 1 ? "(input t0, SV_Position+TEXCOORD0 layout) -> tone "
+                                          : "by structure (input t1, TEXCOORD0..+SV_Position layout) -> tone ") !=
+                      std::string::npos &&
+                  chain.find("a pass found by STRUCTURE") != std::string::npos,
+              what);
+        std::snprintf(what, sizeof(what), "%s: the replay check proves it (no FAIL), %d of 200 frames composed", name,
+                      composed);
+        check(!proven.empty() && proven != "(none)" && !has(logx, "-> FAIL (") && composed >= 195, what);
+        // 0.9.14: the input pass's layout in the chain line; variant 2's input is the effect, drawn with the resolve's
+        // and the brightness pass's vertex shader: their layout.
+        std::snprintf(what, sizeof(what), "%s: the input pass's layout said (%s)", name,
+                      variant == 2 ? "the effect's: the resolve's vertex shader" : "YEBIS's input copy's: the role's");
+        check(chain.find(variant == 2 ? ", SV_Position+TEXCOORD0 layout) -> extra "
+                                      : ", TEXCOORD0..+SV_Position layout) -> extra ") != std::string::npos,
+              what);
+        // The pass check's control: on the check that proves the chain every pass matches the game's.
+        const PassCheck pc = pass_checks(logx);
+        std::snprintf(what, sizeof(what),
+                      "ac_w4 gate pass-check control (%s): passes=%d %s first_divergent=%s -> FAIL "
+                      "as it must",
+                      name, pc.count, pc.names.c_str(), pc.first.c_str());
+        check(pc.count >= 5 && pc.first == "none", what);
+        const std::string health = line_of(logx, "ac mvr: health (session ");
+        std::printf("%s\n", health.c_str());
+        check(!has(logx, "a third per-pixel pass") && !has(logx, "an exception in"),
+              "the extra effect: no near miss, no exception");
+    }
+    // 11. A vignette by its own UV in an extra pass (W4 replays extra passes with the focus picture's UV): the replay
+    // check FAILS the chain (0.9.14: checked again 300 frames later, refused after 5 failures: mod_w4_logic.h W4Proof);
+    // W3's transfer meanwhile, nothing composed wrongly.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = 3;
+        composed = refused = 0;
+        check(session(gx), "the vignette effect's session: its targets");
+        run(gx, 200);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const std::string chain = line_of(logx, "W4 chain (session");
+        const std::string verdict = line_of(logx, "failed its replay check 1 of 5");
+        std::printf("%s\n%s\n%s\n", chain.c_str(), verdict.c_str(), line_of(logx, "W4 replay check (frame").c_str());
+        check(chain.find(" -> extra ") != std::string::npos && verdict != "(none)" &&
+                  verdict.find("checked again from frame ") != std::string::npos &&
+                  !has(logx, "found by structure PROVEN") && !has(logx, "found by structure REFUSED") &&
+                  has(logx, "a chain found by structure that failed its replay check, checked again later") &&
+                  composed >= 195,
+              "a vignette in an extra pass: its replay check FAILS the chain (1 of 5, checked again later), W3's "
+              "transfer composed");
+        // 0.9.14: the pass check names the pass that diverges first: the vignette's extra pass (the passes before it
+        // match the game's; the tone pass and the final inherit it).
+        const PassCheck pc = pass_checks(logx);
+        std::printf("%s\n", line_of(logx, "W4 pass checks queued (session").c_str());
+        std::snprintf(what, sizeof(what), "ac_w4 gate pass-check: passes=%d %s first_divergent=%s", pc.count,
+                      pc.names.c_str(), pc.first.c_str());
+        check(pc.count >= 5 && pc.first == "extra 1", what);
+    }
+    // 12. A side pass after the input (its output read by nothing in the chain), the known shaders named: the chain
+    // exactly session 1's (known, shown at once, the same signature), no extra pass.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.effectAt = 4;
+        composed = refused = 0;
+        check(session(gx), "the side pass's session: its targets");
+        run(gx, 160);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        const auto sig_of = [&](const std::string& log) {
+            const std::string l = line_of(log, "W4 chain (session");
+            const size_t at = l.find(", eye ");
+            return at == std::string::npos ? std::string() : l.substr(at + 9, 16);
+        };
+        const std::string chain = line_of(logx, "W4 chain (session");
+        std::printf("%s\n(session 1's: %s)\n", chain.c_str(), line_of(log1, "W4 chain (session").c_str());
+        std::snprintf(what, sizeof(what), "a side pass: the known chain shown at once, no extra pass, signature %s = "
+                                          "session 1's %s; %d of 160 composed",
+                      sig_of(logx).c_str(), sig_of(log1).c_str(), composed);
+        check(chain.find("shown at once (known shaders)") != std::string::npos &&
+                  chain.find(" -> extra ") == std::string::npos && !sig_of(logx).empty() &&
+                  sig_of(logx) == sig_of(log1) && !has(logx, "the post not replayed: the tone") && composed >= 155,
+              what);
+    }
+    // 13. (0.9.17) The fence cycle (ac_qvfr_ab=1, 30 frames a phase, the marker, the capture) on a clean [mod_ac]: every
+    // phase a..i switched in turn, the measure's lines for the eye, its focus view's scene and its focus picture, the
+    // marker drawn in the eye and in the focus picture (the box covers its place here), the control, nothing broken.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_frames", L"30", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_marker", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_fence_capture", L"1", ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.a2c = true;
+        composed = refused = 0;
+        check(session(gx), "the fence cycle's session: its targets");
+        run(gx, 300);
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        std::printf("%s\n%s\n%s\n%s\n%s\n", line_of(logx, "ac fence: on (").c_str(),
+                    line_of(logx, "ac gate fence-flips control").c_str(), line_of(logx, "ac fence: measure (").c_str(),
+                    line_of(logx, "ac gate fence-flips: phase=c").c_str(),
+                    line_of(logx, "ac fence ab: the marker").c_str());
+        bool phases = true;
+        for (char p = 'a'; p <= 'i'; ++p)
+            phases = phases && has(logx, (std::string("ac fence ab: phase ") + p + " (").c_str());
+        check(has(logx, "ac fence: on (ac_qvfr_ab 1, session ") && phases &&
+                  has(logx, "ac_w3_follow off live (was 1") && has(logx, "ac_w4 off live (was 1"),
+              "the fence cycle: on, every phase a..i switched in turn (b: the box fixed, g: W4 off, each put back)");
+        check(has(logx, "ac gate fence-flips control: ") && has(logx, "-> FAIL as it must"),
+              "the fence cycle: the measure's control line FAILS as it must");
+        check(has(logx,
+                  "ac gate fence-flips: phase=a (plain QVFR as it ships, the resolve fix as ac_resolve_fix sets it) "
+                  "view=eye0 frames=") &&
+                  has(logx, "view=eye0_focus_scene frames=") && has(logx, "view=eye0_focus_picture frames=") &&
+                  has(logx, "ac gate fence-flips summary: view=eye0 ") && has(logx, "[session ") &&
+                  has(logx, "ac fence census (session "),
+              "the fence cycle: the gate lines of the eye, its focus view's scene and its focus picture, the summary, "
+              "the "
+              "census");
+        bool every = true;
+        for (char p = 'a'; p <= 'i'; ++p)
+            every = every && has(logx, (std::string("ac gate fence-flips: phase=") + p + " (").c_str());
+        check(every && has(logx, ", dropped 0") && !has(logx, "view=eye0 frames=0 "),
+              "the fence cycle: every phase measured (its lines), no read-back dropped");
+        // The planes drawn with alpha-to-coverage: the census names their shader, doubled in most phases, redrawn in
+        // phase c, left to the eye in phase h; sample mask 0xffffffff.
+        const std::string census = line_of(logx, "ac fence census (session 13, final): alpha-to-coverage pixel shader");
+        std::printf("%s\n", census.c_str());
+        const auto count_of = [&](const char* what) {
+            const size_t at = census.find(what);
+            return at == std::string::npos ? -1L : std::strtol(census.c_str() + at + std::strlen(what), nullptr, 10);
+        };
+        check(census != "(none)" && count_of("(doubled ") > 0 && count_of(", redrawn ") > 0 &&
+                  count_of(", eye alone ") > 0 && census.find("sample masks OR 0xffffffff") != std::string::npos,
+              "the fence cycle: the alpha-to-coverage planes in the census, doubled, redrawn (phase c) and left to the "
+              "eye (phase h)");
+        // The WARP game resolves its scene by a draw (no ResolveSubresource): the census counts eye 0's frames so.
+        const std::string resolves = line_of(logx, "eye 0's scene resolved by ResolveSubresource in ");
+        std::printf("%s\n", resolves.c_str());
+        check(resolves.find("ResolveSubresource in 0 frames, by a draw in ") != std::string::npos &&
+                  resolves.find("by a draw in 0,") == std::string::npos,
+              "the fence cycle: eye 0's scene resolved by a draw, counted per frame");
+        check(has(logx, "ac fence ab: the marker (session ") &&
+                  line_of(logx, "ac fence ab: the marker (session ").find("NOT drawn") == std::string::npos &&
+                  has(logx, "ac fence ab: the marker in focus picture 0 (session ") &&
+                  line_of(logx, "the marker in focus picture 0").find(": drawn at") != std::string::npos,
+              "the fence cycle: the marker drawn in the eye's resolve and in the focus picture that covers its place");
+        std::snprintf(what, sizeof(what), "the fence cycle: %d of 300 frames composed, no exception, nothing given up",
+                      composed);
+        check(composed >= 290 && !has(logx, "an exception in") && !has(logx, "QVFR given up"), what);
+    }
+    // 14. (0.9.18) The resolve watch through the mod: the game resolves by ResolveSubresource in every 10th frame (both
+    // eyes); ac_resolve_watch and ac_resolve_capture on, the cycle a, j, k (60 frames each): the watch names those
+    // frames, measures them, captures the first; phase j resolves them with the game's resolve draw, phase k puts the box
+    // after every resolve draw; nothing broken.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_frames", L"60", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab_phases", L"ajkl", ini.c_str());  // (0.9.19: l)
+        WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_watch", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_capture", L"1", ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.a2c = true;
+        composed = refused = 0;
+        check(session(gx), "the resolve watch's session: its targets");
+        for (int f = 0; f < 200; ++f) {
+            gx.hwResolve = f % 10 == 9;
+            run(gx, 1);
+        }
+        a->session_destroyed();
+        const std::string logx = log_text().substr(logStartX);
+        std::printf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", line_of(logx, "ac resolve: on (").c_str(),
+                    line_of(logx, "ac resolve: scene frame ").c_str(), line_of(logx, "ac resolve diff: ").c_str(),
+                    line_of(logx, "ac resolve capture 1 (").c_str(), line_of(logx, "ac resolve trial: phase j").c_str(),
+                    line_of(logx, "ac resolve trial: phase k").c_str(), line_of(logx, "ac resolve: session ").c_str(),
+                    line_of(logx, "ac gate resolve-diff: ").c_str());
+        size_t watched = 0, at = 0;
+        while ((at = logx.find("ac resolve: scene frame ", at)) != std::string::npos) {
+            watched += logx.compare(logx.find(": by ", at), 23, ": by ResolveSubresource") == 0 ? 1 : 0;
+            ++at;
+        }
+        const auto count_after = [&](const std::string& line, const char* what) {
+            const size_t p = line.find(what);
+            return p == std::string::npos ? -1L : std::strtol(line.c_str() + p + std::strlen(what), nullptr, 10);
+        };
+        const std::string tj = line_of(logx, "ac resolve trial: phase j"),
+                          tk = line_of(logx, "ac resolve trial: phase k"),
+                          tl = line_of(logx, "ac resolve trial: phase l");
+        // Phase j's frames: W4's resolve seeded with the game's resolve pass (its shader, not ResolveSubresource's box).
+        std::string inJ = "(none)";
+        for (size_t p = logx.find("; phase j [session "); p != std::string::npos && inJ == "(none)";
+             p = logx.find("; phase j [session ", p + 1)) {
+            const size_t s = logx.rfind('\n', p) + 1, w = logx.find("ac resolve: scene frame ", s);
+            if (w < p && has(logx.substr(w, p - w), "by ResolveSubresource"))
+                inJ = logx.substr(w, logx.find('\n', p) - w);
+        }
+        std::printf("%s\n", inJ.c_str());
+        std::snprintf(
+            what, sizeof(what),
+            "the resolve watch: %zu eye-frames named by ResolveSubresource (40 made), phase j resolved %ld by "
+            "the game's resolve draw (W4 seeded with it: %s), phase k replaced %ld resolve draws by the box; %d "
+            "of 200 composed",
+            watched, count_after(tj, "resolved by the game's resolve pixel shader "),
+            has(inJ, "resolve (known shader, linked)") && has(inJ, "its resolve the game's") ? "yes" : "NO",
+            count_after(tk, ", replaced by the box average "), composed);
+        check(has(logx, "ac resolve: on (session ") && watched >= 30 && has(logx, "ac resolve diff: scene frame ") &&
+                  has(logx, "ac gate resolve-diff: session=") && has(logx, "ac gate resolve-diff control: session=") &&
+                  has(logx, "ac resolve: session ") &&
+                  count_after(tj, "resolved by the game's resolve pixel shader ") >= 8 &&
+                  has(inJ, "resolve (known shader, linked)") && has(inJ, "its resolve the game's") &&
+                  count_after(tk, ", replaced by the box average ") >= 80 &&
+                  count_after(tl, ", left as the plain average ") >= 2 &&
+                  has(logx, "ac resolve capture 1 (scene frame ") &&
+                  line_of(logx, "ac resolve capture 1 (scene frame ").find("NOT queued") == std::string::npos &&
+                  composed >= 190 && !has(logx, "an exception in") && !has(logx, "QVFR given up"),
+              what);
+    }
+    // 15. (0.9.19) The resolve fix on the default path: a clean [mod_ac] (no key at all, no diagnostic), the fence game;
+    // the game resolves by ResolveSubresource in frame 0 (before any resolve draw: the plain average, counted) and in
+    // every 10th frame from 109 on (the chain proven by then). The eyes' finals and view 0's focus picture of frames 199
+    // and 289 against the frames before (a still scene): the same within a step; the control (ac_resolve_fix=0): they
+    // differ (W0's plain average, W4's box).
+    {
+        struct FixSession {
+            std::string log;
+            int eyeWorst = 0, focusWorst = 0;
+            bool read = true;
+        };
+        const auto fix_session = [&](const wchar_t* fix) {
+            FixSession out;
+            WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+            if (fix) WritePrivateProfileStringW(L"mod_ac", L"ac_resolve_fix", fix, ini.c_str());
+            const size_t logAt = log_text().size();
+            Game gx;
+            gx.a2c = true;
+            composed = refused = 0;
+            check(session(gx), "the resolve fix's session: its targets");
+            std::vector<uint8_t> eyes[2][2], focus[2];
+            for (int f = 0; f < 300; ++f) {
+                gx.hwResolve = f == 0 || (f >= 100 && f % 10 == 9);
+                run(gx, 1);
+                const int k = f == 198 || f == 288 ? 0 : f == 199 || f == 289 ? 1 : -1;
+                if (k < 0) continue;
+                host.d3d11_hooks_bypass(1);
+                UINT ew = 0, eh = 0;
+                const std::vector<uint8_t> e0 = gpu.read(gx.finalTex[0].Get(), 4, ew, eh),
+                                           e1 = gpu.read(gx.finalTex[1].Get(), 4, ew, eh);
+                const std::vector<uint8_t> atl = atlas ? gpu.read(atlas, 4, aw, ah) : std::vector<uint8_t>();
+                host.d3d11_hooks_bypass(0);
+                eyes[k][0] = e0;
+                eyes[k][1] = e1;
+                focus[k] = atl;
+                if (k == 1) {  // (the pair: the frame before against the ResolveSubresource frame)
+                    double m = 0, p = 0;
+                    int w0 = 255, w1 = 255, wf = 255;
+                    const bool ok = eyes[0][0].size() == static_cast<size_t>(W) * H * 4 &&
+                                    eyes[1][0].size() == eyes[0][0].size() && focus[0].size() == focus[1].size() &&
+                                    aw >= 2 * W && ah >= 2 * H && focus[1].size() == static_cast<size_t>(aw) * ah * 4;
+                    if (ok) {
+                        diff(eyes[0][0], W, 0, 0, eyes[1][0], W, 0, 0, W, H, m, p, w0);
+                        diff(eyes[0][1], W, 0, 0, eyes[1][1], W, 0, 0, W, H, m, p, w1);
+                        diff(focus[0], aw, 0, ah / 2, focus[1], aw, 0, ah / 2, FW, FH, m, p, wf);
+                    }
+                    out.read = out.read && ok;
+                    out.eyeWorst = (std::max)({out.eyeWorst, w0, w1});
+                    out.focusWorst = (std::max)(out.focusWorst, wf);
+                }
+            }
+            a->session_destroyed();
+            out.log = log_text().substr(logAt);
+            return out;
+        };
+        const FixSession on = fix_session(nullptr), off = fix_session(L"0");
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        // (the session's last line: the final one; the whole line around a part)
+        const auto last_of = [](const std::string& log, const char* s) {
+            const size_t at = log.rfind(s);
+            return at == std::string::npos ? std::string("(none)") : log.substr(at, log.find('\n', at) - at);
+        };
+        const auto whole_of = [](const std::string& log, const char* s) {
+            const size_t at = log.find(s);
+            if (at == std::string::npos) return std::string("(none)");
+            const size_t b = log.rfind('\n', at) + 1;
+            return log.substr(b, log.find('\n', at) - b);
+        };
+        const std::string fl = last_of(on.log, "ac resolve fix: session "),
+                          offLine = last_of(off.log, "ac resolve fix: session ");
+        std::printf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n", whole_of(on.log, "ac resolve fix: on (").c_str(),
+                    whole_of(on.log, "ac resolve fix: the game's resolve draw recorded first").c_str(),
+                    whole_of(on.log, "(before a resolve draw was seen) (session").c_str(),
+                    whole_of(on.log, ": resolved the game's way (session").c_str(), fl.c_str(),
+                    whole_of(off.log, "ac resolve fix: off (ac_resolve_fix 0").c_str(), offLine.c_str());
+        check(fl.find("[final]") != std::string::npos && offLine.find("[final]") != std::string::npos,
+              "the resolve fix: the session's final lines");
+        const auto count_after = [&](const std::string& line, const char* what) {
+            const size_t p = line.find(what);
+            return p == std::string::npos ? -1L : std::strtol(line.c_str() + p + std::strlen(what), nullptr, 10);
+        };
+        const long fixedN = count_after(fl, "resolved the game's way "),
+                   before = count_after(fl,
+                                        "before a resolve draw "
+                                        "was seen "),
+                   followed = count_after(fl, "the focus picture followed in ");
+        const bool pass = on.read && fixedN == 40 && before == 2 && followed == 40 && on.eyeWorst <= 1 &&
+                          on.focusWorst <= 1 && has(on.log, "ac resolve fix: on (ac_resolve_fix 1, session ") &&
+                          !has(on.log, "ac resolve: on (") && !has(on.log, "ac fence: on (");
+        std::snprintf(what, sizeof(what),
+                      "ac_w4_warp gate resolve-fix: a clean [mod_ac]: resolved the game's way %ld of 40 eye-frames, "
+                      "before a resolve draw was seen %ld, the focus picture by W4's replay of it %ld; frames 199 and "
+                      "289 against the frames before: the eyes' finals worst %d, view 0's focus picture worst %d -> %s",
+                      fixedN, before, followed, on.eyeWorst, on.focusWorst, pass ? "PASS" : "CHECK");
+        std::printf("%s\n", what);
+        check(pass, what);
+        const bool fails = off.read && count_after(offLine, "resolved the game's way ") == 0 &&
+                           count_after(offLine, "the fix off ") == 42 && off.eyeWorst >= 4 && off.focusWorst >= 4;
+        std::snprintf(
+            what, sizeof(what),
+            "ac_w4_warp gate resolve-fix control: ac_resolve_fix=0: the fix off %ld; the eyes' finals worst %d, "
+            "the focus picture worst %d against the frames before -> %s",
+            count_after(offLine, "the fix off "), off.eyeWorst, off.focusWorst,
+            fails ? "FAIL as it must" : "CHECK (no difference: the measure can't tell)");
+        std::printf("%s\n", what);
+        check(fails, what);
+        check(!has(on.log, "an exception in") && !has(off.log, "an exception in") && !has(on.log, "QVFR given up"),
+              "the resolve fix: no exception, nothing given up");
+    }
     DeleteFileW(ini.c_str());
     return test_result();
 }

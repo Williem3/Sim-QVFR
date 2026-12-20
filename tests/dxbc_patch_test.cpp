@@ -824,6 +824,141 @@ float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) &
           "pixel position remap: a shader without SV_Position refused");
 }
 
+uint32_t fnv1a(const std::vector<uint8_t>& v) {
+    uint32_t h = 2166136261u;
+    for (const uint8_t b : v) h = (h ^ b) * 16777619u;
+    return h;
+}
+
+std::string disassemble(const std::vector<uint8_t>& code) {
+    ComPtr<ID3DBlob> text;
+    if (code.empty() || FAILED(D3DDisassemble(code.data(), code.size(), 0, nullptr, &text))) return {};
+    return std::string(static_cast<const char*>(text->GetBufferPointer()), text->GetBufferSize());
+}
+
+// add_pixel_position_remap with SV_Position read through operand modifiers (-v0, |v0|, -|v0|, as Custom Shaders
+// Patch's shaders do): the twin reads the remapped temp with the same modifier. Rectangle 0 (x 2..) maps xy to
+// xy * (2, 1) + (-20, -10), negative there, so a dropped or misplaced modifier shows. Drawn on WARP into a 4x4 target.
+void pixel_position_remap_modifier_case(Gpu& g) {
+    static const char kPs[] =
+        "float4 main(float4 p : SV_Position) : SV_Target { return float4(-p.x, abs(p.y), -abs(p.x) * p.y, 1); }";
+    static const char kVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) & 2, id & 2); return float4(t * float2(2, -2) + float2(-1, 1), 0.25, 1); }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const std::string before = disassemble(ps);
+    char what[300];
+    std::snprintf(what, sizeof(what),
+                  "pixel position remap, modifiers: the compiled shader reads -v0, |v0| and -|v0| (%s)",
+                  before.empty() ? "no disassembly" : "disassembled");
+    check(before.find("-v0.x") != std::string::npos && before.find(" |v0.y|") != std::string::npos &&
+              before.find("-|v0.x|") != std::string::npos,
+          what);
+    const dxbc::PixelPositionRemap m =
+        ps.empty() ? dxbc::PixelPositionRemap{} : dxbc::add_pixel_position_remap(ps.data(), ps.size());
+    std::snprintf(what, sizeof(what), "pixel position remap, modifiers: converted (%d reads)%s%s", m.reads,
+                  m.error.empty() ? "" : ": ", m.error.c_str());
+    check(!m.bytecode.empty() && m.reads >= 1, what);
+    if (m.bytecode.empty()) return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()),
+          "pixel position remap, modifiers: the container's checksum");
+    const std::string after = disassemble(m.bytecode);
+    check(
+        after.find("-v0.") == std::string::npos && after.find("|v0.") == std::string::npos &&
+            after.find("-r0.x") != std::string::npos && after.find(" |r0.y|") != std::string::npos &&
+            after.find("-|r0.x|") != std::string::npos,
+        "pixel position remap, modifiers: the twin reads -r0, |r0| and -|r0| (the remapped temp), no v0 modifier left");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "pixel position remap, modifiers: created");
+        return;
+    }
+    const float cb[16] = {2, -1e9f, 1e9f, 1e9f, 2, 1, -20, -10,
+                          0, 0,     0,    0,    1, 1, 0,   0};  // rect 0 x 2.., S, O; rect 1 empty
+    ComPtr<ID3D11Buffer> cb12 = constant_buffer(g, cb, sizeof(cb));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {
+        4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(12, 1, cb12.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "pixel position remap, modifiers: read back");
+        return;
+    }
+    bool ok = true;
+    float bad[4] = {};
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const float* px =
+                reinterpret_cast<const float*>(static_cast<const uint8_t*>(map.pData) + y * map.RowPitch) + 4 * x;
+            const float cx = x + 0.5f, cy = y + 0.5f;
+            const bool inside = cx >= 2;
+            const float X = inside ? 2 * cx - 20 : cx, Y = inside ? cy - 10 : cy;
+            if (!close(px[0], -X) || !close(px[1], std::fabs(Y)) || !close(px[2], -std::fabs(X) * Y)) {
+                ok = false;
+                std::memcpy(bad, px, sizeof(bad));
+            }
+        }
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(
+        what, sizeof(what),
+        "pixel position remap, modifiers: -x, |y|, -|x| * y of the remapped position inside, of the pixel's outside "
+        "(bad %.2f %.2f %.2f)",
+        bad[0], bad[1], bad[2]);
+    check(ok, what);
+
+    // Refused: an extended operand token of another kind than a modifier on the v0 read (its type field made 2).
+    std::vector<uint8_t> other = ps;
+    bool edited = false;
+    for (size_t at = 0; !edited && at + 12 <= other.size(); at += 4) {
+        uint32_t t[3];
+        std::memcpy(t, &other[at], sizeof(t));
+        if ((t[0] >> 31) && ((t[0] >> 12) & 0xff) == 1 && (t[1] & 0x3f) == 1 && t[2] == 0) {  // v0 with a modifier
+            t[1] = (t[1] & ~0x3fu) | 2;
+            std::memcpy(&other[at + 4], &t[1], 4);
+            edited = true;
+        }
+    }
+    const dxbc::PixelPositionRemap refused = dxbc::add_pixel_position_remap(other.data(), other.size());
+    std::snprintf(what, sizeof(what), "pixel position remap, modifiers: another extended operand kind refused (%s)",
+                  refused.error.c_str());
+    check(edited && refused.bytecode.empty() && refused.error == "SV_Position read with an extended operand of type 2",
+          what);
+
+    // A shader without modifiers patches to the same bytes as before modifiers were handled (hashes of this compiler's
+    // output and of the twin the earlier converter made from it; another compiler's output is not compared).
+    static const char kPlain[] = "float4 main(float4 p : SV_Position) : SV_Target { return float4(p.xy, p.z, 1); }";
+    const std::vector<uint8_t> plain = compile(kPlain, "ps_5_0");
+    if (fnv1a(plain) == 0xb8ca35cbu) {
+        const uint32_t twin = fnv1a(dxbc::add_pixel_position_remap(plain.data(), plain.size()).bytecode);
+        std::snprintf(what, sizeof(what),
+                      "pixel position remap: a shader without modifiers patches to the same bytes as "
+                      "before (twin %08x, want 196837f0)",
+                      twin);
+        check(twin == 0x196837f0u, what);
+    } else {
+        std::printf("     pixel position remap: byte-identity check skipped (another compiler: %08x)\n", fnv1a(plain));
+    }
+}
+
 // ACC's instanced stereo under Sim-QVFR's own multi-view: the game's eye = its instance & 1; each instance drawn twice
 // (view = SV_InstanceID & 1, the game's instance = SV_InstanceID >> 1); view 1 takes its eye's remap (cb13[eye]) and
 // viewport 1 + eye (each focus view its own viewport and scissor).
@@ -1993,6 +2128,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     eye_march_case(g);
     eye_trace_case(g);
     pixel_position_remap_case(g);
+    pixel_position_remap_modifier_case(g);
     discard_bias_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);

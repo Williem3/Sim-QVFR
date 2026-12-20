@@ -86,6 +86,24 @@ inline uint32_t output_offer_max_height(uint32_t maxRectH, uint32_t maxSwapH, bo
     return perView ? output_view_eye_max_height(maxRectH, maxSwapH) : maxRectH;
 }
 
+// A size offered the game per view (session.cpp): width x height in pixels.
+struct OfferSize {
+    uint32_t w = 0, h = 0;
+};
+
+// Both stereo eyes offered one size: the larger of the two views' sizes (each already scaled and clamped) on each axis,
+// within the smaller of their maxima so both stay equal. A headset with an uneven IPD (Pimax) recommends eyes of
+// different widths, and the game paths take one view size from view 0 (LMU crashed at session start). FOVs stay per eye.
+inline OfferSize offer_common_size(OfferSize a, OfferSize b, OfferSize maxA, OfferSize maxB) {
+    return {std::min(std::max(a.w, b.w), std::min(maxA.w, maxB.w)),
+            std::min(std::max(a.h, b.h), std::min(maxA.h, maxB.h))};
+}
+
+// A view's largest image rect as an offer_common_size limit: 0 (the runtime names none) is no limit.
+inline OfferSize offer_rect_limit(uint32_t maxRectW, uint32_t maxRectH) {
+    return {maxRectW ? maxRectW : UINT32_MAX, maxRectH ? maxRectH : UINT32_MAX};
+}
+
 // The offered quad views composer's eye (offered_quad.cpp): the native eye, both side by side in its chain, so each at
 // most half the runtime's largest image rect (0: no limit); with `perView` (wmr fixed output) output_view_eye_max_*.
 inline uint32_t output_composer_eye_width(uint32_t nativeW, uint32_t maxRectW, uint32_t maxSwapW, bool perView) {

@@ -2,6 +2,7 @@
 // writing the menu's changes back.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -26,9 +27,11 @@
 #include "quad/regulator_settings.h"
 #include "quad/settings_menu.h"
 #include "quad/showcase.h"
+#include "quad/size_sweep.h"
 #include "xr.h"
 #include "dev_build.h"
 #include "engine/periphery_mip.h"
+#include "engine/upscale_service.h"
 #include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
@@ -99,6 +102,13 @@ void crop_shown_apply(const FovCrop& asked) {
 // Live resolution (views4): periphery_scale and focus_density resize the views inside ACE's target,
 // up to their launch size (views4_live). A larger focus box at the same density needs more pixels;
 // beyond the launch size the density gives.
+// live_resolution's last layout in effect against the asked (the scripted size sweep says which landed).
+struct LastFit {
+    bool set = false;
+    Views4Sizes wanted;
+    Views4Fit fit;
+} lastFit;
+
 void live_resolution(const LiveSettings& l) {
     const Views4Layout& launch = experiment.views4Layout;
     const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
@@ -120,14 +130,28 @@ void live_resolution(const LiveSettings& l) {
     const Views4Fit fit = oneSize   ? views4_fit_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                           : columns ? views4_fit_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                                     : views4_fit(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);
-    logf("live: periphery %.0f%% of native, focus density %.0f%% x %.0f%% (focus views %.0f%% x %.0f%% of the native "
-         "eye; launch %.0f%%, %.0f%% x %.0f%%)%s%s",
-         fit.outer * 100, fit.focus / l.focusFraction * 100, fit.focusHeight / experiment.focus_y() * 100,
-         fit.focus * 100, fit.focusHeight * 100, launch.outer * 100, launch.focus * 100, launch.focusHeight * 100,
-         fit.focusCapped ? " (focus capped: larger than the launch target allows)" : "",
-         fit.outerCapped ? (fit.outerByRoom ? " (periphery capped: the focus views use the width)"
-                                            : " (periphery capped: larger than the launch target allows)")
-                         : "");
+    lastFit.set = true;
+    lastFit.wanted = wanted;
+    lastFit.fit = fit;
+    // A game whose periphery waits for its next start (Assetto Corsa): it still draws the launch's; the asked value is
+    // saved for its next start (said here only: nothing handed or composed changes).
+    const bool held = !fit.outerCapped && game->qvfr_periphery_next_start() &&
+                      std::lround(wanted.outer * 100) != std::lround(launch.outer * 100);
+    char heldText[96] = "";
+    if (held)
+        std::snprintf(heldText, sizeof(heldText),
+                      " (periphery %.0f%% asked: the game draws the launch's until its next start)", wanted.outer * 100);
+    logf(
+        "live: periphery %.0f%% of native, focus density %.0f%% x %.0f%% (focus views %.0f%% x %.0f%% of the native "
+        "eye; launch %.0f%%, %.0f%% x %.0f%%)%s%s",
+        (held ? launch.outer : fit.outer) * 100, fit.focus / l.focusFraction * 100,
+        fit.focusHeight / experiment.focus_y() * 100, fit.focus * 100, fit.focusHeight * 100, launch.outer * 100,
+        launch.focus * 100, launch.focusHeight * 100,
+        fit.focusCapped ? " (focus capped: larger than the launch target allows)" : "",
+        held              ? heldText
+        : fit.outerCapped ? (fit.outerByRoom ? " (periphery capped: the focus views use the width)"
+                                             : " (periphery capped: larger than the launch target allows)")
+                          : "");
 }
 
 // Frame generation's live keys (framegen_live_*: each logs its own change). Alone when nothing else changed
@@ -594,6 +618,139 @@ void ini_worker_sync() {
 }
 
 // Applies the ini's live keys when the worker read a change, between display frames. No file access here.
+// ---- The scripted size sweep ([experiment] size_sweep; quad/size_sweep.h) ----
+
+namespace {
+SizeSweep sizeSweep;
+int sizeSweepRefused = 0, sizeSweepClamped = 0;
+SizeSweepStep sizeSweepLaunch;
+// The ini's live keys the steps are applied over: read when the sweep arms (xrCreateSession's thread) and taken from
+// each settings change live_reload applies (the ini worker's snapshot), never read on the frame's thread.
+LiveSettings sizeSweepBase;
+bool sizeSweepSettingsChanged = false;
+uint64_t sizeSweepComposedSeen = 0;
+
+uint64_t composed_frames() { return quad.composed + v4d3d11.composed; }
+
+// Applies table step `i` over the ini's keys; `again`: after a settings change. Logs what landed.
+void size_sweep_apply(int i, bool again) {
+    const size_t n = sizeSweep.table().size();
+    const SizeSweepStep& s = sizeSweep.table()[static_cast<size_t>(i)];
+    if (!game_features().liveResolution) {
+        if (!again)
+            ++sizeSweepRefused;
+        logf("size sweep: step %d of %zu: focus %d%% x %d%%, density %d%%: refused: %ls resizes its views at the next "
+             "launch (no live resolution)",
+             i + 1, n, s.focusPercent, s.focusHeightPercent, s.densityPercent, game->info()->shortName);
+        return;
+    }
+    // The same apply as a headset menu step (live_reload -> live_apply), with the step's box and density, in memory.
+    LiveSettings l = sizeSweepBase;
+    l.focusFraction = s.focusPercent / 100.0;
+    l.focusFractionY = s.focusHeightPercent / 100.0;
+    size_sweep_density(s.densityPercent);
+    lastFit.set = false;
+    live_apply(l);
+    if (again) {
+        logf("size sweep: step %d re-applied after a settings change", i + 1);
+        return;
+    }
+    const bool capped = lastFit.set && (lastFit.fit.focusCapped || lastFit.fit.outerCapped);
+    if (!capped) {
+        logf("size sweep: step %d of %zu: focus %d%% x %d%%, density %d%%: applied", i + 1, n, s.focusPercent,
+             s.focusHeightPercent, s.densityPercent);
+        return;
+    }
+    ++sizeSweepClamped;
+    const Views4Sizes& w = lastFit.wanted;
+    const Views4Fit& f = lastFit.fit;
+    logf("size sweep: step %d of %zu: focus %d%% x %d%%, density %d%%: clamped: asked focus views %.0f%% x %.0f%% and the "
+         "periphery %.0f%% of the native eye, in effect %.0f%% x %.0f%% and %.0f%% (%s%s); composed and compared at what "
+         "landed (any size works within the room: not a failure of the game's)",
+         i + 1, n, s.focusPercent, s.focusHeightPercent, s.densityPercent, w.focus * 100, w.focusHeight * 100,
+         w.outer * 100, f.focus * 100, f.focusHeight * 100, f.outer * 100,
+         f.focusCapped ? "focus capped: larger than the launch target allows" : "",
+         f.outerCapped ? (f.outerByRoom ? "; periphery capped: the focus views use the width"
+                                        : "; periphery capped: larger than the launch target allows")
+                       : "");
+}
+
+// The launch's values again (the ini's), the density override off.
+void size_sweep_restore() {
+    size_sweep_density(0);
+    if (game && experiment.views4)
+        live_apply(sizeSweepBase);
+}
+}  // namespace
+
+void size_sweep_session_start() {
+    size_sweep_density(0);
+    sizeSweepRefused = sizeSweepClamped = 0;
+    sizeSweepSettingsChanged = false;
+    const int seconds = live.ini.empty() ? 0 : GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, live.ini.c_str());
+    sizeSweep.configure(0, {});
+    if (seconds <= 0)
+        return;
+    if (!kDevBuild) {
+        logf("size sweep: [experiment] size_sweep=%d ignored: development builds only", seconds);
+        return;
+    }
+    if (!experiment.views4) {
+        logf("size sweep: [experiment] size_sweep=%d: not run: %ls doesn't run QVFR through the layer's four views this "
+             "launch (views4 off: another path, or QVFR off), whose sizes the sweep walks",
+             seconds, game && game->info() ? game->info()->shortName : L"this game");
+        return;
+    }
+    sizeSweepBase = read_live(live.ini.c_str());
+    const LiveSettings& l = sizeSweepBase;
+    const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
+    sizeSweepLaunch.focusPercent = static_cast<int>(l.focusFraction * 100 + 0.5);
+    sizeSweepLaunch.focusHeightPercent =
+        static_cast<int>((l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction) * 100 + 0.5);
+    sizeSweepLaunch.densityPercent = static_cast<int>(sizes.density * 100 + 0.5);
+    sizeSweep.configure(seconds, size_sweep_table(sizeSweepLaunch));
+    sizeSweepComposedSeen = composed_frames();
+    logf("size sweep: armed for this session: %zu steps, each held %d s of composed frames from the first frame that "
+         "composes the game's views (focus %d%% x %d%%, density %d%% last: the launch's), each applied as a headset menu "
+         "change is, nothing written to the ini",
+         sizeSweep.table().size(), seconds, sizeSweepLaunch.focusPercent, sizeSweepLaunch.focusHeightPercent,
+         sizeSweepLaunch.densityPercent);
+}
+
+void size_sweep_session_end() {
+    if (!sizeSweep.on())
+        return;
+    const int step = sizeSweep.current();
+    if (sizeSweep.session_end()) {
+        size_sweep_restore();
+        logf("size sweep: the session ended at step %d of %zu: the launch's values applied again, the density override "
+             "off",
+             step + 1, sizeSweep.table().size());
+    }
+    size_sweep_density(0);
+}
+
+void size_sweep_tick() {
+    if (!sizeSweep.on() || sizeSweep.done())
+        return;
+    const uint64_t composed = composed_frames();
+    const bool composedNow = composed != sizeSweepComposedSeen;  // a frame composed the game's views since the last
+    sizeSweepComposedSeen = composed;
+    if (sizeSweepSettingsChanged) {  // the ini's box back while the override stayed: the step again
+        sizeSweepSettingsChanged = false;
+        if (const int i = sizeSweep.reapply(); i >= 0)
+            size_sweep_apply(i, true);
+    }
+    const int step = sizeSweep.tick(GetTickCount64(), composedNow);
+    if (step >= 0)
+        size_sweep_apply(step, false);
+    if (sizeSweep.finished()) {
+        size_sweep_restore();
+        logf("size sweep: done: %zu steps, %d clamped, %d refused (the launch's values applied again)",
+             sizeSweep.table().size(), sizeSweepClamped, sizeSweepRefused);
+    }
+}
+
 void live_reload() {
     if (live.ini.empty())
         return;
@@ -620,7 +777,12 @@ void live_reload() {
         }
     } else {
         live_apply(s->live);
+        if (sizeSweep.running()) {  // (the sweep's base follows the ini; its step is applied again after this)
+            sizeSweepBase = s->live;
+            sizeSweepSettingsChanged = true;
+        }
     }
+    simqvfr::upscale::settings_changed(s->menu.dlss);  // the upscaler service's [dlss] (idle unless a mod started it)
     // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)
     if ((experiment.views4 || game_features().layerMultiView) &&
         (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {

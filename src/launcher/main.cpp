@@ -209,10 +209,11 @@ fs::path game_exe(const std::wstring& folder, const games::GameInfo& game = game
 // A mod's game through OpenVR (its mod.json "openvr" block, games::ModGame::openvrDll; openvr_dll.h): its
 // openvr_api.dll (empty while the game's folder isn't known), the mod's own file that goes there (`expected`; empty:
 // OpenComposite, which the player downloads and puts there: Sim-QVFR ships and copies none), and what the launch
-// check's Fix copies in: the mod's file, when its folder has it.
+// check's Fix copies in: the mod's file, when its folder has it. `accept`: files the mod accepts there instead.
 struct OpenVrPlan {
     bool on = false;
     std::wstring path, expected, source;
+    std::vector<std::string> accept;
 };
 OpenVrPlan openvr_plan(const std::wstring& ini, const games::GameInfo& game) {
     OpenVrPlan p;
@@ -223,6 +224,7 @@ OpenVrPlan openvr_plan(const std::wstring& ini, const games::GameInfo& game) {
     if (const std::wstring folder = game_folder(ini, game); !folder.empty())
         p.path = (fs::path(folder) / m->openvrDll).wstring();
     p.expected = m->openvrProvide;
+    p.accept = m->openvrAccept;
     std::error_code ec;
     if (!p.expected.empty() && fs::is_regular_file(p.expected, ec))
         p.source = p.expected;
@@ -551,6 +553,17 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     } else {
         for (const std::wstring& line : upgrade_lines(upgrade_settings(ini.wstring())))
             importLines.push_back(line);
+    }
+    // Assetto Corsa's DLSS and frame generation off once (settings.h reset_new_switches), here too: a launch from a
+    // shortcut never opens the window. Its lines, and those of a reset the window made, said in launch.txt.
+    if (dryRun) {
+        if (new_switches_due(ini.wstring()))
+            importLines.push_back(
+                L"settings upgrade: Assetto Corsa's DLSS and frame generation reset due (a real launch "
+                L"would turn both off once)");
+    } else {
+        reset_new_switches(ini.wstring());
+        for (const std::wstring& line : take_new_switches_lines()) importLines.push_back(line);
     }
     {
         const games::GameInfo& game = games::launcher_game();
@@ -1216,7 +1229,7 @@ std::wstring fix_openvr_dll() {
         return lang::tr(L"the mod’s folder doesn’t have its openvr_api.dll");
     if (process_running(games::launcher_game().exeName))
         return lang::tr(L"close the game first: its openvr_api.dll is in use");
-    return install_openvr_dll(vr.path, vr.source, vr.expected);
+    return install_openvr_dll(vr.path, vr.source, vr.expected, vr.accept);
 }
 
 std::wstring restore_mod_openvr(const std::wstring& modFolder) {
@@ -1233,7 +1246,8 @@ std::wstring restore_mod_openvr(const std::wstring& modFolder) {
         if (folder.empty())
             continue;
         bool restored = false;
-        const std::wstring why = restore_openvr_dll((fs::path(folder) / m->openvrDll).wstring(), m->openvrProvide, restored);
+        const std::wstring why = restore_openvr_dll((fs::path(folder) / m->openvrDll).wstring(), m->openvrProvide,
+                                                    restored, m->openvrAccept);
         if (!why.empty())
             notes += (notes.empty() ? std::wstring() : std::wstring(L"\n")) + why;
     }
@@ -1302,7 +1316,7 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     if (const OpenVrPlan vr = openvr_plan(ini, games::launcher_game()); vr.on && !vr.path.empty()) {
         in.openvr.on = true;
         in.openvr.path = vr.path;
-        in.openvr.found = classify_openvr_dll(vr.path, vr.expected);
+        in.openvr.found = classify_openvr_dll(vr.path, vr.expected, vr.accept);
         in.openvr.source = vr.source;
         in.openvr.modProvides = !vr.expected.empty();
     } else if (const wchar_t* openvr = games::launcher_game().openComposite) {

@@ -23,7 +23,7 @@ inline constexpr simqvfr::games::GameInfo kGame = {
         // Quad views offered (0.10 renders them itself when the runtime has XR_VARJO_quad_views; layer/offered_quad.cpp).
         // Lower periphery texture detail (its multi-view path's twins: the core's d3d12_multiview peripheryMip).
     {true, true, true, false, false, false, true, false, false, false, true, false, false, true, true, false, false,
-     true, false, true},  // ..., the showcase, no regulator, no MVR switch, quad views offered, periphery detail
+     true, false, false, true, false, true},  // ..., quad views offered, frame generation, periphery detail
     kBuilds, std::size(kBuilds),
     false,    // earlyLoad
     nullptr,  // crashReports

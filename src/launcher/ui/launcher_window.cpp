@@ -617,6 +617,9 @@ int run_window(HINSTANCE instance, int show) {
         // Per-game settings: a game without its own copy yet (the first start after the update, or a new game)
         // starts from the settings in use, so updating changes nothing until a game's settings are changed.
         seed_game_settings(app.ini);
+        // Assetto Corsa's DLSS and frame generation off once (never another game's); its lines go into the next
+        // launch's launch.txt (take_new_switches_lines).
+        reset_new_switches(app.ini);
         app.s = load_settings(app.ini);
         app.lastSaved = app.s;
         app.sessions = load_sessions(sessions_folder(app.ini));

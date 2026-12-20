@@ -32,11 +32,19 @@ namespace simqvfr::layer {
 
 namespace {
 
+// wmr fixed output (v4d3d11_fixed_again): `chain` is about to be destroyed, so the views last sent on it can't go out
+// again.
+void v4d3d11_forget_fixed_last(XrSwapchain chain) {
+    if (v4d3d11.fixedLastValid && v4d3d11.fixedLast[0].subImage.swapchain == chain)
+        v4d3d11.fixedLastValid = false;
+}
+
 // The D3D11 output chain and compositor, made at the first composition (the game's format, double wide, each eye the
 // native eye at the focus density's scale: quad/output_density.h). Made again larger when a live change wants more
 // than it holds; the old chain goes a few compositions later. False: v4d3d11.failed, with the reason logged once.
 bool v4d3d11_resources(XrSession session, int64_t format) {
     if (v4d3d11.retiredChain && --v4d3d11.retiredFrames <= 0) {
+        v4d3d11_forget_fixed_last(v4d3d11.retiredChain);
         next.DestroySwapchain(v4d3d11.retiredChain);
         v4d3d11.retiredChain = XR_NULL_HANDLE;
     }
@@ -192,6 +200,7 @@ constexpr int kStockIdleFrames = 8;  // the runtime is surely done with the chai
 int stockIdleFrames = 0;
 void v4d3d11_release_for_stock() {
     if (v4d3d11.retiredChain) {
+        v4d3d11_forget_fixed_last(v4d3d11.retiredChain);
         next.DestroySwapchain(v4d3d11.retiredChain);
         v4d3d11.retiredChain = XR_NULL_HANDLE;
         v4d3d11.retiredFrames = 0;
@@ -200,6 +209,7 @@ void v4d3d11_release_for_stock() {
         return;
     const double mb = 4.0 * 2 * v4d3d11.outW * v4d3d11.outH * static_cast<double>(v4d3d11.outImages.size()) /
                       (1024.0 * 1024.0);
+    v4d3d11_forget_fixed_last(v4d3d11.outChain);
     next.DestroySwapchain(v4d3d11.outChain);
     v4d3d11.outChain = XR_NULL_HANDLE;
     v4d3d11.outImages.clear();
@@ -210,20 +220,33 @@ void v4d3d11_release_for_stock() {
 }
 
 // focus_layer: the compositor (no output chain: nothing is composed at native size). False: v4d3d11.failed.
+// With wmr fixed output it is made early, at the game's first colour swapchain (v4d3d11_prepare); a game whose first
+// such chain isn't its eye chain gets it made again here, once, for the eye chain's format (typeless images are read
+// and written through it).
 bool v4d3d11_compositor_ready(int64_t format) {
-    if (v4d3d11.compositor.ready())
+    const DXGI_FORMAT wanted = static_cast<DXGI_FORMAT>(format);
+    if (v4d3d11.compositor.ready() && v4d3d11.compositor.view_format() == wanted)
         return true;
     if (v4d3d11.failed)
         return false;
+    const DXGI_FORMAT made = v4d3d11.compositor.ready() ? v4d3d11.compositor.view_format() : DXGI_FORMAT_UNKNOWN;
     ID3D11Device* device;
     {
         std::lock_guard guard(quad.mutex);
         device = sessionGraphics.d3d11;
     }
-    if (!device || !v4d3d11.compositor.initialize(device, static_cast<DXGI_FORMAT>(format))) {
+    bool remade = false;
+    if (!device || !v4d3d11.compositor.ready_for(device, wanted, &remade)) {
         log_line("views4 d3d11: compositor unavailable; the headset shows views 0-1");
         v4d3d11.failed = true;
         return false;
+    }
+    if (remade) {
+        logf("views4 d3d11: compositor remade for the eye chain's format %lld (made for %d at an earlier swapchain)",
+             static_cast<long long>(format), static_cast<int>(made));
+        std::lock_guard guard(quad.mutex);
+        for (auto& tried : quad.helmetPiecesTried)
+            tried.clear();  // the pieces went with the old compositor: helmet_pieces loads them again
     }
     return true;
 }
@@ -944,6 +967,118 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     return true;
 }
 
+// wmr fixed output on the D3D11 path for separate views (LMU; issue 32), as fixed_output.cpp does it for AC Evo: a frame
+// with nothing composed (the session's first frames, menus before their first composition, loading, Stock) goes out on
+// our output chain at the runtime's recommended eye size, the game's eyes enlarged into it, never on the game's own
+// chain. Windows Mixed Reality shows a smaller picture black, and with LMU's frame 2 (the first with an image, right at
+// FOCUSED) on LMU's own 2542x2478 chain and frame 3 on ours, about 1 start in 3 stayed black (paced at 12.04 ms for
+// the whole session). Each eye: the rect LMU submitted, cut to the part it rendered (qvfr_eye_extent, as views4.cpp's
+// own fallback cuts it), submitted with LMU's pose and FOV. True: `copy` names our chain.
+bool v4d3d11_fixed_upscale(XrSession session, const XrCompositionLayerProjection* proj,
+                           ID3D11Texture2D* const (&eyeImages)[2], int64_t format,
+                           std::vector<XrCompositionLayerProjectionView>& copy, const char* why) {
+    if (!experiment.fixedOutput || copy.size() < 2 || !eyeImages[0] || !eyeImages[1])
+        return false;
+    if (!v4d3d11_resources(session, format) || !v4d3d11.outChain)
+        return false;
+    uint32_t nativeW, nativeH;
+    bool slices;
+    {
+        std::lock_guard guard(quad.mutex);
+        nativeW = quad.nativeW;
+        nativeH = quad.nativeH;
+        slices = v4d3d11.outDensity.slices;
+    }
+    if (!nativeW || !nativeH)
+        return false;
+    // Both eyes cut or neither, as views4.cpp's fallback decides it.
+    unsigned ew[2] = {}, eh[2] = {};
+    bool cut = game->qvfr_eye_extent(ew, eh);
+    for (uint32_t v = 0; v < 2 && cut; ++v) {
+        const XrRect2Di& r = proj->views[v].subImage.imageRect;
+        cut = ew[v] > 0 && eh[v] > 0 && static_cast<int32_t>(ew[v]) <= r.extent.width &&
+              static_cast<int32_t>(eh[v]) <= r.extent.height;
+    }
+    int from[2][4];
+    for (uint32_t v = 0; v < 2; ++v) {
+        const XrRect2Di r = proj->views[v].subImage.imageRect;
+        from[v][0] = r.offset.x;
+        from[v][1] = r.offset.y;
+        from[v][2] = cut ? static_cast<int>(ew[v]) : r.extent.width;
+        from[v][3] = cut ? static_cast<int>(eh[v]) : r.extent.height;
+    }
+    int dst[2][4];
+    for (uint32_t v = 0; v < 2; ++v) {
+        const XrRect2Di r = fixed_output_rect(v, v4d3d11.outW, slices, nativeW, nativeH);
+        dst[v][0] = r.offset.x;
+        dst[v][1] = r.offset.y;
+        dst[v][2] = r.extent.width;
+        dst[v][3] = r.extent.height;
+    }
+    uint32_t index = 0;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    // Bounded, as a composition's: timed out, our chain's last image goes out again (the caller).
+    {
+        FramePartTimer part(FramePart::chain);
+        if (acquire_wait(v4d3d11.outChain, v4d3d11.outPending, kImageWaitNs, kImageWaitTries, index,
+                         "wmr fixed output: output image wait") != XR_SUCCESS)
+            return false;
+    }
+    if (index >= v4d3d11.outImages.size()) {
+        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        return false;
+    }
+    bool ok;
+    {
+        FramePartTimer part(FramePart::compose);
+        ok = v4d3d11.compositor.draw_scaled(eyeImages, from, v4d3d11.outImages[index], dst);
+    }
+    {
+        FramePartTimer part(FramePart::chain);
+        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        v4d3d11.outLast = index;
+    }
+    if (!ok)
+        return false;
+    for (uint32_t v = 0; v < 2; ++v) {
+        copy[v] = proj->views[v];  // LMU's own pose and FOV
+        copy[v].next = nullptr;    // depth info would describe LMU's image
+        copy[v].subImage.swapchain = v4d3d11.outChain;
+        copy[v].subImage.imageRect = fixed_output_rect(v, v4d3d11.outW, slices, nativeW, nativeH);
+        copy[v].subImage.imageArrayIndex = slices ? v : 0;
+        v4d3d11.fixedLast[v] = copy[v];
+    }
+    v4d3d11.fixedLastValid = true;
+    if (v4d3d11.fixedUpscaled++ == 0)
+        logf("wmr fixed output: frame %llu: nothing composed (%s): the game's eyes (%dx%d at %d,%d and %dx%d at %d,%d of "
+             "their images) enlarged into our chain at %ux%u per eye, submitted with the game's own pose and FOV",
+             static_cast<unsigned long long>(endFrames + 1), why, from[0][2], from[0][3], from[0][0], from[0][1],
+             from[1][2], from[1][3], from[1][0], from[1][1], nativeW, nativeH);
+    return true;
+}
+
+// wmr fixed output: a frame with nothing of ours this time (an image wait timed out, the compositor failed): our chain's
+// last image again, with the pose and FOV it was drawn for, so the runtime reprojects it; the game's chain only before
+// ours ever held an image. Separate views (LMU) only: the eye-column games' frames are as before. True: `copy` names
+// our chain.
+bool v4d3d11_fixed_again(std::vector<XrCompositionLayerProjectionView>& copy, const char* why) {
+    if (!experiment.fixedOutput || copy.size() < 2 || !game->qvfr_separate_views())
+        return false;
+    if (!v4d3d11.fixedLastValid) {
+        if (v4d3d11.fixedGameChain++ == 0)
+            logf("wmr fixed output: frame %llu: the game's own chain goes out (%s): nothing of ours drawn yet",
+                 static_cast<unsigned long long>(endFrames + 1), why);
+        return false;
+    }
+    copy[0] = v4d3d11.fixedLast[0];
+    copy[1] = v4d3d11.fixedLast[1];
+    if (v4d3d11.fixedResubmitted++ == 0)
+        logf("wmr fixed output: frame %llu: nothing drawn into our chain this frame (%s): its last image again, with its "
+             "own pose and FOV",
+             static_cast<unsigned long long>(endFrames + 1), why);
+    return true;
+}
+
 }  // namespace
 
 // A frame that goes out with the game's own views 0-1 (no four views: menus, loading, or multi-view without its focus
@@ -979,12 +1114,15 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     Views4Frame frame{};
     const bool recorded = game->qvfr_take_frame(frame);
     std::lock_guard guard(v4d3d11.mutex);
-    const auto fallback = [](const char* why) {
+    // wmr fixed output: not views 0-1 on the game's chain once ours held an image, but our last image again (true).
+    const auto fallback = [&copy](const char* why) {
         ++v4d3d11.fallbacks;
+        const bool again = v4d3d11_fixed_again(copy, why);
         if (v4d3d11.lastFallback != why)
-            logf("views4 d3d11: not composed (%s); the headset shows views 0-1", why);
+            logf("views4 d3d11: not composed (%s); the headset shows %s", why,
+                 again ? "our chain's last image again (wmr fixed output)" : "views 0-1");
         v4d3d11.lastFallback = why;
-        return false;
+        return again;
     };
     const auto it = v4d3d11.chains.find(proj->views[0].subImage.swapchain);
     if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
@@ -1015,6 +1153,15 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             uiMask = views ? game->qvfr_ui_mask() : nullptr;
         }
         if (!views) {
+            // wmr fixed output (issue 32): the game's eyes enlarged into our chain at the recommended size, from the
+            // session's first frame with layers on; never its own smaller chain. Our chain isn't let go for Stock then.
+            if (experiment.fixedOutput) {
+                if (v4d3d11_fixed_upscale(session, proj, eyeImages, it->second.format, copy, "no four views this frame")) {
+                    ++v4d3d11.fallbacks;  // still a frame not composed
+                    return true;
+                }
+                return fallback("no four views this frame");
+            }
             if (stock_active() && ++stockIdleFrames >= kStockIdleFrames && (v4d3d11.outChain || v4d3d11.retiredChain))
                 v4d3d11_release_for_stock();
             return fallback("no four views this frame");
@@ -1194,7 +1341,28 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         copy[v].subImage.imageArrayIndex = slices ? v : 0;
     }
     v4d3d11_crop_mask(copy, helmet.on);
+    if (experiment.fixedOutput && separate) {  // what a frame without anything of ours sends again (v4d3d11_fixed_again)
+        v4d3d11.fixedLast[0] = copy[0];
+        v4d3d11.fixedLast[1] = copy[1];
+        v4d3d11.fixedLastValid = true;
+    }
     return true;
+}
+
+// wmr fixed output: the compositor made as the game makes its first colour swapchain (layerCreateSwapchain), seconds
+// before FOCUSED on WMR, rather than at the first frame with layers: its shaders took ~370 ms there, and that frame is
+// the runtime's first picture (issue 32: frame 2 reached WMR ~370 ms late in every start).
+void v4d3d11_prepare(int64_t format) {
+    if (!experiment.fixedOutput || !experiment.views4ComposeD3D11)
+        return;
+    {
+        std::lock_guard guard(quad.mutex);
+        if (!sessionGraphics.d3d11)
+            return;  // not a D3D11 session: nothing to make (and nothing marked failed)
+    }
+    std::lock_guard guard(v4d3d11.mutex);
+    if (!v4d3d11.compositor.ready() && !v4d3d11.failed)
+        v4d3d11_compositor_ready(format);
 }
 
 // Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or

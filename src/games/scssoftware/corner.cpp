@@ -20,6 +20,7 @@
 #include "../../quad/showcase.h"
 #include "corner_rules.h"
 #include "dlss_probe.h"
+#include "fingerprint.h"
 #include "fixation.h"
 #include "pass_probe.h"
 
@@ -43,6 +44,20 @@ void apply_views() {
             scale_scissors(g.scissorCount, g.scissors, sc);
         g.context->RSSetScissorRects(g.scissorCount, cutNow ? sc : g.scissors);
     }
+}
+
+// The fingerprint window's counters (fingerprint.h): the headset images' are counted under frameMutex.
+fp::Counts fingerprint_counts() {
+    fp::Counts c;
+    c.frames = g.stats.frames;
+    c.cornerFrames = g.stats.cornerFrames;
+    c.rewritten = g.stats.rewritten;
+    c.notRewritten = g.stats.notRewritten;
+    std::lock_guard lock(g.frameMutex);
+    c.scaledBack = g.upscaled;
+    c.cutInstead = g.upscaleMisses;
+    c.fullSize = g.fullImages;
+    return c;
 }
 
 void take_frame_end() {
@@ -156,6 +171,9 @@ void take_frame_end() {
         forcedOff = true;
         simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "forced by [experiment] qvfr_off_test");
     }
+    // A fingerprint failed on an untested build (fingerprint.cpp logged and reported it): Stock, as above.
+    if (!forcedOff && fingerprint_judging() && fingerprint_frame(fingerprint_counts(), !g.stock && !g.scaleMismatch))
+        forcedOff = true;
     if (const bool stock = simqvfr::stock_wanted() || forcedOff; stock != g.stock) {
         g.stock = stock;
         simqvfr::logf("scs corner: showcase: %s from frame %llu", stock ? "Stock" : "QVFR",

@@ -192,6 +192,9 @@ bool copy_settings(const std::wstring& settings, const std::wstring& gameId, con
                 if (const size_t eq = line.find(L'='); eq != std::wstring::npos && eq > 0)
                     WritePrivateProfileStringW(section.c_str(), line.substr(0, eq).c_str(), line.substr(eq + 1).c_str(),
                                                into.c_str());
+    // A game whose DLSS and frame generation switches are its own (Assetto Corsa): one its copy lacks is off, never the
+    // shown game's.
+    own_switches_off_where_missing(gameId, own, into);
     WritePrivateProfileStringW(L"launcher", L"game", gameId.c_str(), into.c_str());
     return true;
 }

@@ -150,7 +150,7 @@ void W0::w5_frame(ID3D11DeviceContext* context) {
     w5SceneCpuFrame_ = 0;
     w5SceneStart_ = 0;
     // The A/B: this frame's block's backend (stops at a fallback).
-    if (w5Ab_ && !w1FellBack_) {
+    if (w5Ab_ && !w1FellBack_ && !quiet_) {  // (0.9.5: no switch in the quiet window)
         const bool nvidia = w5_ab_backend(w1c_.frames, w5Settings_.abFrames) == kW5Nvidia;
         if (nvidia != w1Nvidia_) {
             w1_views_off(context);
@@ -218,8 +218,13 @@ void W0::w5_count(ID3D11DeviceContext* context, int32_t entry, W5Way way, W1Skip
         ++b.eyeAlone;
     w5Census_.add(entry, way);
     w5CensusSince_.add(entry, way);
-    if (way == W5Way::EyeAlone)
+    if (way == W5Way::EyeAlone) {
         w5Left_.add(w5Pending_.on ? w5Pending_.vs : w5_vs_hash(context), entry, why);
+        if (w1FellBack_ && w5EyeAloneFrame_ != current_) {  // (0.9.5: the refusal's gate: frames with a hole after it)
+            w5EyeAloneFrame_ = current_;
+            ++w5EyeAloneAfter_;
+        }
+    }
     else if (w1FellBack_)
         ++w5AfterFallBack_;
 }
@@ -275,8 +280,11 @@ void W0::w5_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
     w5Pending_ = W5Pending();
     if (!p.on)
         return;
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     const auto done = [&](W5Way way, const char* failure) {
         if (way == W5Way::Redrawn) {
             ++w1c_.doubled;
@@ -299,7 +307,7 @@ void W0::w5_redraw(ID3D11DeviceContext* context, const SqvfrDrawCall* call) {
                               sessions_, static_cast<unsigned long long>(current_), w5_kind_name(w5_kind(p.entry)),
                               w1_skip_name(p.why), failure));
         }
-        const double ms = w5_ms_since(t0);
+        const double ms = (timed ? w5_ms_since(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };

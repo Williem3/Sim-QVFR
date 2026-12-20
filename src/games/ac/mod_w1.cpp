@@ -213,7 +213,8 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     }
     if (!w1Timings_.empty())
         w1_read_timings(context);
-    w1_collect(context);
+    if (!quiet_)
+        w1_collect(context);
     w5_frame(context);  // (W5: the frame's backend, the A/B's switch, the last frame's CPU per backend)
     if (w5Settings_.on) {
         layoutProbe_.poll(context);  // (0.8.1: the layout measures back on the GPU, never waited for)
@@ -221,12 +222,13 @@ void W0::w1_frame_begin(ID3D11DeviceContext* context) {
     }
     const uint64_t sceneFrame = counts_.sceneFrames + 1;  // the session's scene frame this one is (when it has eyes)
     const uint32_t every = std::max(1u, w1Settings_.compareEvery);
-    w1CompareFrame_ = settings_.checks && sceneFrame % every == every / 2;  // (0.9.0: only with ac_checks)
-    w1SaveFrame_ = settings_.save && std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
+    w1CompareFrame_ = settings_.checks && !quiet_ && sceneFrame % every == every / 2;  // (0.9.0: only with ac_checks)
+    w1SaveFrame_ = settings_.save && !quiet_ &&
+                   std::find(saveAt_.begin(), saveAt_.end(), sceneFramesTotal_ + 1) != saveAt_.end();
     w1Timed_ = settings_.checks && current_ % kTimeEvery == 0;  // (0.9.0: the GPU timings only with ac_checks)
     // W2 (the headset shows the focus view): a frame in 600 without the second view, its focus picture the frame
     // before's (ac_w2_ab); W1 alone: every 20th frame (ac_w1_ab).
-    w1OffFrame_ = w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
+    w1OffFrame_ = !quiet_ && w2Settings_.on ? w2Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 60 == 59 && !w1CompareFrame_ &&
                                        !w1SaveFrame_
                                  : w1Settings_.ab && w1Timed_ && (current_ / kTimeEvery) % 2 == 1 && !w1CompareFrame_ &&
                                        !w1SaveFrame_;
@@ -406,7 +408,7 @@ bool W0::w1_views_on(ID3D11DeviceContext* context) {
     if (w1ViewsOn_)
         return true;
     // W5's fallback test (ac_w5_refuse_after): NVIDIA's two views "refused" at the first doubled draw past that frame.
-    if (w5Settings_.on && w5Settings_.refuseAfter && w1c_.frames > w5Settings_.refuseAfter) {
+    if (w5Settings_.on && w5Settings_.refuseAfter && w1c_.frames > w5Settings_.refuseAfter && !quiet_) {
         w5RefusedTest_ = true;
         return false;
     }
@@ -540,7 +542,8 @@ void W0::w1_pixel(ID3D11DeviceContext* context, W1Saved& s) {
         return;
     }
     const PsInfo& info = ps_info(ps);
-    if (!info.posTwin || !w1Settings_.pixelTwins) {  // (ac_w1_pixel_twins 0: the game's own, a check of the check)
+    // (0.9.17, the fence cycle's phase e: alpha-to-coverage draws without their twin)
+    if (!info.posTwin || !w1Settings_.pixelTwins || (fenceVar_.noPosTwinA2c && fenceA2c_)) {
         if (info.identified && (info.facts & sqvfr::kMultiViewFactPosition)) {
             ++w1c_.positionNoTwin;
             ++w1Since_.positionNoTwin;
@@ -597,15 +600,19 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         ++w1Since_.outside;
         return;
     }
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    mask_before_draw(context);  // (0.9.5: once per eye pass, at its first depth-tested scene draw; the state put back)
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     const auto skipped = [&](W1Skip why) {
         ++w1c_.skips[static_cast<uint32_t>(why)];
         ++w1Since_.skips[static_cast<uint32_t>(why)];
         w1_views_off(context);
         if (why != W1Skip::OffFrame)
             w5_count(context, entry, W5Way::EyeAlone, why);
-        const double ms = since_ms(t0);
+        const double ms = (timed ? since_ms(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };
@@ -618,7 +625,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         w5Pending_.why = why;
         w5Pending_.vs = w5_vs_hash(context);
         w5Pending_.backend = w1Nvidia_ ? kW5Nvidia : kW5Instancing;
-        const double ms = since_ms(t0);
+        const double ms = (timed ? since_ms(t0) : 0.0);
         w1c_.cpuMs += ms;
         w1Since_.cpuMs += ms;
     };
@@ -645,6 +652,10 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         return skipped(W1Skip::PixelSwapped);
     if (w2Settings_.on && (tracker_.eye() > 1 || !w2Frame_[tracker_.eye()].valid))
         return skipped(W1Skip::NoFocus);
+    // 0.9.17, the fence cycle (ac_qvfr_ab): phase h leaves alpha-to-coverage draws to the eye; phase c redraws every
+    // draw by W5 (the eye's draw the game's own: no twin, no NVIDIA two views).
+    if (fenceVar_.a2cEyeOnly && fenceA2c_) return skipped(W1Skip::FenceEyeOnly);
+    if (fenceVar_.redrawAll && w5Settings_.on) return redraw(W1Skip::FenceRedraw);
     {
         ID3D11GeometryShader* gs = nullptr;
         ID3D11HullShader* hs = nullptr;
@@ -735,7 +746,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
         if (instancedTwins && w5Settings_.on) {
             --w1c_.sceneDraws;
             --w1Since_.sceneDraws;
-            const double ms = since_ms(t0);
+            const double ms = (timed ? since_ms(t0) : 0.0);
             w1c_.cpuMs += ms;
             w1Since_.cpuMs += ms;
             return w1_before(context, entry);  // (instancing now: no NVIDIA's again)
@@ -794,7 +805,7 @@ void W0::w1_before(ID3D11DeviceContext* context, int32_t entry) {
                           two[1].TopLeftY, two[1].Width, two[1].Height, w1AskedW_, w1RealW_, w1RealW_, nr,
                           nr ? " (each moved alike)" : "", s.ps ? "drawn by its pixel-position twin" : "as it is"));
     }
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
 }
@@ -803,8 +814,11 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
     if (!w1Draw_ || !w1Saved_.instanced || !call)
         return false;
     auto* context = static_cast<ID3D11DeviceContext*>(c);
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     W1Saved& s = w1Saved_;
     if (s.layoutTwin)
         context->IASetInputLayout(s.layoutTwin);
@@ -825,15 +839,18 @@ bool W0::on_draw_replace(void* c, int32_t entry, const SqvfrDrawCall* call) {
     }
     if (s.layoutTwin)
         context->IASetInputLayout(s.layout);
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
     return drawn;
 }
 
 void W0::w1_after(ID3D11DeviceContext* context) {
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    // (0.9.7: timed only with ac_checks: a player's launch has no timers per draw)
+    const bool timed = settings_.checks;
+    LARGE_INTEGER t0 = {};
+    if (timed)
+        QueryPerformanceCounter(&t0);
     W1Saved& s = w1Saved_;
     if (w1Settings_.viewsPerDraw)
         w1_views_off(context);
@@ -862,7 +879,7 @@ void W0::w1_after(ID3D11DeviceContext* context) {
     drop(s.layout);
     s = W1Saved();
     w1Draw_ = false;
-    const double ms = since_ms(t0);
+    const double ms = (timed ? since_ms(t0) : 0.0);
     w1c_.cpuMs += ms;
     w1Since_.cpuMs += ms;
 }
@@ -877,10 +894,13 @@ void W0::w1_scene_end(ID3D11DeviceContext* context) {
         w1_stamp(context, e * 2 + 1);
         w5_scene_cpu(false);
     }
+    mask_scene_end(context, e);
     if (!sceneWide_.widened || !sceneResource_ || w1OffFrame_)
         return;
-    if (w2Settings_.on)
+    if (w2Settings_.on) {
         w2_snapshot(context, e);  // (W2: the room holds the focus view: W1's same-camera compare doesn't apply)
+        fgen_scene_end(context, e);  // (0.9.8: frame generation's inputs, the depth complete)
+    }
     else if (w1CompareFrame_ && (e == 0 || e == 1))
         w1_compare(context, e);
     if (w1SaveFrame_ && e == 0) {

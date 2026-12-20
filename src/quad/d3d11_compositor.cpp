@@ -1,5 +1,6 @@
 #include "d3d11_compositor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -12,14 +13,14 @@ namespace simqvfr {
 
 bool D3D11Compositor::initialize(ID3D11Device* device, DXGI_FORMAT viewFormat) {
     shutdown();
-    Com<ID3DBlob> vs, ps, lightPs, helmetPs, focusPs, gradePs, errors;
+    Com<ID3DBlob> vs, ps, lightPs, helmetPs, focusPs, gradePs, scalePs, errors;
     const auto compile = [&](const char* entry, const char* profile, Com<ID3DBlob>& blob) {
         return SUCCEEDED(D3DCompile(kComposeShader, sizeof(kComposeShader) - 1, "quad-compose", nullptr, nullptr, entry,
                                     profile, 0, 0, &blob, &errors));
     };
     if (!compile("VS", "vs_5_0", vs) || !compile("PS", "ps_5_0", ps) || !compile("LightPS", "ps_5_0", lightPs) ||
         !compile("HelmetLayerPS", "ps_5_0", helmetPs) || !compile("FocusLayerPS", "ps_5_0", focusPs) ||
-        !compile("GradePS", "ps_5_0", gradePs)) {
+        !compile("GradePS", "ps_5_0", gradePs) || !compile("UpscalePS", "ps_5_0", scalePs)) {
         logf("d3d11 compositor: shader compile failed: %s",
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return false;
@@ -57,6 +58,8 @@ bool D3D11Compositor::initialize(ID3D11Device* device, DXGI_FORMAT viewFormat) {
                                                   &focusPs_)) &&
               SUCCEEDED(device->CreatePixelShader(gradePs->GetBufferPointer(), gradePs->GetBufferSize(), nullptr,
                                                   &gradePs_)) &&
+              SUCCEEDED(device->CreatePixelShader(scalePs->GetBufferPointer(), scalePs->GetBufferSize(), nullptr,
+                                                  &scalePs_)) &&
               SUCCEEDED(device->CreateSamplerState(&sampler, &sampler_)) &&
               SUCCEEDED(device->CreateBlendState(&blend, &lightBlend_)) &&
               SUCCEEDED(device->CreateRasterizerState(&raster, &scissored_)) &&
@@ -78,6 +81,19 @@ bool D3D11Compositor::initialize(ID3D11Device* device, DXGI_FORMAT viewFormat) {
     viewFormat_ = viewFormat;
     ready_ = true;
     logf("d3d11 compositor: ready (view format %d)", viewFormat);
+    return true;
+}
+
+bool D3D11Compositor::ready_for(ID3D11Device* device, DXGI_FORMAT viewFormat, bool* remade) {
+    if (remade)
+        *remade = false;
+    if (ready_ && viewFormat_ == viewFormat)
+        return true;
+    const bool was = ready_;
+    if (!initialize(device, viewFormat))
+        return false;
+    if (remade)
+        *remade = was;
     return true;
 }
 
@@ -286,6 +302,83 @@ bool D3D11Compositor::draw_graded(ID3D11Texture2D* const (&sources)[2], const in
     return finish();
 }
 
+bool D3D11Compositor::draw_scaled(ID3D11Texture2D* const (&sources)[2], const int (&from)[2][4], ID3D11Texture2D* output,
+                                  const int (&dst)[2][4]) {
+    if (!ready_ || !scalePs_ || !output || !sources[0] || !sources[1])
+        return false;
+    D3D11_TEXTURE2D_DESC sd[2];
+    for (int eye = 0; eye < 2; ++eye) {
+        sources[eye]->GetDesc(&sd[eye]);
+        const int* f = from[eye];
+        if (f[0] < 0 || f[1] < 0 || f[2] <= 0 || f[3] <= 0 || static_cast<UINT>(f[0] + f[2]) > sd[eye].Width ||
+            static_cast<UINT>(f[1] + f[3]) > sd[eye].Height || sd[eye].SampleDesc.Count != 1)
+            return false;
+    }
+    if (sd[0].Format != sd[1].Format)
+        return false;  // one texture holds both
+    // Both regions side by side in our own texture (shader-readable whatever the runtime made the game's images with).
+    const UINT width = static_cast<UINT>(from[0][2] + from[1][2]);
+    const UINT height = static_cast<UINT>((std::max)(from[0][3], from[1][3]));
+    D3D11_TEXTURE2D_DESC have{};
+    if (scaleSource_)
+        scaleSource_->GetDesc(&have);
+    if (!scaleSource_ || have.Width != width || have.Height != height || have.Format != sd[0].Format) {
+        if (scaleSource_)
+            sources_.erase(scaleSource_.Get());  // its view goes with it
+        scaleSource_.Reset();
+        D3D11_TEXTURE2D_DESC own{width, height, 1, 1, sd[0].Format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+        if (FAILED(device_->CreateTexture2D(&own, nullptr, &scaleSource_))) {
+            scaleSource_.Reset();
+            return false;
+        }
+    }
+    ID3D11ShaderResourceView* srv = source(scaleSource_.Get());
+    if (!srv)
+        return false;
+    D3D11_TEXTURE2D_DESC od;
+    output->GetDesc(&od);
+    ID3D11DeviceContext* c = deferred_.Get();
+    UINT x = 0;
+    float region[2][4];
+    for (int eye = 0; eye < 2; ++eye) {
+        const D3D11_BOX box{static_cast<UINT>(from[eye][0]), static_cast<UINT>(from[eye][1]), 0,
+                            static_cast<UINT>(from[eye][0] + from[eye][2]), static_cast<UINT>(from[eye][1] + from[eye][3]),
+                            1};
+        c->CopySubresourceRegion(scaleSource_.Get(), 0, x, 0, 0, sources[eye], 0, &box);
+        region[eye][0] = static_cast<float>(x) / static_cast<float>(width);
+        region[eye][1] = 0;
+        region[eye][2] = static_cast<float>(from[eye][2]) / static_cast<float>(width);
+        region[eye][3] = static_cast<float>(from[eye][3]) / static_cast<float>(height);
+        x += static_cast<UINT>(from[eye][2]);
+    }
+    ID3D11SamplerState* sampler = sampler_.Get();
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c->VSSetShader(vs_.Get(), nullptr, 0);
+    c->PSSetShader(scalePs_.Get(), nullptr, 0);
+    c->PSSetSamplers(0, 1, &sampler);
+    c->PSSetShaderResources(0, 1, &srv);  // t0, outerTex: UpscalePS reads its outerSrc region
+    for (int eye = 0; eye < 2; ++eye) {
+        ID3D11RenderTargetView* rtv = target(output, viewFormat_, od.ArraySize > 1 ? static_cast<UINT>(eye) : 0);
+        if (!rtv)
+            return discard();
+        c->OMSetRenderTargets(1, &rtv, nullptr);
+        float constants[kComposeConstants] = {};
+        for (int i = 0; i < 4; ++i)
+            constants[20 + i] = region[eye][i];  // outerSrc
+        if (!set_constants(eye, constants))
+            return discard();
+        const D3D11_VIEWPORT viewport{static_cast<float>(dst[eye][0]), static_cast<float>(dst[eye][1]),
+                                      static_cast<float>(dst[eye][2]), static_cast<float>(dst[eye][3]), 0, 1};
+        c->RSSetViewports(1, &viewport);
+        c->Draw(3, 0);
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    c->PSSetShaderResources(0, 1, &none);
+    ID3D11RenderTargetView* noTarget = nullptr;
+    c->OMSetRenderTargets(1, &noTarget, nullptr);
+    return finish();
+}
+
 bool D3D11Compositor::draw_helmet_layer(ID3D11Texture2D* views, ID3D11Texture2D* target_, const HelmetLayerDraw& d) {
     if (!ready_ || !views || !target_ || !has_helmet_pieces())
         return false;
@@ -368,6 +461,8 @@ void D3D11Compositor::shutdown() {
     helmetPs_.Reset();
     focusPs_.Reset();
     gradePs_.Reset();
+    scalePs_.Reset();
+    scaleSource_.Reset();
     for (auto& buffer : constants_)
         buffer.Reset();
     sampler_.Reset();

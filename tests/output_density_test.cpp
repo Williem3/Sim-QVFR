@@ -58,6 +58,11 @@ Chain chain(uint32_t nativeW, uint32_t nativeH, uint32_t maxW, uint32_t maxH, in
 uint32_t offer_width(uint32_t maxRectW, bool pair) { return maxRectW / (pair ? 2 : 1); }
 uint32_t composer_eye_width(uint32_t nativeW, uint32_t maxW) { return maxW ? std::min(nativeW, maxW / 2) : nativeW; }
 uint32_t composer_eye_height(uint32_t nativeH, uint32_t maxH) { return maxH ? std::min(nativeH, maxH) : nativeH; }
+// session.cpp's per-view offer: the native size scaled, within [64, max] per axis.
+OfferSize offer_view(uint32_t nativeW, uint32_t nativeH, double scaleW, double scaleH, uint32_t maxW, uint32_t maxH) {
+    return {std::clamp(static_cast<uint32_t>(nativeW * scaleW), 64u, maxW),
+            std::clamp(static_cast<uint32_t>(nativeH * scaleH), 64u, maxH)};
+}
 }  // namespace dev
 
 }  // namespace
@@ -262,5 +267,42 @@ int SIM_QVFR_TEST_MAIN() {
               shrunk.dst[0][2] == 3300,
           "fixed: a live periphery region enlarged over the whole eye too");
     check(fixed_output_upscale(0, 1291, ace, 3300, 3300, 3228).dst[0][2] == 0, "fixed: no game image: nothing drawn");
+    // Uneven IPD (a Pimax Crystal Light at 31 / 33 mm): eyes of 4312x5102 and 4588x5102 natively, LMU's 0.7114 x 0.434
+    // views. Per view they were offered 3067 and 3263 wide, and the game took view 0's size for both: one size now.
+    {
+        const OfferSize maxView{16384, 16384};
+        const OfferSize a = dev::offer_view(4312, 5102, 0.7114, 0.434, maxView.w, maxView.h);
+        const OfferSize b = dev::offer_view(4588, 5102, 0.7114, 0.434, maxView.w, maxView.h);
+        const OfferSize both = offer_common_size(a, b, maxView, maxView);
+        check(a.w != b.w && both.w == b.w && both.h == a.h && both.h == b.h,
+              "uneven IPD: both eyes offered one size, the larger width");
+        check(both.w == 3263 && both.h == 2214, "uneven IPD: 3263x2214, eye 1's width");
+        // Even eyes: exactly the per-view offer as before.
+        const OfferSize even = dev::offer_view(4312, 5102, 0.7114, 0.434, maxView.w, maxView.h);
+        const OfferSize same = offer_common_size(even, even, maxView, maxView);
+        check(same.w == even.w && same.h == even.h, "even eyes: the offer unchanged");
+        // The larger past one view's own maximum: both at the smaller maximum, still equal.
+        const OfferSize maxA{3100, 16384}, maxB{4000, 16384};
+        const OfferSize ca = dev::offer_view(4312, 5102, 0.7114, 0.434, maxA.w, maxA.h);
+        const OfferSize cb = dev::offer_view(4588, 5102, 0.7114, 0.434, maxB.w, maxB.h);
+        const OfferSize clamped = offer_common_size(ca, cb, maxA, maxB);
+        check(ca.w == 3067 && cb.w == 3263 && clamped.w == 3100 && clamped.h == 2214,
+              "uneven IPD: the larger past one view's maximum: both at the smaller maximum");
+        // Heights differing too: the larger of each axis.
+        const OfferSize tall = offer_common_size({3000, 2300}, {3200, 2200}, maxView, maxView);
+        check(tall.w == 3200 && tall.h == 2300, "uneven eyes: the larger of each axis");
+        // Not resized (eye_scale 100%, QVFR off): the runtime's own sizes, made one, within the smaller maximum.
+        const OfferSize n0{4312, 5102}, n1{4588, 5102};
+        const OfferSize native =
+            offer_common_size(n0, n1, offer_rect_limit(16384, 16384), offer_rect_limit(16384, 16384));
+        check(native.w == 4588 && native.h == 5102, "not resized: both eyes at the larger native 4588x5102");
+        const OfferSize nativeClamped =
+            offer_common_size(n0, n1, offer_rect_limit(16384, 16384), offer_rect_limit(4400, 5000));
+        check(nativeClamped.w == 4400 && nativeClamped.h == 5000, "not resized: both at the smaller maximum");
+        const OfferSize noLimit = offer_common_size(n0, n1, offer_rect_limit(0, 0), offer_rect_limit(0, 0));
+        check(noLimit.w == 4588 && noLimit.h == 5102, "not resized: a maximum of 0 is no limit");
+        // Control: without the common size the eyes stay unequal (what LMU refuses).
+        check(n0.w != n1.w, "not resized control: the runtime's eyes differ");
+    }
     return test_result();
 }

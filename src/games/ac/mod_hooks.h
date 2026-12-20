@@ -20,6 +20,6 @@ bool hooks_install(const SqvfrHost* host, ID3D11DeviceContext* context, W0* w0, 
 void hooks_uninstall(const SqvfrHost* host);
 bool hooks_installed();
 // The D3D11 entries observed (bits of SQVFR_D3D11_*); `w1`: W1's too (ExecuteCommandList).
-uint32_t hooks_wanted(bool w0, bool probe, bool w1 = false);
+uint32_t hooks_wanted(bool w0, bool probe, bool w1 = false, bool fg = false, bool look = false, bool watch = false);
 
 }  // namespace acmod

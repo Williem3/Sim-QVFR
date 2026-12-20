@@ -122,7 +122,7 @@ enum class W5Way : int { Doubled = 0, Redrawn = 1, EyeAlone = 2, Count = 3 };
 // The reasons a draw is redrawn rather than doubled (instancing's limits; NVIDIA's too for the stages and missing twins).
 inline bool w5_redrawable(W1Skip why) {
     return why == W1Skip::Indirect || why == W1Skip::Stages || why == W1Skip::VsUnseen || why == W1Skip::VsRefused ||
-           why == W1Skip::Layout || why == W1Skip::LayoutUnknown;
+           why == W1Skip::Layout || why == W1Skip::LayoutUnknown || why == W1Skip::FenceRedraw;
 }
 
 struct W5Census {

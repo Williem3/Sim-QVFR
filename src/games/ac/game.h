@@ -22,7 +22,13 @@
 //    race's start) and into the submitted layer, and offers the periphery's size over the kept share; the mod's room,
 //    box and atlas follow from the cropped eye and the launch's layout, its boxes kept inside the cropped view. The
 //    game takes its projection once per start, so with peripheryNextStart the layer holds the launch's crop until the
-//    next race (live_ini.cpp crop_held), the headset menu and the launcher say so.
+//    next race (live_ini.cpp crop_held), the headset menu and the launcher say so;
+//  - upscalerService (mod 0.9.22): the mod's views through the core's upscaler service, driven by the player's [dlss]
+//    on: the launcher's DLSS (or FSR) card, the game's first settings copy with DLSS off;
+//  - frameGen (mod 0.9.22): Sim-QVFR's frame generation from the mod's vectors, driven by [experiment] framegen: the
+//    launcher's Frame generation card and the headset menu's section, as for LMU and ACE;
+//  - noTextureSharpening (mod 0.9.23): the mod applies no mip bias (it hooks no sampler state), so no Texture sharpening
+//    row is offered for it.
 // Not multiView (the layer's room beside each eye, LMU's layout: the mod's own room replaces it), nativeQuadViews (the
 // runtime's composition, untried with this mod), eyeOff, focusMask, showcase or gpuRegulator (each needs the mod's
 // passes to change), nor the features tied to another game's code.
@@ -43,9 +49,10 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     L"",
     L"system\\x64\\openvr_api.dll",
     // features (above): the helmet, live resolution (the focus; the periphery at the next race), the FOV crop (at the
-    // next race), sharpening (with colour correction), the Rendering card's multi-view.
+    // next race), sharpening (with colour correction), the Rendering card's multi-view, DLSS / FSR, frame generation.
     {.helmet = true, .liveResolution = true, .fovCrop = true, .objectDetail = false, .sharpening = true,
-     .multiViewSwitch = true, .peripheryNextStart = true},
+     .multiViewSwitch = true, .peripheryNextStart = true, .upscalerService = true, .frameGen = true,
+     .noTextureSharpening = true},
     nullptr,  // builds: none pinned (anyBuild)
     0,
     false,    // earlyLoad

@@ -19,6 +19,7 @@
 #include "../../engine/nr_settings.h"
 #include "../../engine/nvapi_gpus.h"
 #include "../../games/game.h"
+#include "../upscaler_card.h"
 #include "card.h"
 #include "controls.h"
 #include "form.h"
@@ -41,14 +42,21 @@ bool fsr_pc() {
 // The game's own DLSS runs inside its TAA chain (ATS, ETS2: games::dlss_in_game_chain): fewer options, a TAA note.
 bool dlss_in_chain() { return games::dlss_in_game_chain(games::launcher_game().features); }
 
-bool fsr_chosen() { return fsr_pc() || (dlss_in_chain() && app.s.dlss.upscaler == 1); }
+// A game a mod brings that runs its views through the upscaler service (mod.json "features": {"upscaler": true}): the
+// service's controls only (no light glow, cars' motion or DLSS-NR: one game's own).
+bool service_game() {
+    return upscaler_service_game(games::launcher_game().features);
+}
+
+bool fsr_chosen() {
+    return fsr_pc() || ((dlss_in_chain() || service_game()) && app.s.dlss.upscaler == 1);
+}
 
 const wchar_t* upscaler_name() { return fsr_chosen() ? L"FSR" : L"DLSS"; }
 
 bool own_upscaler_available(std::wstring* why) {
     std::wstring reason;
-    if (!game_has(&games::GameFeatures::sideLoadedDlss))
-        reason = not_yet();
+    if (!game_has(&games::GameFeatures::sideLoadedDlss) && !service_game()) reason = not_yet();
     if (why)
         *why = reason;
     return reason.empty();
@@ -630,9 +638,15 @@ void dlss_rows(Body& b) {
             b.note(tr(L"A change rebuilds DLSS in a running game: a short stutter."));
             return;
         }
-        b.popup(kDlssSharpening, tr(L"Texture sharpening"),
+        if (texture_sharpening_row(games::launcher_game().features))  // (none where the mod applies no mip bias)
+            b.popup(
+                kDlssSharpening, tr(L"Texture sharpening"),
                 tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
                 names_of(kDlssTextureSharpening));
+        if (service_game()) {  // the upscaler service: no light glow or cars' motion
+            b.note(tr(L"A change rebuilds DLSS in a running game: a short stutter."));
+            return;
+        }
         b.popup(kDlssGlow, tr(L"Light glow"), tr(kDlssLightGlow[dlss_choice_index(kDlssLightGlow, d.lightGlow, true)].name),
                 names_of(kDlssLightGlow));  // a pop-up: four choices, one long, don't fit a narrow card's segments
         b.more(tr(L"advanced options"), {tr(L"Other cars’ motion"), tr(L"Cars’ motion from")}, [](Body& m) {
@@ -678,6 +692,19 @@ Card dlss_card() {
                      {tr(L"Upscaler"), tr(L"FSR version"), L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"),
                       tr(L"Periphery preset")},
                      chain_upscaler_rows);
+            return;
+        }
+        if (service_game()) {  // the upscaler service: DLSS or FSR under one switch, as the SCS games'
+            const bool fsr = app.s.dlss.upscaler == 1;
+            const std::wstring label = fsr ? tr(L"Use FSR") : tr(L"Use DLSS");
+            b.toggle(kDlssOn, label, on,
+                     !on   ? std::wstring(tr(L"Off"))
+                     : fsr ? std::wstring(tr(L"Native AA on the periphery, native AA or an upscale on the focus."))
+                           : std::wstring(tr(L"DLAA on the periphery, DLAA or an upscale on the focus.")));
+            std::vector<std::wstring> rows = {tr(L"Upscaler"),    tr(L"FSR version"),  L"nvngx_dlss.dll",
+                                              tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")};
+            if (texture_sharpening_row(games::launcher_game().features)) rows.push_back(tr(L"Texture sharpening"));
+            b.reveal(kDlssOn, on, label, rows, chain_upscaler_rows);
             return;
         }
         b.toggle(kDlssOn, tr(L"Use DLSS"), on,
@@ -789,9 +816,14 @@ void fsr_rows(Body& b) {
         b.note(tr(L"A change rebuilds FSR in a running game: a short stutter."));
         return;
     }
-    b.popup(kDlssSharpening, tr(L"Texture sharpening"),
-            tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
-            names_of(kDlssTextureSharpening));
+    if (texture_sharpening_row(games::launcher_game().features))  // (none where the mod applies no mip bias)
+        b.popup(kDlssSharpening, tr(L"Texture sharpening"),
+                tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
+                names_of(kDlssTextureSharpening));
+    if (service_game()) {  // the upscaler service: no light glow or cars' motion
+        b.note(tr(L"A change rebuilds FSR in a running game: a short stutter."));
+        return;
+    }
     // The lights' glow under FSR: Bright lights only (Low and High lower DLSS's exposure; FSR's has no scale).
     b.popup(kDlssGlow, tr(L"Light glow"), tr(kFsrLightGlow[dlss_choice_index(kFsrLightGlow, d.lightGlow, true)].name),
             names_of(kFsrLightGlow));
@@ -818,6 +850,11 @@ Card fsr_card() {
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         if (dlss_in_chain())
             b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
+        else if (service_game() && !texture_sharpening_row(games::launcher_game().features))
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
+        else if (service_game())
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening")},
+                     fsr_rows);
         else
             b.reveal(kDlssOn, on, tr(L"Use FSR"),
                      {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"),
@@ -837,7 +874,7 @@ Card fsr_card() {
 
 // The Picture tab's cards by their ids (core_cards.h, today's order there), each where its game has the feature.
 bool picture_core_card(const std::string& id, Card& out) {
-    const bool dlss = game_has(&games::GameFeatures::sideLoadedDlss);
+    const bool dlss = upscaler_card_game(games::launcher_game().features);
     if (id == "resolution")
         out = resolution_card();
     else if (id == "foveation")
@@ -860,9 +897,10 @@ bool picture_core_card(const std::string& id, Card& out) {
     else if (id == "dlss" && dlss && !fsr_pc())
         out = dlss_card();
     else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on &&
-             !dlss_in_chain())  // DLSS-NR: not in the SCS games' chain
+             own_tuning_rows(games::launcher_game().features))  // DLSS-NR: not in a TAA chain, nor the service's
         out = nr_card();
-    else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())  // Sim-QVFR's own (LMU, ACE): after the upscaler's
+    // Sim-QVFR's own frame generation (GameFeatures::frameGen): after the upscaler's
+    else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())
         out = own_fg_card();
     // "foveated_dlss" and "frame_generation" (Cheeky's, gone in 2.0.1): known ids a layout may still name, no card.
     else

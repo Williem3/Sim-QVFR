@@ -9,6 +9,9 @@
 //    (640x512 asked, 400x320 drawn, the box kept), each with the room's geometry against the reference;
 //  - the log: the room, the size change, the clamp, W3's compares PASS, the W3 verdict PASS.
 #include <windows.h>
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -22,11 +25,14 @@
 #include <vector>
 
 #include "games/ac/game.h"
+#include "games/qvfr_off.h"
 #include "log.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod_loader.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/views4_layout.h"
+#include "games/ac/mod_gate_logic.h"
+#include "games/ac/mod_look_logic.h"
 #include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
@@ -204,6 +210,7 @@ struct Game {
     int frames = 0;
     std::function<void()> between;  // called between the eyes (a late xrLocateViews)
     std::function<void()> early;    // called after the frame's first call, before eye 0's scene (0.8.1)
+    bool hwResolve = false;         // 0.9.19: the scene resolved by ResolveSubresource this frame (no resolve draw)
     bool make() {
         ID3D11Device* d = g->d;
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -253,11 +260,15 @@ struct Game {
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
             c->VSSetShader(g->fullVs.Get(), nullptr, 0);
-            c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
             ID3D11ShaderResourceView* s = sceneSrv.Get();
-            c->PSSetShaderResources(0, 1, &s);
-            c->Draw(3, 0);
-            c->PSSetShaderResources(0, 2, none);
+            if (hwResolve) {
+                c->ResolveSubresource(resolve.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            } else {
+                c->PSSetShader(g->resolvePs.Get(), nullptr, 0);
+                c->PSSetShaderResources(0, 1, &s);
+                c->Draw(3, 0);
+                c->PSSetShaderResources(0, 2, none);
+            }
             r = finalRtv[eye].Get();
             c->OMSetRenderTargets(1, &r, nullptr);
             viewport();
@@ -276,6 +287,35 @@ struct Game {
 
 std::string log_text() { return read_text(simqvfr::log_file()); }
 
+// 0.9.13 (the look probe's saves): a PNG's mean luminance on its 8-bit codes (Rec. 709 weights), by WIC; -1 unread.
+double png_mean(const std::wstring& path, UINT& w, UINT& h) {
+    w = h = 0;
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> fr;
+    ComPtr<IWICFormatConverter> conv;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) ||
+        FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) ||
+        FAILED(dec->GetFrame(0, &fr)) || FAILED(f->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(fr.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0,
+                                WICBitmapPaletteTypeCustom)) ||
+        FAILED(conv->GetSize(&w, &h)) || !w || !h)
+        return -1;
+    std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4);
+    if (FAILED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data()))) return -1;
+    double sum = 0;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) sum += acmod::look_luma(px[i], px[i + 1], px[i + 2]);
+    return sum / (static_cast<double>(w) * h);
+}
+// The file a "save <tag>: written <path> (" line of the core names.
+std::wstring saved_path(const std::string& log, const std::string& tag) {
+    const size_t at = log.find("save " + tag + ": written ");
+    if (at == std::string::npos) return L"";
+    const size_t p0 = at + tag.size() + 15, p1 = log.find(" (", p0);
+    const std::string p = log.substr(p0, p1 - p0);
+    return std::wstring(p.begin(), p.end());
+}
 
 // The scene drawn with focus edges `fe` (the reference), `fw` x `fh`, the screen plane by the eye pixel each focus pixel
 // shows; RGB floats.
@@ -342,6 +382,16 @@ int SIM_QVFR_TEST_MAIN() {
     WritePrivateProfileStringW(L"mod_ac", L"ac_w3_box_at_eye", L"0", ini.c_str());
     const bool boxAtEye = false;
 #endif
+#ifdef SQVFR_AC_W3_MASK
+    WritePrivateProfileStringW(L"mod_ac", L"ac_fg_probe", L"1", ini.c_str());  // (0.9.5: the probe beside the mask)
+#endif
+#ifdef SQVFR_AC_OFF_TEST
+    WritePrivateProfileStringW(L"mod_ac", L"ac_cost_window", L"10:100", ini.c_str());  // (the quiet window in 120 frames)
+#endif
+#ifdef SQVFR_AC_LOOK
+    WritePrivateProfileStringW(L"mod_ac", L"ac_look_probe", L"1", ini.c_str());  // (0.9.13: the look probe, stock)
+    WritePrivateProfileStringW(L"mod_ac", L"ac_qvfr_ab", L"1", ini.c_str());     // (0.9.17: the fence measure, stock)
+#endif
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
     const size_t logStart = log_text().size();
     std::wstring path = SQVFR_AC_DLL;
@@ -353,6 +403,187 @@ int SIM_QVFR_TEST_MAIN() {
     check(a != nullptr, ("Assetto Corsa's mod loads" + (why.empty() ? std::string() : ": " + why)).c_str());
     if (!a)
         return test_result();
+#ifdef SQVFR_AC_OFF_TEST
+    // 0.9.5, the off test ([experiment] qvfr_off_test=1): QVFR refused at the start with the core's notice, the game drawn
+    // as stock (nothing widened), W0 only timing it: the stock numbers written to the log's folder for the cost line.
+    {
+        simqvfr::games::qvfr_off_reset_for_tests();
+        simqvfr::games::qvfr_off_test_set_for_tests(1);
+        a->instance_created(ini.c_str(), L"views4");
+        simqvfr::games::QvfrStart s0;
+        s0.layout = simqvfr::views4_layout(0.5, 0.35, 0.35);
+        s0.focusFraction = s0.focusFractionY = 0.35;
+        s0.ini = ini.c_str();
+#ifdef SQVFR_AC_OFF_TEST_CORE_SKIP
+        // As a real launch: the core skips the game's qvfr_start under qvfr_off_test=1 (xr_layer.cpp, "QVFR's start
+        // skipped") and says "qvfr off" itself; the mod hears only instance_created, views_offered, the sessions.
+        simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        (void)s0;
+#else
+        check(!a->qvfr_start(s0), "the off test: QVFR refused at the start");
+#endif
+        const UINT SW = 800, SH = 640;
+        a->views_offered(SW, SH);
+        const SqvfrHost& h0 = simqvfr::mod_api::host_table();
+        ComPtr<ID3D11Device> d0;
+        ComPtr<ID3D11DeviceContext> c0;
+        D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d0, nullptr, &c0);
+        if (d0)
+            a->d3d11_session(d0.Get());
+        check(d0 && h0.d3d11_hooks_installed() == 1, "the off test: the session observed (to time it)");
+        Gpu g0;
+        g0.d = d0.Get();
+        g0.c = c0.Get();
+        Game stockGame;
+        stockGame.g = &g0;
+        stockGame.W = SW;
+        stockGame.H = SH;
+        const bool made = d0 && g0.make() && stockGame.make();
+        D3D11_TEXTURE2D_DESC sd = {};
+        if (made)
+            stockGame.scene->GetDesc(&sd);
+        check(made && sd.Width == SW, "the off test: the game's targets as it asks them (nothing widened)");
+#ifdef SQVFR_AC_LOOK
+        const int stockFrames = 960;  // (0.9.13: past the look probe's first samples, a flicker window and a save)
+#else
+        const int stockFrames = 120;
+#endif
+        for (int f = 0; made && f < stockFrames; ++f) {
+#ifndef SQVFR_AC_LOOK
+            stockGame.hwResolve = f % 10 == 9;  // (0.9.19: the game's ResolveSubresource goes through untouched)
+#endif
+            stockGame.frame();
+            a->frame_end();
+            c0->Flush();  // (the game's present does it)
+            if (f % 50 == 0) Sleep(1);
+        }
+#ifdef SQVFR_AC_LOOK
+        UINT fw0 = 0, fh0 = 0;
+        const std::vector<uint8_t> final0 =
+            made ? g0.read(stockGame.finalTex[0].Get(), 4, fw0, fh0) : std::vector<uint8_t>();
+#endif
+        a->session_destroyed();
+        const std::string log0 = log_text().substr(logStart);
+#ifdef SQVFR_AC_LOOK
+        {  // 0.9.17: the fence measure in the off test: eye 0 as stock, phase stock, no switch, no marker
+            const size_t at = log0.find("ac gate fence-flips: phase=stock (Sim-QVFR off) view=eye0 frames=");
+            const std::string fence =
+                at == std::string::npos ? std::string() : log0.substr(at, log0.find('\n', at) - at);
+            std::printf("    %s\n", fence.c_str());
+            check(log0.find("ac fence: on (ac_qvfr_ab 1, session 1): the off test") != std::string::npos &&
+                      !fence.empty() && fence.find("frames=0 ") == std::string::npos &&
+                      log0.find("ac fence ab: the marker") == std::string::npos &&
+                      log0.find("view=eye0_focus_scene") == std::string::npos,
+                  "the fence measure, stock: eye 0 measured as phase stock (no focus view, no marker)");
+        }
+        {
+            // The probe's final numbers against the eye's final read here on the same grid (still frames: the same).
+            std::vector<float> grid(static_cast<size_t>(acmod::kLookGridW) * acmod::kLookGridH * 4);
+            for (uint32_t y = 0; y < acmod::kLookGridH && !final0.empty(); ++y)
+                for (uint32_t x = 0; x < acmod::kLookGridW; ++x) {
+                    const uint32_t px = static_cast<uint32_t>((x + 0.5) * fw0 / acmod::kLookGridW),
+                                   py = static_cast<uint32_t>((y + 0.5) * fh0 / acmod::kLookGridH);
+                    for (int k = 0; k < 4; ++k)
+                        grid[(static_cast<size_t>(y) * acmod::kLookGridW + x) * 4 + k] =
+                            final0[(static_cast<size_t>(py) * fw0 + px) * 4 + k] / 255.0f;
+                }
+            const acmod::LookPicture want =
+                acmod::look_picture(grid.data(), acmod::kLookGridW, acmod::kLookGridH, 0, acmod::kLookGridH);
+            const auto line = [&](const char* t) {
+                const size_t at = log0.find(t);
+                return at == std::string::npos ? std::string() : log0.substr(at, log0.find('\n', at) - at);
+            };
+            const std::string sample = line("ac look (session 1, scene frame 300, eye 0, stock)"),
+                              flicker = line("ac look flicker (session 1, eye 0, scene frames 601..720, stock)"),
+                              saved = line("ac look save 1 (session 1"), gate = line("ac gate look: "),
+                              control = line("ac gate look control: "), readers = line("ac look readers (session 1)");
+            std::printf("    %s\n    %s\n    %s\n    %s\n    %s\n    %s\n", sample.c_str(), flicker.c_str(),
+                        saved.c_str(), readers.c_str(), gate.c_str(), control.c_str());
+            double mean = -1;
+            const size_t m = sample.find("(8-bit steps, as stored): mean ");
+            if (m != std::string::npos) mean = std::atof(sample.c_str() + m + 31);
+            char what[300];
+            std::snprintf(what, sizeof(what),
+                          "the look probe, stock: eye 0's final mean %.2f in its line, %.2f from the final read here",
+                          mean, want.mean);
+            check(!sample.empty() && std::fabs(mean - want.mean) < 0.15 &&
+                      sample.find("no widened target") != std::string::npos,
+                  what);
+            check(!flicker.empty() && flicker.find("alternations 0;") != std::string::npos,
+                  ("the look probe, stock: a still view's flicker window, no alternation: " + flicker).c_str());
+            check(saved.find("a still moment") != std::string::npos && saved.find("NOT queued") == std::string::npos,
+                  ("the look probe, stock: the first save at a still moment: " + saved).c_str());
+            check(gate.find("launch=stock") != std::string::npos && gate.find("-> PASS") != std::string::npos,
+                  ("the look probe, stock: " + gate).c_str());
+            check(control.find("FAIL as it must") != std::string::npos, control.c_str());
+            // The saved final: a PNG whose mean is the final's (box-filtered: the mean stays).
+            UINT pw = 0, ph = 0;
+            const std::wstring png = saved_path(log0, "ac-look-s1-1-final-eye0");
+            const double pm = png.empty() ? -1 : png_mean(png, pw, ph);
+            double full = 0;
+            for (size_t i = 0; i + 3 < final0.size(); i += 4)
+                full += acmod::look_luma(final0[i], final0[i + 1], final0[i + 2]);
+            full /= std::max<size_t>(1, final0.size() / 4);
+            std::snprintf(what, sizeof(what),
+                          "the look probe, stock: the saved final %ls %ux%u, mean %.2f (the final's %.2f)", png.c_str(),
+                          pw, ph, pm, full);
+            check(pm >= 0 && pw == fw0 && ph == fh0 && std::fabs(pm - full) < 2.0, what);
+            const std::wstring scenePng = saved_path(log0, "ac-look-s1-1-scene-eye0");
+            UINT sw = 0, sh = 0;
+            check(!scenePng.empty() && png_mean(scenePng, sw, sh) >= 0 && sw == fw0,
+                  "the look probe, stock: the scene colour saved as a PNG of the eye's size");
+            DeleteFileW(png.c_str());
+            DeleteFileW(scenePng.c_str());
+        }
+#endif
+        const auto has0 = [&](const char* t) { return log0.find(t) != std::string::npos; };
+        const size_t at = log0.find("stock cost (session 1, the off test");
+        std::printf("%s\n", at == std::string::npos ? "(no stock line)" : log0.substr(at, log0.find('\n', at) - at).c_str());
+        const std::wstring file = std::wstring(h0.log_dir()) + L"\\ac-stock-cost.txt";
+        const acmod::GateCost stock = acmod::stock_parse(read_text(file));
+        check(has0("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1)"), "the off test: the mod's line");
+        check(has0("qvfr off: "), "the off test: the core's \"qvfr off: \" line (the notice)");
+        check(at != std::string::npos && has0("written to") && !has0("W2 on (ac_w2 1, session"),
+              "the off test: the stock numbers written, no focus view");
+        check(stock.valid && stock.gpuFrames > 0 && stock.eyeW == SW && stock.eyeH == SH && stock.offeredW == SW &&
+                  stock.cpuMs > 0 && stock.windowSet && stock.windowFirst == 10 && stock.windowLast == 109 &&
+                  stock.frames == 100,
+              "the off test: the stock numbers' file read back (GPU frames timed, the eye drawn and offered)");
+        check(has0("the eye drawn 800x640 (offered 800x640"), "the off test: the stock line names the eye drawn");
+#ifndef SQVFR_AC_LOOK
+        {  // 0.9.19: the resolve fix replaces nothing in the off test (the game's ResolveSubresource every 10th frame)
+            const bool offLine = has0("ac resolve fix: off (session ");
+            const bool replaced = has0("ac resolve fix: scene frame ") || has0("ac resolve fix: session ") ||
+                                  has0("the game's resolve draw replayed") ||
+                                  has0("REPLACED (");  // (W0's copy line: through, as stock)
+            char w0[300];
+            std::snprintf(w0, sizeof(w0),
+                          "ac_off_warp gate resolve-fix: the off test, ResolveSubresource in 12 frames: the fix's off "
+                          "line %s, anything replaced or counted %s -> %s",
+                          offLine ? "said" : "NOT said", replaced ? "YES" : "no",
+                          offLine && !replaced ? "PASS" : "CHECK");
+            std::printf("%s\n", w0);
+            check(offLine && !replaced, w0);
+        }
+#endif
+        DeleteFileW(file.c_str());
+        simqvfr::games::qvfr_off_test_set_for_tests(0);
+        simqvfr::games::qvfr_off_reset_for_tests();
+        DeleteFileW(ini.c_str());
+        return test_result();
+    }
+#endif
+#ifdef SQVFR_AC_W3_MASK
+    // 0.9.5: the focus mask on, a box rounded 50% with a 4-texel margin, as the layer hands it at launch.
+    {
+        simqvfr::FocusArea rounded;
+        rounded.radius = 0.5f;
+        a->qvfr_set_focus_mask(true, rounded, 4);
+    }
+    const bool masked = true;
+#else
+    const bool masked = false;
+#endif
     a->instance_created(ini.c_str(), L"views4");
     check(a->qvfr_live_resolution(), "W3: live resolution on (the focus sizes from the headset menu)");
     simqvfr::games::QvfrStart start;
@@ -484,7 +715,8 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "%s: the room's focus view %ux%u against the scene drawn with the frame's recorded "
                                           "box: %zu of %zu values off by more than 2%% (mean %.5f)",
                       when, fw, fh, off, n, n ? sum / n : 0.0);
-        check(n && off <= n / 200 && sum / n < 0.005, what);
+        // (0.9.5, the mask on: the corners past the shape hold the clear colour, a few percent of the view)
+        check(n && (masked ? off <= n * 6 / 100 : off <= n / 200 && sum / n < 0.005), what);
     };
 
     // 1. The launch's box, fixed gaze: the eye order learned (the first frame refused), 60 frames.
@@ -549,6 +781,10 @@ int SIM_QVFR_TEST_MAIN() {
     geometry(400, 320, "clamped");
     // 6. On to the verdict (600 scene frames), the launch's sizes back.
     a->qvfr_set_live_layout(simqvfr::views4_layout(0.5, 0.35, 0.35));
+    if (masked) {  // (0.9.5: the runtime showing only the box's left 85%: folded into the mask from here on)
+        const float shown[4] = {0, 0, 0.85f, 1};
+        a->qvfr_set_focus_visible(shown);
+    }
     for (int f = 0; f < 360; ++f)
         one(false);
     const size_t logMain = log_text().size();
@@ -588,6 +824,38 @@ int SIM_QVFR_TEST_MAIN() {
         const size_t at = log.find("ac mvr: W3: the box following");
         std::printf("%s\n",
                     at == std::string::npos ? "(no W3 verdict)" : log.substr(at, log.find('\n', at) - at).c_str());
+    }
+    if (masked) {
+        // 0.9.5: the mask drawn into each eye's depth, its check, W3's compares over the shape, the gate's lines.
+        const std::string full = log_text().substr(logStart);  // (the gate's lines come at the session's end)
+        const auto line = [&](const char* start) {
+            const size_t at = full.find(start);
+            const std::string l = at == std::string::npos ? std::string("(none)") : full.substr(at, full.find('\n', at) - at);
+            std::printf("%s\n", l.c_str());
+            return l;
+        };
+        line("ac mvr: mask (session ");
+        line("ac mvr: mask check (frame ");
+        check(has("ac mvr: mask: a box rounded 50%, margin 4 texels") && has("the first mask drawn: eye ") &&
+                  has("mask check (frame ") && !has("misplaced) -> FAIL"),
+              "the mask: its mesh from the core, drawn, its checks PASS");
+        check(has("masked: the shape's cells only") && !has(") -> FAIL ("), "W3's compares over the shape, PASS");
+        const std::string g = line("ac gate mask: ");
+        check(g.find(" lost=0 ") != std::string::npos && g.find("-> PASS") != std::string::npos, "ac gate mask PASS");
+        check(full.find("focus mask mesh (ac): asked for a box rounded 50% shown only in part") != std::string::npos &&
+                  full.find("misplaced) -> FAIL") == std::string::npos,
+              "qvfr_set_focus_visible folded into the mask: the core's mesh for the part shown, the checks PASS");
+        check(line("ac gate mask control: ").find("-> FAIL as it must") != std::string::npos, "its control fails as it must");
+        check(line("ac gate sweep: ").find("-> PASS") != std::string::npos, "ac gate sweep PASS (the sizes compared)");
+        check(line("ac gate restart: ").find("sessions=2 ") != std::string::npos, "ac gate restart: two sessions");
+        check(line("ac gate cost: ").find("gpu_ms=") != std::string::npos, "ac gate cost said");
+        // The frame generation probe (ac_fg_probe 1): its answers and summary said, nothing of the room changed.
+        line("ac probe: framegen: prev camera: ");
+        line("ac probe: framegen: objects: ");
+        line("ac probe: framegen: threads: ");
+        check(line("ac probe: framegen: summary: ").find("wait thread: not visible to a mod") != std::string::npos &&
+                  full.find("ac probe: framegen: hud: eye=1 ") != std::string::npos,
+              "the frame generation probe: its lines and summary");
     }
     check(!has("an exception in"), "no exception in any observer");
     DeleteFileW(ini.c_str());

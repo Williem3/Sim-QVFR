@@ -48,6 +48,45 @@
 // narrowed to the focus box, into a viewport of the focus view's size in the room); its final picture a colour transfer
 // of the eye's own post; the four views handed to the core's compositor through the SDK (qvfr_views_atlas_rects, the
 // record by qvfr_take_frame): the headset shows the eyes at the periphery's size with the focus picture composed in.
+//
+// 0.9.4 (development's, the published number): Custom Shaders Patch's single-pass stereo read where newer CSP
+// keeps it ([SINGLE_PASS_STEREO_REAL] ENABLED), a leftover switch CSP no longer uses not read, CSP's version and files
+// in the setup line (csp_setup.h). The unreleased work after 0.9.3 on this line (the focus mask, the probes, frame
+// generation's inputs) carries the numbers 0.9.5 to 0.9.9 and ships as 0.9.9.
+//
+// 0.9.8: frame generation's inputs (ac_framegen, ini only, off by default; mod_fgen_logic.h): motion vectors and depth
+// for the four views made by the core's vector helper from cbCamera on the GPU and the mod's sample-0 depth copies,
+// handed over by framegen_view; drawn only while the core's frame generation wants vectors.
+//
+// 0.9.9: the jitter probe's judge settles the sign per eye and axis over its window; the fg-vectors check judges only
+// texels where zero vectors can't fit as well; the UI mask (ac_fg_ui_mask): the HUD's draw drawn again into a coverage
+// of the mod's and handed over as 1 - coverage laid out as the atlas (mod_fgen.cpp).
+//
+// 0.9.10, diagnostics only (nothing drawn or changed for the picture): the fg-vectors check's misses mapped on the eye,
+// by distance and vector length, with the head-only and the world's vectors tried on them (ac_checks with ac_framegen,
+// lines after the gate's); the frame generation probe (ac_fg_probe) watches the HUD draw over the whole session and
+// takes census frames of what else could be the HUD.
+//
+// 0.9.11: the four views through the core's upscaler service (ac_upscale, ini only, off by default; mod_upscale_logic.h):
+// DLAA on the eyes' resolved scene, DLAA or super resolution on the focus views inside W4's replay, the jitter through
+// the located FOV and the focus remap, the vectors by the helper; its gates with ac_checks. The UI mask follows every HUD
+// shader reading the learned UI target; frame generation's head box default 1.45 m to either side; the cars census
+// (with ac_fg_probe, log only: mod_cars_logic.h).
+//
+// 0.9.12: W4 replays up to three extra per-pixel passes before the tone pass, W3's transfer fits a low quantile
+// (ac_w2_fit; issue 126). The focus views are upscaled at their eye's resolve every frame whether or not W4 replays
+// (W4's replay and W3's transfer read the same upscaled colour; a focus view drawn smaller works on both paths); the
+// fg-vectors check takes the jitter of both its frames out; the dlss-steady control's window starts at the session's
+// first still moment; the cars census copies every scene draw's world matrix on its pairs and classes what moves.
+//
+// 0.9.14: other cars' own motion (ac_cars, ini only; on with ac_framegen or ac_upscale; mod_cars_live_logic.h): what a car
+// is learned from late read-backs of learning pairs, each representative body or wheel draw's world matrix copied on the
+// GPU, handed to the helper as moving volumes (a box per body, a cylinder per wheel) for every view and purpose.
+//
+// 0.9.22: DLSS / FSR and frame generation are the player's features (mod_player_logic.h): the launch's [dlss] on and
+// the core's frame generation switch drive them, ac_upscale and ac_framegen are developer overrides (unset: the
+// player's; 0 never; 1 the developer path), the other cars' motion on with either; a setup either can't run on is
+// refused with the headset's notice and one line; the surface gate proves a run on shipped defaults from its log.
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -65,21 +104,94 @@
 namespace {
 
 constexpr const char* kGameId = "ac";
-constexpr const char* kVersion = "0.9.3";
+constexpr const char* kVersion = "0.9.25";
+// 0.9.22: the player's own settings (settings.json), counted by the surface gate.
+constexpr const char* kPlayerKeys[] = {"ac_w3_follow"};
 // The multi-view twins' remap slots: the game binds a 1344-byte buffer at VS slot 13 (the default) in its eye passes;
 // slots 8 (vertex) and 9 (pixel) are free there (the probe's census of the stock game). The pixel slot's buffer holds
 // both pixel twins' constants (mod_multi_view.hpp MultiViewPixelConstants).
 constexpr uint32_t kVertexRemapSlot = 8, kPixelRemapSlot = 9;
 // 0.9.0: the ini-only developer keys of [mod_ac] (settings.json shows only ac_w3_follow): named in the start line when
 // the ini sets them, so a support log says the launch wasn't the shipped one.
-constexpr const char* kDeveloperKeys[] = {
-    "ac_checks", "ac_widen", "ac_room_percent", "ac_widen_report_asked", "ac_unseen_copy", "ac_widen_any_bind",
-    "ac_copy_fix", "ac_depth_copy_fix", "ac_stretch_measure", "ac_sample_scale", "ac_sample_scale_fail",
-    "ac_dump_shaders", "ac_save", "ac_probe", "ac_probe_frames", "ac_probe_every", "ac_probe_at", "ac_w1",
-    "ac_w1_instancing", "ac_w1_ab", "ac_w1_views_per_draw", "ac_w1_pixel_twins", "ac_w2", "ac_w2_follow",
-    "ac_w2_residual", "ac_w2_ab", "ac_w3", "ac_w3_room_mb", "ac_w3_box_at_eye", "ac_w4", "ac_w4_shaders",
-    "ac_w4_structure", "ac_w5", "ac_w5_redraw", "ac_w5_ab_frames", "ac_w5_refuse_after", "ac_w5_layout_probe",
-    "ac_without_csp"};
+constexpr const char* kDeveloperKeys[] = {"ac_checks",
+                                          "ac_widen",
+                                          "ac_room_percent",
+                                          "ac_widen_report_asked",
+                                          "ac_unseen_copy",
+                                          "ac_widen_any_bind",
+                                          "ac_copy_fix",
+                                          "ac_depth_copy_fix",
+                                          "ac_stretch_measure",
+                                          "ac_sample_scale",
+                                          "ac_sample_scale_fail",
+                                          "ac_dump_shaders",
+                                          "ac_save",
+                                          "ac_probe",
+                                          "ac_probe_frames",
+                                          "ac_probe_every",
+                                          "ac_probe_at",
+                                          "ac_w1",
+                                          "ac_w1_instancing",
+                                          "ac_w1_ab",
+                                          "ac_w1_views_per_draw",
+                                          "ac_w1_pixel_twins",
+                                          "ac_w2",
+                                          "ac_w2_follow",
+                                          "ac_w2_residual",
+                                          "ac_w2_ab",
+                                          "ac_w2_fit",
+                                          "ac_w2_monotone",
+                                          "ac_w3",
+                                          "ac_w3_room_mb",
+                                          "ac_w3_box_at_eye",
+                                          "ac_w4",
+                                          "ac_w4_shaders",
+                                          "ac_w4_structure",
+                                          "ac_w5",
+                                          "ac_w5_redraw",
+                                          "ac_w5_ab_frames",
+                                          "ac_w5_refuse_after",
+                                          "ac_w5_layout_probe",
+                                          "ac_without_csp",
+                                          "ac_fg_probe",
+                                          "ac_sweep_sizes",
+                                          "ac_cost_window",
+                                          "ac_jitter_probe",
+                                          "ac_stock_plain",
+                                          "ac_framegen",
+                                          "ac_fg_box",
+                                          "ac_fg_ui_mask",
+                                          "ac_upscale",
+                                          "ac_upscale_selftest",
+                                          "ac_upscale_jitter",
+                                          "ac_jitter_always",
+                                          "ac_upscale_clamp",
+                                          "ac_upscale_depth",
+                                          "ac_upscale_eyes",
+                                          "ac_upscale_focus",
+                                          "ac_upscale_ab",
+                                          "ac_upscale_mask_inputs",
+                                          "ac_upscale_measure",
+                                          "ac_upscale_ab_phases",
+                                          "ac_upscale_ab_frames",
+                                          "ac_upscale_ab_marker",
+                                          "ac_upscale_ab_marker_x",
+                                          "ac_upscale_ab_marker_y",
+                                          "ac_upscale_watch",
+                                          "ac_upscale_tonemap",
+                                          "ac_stall_watch",
+                                          "ac_w4_check_resolve",
+                                          "ac_w4_side_whole",
+                                          "ac_look_probe",
+                                          "ac_cars",
+                                          "ac_qvfr_ab",
+                                          "ac_qvfr_ab_phases",
+                                          "ac_qvfr_ab_frames",
+                                          "ac_qvfr_ab_marker",
+                                          "ac_fence_capture",
+                                          "ac_resolve_watch",
+                                          "ac_resolve_capture",
+                                          "ac_resolve_fix"};
 
 // Each entry the core calls is wrapped: nothing thrown crosses the ABI.
 template <class F> void safely(const SqvfrHost* host, const char* where, F&& f) {
@@ -111,6 +223,21 @@ bool is_game_process(std::wstring* folder) {
 
 // CSP's setup (csp_setup.h, shared with the launcher's card).
 acmod::CspSetup read_csp(const std::wstring& game, std::wstring& userFile) { return acmod::read_csp_setup(game, userFile); }
+
+// A path for the log (UTF-8), the user's profile folder as %USERPROFILE%: reports are posted publicly and the
+// profile folder carries the player's name.
+std::string log_path(const std::wstring& path) {
+    std::wstring p = path;
+    wchar_t profile[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (n && n < MAX_PATH && p.size() >= n && _wcsnicmp(p.c_str(), profile, n) == 0)
+        p = L"%USERPROFILE%" + p.substr(n);
+    const int len = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(len > 0 ? len : 0, '\0');
+    if (len > 0)
+        WideCharToMultiByte(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()), s.data(), len, nullptr, nullptr);
+    return s;
+}
 
 // The core has what W0 needs: texture widening (and the MS-dims twins with it) and the D3D11 hooks.
 bool core_has_w0(const SqvfrHost* h) {
@@ -162,7 +289,14 @@ public:
         return ok;
     }
     void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
-        safely(host_, "qvfr_note_views", [&] { w0_.w2_note_views(views, count); });
+        safely(host_, "qvfr_note_views", [&] {
+            w0_.fg_thread(1);
+            w0_.w2_note_views(views, count);
+        });
+    }
+    // 0.9.6, the jitter-follow probe (ac_jitter_probe): inside its window the located FOV moved by a known offset.
+    void qvfr_jitter_views(SqvfrView* views, uint32_t count) override {
+        safely(host_, "qvfr_jitter_views", [&] { w0_.jitter_views(views, count); });
     }
     void qvfr_set_gaze(const float (&tan)[2][2], const int32_t (&valid)[2], bool sample) override {
         safely(host_, "qvfr_set_gaze", [&] { w0_.w2_set_gaze(tan, valid, sample); });
@@ -176,6 +310,38 @@ public:
         return m;
     }
     int32_t qvfr_multi_view() override { return w0_.w2_multi_view(); }
+    // 0.9.8: frame generation's inputs (ac_framegen; mod_fgen_logic.h): vectors and depth for the eyes and their focus
+    // views, made by the core's helper. 0.9.9: the UI mask once the HUD's draw is being drawn into it (ac_fg_ui_mask).
+    SqvfrFramegenCaps framegen_caps() override {
+        SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+        if (w0_.fgen_caps())
+            c.vectors = c.depth = c.focusVectors = 1;
+        if (w0_.fgen_caps() && w0_.fgen_ui_caps())
+            c.uiMask = 1;
+        return c;
+    }
+    // 0.9.9: the HUD's coverage for the atlas qvfr_views_atlas_rects just gave (R8, 1 - coverage), or null.
+    void* qvfr_ui_mask() override {
+        void* mask = nullptr;
+        safely(host_, "qvfr_ui_mask", [&] {
+            if (w0Attached_ && w0_.w2_settings().on)
+                mask = w0_.fgen_ui_mask();
+        });
+        return mask;
+    }
+    bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+        bool ok = false;
+        safely(host_, "framegen_view", [&] { ok = w0Attached_ && w0_.fgen_view(view, out); });
+        return ok;
+    }
+    // 0.9.5: the focus mask (mod_mask_logic.h): the shape the compositor composes and the margin, at launch and live.
+    void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t marginTexels) override {
+        safely(host_, "qvfr_set_focus_mask", [&] { w0_.mask_set(on, area, marginTexels); });
+    }
+    // ... and the part of the box the headset shows (all of it unless the runtime composes the views): in the mask.
+    void qvfr_set_focus_visible(const float (&visible)[4]) override {
+        safely(host_, "qvfr_set_focus_visible", [&] { w0_.mask_set_visible(visible); });
+    }
     // W3 (ac_w3 with ac_w2): the focus view's sizes live (qvfr_set_live_layout's focus scales, inside the room sized once);
     // the periphery stays at the size the game made its eye targets at (the next race start). Otherwise: the launch's.
     int32_t qvfr_live_resolution() override { return liveSizes_.load() ? 1 : 0; }
@@ -215,6 +381,10 @@ public:
     void instance_created(const wchar_t* ini, const wchar_t* mode) override {
         safely(host_, "instance_created", [&] {
             configure();
+            // 0.9.5, the off test ([experiment] qvfr_off_test=1): the core skips the mod's qvfr_start then (xr_layer.cpp:
+            // "QVFR's start skipped"), so the stock measure is entered here, at xrCreateInstance, as in qvfr_start.
+            if (core_has_w0(host_) && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START))
+                enter_stock("at xrCreateInstance");
             install_multi_view(ini);
             std::string at;
             for (uint64_t n : probe_.at_pending())
@@ -242,20 +412,46 @@ public:
                 sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_RENDERING, "ac: this core has no texture widening (W0)");
                 return;
             }
+            // 0.9.5, the off test ([experiment] qvfr_off_test=1, development cores only): refused as on a build the mod
+            // doesn't know; the game draws as stock, and W0 only times it (the cost's stock numbers, mod_gate_logic.h).
+            if (sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START)) {
+                ok = false;
+                enter_stock("at qvfr_start");
+                return;
+            }
             // 0.9.0: the setups this mod can't run on refuse QVFR here, before the layer offers a size: the game then
             // renders as without Sim-QVFR (mod_release_logic.h).
             std::wstring game, userFile;
             const bool isGame = is_game_process(&game);
             const acmod::CspSetup csp = isGame ? read_csp(game, userFile) : acmod::CspSetup{};
             const bool multiView = mvsInstalled_ || !w0_.w1_settings().on;
-            if (isGame)
-                log(acmod::printf_string("ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
-                                         "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
-                                         "unset)",
-                                         csp.installed ? "installed" : "NOT installed",
-                                         acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
-                                         acmod::csp_single_pass(csp) ? "ON" : "off", csp.basicDefaults, csp.spsDefaults,
-                                         csp.basicUser, csp.spsUser));
+            if (isGame) {
+                log(acmod::printf_string(
+                    "ac: setup: Custom Shaders Patch %s; its VR tweaks %s, single-pass stereo %s (CSP's "
+                    "defaults: VR tweaks %d, single-pass %d; the player's vr_tweaks.ini: %d, %d; -1 "
+                    "unset); [SINGLE_PASS_STEREO_REAL] ENABLED: CSP's defaults %d, the player's %d; "
+                    "decided by %s",
+                    csp.installed ? "installed" : "NOT installed",
+                    acmod::csp_effective(csp.basicUser, csp.basicDefaults, true) ? "on" : "off",
+                    acmod::csp_single_pass(csp)    ? "ON"
+                    : acmod::csp_sps_readable(csp) ? "off"
+                                                   : "not read",
+                    csp.basicDefaults, csp.spsDefaults, csp.basicUser, csp.spsUser, csp.spsRealDefaults,
+                    csp.spsRealUser,
+                    !acmod::csp_sps_readable(csp) ? "neither key (CSP's defaults declare none)"
+                    : acmod::csp_sps_real(csp)
+                        ? "[SINGLE_PASS_STEREO_REAL] ENABLED ([BASIC] ENABLED does nothing in this CSP)"
+                        : "[BASIC] ENABLED and [SINGLE_PASS_STEREO] ENABLED"));
+                // Which files and which CSP: the line above alone couldn't tell a stale file from CSP's (issue 133).
+                log(acmod::printf_string(
+                    "ac: setup: CSP version %s; CSP's defaults %s\\extension\\config\\vr_tweaks.ini; the player's %s%s",
+                    csp.version.empty() ? "unknown" : csp.version.c_str(), log_path(game).c_str(),
+                    userFile.empty() ? "(no Documents folder)" : log_path(userFile).c_str(),
+                    acmod::csp_sps_readable(csp) || !csp.installed
+                        ? ""
+                        : "; CSP's defaults don't declare [SINGLE_PASS_STEREO] ENABLED or [SINGLE_PASS_STEREO_REAL] "
+                          "ENABLED: this CSP keeps that switch elsewhere, the player's file's value isn't used"));
+            }
             const std::string refusal = acmod::ac_refusal(isGame, csp, toggle("ac_without_csp") == 1, multiView);
             if (!refusal.empty()) {
                 ok = false;
@@ -271,6 +467,25 @@ public:
             }
             w0_.started(l);
             w0_.w2_start(start.focusFraction, start.focusFractionY);
+            // The sizes the sweep's gate wants: ac_sweep_sizes, else 8 when the core's scripted sweep runs (its key in the
+            // launch's ini, and a development core: a release ignores the key), else 1.
+            {
+                const int sweep =
+                    start.ini && *start.ini ? GetPrivateProfileIntW(L"experiment", L"size_sweep", 0, start.ini) : 0;
+                const bool dev = (host_->flags & SQVFR_HOST_DEV_BUILD) != 0;
+                const bool runs = sweep > 0 && dev;
+                std::string given;
+                const bool set = sqvfr::setting(host_, "ac_sweep_sizes", given);
+                const long long n = sqvfr::setting_int(host_, "ac_sweep_sizes", runs ? 8 : 1);
+                w0_.sweep_wanted(static_cast<uint64_t>(n > 0 ? n : 1),
+                                 set ? "ac_sweep_sizes=" + given
+                                 : runs ? acmod::printf_string("the core's scripted sweep ([experiment] size_sweep=%d, a "
+                                                               "development core)",
+                                                               sweep)
+                                 : sweep > 0 ? std::string("default: [experiment] size_sweep is set but this core is a "
+                                                           "release, which ignores it")
+                                             : std::string("default: no scripted sweep"));
+            }
             // 0.9.0: what this launch runs, and any developer key the ini sets in [mod_ac] (a clean ini: none).
             std::string overrides;
             for (const char* key : kDeveloperKeys) {
@@ -305,11 +520,12 @@ public:
                                      w1.on ? 1 : 0, w1.instancing ? 1 : 0, w1.ab ? 1 : 0, w1.viewsPerDraw ? 1 : 0,
                                      w1.pixelTwins ? 1 : 0));
             const acmod::W2Settings& w2 = w0_.w2_settings();
-            log(acmod::printf_string("ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
-                                     "of each eye's tangents)%s",
-                                     w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0,
-                                     start.focusFraction, start.focusFractionY,
-                                     w2.on ? " (W1's doubling on with it: the second view is the focus view)" : ""));
+            log(acmod::printf_string(
+                "ac: W2: ac_w2 %d, ac_w2_follow %d, ac_w2_residual %u, ac_w2_ab %d (the box %.3f x %.3f "
+                "of each eye's tangents)%s, ac_w2_fit %d, ac_w2_monotone %d",
+                w2.on ? 1 : 0, w2.follow ? 1 : 0, w2.residualPercent, w2.ab ? 1 : 0, start.focusFraction,
+                start.focusFractionY, w2.on ? " (W1's doubling on with it: the second view is the focus view)" : "",
+                w2.lowQuantile ? 1 : 0, w2.monotone ? 1 : 0));
             const acmod::W3Settings& w3 = w0_.w3_settings();
             log(acmod::printf_string("ac: W3: ac_w3 %d, ac_w3_follow %d, ac_w3_room_mb %u%s, ac_w3_box_at_eye %d%s",
                                      w3.on ? 1 : 0, w3.follow ? 1 : 0, w3.roomCapMiB,
@@ -340,12 +556,14 @@ public:
                                      "eye over all of it)",
                                      width, height));
             if (core_has_w0(host_) && w0_.active())
-                log("ac mvr: " + w0_.offered(width, height));
+                log("ac mvr: " + w0_.offered(width, height));  // (the off test's too: nothing widened then)
         });
     }
     void d3d11_session(void* device) override {
         safely(host_, "d3d11_session", [&] {
             configure();  // again: each session reads the settings
+            if (w0_.stock())
+                w0_.measure_stock();  // (the off test: the stages off again after configure)
             auto* d = static_cast<ID3D11Device*>(device);
             if (!d)
                 return;
@@ -356,7 +574,20 @@ public:
             d->GetImmediateContext(&context_);
             if (!context_)
                 return;
-            const bool w0On = w0_.active();
+            bool w0On = w0_.active();
+            // ac_stock_plain (ini only, the off test): nothing of the mod's in the game (no hooks, no timing, no
+            // stock file), for a profiler's stock capture.
+            if (w0_.stock()) {
+                const bool plain = toggle("ac_stock_plain") == 1;
+                log(plain ? "ac: the off test, plain (ac_stock_plain 1): nothing installed this session (no hooks, no "
+                            "timing, no stock file): the game exactly as without the mod's observers"
+                          : "ac: the off test, timed (ac_stock_plain 0): the mod observes the game to time it (its "
+                            "observers' own work in the stock numbers) and writes the stock file");
+                if (plain) {
+                    w0On = false;
+                    probe_.configure(acmod::probe_settings(0, -1, -1));
+                }
+            }
             if (w0On)
                 w0_.attach(d, context_);
             w0Attached_ = w0On;
@@ -381,6 +612,10 @@ public:
     }
     void frame_end() override {
         safely(host_, "frame_end", [&] {
+            // 0.9.5: [experiment] qvfr_off_test=N asked once a frame: from N s on, QVFR passes through for the session.
+            if (w0Attached_ && !w0_.stock() && sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_RUNNING))
+                w0_.off_test_running();
+            w0_.fg_thread(0);
             probe_.frame_end();
             w0_.frame_end();
             if (mvsInstalled_ && host_->multi_view_shaders_frame_end)
@@ -414,7 +649,8 @@ private:
                                          toggle("ac_sample_scale_fail"), toggle("ac_checks")));
         w0_.save_at(p.at);
         w0_.configure_w2(acmod::w2_settings(toggle("ac_w2"), toggle("ac_w2_follow"),
-                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab")));
+                                            sqvfr::setting_int(host_, "ac_w2_residual", -1), toggle("ac_w2_ab"),
+                                            toggle("ac_w2_fit"), toggle("ac_w2_monotone")));
         w0_.configure_w3(acmod::w3_settings(toggle("ac_w3"), toggle("ac_w3_follow"),
                                             sqvfr::setting_int(host_, "ac_w3_room_mb", -1), toggle("ac_w3_box_at_eye")));
         w0_.w3_set_live_switches(w0_.w3_settings().follow ? 1 : 0, w0_.w2_settings().residualPercent);
@@ -426,17 +662,161 @@ private:
                                             sqvfr::setting_int(host_, "ac_w5_refuse_after", -1),
                                             toggle("ac_w5_layout_probe")));
         w0_.w4_set_live(w0_.w4_settings().on ? 1 : 0);
+        w0_.configure_fg(toggle("ac_fg_probe") == 1);  // (0.9.5: the frame generation probe, ini only, off by default)
+        w0_.configure_jitter(toggle("ac_jitter_probe") == 1);  // (0.9.6: the jitter-follow probe, ini only, off)
+        // 0.9.22: the player's switches (mod_player_logic.h): frame generation when the core wants vectors (its
+        // [experiment] framegen at the launch), DLSS / FSR when the launch's [dlss] on is 1; ac_framegen and ac_upscale
+        // override them (unset: the player's, 0 never, 1 on).
+        // 0.9.23: the player's switches count once the launcher has reset them in this game's settings
+        // ([launcher] switches_reset_ac=1 in the launch's copy): an older copy may hold another game's choice.
+        const int fgKey = toggle("ac_framegen"), upKey = toggle("ac_upscale");
+        const bool fgWanted = sqvfr::framegen_wanted(host_), reset = switches_reset();
+        const bool fgPlayer = acmod::player_switch_counted(fgWanted, reset),
+                   upPlayer = acmod::player_switch_counted(dlss_on(), reset);
+        const bool fgOn = acmod::player_feature_on(fgKey, fgPlayer), upOn = acmod::player_feature_on(upKey, upPlayer);
+        {  // 0.9.8: frame generation's inputs, after W2's settings
+            std::string box;
+            const bool boxSet = sqvfr::setting(host_, "ac_fg_box", box);
+            bool boxOk = true;
+            acmod::FgenSettings fs = acmod::fgen_settings(fgOn ? 1 : 0, boxSet ? &box : nullptr, &boxOk);
+            fs.key = fgKey;
+            fs.uncounted = fgKey < 0 && fgWanted && !reset;
+            fs.uiMask = toggle("ac_fg_ui_mask") != 0;  // (0.9.9: default 1; 0 turns only the UI mask off)
+            w0_.configure_fgen(fs, fgWanted, sqvfr::vectors_offered(host_));
+            if (!boxOk)
+                log("ac framegen: ac_fg_box=" + box + " isn't six metres 0..10 (left,right,down,up,front,back): the "
+                    "default box taken");
+        }
+        // 0.9.11: the upscaler service (ini only, off by default), after W2's and W4's settings.
+        // 0.9.15: the developer keys to tell a flicker's causes apart (ini only; the defaults as before, but the focus
+        // mask's hole repaired in the focus views' inputs: ac_upscale_mask_inputs 0 hands it as drawn).
+        acmod::UpscaleSettings us = acmod::upscale_settings(
+            upOn ? 1 : 0, toggle("ac_upscale_selftest"), toggle("ac_upscale_jitter"), toggle("ac_jitter_always"),
+            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_clamp", -1)),
+            static_cast<int>(sqvfr::setting_int(host_, "ac_upscale_depth", -1)), toggle("ac_upscale_eyes"),
+            toggle("ac_upscale_focus"), toggle("ac_upscale_ab"), toggle("ac_upscale_mask_inputs"),
+            toggle("ac_upscale_measure"));
+        {  // 0.9.16: the cycle's phases, frames and marker (ini only)
+            std::string phases;
+            const bool phasesSet = sqvfr::setting(host_, "ac_upscale_ab_phases", phases);
+            acmod::upscale_ab_keys(us, phasesSet ? &phases : nullptr,
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_frames", -1)),
+                                   toggle("ac_upscale_ab_marker"),
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
+                                   static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)));
+        }
+        us.key = upKey;  // (0.9.22)
+        us.player = upPlayer;
+        us.uncounted = upKey < 0 && dlss_on() && !reset;
+        us.watch = toggle("ac_upscale_watch") == 1;  // (0.9.21, ini only, default 0; 0.9.22: the motion measure too)
+        us.tonemap = toggle("ac_upscale_tonemap") == 1;  // (0.9.21, ini only, default 0)
+        w0_.configure_upscale(us, sqvfr::upscale_offered(host_), sqvfr::vectors_offered(host_));
+        {  // 0.9.17: the fence measure and plain QVFR's cycle (ini only, off by default; the marker's place keys shared)
+            std::string phases;
+            const bool phasesSet = sqvfr::setting(host_, "ac_qvfr_ab_phases", phases);
+            w0_.configure_fence(acmod::fence_settings(
+                toggle("ac_qvfr_ab"), phasesSet ? &phases : nullptr,
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_qvfr_ab_frames", -1)), toggle("ac_qvfr_ab_marker"),
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_x", -1)),
+                static_cast<int64_t>(sqvfr::setting_int(host_, "ac_upscale_ab_marker_y", -1)),
+                toggle("ac_fence_capture")));
+        }
+        // 0.9.18: the resolve watch and its capture (ini only, off by default); 0.9.19: the resolve fix (ini only, on
+        // by default; 0 leaves those frames the plain average, for comparison)
+        w0_.configure_resolve(acmod::resolve_settings(toggle("ac_resolve_watch"), toggle("ac_resolve_capture"),
+                                                      toggle("ac_resolve_fix")));
+        w0_.configure_stall_watch(toggle("ac_stall_watch") == 1);  // (0.9.16, ini only, off by default)
+        // 0.9.13 (ini only, off by default): the W4 check's control (the game's resolve replayed whatever the upscaler
+        // did) and the look probe.
+        // 0.9.14: other cars' volumes (ini only): unset follows frame generation / the upscaler (0.9.22: as the player's
+        // switches or their developer keys decide), 0 turns only this off.
+        w0_.configure_cars(acmod::cars_live_settings(toggle("ac_cars"), fgOn, upOn));
+        {  // 0.9.22: the surface gate's developer keys and the player's own settings set in [mod_ac]
+            std::vector<std::string> dev;
+            for (const char* key : kDeveloperKeys) {
+                std::string v;
+                if (sqvfr::setting(host_, key, v)) dev.push_back(std::string(key) + "=" + v);
+            }
+            int own = 0;
+            for (const char* key : kPlayerKeys) {
+                std::string v;
+                own += sqvfr::setting(host_, key, v) ? 1 : 0;
+            }
+            w0_.configure_surface(dev, own);
+            w0_.configure_reset_did(launch_string(L"launcher", L"switches_reset_ac_did"));
+        }
+        w0_.configure_w4_check_resolve(toggle("ac_w4_check_resolve") == 1);
+        w0_.configure_w4_side_whole(toggle("ac_w4_side_whole") == 1);
+        w0_.configure_look(acmod::look_settings(toggle("ac_look_probe")));
+        {  // The cost's quiet window (ac_cost_window, ini only): 1200:1800 by default with ac_checks or in the off test.
+            std::string text;
+            sqvfr::setting(host_, "ac_cost_window", text);
+            const bool def = toggle("ac_checks") == 1 || w0_.stock();
+            bool ok = true;
+            const acmod::CostWindow w = acmod::cost_window(
+                text, def ? acmod::CostWindow{acmod::kCostWindowFirst, acmod::kCostWindowFrames} : acmod::CostWindow{},
+                &ok);
+            // 0.9.16: the upscaler's cycle measures every phase in full: no quiet window pauses it
+            const bool cycle = us.on && us.ab;
+            w0_.configure_cost_window(cycle ? acmod::CostWindow{} : w);
+            if (!ok)
+                log("ac: ac_cost_window=" + text + " isn't <first scene frame>:<frames>: the default taken");
+            if (cycle)
+                log(std::string("ac upscale ab: no quiet window this launch (") +
+                    (w.set()
+                         ? "ac_cost_window " + std::to_string(w.first) + ":" + std::to_string(w.frames) + " set aside"
+                         : std::string("none was set")) +
+                    "): ac_upscale_ab 1 measures every phase in full, the cost line has no window of its own");
+        }
         liveSizes_.store(w0_.w2_settings().on && w0_.w3_settings().on);
         // W2 rides on W1's doubling: ac_w2 1 turns it on whatever ac_w1 says.
         const int w1On = w0_.w2_settings().on ? 1 : toggle("ac_w1");
         w0_.configure_w1(acmod::w1_settings(w1On, toggle("ac_w1_instancing"), toggle("ac_w1_ab"),
                                             toggle("ac_w1_views_per_draw"), toggle("ac_w1_pixel_twins")));
     }
+    // The off test's stock measure (W0 only observing the game as stock), once a launch, wherever it is first seen.
+    void enter_stock(const char* where) {
+        if (w0_.stock())
+            return;
+        w0_.measure_stock();
+        log(std::string("ac: QVFR not started: the off test ([experiment] qvfr_off_test=1), seen ") + where +
+            ": the game renders as without Sim-QVFR; its eyes' scene parts and render thread timed for the cost's stock "
+            "numbers");
+        sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "ac: forced by [experiment] qvfr_off_test=1");
+    }
     int toggle(const char* key) const {
         std::string v;
         if (sqvfr::setting(host_, key, v) && (v == "1" || v == "0"))
             return v == "1";
         return -1;
+    }
+    // 0.9.22: the player's DLSS switch, the launch's [dlss] on (the launcher's DLSS / FSR card, the headset menu's DLSS
+    // page; per game), read from the launch's ini as the core's upscaler service reads it.
+    bool dlss_on() const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return false;
+        const wchar_t* ini = host_->ini_path();
+        return ini && *ini && GetPrivateProfileIntW(L"dlss", L"on", 0, ini) != 0;
+    }
+    // 0.9.23: the launcher has reset Assetto Corsa's DLSS and frame generation switches in these settings once
+    // ([launcher] switches_reset_ac=1: settings_per_game.cpp reset_new_switches; every launch's copy carries the ini's
+    // [launcher] section, and a new install's ini has it).
+    // A [section] key of the launch's ini as ASCII ("": absent).
+    std::string launch_string(const wchar_t* section, const wchar_t* key) const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return std::string();
+        const wchar_t* ini = host_->ini_path();
+        wchar_t v[256] = {};
+        if (ini && *ini) GetPrivateProfileStringW(section, key, L"", v, 256, ini);
+        std::string out;
+        for (const wchar_t* c = v; *c; ++c) out += *c > 0 && *c < 0x80 ? static_cast<char>(*c) : '?';
+        return out;
+    }
+    bool switches_reset() const {
+        if (!host_ || host_->size < offsetof(SqvfrHost, ini_path) + sizeof(host_->ini_path) || !host_->ini_path)
+            return false;
+        const wchar_t* ini = host_->ini_path();
+        return ini && *ini && GetPrivateProfileIntW(L"launcher", L"switches_reset_ac", 0, ini) == 1;
     }
     // The multi-view shader service, once per process, before the game uses its device again: the game's device was
     // made before the layer loaded (its device and swap chain first, then OpenVR -> OpenComposite -> OpenXR), so it is
@@ -445,8 +825,8 @@ private:
     // MS-dims twins on, and every shader it sees made marked (SQVFR_MVS_MARK_SEEN: an unmarked one was made before the
     // adoption, W0's asked-size copies serve it). W0 binds none of the scene twins.
     void install_multi_view(const wchar_t* ini) {
-        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install)
-            return;
+        if (mvsInstalled_ || mvsTried_ || !core_has_w0(host_) || !host_->multi_view_shaders_install || w0_.stock())
+            return;  // (0.9.5: none in the off test: the game as stock)
         mvsTried_ = true;
         const bool slots = sqvfr::multi_view_shaders_slots(host_, kVertexRemapSlot, kPixelRemapSlot);
         if (host_->multi_view_shaders_option) {

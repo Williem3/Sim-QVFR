@@ -132,8 +132,9 @@ enum Ctl {
     kCpuIsolateMain,
     // The same card's Turbo mode ([cpu] turbo, layer/turbo.h).
     kTurbo,
-    // The Picture tab's Frame generation card (LMU; layer/framegen.h): on, Automatic or Fixed 2x, Automatic's kick-in and
-    // headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent).
+    // The Picture tab's Frame generation card (GameFeatures::frameGen; layer/framegen.h): on, Automatic or Fixed 2x,
+    // Automatic's kick-in and headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent,
+    // framegen_auto_headroom_percent).
     kOwnFg, kOwnFgAuto, kOwnFgBelow, kOwnFgHeadroom,
     // The About pane's update check (update_check.h): the start-up switch, Check now, Download, and the action bar's badge.
     kUpdateCheck, kUpdateNow, kUpdateDownload, kUpdateBadge, kUpdateInstall,
@@ -819,6 +820,14 @@ struct OwnHelpOnly {
     OwnHelpOnly(const OwnHelpOnly&) = delete;
     OwnHelpOnly& operator=(const OwnHelpOnly&) = delete;
 };
+// While one is alive (a mod's row, inside OwnHelpOnly), its label `label` gets an ⓘ showing `tip` (settings.json
+// "tooltip"), as Sim-QVFR's own labels show their help; an empty `tip` gives none. Both must outlive it.
+struct OwnTip {
+    OwnTip(const std::wstring& label, const std::wstring& tip);
+    ~OwnTip();
+    OwnTip(const OwnTip&) = delete;
+    OwnTip& operator=(const OwnTip&) = delete;
+};
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
@@ -938,6 +947,8 @@ bool mod_game_card(Card& card);
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
+// A game a mod adds whose mod is still in the mods list (mod_catalog.h mod_listed): false once the mod is removed.
+bool mod_game_listed(const games::GameInfo& game);
 // A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
 bool shown_game_experimental();
 // The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.
@@ -975,7 +986,8 @@ std::wstring streaming_summary();
 // choice made, a control used.
 float lmu_game_page(float x, float y, float w, bool draw);
 bool lmu_game_shown();
-// A game with Sim-QVFR's own frame generation shown (LMU, ACE: the Picture tab's card, pane_games.cpp own_fg_card).
+// A game with Sim-QVFR's own frame generation shown (GameFeatures::frameGen: LMU, ACE, Assetto Corsa; the Picture tab's
+// card, pane_games.cpp own_fg_card).
 bool own_fg_game_shown();
 void lmu_game_refresh();
 bool lmu_game_ctl(Ctl id);

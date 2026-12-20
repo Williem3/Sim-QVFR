@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace simqvfr::games {
 
@@ -72,6 +73,19 @@ struct GameFeatures {
     // the layer holds the launch's crop (layer/live_ini.cpp crop_held), the headset menu's View page and the launcher
     // say so.
     bool peripheryNextStart = false;
+    // The game's mod runs its views through Sim-QVFR's upscaler service (mod.json "features": {"upscaler": true};
+    // engine/upscale_service.h): the launcher shows the DLSS (or FSR) card with the controls the service honours (on,
+    // the upscaler, the focus views' mode, the presets, the FSR version, texture sharpening); the headset menu's page
+    // follows from the mod's own start (upscale::page_offered). Appended 2026-12-16: false for every other game.
+    bool upscalerService = false;
+    // Sim-QVFR's own frame generation ([experiment] framegen at launch, layer/framegen.h) offered for the game: the
+    // launcher's Picture card and the headset menu's section (LMU, ACE, Assetto Corsa). Before 2026-12-17 the launcher
+    // and the menu named LMU and ACE by id; this flag replaces those checks.
+    bool frameGen = false;
+    // With upscalerService: the game's mod applies no mip bias (the service hands one back; Assetto Corsa's hooks no
+    // sampler state), so the DLSS / FSR card and the headset's DLSS page leave Texture sharpening out. Appended
+    // 2026-12-17: false for every other game (a mod's game keeps the row: its mod may apply the bias).
+    bool noTextureSharpening = false;
     // Lower periphery texture detail ([quad] periphery_detail_lower and periphery_detail_mips, live; the core's D3D12
     // multi-view service, d3d12_multiview.h Options::peripheryMip): the eyes sample their textures coarser mips, the
     // focus views the game's. Offered in the launcher and the headset menu only with this. Appended 2026-12-18.
@@ -235,6 +249,9 @@ struct ModGame {
     // openvr_api.dll under the game's folder (also GameInfo::openComposite, so the launch treats it as ACC's), and what
     // goes there: OpenComposite (`openvrProvide` empty) or the mod's own file (its full path). Empty dll: none.
     std::wstring openvrDll, openvrProvide;
+    // "accept": [{ "contains": "<text>" }]: files the mod accepts there in place of its own (a text each has, ASCII,
+    // 8 to 64 characters; up to 4): the launch check counts them as ready; the Fix and the mod's removal leave them.
+    std::vector<std::string> openvrAccept;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.
 const ModGame* mod_game(const GameInfo* game);
