@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sim-QVFR: foveated rendering for VR sims</title>
+<meta name="description" content="Sim-QVFR adds foveated rendering, foveated DLSS and frame generation to VR sims like Le Mans Ultimate, Assetto Corsa EVO, ACC and X-Plane 12.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Jost:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="site/page.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header>
+  <div class="container nav__row">
+    <a class="nav__mark" href="#main" aria-label="Sim-QVFR home"><img src="site/sqvfr-icon.svg" alt="" width="36" height="36"><span>Sim-QVFR</span></a>
+    <nav class="nav__end" aria-label="Main">
+      <a href="#look">Before and after</a>
+      <a href="#tools">Features</a>
+      <a href="#games">Games</a>
+      <a href="#mods">Mods</a>
+      <a href="https://discord.gg/FXsXbJvskk">Discord</a>
+      <a class="btn btn--small" href="#start">Download</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="container">
+      <div class="hero__col">
+        <h1>From 55 fps to 90 fps.</h1>
+        <p class="lead">Full detail where you look, less around it. Your GPU does less.</p>
+        <div class="hero__actions">
+          <a class="btn btn--primary" href="https://github.com/Williem3/Sim-QVFR/releases">Download for Windows</a>
+          <a class="btn" href="https://discord.gg/FXsXbJvskk">Join the Discord</a>
+        </div>
+        <p class="version">Version 2.0.5. <a href="https://github.com/Williem3/Sim-QVFR/releases">What’s new</a></p>
+        <div class="gamelist" aria-label="Supported games">
+          <p><span class="gamelist__label">Sim-QVFR mods</span>LMU, AC EVO, ACC, X-Plane 12, ATS, ETS2, Assetto Corsa, rFactor 2</p>
+          <p><span class="gamelist__label">Community</span>Automobilista 2 by HypeApps</p>
+        </div>
+        <p class="note">LMU at Imola, RTX 5070 Ti, eye-tracked Dream Air. Yours will differ.</p>
+      </div>
+      <ul class="trust">
+        <li><strong>Nothing to undo</strong>No admin rights. From Steam, games run stock.</li>
+        <li><strong>No eye tracking needed</strong>Quest, Index, Reverb: 17.9 M pixels, not a crop’s 26 M. <a href="#crop">The test</a></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="q" id="look">
+    <div class="container">
+      <div class="q__head">
+        <h2>What does it look like in the headset?</h2>
+        <p class="lead">Two corners at Imola. Over a full run, the average went from 52 to 87 fps.</p>
+      </div>
+      <div class="pair">
+        <figure data-kind="product">
+          <img src="site/incar-stock.webp" alt="Stock: 55 fps, 64% of frames missed, limited by the GPU" width="1600" height="929" loading="lazy">
+          <figcaption><strong>Stock</strong><span><span class="measure">55 fps</span>, 64% of frames missed.</span></figcaption>
+        </figure>
+        <figure data-kind="product">
+          <img src="site/incar-qvfr.webp" alt="With Sim-QVFR: 90 fps, smooth pacing" width="1600" height="947" loading="lazy">
+          <figcaption><strong>Sim-QVFR</strong><span><span class="measure">90 fps</span>, smooth pacing.</span></figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="q" id="results">
+    <div class="container">
+      <div class="q__head">
+        <h2>How much faster over a full run?</h2>
+        <p class="lead">RTX 5070 Ti, eye-tracked Dream Air, periphery <span class="measure">15%</span>, focus <span class="measure">150%</span>, <span class="measure">90 Hz</span>. No DLSS or frame generation.</p>
+      </div>
+      <dl class="figs">
+        <div><dt>Average frame rate</dt><dd class="measure fig">86.8<small>fps</small></dd><dd class="from"><span class="gain measure">+66%</span> from <span class="measure">52.4 fps</span></dd></div>
+        <div><dt>Frames on time</dt><dd class="measure fig">98.2<small>%</small></dd><dd class="from"><span class="gain measure">+69.6 points</span> from <span class="measure">28.6%</span></dd></div>
+        <div><dt>GPU time per frame</dt><dd class="measure fig">11.4<small>ms</small></dd><dd class="from"><span class="gain measure">40% less</span> from <span class="measure">19.0 ms</span></dd></div>
+      </dl>
+      <p class="note">It helps most when your graphics card holds you back. Measure your own: Game › Diagnostics › Next launch without QVFR. <a href="https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/how-it-works.md">How it works</a></p>
+    </div>
+  </section>
+
+  <section class="q" id="crop">
+    <div class="container">
+      <div class="q__head">
+        <h2>Isn’t cropping the view enough?</h2>
+        <p class="lead">Without eye tracking, most Quest owners crop. A centred sharp area keeps your whole view, with 31% fewer pixels.</p>
+      </div>
+      <table>
+        <thead><tr><th scope="col">Method</th><th scope="col">Pixels per frame</th><th scope="col">Your view</th></tr></thead>
+        <tbody>
+          <tr><td>Without QVFR</td><td class="measure">43.0 M</td><td>Whole view</td></tr>
+          <tr><td>Crop 20% top and bottom</td><td class="measure">26.0 M</td><td>Top and bottom cut off</td></tr>
+          <tr class="row--on"><td>Sim-QVFR</td><td class="measure">17.9 M</td><td>Whole view</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Fixed sharp area, as without eye tracking: <span class="measure">50 × 50%</span>, focus <span class="measure">100%</span>, periphery <span class="measure">40%</span>. Dream Air, RTX 5070 Ti.</p>
+    </div>
+  </section>
+
+  <section class="q" id="framegen">
+    <div class="container">
+      <div class="q__head">
+        <h2>What about frame generation?</h2>
+        <p class="lead">Turn it on in Picture › Frame generation. Automatic only steps in when the game can’t keep up.</p>
+      </div>
+      <div class="pair pair--overlay">
+        <figure data-kind="product">
+          <img src="site/overlay-auto2x.webp" alt="Performance overlay: 90 total fps from 45 real fps, frame generation Auto, 2x" width="1024" height="496" loading="lazy">
+          <figcaption><strong>Game falls behind</strong><span>Auto engages 2x: <span class="measure">45</span> real frames become <span class="measure">90</span>.</span></figcaption>
+        </figure>
+        <figure data-kind="product">
+          <img src="site/overlay-full.webp" alt="Performance overlay: 90 fps of 90 Hz, frame generation Auto at full rate" width="1024" height="496" loading="lazy">
+          <figcaption><strong>Game keeps up</strong><span>Auto stays at full rate.</span></figcaption>
+        </figure>
+      </div>
+      <p class="note">Overlay illustrations with example numbers. LMU and AC EVO today, ACC and the truck sims soon.</p>
+    </div>
+  </section>
+
+  <section class="q" id="tools">
+    <div class="container">
+      <div class="q__head">
+        <h2>What else is built in?</h2>
+      </div>
+      <div class="rows rows--tools">
+        <div class="row">
+          <svg class="ill" viewBox="0 0 320 140" role="img" aria-label="Illustration: fine detail in the centre where you look, coarser around it"><rect class="box" x="10" y="10" width="300" height="120" rx="2"/><line class="coarse" x1="40" y1="10" x2="40" y2="130"/><line class="coarse" x1="70" y1="10" x2="70" y2="130"/><line class="coarse" x1="100" y1="10" x2="100" y2="130"/><line class="coarse" x1="130" y1="10" x2="130" y2="130"/><line class="coarse" x1="160" y1="10" x2="160" y2="130"/><line class="coarse" x1="190" y1="10" x2="190" y2="130"/><line class="coarse" x1="220" y1="10" x2="220" y2="130"/><line class="coarse" x1="250" y1="10" x2="250" y2="130"/><line class="coarse" x1="280" y1="10" x2="280" y2="130"/><line class="coarse" x1="10" y1="40" x2="310" y2="40"/><line class="coarse" x1="10" y1="70" x2="310" y2="70"/><line class="coarse" x1="10" y1="100" x2="310" y2="100"/><rect class="core" x="110" y="35" width="100" height="70"/><line class="fine" x1="120" y1="35" x2="120" y2="105"/><line class="fine" x1="130" y1="35" x2="130" y2="105"/><line class="fine" x1="140" y1="35" x2="140" y2="105"/><line class="fine" x1="150" y1="35" x2="150" y2="105"/><line class="fine" x1="160" y1="35" x2="160" y2="105"/><line class="fine" x1="170" y1="35" x2="170" y2="105"/><line class="fine" x1="180" y1="35" x2="180" y2="105"/><line class="fine" x1="190" y1="35" x2="190" y2="105"/><line class="fine" x1="200" y1="35" x2="200" y2="105"/><line class="fine" x1="110" y1="45" x2="210" y2="45"/><line class="fine" x1="110" y1="55" x2="210" y2="55"/><line class="fine" x1="110" y1="65" x2="210" y2="65"/><line class="fine" x1="110" y1="75" x2="210" y2="75"/><line class="fine" x1="110" y1="85" x2="210" y2="85"/><line class="fine" x1="110" y1="95" x2="210" y2="95"/><circle class="eye" cx="160" cy="70" r="4"/></svg>
+          <h3>Foveated DLSS and FSR 4</h3>
+          <div><p>Sharp where you look.</p><p class="who">DLSS: LMU, AC EVO, ACC, ATS/ETS2. FSR 3.1 and 4: LMU, ATS/ETS2</p></div>
+        </div>
+        <div class="row">
+          <svg class="ill" viewBox="0 0 320 140" role="img" aria-label="Illustration: several render passes become fewer"><rect class="pass" x="20" y="30" width="100" height="60"/><rect class="pass" x="28" y="38" width="100" height="60"/><rect class="pass" x="36" y="46" width="100" height="60"/><rect class="pass" x="44" y="54" width="100" height="60"/><line class="arrow" x1="150" y1="70" x2="180" y2="70"/><path class="arrowhead" d="M180 64 L190 70 L180 76 Z"/><rect class="pass pass--on" x="205" y="38" width="90" height="56"/><rect class="pass pass--on" x="213" y="46" width="90" height="56"/></svg>
+          <h3>Multi-view rendering</h3>
+          <div><p>Fewer render passes per frame.</p><p class="who">LMU, ATS, ETS2</p></div>
+        </div>
+        <div class="row">
+          <svg class="ill" viewBox="0 0 320 140" role="img" aria-label="Illustration: when GPU frame time crosses the limit, focus density eases off until it recovers"><line class="limit" x1="10" y1="62" x2="310" y2="62"/><polyline class="trace" points="15,95 45,92 75,88 105,70 130,48 150,40 170,55 195,78 225,84 255,85 305,84"/><polyline class="step" points="10,118 120,118 120,128 210,128 210,118 310,118"/></svg>
+          <h3>GPU regulator</h3>
+          <div><p>Eases off when the GPU runs late.</p><p class="who">LMU, rFactor 2</p></div>
+        </div>
+        <div class="row">
+          <svg class="ill" viewBox="0 0 320 140" role="img" aria-label="Illustration: wheel buttons move through the headset menu"><circle class="wheel" cx="80" cy="72" r="52"/><circle class="wheel" cx="80" cy="72" r="16"/><line class="wheel" x1="28" y1="72" x2="64" y2="72"/><line class="wheel" x1="96" y1="72" x2="132" y2="72"/><line class="wheel" x1="80" y1="88" x2="80" y2="124"/><circle class="btnon" cx="48" cy="50" r="5"/><circle class="btnoff" cx="112" cy="50" r="5"/><rect class="panel" x="180" y="22" width="120" height="96" rx="2"/><rect class="item" x="192" y="34" width="96" height="12"/><rect class="item item--on" x="192" y="54" width="96" height="12"/><rect class="item" x="192" y="74" width="96" height="12"/><rect class="item" x="192" y="94" width="96" height="12"/><line class="arrow" x1="140" y1="60" x2="172" y2="60"/><path class="arrowhead" d="M172 54 L182 60 L172 66 Z"/></svg>
+          <h3>Headset menu and overlay</h3>
+          <div><p>Use it from your wheel, joystick or controller.</p><p class="who">Every game</p></div>
+        </div>
+        <div class="row">
+          <svg class="ill" viewBox="0 0 320 140" role="img" aria-label="Illustration: soft detail on the left, sharpened on the right"><rect class="box" x="10" y="10" width="300" height="120" rx="2"/><line class="split" x1="160" y1="10" x2="160" y2="130"/><line class="soft" x1="30" y1="30" x2="30" y2="110"/><line class="soft" x1="60" y1="30" x2="60" y2="110"/><line class="soft" x1="90" y1="30" x2="90" y2="110"/><line class="soft" x1="120" y1="30" x2="120" y2="110"/><line class="crisp" x1="190" y1="30" x2="190" y2="110"/><line class="crisp" x1="220" y1="30" x2="220" y2="110"/><line class="crisp" x1="250" y1="30" x2="250" y2="110"/><line class="crisp" x1="280" y1="30" x2="280" y2="110"/></svg>
+          <h3>Sharpening and colour</h3>
+          <div><p>A crisper cockpit.</p><p class="who">Every game</p></div>
+        </div>
+        <div class="row">
+          <svg class="ill ill--helmet" viewBox="0 0 320 140" role="img" aria-label="Illustration: looking through a helmet visor from the driver’s seat in a race car, with the hidden edges not rendered">
+            <defs><clipPath id="visor-open"><path d="M42 34 Q160 4 278 34 Q298 40 300 62 L298 92 Q296 104 282 106 Q232 100 196 114 Q160 124 124 114 Q88 100 38 106 Q24 104 22 92 L20 62 Q22 40 42 34 Z"/></clipPath>
+            </defs>
+            <rect class="shell" x="0" y="0" width="320" height="140" rx="4"/>
+            <g clip-path="url(#visor-open)"><image href="site/helmet-view.webp" x="0" y="0" width="320" height="140" preserveAspectRatio="xMidYMid slice"/></g>
+            <path class="shell" fill-rule="evenodd" d="M0 0 H320 V140 H0 Z M42 34 Q160 4 278 34 Q298 40 300 62 L298 92 Q296 104 282 106 Q232 100 196 114 Q160 124 124 114 Q88 100 38 106 Q24 104 22 92 L20 62 Q22 40 42 34 Z"/>
+            <path class="pad" d="M30 60 Q26 82 34 100"/><path class="pad" d="M290 60 Q294 82 286 100"/>
+            <path class="visor-edge" d="M42 34 Q160 4 278 34 Q298 40 300 62 L298 92 Q296 104 282 106 Q232 100 196 114 Q160 124 124 114 Q88 100 38 106 Q24 104 22 92 L20 62 Q22 40 42 34 Z"/>
+          </svg>
+          <h3>View crop and helmet overlay</h3>
+          <div><p>Skip what a helmet hides.</p><p class="who">LMU, AC EVO, ACC</p></div>
+        </div>
+      </div>
+      <p class="note">Drawings of the idea, plus one in-game capture.</p>
+    </div>
+  </section>
+
+  <section class="q" id="games">
+    <div class="container">
+      <div class="q__head">
+        <h2>Will it run my sim?</h2>
+        <p class="lead">Any card that runs your game in VR. Quest works through Virtual Desktop or Link.</p>
+      </div>
+      <table>
+        <thead><tr><th scope="col">Game</th><th scope="col">Status</th><th scope="col">Tested build</th></tr></thead>
+        <tbody>
+          <tr><td>Le Mans Ultimate</td><td class="state state--beta">Beta</td><td class="measure">1.4.2.0</td></tr>
+          <tr><td>Assetto Corsa Competizione</td><td class="state state--beta">Beta</td><td class="measure">1.10.4</td></tr>
+          <tr><td>X-Plane 12</td><td class="state state--beta">Beta</td><td class="measure">12.4.3-r2</td></tr>
+          <tr><td>Assetto Corsa EVO</td><td class="state state--beta">Beta</td><td>Steam release</td></tr>
+          <tr><td>Euro and American Truck Simulator</td><td class="state">Experimental</td><td class="measure">1.62</td></tr>
+          <tr><td>Assetto Corsa</td><td class="state">Experimental</td><td>With Custom Shaders Patch</td></tr>
+          <tr><td>rFactor 2</td><td class="state">Experimental</td><td>Through OpenComposite</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Every game gets foveated rendering, sharpening, colour and the headset menu. X-Plane 12 gets these four.</p>
+    </div>
+  </section>
+
+  <section class="q" id="mods">
+    <div class="container">
+      <div class="q__head">
+        <h2>Can it run more games?</h2>
+        <p class="lead">It’s a mod manager. Anyone can build one.</p>
+      </div>
+      <div class="moments">
+        <div><h3>Updates per game</h3><p>Go back undoes any update.</p></div>
+        <div><h3>You approve each file</h3><p>Each links its source and licence.</p></div>
+        <div><h3>Official or Approved</h3><p>With anti-cheat, unsigned mods stay offline.</p></div>
+        <div><h3>Reports reach the author</h3><p>From inside the launcher.</p></div>
+      </div>
+      <table class="comm">
+        <thead><tr><th scope="col">Community mod</th><th scope="col">Made by</th><th scope="col">Badge</th></tr></thead>
+        <tbody><tr><td><a href="https://github.com/hypeapps/ams2-qvfr">Automobilista 2</a></td><td>HypeApps</td><td>Approved, unsigned</td></tr></tbody>
+      </table>
+      <p class="dev">Making a mod? The MIT SDK has a demo game, and mods keep loading in later releases. <a href="https://github.com/Williem3/Sim-QVFR/blob/main/sdk/README.md">Read the mod SDK guide</a></p>
+    </div>
+  </section>
+
+  <section class="close" id="start">
+    <div class="container close__grid">
+      <div class="close__text">
+        <h2>How do I start?</h2>
+        <ol>
+          <li><span>Open your headset app, like Virtual Desktop or SteamVR. <a href="https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/headsets.md">Headset setup</a></span></li>
+          <li>Open the launcher and tick your games.</li>
+          <li>Pick a game and press Launch.</li>
+        </ol>
+        <p class="note">A game update switches its mod off, and the game runs as normal. Crashing mods get flagged. Try a busy scene: a full grid, city traffic, a big airport.</p>
+        <div class="close__actions">
+          <a class="btn btn--primary" href="https://github.com/Williem3/Sim-QVFR/releases">Download for Windows</a>
+          <a class="btn" href="https://ko-fi.com/williem3">Support on Ko-fi</a>
+        </div>
+      </div>
+      <figure class="instrument ticks" data-kind="product">
+        <img src="site/launcher.webp" alt="The Sim-QVFR launcher's overview with Le Mans Ultimate selected, its Balanced profile, and the Launch button" width="1400" height="839" loading="lazy">
+      </figure>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="container">
+    <div class="foot__mark"><img src="site/sqvfr-icon.svg" alt="" width="88" height="88" loading="lazy"><span>Sim-QVFR</span></div>
+    <nav class="foot__links" aria-label="Footer">
+      <a href="https://github.com/Williem3/Sim-QVFR/releases">Releases</a>
+      <a href="https://github.com/Williem3/Sim-QVFR#all-guides">Guides</a>
+      <a href="https://discord.gg/FXsXbJvskk">Discord</a>
+      <a href="https://ko-fi.com/williem3">Ko-fi</a>
+      <a href="https://github.com/Williem3/Sim-QVFR">Source on GitHub</a>
+      <a href="https://github.com/Williem3/Sim-QVFR/blob/main/docs/guides/online-play.md">Online play</a>
+    </nav>
+    <p class="foot__meta">Version 2.0.5. <a href="https://github.com/Williem3/Sim-QVFR/releases">What’s new</a>. Made by Williem3, <a href="https://github.com/Williem3/Sim-QVFR#thanks">with thanks to the contributors</a>.</p>
+    <p class="foot__legal">Unofficial, not made or approved by the game makers. <a href="https://github.com/Williem3/Sim-QVFR/blob/main/LICENSE.md">PolyForm Noncommercial licence</a>. The SDK is MIT, so mods can use any licence.</p>
+  </div>
+</footer>
+</body>
+</html>
