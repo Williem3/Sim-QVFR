@@ -336,6 +336,13 @@ inline bool quarter_stereo_widen(const D3D12_VIEWPORT* v, uint64_t targetWidth, 
     out[0].Width = out[1].Width = out[1].TopLeftX = static_cast<float>(targetWidth / 2);
     return true;
 }
+// The target width a quarter-width pair is measured against: the bound room's, else the bound target's that isn't a
+// room (rooms off, or this target refused one: widened all the same, as the replay does). 0: not widened (the mod
+// didn't opt in, the switch is off, or no target is known).
+inline uint64_t quarter_widen_width(bool optIn, bool switchOn, uint64_t roomWidth, uint64_t plainWidth) {
+    if (!optIn || !switchOn) return 0;
+    return roomWidth ? roomWidth : plainWidth;
+}
 inline bool quarter_stereo_widen(const D3D12_RECT* r, uint64_t targetWidth, D3D12_RECT (&out)[2]) {
     const LONG w = r[0].right - r[0].left;
     if (!targetWidth ||

@@ -2019,6 +2019,17 @@ std::unordered_map<SIZE_T, PlainRtv> maskRtvs;
 // (the chain off's display tail) every RTV of a texture that isn't a room (2D, one slice, mip 0), by its CPU handle: an
 // atlas-size LDR target after the tonemap a texture of ours stands in for. Under plainLock.
 std::unordered_map<SIZE_T, PlainRtv> anyRtvs;
+// (Options::widenQuarterStereo) every RTV of a texture that isn't a room, by its CPU handle: its texture and width, so a
+// quarter-width stereo pair into it is widened like a room's. Under plainLock.
+std::unordered_map<SIZE_T, PlainRtv> widthRtvs;
+bool width_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
+    AcquireSRWLockShared(&plainLock);
+    const auto it = widthRtvs.find(h.ptr);
+    const bool found = it != widthRtvs.end();
+    if (found) out = it->second;
+    ReleaseSRWLockShared(&plainLock);
+    return found;
+}
 bool any_rtv(D3D12_CPU_DESCRIPTOR_HANDLE h, PlainRtv& out) {
     AcquireSRWLockShared(&plainLock);
     const auto it = anyRtvs.find(h.ptr);
@@ -2069,7 +2080,10 @@ void forget_plain(SIZE_T start, SIZE_T end) {
         aaTargets.erase(start);
         maskRtvs.erase(start);
         anyRtvs.erase(start);
+        widthRtvs.erase(start);
     } else {
+        for (auto it = widthRtvs.begin(); it != widthRtvs.end();)
+            it = it->first >= start && it->first < end ? widthRtvs.erase(it) : std::next(it);
         for (auto it = anyRtvs.begin(); it != anyRtvs.end();)
             it = it->first >= start && it->first < end ? anyRtvs.erase(it) : std::next(it);
         for (auto it = plainRtvs.begin(); it != plainRtvs.end();)
@@ -2125,6 +2139,20 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
             aaTargets[h.ptr] = r;
             ReleaseSRWLockExclusive(&plainLock);
         }
+        if (r && opts.widenQuarterStereo) {
+            const D3D12_RESOURCE_DESC rd = r->GetDesc();  // (not a room texture: its own desc)
+            const UINT mip = !desc                                                       ? 0
+                             : desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D      ? desc->Texture2D.MipSlice
+                             : desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY ? desc->Texture2DArray.MipSlice
+                                                                                         : 0;
+            if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && mip < 16) {
+                const uint64_t w = std::max<uint64_t>(1, rd.Width >> mip);
+                const uint32_t hgt = std::max<uint32_t>(1, rd.Height >> mip);
+                AcquireSRWLockExclusive(&plainLock);
+                widthRtvs[h.ptr] = {r, rd.Format, w, hgt, rd.SampleDesc.Count};
+                ReleaseSRWLockExclusive(&plainLock);
+            }
+        }
         if (r && opts.screenMasks &&
             (!desc || (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && desc->Texture2D.MipSlice == 0) ||
              (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.MipSlice == 0 &&
@@ -2166,7 +2194,8 @@ void STDMETHODCALLTYPE rtvHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_R
         }
         return;
     }
-    if (opts.screenMasks) forget_plain(h.ptr, h.ptr + 1);  // (a plain target's handle now a room's)
+    if (opts.screenMasks || opts.widenQuarterStereo)
+        forget_plain(h.ptr, h.ptr + 1);  // (a plain target's handle now a room's)
     D3D12_RENDER_TARGET_VIEW_DESC v{};
     if (desc) {
         v = *desc;
@@ -3581,6 +3610,10 @@ struct ListState {
     // in a pass that mixes in other targets: slice 0 only), and the draws into them not yet noted (flush_writes).
     ID3D12Resource* targetRooms[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1] = {};
     uint32_t targetRoomsN = 0;
+    // The first render target bound when it isn't a room (rooms off, or refused): its width, for a quarter-width
+    // stereo pair widened all the same (quarter_target_width).
+    ID3D12Resource* plainTarget = nullptr;
+    uint64_t plainTargetWidth = 0;
     bool targetsSingle = false;  // bound as the game bound them (a mixed pass): its draws write slice 0 only
     bool pendingWrites = false;
     const char* postWhy = nullptr;  // why stage 1 last kept a pass single (its draw's write noted as slice 0's only)
@@ -5718,12 +5751,25 @@ void forget_flags_room(const void* r) {
     }
     if (was) logf("d3d12 multiview: flags: room %p released: no longer a flags room (%u left)", r, flagsRoomsN.load());
 }
-// The width of the room this list draws into (its first room target), 0: none bound.
+// The width of the target this list draws into (its first room target, else its first render target that isn't a
+// room: rooms off or refused, as the replay widens any target), 0: none bound.
 uint64_t quarter_target_width(const ListState& s) {
-    if (!opts.widenQuarterStereo || !switches_now().widen || !s.targetRoomsN || !s.targetRooms[0]) return 0;
-    return real_desc(s.targetRooms[0]).Width;
+    const uint64_t room = s.targetRoomsN && s.targetRooms[0] ? real_desc(s.targetRooms[0]).Width : 0;
+    return quarter_widen_width(opts.widenQuarterStereo, switches_now().widen, room, s.plainTargetWidth);
 }
+std::atomic<uint64_t> plainWidenedPairs{0};
+std::atomic<const void*> plainWidenedSaid{nullptr};  // (the last plain target named, so each new one is named once)
 void quarter_widened(const ListState& s, const D3D12_VIEWPORT& was, uint64_t width) {
+    if (!s.targetRoomsN) {  // (a target that isn't a room: widened, no flags room to note)
+        plainWidenedPairs.fetch_add(1, std::memory_order_relaxed);
+        if (plainWidenedSaid.exchange(s.plainTarget) != s.plainTarget)
+            logf(
+                "d3d12 multiview: flags: a stereo pair a quarter of its target wide (%.0fx%.0f each in a %llu-wide "
+                "target %p that isn't a room: rooms off or refused) widened to the target's halves as the replay does "
+                "(ace_multiview_flags_width=1): the left eye's flags not squeezed",
+                was.Width, was.Height, static_cast<unsigned long long>(width), static_cast<void*>(s.plainTarget));
+        return;
+    }
     AcquireSRWLockExclusive(&flagsLock);
     bool added = false;
     for (uint32_t i = 0; i < s.targetRoomsN; ++i) added = flagsRooms.add(s.targetRooms[i]) || added;
@@ -5801,7 +5847,7 @@ void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
         if (const uint64_t w = quarter_target_width(s); w && quarter_stereo_widen(v, w, wide)) {
             quarter_widened(s, v[0], w);
             v = wide;
-            s.flagsPass = true;
+            s.flagsPass = s.targetRoomsN != 0;  // (a flags pass is a room's: a plain target's is only widened)
         }
     s.stereo = is_active() && opts.bind && opts.rooms && geometryKnown.load(std::memory_order_acquire) &&
                stereo_viewports(n, v);
@@ -5850,15 +5896,17 @@ void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r) {
 
 void finish_pass(List* l, ListState& s);  // (the debug compose, below)
 
-void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
-                              const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
-    HookClock clock(kHookLists);
-    if (ownCalls) return omOriginal(l, n, rts, single, ds);
+void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
+             const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
     ListState& s = state_of(l);
     finish_pass(l, s);
     flush_writes(s);
     s.ghostPassDraws = 0;
     s.targetRoomsN = 0;
+    s.plainTarget = nullptr;
+    s.plainTargetWidth = 0;
+    if (opts.widenQuarterStereo && is_active() && n && rts)
+        if (PlainRtv p; width_rtv(rts[0], p)) s.plainTarget = p.resource, s.plainTargetWidth = p.w;
     s.targetsSingle = false;
     s.roomTargets = false;
     s.debugTarget = nullptr;
@@ -5983,13 +6031,23 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
         s.flagsTwoVp = false;
         if (s.stereo) set_four(l, s);
     }
-    // A quarter-width pair set before its target was bound: widened now (its scissors too).
+}
+void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
+                              const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
+    HookClock clock(kHookLists);
+    if (ownCalls) return omOriginal(l, n, rts, single, ds);
+    om_bind(l, n, rts, single, ds);
+    // A quarter-width pair set before its target was bound: widened now (its scissors too). Room targets bound as the
+    // game bound them (a mixed pass) stay as before; a target that isn't a room is widened too.
+    ListState& s = state_of(l);
+    if (s.targetRoomsN && !s.roomTargets) return;
     if (const uint64_t w = quarter_target_width(s); w && s.vpN == 2) {
         const D3D12_VIEWPORT was[2] = {s.vps[0], s.vps[1]};
         D3D12_VIEWPORT wide[2];
         if (quarter_stereo_widen(was, w, wide)) {
             viewportsHook(l, 2, wide);
-            s.flagsPass = true;  // (widened here: viewportsHook saw a pair already the halves' width)
+            if (!s.targetRoomsN) quarter_widened(s, was[0], w);
+            s.flagsPass = s.targetRoomsN != 0;  // (widened here: viewportsHook saw a pair already the halves' width)
             if (s.scN == 2) {
                 const D3D12_RECT rects[2] = {s.scs[0], s.scs[1]};
                 scissorsHook(l, 2, rects);
@@ -21036,7 +21094,10 @@ void set_focus_cull(uint32_t cullMode, uint32_t proof, const FocusCullTest& test
     }
 }
 FlagsCounts flags_counts() {
-    return {flagsSplitDraws.load(), flagsRectClears.load()};
+    return {flagsSplitDraws.load(), flagsRectClears.load(), plainWidenedPairs.load()};
+}
+void set_quarter_widen_test(bool on) {
+    opts.widenQuarterStereo = on;
 }
 void set_flags_test_all(bool on) {
     flagsTestAll.store(on);

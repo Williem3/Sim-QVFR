@@ -861,12 +861,15 @@ pass and switches them in. What each side does:
   bias (S samples), M without` at each change. ACE's mod sets it.
   **Quarter-width stereo pairs** (`SqvfrD3D12MultiViewStart.widenQuarterStereo`, appended to ABI 1 2026-12-19; 0 and
   every mod built before it: a pair is taken as it is). 1: a pass that sets two side-by-side viewports each a quarter
-  of its room target's width (a game's own half-resolution stereo pair in a full-width target, such as ACE's per-pixel
-  flags, which its transparency composite reads at the pixel to keep spray off the car) has them and its scissors
+  of its target's width (a room, or since 2026-12-20 a target that isn't one: rooms off or refused, as the replay;
+  a game's own half-resolution stereo pair in a full-width target, such as ACE's per-pixel flags, which its
+  transparency composite reads at the pixel to keep spray off the car) has them and its scissors
   widened to the target's halves before the core binds its four views, also when the viewports are set before the
   target. The player's dev key `[experiment] ace_multiview_flags_width=0` (live) takes it out. Lines: `d3d12
   multiview: flags: a stereo pair a quarter of its target wide (WxH each in a N-wide room R) widened to the target's
-  halves ...` (once per room), `flags: pipeline P (vs H ps H) reads the flags room R (a stereo|one-viewport|other
+  halves ...` (once per room), `flags: a stereo pair a quarter of its target wide (WxH each in a N-wide target T that
+  isn't a room: rooms off or refused) widened to the target's halves as the replay does ...` (once per target),
+  `flags: pipeline P (vs H ps H) reads the flags room R (a stereo|one-viewport|other
   draw, N viewport(s))` (once per pipeline, 48 at most: which draws read those rooms), `rain switches: ...` at each
   change of the dev keys. A widened pass's stereo draws are split (`[experiment] ace_multiview_flags_eyes_game`, live,
   1 by default; 0 doubled by the twin as before): the eyes drawn by the game's own pipeline, the focus views by the

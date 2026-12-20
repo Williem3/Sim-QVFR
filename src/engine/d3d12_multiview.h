@@ -502,7 +502,10 @@ void set_flags_rect_clear(bool whole);
 // game's rect clears of a widened flags target cleared whole, so far (not ABI counters: internal).
 struct FlagsCounts {
     uint64_t splitDraws = 0, rectClears = 0;
+    uint64_t plainWidened = 0;  // quarter-width pairs widened into a target that isn't a room
 };
+// The tests: Options::widenQuarterStereo set or cleared after early (the tests' session has no mod start flags).
+void set_quarter_widen_test(bool on);
 FlagsCounts flags_counts();
 // The spray ghost (dev keys, live, off by default; recon: ace/multiview-spray-ghost). [experiment]
 // ace_multiview_ghost_probe: each flags room's clears named once a second, and every 60 frames a pair of frames

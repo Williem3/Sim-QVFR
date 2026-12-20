@@ -1101,6 +1101,29 @@ void post_logic_checks() {
         check(ok && controlMiss,
               "flags: a quarter-width stereo pair widened to its target's halves, others as they are");
     }
+    // The same pair into a target that isn't a room (rooms off, or the memory guard refused it): measured against that
+    // target, as the replay does; the switch off or the mod not opted in leaves it. Control: the rule before (a room's
+    // width only) gives no width for it, so the left eye's flags stay squeezed.
+    {
+        const D3D12_VIEWPORT quarter[2] = {{0, 0, 1038, 1667, 0, 1}, {1038, 0, 1038, 1667, 0, 1}};
+        D3D12_VIEWPORT out[2];
+        const uint64_t plainW = mv::quarter_widen_width(true, true, 0, 4152);
+        const bool plainOk = plainW == 4152 && mv::quarter_stereo_widen(quarter, plainW, out) && out[0].Width == 2076;
+        const bool roomFirst = mv::quarter_widen_width(true, true, 2076, 4152) == 2076;
+        const bool offLeft = mv::quarter_widen_width(true, false, 0, 4152) == 0 &&
+                             mv::quarter_widen_width(false, true, 0, 4152) == 0 &&
+                             mv::quarter_widen_width(true, true, 0, 0) == 0;
+        const bool ok = plainOk && roomFirst && offLeft;
+        std::printf(
+            "d3d12 multiview gate flags width plain: non-room target width=%llu widened=%d room first=%d off left=%d "
+            "-> %s\n",
+            static_cast<unsigned long long>(plainW), plainOk, roomFirst, offLeft, ok ? "PASS" : "CHECK");
+        const auto before = [](bool optIn, bool on, uint64_t room) { return optIn && on && room ? room : 0; };
+        const uint64_t was = before(true, true, 0);
+        std::printf("d3d12 multiview gate flags width plain control: the rule before, non-room width=%llu -> %s\n",
+                    static_cast<unsigned long long>(was), was == 0 ? "FAIL as it must" : "CHECK");
+        check(ok && was == 0, "flags: a quarter-width pair into a target that isn't a room widened all the same");
+    }
     // ACE's transparency composite (reads oitAccumulation, oitReveal and flags, all drawn by the stereo passes; writes
     // the scene colour): made again with the chain off; not a pass reading a room no stereo pass drew (a post's own
     // output), one reading the scene colour, one reading an eye-layout texture, nor one into another target. Control:
@@ -7281,6 +7304,152 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                     check(a3.slice0Ours > a2.slice0Ours, "ghost probe control: a slice-0 write of ours is counted");
                 }
                 mv::set_flags_test_all(false);
+            }
+            // A quarter-width stereo pair into a target that isn't a room (4 x 64 px wide: not the atlas's size), set
+            // before the target is bound (ACE's order): widened through the hooks to the target's halves, so a draw
+            // into viewport 0 covers x 0-127. Control: the switch off (the code before this: a non-room target never
+            // widened) leaves viewport 0 at x 0-63.
+            {
+                constexpr UINT kPlainW = 4 * kEye;
+                mv::set_quarter_widen_test(true);
+                const uint64_t rooms0 = mv::count(mv::kRoomTextures);
+                D3D12_RESOURCE_DESC pdsc{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                         0,
+                                         kPlainW,
+                                         kEye,
+                                         1,
+                                         1,
+                                         DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                         {1, 0},
+                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+                ComPtr<ID3D12Resource> plainTex;
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pdsc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                  nullptr, IID_PPV_ARGS(&plainTex));
+                const bool notRoom = plainTex && mv::count(mv::kRoomTextures) == rooms0;
+                ComPtr<ID3D12DescriptorHeap> prh;
+                const D3D12_DESCRIPTOR_HEAP_DESC phd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                r.device->CreateDescriptorHeap(&phd, IID_PPV_ARGS(&prh));
+                const D3D12_CPU_DESCRIPTOR_HANDLE prtv = prh->GetCPUDescriptorHandleForHeapStart();
+                r.device->CreateRenderTargetView(plainTex.Get(), nullptr, prtv);
+                std::string perr;
+                const auto pvs =
+                    dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &perr);
+                const auto pps =
+                    dxil::compile_hlsl(kPixel, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &perr);
+                D3D12_INPUT_ELEMENT_DESC pl[] = {
+                    {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC ppd{};
+                ppd.pRootSignature = root.Get();
+                ppd.VS = {pvs.data(), pvs.size()};
+                ppd.PS = {pps.data(), pps.size()};
+                ppd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                ppd.SampleMask = UINT_MAX;
+                ppd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                ppd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                ppd.RasterizerState.DepthClipEnable = TRUE;
+                ppd.InputLayout = {pl, 1};
+                ppd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                ppd.NumRenderTargets = 1;
+                ppd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                ppd.SampleDesc.Count = 1;
+                ComPtr<ID3D12PipelineState> ppso;
+                r.device->CreateGraphicsPipelineState(&ppd, IID_PPV_ARGS(&ppso));
+                const float full[8] = {-1, -1, -1, 1, 1, -1, 1, 1};
+                ComPtr<ID3D12Resource> fullVb = buffer(up, sizeof(full), D3D12_RESOURCE_STATE_GENERIC_READ, false);
+                {
+                    void* q = nullptr;
+                    fullVb->Map(0, nullptr, &q);
+                    std::memcpy(q, full, sizeof(full));
+                    fullVb->Unmap(0, nullptr);
+                }
+                const UINT ppitch = kPlainW * 16;  // (4096: 256-aligned)
+                const D3D12_HEAP_PROPERTIES rbp{D3D12_HEAP_TYPE_READBACK};
+                const D3D12_RESOURCE_DESC bdsc{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                               0,
+                                               UINT64(ppitch) * kEye,
+                                               1,
+                                               1,
+                                               1,
+                                               DXGI_FORMAT_UNKNOWN,
+                                               {1, 0},
+                                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                               D3D12_RESOURCE_FLAG_NONE};
+                ComPtr<ID3D12Resource> pback;
+                r.device->CreateCommittedResource(&rbp, D3D12_HEAP_FLAG_NONE, &bdsc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&pback));
+                // The pair drawn (viewport 0 only: this pipeline writes no viewport index), then the columns of row 32
+                // drawn: [0, 64), [64, 128), [128, 256).
+                struct Cols {
+                    int a = 0, b = 0, c = 0;
+                };
+                auto plainDraw = [&]() {
+                    r.allocator->Reset();
+                    r.list->Reset(r.allocator.Get(), ppso.Get());
+                    const D3D12_VIEWPORT qv[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                                  {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                    const D3D12_RECT qs[2] = {{0, 0, LONG(kEye), LONG(kEye)},
+                                              {LONG(kEye), 0, LONG(2 * kEye), LONG(kEye)}};
+                    r.list->RSSetViewports(2, qv);  // (before the target: ACE's order)
+                    r.list->RSSetScissorRects(2, qs);
+                    const float clear[4] = {-1, -1, -1, -1};
+                    r.list->OMSetRenderTargets(1, &prtv, FALSE, nullptr);
+                    r.list->ClearRenderTargetView(prtv, clear, 0, nullptr);
+                    r.list->SetGraphicsRootSignature(root.Get());
+                    const float zero[4] = {};
+                    r.list->SetGraphicsRoot32BitConstants(0, 4, zero, 0);
+                    r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    const D3D12_VERTEX_BUFFER_VIEW fv{fullVb->GetGPUVirtualAddress(), sizeof(full), 8};
+                    r.list->IASetVertexBuffers(0, 1, &fv);
+                    r.list->DrawInstanced(4, 1, 0, 0);
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Transition = {plainTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    r.list->ResourceBarrier(1, &b);
+                    D3D12_TEXTURE_COPY_LOCATION dst{pback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                    dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, kPlainW, kEye, 1, ppitch};
+                    D3D12_TEXTURE_COPY_LOCATION src{plainTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                    r.list->ResourceBarrier(1, &b);
+                    r.list->Close();
+                    ID3D12CommandList* lists[] = {r.list.Get()};
+                    r.queue->ExecuteCommandLists(1, lists);
+                    r.wait();
+                    Cols c;
+                    void* p = nullptr;
+                    pback->Map(0, nullptr, &p);
+                    const float* row = reinterpret_cast<const float*>(static_cast<uint8_t*>(p) + 32 * ppitch);
+                    for (UINT x = 0; x < kPlainW; ++x) {
+                        const bool on = row[x * 4] != -1.0f;
+                        (x < kEye ? c.a : x < 2 * kEye ? c.b : c.c) += on ? 1 : 0;
+                    }
+                    pback->Unmap(0, nullptr);
+                    return c;
+                };
+                const uint64_t w0 = mv::flags_counts().plainWidened;
+                const Cols wide = plainDraw();
+                const uint64_t w1 = mv::flags_counts().plainWidened;
+                const int wideErrors = errors("flags width plain: widened");
+                mv::set_rain_switches(false, true);
+                const Cols narrow = plainDraw();
+                mv::set_rain_switches(true, true);
+                const int narrowErrors = errors("flags width plain: control");
+                mv::set_quarter_widen_test(false);
+                const bool wideOk = notRoom && wide.a == int(kEye) && wide.b == int(kEye) && wide.c == 0 &&
+                                    w1 - w0 == 1 && wideErrors == 0;
+                std::printf(
+                    "d3d12 multiview gate flags width plain WARP: not a room=%d; viewport 0 drew x 0-63: %d px, "
+                    "64-127: %d px, 128-255: %d px; widened pairs %llu; errors=%d -> %s\n",
+                    notRoom, wide.a, wide.b, wide.c, static_cast<unsigned long long>(w1 - w0), wideErrors,
+                    wideOk ? "PASS" : "CHECK (the pair into a non-room target not widened to its halves)");
+                const bool narrowMiss = narrow.a == int(kEye) && narrow.b == 0 && narrowErrors == 0;
+                std::printf(
+                    "d3d12 multiview gate flags width plain WARP control: widening off, x 0-63: %d px, 64-127: %d px "
+                    "-> %s\n",
+                    narrow.a, narrow.b, narrowMiss ? "FAIL as it must" : "CHECK (the control drew past the quarter)");
+                check(wideOk, "flags width: a quarter pair into a target that isn't a room widened through the hooks");
+                check(narrowMiss, "flags width control: off, the pair stays a quarter of the target");
             }
             // Texture detail per view in a split list: the eyes drawn by the focus-flag twin with its flag-0 constants
             // (every stereo draw alike) must give the game's eyes exactly (positions, targets), and the focus views
