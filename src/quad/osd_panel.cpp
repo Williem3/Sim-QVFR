@@ -2,7 +2,6 @@
 // macOS's dark HUD style: a rounded translucent card, grey labels, white values and the system colours
 // for state.
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 
 #include <windows.h>
@@ -113,12 +112,11 @@ uint32_t panel_rgba(uint32_t gdi, uint8_t alpha) {
 std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<OsdFrame>& history,
                                      const std::vector<OsdTile>& tiles, const std::vector<OsdRow>& rows,
                                      const OsdRow& badge, const std::wstring& clock) {
-    const int cardHeight = osd_panel_height(rows.size());  // as tall as its rows of cells: none cut
-    std::vector<uint32_t> out(static_cast<size_t>(kOsdWidth) * cardHeight, 0);
+    std::vector<uint32_t> out(static_cast<size_t>(kOsdWidth) * kOsdHeight, 0);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
     bi.bmiHeader.biWidth = kOsdWidth;
-    bi.bmiHeader.biHeight = -cardHeight;  // top-down
+    bi.bmiHeader.biHeight = -kOsdHeight;  // top-down
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -138,7 +136,7 @@ std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vecto
     HFONT labelFont = font(21, FW_NORMAL), bigFont = font(58, FW_SEMIBOLD), unitFont = font(24, FW_NORMAL),
           detailFont = font(21, FW_NORMAL), valueFont = font(25, FW_SEMIBOLD), badgeFont = font(20, FW_SEMIBOLD);
     SetBkMode(dc, TRANSPARENT);
-    fill(dc, 0, 0, kOsdWidth, cardHeight, kCard);
+    fill(dc, 0, 0, kOsdWidth, kOsdHeight, kCard);
 
     // The tiles: a grey label, a large number with its unit, and a coloured line under it; hairlines
     // between them.
@@ -215,10 +213,8 @@ std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vecto
 
     // The cells: three columns, a grey label over a white value (or a badge for a state, and a meter
     // beside VRAM's).
-    // 18 under the graph: kOsdCellTop, which osd_panel_height sizes the card from.
-    const int cellTop = graphBottom + 18, cellHeight = kOsdCellHeight, cellWidth = (kOsdWidth - 2 * kMargin) / 3;
-    assert(cellTop == kOsdCellTop);
-    for (size_t i = 0; i < rows.size() && i < static_cast<size_t>(kOsdMaxRows); ++i) {
+    const int cellTop = graphBottom + 18, cellHeight = 76, cellWidth = (kOsdWidth - 2 * kMargin) / 3;
+    for (size_t i = 0; i < rows.size(); ++i) {
         const OsdRow& row = rows[i];
         const int left = kMargin + static_cast<int>(i % 3) * cellWidth, right = left + cellWidth - 24;
         const int top = cellTop + static_cast<int>(i / 3) * cellHeight;
@@ -251,10 +247,10 @@ std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vecto
     GdiFlush();
     // GDI writes BGRx; the swapchain wants RGBA with the card's alpha, premultiplied.
     const auto* src = static_cast<const uint32_t*>(bits);
-    for (int py = 0; py < cardHeight; ++py)
+    for (int py = 0; py < kOsdHeight; ++py)
         for (int px = 0; px < kOsdWidth; ++px) {
             const size_t i = static_cast<size_t>(py) * kOsdWidth + px;
-            out[i] = panel_rgba(src[i], card_alpha(px, py, kOsdWidth, cardHeight));
+            out[i] = panel_rgba(src[i], card_alpha(px, py));
         }
     SelectObject(dc, previous);
     for (HFONT f : {labelFont, bigFont, unitFont, detailFont, valueFont, badgeFont})
