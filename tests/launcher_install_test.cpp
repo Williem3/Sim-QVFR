@@ -4,9 +4,40 @@
 #include "launcher/game_picker.h"
 #include "launcher/mod_catalog.h"
 #include "launcher/mod_update.h"
+#include "launcher/zip_reader.h"
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
 #include <cstdlib>
+#include <utility>
+#include <vector>
+
+#include <miniz.h>
+
+namespace {
+
+// A zip of `entries` (name, bytes; a name ending in '/' is a folder) written to `file` by miniz's writer, so the tests
+// need no binary fixture. False when miniz refuses a name.
+bool write_zip(const fs::path& file, const std::vector<std::pair<std::string, std::string>>& entries) {
+    mz_zip_archive zip{};
+    if (!mz_zip_writer_init_heap(&zip, 0, 0))
+        return false;
+    bool ok = true;
+    for (const auto& [name, bytes] : entries)
+        ok = ok && mz_zip_writer_add_mem(&zip, name.c_str(), bytes.data(), bytes.size(), MZ_DEFAULT_LEVEL);
+    void* data = nullptr;
+    size_t size = 0;
+    ok = ok && mz_zip_writer_finalize_heap_archive(&zip, &data, &size);
+    if (ok) {
+        std::ofstream out(file, std::ios::binary);
+        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        ok = out.good();
+    }
+    mz_free(data);
+    mz_zip_writer_end(&zip);
+    return ok;
+}
+
+}  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     folder = temp_path(L"simqvfr-launcher-install-test");
@@ -1068,6 +1099,78 @@ int SIM_QVFR_TEST_MAIN() {
         check(!sync_apps_version(app, L"dev", key.c_str()) && value(L"DisplayVersion") == L"1.2.4-beta",
               "apps entry: a development build changes nothing");
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Sim-QVFR-tests");
+    }
+
+    // The built-in zip reader (zip_reader.h), for where tar.exe can't start (Wine and Proton have none): byte-exact,
+    // and as careful as tar: an entry that would land outside the folder refuses the whole zip, nothing written.
+    {
+        const fs::path zips = folder / L"builtin-zips";
+        fs::create_directories(zips);
+        std::string big(200000, '\0');
+        for (size_t i = 0; i < big.size(); ++i)
+            big[i] = static_cast<char>((i * 7919) % 251);
+        const fs::path good = zips / L"good.zip", into = zips / L"good";
+        std::wstring error;
+        const bool wrote = write_zip(good, {{"mod.json", "{\"id\": \"cool\"}"},
+                                            {"sub/", ""},
+                                            {"sub/deeper/big.bin", big},
+                                            {"./dot/file.txt", "dot"},
+                                            {"empty.txt", ""}});
+        const bool unpacked = wrote && unpack_zip_builtin(good.wstring(), into.wstring(), error);
+        check(unpacked && read_text((into / L"mod.json").wstring()) == "{\"id\": \"cool\"}" &&
+                  read_text((into / L"sub" / L"deeper" / L"big.bin").wstring()) == big &&
+                  read_text((into / L"dot" / L"file.txt").wstring()) == "dot" && fs::is_directory(into / L"sub") &&
+                  fs::exists(into / L"empty.txt") && fs::file_size(into / L"empty.txt") == 0,
+              "zip reader: files and folders byte-exact, folders made as needed");
+
+        // Each refused zip: a decoy first (it would be written if checks ran per entry), then the bad entry.
+        const auto refused = [&](const std::string& bad, const char* label) {
+            const fs::path zip = zips / (std::wstring(L"bad-") + std::to_wstring(GetTickCount64()) + L".zip");
+            const fs::path target = zips / L"bad" / L"inner";
+            std::error_code e;
+            fs::remove_all(zips / L"bad", e);
+            fs::remove(zips / L"evil.txt", e);
+            std::wstring why;
+            const bool made = write_zip(zip, {{"decoy.txt", "x"}, {bad, "evil"}});
+            const bool ok = made && !unpack_zip_builtin(zip.wstring(), target.wstring(), why) && !why.empty() &&
+                            !fs::exists(target / L"decoy.txt") && !fs::exists(zips / L"evil.txt") &&
+                            !fs::exists(zips / L"bad" / L"evil.txt");
+            check(ok, label);
+        };
+        refused("../evil.txt", "zip reader: a ../ entry refuses the zip, nothing written in or outside the folder");
+        refused("..\\evil.txt", "zip reader: a ..\\ entry refused the same");
+        refused("sub/../../evil.txt", "zip reader: a .. further in refused");
+        refused("C:/evil.txt", "zip reader: a drive path refused");
+        refused("\\evil.txt", "zip reader: a rooted (backslash) path refused");
+        refused("ok.txt:stream", "zip reader: an alternate data stream (':') refused");
+        refused("NUL.txt", "zip reader: a device name refused");
+        refused(".. /evil.txt", "zip reader: a part Windows would trim to .. refused");
+
+        std::wstring relative;
+        check(zip_entry_path(L"a\\b/c.txt", relative) && relative == L"a\\b\\c.txt" &&
+                  zip_entry_path(L"./", relative) && relative.empty() && !zip_entry_path(L"/abs.txt", relative) &&
+                  !zip_entry_path(L"", relative),
+              "zip reader: either separator, '.' dropped, absolute and empty refused");
+
+        // The fallback itself: a tar.exe that can't start (not there) unpacks with the built-in reader; logged.
+        const fs::path fallback = zips / L"fallback";
+        error.clear();
+        check(unpack_zip_using((zips / L"no-tar.exe").wstring(), good.wstring(), fallback.wstring(), error) &&
+                  read_text((fallback / L"sub" / L"deeper" / L"big.bin").wstring()) == big,
+              "zip reader: unpack_zip falls back to it when tar.exe can't start");
+        // Control: Windows' tar.exe still does the work where it is (the built-in reader isn't used).
+        const fs::path withTar = zips / L"with-tar";
+        fs::create_directories(withTar);
+        error.clear();
+        check(unpack_zip(good.wstring(), withTar.wstring(), error) && read_text((withTar / L"mod.json").wstring()) ==
+                                                                          "{\"id\": \"cool\"}",
+              "zip reader: Windows' tar.exe used first where it is");
+        // A tar that started and failed keeps its error (no fallback): a zip that isn't one.
+        const fs::path junk = zips / L"junk.zip";
+        std::ofstream(junk, std::ios::binary) << "not a zip";
+        error.clear();
+        check(!unpack_zip(junk.wstring(), withTar.wstring(), error) && !error.empty(),
+              "zip reader: a tar that ran and failed keeps its error");
     }
 
     fs::remove_all(folder, ec);

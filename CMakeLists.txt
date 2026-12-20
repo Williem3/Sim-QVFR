@@ -120,6 +120,14 @@ add_library(minhook STATIC
   ${THIRD_PARTY}/minhook/src/hde/hde64.c)
 target_include_directories(minhook PUBLIC ${THIRD_PARTY}/minhook/include)
 
+# miniz 3.1.2, vendored (third_party/README.md): the launcher's own zip reader, used when Windows' tar.exe can't
+# start (Wine and Proton have none; src/launcher/install.cpp). Upstream's file as it is: its warnings are not ours.
+add_library(miniz STATIC ${THIRD_PARTY}/miniz/miniz.c)
+target_include_directories(miniz PUBLIC ${THIRD_PARTY}/miniz)
+# No stdio (archives are read through our callbacks) and no zlib-named macros (compress, inflate) leaking into our code.
+target_compile_definitions(miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
+target_compile_options(miniz PRIVATE /W0)
+
 # NVIDIA's NGX SDK (its include folder and nvsdk_ngx_s.lib), for DLSS called by us (src/engine/ngx_dlss.h): not in this
 # repository. Unset: the code builds without it and answers that DLSS is unavailable.
 # Its place inside a checkout, gitignored (never committed or published): third_party/nvidia-dlss-sdk, taken when
@@ -1858,11 +1866,11 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
   src/launcher/explicit_layers.cpp src/launcher/implicit_layer.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/launcher/openvr_dll.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
   src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
-  src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
+  src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/launcher/zip_reader.cpp src/quad/osd.cpp)
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_launcher_shared PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 wevtapi shell32 ole32)
+target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 wevtapi shell32 ole32 miniz)
 target_precompile_headers(sim_qvfr_launcher_shared PRIVATE ${SIM_QVFR_PCH})
 
 # Local analysis tools (src/probe/local_analysis.h): the developer's own, in a folder outside the repository, never

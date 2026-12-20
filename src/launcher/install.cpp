@@ -10,7 +10,9 @@
 
 #include "../lang.h"
 #include "../sha256_file.h"
+#include "../text.h"
 #include "launch_plan.h"
+#include "zip_reader.h"
 
 namespace simqvfr::launcher {
 namespace {
@@ -117,20 +119,55 @@ bool download_asset(const std::string& url, const std::wstring& fileText, unsign
     return ok;
 }
 
+// The fallback's one line in logs\install.log beside the launcher (the launcher keeps no log of its own; the layer's
+// session logs are the game's).
+void log_install(const std::wstring& line) {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
+        return;
+    const fs::path logs = fs::path(exe).parent_path() / L"logs";
+    std::error_code ec;
+    fs::create_directories(logs, ec);
+    const HANDLE file =
+        CreateFileW((logs / L"install.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u  ", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+               now.wSecond);
+    const std::string text = narrow(stamp + line) + "\r\n";
+    DWORD written = 0;
+    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
 // Windows' own tar.exe (System32) unpacks the zip; nothing is run from the download.
 bool unpack_zip(const std::wstring& zipText, const std::wstring& intoText, std::wstring& error) {
-    const fs::path zip = zipText, into = intoText;
     wchar_t system[MAX_PATH] = {};
     GetSystemDirectoryW(system, MAX_PATH);
-    const fs::path tar = fs::path(system) / L"tar.exe";
+    return unpack_zip_using((fs::path(system) / L"tar.exe").wstring(), zipText, intoText, error);
+}
+
+bool unpack_zip_using(const std::wstring& tarText, const std::wstring& zipText, const std::wstring& intoText,
+                      std::wstring& error) {
+    const fs::path zip = zipText, into = intoText, tar = tarText;
     // -m: the files' times aren't restored. On an exFAT or FAT32 drive tar can't set them, and exits 1 although every
     // file was written.
     std::wstring command = L"\"" + tar.wstring() + L"\" -m -xf \"" + zip.wstring() + L"\" -C \"" + into.wstring() + L"\"";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(tar.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, into.c_str(), &si, &pi)) {
-        error = trf(L"Windows' tar.exe couldn't start (error {code})", {{L"code", std::to_wstring(GetLastError())}});
-        return false;
+        // Wine and Proton have no tar.exe: the launcher's own reader (zip_reader.h) instead. Only then; a tar that
+        // ran and failed keeps its error below.
+        const DWORD code = GetLastError();
+        const bool ok = unpack_zip_builtin(zip.wstring(), into.wstring(), error);
+        log_install(
+            L"install: tar.exe couldn't start (error " + std::to_wstring(code) + L"): " +
+            (ok ? std::wstring(L"unpacked with the built-in reader") : L"the built-in reader failed: " + error));
+        return ok;
     }
     CloseHandle(pi.hThread);
     const bool done = WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0;

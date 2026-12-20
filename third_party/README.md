@@ -13,6 +13,7 @@ CONTRIBUTING.md, "DLSS in LMU".
 | `nvapi/` | https://github.com/NVIDIA/nvapi | main of 2026-09-18 (`70d337db9186e968eab622f7e786de7e437faf3d`) | MIT (SPDX headers; `nvapi/License.txt`) |
 | `fidelityfx-cas/` | https://github.com/GPUOpen-Effects/FidelityFX-CAS | `ffx_cas.h` 1.20190610 | MIT (`fidelityfx-cas/LICENSE.txt`, the header's notice): the licence only; the filter is ported into `src/quad/compose_shader.h` |
 | `acevoperf/` | https://github.com/Williem3/ACEvoPerf | `06f788b30dcc` | MIT (`acevoperf/LICENSE.txt`): the licence only; its engine-flag scan's approach is followed in `src/games/ace/stereo_flag.cpp` |
+| `miniz/` | https://github.com/richgel999/miniz | 3.1.2 (`77d0dce8627735138c51770d1799a1ef48f2117d`), the release's amalgamated `miniz-3.1.2.zip` | MIT (`miniz/LICENSE`) |
 | `fonts/jost/` | https://github.com/indestructible-type/Jost | `35f141c970538f1ed0f235789c19156b3ce2a762` | SIL OFL 1.1 (`fonts/jost/OFL.txt`) |
 | `fonts/inter/` | https://github.com/rsms/inter | 4.1 (`353b61b9f4430d5f420d56605a6e7993e0941470`) | SIL OFL 1.1 (`fonts/inter/LICENSE.txt`) |
 
@@ -23,4 +24,5 @@ Files: MinHook's `include/MinHook.h`, `src/*.c`, `src/*.h`, `src/hde/*`, `LICENS
 `nvapi64.dll` through `nvapi_QueryInterface`, no NVAPI library is linked). The launcher's fonts, embedded in
 `sim-qvfr-launcher.exe` (`src/launcher/launcher.rc`): Jost's `fonts/ttf/Jost-700-Bold.ttf`, `Jost-800-Heavy.ttf`,
 `Jost-900-Black.ttf` and `OFL.txt`; Inter's `docs/font-files/Inter-Regular.woff2`, `Inter-Medium.woff2`,
-`Inter-SemiBold.woff2`, `Inter-Bold.woff2` and `LICENSE.txt`.
+`Inter-SemiBold.woff2`, `Inter-Bold.woff2` and `LICENSE.txt`. miniz's `miniz.c`, `miniz.h` and `LICENSE` from the
+release zip, built into the launcher only: its zip reader where Windows' tar.exe can't start (Wine and Proton).

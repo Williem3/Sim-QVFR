@@ -9,6 +9,9 @@
 - ACEvoPerf (github.com/Williem3/ACEvoPerf): MIT, Copyright (c) 2026 ecstra. Its engine-flag scan's approach is
   followed, written anew, in `src/games/ace/stereo_flag.cpp` (finding Assetto Corsa EVO's single-pass stereo flag by
   name). See `licenses/ACEvoPerf-LICENSE.txt` (`third_party/acevoperf/LICENSE.txt`).
+- miniz 3.1.2 (github.com/richgel999/miniz): MIT, Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright
+  2010-2014 Rich Geldreich and Tenacious Software LLC. Built into the launcher as its zip reader where Windows'
+  tar.exe can't start (Wine and Proton). See `licenses/miniz-LICENSE.txt` (`third_party/miniz/LICENSE`).
 - Jost (indestructible-type/Jost): SIL Open Font License 1.1, Copyright 2020 The Jost Project Authors. Its Bold,
   Heavy and Black weights are embedded in the launcher. See `licenses/Jost-OFL.txt` (`third_party/fonts/jost/OFL.txt`).
 - Inter 4.1 (rsms/inter): SIL Open Font License 1.1, Copyright (c) 2016 The Inter Project Authors. Its Regular,

@@ -3,7 +3,8 @@
 // asset "sqvfr-mod-<id>-<version>.zip" (package.ps1 makes it: the mod folder's files and their SHA256.txt).
 //
 // Install: the zip downloaded into mods\.update\ (the repository's release downloads only) and checked against the
-// SHA-256 GitHub gives; unpacked by Windows' tar.exe; every file checked against its SHA256.txt, and its mod.json must
+// SHA-256 GitHub gives; unpacked by Windows' tar.exe (or the launcher's built-in reader where tar.exe can't start, as
+// under Wine or Proton: install.h unpack_zip); every file checked against its SHA256.txt, and its mod.json must
 // be the same mod; then mods\<id> moves to mods\.backup\<id>-<old version> and the new folder takes its place (on a
 // failure the old one goes back). Go back swaps the backup in again the same way. Never while a game runs.
 // Only first-party mods (mod_api/mod_trust.h first_party_mod) are offered updates: a third-party mod's author ships it.
@@ -114,9 +115,10 @@ bool test_releases_on();
 std::wstring needs_newer_core(const std::wstring& minSimQvfr, const std::wstring& core);
 
 // Adding a mod from a zip the user chose or dropped on the window (Settings > Mods: Add a mod…). Step 1, on a worker:
-// unpacked by Windows' tar.exe into mods\.update\add, the mod's folder found (the zip's root, or its one folder),
-// its mod.json read (an id a folder can have, a DLL that is there) and, when it has a SHA256.txt, every file checked.
-// Nothing is approved by it: a third-party mod still runs only once the user approves it.
+// unpacked by Windows' tar.exe (or the built-in reader, install.h unpack_zip) into mods\.update\add, the mod's folder
+// found (the zip's root, or its one folder), its mod.json read (an id a folder can have, a DLL that is there) and,
+// when it has a SHA256.txt, every file checked. Nothing is approved by it: a third-party mod still runs only once the
+// user approves it.
 struct StagedMod {
     std::wstring folder;  // where it is unpacked
     std::wstring id, name, author, version, source, license;

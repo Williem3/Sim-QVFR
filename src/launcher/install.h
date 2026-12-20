@@ -4,7 +4,8 @@
 //
 // 1. The release's zip is downloaded into update\ next to the launcher, from the repository's release
 //    downloads only, and checked against the SHA-256 GitHub gives for it.
-// 2. Windows' own tar.exe unpacks it into update\staged, and every file is checked against its SHA256.txt.
+// 2. Windows' own tar.exe unpacks it into update\staged (where tar.exe can't start, as under Wine or Proton, the
+//    launcher's built-in reader, zip_reader.h), and every file is checked against its SHA256.txt.
 // 3. Program files are replaced; the user's are kept: sim-qvfr.ini always, anything the release doesn't
 //    have (profiles, logs, Cheeky's folder), and any file of the old release the user changed (their helmet
 //    images): one that differs from the old release's SHA256.txt (plan_install).
@@ -66,8 +67,12 @@ std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& r
 struct InstallProgress;
 bool download_asset(const std::string& url, const std::wstring& file, unsigned long long size,
                     const std::function<void(const InstallProgress&)>& progress, std::wstring& error);
-// Windows' own tar.exe unpacks `zip` into `into` (nothing is run from the download).
+// Windows' own tar.exe unpacks `zip` into `into` (nothing is run from the download). Only when tar.exe can't start
+// (Wine and Proton have none) the launcher's built-in reader does it (unpack_zip_builtin, zip_reader.h), logged in
+// logs\install.log; a tar that ran and failed keeps its error.
 bool unpack_zip(const std::wstring& zip, const std::wstring& into, std::wstring& error);
+// unpack_zip with the tar.exe at `tar` (the tests: one that isn't there).
+bool unpack_zip_using(const std::wstring& tar, const std::wstring& zip, const std::wstring& into, std::wstring& error);
 
 // The download URL a release asset may have: the repository's release downloads, over HTTPS.
 bool trusted_download(const std::string& url);
