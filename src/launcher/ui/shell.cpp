@@ -553,7 +553,7 @@ void rail(float H) {
             cv.fill(block, col(app.c->yellow));
         else if (pointer_in(block))
             cv.fill(block, col(0xffffff, 0.06f));
-        else
+        else if (i != shown.back())  // between games only: the footer has its own edge
             cv.line(12, y + blockH - 0.5f, W - 12, y + blockH - 0.5f, col(0xffffff, 0.08f), 1);
         cv.fill({0, y, 4, blockH}, col(game_accent(game).accent_fill));  // the game's own colour, its marker
         const Color ink = col(selected ? app.c->ink : app.c->rail_text);
@@ -574,7 +574,9 @@ void rail(float H) {
         app.hits.push_back({kGameTab, block, i, compact ? std::wstring(game.name) : std::wstring(), game.name, selected ? 1 : 0});
         y += blockH;
     }
-    // The grid: Discord and Ko-fi, then Settings and About.
+    // The footer's own edge, across the rail (the games' separators' colour), then the grid: Discord and Ko-fi, then
+    // Settings and About. The rail doesn't scroll: the games' blocks shrink to the room above it.
+    cv.line(0, H - bottomH + 0.5f, W, H - bottomH + 0.5f, col(0xffffff, 0.08f), 1);
     const float gridY = H - bottomH + t::kSpace2;
     const auto cell = [&](Ctl id, const Rect& r, const char* icon, bool filled, Color iconInk,
                           const std::vector<std::wstring>& lines, const t::TypeStyle& style, const std::wstring& tip) {
