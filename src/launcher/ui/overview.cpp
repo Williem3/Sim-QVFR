@@ -289,7 +289,7 @@ float game_panel(float x, float y, float w, bool draw) {
         const float titleH = cv.measure_height(title, kGameTitle, inner);
         const float textH = cv.measure_height(text, t::kCallout, inner);
         const float kofiY = y + kPad + titleH + 10 + textH + 16 + t::kControlHeight + 24;
-        const float h = kofiY + kofi_block(x + kPad, kofiY, inner, draw) + kPad - y;
+        const float h = kofiY + kofi_block(x + kPad, kofiY, inner, false) + kPad - y;
         if (draw) {
             cv.text(title, kGameTitle, {x + kPad, y + kPad, inner, titleH + 2}, col(app.c->label), Align::Leading, false, true);
             reader_text({x + kPad, y + kPad, inner, titleH}, title, 1);
@@ -298,6 +298,7 @@ float game_panel(float x, float y, float w, bool draw) {
             reader_text({x + kPad, ty, inner, textH}, text);
             button(kLaunch, {x + kPad, ty + textH + 16, button_width(choose) + 24, t::kControlHeight}, choose, Btn::Primary,
                    kIconPlus);
+            kofi_block(x + kPad, kofiY, inner, true);  // after the heading and its text: read in that order
         }
         return h;
     }
@@ -347,7 +348,7 @@ float game_panel(float x, float y, float w, bool draw) {
         tone = 1;  // offline only or at your own risk: both a caution here, not a neutral dot
         if (draw) {
             // It opens a card, so it reads as a control: an outline round the badge and a chevron, always.
-            const float bw = std::min(inner - kChevronW - 4, badge_width(online));
+            const float bw = std::min(inner - kChevronW - 4, badge_width(online, tone));
             const int index = static_cast<int>(app.overviewTargets.size());
             // Its card, by its title as drawn.
             app.overviewTargets.push_back({tr(L"Online racing"), tr(L"Online racing"), Pane::Game});

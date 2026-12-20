@@ -15,10 +15,8 @@ namespace simqvfr::launcher::ui::win {
 // ---- Controls ----------------------------------------------------------------------------------
 
 void focus_ring(const Rect& r, float radius) {
-    // A 2px ring 3px outside the control, only while the focus came from the keyboard (:focus-visible): never after a
-    // click, whoever calls it.
-    if (!app.keyboard)
-        return;
+    // A 2px ring 3px outside the control. focused() keeps it to keyboard use (:focus-visible); the few callers that
+    // skip focused() (a sheet's default button, a text field with the caret) want it after a click too.
     app.canvas.stroke({r.x - 5, r.y - 5, r.w + 10, r.h + 10}, col(app.c->focus_ring), 2, radius + 5);
 }
 
@@ -95,7 +93,18 @@ void reader_text(const Rect& r, const std::wstring& text, int heading) {
         app.hits.push_back({kText, r, -1, L"", text, heading});
 }
 
-float badge_width(const std::wstring& text) { return 7 + 12 + 5 + std::ceil(app.canvas.measure(text, kBadgeStyle)) + 10; }
+namespace {
+
+// Where a badge's text starts: after its glyph, or near the edge for a neutral one (no glyph).
+float badge_lead(int tone) {
+    return tone == 3 ? 10.0f : 25.0f;
+}
+
+}  // namespace
+
+float badge_width(const std::wstring& text, int tone) {
+    return badge_lead(tone) + std::ceil(app.canvas.measure(text, kBadgeStyle)) + 9;
+}
 
 float button_width(const std::wstring& label, const t::TypeStyle& style) {
     return std::ceil(app.canvas.measure(label, style)) + 2 * t::kSpace4;
@@ -447,17 +456,12 @@ void glyph(int tone, float x, float y, Color c) {
     }  // neutral: no glyph, a dot would stand in for no state
 }
 
-// Where a badge's text starts: after its glyph, or near the edge for a neutral one (no glyph).
-float badge_lead(int tone) {
-    return tone == 3 ? 10.0f : 25.0f;
-}
-
 }  // namespace
 
 // StatusBadge: tone 0 success, 1 warning, 2 danger, 3 neutral. Returns its width.
 float badge(float x, float y, int tone, const std::wstring& text, float maxWidth) {
     const float lead = badge_lead(tone);
-    const float w = std::min(maxWidth, badge_width(text) - (25 - lead));
+    const float w = std::min(maxWidth, badge_width(text, tone));
     const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
     const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label};
     app.canvas.fill({x, y - 1, w, 22}, col(bg[tone]), t::kRadiusControl);
@@ -471,20 +475,20 @@ float badge(float x, float y, int tone, const std::wstring& text, float maxWidth
 namespace {
 
 // A status sentence's lines in a chip at most `maxWidth` wide: one when it fits, else broken between words.
-std::vector<std::wstring> badge_lines(const std::wstring& text, float maxWidth) {
-    if (badge_width(text) <= maxWidth)
+std::vector<std::wstring> badge_lines(const std::wstring& text, float maxWidth, int tone) {
+    if (badge_width(text, tone) <= maxWidth)
         return {text};
-    return break_lines(text, kBadgeStyle, std::max(20.0f, maxWidth - 25 - 9));
+    return break_lines(text, kBadgeStyle, std::max(20.0f, maxWidth - badge_lead(tone) - 9));
 }
 
 }  // namespace
 
-float badge_height(const std::wstring& text, float maxWidth) {
-    return 22 + kBadgeStyle.lineHeight * static_cast<float>(badge_lines(text, maxWidth).size() - 1);
+float badge_height(const std::wstring& text, float maxWidth, int tone) {
+    return 22 + kBadgeStyle.lineHeight * static_cast<float>(badge_lines(text, maxWidth, tone).size() - 1);
 }
 
 float badge_wrapped(float x, float y, int tone, const std::wstring& text, float maxWidth) {
-    const std::vector<std::wstring> lines = badge_lines(text, maxWidth);
+    const std::vector<std::wstring> lines = badge_lines(text, maxWidth, tone);
     if (lines.size() == 1) {
         badge(x, y, tone, text, maxWidth);
         return 22;
@@ -495,7 +499,7 @@ float badge_wrapped(float x, float y, int tone, const std::wstring& text, float 
     for (const std::wstring& l : lines)
         textW = std::max(textW, std::ceil(app.canvas.measure(l, kBadgeStyle)));
     const float lead = badge_lead(tone);
-    const float w = std::min(maxWidth, lead + textW + 10), h = badge_height(text, maxWidth);
+    const float w = std::min(maxWidth, lead + textW + 10), h = badge_height(text, maxWidth, tone);
     app.canvas.fill({x, y - 1, w, h}, col(bg[tone]), t::kRadiusControl);
     glyph(tone, x + 8, y + 4, col(fg[tone]));  // level with the first line
     for (size_t i = 0; i < lines.size(); ++i)

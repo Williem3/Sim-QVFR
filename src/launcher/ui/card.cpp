@@ -393,7 +393,7 @@ void Body::readout(const std::wstring& label, const std::wstring& desc, const st
 
 void Body::status(const std::wstring& label, const std::wstring& desc, int tone, const std::wstring& text) {
     trailing(
-        label, desc, badge_width(text), 20, [tone, text](const Rect& r) { badge(r.x, r.y, tone, text); },
+        label, desc, badge_width(text, tone), 20, [tone, text](const Rect& r) { badge(r.x, r.y, tone, text); },
         label + L": " + text + (desc.empty() ? L"" : L". " + desc));
 }
 
@@ -438,7 +438,7 @@ void Body::note(const std::wstring& text) {
 void Body::chip(int tone, const std::wstring& text) {
     gap();
     // A status sentence wider than the card wraps inside its chip (German and Russian "Changes save at once…"), never cut.
-    const float h = badge_height(text, w_);
+    const float h = badge_height(text, w_, tone);
     if (draw_) {
         reader_text({x_, y_ + h_, w_, h}, text);
         badge_wrapped(x_, y_ + h_ + 1, tone, text, w_);
@@ -625,7 +625,8 @@ Header card_header(const Card& card, float w) {
             h.lines.push_back(line);
     }
     const float lastW = std::ceil(app.canvas.measure(h.lines.back(), t::kTitle2));
-    h.chipBelow = !card.chip.empty() && (h.lines.size() > 1 || lastW + 12 + badge_width(card.chip) > room);
+    h.chipBelow =
+        !card.chip.empty() && (h.lines.size() > 1 || lastW + 12 + badge_width(card.chip, card.chipTone) > room);
     h.h = kHeaderH + 22 * static_cast<float>(h.lines.size() - 1) + (h.chipBelow ? 26.0f : 0.0f);
     return h;
 }

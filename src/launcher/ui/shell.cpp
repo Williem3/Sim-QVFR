@@ -525,8 +525,10 @@ void rail(float H) {
     };
     // About: its name over the version (the whole version where it fits the cell, else the number); compact the number.
     std::vector<std::wstring> aboutLines = cell_lines(tr(L"About"));
-    aboutLines.push_back(fit(!compact && cv.measure(version, t::kRailName) <= labelRoom ? version : number,
-                             t::kRailName, compact ? cellW - 2 : labelRoom));
+    // Compact: the number may use the rail's width under the grid's icons (no other cell has a label there).
+    const float versionRoom = compact ? W - 8 : labelRoom;
+    aboutLines.push_back(
+        fit(!compact && cv.measure(version, t::kRailName) <= labelRoom ? version : number, t::kRailName, versionRoom));
     const auto cell_height = [&](size_t lines) {
         return cellPad + iconS + (lines > 0 ? 4 + lines * t::kRailName.lineHeight : 0) + cellPad;
     };
@@ -587,7 +589,10 @@ void rail(float H) {
             cv.path(icon, {ix, iy, iconS, iconS}, 16, iconInk.alpha > 0 ? iconInk : ink, filled ? 0.0f : 1.6f, filled);
         float ly = iy + iconS + 4;
         for (const std::wstring& line : lines) {
-            cv.text(line, style, {r.x + 2, ly, r.w - 4, t::kRailName.lineHeight}, ink, Align::Center);
+            // As fitted: the cell's room, or compact (About's number only) the rail's width.
+            const Rect lr = compact ? Rect{4, ly, versionRoom, t::kRailName.lineHeight}
+                                    : Rect{r.x + 2, ly, labelRoom, t::kRailName.lineHeight};
+            cv.text(line, style, lr, ink, Align::Center);
             ly += t::kRailName.lineHeight;
         }
         if (focused(id))

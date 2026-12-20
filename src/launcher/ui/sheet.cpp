@@ -151,9 +151,8 @@ void sheet_card() {
         const Rect field{card.x + pad, y, inner, kFieldH};
         cv.fill(field, col(app.c->field_bg), t::kRadiusControl);
         cv.stroke(field, col(app.c->control_border), 1, t::kRadiusControl);
-        if (s.focus < 0)  // a text field shows its focus after a click too (:focus-visible), as focus_ring draws it
-            cv.stroke({field.x - 5, field.y - 5, field.w + 10, field.h + 10}, col(app.c->focus_ring), 2,
-                      t::kRadiusControl + 5);
+        if (s.focus < 0)
+            focus_ring(field, t::kRadiusControl);
         app.sheetEditRect = {field.x + 8, field.y + (kFieldH - 20) / 2, field.w - 16, 20};
         app.hits.push_back({kSheetField, field});
         y += kFieldH;

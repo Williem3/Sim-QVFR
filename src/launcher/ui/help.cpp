@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "window_state.h"
+#include "controls.h"
 
 namespace simqvfr::launcher::ui::win {
 
@@ -476,7 +477,7 @@ void help_icon(const std::wstring& label, float x, float y) {
     const int index = help_index(label);
     // Quiet at rest; full text colour while its tip shows (hovered or focused) or under the pointer.
     const Rect hit{r.x - 5, r.y - 5, r.w + 10, r.h + 10};
-    const Color c = col(app.tip == index || hit.contains(app.mouseX, app.mouseY) ? app.c->text : app.c->text_disabled);
+    const Color c = col(app.tip == index || pointer_in(hit) ? app.c->text : app.c->text_disabled);
     app.canvas.circle(r.x + 7, r.y + 7, 6.25f, c, false, 1.3f);
     app.canvas.line(r.x + 7, r.y + 6.25f, r.x + 7, r.y + 10.25f, c, 1.4f);
     app.canvas.circle(r.x + 7, r.y + 4.2f, 0.85f, c, true);
