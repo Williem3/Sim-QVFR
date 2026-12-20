@@ -86,12 +86,13 @@ int SIM_QVFR_TEST_MAIN() {
         const std::vector<Profile> presets = builtin_profiles(true), fixedPresets = builtin_profiles(false);
         check(presets.size() == 3 && presets[0].name == L"Performance" && presets[2].name == L"Quality" &&
                   fixedPresets.size() == 3 && fixedPresets[1].name == L"Balanced" &&
-                  preset_summary(presets[1]) == L"Periphery 25% \u00b7 focus density 160% \u00b7 focus 28 \u00d7 28%" &&
-                  preset_summary(fixedPresets[1]) == L"Periphery 25% \u00b7 focus density 140% \u00b7 focus 40 \u00d7 35%",
+                  preset_summary(presets[1]) == L"Periphery 25% \u00b7 focus density 110% \u00b7 focus 25 \u00d7 25%" &&
+                  preset_summary(fixedPresets[1]) == L"Periphery 25% \u00b7 focus density 100% \u00b7 focus 40 \u00d7 40%",
               "profiles: three presets for each foveated mode, by the same names, each summed up");
-        // Every preset fits the 8192-pixel limit, keeps the outer views at most 25% and the centre denser than native;
-        // the fixed set's area is larger than the eye tracked one's, and less dense.
-        bool fit = true, centred = true, fixedLarger = true;
+        // Every preset fits the 8192-pixel limit, keeps the outer views at most 30% and the centre at least native,
+        // and sets the focus area's corners and feather; the fixed set's area is larger than the eye tracked one's,
+        // at most as dense, with a narrower feather.
+        bool fit = true, centred = true, fixedLarger = true, edge = true;
         const auto value = [](const Profile& p, const wchar_t* key) {
             for (const ProfileKey& k : p.keys)
                 if (k.key == key)
@@ -101,16 +102,20 @@ int SIM_QVFR_TEST_MAIN() {
         for (size_t i = 0; i < 3; ++i)
             for (const Profile* p : {&presets[i], &fixedPresets[i]}) {
                 fit &= value(*p, L"periphery_scale") * 100 + value(*p, L"focus_density") * value(*p, L"focus_percent") < 100 * 100;
-                centred &= value(*p, L"periphery_scale") <= 25 && value(*p, L"focus_density") > 100 &&
+                centred &= value(*p, L"periphery_scale") <= 30 && value(*p, L"focus_density") >= 100 &&
                            value(*p, L"eye_scale") == value(*p, L"periphery_scale");
+                edge &= value(*p, L"corner_radius_percent") == 40 &&
+                        value(*p, L"feather_percent") == (p == &presets[i] ? 20 : 15);
                 fixedLarger &= p == &presets[i] ||
                                (value(*p, L"focus_percent") > value(presets[i], L"focus_percent") &&
                                 value(*p, L"focus_height_percent") > value(presets[i], L"focus_height_percent") &&
-                                value(*p, L"focus_density") < value(presets[i], L"focus_density"));
+                                value(*p, L"focus_density") <= value(presets[i], L"focus_density"));
             }
         check(fit, "profiles: each preset keeps periphery + density x focus under 1 (the 8192-pixel limit)");
-        check(centred && value(presets[2], L"focus_density") == 180, "profiles: presets weigh the centre: outer at most 25%, centre up to 180%");
-        check(fixedLarger, "profiles: fixed presets: a larger focus area, less dense, than eye tracked ones");
+        check(centred && value(presets[2], L"focus_density") == 120 && value(fixedPresets[2], L"focus_density") == 110,
+              "profiles: presets weigh the centre: outer at most 30%, centre native up to 120%");
+        check(edge, "profiles: presets set a 40% corner radius, feather 20% eye tracked and 15% fixed");
+        check(fixedLarger, "profiles: fixed presets: a larger focus area, at most as dense, than eye tracked ones");
 
         check(valid_profile_name(L"Wet night 90 Hz") && !valid_profile_name(L"") && !valid_profile_name(L"a/b") &&
                   !valid_profile_name(L"balanced") && !valid_profile_name(L" padded") && !valid_profile_name(L"dot.") &&
@@ -158,10 +163,11 @@ int SIM_QVFR_TEST_MAIN() {
                   load_settings(profileIni).helmet.on,
               "profiles: used, the ini matches it and the launcher reads its settings");
         check(apply_profile(profileIni.c_str(), presets[0]) && load_settings(profileIni).outer == 20 &&
-                  load_settings(profileIni).inner == 140 &&
+                  load_settings(profileIni).inner == 100 && load_settings(profileIni).corner == 40 &&
+                  load_settings(profileIni).feather == 20 &&
                   load_settings(profileIni).helmet.on && !profile_matches(profileIni.c_str(), saved) &&
                   profile_matches(profileIni.c_str(), presets[0]),
-              "profiles: a preset changes the resolution only");
+              "profiles: a preset changes the resolution and the focus area's edge only");
         // The headset menu changes periphery_scale and leaves eye_scale (QVFR's fallback alone): not a change in QVFR.
         apply_profile(profileIni.c_str(), saved);
         WritePrivateProfileStringW(L"experiment", L"eye_scale", L"10", profileIni.c_str());

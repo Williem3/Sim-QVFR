@@ -20,15 +20,18 @@ constexpr wchar_t kExtension[] = L".ini";
 
 struct Preset {
     const wchar_t* name;
-    int outer, density, width, height;
+    int outer, density, width, height, corner, feather;
 };
 // Each keeps periphery_scale + focus_density x focus_percent under 1 (a 4000-pixel-wide headset's views fit
-// the runtime's 8192-pixel limit). Eye tracked: a small, dense area that follows the eyes.
-constexpr Preset kEyeTrackedPresets[] = {
-    {I18N(L"Performance"), 20, 140, 25, 25}, {I18N(L"Balanced"), 25, 160, 28, 28}, {I18N(L"Quality"), 25, 180, 30, 30}};
-// Fixed: a larger area, wider than tall (the eyes move off the centre more sideways), a little less dense.
-constexpr Preset kFixedPresets[] = {
-    {I18N(L"Performance"), 25, 120, 35, 30}, {I18N(L"Balanced"), 25, 140, 40, 35}, {I18N(L"Quality"), 25, 160, 42, 38}};
+// the runtime's 8192-pixel limit). Eye tracked: a small area that follows the eyes, denser from Balanced up,
+// with a wider feather so its edge stays out of sight as it moves.
+constexpr Preset kEyeTrackedPresets[] = {{I18N(L"Performance"), 20, 100, 20, 20, 40, 20},
+                                         {I18N(L"Balanced"), 25, 110, 25, 25, 40, 20},
+                                         {I18N(L"Quality"), 30, 120, 30, 30, 40, 20}};
+// Fixed: a larger area (the eyes move off the centre), at most as dense as the eye tracked one.
+constexpr Preset kFixedPresets[] = {{I18N(L"Performance"), 20, 100, 30, 30, 40, 15},
+                                    {I18N(L"Balanced"), 25, 100, 40, 40, 40, 15},
+                                    {I18N(L"Quality"), 30, 110, 50, 50, 40, 15}};
 constexpr const Preset (&kPresets)[3] = kEyeTrackedPresets;  // the names, the same in both sets
 
 constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -105,7 +108,8 @@ std::vector<Profile> builtin_profiles(bool eyeTracked) {
         const auto n = [](int v) { return std::to_wstring(v); };
         profile.keys = {{L"experiment", L"periphery_scale", n(p.outer)},   {L"experiment", L"eye_scale", n(p.outer)},
                         {L"experiment", L"focus_density", n(p.density)},   {L"experiment", L"focus_percent", n(p.width)},
-                        {L"experiment", L"focus_height_percent", n(p.height)}};
+                        {L"experiment", L"focus_height_percent", n(p.height)},
+                        {L"quad", L"corner_radius_percent", n(p.corner)},  {L"quad", L"feather_percent", n(p.feather)}};
         out.push_back(std::move(profile));
     }
     return out;

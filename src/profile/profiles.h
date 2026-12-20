@@ -3,9 +3,10 @@
 // launcher; pure ini file work.
 //
 // - The presets (Performance, Balanced, Quality) are built in, a set for each foveated mode, and set only the
-//   resolution: the outer views, the focus density and the focus area's size. They put the pixels in the centre:
-//   low outer views, a dense focus area. Eye tracked, the area follows the eyes and can be small; fixed, it is
-//   larger (the eyes move off the centre) and a little less dense. The rest of the settings stay as they are.
+//   resolution and the focus area's edge: the outer views, the focus density, the focus area's size, its corner
+//   radius and its feather. They put the pixels in the centre: low outer views, a native or denser focus area.
+//   Eye tracked, the area follows the eyes and can be small; fixed, it is larger (the eyes move off the centre)
+//   and at most as dense. The rest of the settings stay as they are.
 // - A saved profile is every key the launcher writes for the picture (the launcher's settings_profile), in
 //   profiles\<name>.ini next to the launcher's ini. Not in one: the panels' places, the hotkeys, the OpenXR
 //   layers and the launcher's own keys.
