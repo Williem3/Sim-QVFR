@@ -504,6 +504,23 @@ struct FlagsCounts {
     uint64_t splitDraws = 0, rectClears = 0;
 };
 FlagsCounts flags_counts();
+// The spray ghost (dev keys, live, off by default; recon: ace/multiview-spray-ghost). [experiment]
+// ace_multiview_ghost_probe: each flags room's clears named once a second, and every 60 frames a pair of frames
+// copied on the GPU (exact states only, never in a render pass) and compared on a thread of its own ("d3d12
+// multiview: ghost probe: ..." lines). ace_multiview_ghost_bisect: from the first flags pass, one switch changed at a
+// time, 20 s a phase (ghost_probe_logic.h ghost::Phase; "d3d12 multiview: ghost bisect: ..." lines). The candidate
+// fixes: ace_multiview_flags_whole_clear (a widened flags pass's rooms cleared whole at its first draw each frame; a
+// DSV or UAV rect clear of a flags room made whole) and ace_multiview_flags_two_viewports (a widened flags pass keeps
+// the game's two viewports, the four only around its focus draws).
+void set_ghost_probe(bool on);
+void set_ghost_bisect(bool on);
+void set_flags_fixes(bool wholeClear, bool twoViewports);
+void set_ghost_phase_test(int phase);  // (the tests: the bisect's phase forced, -1 none)
+void set_four_around_test(bool off);   // (the tests' control: a two-viewport flags pass's focus draws get no four)
+struct GhostCounts {
+    uint64_t wholeClears = 0, dsvWhole = 0, uavWhole = 0, twoVpPasses = 0, probes = 0, shots = 0;
+};
+GhostCounts ghost_counts();
 void set_periphery_mip_twins(bool on);
 struct PeripheryMipCounts {
     bool on = false;        // the twins carry the bias (the mod's opt-in, not taken out)

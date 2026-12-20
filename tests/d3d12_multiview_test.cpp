@@ -36,6 +36,7 @@
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
+#include "engine/ghost_probe_logic.h"
 #include "log.h"
 #include "quad/focus_images.h"
 #include "quad/focus_turn.h"
@@ -3620,6 +3621,80 @@ void mask_logic_checks() {
           "drew picked among a register's values");
 }
 
+// The spray ghost's probe and bisect, offline. The probe's counters: a reader that read last frame's flags (the
+// producer's frame before) counts its car's old place as stale; control, a reader of this frame's flags counts none.
+// The bisect: its phases in order, 20 s each, one switch changed in each against the keys.
+void ghost_logic_checks() {
+    namespace gh = simqvfr::mv12::ghost;
+    constexpr uint32_t kW = 16, kH = 4;
+    // The flags: a car 4 px wide at x 2 in the frame before, at x 6 this frame (the head turned).
+    std::vector<uint8_t> made0(kW * kH, 0), made1(kW * kH, 0);
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < 4; ++x) made0[y * kW + 2 + x] = 1, made1[y * kW + 6 + x] = 1;
+    const std::vector<uint8_t> staleSeen = made0, freshSeen = made1;
+    const gh::Compare bad =
+        gh::compare({made0.data(), kW}, {made0.data(), kW}, {made1.data(), kW}, {staleSeen.data(), kW}, kW, kH, 1);
+    const gh::Compare good =
+        gh::compare({made0.data(), kW}, {made0.data(), kW}, {made1.data(), kW}, {freshSeen.data(), kW}, kW, kH, 1);
+    // (the car moved 4 px: 4 columns where only the old car is, 4 where only the new: 8 columns differ, all of them as
+    // the frame before had them; the reader unchanged while the truth changed: the same 8 columns)
+    const bool probeOk = bad.texels == kW * kH && bad.differ == 8 * kH && bad.stale == 8 * kH && bad.frozen == 8 * kH;
+    std::printf(
+        "d3d12 multiview gate ghost probe counters: a reader of last frame's flags: differ=%llu stale=%llu "
+        "frozen=%llu of %llu (want %u, %u, %u) -> %s\n",
+        static_cast<unsigned long long>(bad.differ), static_cast<unsigned long long>(bad.stale),
+        static_cast<unsigned long long>(bad.frozen), static_cast<unsigned long long>(bad.texels), 8 * kH, 8 * kH,
+        8 * kH, probeOk ? "PASS" : "CHECK");
+    const bool controlStale = good.stale > 0 || good.differ > 0;
+    std::printf(
+        "d3d12 multiview gate ghost probe counters control: a reader of this frame's flags: differ=%llu stale=%llu "
+        "-> %s\n",
+        static_cast<unsigned long long>(good.differ), static_cast<unsigned long long>(good.stale),
+        !controlStale ? "FAIL as it must" : "CHECK (a fresh reader counted stale)");
+    check(probeOk && !controlStale, "ghost probe: last frame's flags at the reader counted stale, this frame's not");
+    // Rows apart by their pitch (readback rows are 256-byte aligned): the same counts.
+    std::vector<uint8_t> wide0(kH * 256, 0), wide1(kH * 256, 0), wideSeen(kH * 256, 0);
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            wide0[y * 256 + x] = made0[y * kW + x], wide1[y * 256 + x] = made1[y * kW + x],
+                            wideSeen[y * 256 + x] = staleSeen[y * kW + x];
+    const gh::Compare pitched =
+        gh::compare({wide0.data(), 256}, {wide0.data(), 256}, {wide1.data(), 256}, {wideSeen.data(), 256}, kW, kH, 1);
+    check(pitched.stale == bad.stale && pitched.differ == bad.differ, "ghost probe: rows read at their pitch");
+    // The bisect.
+    int order[gh::kPhases + 1];
+    for (int i = 0; i <= gh::kPhases; ++i) order[i] = gh::phase_at(static_cast<uint64_t>(i) * 20000 + 19999, 20000);
+    bool orderOk = order[gh::kPhases] == gh::kAllOn;
+    for (int i = 0; i < gh::kPhases; ++i) orderOk = orderOk && order[i] == i;
+    const gh::Switches keys;  // (the defaults: as configured with the keys at their defaults)
+    int changed[gh::kPhases] = {};
+    for (int p = 0; p < gh::kPhases; ++p) {
+        const gh::Switches e = gh::effective(p, keys);
+        changed[p] = (e.widen != keys.widen) + (e.wholeClear != keys.wholeClear) +
+                     (e.twoViewports != keys.twoViewports) + (e.fadeSubst != keys.fadeSubst) +
+                     (e.perEye != keys.perEye) + (e.composite != keys.composite);
+    }
+    bool oneEach = changed[gh::kAllOn] == 0;
+    for (int p = 1; p < gh::kPhases; ++p) oneEach = oneEach && changed[p] == 1;
+    const gh::Switches none = gh::effective(-1, keys);
+    const bool noneSame =
+        none.widen && !none.wholeClear && !none.twoViewports && none.fadeSubst && none.perEye && none.composite;
+    const bool bisectOk =
+        orderOk && oneEach && noneSame && !gh::effective(gh::kNoWiden, keys).widen &&
+        gh::effective(gh::kWholeClear, keys).wholeClear && gh::effective(gh::kTwoViewports, keys).twoViewports &&
+        !gh::effective(gh::kNoFadeSubst, keys).fadeSubst && !gh::effective(gh::kNoPerEye, keys).perEye &&
+        !gh::effective(gh::kNoComposite, keys).composite;
+    std::printf(
+        "d3d12 multiview gate ghost bisect: phases at 20 s each %d %d %d %d %d %d %d then %d; one switch changed in "
+        "each (P0 none) %d; no bisect: the keys %d -> %s\n",
+        order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7], oneEach, noneSame,
+        bisectOk ? "PASS" : "CHECK");
+    const int noClock = gh::phase_at(140000, 0);
+    std::printf("d3d12 multiview gate ghost bisect control: no phase length, phase %d at 140 s (stays P0) -> %s\n",
+                noClock, noClock == gh::kAllOn ? "FAIL as it must" : "CHECK");
+    check(bisectOk && noClock == gh::kAllOn, "ghost bisect: phases in order, one switch each, none without it");
+}
+
 // A twin's screen-mask record beside its shaders in the cache: a hit keeps what the rules did; a damaged record (a slot
 // that isn't its index's, a reg past 4096, a cut file) is no hit: the twin is made again.
 void mask_cache_checks() {
@@ -6591,6 +6666,9 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
             // (lst: the list it records into; submit false: left closed for the caller to submit; rectClear: the colour
             // cleared over the left eye only, no draws)
             bool rectClear = false;
+            // (ghostFrame: the spray ghost's frame: colour and depth cleared over the left eye only, one draw of no
+            // instances: a widened flags pass that writes nothing where its quarter pair didn't reach)
+            bool ghostFrame = false;
             auto drawsInto = [&](ID3D12CommandAllocator* alloc, ID3D12GraphicsCommandList* lst, bool submit) {
                 alloc->Reset();
                 lst->Reset(alloc, objPso.Get());
@@ -6602,8 +6680,10 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 const float clear[4] = {-1, -1, -1, -1};
                 lst->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
                 const D3D12_RECT pair{0, 0, LONG(kEye), LONG(kEye)};
-                lst->ClearRenderTargetView(rtv, clear, rectClear ? 1 : 0, rectClear ? &pair : nullptr);
-                lst->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                const bool rects = rectClear || ghostFrame;
+                lst->ClearRenderTargetView(rtv, clear, rects ? 1 : 0, rects ? &pair : nullptr);
+                lst->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, ghostFrame ? 1 : 0,
+                                           ghostFrame ? &pair : nullptr);
                 lst->SetGraphicsRootSignature(objRoot.Get());
                 lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
                 D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
@@ -6617,12 +6697,12 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 lst->IASetVertexBuffers(0, 2, vbvs);
                 const D3D12_INDEX_BUFFER_VIEW ibv{quadIb->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
                 lst->IASetIndexBuffer(&ibv);
-                for (UINT c = 0; c < 4 && !rectClear; ++c)
+                for (UINT c = 0; c < 4 && !rects; ++c)
                     lst->ExecuteIndirect(osig.Get(), 1, commands.Get(), c * 32, nullptr, 0);
                 // (root arguments an ExecuteIndirect set are undefined after it: set again, as a game must)
                 lst->SetGraphicsRootShaderResourceView(0, objData->GetGPUVirtualAddress());
-                if (!rectClear)
-                    lst->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
+                if (!rects) lst->DrawIndexedInstanced(6, 2, 0, 0, 20);  // (entry 5's instance, a direct stereo draw)
+                if (ghostFrame) lst->DrawIndexedInstanced(6, 0, 0, 0, 20);  // (the pass's first draw, drawing nothing)
                 std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
                 lst->ResourceBarrier(1, &b);
                 lst->Close();
@@ -6741,6 +6821,82 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                     staleCtl, staleCtl > 0 ? "FAIL as it must" : "CHECK (nothing left: the gate can't tell)");
                 check(stale == 0 && rc1 > rc0, "flags: a rect clear of a widened flags target clears the halves too");
                 check(staleCtl > 0, "flags control: the game's rect clear alone leaves last frame's right half");
+                // The spray ghost's whole clear (ace_multiview_flags_whole_clear): the RTV rect fix off, so only it
+                // can clear the halves. A frame clears colour and depth over the left eye only (RTV and DSV rect
+                // clears) and draws nothing: with it the flags room and its depth are cleared whole at the pass's
+                // first draw (the game's clear values) and the DSV rect clear made whole; control, off: last frame's
+                // right half stays (today's code).
+                auto ghostRight = [&](bool whole) {
+                    mv::set_flags_rect_clear(false);
+                    mv::set_flags_fixes(whole, false);
+                    picture(0, 0, plain, "flags ghost: drawn");
+                    ghostFrame = true;
+                    draws();
+                    ghostFrame = false;
+                    mv::frame_from(g, 1.0, 0);
+                    const std::vector<float> s0 = read_slice(r, colour.Get(), 0), s1 = read_slice(r, colour.Get(), 1);
+                    int right = 0, slice1 = 0;  // (texels not the clear colour: the right half of slice 0; slice 1)
+                    for (size_t i = 0; i < s0.size(); i += 4)
+                        right += (i / 4) % kAtlasW >= kEye && s0[i] != -1.0f ? 1 : 0;
+                    for (size_t i = 0; i < s1.size(); i += 4) slice1 += s1[i] != -1.0f ? 1 : 0;
+                    mv::set_flags_fixes(false, false);
+                    mv::set_flags_rect_clear(true);
+                    return std::pair<int, int>{right, slice1};
+                };
+                const mv::GhostCounts gc0 = mv::ghost_counts();
+                const std::pair<int, int> ghostFixed = ghostRight(true);
+                const mv::GhostCounts gc1 = mv::ghost_counts();
+                const std::pair<int, int> ghostCtl = ghostRight(false);
+                const mv::GhostCounts gc2 = mv::ghost_counts();
+                const int ghostErrors = errors("flags ghost: whole clear");
+                const bool ghostOk = ghostFixed.first == 0 && ghostFixed.second == 0 &&
+                                     gc1.wholeClears > gc0.wholeClears && gc1.dsvWhole > gc0.dsvWhole &&
+                                     ghostErrors == 0;
+                std::printf(
+                    "d3d12 multiview gate flags whole clear: quarter-area clears and no draw: the right half left "
+                    "drawn %d px, slice 1 %d px; whole clears %llu, DSV rect clears made whole %llu, errors=%d -> %s\n",
+                    ghostFixed.first, ghostFixed.second,
+                    static_cast<unsigned long long>(gc1.wholeClears - gc0.wholeClears),
+                    static_cast<unsigned long long>(gc1.dsvWhole - gc0.dsvWhole), ghostErrors,
+                    ghostOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate flags whole clear control: off (today's code), the right half left drawn %d "
+                    "px, whole clears %llu -> %s\n",
+                    ghostCtl.first, static_cast<unsigned long long>(gc2.wholeClears - gc1.wholeClears),
+                    ghostCtl.first > 0 && gc2.wholeClears == gc1.wholeClears
+                        ? "FAIL as it must"
+                        : "CHECK (nothing left: the gate can't tell)");
+                check(ghostOk,
+                      "flags whole clear: a widened flags room with a quarter-area clear keeps no older frame");
+                check(ghostCtl.first > 0 && gc2.wholeClears == gc1.wholeClears,
+                      "flags whole clear control: off, the quarter-area clear leaves last frame's right half");
+                // ace_multiview_flags_two_viewports: the flags pass keeps the game's two viewports, the four bound
+                // only around its focus draws: both slices as the doubled route. Control: the four not bound around
+                // them, the focus views drawn with two viewports: slice 1 differs.
+                mv::set_flags_fixes(false, true);
+                const mv::GhostCounts tv0 = mv::ghost_counts();
+                const Picture twoVp = picture(0, 0, plain, "flags: two viewports");
+                const mv::GhostCounts tv1 = mv::ghost_counts();
+                mv::set_four_around_test(true);
+                const Picture twoVpCtl = picture(0, 0, plain, "flags: two viewports, no four (control)");
+                mv::set_four_around_test(false);
+                mv::set_flags_fixes(false, false);
+                const int tv0d = differ(doubledRoute.s0, twoVp.s0), tv1d = differ(doubledRoute.s1, twoVp.s1);
+                const int tvCtl = differ(doubledRoute.s1, twoVpCtl.s1);
+                const bool tvOk = tv0d == 0 && tv1d == 0 && drawn(twoVp.s1) > 0 && tv1.twoVpPasses > tv0.twoVpPasses &&
+                                  twoVp.errors == 0;
+                std::printf(
+                    "d3d12 multiview gate flags two viewports: passes %llu; slice 0 differs %d, slice 1 differs %d "
+                    "from the doubled route (drawn %d px) errors=%d -> %s\n",
+                    static_cast<unsigned long long>(tv1.twoVpPasses - tv0.twoVpPasses), tv0d, tv1d, drawn(twoVp.s1),
+                    twoVp.errors, tvOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate flags two viewports control: the four not bound around the focus draws, "
+                    "slice 1 differs %d -> %s\n",
+                    tvCtl, tvCtl > 0 ? "FAIL as it must" : "CHECK (slice 1 matched without the four)");
+                check(tvOk,
+                      "flags two viewports: a widened flags pass with the game's two draws both slices as before");
+                check(tvCtl > 0, "flags two viewports control: the focus draws need the four bound around them");
                 mv::set_flags_test_all(false);
             }
             // Texture detail per view in a split list: the eyes drawn by the focus-flag twin with its flag-0 constants
@@ -12948,6 +13104,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     signature_checks();
     mask_cache_checks();
     mask_logic_checks();
+    ghost_logic_checks();
     service_checks();
     const int result = test_result();
     // With GPU-based validation on, the process's static teardown faults after every check has passed (the service's

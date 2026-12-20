@@ -877,6 +877,21 @@ pass and switches them in. What each side does:
   forgotten: `flags: room R released: no longer a flags room (N left)`), and a pass ends when another target is bound. A rect clear of a widened
   flags target is made whole too, so the halves never keep an older frame's flags (`flags: the game clears its flags
   room R with N rect(s) ...: cleared whole as well`, once). ACE's mod sets it.
+  The core's dev keys for a widened flags pass (live, 0 by default, no ABI field): `[experiment]
+  ace_multiview_flags_whole_clear=1` clears each flags room and its depth room whole (both slices, the game's own
+  clear values where seen, else 0) at the first draw of the frame's first widened flags pass, and makes a DSV or UAV
+  rect clear of a flags room whole (`flags: whole clear ...`, `flags: the game clears its flags depth room R with N
+  rect(s) ...`, `... as a UAV ...`); `ace_multiview_flags_two_viewports=1` keeps the game's two viewports for the
+  pass's eyes and binds the four only around its focus draws (`flags: a widened flags pass keeps two viewports ...`).
+  `ace_multiview_ghost_probe=1` (a diagnostic) names each flags room's clears and copies once a second (`ghost probe:
+  clears: flags room R (...): last second <kind> xN <rects> in list L (...), <order>; ...`) and, every 60 frames, copies
+  a pair of frames on the GPU (exact states only, readback buffers read 8 frames later on a thread of its own): the
+  flags at their last draw and at their reader, the depth fade, the scene depth and the AA's depth (`ghost probe:
+  flags: px changed between the producer and the reader N, px the reader sees matching last frame and not this one M
+  ...; fade depth: ...; AA depth: ...; scene depth: ...`). `ace_multiview_ghost_bisect=1` changes one switch at a time
+  from the first flags pass, 20 s a phase (all on, flags widening off, whole clear on, two viewports on, depth-fade
+  substitution off, per-eye focus redraws off, composite redraw off) and logs each phase with the probe's sums
+  (`ghost bisect: phase P<n> begins (...) at T s; the last phase ...: probes K: flags M ...`).
   **The scene colour's composite** (no ABI field: `[experiment] ace_multiview_oit_composite`, live, 1 by default; 0 the
   rule before it). With the chain off, a full-screen draw into the stereo-drawn scene colour whose every room read was
   a target (any render target or the depth, not only the first: ACE's per-eye transparents write accumulation and
