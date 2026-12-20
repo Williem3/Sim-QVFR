@@ -86,8 +86,8 @@ int SIM_QVFR_TEST_MAIN() {
         const std::vector<Profile> presets = builtin_profiles(true), fixedPresets = builtin_profiles(false);
         check(presets.size() == 3 && presets[0].name == L"Performance" && presets[2].name == L"Quality" &&
                   fixedPresets.size() == 3 && fixedPresets[1].name == L"Balanced" &&
-                  preset_summary(presets[1]) == L"Periphery 25% \u00b7 focus density 160% \u00b7 focus 28 \u00d7 28%" &&
-                  preset_summary(fixedPresets[1]) == L"Periphery 25% \u00b7 focus density 140% \u00b7 focus 40 \u00d7 35%",
+                  preset_summary(presets[1]) == L"Periphery 25%, focus density 160%, focus 28 \u00d7 28%" &&
+                  preset_summary(fixedPresets[1]) == L"Periphery 25%, focus density 140%, focus 40 \u00d7 35%",
               "profiles: three presets for each foveated mode, by the same names, each summed up");
         // Every preset fits the 8192-pixel limit, keeps the outer views at most 25% and the centre denser than native;
         // the fixed set's area is larger than the eye tracked one's, and less dense.

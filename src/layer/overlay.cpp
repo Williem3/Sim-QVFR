@@ -59,7 +59,7 @@ struct Showcase {
     std::optional<MenuValues> values;  // the latest live reload's
     bool pixelsDirty = true;
     AbPixels pixels;
-    std::wstring qvfrName = L"QVFR";  // with the multi-view badge QVFR last showed ("QVFR · MVR")
+    std::wstring qvfrName = L"QVFR";  // with the multi-view badge QVFR last showed ("QVFR | MVR")
     bool hotkeyHeld = false;
     int activeLogged = -1;  // stock_active as last logged
     int vramLogIn = 0;      // frames until VRAM is logged again after a switch
@@ -734,7 +734,7 @@ OsdInput osd_input(int64_t now) {
         const std::wstring mv = badge.substr(0, badge.find(L" + "));  // without the upscaler
         showcase.qvfrName = mv.empty() || in.multiView == OsdMultiView::EyesOnly || in.multiView == OsdMultiView::Fallback
                                 ? std::wstring(L"QVFR")
-                                : L"QVFR · " + mv;
+                                : L"QVFR | " + mv;
     } else {
         in.multiView = OsdMultiView::Stock;  // the showcase (quad/showcase.h)
     }

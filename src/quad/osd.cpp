@@ -242,11 +242,11 @@ std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
         OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—",
                   own ? lang::tr(L"total fps") : L"fps"};
         if (own && s.fps > 0)  // Sim-QVFR's frame generation: the frames shown, and how many of them are the game's
-            t.detail = lang::trf(L"{fps} real fps  ·  {hz} Hz",
+            t.detail = lang::trf(L"{fps} real fps | {hz} Hz",
                                  {{L"fps", format(L"%.0f", in.fgRealFps > 0 ? in.fgRealFps : s.fps)},
                                   {L"hz", format(L"%.0f", s.refreshHz)}});
         else if (in.fg == OsdFg::On && s.fps > 0)
-            t.detail = lang::trf(L"game {fps}  ·  {hz} Hz",
+            t.detail = lang::trf(L"game {fps} | {hz} Hz",
                                  {{L"fps", format(L"%.0f", s.fps)}, {L"hz", format(L"%.0f", s.refreshHz)}});
         else if (s.refreshHz > 0)
             t.detail = lang::trf(L"of {hz} Hz", {{L"hz", format(L"%.0f", s.refreshHz)}});
@@ -325,8 +325,8 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         rows.push_back(r);
     }
     {
-        OsdRow r{lang::tr(L"Frame p90 · 1% low")};
-        r.value = s.frameP90Ms > 0 ? format(L"%.1f ms · %.0f fps", s.frameP90Ms, s.low1Fps) : L"—";
+        OsdRow r{lang::tr(L"Frame p90 / 1% low")};
+        r.value = s.frameP90Ms > 0 ? format(L"%.1f ms | %.0f fps", s.frameP90Ms, s.low1Fps) : L"—";
         // Coloured as a bar: within one refresh green, two yellow, more red (a p90 a little over the budget is the
         // CPU's jitter, which the runtime absorbs).
         if (s.frameP90Ms > 0 && s.budgetMs > 0) {
@@ -353,7 +353,7 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
             // The thread's own name (the game's) as it is; the render thread's in the player's language.
             std::wstring who =
                 in.cpuBusiestIsRender ? std::wstring(lang::tr(L"render")) : in.cpuBusiestName.substr(0, 12);
-            r.value = format(L"%.0f%%", in.cpuBusiestPercent) + (who.empty() ? L"" : L" · " + who);
+            r.value = format(L"%.0f%%", in.cpuBusiestPercent) + (who.empty() ? L"" : L" | " + who);
             // Off the frame's path (the display paced the frame): grey, it holds nothing up however busy.
             r.tone = !s.cpuThreadOnPath           ? OsdTone::Neutral
                      : in.cpuBusiestPercent >= 95 ? OsdTone::Bad
@@ -364,16 +364,16 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
     }
     if (in.regulatorOn) {
         // The views' sizes now, periphery then focus density ("off": that axis isn't regulated); yellow while below the set ones.
-        OsdRow r{lang::tr(L"Regulator (periphery · focus)")};
+        OsdRow r{lang::tr(L"Regulator (periphery / focus)")};
         const auto axis = [](bool on, double percent) { return on ? format(L"%.0f%%", percent) : lang::tr(L"Off"); };
-        r.value = axis(in.regulatorPeriphery, in.regulatorPeripheryPercent) + L" · " +
+        r.value = axis(in.regulatorPeriphery, in.regulatorPeripheryPercent) + L" | " +
                   axis(in.regulatorFocus, in.regulatorDensityPercent);
         r.tone = in.regulatorCutPeriphery > 0 || in.regulatorCutDensity > 0 ? OsdTone::Warn : OsdTone::Good;
         rows.push_back(r);
     }
     {
         OsdRow r{lang::tr(L"Render thread")};
-        r.value = s.cpuBusyMs >= 0 ? lang::trf(L"{busy} busy · {blocked} blocked",
+        r.value = s.cpuBusyMs >= 0 ? lang::trf(L"{busy} busy | {blocked} blocked",
                                                {{L"busy", format(L"%.1f", s.cpuBusyMs)},
                                                 {L"blocked", format(L"%.1f", s.cpuBlockedMs)}})
                                    : L"—";
@@ -394,22 +394,22 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
     }
     if (in.fg == OsdFg::Off && !in.fgAutoFull && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
         // Game Lighting Enhancement's cost in frame generation's cell (a game with it has none: LMU).
-        OsdRow r{lang::tr(L"Game lighting GPU · CPU")};
-        r.value = format(L"%.2f · %.2f ms", in.carLightGpuMs, in.carLightCpuMs);
+        OsdRow r{lang::tr(L"Game lighting GPU / CPU")};
+        r.value = format(L"%.2f | %.2f ms", in.carLightGpuMs, in.carLightCpuMs);
         rows.push_back(r);
     } else {
         OsdRow r{lang::tr(L"Frame generation")};
         r.pill = true;
         if (in.fgAutoFull) {  // Automatic, the game holding the refresh
-            r.value = std::wstring(lang::tr(L"Auto")) + L" · " + lang::tr(L"full rate");
+            r.value = std::wstring(lang::tr(L"Auto")) + L" | " + lang::tr(L"full rate");
             if (in.fgAutoBelowFps > 0)  // when it would go to 2x
-                r.value += format(L" · 2x < %.0f", in.fgAutoBelowFps);
+                r.value += format(L" | 2x < %.0f", in.fgAutoBelowFps);
             r.tone = OsdTone::Good;
         } else if (in.fg == OsdFg::On) {
             r.value = (in.fgAuto ? lang::tr(L"Auto") : lang::tr(L"On")) +
-                      format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
+                      format(L" | %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
             if (in.fgOutputFps > 0)
-                r.value += format(L" · %.0f fps", in.fgOutputFps);
+                r.value += format(L" | %.0f fps", in.fgOutputFps);
             r.tone = OsdTone::Good;
         } else if (in.fg == OsdFg::Starting) {
             r.value = in.fgState.empty() ? std::wstring(lang::tr(L"Starting")) : in.fgState;  // the frame generator's own words
@@ -428,8 +428,8 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         case OsdGaze::Tracking: r.value = lang::tr(L"Tracking"); r.tone = OsdTone::Good; break;
         case OsdGaze::Partial: r.value = lang::tr(L"Partial"); r.tone = OsdTone::Warn; break;
         case OsdGaze::Lost: r.value = lang::tr(L"Lost"); r.tone = OsdTone::Bad; break;
-        case OsdGaze::Runtime: r.value = lang::tr(L"Tracking · runtime"); r.tone = OsdTone::Good; break;
-        case OsdGaze::RuntimeStill: r.value = lang::tr(L"Runtime · still"); r.tone = OsdTone::Warn; break;
+        case OsdGaze::Runtime: r.value = lang::tr(L"Tracking | runtime"); r.tone = OsdTone::Good; break;
+        case OsdGaze::RuntimeStill: r.value = lang::tr(L"Runtime | still"); r.tone = OsdTone::Warn; break;
         }
         rows.push_back(r);
     }

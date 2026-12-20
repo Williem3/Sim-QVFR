@@ -107,7 +107,7 @@ int SIM_QVFR_TEST_MAIN() {
         const OsdSummary s = osd_summary(in);
         const std::vector<OsdRow> rows = osd_rows(in, s);
         const OsdRow* pacing = row(rows, L"Pacing");
-        const OsdRow* p90 = row(rows, L"Frame p90 · 1% low");
+        const OsdRow* p90 = row(rows, L"Frame p90 / 1% low");
         check(s.missedPercent == 0 && pacing && pacing->tone == OsdTone::Good && pacing->value.find(L"Smooth") == 0 &&
                   p90 && p90->tone == OsdTone::Good,
               "a locked 90 with the CPU's interval 9% over every other frame: smooth, p90 green");
@@ -164,7 +164,7 @@ int SIM_QVFR_TEST_MAIN() {
         const OsdRow* gaze = row(rows, L"Eye tracking");
         const OsdRow* gpuParts = row(rows, L"GPU ms: game/FG/layer/rest");
         check(rows.size() == 9 && row(rows, L"Busiest game thread") && row(rows, L"Render thread") &&
-                  row(rows, L"Frame p90 · 1% low"),
+                  row(rows, L"Frame p90 / 1% low"),
               "nine cells: three rows of three");
         const std::vector<OsdTile> tiles = osd_tiles(in, osd_summary(in));
         check(tiles.size() == 4 && tiles[0].value == L"90" && tiles[0].unit == L"fps" && tiles[0].detail == L"of 90 Hz" &&
@@ -188,8 +188,8 @@ int SIM_QVFR_TEST_MAIN() {
                                     {OsdGaze::Tracking, L"Tracking", OsdTone::Good},
                                     {OsdGaze::Partial, L"Partial", OsdTone::Warn},
                                     {OsdGaze::Lost, L"Lost", OsdTone::Bad},
-                                    {OsdGaze::Runtime, L"Tracking · runtime", OsdTone::Good},
-                                    {OsdGaze::RuntimeStill, L"Runtime · still", OsdTone::Warn}};
+                                    {OsdGaze::Runtime, L"Tracking | runtime", OsdTone::Good},
+                                    {OsdGaze::RuntimeStill, L"Runtime | still", OsdTone::Warn}};
         bool badgesRight = true;
         for (const GazeBadge& b : badges) {
             OsdInput state = in;
@@ -266,7 +266,7 @@ int SIM_QVFR_TEST_MAIN() {
               "the GPU row shows its parts; the tile says it is all the GPU's work");
         check(close_to(s.cpuMs, 12.5, 0.05) && close_to(s.cpuBusyMs, 9, 0.05) && close_to(s.cpuBlockedMs, 3.5, 0.05) &&
                   close_to(s.cpuThreadMs, 0.6 * 22.222, 0.01) && close_to(s.waitMs, 9.7, 0.05) &&
-                  row(rows, L"Render thread")->value == L"9.0 busy · 3.5 blocked",
+                  row(rows, L"Render thread")->value == L"9.0 busy | 3.5 blocked",
               "the render thread: 12.5 ms of work, 9 running and 3.5 blocked; the busiest thread 60% of the frame");
         check(s.cpuThreadOnPath && close_to(s.cpuFrameMs, 0.6 * 22.222, 0.01) &&
                   close_to(s.cpuHeadroom, (22.222 - 0.6 * 22.222) / 22.222 * 100, 0.1),
@@ -462,6 +462,13 @@ int SIM_QVFR_TEST_MAIN() {
         full.fgOutputFps = 81;
         full.cpuBusiestName = L"GameThread";
         full.multiView = OsdMultiView::Smvr;
+        full.gaze = OsdGaze::Runtime;  // the rows whose separators the card shows: gaze, regulator, frame generation
+        full.regulatorOn = full.regulatorPeriphery = full.regulatorFocus = true;
+        full.regulatorPeripheryPercent = 40;
+        full.regulatorDensityPercent = 120;
+        full.fg = OsdFg::On;
+        full.fgAuto = true;
+        full.fgMultiplier = 2;
         const OsdSummary s = osd_summary(full);
         std::vector<OsdFrame> history(150, OsdFrame{24.6});
         const std::vector<uint32_t> pixels =

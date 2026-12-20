@@ -357,7 +357,7 @@ std::vector<uint32_t> draw_ab_panel(const AbHeading& heading, const std::vector<
     text(dc, titleFont, L"Stock vs " + heading.qvfrName, kMargin, 22, kOsdWidth / 2 + 120, 66, kPrimary, DT_LEFT);
     {
         const std::wstring now = std::wstring(L"Now: ") + (heading.stockNow ? L"Stock" : heading.qvfrName) +
-                                 (heading.settling ? L" · settling" : L"");
+                                 (heading.settling ? L" | settling" : L"");
         SelectObject(dc, badgeFont);
         SIZE size{};
         GetTextExtentPoint32W(dc, now.c_str(), static_cast<int>(now.size()), &size);

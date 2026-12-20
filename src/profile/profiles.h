@@ -33,7 +33,7 @@ struct Profile {
 
 // The presets for eye tracked foveation, or for fixed.
 std::vector<Profile> builtin_profiles(bool eyeTracked);
-// What a preset sets, for the launcher ("Outer 45% · inner 110% · focus 35 × 35%"); empty for a saved profile.
+// What a preset sets, for the launcher ("Periphery 45%, focus density 110%, focus 35 × 35%"); empty for a saved profile.
 std::wstring preset_summary(const Profile& profile);
 
 // <the launcher's ini folder>\profiles.

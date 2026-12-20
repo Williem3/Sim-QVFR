@@ -165,7 +165,7 @@ int SIM_QVFR_TEST_MAIN() {
                   line(empty, L"Pixels rendered")->qvfr == L"—",
               "a side without frames, pixels unknown: dashes");
         // The card: drawn, see-through corners, opaque inside.
-        const AbHeading heading{false, false, L"QVFR · MVR", 42, 61};
+        const AbHeading heading{false, false, L"QVFR | MVR", 42, 61};
         const std::vector<uint32_t> card = draw_ab_panel(heading, lines);
         check(card.size() == static_cast<size_t>(kOsdWidth) * kOsdHeight && (card[0] >> 24) == 0 &&
                   (card[static_cast<size_t>(kOsdHeight / 2) * kOsdWidth + kOsdWidth / 2] >> 24) > 0xc0,
