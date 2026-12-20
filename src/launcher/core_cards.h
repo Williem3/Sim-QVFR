@@ -22,8 +22,8 @@ inline constexpr CoreCardId kCoreCards[] = {
     {"dlss_nr", 0},       {"sim_qvfr_frame_generation", 0}, {"foveated_dlss", 0}, {"frame_generation", 0},
     {"headset_menu", 1},  {"overlay", 1},       {"clock", 1},         {"vision", 1},        {"placement", 1},
     {"hotkeys", 1},
-    {"launch_checks", 2}, {"online", 2},        {"get_help", 2},      {"cpu", 2},           {"composer", 2},      {"diagnostics", 2},
-    {"openxr_layers", 2},
+    {"launch_checks", 2}, {"online", 2},        {"get_help", 2},      {"cpu", 2},           {"composer", 2},      {"render_path", 2},
+    {"diagnostics", 2},   {"openxr_layers", 2},
 };
 
 // The cards every game has, wherever a mod's layout puts its own: the Game tab's (page 2), Sim-QVFR's on every game.

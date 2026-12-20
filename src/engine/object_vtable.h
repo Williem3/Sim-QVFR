@@ -37,6 +37,8 @@ public:
     bool adopt(void* object) const;
     // The module's vtable this copy was made of (null before install).
     void* const* own() const { return own_; }
+    // The copy objects point at while installed (null before install).
+    void* const* copy() const { return copy_; }
     // The object pointed back at its own vtable if it still points at the copy. The copy stays allocated: a call may
     // be on its way through it.
     void remove();

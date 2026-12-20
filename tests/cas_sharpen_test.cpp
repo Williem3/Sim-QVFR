@@ -164,6 +164,54 @@ int SIM_QVFR_TEST_MAIN() {
         }
     }
 
+    // 1b. The focus views' fade (EyeComposition::focusOpacity, a stale focus image fading out and in): flat greys at
+    // opacity 1, 0.5 and 0, the box's middle the focus grey, half way to the outer grey, the outer grey. Opacity 1 keeps
+    // params.w the eye exactly (older behaviour).
+    {
+        EyeComposition c{};
+        float constants[kComposeConstants] = {};
+        compose_constants(c, 1, constants);
+        const bool eyeKept = constants[31] == 1.0f && c.focusOpacity == 1.0f;
+        c.focusOpacity = 0.0f;
+        compose_constants(c, 1, constants);
+        check(
+            eyeKept && constants[31] == 1.5f && static_cast<int>(constants[31]) == 1,
+            "constants: params.w the eye exactly at opacity 1; the fade in its fraction, the eye still its whole part");
+        const int outerGrey[2] = {128, 90}, focusGrey[2] = {60, 170};
+        std::vector<uint32_t> pixels(kW * kH);
+        for (UINT y = 0; y < kH; ++y)
+            for (UINT x = 0; x < kW; ++x) pixels[y * kW + x] = grey(y < 128 ? outerGrey[x / 128] : focusGrey[x / 128]);
+        ComPtr<ID3D11Texture2D> views = texture(device.Get(), kW, kH, &pixels),
+                                output = texture(device.Get(), 192, 96, nullptr);
+        int worst = 0;
+        int middleAt[3][2] = {};
+        const float opacities[3] = {1.0f, 0.5f, 0.0f};
+        for (int k = 0; k < 3; ++k) {
+            EyeComposition eyes[2];
+            eyes_for(eyes, 0.0f);
+            for (EyeComposition& e : eyes) e.focusOpacity = opacities[k];
+            check(compositor.compose(views.Get(), output.Get(), eyes), "fade: compose");
+            const Image out = read_image(device.Get(), context.Get(), output.Get());
+            for (int e = 0; e < 2; ++e) {
+                const float want = opacities[k] * focusGrey[e] + (1 - opacities[k]) * outerGrey[e];
+                middleAt[k][e] = out.channel(e * 96 + 48, 48, 0);
+                worst = std::max(worst, std::abs(middleAt[k][e] - static_cast<int>(std::lround(want))));
+                worst = std::max(worst, std::abs(out.channel(e * 96 + 2, 2, 0) - outerGrey[e]));  // the periphery as is
+            }
+        }
+        const bool pass = worst <= 1;
+        check(pass, "fade: the box's middle blends focus over outer by the opacity, within a step of 255");
+        std::printf(
+            "cas sharpen gate fade: eye0 middle at opacity 1/0.5/0 = %d/%d/%d, eye1 = %d/%d/%d, worst=%d -> %s\n",
+            middleAt[0][0], middleAt[1][0], middleAt[2][0], middleAt[0][1], middleAt[1][1], middleAt[2][1], worst,
+            pass ? "PASS" : "CHECK (see the FAIL lines)");
+        // Control: the opaque frame read as the half-faded one is off by half the greys' gap.
+        const int off =
+            std::abs(middleAt[0][0] - static_cast<int>(std::lround(0.5f * focusGrey[0] + 0.5f * outerGrey[0])));
+        std::printf("cas sharpen gate fade control: opacity 1 checked as 0.5: off by %d -> %s\n", off,
+                    off > 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    }
+
     // 2. Texel for texel (the focus layer, the runtime composing: each focus view at its own size, the feather a hair so
     // every texel is at full weight): a pattern of mid-tone values, each channel its own, against the CPU's CAS at CAS's
     // own sharpness within a step of 255 (the GPU's rounding); 0% is a plain copy.

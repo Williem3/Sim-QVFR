@@ -482,6 +482,328 @@ typedef struct SqvfrTextureWidenRule {
                                  its vtable and, from 2026-12-07, at d3d11's functions: SQVFR_MVS_COUNT_GETDESC_*) */
 } SqvfrTextureWidenRule;
 
+/* The D3D12 multi-view service (SqvfrHost::d3d12_multiview; appended to ABI 1 2026-12-20): a D3D12 game's own
+ * single-pass stereo draws (one draw, both eyes: SV_InstanceID & 1 written to SV_ViewportArrayIndex, two viewports side
+ * by side in one double-wide target) also draw the two focus views, with no replay of the game's work. The core makes
+ * the game's eye-atlas render and depth textures with a second array slice (the game's views still address slice 0),
+ * appends a root constant buffer (b0 space999) to its root signatures, makes a twin of each pipeline with a stereo
+ * vertex shader (its shaders rewritten by their signatures: the focus pass remapped into slice 1, the pixel shader's
+ * SV_Position mapped back to its eye's pixels) and, in a stereo pass, draws each draw under a twin as one draw of twice
+ * the instances (instance bit 0: the focus views), an ExecuteIndirect from a copy of its arguments with each
+ * InstanceCount doubled.
+ * All sized (append-only). Nothing of it runs for a mod that doesn't call `early`. */
+typedef struct SqvfrD3D12MultiViewStart {
+    uint32_t size;
+    uint32_t eyeWidth, eyeHeight; /* one eye of the game's double-wide target; 0, 0: the size the core last offered the
+                                     game (SqvfrMod::views_offered), read at each creation */
+    int32_t debugImage; /* 1: debug_image answers (the focus views from the game's scene colour, before its post) */
+    /* A/B switches for a test run (0, the default, keeps each on): */
+    int32_t noSecondDraw; /* 1: no focus views drawn: draws as the game made them (rooms, root signatures and twins as
+                             usual) */
+    int32_t noBind;       /* 1: the room never bound (no both-slice views, no four viewports) */
+    int32_t census;       /* 1: each second, the stereo passes' draws without a twin by pipeline, logged */
+    /* Bisect switches (0, the default, keeps each on): */
+    int32_t noRooms; /* 1: no second slices (no GetDesc narrowing, no view conversion, nothing bound) */
+    int32_t noRoot;  /* 1: no root signature appended (so no twins) */
+    /* Appended to ABI 1 (2026-12-15): twins are made from the game's pipeline creations on (cache hits first), on
+     * `twinThreads` threads of the core's (0: 3) below normal priority. 1 in twinsAfterFirstFrame: from the game's first
+     * frame on, on one thread (an A/B of the launch time). */
+    int32_t twinsAfterFirstFrame;
+    uint32_t twinThreads;
+    /* Appended to ABI 1 (2026-12-15): the stages a mod opts into (SQVFR_MV12_STAGE_*; 0, and a mod built before it:
+     * none, the focus views from the stereo passes only). POST: the game's full-screen post passes and compute passes
+     * whose outputs are all room textures made again on slice 1 (their room reads through slice 1's views, veils
+     * resampled per focus box); debug_image then answers slice 1 of the game's final room output (debugImage 1 keeps
+     * the scene colour, tonemapped). PER_EYE: the game's per-eye draws into the room targets (one viewport over one
+     * eye) made again into that eye's focus view by per-eye twins. DLSS: the mod upscales the focus views itself
+     * (focus_source, focus_hand_back, SqvfrD3D12MultiViewFrame::focusShift); needs POST. */
+    uint32_t stages;
+    /* Appended to ABI 1 (2026-12-17): SQVFR_FOCUS_AA_AUTO, the core anti-aliases each focus view itself (focus_aa) where
+     * the game copies its upscaler's output for an eye back into a room texture, from the inputs that list copied out
+     * of room textures for that eye, with these flags (SQVFR_FOCUS_AA_HDR, _DEPTH_INVERTED) and the jitter read from
+     * the stereo vertex shader's two projections; only with the player's [experiment] focus_aa=1. 0 (and a mod built
+     * before it): none. */
+    int32_t focusAa;
+    /* Appended to ABI 1 (2026-12-17): the game's vectors (the upscaler's input focus_aa reads) times this are eye render
+     * pixels, to where the texel was (the scale the game hands its own upscaler; 0, NaN, and a mod built before it:
+     * 1). */
+    float focusAaMotionScale[2];
+    /* Appended to ABI 1 (2026-12-17): 1, focus screen masks: the core finds a screen-space mask's producer by structure
+     * (a per-eye full-screen pass that rebuilds positions from depth read at TEXCOORD x k + c), makes it again per eye
+     * into the focus view, and points the focus views' reads of that mask (at SV_Position / k through a bindless index
+     * held in a constant buffer) at it; needs stages POST and PER_EYE. Only with the player's [experiment]
+     * focus_screen_masks=1. 0 (and a mod built before it): none, the focus views read the eye's masks. */
+    int32_t screenMasks;
+    /* Appended to ABI 1 (2026-12-18): 1, lower periphery texture detail: the core's twins' pixel shaders add a per-view
+     * mip bias to their implicit-LOD texture samples (Sample, SampleBias, SampleGrad; never SampleLevel, comparisons,
+     * loads or gathers) and split lists draw the eyes by the focus-flag twin, so the eyes can sample coarser mips than
+     * the focus views. The bias is the player's ([quad] periphery_detail_lower, periphery_detail_mips; live), 0 until
+     * set: drawn as the game. The core's [experiment] ace_multiview_periphery_mip=0 takes it out. 0 (and a mod built
+     * before it): none, the twins sample as the game's shaders. */
+    int32_t peripheryMip;
+    /* Appended to ABI 1 (2026-12-19): 1, a pass that sets two side-by-side viewports each a quarter of its room
+     * target's width (a game's own half-resolution stereo pair into a full-width target, such as a per-pixel flags pass
+     * its transparency composite then reads at the pixel) has them, and its scissors, widened to the target's halves
+     * before the core binds its four views. 0 (and a mod built before it): such a pair is taken as it is. */
+    int32_t widenQuarterStereo;
+    /* Appended to ABI 1 (2026-12-20): 1, the core supplies frame generation's inputs (SqvfrD3D12MultiView::
+     * framegen_view): the eyes' from what the mod's focus_aa_after_upscaler names at the game's upscaler call (its
+     * vectors, depth and reactive mask, copied there), the focus views' from focus_aa. Needs stage POST and focusAa
+     * SQVFR_FOCUS_AA_AUTO (the log says when it stays off). 0 (and a mod built before it): none. */
+    int32_t framegen;
+} SqvfrD3D12MultiViewStart;
+enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
+
+/* The focus views for the frames recorded from now on (each xrEndFrame). */
+typedef struct SqvfrD3D12MultiViewFrame {
+    uint32_t size;
+    double box, boxY;     /* the focus box's half extent in each eye's NDC (boxY 0: as box) */
+    float centre[2][2];   /* each eye's box centre in its NDC (x right, y up) */
+    double scale, scaleY; /* focus pixels per eye pixel each way (scaleY 0: as scale); capped by the room (logged) */
+    /* Appended to ABI 1 (2026-12-15): 1: `centre` is each box's centre off its eye's forward axis, as
+     * SqvfrFocusImages::set_gaze gives it and the core composes a focus image (SqvfrFocusImage::offset); the core places
+     * it with the FOV the game's views were located with. 0 (or not given): in the eye's NDC, as above. */
+    int32_t centreOffAxis;
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: a sub-pixel shift of each focus view's geometry in
+     * the focus pass, in focus pixels (x right, y down): the mod's own jitter for its focus views' upscaler in place of
+     * the eye's (0, and a mod built before it: none). */
+    float focusShift[2][2];
+} SqvfrD3D12MultiViewFrame;
+
+/* Stage SQVFR_MV12_STAGE_DLSS (appended to ABI 1, 2026-12-15): where a texture the game hands its upscaler has its
+ * focus views (SqvfrD3D12MultiView::focus_source). */
+typedef struct SqvfrD3D12MultiViewSource {
+    uint32_t size;
+    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them */
+    uint32_t subresource; /* that slice's mip 0 */
+    int32_t state;        /* its D3D12_RESOURCE_STATES in the list as the game's barriers left it (0: not seen) */
+    int32_t how;          /* 1 the texture itself, 2 copied from the room texture, 3 made by a pass that read it,
+                             4 the only single-sample room texture of its format */
+    uint32_t rect[2][4];  /* each focus view's x, y, width, height in that slice (the frame being recorded) */
+    float density[2];     /* focus pixels per eye pixel, x and y: the eye's jitter and motion vectors scale by it */
+    int32_t format;       /* the room texture's DXGI_FORMAT */
+    /* Appended to ABI 1 (2026-12-15): where `state` came from: 1 the list's own barriers, 2 the list closed last that
+     * moved the room texture (the list given doesn't move it), 0 not known (`state` 0: copy nothing). */
+    int32_t stateFrom;
+} SqvfrD3D12MultiViewSource;
+
+/* Appended to ABI 1 (2026-12-17): one focus view's temporal anti-aliasing by the core (SqvfrD3D12MultiView::focus_aa):
+ * FSR (AMD's FidelityFX upscaler at 1x, the game's own size) on the focus view `eye` of the textures the game hands its
+ * own temporal AA or upscaler for that eye, the result put into slice 1 of the room texture where the game's output for
+ * that eye goes (as focus_hand_back). A field beyond `size` takes its default. */
+typedef struct SqvfrFocusAaInputs {
+    uint32_t size;
+    void* list;       /* the ID3D12GraphicsCommandList* the work is recorded on */
+    int32_t eye;      /* 0 left, 1 right */
+    void* colour;     /* ID3D12Resource*s the game hands its temporal AA / upscaler for that eye: each traced to its */
+    void* depth;      /* focus views as focus_source traces them (the depth as a colour texture, R32F or alike) */
+    void* motion;     /* the game's motion vectors (two channels) */
+    void* gameOutput; /* where the game's AA output for that eye goes (focus_hand_back's gameOutput) */
+    float jitter[2];  /* the eye's projection jitter this frame, in eye render pixels (0, 0: none) */
+    float motionScale[2]; /* the game's vectors times this are eye render pixels to where the texel was (0: 1) */
+    int32_t flags;        /* SQVFR_FOCUS_AA_* */
+    float frameMs;        /* since the last frame (0: 11.1) */
+    float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
+    /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
+     * it for the mod's upscaler (SqvfrFocusUpscale::exposure) where its state is exact (focus_aa_after_upscaler). */
+    void* exposure;
+    /* Appended to ABI 1 (2026-12-20), with SqvfrD3D12MultiViewStart::framegen (focus_aa_after_upscaler only): the
+     * game's reactive mask for that eye (ID3D12Resource*, one channel, the upscaler's "bias current colour" mask; null:
+     * none), how frame generation reads its bits (SqvfrFramegenView::reactiveBits), and each input's eye region base
+     * in its texture, x then y: [0] depth, [1] motion, [2] reactive (the upscaler's subrect bases). A mod built before
+     * them: no mask, and each base x = eye x the eye's width when the texture holds both eyes side by side, else 0. */
+    void* reactive;
+    int32_t reactiveBits;
+    uint32_t inputBase[3][2];
+    /* Appended to ABI 1 (2026-12-20), with the fields above: the inputs' region size, width then height (the
+     * upscaler's render subrect: smaller than the eye in an upscaling mode). 0, and a mod built before it: the eye's. */
+    uint32_t inputSize[2];
+} SqvfrFocusAaInputs;
+enum {
+    SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
+    SQVFR_FOCUS_AA_DEPTH_INVERTED = 2, /* 1 near, 0 far */
+    SQVFR_FOCUS_AA_RESET = 4,          /* the game dropped its own history this frame (a cut) */
+    SQVFR_FOCUS_AA_AUTO = 8,           /* SqvfrD3D12MultiViewStart::focusAa: the core triggers it itself */
+    /* Appended to ABI 1 (2026-12-17), SqvfrD3D12MultiViewStart::focusAa: the mod's own upscaler (set_focus_upscaler)
+     * in place of FSR, FSR its fallback; exact states only: a room texture's state carried from a closed list, or a
+     * hand-back that would wait for a later list, is refused (the log says so). */
+    SQVFR_FOCUS_AA_MOD_UPSCALER = 16
+};
+
+/* Appended to ABI 1 (2026-12-17): one focus view for the mod's upscaler (SqvfrD3D12MultiView::set_focus_upscaler),
+ * recorded on `list` inside focus_aa: the core's own-calls scope (the mod's D3D12 calls there pass the core's hooks as
+ * they are) and its lock (one at a time). Inputs are the core's copies of the focus view in
+ * D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE (the vectors RG16F, in focus pixels, towards the frame before, the
+ * box's move in: a scale of 1); the output is the core's, in D3D12_RESOURCE_STATE_UNORDERED_ACCESS: leave it so. */
+typedef struct SqvfrFocusUpscale {
+    uint32_t size;
+    void* list;   /* ID3D12GraphicsCommandList* */
+    int32_t eye;  /* 0 left, 1 right */
+    void* colour; /* ID3D12Resource*s, width x height */
+    void* depth;
+    void* motion;
+    void* output;
+    uint32_t width, height;
+    float density[2]; /* focus pixels per eye pixel */
+    float jitter[2];  /* the eye's projection jitter x density (focus pixels) */
+    int32_t reset;    /* 1: no history this frame */
+    /* Appended to ABI 1 (2026-12-17): the game's list the trigger was seen on (identity only). The core may record
+     * the work on a list of its own submitted right before that one (`list` then differs): match the game's own
+     * calls of that frame against this. */
+    void* gameList;
+    /* Appended to ABI 1 (2026-12-17): the core's 1x1 copy of the game's exposure
+     * (SqvfrFocusAaInputs::exposure), a shader resource; null when the game gave none, or when its state wasn't exact
+     * where the copy was recorded (exposureWanted 1 then: decline rather than guess one). */
+    void* exposure;
+    int32_t exposureWanted;
+} SqvfrFocusUpscale;
+/* 1: `output` upscaled; 0: FSR does this one. */
+typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
+
+struct SqvfrFramegenView; /* (below: frame generation's structs, named by the table's framegen entries) */
+struct SqvfrFramegenCaps;
+typedef struct SqvfrD3D12MultiView {
+    uint32_t size; /* sizeof as the core was built */
+    /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
+     * root signatures then reach those as the game made them). 1 on, 0 off (the log says why). */
+    int32_t (*early)(const SqvfrD3D12MultiViewStart* start);
+    /* xrCreateSession: `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents. */
+    int32_t (*session)(void* device, void* queue);
+    void (*frame)(const SqvfrD3D12MultiViewFrame* frame);
+    /* The debug image (both focus views side by side) as a SqvfrFocusImage's image and state (box and offset left to
+     * the caller), its work recorded on the queue now. 0: none yet. */
+    int32_t (*debug_image)(void** image, int32_t* state);
+    /* What it did since the process started (SQVFR_MV12_*); 0 for a counter this core doesn't know. */
+    uint64_t (*count)(uint32_t which);
+    /* Appended to ABI 1 (2026-12-15): the frame the image debug_image last answered was drawn with (box, boxY and
+     * centre as that frame's `frame` gave them): hand these to the compositor with that image (SqvfrFocusImage's box,
+     * boxY and offset), not the latest frame's. 0: none yet. */
+    int32_t (*debug_frame)(SqvfrD3D12MultiViewFrame* out);
+    /* Appended to ABI 1 (2026-12-15): the serial of the image debug_image last answered (SqvfrFocusImage::serial):
+     * it changes only when the game's passes copied new focus views. 0: none yet. */
+    uint64_t (*debug_serial)(void);
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: a mod that upscales the focus views itself (the
+     * game's upscaler can't read a second array slice). focus_source: `resource` (an input the game hands its upscaler)
+     * traced to its focus views, `list` the game's command list (ID3D12GraphicsCommandList*); 1 found. focus_hand_back:
+     * the mod's upscaled focus view `eye` (`ours`, an ID3D12Resource* in D3D12_RESOURCE_STATES `oursState`) put into
+     * slice 1 of the room texture the game's upscaler output `gameOutput` goes to: 1 now (it is a room texture), 2
+     * pending (within two frames): read in place of `gameOutput` by the game's next pass over that eye that the core
+     * makes again on slice 1, else copied after the game's copy or pass that moves `gameOutput` into a room texture;
+     * 0 refused. The core holds a reference to `ours` while it is pending; the mod keeps `ours` alive (and unchanged)
+     * until the list the copy is recorded in has run: a texture it replaces is released only frames later. */
+    int32_t (*focus_source)(void* list, void* resource, SqvfrD3D12MultiViewSource* out);
+    int32_t (*focus_hand_back)(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState);
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: focus view `eye` of `source` (focus_source's
+     * answer) copied out of slice 1 into the mod's `ours` (an ID3D12Resource* in `oursState`, put back after) at 0,0, on
+     * `list`: the core moves slice 1 from its state and back, and copies a depth-stencil room texture whole into a
+     * stage of its own first (D3D12 copies those only whole). 1 copied, 2 copied through the stage, 0 refused (the
+     * log says why: slice 1's state not known, a format that doesn't copy). */
+    int32_t (*focus_copy)(void* list, const SqvfrD3D12MultiViewSource* source, int32_t eye, void* ours,
+                          int32_t oursState);
+    /* Appended to ABI 1 (2026-12-17): the focus view `in->eye` anti-aliased by the core (SqvfrFocusAaInputs), recorded
+     * on `in->list`: 1 handed back now, 2 pending (as focus_hand_back), 0 not done (the log says why; off unless the
+     * player's [experiment] focus_aa=1). The core sets its own descriptor heaps, compute root signature and pipeline
+     * on the list (FSR's too): set yours again before your next draw or dispatch there, as after an NGX evaluation. */
+    int32_t (*focus_aa)(const SqvfrFocusAaInputs* in);
+    /* Appended to ABI 1 (2026-12-17): the mod's upscaler for focus_aa (used only with SQVFR_FOCUS_AA_MOD_UPSCALER in
+     * its start; null removes it): 1 set. Called on the game's render threads, the core's lock held. */
+    int32_t (*set_focus_upscaler)(SqvfrFocusUpscaleFn fn, void* context);
+    /* Appended to ABI 1 (2026-12-17): the state `list`'s own barriers recorded so far left `resource`'s `subresource`
+     * in (an all-subresources barrier counts): 1 and *state set, 0 when none named it (never a state carried from
+     * another list). Only while stage SQVFR_MV12_STAGE_POST runs (it follows the barriers); 0 otherwise. */
+    int32_t (*list_state)(void* list, void* resource, uint32_t subresource, int32_t* state);
+    /* Appended to ABI 1 (2026-12-17), with SQVFR_FOCUS_AA_AUTO: the game's upscaler call for `in->eye` just recorded on
+     * `in->list` (call it from your observer after that call returned, on the thread recording the list): the core
+     * runs focus_aa before the next draw the game records on that list (never at its barriers, heap or root signature
+     * changes, dispatches or copies, which a wrapper such as Streamline records before its own call returns; a list
+     * that closes with no draw after it: declined that frame, logged), its result into
+     * slice 1 of `in->gameOutput` when that is a room texture, else of the room texture the colour input came from.
+     * Once per eye and list; the jitter is the core's own. 1 armed, 0 not. */
+    int32_t (*focus_aa_after_upscaler)(const SqvfrFocusAaInputs* in);
+    /* Appended to ABI 1 (2026-12-20), with SqvfrD3D12MultiViewStart::framegen: frame generation's inputs as the core
+     * supplies them, for a mod's own framegen_view and framegen_caps to answer with (or the core answers them for a
+     * mod whose own report no vectors). framegen_view: view 0-1 the eyes, 2-3 the focus views; api 1, the textures
+     * the core's (a ring of 3 per view) in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; 1 answered, 0 nothing
+     * copied for that view. framegen_caps: what it can answer now. */
+    int32_t (*framegen_view)(int32_t view, struct SqvfrFramegenView* out);
+    void (*framegen_caps)(struct SqvfrFramegenCaps* out);
+} SqvfrD3D12MultiView;
+
+enum {
+    SQVFR_MV12_ROOTS_APPENDED = 0,
+    SQVFR_MV12_ROOTS_REFUSED = 1,
+    SQVFR_MV12_ROOM_TEXTURES = 2,
+    SQVFR_MV12_TWINS_MADE = 3,
+    SQVFR_MV12_TWINS_REFUSED = 4,
+    SQVFR_MV12_TWINS_FROM_CACHE = 5,
+    SQVFR_MV12_STEREO_PASSES = 6,
+    SQVFR_MV12_DOUBLED_DRAWS = 7,
+    SQVFR_MV12_DOUBLED_INDIRECT = 8,
+    SQVFR_MV12_PER_EYE_DRAWS = 9,
+    SQVFR_MV12_STEREO_DRAWS_NO_TWIN = 10,
+    SQVFR_MV12_COPIES_NARROWED = 11,
+    SQVFR_MV12_SLICE_CLEARS = 12,
+    SQVFR_MV12_VIEW_SLOTS_FULL = 13,
+    SQVFR_MV12_FAIL_SAFE = 14,
+    SQVFR_MV12_BARRIERS_MIRRORED = 15,
+    SQVFR_MV12_TWINS_DROPPED = 16,
+    SQVFR_MV12_ROOMS_DROPPED = 17,
+    SQVFR_MV12_TWIN_BINDS = 18,
+    SQVFR_MV12_NO_TWIN_NOT_STEREO_VS = 19,
+    SQVFR_MV12_NO_TWIN_ROOT_REFUSED = 20,
+    SQVFR_MV12_NO_TWIN_NEVER_SEEN = 21,
+    SQVFR_MV12_NO_TWIN_PENDING = 22,
+    SQVFR_MV12_NO_TWIN_REFUSED = 23,
+    SQVFR_MV12_LIBRARY_HITS = 24,
+    SQVFR_MV12_LIBRARY_MISSES = 25,
+    SQVFR_MV12_PIPELINES_MADE = 26,
+    SQVFR_MV12_DEBUG_PASSES_ENDED = 27,
+    SQVFR_MV12_CACHED_GIVEN = 28,
+    SQVFR_MV12_CACHED_REFUSED = 29,
+    /* Appended to ABI 1 (2026-12-15): frames whose focus views were held back (the stereo passes' draws still waiting
+     * for twins: debug_image answered nothing, the eyes went out without focus views). */
+    SQVFR_MV12_FRAMES_HELD = 30,
+    /* Appended to ABI 1 (2026-12-15): region copies between two room textures made for slice 1 too. */
+    SQVFR_MV12_SLICE_COPIES = 31,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_POST: full-screen draws and dispatches made again on
+     * slice 1, passes into room textures kept single, veils resampled, passes left single for want of heap-tail slots,
+     * copies of the game's final output's focus views (the focus image). */
+    SQVFR_MV12_POST_DRAWS = 32,
+    SQVFR_MV12_POST_DISPATCHES = 33,
+    SQVFR_MV12_POST_SINGLE = 34,
+    SQVFR_MV12_VEILS_RESAMPLED = 35,
+    SQVFR_MV12_POST_RING_FULL = 36,
+    SQVFR_MV12_FINAL_COPIES = 37,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_PER_EYE: per-eye draws made again into their eye's focus
+     * view, per-eye draws still waiting for (or refused) their per-eye twin, per-eye twins made. */
+    SQVFR_MV12_PER_EYE_DOUBLED = 38,
+    SQVFR_MV12_PER_EYE_WAITING = 39,
+    SQVFR_MV12_PER_EYE_TWINS = 40,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_POST: resolves between two room textures made for slice 1
+     * too (the game's MSAA resolve before its post). */
+    SQVFR_MV12_SLICE_RESOLVES = 41,
+    /* Appended to ABI 1 (2026-12-15), stage SQVFR_MV12_STAGE_DLSS: upscaler inputs traced to their room texture, focus
+     * outputs handed back into slice 1, hand-backs dropped. */
+    SQVFR_MV12_FOCUS_SOURCES = 42,
+    SQVFR_MV12_HAND_BACKS = 43,
+    SQVFR_MV12_HAND_BACKS_DROPPED = 44,
+    /* Appended to ABI 1 (2026-12-15): per-eye draws kept eye only (their shaders or root signature write a UAV); veil
+     * textures made and retired; hand-backs read in place of the game's output by the pass made again; slice probes
+     * read and failed (stage 1 then off); frames whose focus image was held (post not whole); focus views copied out
+     * (focus_copy). */
+    SQVFR_MV12_PER_EYE_UAV_KEPT = 45,
+    SQVFR_MV12_VEILS_MADE = 46,
+    SQVFR_MV12_VEILS_RETIRED = 47,
+    SQVFR_MV12_HANDS_READ = 48,
+    SQVFR_MV12_SLICE_PROBES = 49,
+    SQVFR_MV12_SLICE_PROBE_FAILS = 50,
+    SQVFR_MV12_POST_HELD = 51,
+    SQVFR_MV12_FOCUS_COPIES = 52,
+    /* Appended to ABI 1 (2026-12-17): focus views anti-aliased by the core (focus_aa), and their histories reset. */
+    SQVFR_MV12_FOCUS_AA = 53,
+    SQVFR_MV12_FOCUS_AA_RESETS = 54
+};
+
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
 typedef struct SqvfrTextureWidened {
     uint32_t size;
@@ -520,6 +842,10 @@ typedef struct SqvfrFocusImage {
     int32_t state;
     double box, boxY;     /* the focus box's half extent in each eye's NDC */
     float offset[2][2];   /* each eye's box centre off its forward axis (the gaze this frame used) */
+    /* Appended to ABI 1 (2026-12-15): a number that changes with each new focus image (0: not given). An image whose
+     * serial didn't change since the last composed frame is held a few frames, then faded out (the eyes alone), never
+     * a stale focus for long (sdk/AGENTS.md). */
+    uint64_t serial;
 } SqvfrFocusImage;
 
 /* What DLSS runs for the eyes and the focus views (the headset menu's note). */
@@ -1314,6 +1640,12 @@ typedef struct SqvfrHost {
      * same at the session's end on its own, on the thread that destroys the session (as its own DLSS does there).
      * upscale_start may be called again after. */
     void (*upscale_stop)(const struct SqvfrHost* host, void* context);
+
+    /* ---- Appended to ABI 1 (2026-12-20): the D3D12 multi-view service ---- */
+
+    /* The D3D12 multi-view service's table (SqvfrD3D12MultiView), the process's; read each of its entries only where
+     * its `size` covers it. Null (an older core): not offered. */
+    const SqvfrD3D12MultiView* (*d3d12_multiview)(void);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

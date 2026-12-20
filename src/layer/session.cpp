@@ -12,6 +12,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/d3d12_multiview.h"
 #include "engine/texture_widen.h"
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
@@ -918,6 +919,11 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
     auto* d3d12Images = reinterpret_cast<XrSwapchainImageD3D12KHR*>(images);
     for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
         d3d12_trace_register_image(d3d12Images[i].texture, size.first, size.second, i);
+    if (mv12::running()) {  // (the multi-view service traces the final pass back from these)
+        std::vector<ID3D12Resource*> textures;
+        for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) textures.push_back(d3d12Images[i].texture);
+        mv12::swapchain_images(swapchain, textures.data(), static_cast<uint32_t>(textures.size()));
+    }
     {
         std::lock_guard guard(quad.mutex);
         if (swapchain == quad.appChain) {
@@ -991,6 +997,7 @@ void deferred_destroys_flush(const char* where) {
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
     framegen_swapchain_destroyed(swapchain);  // a kept frame showing it isn't shown again
+    if (mv12::running()) mv12::swapchain_gone(swapchain);
     {
         std::lock_guard guard(chainMutex);
         chainSizes.erase(swapchain);

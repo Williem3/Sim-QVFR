@@ -111,6 +111,20 @@ inline void focus_extents(const float (&tan)[4], double fraction, double& hw, do
     focus_extents(tan, fraction, fraction, hw, hh);
 }
 
+// The API path's focus box in an eye's tangents (left, right, up, down), as replay_compose places a focus image: the
+// box `fractionX` x `fractionY` of the FOV, centred `offset` (x right, y up) half spans off the eye's forward axis.
+inline void offset_focus_tangents(const float (&tan)[4], double fractionX, double fractionY, const float (&offset)[2],
+                                  float (&out)[4]) {
+    double hw, hh;
+    focus_extents(tan, fractionX, fractionY, hw, hh);
+    const float cx = offset[0] * 0.5f * (tan[1] - tan[0]);
+    const float cy = offset[1] * 0.5f * (tan[2] - tan[3]);
+    out[0] = cx - static_cast<float>(hw);
+    out[1] = cx + static_cast<float>(hw);
+    out[2] = cy + static_cast<float>(hh);
+    out[3] = cy - static_cast<float>(hh);
+}
+
 // A camera turned by `turn` in its own frame sees p * V * R (R = to_matrix(turn)): V <- V * R.
 inline void turn_view_matrix(float (&v)[16], const XrQuaternionf& turn) {
     float r[9];

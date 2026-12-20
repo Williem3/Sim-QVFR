@@ -2160,8 +2160,10 @@ void copy_kept(XrSession session) {
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
     const bool on12 = framegen_d3d12_active();
     // The slot's parts timed (the D3D12 backend: its own context; framegen: cost), from before the inputs' acquire.
-    if (on12)
+    if (on12) {
+        const Fg12Own own(kFg12OwnCost);  // (D3D11On12: the multi-view service passes its D3D12 work through)
         cost_begin(device, context.Get());
+    }
     const bool trimFlush = on12 && trim_on(warpSettings.trimFlush);
     const bool trimGuard = on12 && trim_on(warpSettings.trimGuard);
     if (on12) {  // D3D12: what the slot reads, acquired for the D3D11 work (framegen_d3d12.h)
@@ -2805,6 +2807,7 @@ void frame_gpu_mark(bool begin) {
     ID3D11Device* device = session_device();
     if (!device)
         return;
+    const Fg12Own own(kFg12OwnGpuMark);  // (D3D11On12: the multi-view service passes its D3D12 work through)
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     GpuTiming& g = fg.frameGpu;
@@ -2841,13 +2844,14 @@ void log_miss(const FramegenPacer::Waited& w) {
          ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
 }
 
-// Which threads the game waits and ends its frames on, once both are known (frame generation needs them the same).
+// Which threads the game waits and ends its frames on, once both are known (on two threads the slots are made on the
+// ending one: framegen_threads).
 void log_threads_once(DWORD endThread, bool other) {
     if (fg.threadsLogged || !endThread)
         return;
     fg.threadsLogged = true;
     logf("framegen: the game's xrWaitFrame on thread %lu, its xrEndFrame on thread %lu (%s)", GetCurrentThreadId(), endThread,
-         other ? "another thread: frame generation stays off" : "the same thread");
+         other ? "another thread: split threads (slots made on the ending thread)" : "the same thread");
 }
 
 // Every kept frame forgotten. Under fg.mutex.
@@ -3506,6 +3510,7 @@ bool framegen_capture_on() { return warpSettings.capture; }
 bool framegen_dump(bool sweepCapture) {
     if (!experiment.framegen)
         return false;
+    const Fg12Own own(kFg12OwnDump);  // (D3D11On12: the multi-view service passes its D3D12 work through)
     std::lock_guard guard(fg.mutex);
     fg.dumpPressNs = fg_qpc_ns();  // (the stall line names a dump in its interval)
     // framegen_sweep: the files tagged with the step (sweepK; a press's sweepK-key; sweepdone once it's over)

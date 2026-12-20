@@ -4,6 +4,7 @@
 // below 0. The game's identity (GameInfo) is the core's: the table only has to name the same game.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -93,6 +94,8 @@ public:
     double qvfr_offer_scale(const Views4Layout& layout) const override;
     games::FramegenCaps framegen_caps() const override;
     bool framegen_view(int view, games::FramegenView& out) override;
+    // The mod's own frame generation caps (framegen_caps adds the D3D12 multi-view service's where they report none).
+    games::FramegenCaps mod_framegen_caps() const;
     ID3D11Texture2D* qvfr_ui_mask() override;
 
     void early_start(const wchar_t* ini) override;
@@ -154,6 +157,7 @@ private:
     const SqvfrModExtAdapterQvfr* adapterQvfr_ = nullptr;
     const SqvfrModExtFocusViews* focusViews_ = nullptr;
     const SqvfrModExtDlssChain* dlssChain_ = nullptr;
+    mutable std::atomic<bool> providerSaid_{false};  // (the multi-view service's frame generation answer, said once)
 };
 
 }  // namespace simqvfr::mod_api

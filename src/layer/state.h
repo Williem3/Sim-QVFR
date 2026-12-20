@@ -353,6 +353,15 @@ struct LiveSettings {
     int objectDetail = 100;  // [experiment] object_detail, percent (a game with GameFeatures::objectDetail)
     int sharpen = 0;         // [quad] sharpen_percent, percent (a game with GameFeatures::sharpening); 0 off
     int textureMatch = 0;    // [quad] periphery_texture_match, percent (GameFeatures::peripheryTextureMatch); 0 off
+    // [quad] periphery_detail_lower and periphery_detail_mips as mip levels (GameFeatures::peripheryTextureDetail); 0 off
+    float peripheryDetail = 0;
+    // [experiment] ace_multiview_flags_width and ace_multiview_oit_composite (dev A/B keys, live, 1 by default): the
+    // multi-view service's rain switches (mv12::set_rain_switches); 0 restores the behaviour before them.
+    bool mvFlagsWidth = true, mvOitComposite = true;
+    bool mvFlagsEyesGame = true;  // [experiment] ace_multiview_flags_eyes_game (mv12::set_flags_eyes_game)
+    // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
+    // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
+    bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)

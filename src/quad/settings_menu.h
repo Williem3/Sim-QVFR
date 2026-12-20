@@ -55,6 +55,10 @@ enum class MenuItem {
     Sharpening,
     // The settings page, after Sharpening, for a game with it (MenuLaunch::textureMatch: ACE).
     TextureMatch,
+    // The settings page, after it, for a game with it (MenuLaunch::textureDetail: ACE's multi-view path): lower periphery
+    // texture detail's switch, then (on) its mip levels.
+    TextureDetailOn,
+    TextureDetailMips,
     // The DLSS page, Sim-QVFR's own ([dlss], engine/dlss_settings.h), for a game with it (MenuLaunch::ownDlss: LMU): on,
     // the focus views' mode and preset, the eyes' preset, texture sharpening, the lights' glow; with MenuLaunch::fsr the
     // upscaler (DLSS or AMD FSR, an experiment); while FSR runs, its version (FSR 4 or FSR 3.1).
@@ -177,6 +181,8 @@ struct MenuValues {
     int objectDetail = kObjectDetail.def;  // [experiment] object_detail (QVFR, a game with it: X-Plane), percent
     int sharpen = 0;          // [quad] sharpen_percent (QVFR, a game with it), percent; 0 off
     int textureMatch = kPeripheryTextureMatch.def;  // [quad] periphery_texture_match (a game with it), percent; 0 off
+    bool textureDetailOn = kPeripheryDetailLower.def != 0;  // [quad] periphery_detail_lower (a game with it)
+    int textureDetailMips = kPeripheryDetailMips.def;       // [quad] periphery_detail_mips, hundredths of a mip level
     ColorGrade color;         // [quad] color_correction and its values (QVFR, a game with sharpening; the Colour page)
     CarLighting carLight;     // [quad] car_light and its values (QVFR, a game with it; the Colour page's Night cars)
     int eyeOff = 0;           // [quad] eye_off (a game with it): 0 both eyes on, 1 the left off, 2 the right (eye_off.h)
@@ -224,6 +230,8 @@ struct MenuLaunch {
     bool sharpening = false;
     // Periphery texture match on the settings page (GameFeatures::peripheryTextureMatch), as objectDetail.
     bool textureMatch = false;
+    // Lower periphery texture detail on the settings page (GameFeatures::peripheryTextureDetail), as objectDetail.
+    bool textureDetail = false;
     // One eye off on the Picture page (GameFeatures::eyeOff), as objectDetail.
     bool eyeOff = false;
     // Night car lighting on the Colour page (GameFeatures::carLighting, QVFR), and whether it was on at launch (its
@@ -373,6 +381,9 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& values, bool object
                        bool focusQuads = false, bool sharpening = false, bool eyeOff = false, bool carLighting = false,
                        bool focusCorridor = false, bool textureMatch = false, bool showcase = false,
                        bool focusLayer = false);
+
+// Lower periphery texture detail's keys (a game with it). False if the file cannot be written.
+bool write_texture_detail(const wchar_t* ini, const MenuValues& values);
 
 // What the values ask for against the launch (QVFR), by the layer's rule (views4_layout.h's
 // views4_fit): the views share ACE's launch target, so periphery and focus trade width; the focus

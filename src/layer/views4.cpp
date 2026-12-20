@@ -444,6 +444,65 @@ void replay_compose() {
         fixed_output_upscale_eyes("no focus image this frame");
         return;
     }
+    // A stale focus image: the last one held a few frames, then faded out over the eyes, faded in again when a new one
+    // comes (quad/focus_images.h FocusHold; [experiment] focus_stale_hold=0 and focus_stale_fade=0: the eyes alone at
+    // once, as before).
+    static FocusHold hold = [] {
+        FocusHold h;
+        h.hold = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"experiment", L"focus_stale_hold", 2, live.ini.c_str())), 0, 30);
+        h.fade = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"experiment", L"focus_stale_fade", 4, live.ini.c_str())), 0, 30);
+        logf(
+            "replay compose: a stale focus image is held %d frame(s), then faded out over %d; a new one fades in over "
+            "%d ([experiment] focus_stale_hold / focus_stale_fade; 0/0 the eyes alone at once)",
+            h.hold, h.fade, h.fade);
+        return h;
+    }();
+    const FocusHold::Out held = hold.step(focus.serial);
+    // Rate-limited: every line of the first 20 stale runs, then of every 50th.
+    if (held.event != FocusHold::Event::kNone && (hold.runs <= 20 || hold.runs % 50 == 0)) {
+        const unsigned long long serial = focus.serial, run = hold.run, runs = hold.runs;
+        switch (held.event) {
+            case FocusHold::Event::kWentStale:
+                logf(
+                    "replay compose: the focus image is unchanged since the last frame (serial %llu, stale run %llu): "
+                    "%s",
+                    serial, runs,
+                    held.step == FocusHold::Step::kHold ? "the last one held"
+                                                        : "the eyes go out without focus views until a new one comes");
+                break;
+            case FocusHold::Event::kFadeStarted:
+                logf(
+                    "replay compose: still no new focus image after %llu frame(s) (serial %llu): the focus fades out "
+                    "over the eyes (opacity %.2f)",
+                    run, serial, held.opacity);
+                break;
+            case FocusHold::Event::kGone:
+                logf(
+                    "replay compose: the focus faded out after %llu stale frame(s) (serial %llu): the eyes alone until "
+                    "a new image comes",
+                    run, serial);
+                break;
+            case FocusHold::Event::kFreshAgain:
+                logf(
+                    "replay compose: a new focus image again (serial %llu) after %llu stale frame(s) (%llu in all): %s "
+                    "(opacity %.2f)",
+                    serial, static_cast<unsigned long long>(hold.lastRun),
+                    static_cast<unsigned long long>(hold.staleFrames),
+                    held.step == FocusHold::Step::kFadeIn ? "fading in" : "composed", held.opacity);
+                break;
+            case FocusHold::Event::kFadedIn:
+                logf("replay compose: the focus faded in again (serial %llu)", serial);
+                break;
+            default:
+                break;
+        }
+    }
+    if (held.step == FocusHold::Step::kGone) {
+        fixed_output_upscale_eyes("a stale focus image");
+        return;
+    }
     ID3D12Resource* focusImage = focus.image;
     const D3D12_RESOURCE_STATES focusState = static_cast<D3D12_RESOURCE_STATES>(focus.state);
     const double box = focus.box, boxY = focus.boxY;
@@ -460,14 +519,8 @@ void replay_compose() {
     for (int e = 0; e < 2; ++e) {
         EyeComposition& c = eyes[e];
         fov_tangents(quad.v4Fov[e], c.outerTan);
-        double hw, hh;
-        focus_extents(c.outerTan, box, boxY, hw, hh);
-        // The box's centre: the gaze offset (the eye's NDC) in tangents of the FOV ACE rendered.
-        const float cx = gazeNdc[e][0] * 0.5f * (c.outerTan[1] - c.outerTan[0]);
-        const float cy = gazeNdc[e][1] * 0.5f * (c.outerTan[2] - c.outerTan[3]);
-        const float focusTan[4] = {cx - static_cast<float>(hw), cx + static_cast<float>(hw), cy + static_cast<float>(hh),
-                                   cy - static_cast<float>(hh)};
-        std::memcpy(c.focusTan, focusTan, sizeof(focusTan));
+        // The box's centre: the gaze offset (half spans off the eye's forward axis) in tangents of the FOV ACE rendered.
+        offset_focus_tangents(c.outerTan, box, boxY > 0 ? boxY : box, gazeNdc[e], c.focusTan);
         const XrQuaternionf none{0, 0, 0, 1};
         to_matrix(none, c.rotation);
         const float half[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
@@ -481,6 +534,7 @@ void replay_compose() {
         c.shape = experiment.focusShape.load();
         c.sharpness = static_cast<float>(experiment.sharpen.load(std::memory_order_relaxed)) / 100.0f;
         color_grade_constants(color_grade_from_bits(experiment.colorGrade.load(std::memory_order_relaxed)), c.color);
+        c.focusOpacity = held.opacity;
         quad.v4Extent[e] = extent;
         views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity, focusTexels);
     }
@@ -521,7 +575,12 @@ void replay_compose() {
     }
     ID3D12Resource* out = quad.outImages[outIndex];
     images->gpu_scope(true);
-    const bool ok = quad.compositor.capture_outer(app) && quad.compositor.compose(focusImage, out, eyes, focusState);
+    const bool outerOk = quad.compositor.capture_outer(app);
+    const bool ok = outerOk && quad.compositor.compose(focusImage, out, eyes, focusState);
+    if (!ok)
+        logf("replay compose: %s failed (the focus image %p in state 0x%x)",
+             outerOk ? "the composition" : "the eyes' copy", static_cast<void*>(focusImage),
+             static_cast<unsigned>(focusState));
     images->gpu_scope(false);
     int burstIndex = 0;
     if (frame_census_take_capture(burstIndex) && ok)  // the draw census hotkey: ACE's eyes, the focus views, the output

@@ -212,6 +212,23 @@ int SIM_QVFR_TEST_MAIN() {
             return 1;
         }
     }
+    // A focus image resting in PIXEL_SHADER_RESOURCE (a mod's): composed (no barrier to the state it is in: that one fails
+    // the list's Close and nothing is composed, F1a run 2). It lives until read_back below has flushed the queue: compose
+    // returns before the GPU has read it (released inside the block, it crashed or hung the test in about half the runs).
+    Microsoft::WRL::ComPtr<ID3D12Resource> resting;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = frameB->GetDesc();
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const bool made = SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                        nullptr, IID_PPV_ARGS(&resting)));
+        const bool composed =
+            made && compositor.compose(resting.Get(), output.Get(), eyes, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+            compositor.compose(frameB.Get(), output.Get(), eyes);
+        std::printf("%s a focus image resting in PIXEL_SHADER_RESOURCE is composed\n", composed ? "ok  " : "FAIL");
+        failures += composed ? 0 : 1;
+    }
     const Pixels p = read_back(gpu, output.Get());
 
     expect(p, 0, 0.05f, 0.05f, "outer", 255, 0, 0);
@@ -831,6 +848,84 @@ int SIM_QVFR_TEST_MAIN() {
         char what[160];
         std::snprintf(what, sizeof(what), "sharpening (D3D12): the periphery's stripes as bilinear's at 100%% (off by %d)", off);
         check(composed && off == 0, what);
+    }
+
+    // Focus image encoding (ACE multi-view): the focus image is made in the submitted swap chain image's own format and
+    // holds the bytes the game's final pass wrote, so the compositor must read it by the same rule as the eyes. Per
+    // format, a "final pass" writes the same value through the same view into an eye image and a focus image: the
+    // composed focus equals the composed outer. Control: sRGB bytes handed in a typed UNORM focus image (the old path)
+    // are encoded a second time at the output (lifted and milky).
+    {
+        auto image_of = [&](DXGI_FORMAT f, UINT w, UINT h) {
+            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC d = {};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = w;
+            d.Height = h;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = f;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            ComPtr<ID3D12Resource> r;
+            gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                nullptr, IID_PPV_ARGS(&r));
+            return r;
+        };
+        auto fill = [&](ID3D12Resource* image, DXGI_FORMAT view, float value) {
+            D3D12_RENDER_TARGET_VIEW_DESC v = {};
+            v.Format = view;
+            v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            gpu.device->CreateRenderTargetView(image, &v, rtv);
+            const float c[4] = {value, value, value, 1};
+            gpu.list->ClearRenderTargetView(rtv, c, 0, nullptr);
+            gpu.flush();
+        };
+        const UINT fx = kOutW / 4, fy = kOutH / 2, ox = static_cast<UINT>(0.05f * (kOutW / 2)), oy = 3;
+        struct Case {
+            DXGI_FORMAT resource, view;
+            const char* name;
+        };
+        const Case cases[] = {{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM"},
+                              {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "R8G8B8A8_UNORM_SRGB"},
+                              {kTypeless, kView, "R8G8B8A8_TYPELESS + sRGB view"},
+                              {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8_UNORM"},
+                              {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_UNORM"},
+                              {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT"}};
+        int sameCount = 0, worst = 0;
+        for (const Case& c : cases) {
+            auto eyesImage = image_of(c.resource, kAppW, kAppH), focusImage = image_of(c.resource, kAppW, kAppH);
+            fill(eyesImage.Get(), c.view, 0.3f);
+            fill(focusImage.Get(), c.view, 0.3f);
+            const bool composed =
+                compositor.capture_outer(eyesImage.Get()) && compositor.compose(focusImage.Get(), output.Get(), eyes);
+            const Pixels px = read_back(gpu, output.Get());
+            const int eye = px.at(ox, oy)[1], focus = px.at(fx, fy)[1];
+            const bool same = composed && std::abs(focus - eye) <= 1;
+            sameCount += same ? 1 : 0;
+            worst = std::max(worst, std::abs(focus - eye));
+            std::printf("%s focus encoding %-30s eye=%3d focus=%3d\n", same ? "ok  " : "FAIL", c.name, eye, focus);
+        }
+        // The control: an sRGB eye image and a typed UNORM focus image holding the same bytes.
+        const float byte80 = 128.0f / 255.0f;
+        auto srgbEyes = image_of(kTypeless, kAppW, kAppH), typed = image_of(DXGI_FORMAT_R8G8B8A8_UNORM, kAppW, kAppH);
+        fill(srgbEyes.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, byte80);
+        fill(typed.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, byte80);
+        const bool controlComposed =
+            compositor.capture_outer(srgbEyes.Get()) && compositor.compose(typed.Get(), output.Get(), eyes);
+        const Pixels old = read_back(gpu, output.Get());
+        const int oldEye = old.at(ox, oy)[1], oldFocus = old.at(fx, fy)[1];
+        const int n = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+        const bool ok = sameCount == n;
+        std::printf("compositor gate focus encoding: formats=%d same=%d worst=%d -> %s\n", n, sameCount, worst,
+                    ok ? "PASS" : "CHECK (a focus image not read as the eyes are)");
+        std::printf(
+            "compositor gate focus encoding control: sRGB bytes in a typed UNORM focus image focus=%d eye=%d -> %s\n",
+            oldFocus, oldEye,
+            controlComposed && std::abs(oldFocus - oldEye) > 20 ? "FAIL as it must" : "CHECK (the control passed)");
+        check(ok && controlComposed && std::abs(oldFocus - oldEye) > 20,
+              "focus encoding: a focus image in the eyes' format is read as the eyes are, in every format");
     }
 
     compositor.shutdown();

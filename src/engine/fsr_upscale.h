@@ -18,6 +18,9 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
 struct IUnknown;
+struct ID3D12Device;
+struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
 
 namespace simqvfr::fsr {
 
@@ -101,5 +104,33 @@ double take_gpu_ms(View* view);
 void shutdown(ID3D11DeviceContext* context);
 // Tests: how many times shutdown() was called in this process (counted in every build; nothing else changes).
 unsigned shutdown_calls();
+
+// ---- D3D12-direct: FSR on a D3D12 game's own device and command lists (no second device, nothing shared) ----
+
+// AMD's runtime loaded (as start() does) for `device`, the game's. False with the reason in `why`; once per session (a
+// second call answers as the first). The provider: the runtime's newest on this GPU, or its newest FSR 3.x.
+bool start12(ID3D12Device* device, const wchar_t* dllFolder, Provider provider, std::string& why);
+// A context on `device` (FSR's own resources made there): rendered at up to renderWidth x renderHeight, shown at
+// outputWidth x outputHeight (the same: native AA). `hdr`: linear HDR colour, FSR's own exposure. Null with the result.
+struct View12;
+View12* create12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
+                 unsigned outputHeight, bool depthInverted, bool hdr, unsigned& result);
+// One evaluation recorded on `list`. The inputs in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, the output in
+// D3D12_RESOURCE_STATE_UNORDERED_ACCESS, all left so. FSR sets its own descriptor heaps, compute root signature and
+// pipeline on `list`: the list's owner sets its own again before its next draw or dispatch there. The vectors in render
+// pixels, to where the texel was, without the jitter (Evaluation's jitter, in render pixels).
+struct Resources12 {
+    ID3D12Resource* colour = nullptr;
+    ID3D12Resource* depth = nullptr;
+    ID3D12Resource* vectors = nullptr;
+    ID3D12Resource* output = nullptr;
+};
+bool evaluate12(ID3D12GraphicsCommandList* list, View12* view, const Resources12& r, const Evaluation& e,
+                unsigned& result);
+// Given up at the caller's `frame` (a counter it raises once a frame): destroyed by a collect12 kRetireFrames12 later
+// (lists recorded with it may not have run yet).
+inline constexpr unsigned long long kRetireFrames12 = 8;
+void release12(View12* view, unsigned long long frame);
+void collect12(unsigned long long frame);
 
 }  // namespace simqvfr::fsr

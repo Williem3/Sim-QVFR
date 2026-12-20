@@ -166,6 +166,17 @@ inline bool texture_widen(const SqvfrHost* host, const SqvfrTextureWidenRule* ru
         return false;
     return host->texture_widen(rule) != 0;
 }
+// The D3D12 multi-view service's table (SqvfrHost::d3d12_multiview, appended 2026-12-20), or null from a core that
+// doesn't offer it (its host table too short, or the entry null): the mod then keeps its own path.
+inline const SqvfrD3D12MultiView* d3d12_multiview(const SqvfrHost* host) {
+    if (!host || host->size < offsetof(SqvfrHost, d3d12_multiview) + sizeof(host->d3d12_multiview) ||
+        !host->d3d12_multiview)
+        return nullptr;
+    const SqvfrD3D12MultiView* t = host->d3d12_multiview();
+    return t && t->size >= offsetof(SqvfrD3D12MultiView, frame) + sizeof(t->frame) && t->early && t->session && t->frame
+               ? t
+               : nullptr;
+}
 // Whether a texture (any interface of it) was widened by the rule, its sizes in `out` (SqvfrHost::texture_widened).
 // False: not widened, or a core without the entry.
 inline bool texture_widened(const SqvfrHost* host, void* texture, SqvfrTextureWidened& out) {

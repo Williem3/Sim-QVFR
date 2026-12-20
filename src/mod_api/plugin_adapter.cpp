@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "convert.h"
+#include "../engine/d3d12_multiview.h"
 #include "../quad/regulator_settings.h"
 #include "host_services.h"
 
@@ -15,6 +16,27 @@ namespace {
 constexpr std::size_t kHeaderSize = offsetof(SqvfrMod, gameId) + sizeof(const char*);
 
 bool answer(int32_t a, bool fallback) { return a < 0 ? fallback : a != 0; }
+
+// The D3D12 multi-view service's frame generation inputs (its mod's start framegen=1) as the core's FramegenView.
+bool multiview_framegen_view(int view, games::FramegenView& out) {
+    mv12::FramegenView v;
+    if (!mv12::framegen_view(view, v)) return false;
+    out.motion12 = v.motion;
+    out.depth12 = v.depth;
+    out.reactive12 = v.reactive;
+    out.motionState = out.depthState = out.reactiveState =
+        static_cast<int>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    out.width = out.viewWidth = v.width;
+    out.height = out.viewHeight = v.height;
+    out.depthTerms[0] = v.depthTerms[0];
+    out.depthTerms[1] = v.depthTerms[1];
+    out.fresh = v.fresh;
+    out.headRemoved = false;
+    out.jitter[0] = v.jitter[0];
+    out.jitter[1] = v.jitter[1];
+    out.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    return true;
+}
 
 }  // namespace
 
@@ -410,7 +432,23 @@ ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&
 
 // Sim-QVFR's frame generation (appended ): a table too short for these entries, or null ones, deliver
 // nothing (GameAdapter's defaults: frame generation off in that game, FramegenBlock::NoVectors).
+// A mod whose own caps report no vectors, with the D3D12 multi-view service's provider on (its start framegen=1): the
+// service answers both (its line says so once). The mod's own answer always wins.
 games::FramegenCaps PluginAdapter::framegen_caps() const {
+    games::FramegenCaps caps = mod_framegen_caps();
+    if (caps.vectors || !mv12::framegen_on()) return caps;
+    const mv12::FramegenCaps m = mv12::framegen_caps();
+    caps.vectors = m.vectors;
+    caps.depth = m.depth;
+    caps.focusVectors = m.focusVectors;
+    if (!providerSaid_.exchange(true))
+        log_line(
+            "mod api: frame generation: the mod's own caps report no vectors: the D3D12 multi-view service's "
+            "inputs answer (its start framegen=1)");
+    return caps;
+}
+
+games::FramegenCaps PluginAdapter::mod_framegen_caps() const {
     games::FramegenCaps caps;
     auto fn = entry(&SqvfrMod::framegen_caps, "framegen_caps");
     if (!fn)
@@ -427,6 +465,8 @@ games::FramegenCaps PluginAdapter::framegen_caps() const {
 
 bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     out = {};
+    if (mv12::framegen_on() && !mod_framegen_caps().vectors)  // (the provider's, as framegen_caps says)
+        return multiview_framegen_view(view, out);
     auto fn = entry(&SqvfrMod::framegen_view, "framegen_view");
     if (!fn)
         return false;

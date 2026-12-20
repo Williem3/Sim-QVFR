@@ -24,6 +24,7 @@
 #include <wrl/client.h>
 
 #include "../../engine/code_patch.h"
+#include "../../engine/shader_dump.h"
 #include "../../log.h"
 #include "../../xr.h"
 #include "../../probe/d3d11_capture.h"  // write_png_bgra
@@ -834,6 +835,8 @@ int pso_kind(ID3D12PipelineState* pso) {
     if (SUCCEEDED(pso->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name))) kind = ace_fp::pass_kind_of_name(name);
     if (name[0] && shader_capture_on())  // (replay_shader_capture: the pipeline's name beside its shaders)
         logd("replay shaders: pso %p named %ls (%s)", static_cast<void*>(pso), name, ace_fp::pass_label(kind).c_str());
+    if (name[0] && shader_dump_on())  // ([experiment] shader_dump: the census pairs the name with "shader dump: pso")
+        logf("shader dump: pso %p named %ls", static_cast<void*>(pso), name);
     AcquireSRWLockExclusive(&focus.psoLock);
     focus.psoKinds[pso] = kind;
     ReleaseSRWLockExclusive(&focus.psoLock);
@@ -1898,12 +1901,20 @@ bool is_sky_pso(ID3D12PipelineState* pso) {
     ReleaseSRWLockShared(&focus.psoLock);
     return sky;
 }
+// [experiment] shader_dump's census: the pipeline's shader pair and per-instance inputs.
+void dump_pso(void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps,
+              const D3D12_INPUT_LAYOUT_DESC* layout) {
+    if (!shader_dump_on()) return;
+    shader_dump_pso(pso, shader_dump_note("vs", vs.pShaderBytecode, vs.BytecodeLength),
+                    shader_dump_note("ps", ps.pShaderBytecode, ps.BytecodeLength), layout);
+}
 HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
     const HRESULT hr = gfxPsoOriginal(d, desc, riid, out);
     count_pipeline();
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         note_sky_pso(static_cast<ID3D12PipelineState*>(*out), desc->PS);
         note_tyre_pso(static_cast<ID3D12PipelineState*>(*out), desc->VS);
+        dump_pso(*out, desc->VS, desc->PS, &desc->InputLayout);
     }
     return hr;
 }
@@ -1936,6 +1947,7 @@ HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name, c
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         note_sky_pso(static_cast<ID3D12PipelineState*>(*out), desc->PS);
         note_tyre_pso(static_cast<ID3D12PipelineState*>(*out), desc->VS);
+        dump_pso(*out, desc->VS, desc->PS, &desc->InputLayout);
     }
     return hr;
 }
@@ -1951,10 +1963,11 @@ HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR nam
 // before, took other subobjects' data for shaders: the guarded faults in sky_shader_rule, 13-22 a session.) An unknown
 // type ends the walk: its size isn't known, so nothing after it can be found.
 bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps,
-                    D3D12_SHADER_BYTECODE* cs = nullptr) {
+                    D3D12_SHADER_BYTECODE* cs = nullptr, D3D12_INPUT_LAYOUT_DESC* layout = nullptr) {
     vs = ps = {};
     if (cs)
         *cs = {};
+    if (layout) *layout = {};
     if (!desc || !desc->pPipelineStateSubobjectStream)
         return false;
     const auto* p = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream);
@@ -2008,6 +2021,8 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
             std::memcpy(&ps, p + inner, sizeof(ps));
         else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS && cs)
             std::memcpy(cs, p + inner, sizeof(*cs));
+        else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT && layout)
+            std::memcpy(layout, p + inner, sizeof(*layout));
         at = up(inner + size, sizeof(void*));
     }
     return vs.pShaderBytecode || ps.pShaderBytecode || (cs && cs->pShaderBytecode);
@@ -2015,8 +2030,8 @@ bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_B
 void note_stream_pso(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, void* pso) {
     count_pipeline();
     D3D12_SHADER_BYTECODE vs, ps, cs;
-    if (!stream_shaders(desc, vs, ps, &cs))
-        return;
+    D3D12_INPUT_LAYOUT_DESC layout;
+    if (!stream_shaders(desc, vs, ps, &cs, &layout)) return;
     auto* const state = static_cast<ID3D12PipelineState*>(pso);
     if (cs.pShaderBytecode && !vs.pShaderBytecode && !ps.pShaderBytecode)
         note_compute_pso(state, cs);
@@ -2026,6 +2041,7 @@ void note_stream_pso(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, void* pso) {
         note_tyre_pso(state, vs);
     if (ps.pShaderBytecode)
         note_sky_pso(state, ps);
+    if (vs.pShaderBytecode) dump_pso(pso, vs, ps, &layout);
 }
 void note_game_write(SIZE_T dest, UINT count);
 void STDMETHODCALLTYPE cbvViewHook(ID3D12Device* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
@@ -2544,6 +2560,7 @@ void STDMETHODCALLTYPE copyTextureHook(List* l, const D3D12_TEXTURE_COPY_LOCATIO
                                        const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
     Stream* s = inReplay ? nullptr : stream_of(l);
     if (s) ++s->opCount[kCnCopy];
+    if (!inReplay && dst && src && shader_dump_on()) shader_dump_copy("region", dst->pResource, src->pResource);
     if (s && s->eyeState && dst && src && dst->pResource && src->pResource) {
         const EyeNow now = eye_now(s->eyeState);
         const UINT ew = static_cast<UINT>(now.ew + 0.5f), lw = static_cast<UINT>(now.lw + 0.5f);
@@ -3219,7 +3236,13 @@ SQVFR_CENSUS_HOOK(clearDsv, kCnClearDsv,
                   (List * l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 st, UINT n,
                    const D3D12_RECT* rects),
                   (l, h, f, d, st, n, rects))
-SQVFR_CENSUS_HOOK(copyResource, kCnCopy, (List * l, ID3D12Resource* dst, ID3D12Resource* src), (l, dst, src))
+using copyResourceFn = void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, ID3D12Resource*);
+copyResourceFn copyResourceOriginal = nullptr;
+void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Resource* src) {
+    if (Stream* s = stream_of(l)) ++s->opCount[kCnCopy];
+    if (!inReplay && shader_dump_on()) shader_dump_copy("resource", dst, src);  // ([experiment] shader_dump's census)
+    copyResourceOriginal(l, dst, src);
+}
 SQVFR_CENSUS_HOOK(resolveSub, kCnResolve,
                   (List * l, ID3D12Resource* dst, UINT ds, ID3D12Resource* src, UINT ss, DXGI_FORMAT f),
                   (l, dst, ds, src, ss, f))
@@ -3591,7 +3614,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
         } else if (ok && !skyHooksEarly)
             cbvViewOriginal = reinterpret_cast<CbvFn>(deviceTable[simqvfr_slot_CreateConstantBufferView()]);
         focus.sampleFrame = settings.saveCount ? settings.saveFirst : UINT64_MAX;
-        if (ok && settings.opCensus)
+        if (ok && (settings.opCensus || shader_dump_on()))  // (shader_dump: its census of copies needs CopyResource's)
             census_hooks(vtable, list.Get(), settings);  // (diagnostic: a failure leaves the replay as it is)
         if (ok && settings.dredMarks)
             log_line(

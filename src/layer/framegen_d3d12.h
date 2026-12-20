@@ -70,6 +70,20 @@ void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used);
 void framegen_d3d12_slot_end(bool skipEmptyFlush = false);
 // Queries recorded outside a slot (the real frame's GPU time) sent to the queue.
 void framegen_d3d12_flush();
+// D3D11 work on the D3D11On12 device outside a slot (the real frame's GPU timing, the cost timer's start, a dump's
+// captures): held inside the D3D12 multi-view service's own scope while the D3D12 backend runs (its D3D12 objects and
+// submissions pass the service's hooks untouched), counted by site in the stats line.
+enum Fg12OwnSite { kFg12OwnGpuMark, kFg12OwnCost, kFg12OwnDump, kFg12OwnSites };
+class Fg12Own {
+public:
+    explicit Fg12Own(Fg12OwnSite site);
+    ~Fg12Own();
+    Fg12Own(const Fg12Own&) = delete;
+    Fg12Own& operator=(const Fg12Own&) = delete;
+
+private:
+    bool on_ = false;
+};
 // Views not shown this slot (frame N's image repeated), and why (a literal: counted by it; null: why the last
 // framegen_d3d12_acquire gave nothing).
 void framegen_d3d12_skipped(const char* why, uint64_t views = 1);

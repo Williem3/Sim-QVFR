@@ -6,14 +6,33 @@
 #include "adapter.h"
 
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
+#include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
+#include <string>
+#include <vector>
 
+#include "../../engine/d3d12_multiview_logic.h"
 #include "../../engine/framegen_wanted.h"
+#include "../../engine/shader_dump.h"
 #include "../../log.h"
+#include "../../mod_api/mod.hpp"
+#include "../../mod_api/mod_api.h"
 #include "../../probe/focus_ngx.h"
+#include "../../probe/framegen_copy.h"
+#ifdef SIM_QVFR_MOD_BUILD
+#include "../../mod_api/core_shim.h"
+#else
+#include "../../mod_api/host_services.h"
+#endif
+#include "../game_notice.h"
+#include "dlaa_notice.h"
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
 #include "replay_probe.h"
@@ -27,6 +46,627 @@ using simqvfr::FocusImage;
 using simqvfr::FocusImagesStart;
 
 UINT read_uint(const wchar_t* ini, const wchar_t* key, UINT def) { return GetPrivateProfileIntW(L"experiment", key, def, ini); }
+// True: the player's ini has this [experiment] key (any value), so a default doesn't apply to it.
+bool key_set(const wchar_t* ini, const wchar_t* key) {
+    wchar_t v[8] = {};
+    return GetPrivateProfileStringW(L"experiment", key, L"", v, 8, ini) > 0;
+}
+
+// [experiment] ace_multiview (1 by default; 0 the replay): the core's D3D12 multi-view service (SqvfrHost::d3d12_multiview) draws
+// the focus views from ACE's own single-pass stereo draws instead of the replay. ace_multiview_debug=1: the compositor
+// gets its debug image (the focus views from ACE's scene colour before its post, tonemapped by us).
+const SqvfrD3D12MultiView* multiview_table() {
+#ifdef SIM_QVFR_MOD_BUILD
+    return sqvfr::d3d12_multiview(sqvfr_shim::bound_host());  // (null from a core before 2026-12-15: the replay runs)
+#else
+    return sqvfr::d3d12_multiview(&simqvfr::mod_api::host_table());
+#endif
+}
+template <class T>
+bool reaches(const SqvfrD3D12MultiView* t, T SqvfrD3D12MultiView::* field) {
+    return t &&
+           static_cast<size_t>(reinterpret_cast<const char*>(&(t->*field)) - reinterpret_cast<const char*>(t)) +
+                   sizeof(T) <=
+               t->size &&
+           t->*field;
+}
+
+struct Multiview {
+    const SqvfrD3D12MultiView* table = nullptr;  // set when ace_multiview=1 and the service started
+    bool framegen = false;  // the core supplies frame generation's inputs (start framegen=1, its entries reached)
+    bool debug = false;
+    bool post = false;  // the focus image is ACE's final output (stage post)
+    double box = 0, boxY = 0, scale = 1, scaleY = 0;
+    float centre[2][2] = {};
+};
+Multiview mv;
+
+// Stage 3 (ace_multiview_dlss): DLSS per focus view. NGX can't read a texture's second array slice, so after each of
+// ACE's eye evaluations (focus_ngx's observer) that eye's focus view is copied out of slice 1 of the room textures its
+// inputs came from (the core's focus_source and focus_copy) into textures of ours, upscaled by a feature of ours at
+// DLAA with ACE's flags and presets, and handed back into slice 1 of the room texture ACE's output goes to
+// (focus_hand_back), so ACE's post made on slice 1 reads it. DLAA only (ACE rendering at its output size).
+using Microsoft::WRL::ComPtr;
+struct FocusDlss {
+    bool on = false;
+    int jitterMode = 0;        // ace_multiview_dlss_jitter: 0 the eye's scaled, 1 our own sequence swapped in
+    float drawnX = 0.5f;       // ace_multiview_dlss_jitter_x_percent: the share of x jitter ACE draws
+    float sign[2] = {-1, -1};  // ace_multiview_dlss_jitter_sign_x / _y: how a jitter moves the geometry
+    // ACE's evaluations run on its render threads, frame_end on the compositor's: the jitter's history and what the
+    // frames recorded now were drawn with are handed over under this lock.
+    std::mutex jitterLock;
+    simqvfr::mv12::JitterHistory history;  // ACE's left eye's jitter as told, each evaluation
+    float own[2] = {}, predicted[2] = {};  // what the frames recorded now were drawn with (mode 1)
+    bool predictedKnown = false;
+    uint64_t frame = 0;
+    struct Eye {
+        simqvfr::focus_ngx::Feature* feature = nullptr;
+        unsigned w = 0, h = 0;
+        ComPtr<ID3D12Resource> colour, depth, motion, output;
+        D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        bool reset = true;
+        bool said = false;
+        int refusedFormat = -1;  // a texture of ours NGX would read refused at this format (logged once, not retried)
+    } eyes[2];
+    // Textures and features replaced on a size or format change: a list recorded with them may not have run yet, so
+    // they are released 64 of ACE's evaluations later (as focus_ngx's frame generation copies are).
+    struct Retired {
+        ComPtr<ID3D12Resource> texture;
+        simqvfr::focus_ngx::Feature* feature = nullptr;
+    };
+    simqvfr::mv12::RetireQueue<Retired> retired;
+};
+FocusDlss fd;
+constexpr uint64_t kRetireEvaluations = 64;
+
+}  // namespace
+
+const SqvfrD3D12MultiView* multiview_framegen() {
+    return mv.framegen && reaches(mv.table, &SqvfrD3D12MultiView::framegen_view) &&
+                   reaches(mv.table, &SqvfrD3D12MultiView::framegen_caps)
+               ? mv.table
+               : nullptr;
+}
+
+namespace {
+
+void dlss_once(int which, const char* line) {
+    static bool said[8] = {};
+    if (which >= 0 && which < 8 && !said[which]) {
+        said[which] = true;
+        simqvfr::log_line(line);
+    }
+}
+
+DXGI_FORMAT dlss_view_format(DXGI_FORMAT f) {  // a texture of ours NGX makes views of: no typeless formats
+    switch (simqvfr::mv12::format_family(f)) {
+        case DXGI_FORMAT_R32_TYPELESS:
+            return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        default:
+            return f;
+    }
+}
+
+void retire_texture(ComPtr<ID3D12Resource>& t) {
+    if (t) fd.retired.retire({std::move(t), nullptr}, simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+    t.Reset();
+}
+
+// Ours of w x h in format f (made again on a change, the old one retired). False with a line once per format: a
+// two-plane depth format, or one D3D12 refuses, would fail every eye.
+bool dlss_texture(ID3D12Device* d, FocusDlss::Eye& me, ComPtr<ID3D12Resource>& t, unsigned w, unsigned h, DXGI_FORMAT f,
+                  bool uav, D3D12_RESOURCE_STATES state) {
+    if (t) {
+        const D3D12_RESOURCE_DESC have = t->GetDesc();
+        if (have.Width == w && have.Height == h && have.Format == f) return true;
+    }
+    if (me.refusedFormat == static_cast<int>(f)) return false;
+    retire_texture(t);
+    if (simqvfr::mv12::planar_format(f)) {
+        me.refusedFormat = static_cast<int>(f);
+        simqvfr::logf(
+            "ace multiview: dlss: an input of format %d has two planes (depth and stencil): NGX gets no copy "
+            "of it, no focus DLSS",
+            static_cast<int>(f));
+        return false;
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                             0,
+                             w,
+                             h,
+                             1,
+                             1,
+                             f,
+                             {1, 0},
+                             D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                             uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE};
+    const HRESULT hr = d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&t));
+    if (FAILED(hr)) {
+        me.refusedFormat = static_cast<int>(f);
+        simqvfr::logf(
+            "ace multiview: dlss: our %ux%u texture of format %d refused (0x%08lx): no focus DLSS while it is", w, h,
+            static_cast<int>(f), static_cast<unsigned long>(hr));
+        return false;
+    }
+    return true;
+}
+
+void multiview_after_dlss(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::EyeEval& e, int eye) {
+    if (!fd.on || !mv.table || eye < 0 || eye > 1 || !l || !e.color || !e.depth || !e.motion || !e.output) return;
+    for (FocusDlss::Retired& r : fd.retired.due(simqvfr::focus_ngx::game_evaluations()))
+        if (r.feature) simqvfr::focus_ngx::release(r.feature);  // (its texture goes with `r`)
+    float own[2], predicted[2];
+    {
+        std::lock_guard<std::mutex> lock(fd.jitterLock);
+        if (eye == 0) fd.history.add(e.jitter[0], e.jitter[1]);
+        std::memcpy(own, fd.own, sizeof(own));
+        std::memcpy(predicted, fd.predicted, sizeof(predicted));
+    }
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    if (ci.seen && (ci.width != ci.outWidth || ci.height != ci.outHeight)) {
+        dlss_once(0,
+                  "ace multiview: dlss: ACE upscales (render below output): the focus views' DLSS runs only with "
+                  "DLAA; the focus views pass its upscaler as drawn");
+        return;
+    }
+    if (!reaches(mv.table, &SqvfrD3D12MultiView::focus_copy)) {
+        dlss_once(4, "ace multiview: dlss: this core can't copy the focus views out (no focus_copy): no focus DLSS");
+        return;
+    }
+    SqvfrD3D12MultiViewSource src[3] = {};
+    ID3D12Resource* in[3] = {e.color, e.depth, e.motion};
+    for (int i = 0; i < 3; ++i) {
+        src[i].size = sizeof(SqvfrD3D12MultiViewSource);
+        if (!reaches(mv.table, &SqvfrD3D12MultiView::focus_source) || !mv.table->focus_source(l, in[i], &src[i])) {
+            dlss_once(1,
+                      "ace multiview: dlss: an input of ACE's DLSS has no focus views the core can find (its line "
+                      "above says which): no focus DLSS");
+            return;
+        }
+        if (!src[i].stateFrom) {  // (never assumed: a wrong state is a debug layer error or a device removal)
+            dlss_once(3,
+                      "ace multiview: dlss: a room texture's state is known neither in ACE's DLSS list nor from a "
+                      "closed list: no focus DLSS that frame (the core's line names it)");
+            return;
+        }
+    }
+    FocusDlss::Eye& me = fd.eyes[eye];
+    const unsigned w = src[0].rect[eye][2], h = src[0].rect[eye][3];
+    ComPtr<ID3D12Device> d;
+    if (!w || !h || FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
+    const D3D12_RESOURCE_STATES read =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const bool remade = me.w != w || me.h != h;
+    if (remade) me.refusedFormat = -1;  // (a new size: a refused format tried again)
+    ComPtr<ID3D12Resource>* ours[3] = {&me.colour, &me.depth, &me.motion};
+    for (int i = 0; i < 3; ++i)
+        if (!dlss_texture(d.Get(), me, *ours[i], w, h, dlss_view_format(static_cast<DXGI_FORMAT>(src[i].format)), false,
+                          read))
+            return;
+    const DXGI_FORMAT outFormat = dlss_view_format(e.output->GetDesc().Format);
+    if (remade || !me.output || me.output->GetDesc().Format != outFormat) {
+        if (!dlss_texture(d.Get(), me, me.output, w, h, outFormat, true, D3D12_RESOURCE_STATE_COPY_SOURCE)) return;
+        me.outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    if (remade || !simqvfr::focus_ngx::alive(me.feature)) {
+        if (me.feature)  // (a list may still evaluate it: released 64 evaluations on)
+            fd.retired.retire({nullptr, me.feature}, simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+        me.feature = simqvfr::focus_ngx::make(l, w, h);  // DLAA (render = output), ACE's flags and presets
+        me.w = w;
+        me.h = h;
+        me.reset = true;
+        if (!me.feature) {
+            dlss_once(2, "ace multiview: dlss: NGX refused our focus feature (focus dlss: line above): no focus DLSS");
+            return;
+        }
+    }
+    // Each focus view out of its room texture's slice 1 into ours (the core moves slice 1 from its state and back, a
+    // depth-stencil one through a stage of its own).
+    int staged = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int copied = mv.table->focus_copy(l, &src[i], eye, ours[i]->Get(), static_cast<int32_t>(read));
+        if (!copied) {
+            dlss_once(5,
+                      "ace multiview: dlss: a focus view wasn't copied out (the core's line says why): no focus "
+                      "DLSS that frame");
+            return;
+        }
+        staged |= copied == 2 ? 1 << i : 0;
+    }
+    // Our evaluation: the eye's jitter as the focus view drew it, ACE's vectors scaled into focus pixels.
+    const float density[2] = {src[0].density[0], src[0].density[1]};
+    const float eyeJ[2] = {e.jitter[0], e.jitter[1]};
+    float told[2];
+    simqvfr::mv12::focus_told_jitter(fd.jitterMode, eyeJ, own, predicted, fd.drawnX, density, told);
+    simqvfr::focus_ngx::Inputs inputs;
+    inputs.color = me.colour.Get();
+    inputs.depth = me.depth.Get();
+    inputs.motion = me.motion.Get();
+    inputs.output = me.output.Get();
+    inputs.exposure = e.exposure;
+    inputs.width = w;
+    inputs.height = h;
+    inputs.jitter[0] = told[0];
+    inputs.jitter[1] = told[1];
+    inputs.motionScale[0] = e.motionScale[0] * density[0];
+    inputs.motionScale[1] = e.motionScale[1] * density[1];
+    inputs.game = &e;
+    inputs.reset = me.reset || e.reset != 0;
+    D3D12_RESOURCE_BARRIER ob{};
+    ob.Transition = {me.output.Get(), 0, me.outputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    if (me.outputState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) l->ResourceBarrier(1, &ob);
+    const bool evaluated = simqvfr::focus_ngx::evaluate(l, me.feature, inputs);
+    ob.Transition = {me.output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, &ob);
+    me.outputState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (!evaluated) return;
+    me.reset = false;
+    const int handed = reaches(mv.table, &SqvfrD3D12MultiView::focus_hand_back)
+                           ? mv.table->focus_hand_back(l, e.output, eye, me.output.Get(),
+                                                       static_cast<int32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE))
+                           : 0;
+    if (!me.said) {
+        me.said = true;
+        auto traced = [](const SqvfrD3D12MultiViewSource& x) {
+            return x.how == 1 ? "itself" : x.how == 2 ? "by copy" : x.how == 3 ? "by pass" : "by format";
+        };
+        simqvfr::logf(
+            "ace multiview: dlss: eye %d's focus view upscaled by a feature of ours at DLAA %ux%u (inputs from room "
+            "textures traced %s, %s, %s; states %s, %s, %s; depth %s); jitter %s, told %.3f,%.3f for ACE's %.3f,%.3f "
+            "(density %.2f x %.2f); MV scale %.2f,%.2f; output %s",
+            eye, w, h, traced(src[0]), traced(src[1]), traced(src[2]),
+            src[0].stateFrom == 1 ? "in the list" : "carried", src[1].stateFrom == 1 ? "in the list" : "carried",
+            src[2].stateFrom == 1 ? "in the list" : "carried",
+            staged & 2 ? "copied whole into the core's stage first" : "copied directly",
+            fd.jitterMode ? "ours swapped in (ace_multiview_dlss_jitter=1)" : "the eye's, scaled (mode 0)", told[0],
+            told[1], e.jitter[0], e.jitter[1], density[0], density[1], inputs.motionScale[0], inputs.motionScale[1],
+            handed == 1   ? "put into ACE's output's slice 1"
+            : handed == 2 ? "waits for ACE's next pass that reads its output (or its copy into a room texture)"
+                          : "NOT handed back (the core's line says why)");
+    }
+}
+
+// [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as the core's focus_aa upscaler, FSR its fallback. The core
+// calls it where ACE copies its DLSS output into its room, under its own-calls scope and lock, with exact states only.
+// make() and evaluate() as the replay route uses them; ACE's settings only from its evaluation of that eye in the same
+// list, its exposure copied into ours where this list's barriers say its state; our features made on a list of our own
+// on ACE's queue and used only once that list has completed (checked on the CPU), never inside ACE's NGX call.
+struct StrictDlss {
+    bool on = false;
+    float drawnX = 0.5f;  // the share of ACE's x jitter it draws (ace_multiview_dlss_jitter_x_percent): the cross-check
+    std::mutex lock;                   // the callback (the core's lock held) against start()
+    ComPtr<ID3D12CommandQueue> queue;  // ACE's presenting queue (start)
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t fenceValue = 0;  // our last creation list's
+    struct Eye {
+        simqvfr::focus_ngx::Feature* feature = nullptr;  // in use
+        simqvfr::focus_ngx::Feature* pending = nullptr;  // made, its creation list not completed yet
+        uint64_t readyAt = 0;                            // ... the fence value that completes it
+        unsigned w = 0, h = 0;                           // the size of `feature` (or `pending`)
+        uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
+        bool reset = true, said = false;
+    } eyes[2];
+    std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
+    std::vector<uint64_t> oldDue;
+};
+StrictDlss sd;
+constexpr uint64_t kRetryEvaluations = 600;  // a refused creation tried again ~5 s later (or after an NGX shutdown)
+
+void strict_once(int which, const char* line) {
+    static bool said[16] = {};
+    if (which >= 0 && which < 16 && !said[which]) {
+        said[which] = true;
+        simqvfr::log_line(line);
+    }
+}
+void strict_decline(const char* why, int eye) {  // (FSR does this focus view; the first few logged)
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 12)
+        simqvfr::logf("ace multiview: focus dlss: eye %d declined (FSR this frame): %s", eye, why);
+}
+void strict_retire(simqvfr::focus_ngx::Feature* f) {
+    if (!f) return;
+    sd.old.push_back(f);
+    sd.oldDue.push_back(simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+}
+
+// Our feature for one focus view, made on our own list on ACE's queue: `busy` when our last list hasn't completed.
+simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h, uint64_t& readyAt, bool& busy) {
+    busy = false;
+    if (!sd.queue) return nullptr;
+    if (!sd.allocator &&
+        (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sd.allocator))) ||
+         FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sd.allocator.Get(), nullptr,
+                                     IID_PPV_ARGS(&sd.list))) ||
+         FAILED(sd.list->Close()) || FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&sd.fence))))) {
+        sd.allocator.Reset();
+        sd.list.Reset();
+        sd.fence.Reset();
+        return nullptr;
+    }
+    if (sd.fence->GetCompletedValue() < sd.fenceValue) return busy = true, nullptr;
+    if (FAILED(sd.allocator->Reset()) || FAILED(sd.list->Reset(sd.allocator.Get(), nullptr))) return nullptr;
+    simqvfr::focus_ngx::Feature* f = simqvfr::focus_ngx::make(sd.list.Get(), w, h);  // DLAA, ACE's flags, presets
+    const HRESULT closed = sd.list->Close();
+    if (FAILED(closed)) {  // (nothing submitted: the feature's creation never runs)
+        simqvfr::logf("ace multiview: focus dlss: our creation list didn't close (0x%08lx): no feature",
+                      static_cast<unsigned long>(closed));
+        simqvfr::focus_ngx::release(f);
+        return nullptr;
+    }
+    ID3D12CommandList* lists[] = {sd.list.Get()};
+    sd.queue->ExecuteCommandLists(1, lists);
+    sd.queue->Signal(sd.fence.Get(), ++sd.fenceValue);
+    readyAt = sd.fenceValue;
+    return f;
+}
+
+// The observer (after each of ACE's DLSS evaluations, NGX's call returned): the core's focus_aa armed for the next
+// command ACE records on that list, outside the call, whatever ACE then does with its output.
+void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::EyeEval& e, int eye) {
+    if (!sd.on || !mv.table || !l || eye < 0 || eye > 1 || !e.color || !e.depth || !e.motion ||
+        !reaches(mv.table, &SqvfrD3D12MultiView::focus_aa_after_upscaler))
+        return;
+    SqvfrFocusAaInputs in{sizeof(SqvfrFocusAaInputs)};
+    in.list = l;
+    in.eye = eye;
+    in.colour = e.color;
+    in.depth = e.depth;
+    in.motion = e.motion;
+    in.gameOutput = e.output;
+    in.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
+    in.motionScale[0] = e.motionScale[0];
+    in.motionScale[1] = e.motionScale[1];
+    // ACE's own jitter as it draws it (eye render px: drawnX of what it tells NGX in x, all of y); the core's measured
+    // one is its cross-check. Its exposure texture: the core copies it in its deferred list where its state is exact
+    // (nothing of ours recorded on ACE's list).
+    in.jitter[0] = e.jitter[0] * sd.drawnX;
+    in.jitter[1] = e.jitter[1];
+    in.exposure = e.exposure;
+    // Frame generation's eye inputs (the core copies them here, at ACE's DLSS call): its DLSS bias mask as the reactive
+    // mask (any of its flags held: dash screens, side cameras, mirror), and each input's subrect base as NGX had it.
+    in.reactive = e.bias;
+    in.reactiveBits = simqvfr::focus_ngx::kAceReactiveBits;
+    const unsigned* bases[3] = {e.depthBase, e.motionBase, e.biasBase};
+    for (int i = 0; i < 3; ++i) in.inputBase[i][0] = bases[i][0], in.inputBase[i][1] = bases[i][1];
+    in.inputSize[0] = e.renderW;  // (the subrect NGX was given: ACE's render size, below the eye's when it upscales)
+    in.inputSize[1] = e.renderH;
+    const int32_t armed = mv.table->focus_aa_after_upscaler(&in);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 2)
+        simqvfr::logf("ace multiview: focus dlss: after ACE's DLSS evaluation of eye %d: the core's focus aa %s", eye,
+                      armed ? "armed for ACE's next draw on that list" : "NOT armed (done already, or off)");
+}
+
+int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
+    // (read as far as its size: gameList, appended later, only when the core's struct holds it)
+    if (!in || in->size < offsetof(SqvfrFocusUpscale, gameList) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
+    std::lock_guard<std::mutex> hold(sd.lock);
+    auto* l = static_cast<ID3D12GraphicsCommandList*>(in->list);
+    simqvfr::focus_ngx::EyeEval e;
+    if (!simqvfr::focus_ngx::installed() || !simqvfr::focus_ngx::latest(in->eye, e))
+        return strict_decline("no DLSS evaluation of ACE's seen yet", in->eye), 0;
+    // Never inside ACE's NGX call (the stage-3 suspect): this trigger is ACE's output copy, expected after it returns.
+    static std::atomic<int> placeLogged{0};
+    const bool inside = simqvfr::focus_ngx::inside_evaluation();
+    if (placeLogged.fetch_add(1) < 2)
+        simqvfr::logf(
+            "ace multiview: focus dlss: the core's trigger (ACE's output copy into its room) on thread %lu: %s",
+            GetCurrentThreadId(),
+            inside ? "INSIDE ACE's NGX evaluation (declined)"
+                   : "after ACE's NGX evaluation returned (Streamline's own wrapper not visible to us)");
+    if (inside) return strict_decline("inside ACE's NGX evaluation", in->eye), 0;
+    // ACE's settings only from its evaluation of this eye in this same list and NGX lifetime (this frame's)
+    // (the game's list the trigger was seen on: the core may record this on a list of its own before that one)
+    const void* gameList = in->size >= offsetof(SqvfrFocusUpscale, gameList) + sizeof(in->gameList) && in->gameList
+                               ? in->gameList
+                               : in->list;
+    if (e.list != gameList || e.lifetime != simqvfr::focus_ngx::lifetime())
+        return strict_decline("ACE's evaluation of this eye isn't in this list (or before an NGX shutdown)", in->eye),
+               0;
+    if (std::fabs(e.motionScale[0] - 1.0f) > 1e-4f || std::fabs(e.motionScale[1] - 1.0f) > 1e-4f)
+        return strict_decline("ACE's motion vector scale isn't 1,1 (the core's vectors assume ACE's are render px)",
+                              in->eye),
+               0;
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    if (ci.seen && (ci.width != ci.outWidth || ci.height != ci.outHeight))
+        return strict_decline("ACE upscales (render below output): DLAA only", in->eye), 0;
+    {  // replaced features released once ACE's lists that may still evaluate them have run
+        const uint64_t done = simqvfr::focus_ngx::game_evaluations();
+        for (size_t i = 0; i < sd.old.size();)
+            if (sd.oldDue[i] <= done || !simqvfr::focus_ngx::alive(sd.old[i])) {
+                simqvfr::focus_ngx::release(sd.old[i]);
+                sd.old.erase(sd.old.begin() + static_cast<std::ptrdiff_t>(i));
+                sd.oldDue.erase(sd.oldDue.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+    }
+    StrictDlss::Eye& me = sd.eyes[in->eye];
+    const uint64_t life = simqvfr::focus_ngx::lifetime(), now = simqvfr::focus_ngx::game_evaluations();
+    // A made feature in use only once its creation list has completed (so it ran before ACE's list, which ACE
+    // submits after this call returns).
+    if (me.pending && simqvfr::focus_ngx::alive(me.pending) && sd.fence &&
+        sd.fence->GetCompletedValue() >= me.readyAt) {
+        strict_retire(me.feature);
+        me.feature = me.pending;
+        me.pending = nullptr;
+        me.reset = true;
+    }
+    const bool sized = me.w == in->width && me.h == in->height;
+    if (!sized || (!simqvfr::focus_ngx::alive(me.feature) && !simqvfr::focus_ngx::alive(me.pending))) {
+        if (now < me.retryAfter && me.retryLife == life)
+            return strict_decline("our feature was refused: tried again later (or after an NGX shutdown)", in->eye), 0;
+        ComPtr<ID3D12Device> d;
+        if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return 0;
+        uint64_t readyAt = 0;
+        bool busy = false;
+        simqvfr::focus_ngx::Feature* made = strict_make(d.Get(), in->width, in->height, readyAt, busy);
+        if (!made) {
+            if (!busy) {
+                me.retryAfter = now + kRetryEvaluations;
+                me.retryLife = life;
+            }
+            return strict_decline(busy ? "our creation list is still running"
+                                       : "NGX refused our feature (the focus "
+                                         "dlss line above says why)",
+                                  in->eye),
+                   0;
+        }
+        strict_retire(me.pending);
+        if (!sized) {  // (the old size's feature can't serve this one)
+            strict_retire(me.feature);
+            me.feature = nullptr;
+        }
+        me.pending = made;
+        me.readyAt = readyAt;
+        me.w = in->width;
+        me.h = in->height;
+    }
+    if (!simqvfr::focus_ngx::alive(me.feature))
+        return strict_decline("our feature's creation hasn't completed yet", in->eye), 0;
+    const char* why = "";
+    ID3D12Resource* exposure = nullptr;
+    if (e.exposure) {
+        // (the core's copy of ACE's exposure, made in its deferred list from the state the queue's book holds; none:
+        // its state wasn't exact there, and a guessed exposure would not match ACE's)
+        const bool has = in->size >= offsetof(SqvfrFocusUpscale, exposureWanted) + sizeof(int32_t);
+        if (!has || !in->exposure)
+            return strict_decline(has ? "the core couldn't copy ACE's exposure exactly (its exposure line says why)"
+                                      : "the core doesn't copy ACE's exposure (an older core)",
+                                  in->eye),
+                   0;
+        exposure = static_cast<ID3D12Resource*>(in->exposure);
+    }
+    (void)why;
+    {  // The core's jitter (measured from ACE's projections) against what ACE told NGX for this frame: ACE draws
+        // drawnX of its x jitter (its single-pass stereo), all of y. A disagreement is logged, never corrected here.
+        const float ours[2] = {in->density[0] > 0 ? in->jitter[0] / in->density[0] : 0.0f,
+                               in->density[1] > 0 ? in->jitter[1] / in->density[1] : 0.0f};
+        const float aces[2] = {e.jitter[0] * sd.drawnX, e.jitter[1]};
+        static std::atomic<int> disagreeLogged{0};
+        if ((std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
+            disagreeLogged.fetch_add(1) < 12)
+            simqvfr::logf(
+                "ace multiview: focus dlss: eye %d jitter disagrees: the core's %.4f,%.4f eye px against "
+                "ACE's NGX %.4f,%.4f (x %.0f%% drawn): %.4f,%.4f",
+                in->eye, ours[0], ours[1], e.jitter[0], e.jitter[1], sd.drawnX * 100, aces[0], aces[1]);
+    }
+    simqvfr::focus_ngx::Inputs inputs;
+    inputs.color = static_cast<ID3D12Resource*>(in->colour);
+    inputs.depth = static_cast<ID3D12Resource*>(in->depth);
+    inputs.motion = static_cast<ID3D12Resource*>(in->motion);
+    inputs.output = static_cast<ID3D12Resource*>(in->output);
+    inputs.exposure = exposure;  // (ours, ACE's copied; null as ACE's when it gives none)
+    inputs.width = in->width;
+    inputs.height = in->height;
+    inputs.jitter[0] = in->jitter[0];  // the core's, measured from ACE's projections (focus pixels)
+    inputs.jitter[1] = in->jitter[1];
+    inputs.motionScale[0] = inputs.motionScale[1] = 1.0f;  // (the core's vectors are focus pixels)
+    inputs.game = &e;  // pre-exposure, exposure scale, sharpness, frame time: this frame's evaluation's
+    inputs.reset = me.reset || in->reset != 0 || e.reset != 0;
+    if (!simqvfr::focus_ngx::evaluate(l, me.feature, inputs))
+        return strict_decline("our evaluation refused (the focus dlss line above says why)", in->eye), 0;
+    me.reset = false;
+    if (!me.said) {
+        me.said = true;
+        simqvfr::logf(
+            "ace multiview: focus dlss: eye %d's focus view by our DLAA feature %ux%u in the core's focus aa (exact "
+            "states, the core's scope and lock, our feature's creation completed); jitter told %.3f,%.3f (the core's, "
+            "from ACE's projections; ACE told NGX %.3f,%.3f, x density %.3f,%.3f); ACE's exposure %s copied, "
+            "pre-exposure %s%.3g",
+            in->eye, in->width, in->height, in->jitter[0], in->jitter[1], e.jitter[0], e.jitter[1],
+            e.jitter[0] * in->density[0], e.jitter[1] * in->density[1], e.exposure ? e.exposureName.c_str() : "none",
+            e.hasPreExposure ? "" : "(unset) ", e.preExposure);
+    }
+    return 1;
+}
+
+// Each frame (mode 1): our jitter for the frames recorded from now on and ACE's predicted one, as a focus shift.
+void dlss_frame_shift(float (&shift)[2][2]) {
+    std::memset(shift, 0, sizeof(shift));
+    if (!fd.on || fd.jitterMode != 1) return;
+    float own[2], predicted[2];
+    bool known;
+    {
+        std::lock_guard<std::mutex> lock(fd.jitterLock);
+        simqvfr::mv12::own_jitter(++fd.frame, fd.own);
+        fd.predictedKnown = fd.history.predict(fd.predicted);
+        if (!fd.predictedKnown) fd.predicted[0] = fd.predicted[1] = 0;
+        std::memcpy(own, fd.own, sizeof(own));
+        std::memcpy(predicted, fd.predicted, sizeof(predicted));
+        known = fd.predictedKnown;
+    }
+    const float density[2] = {static_cast<float>(mv.scale),
+                              static_cast<float>(mv.scaleY > 0 ? mv.scaleY : mv.scale)};  // (focus px per eye px)
+    float one[2];
+    simqvfr::mv12::focus_shift(own, predicted, fd.drawnX, density, fd.sign, one);
+    shift[0][0] = shift[1][0] = one[0];
+    shift[0][1] = shift[1][1] = one[1];
+    static bool said = false;
+    if (!said && known) {
+        said = true;
+        simqvfr::log_line(
+            "ace multiview: dlss: ACE's jitter sequence found periodic: its next jitter predicted, our "
+            "own swapped in for the focus views");
+    }
+}
+
+// The multi-view path needs ACE's DLSS at DLAA (dlaa_notice.h): checked a few times a second from frame_end, the notice
+// shown when ACE's DLSS renders below its output, again each minute while it does, and a short "back" one at DLAA.
+std::string utf8_of(const wchar_t* text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    std::string out(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+void dlaa_notice_check() {
+    static DlaaNoticeState state;
+    static ULONGLONG checkedAt = 0, evalsAt = 0;
+    static uint64_t evals = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - checkedAt < 250) return;
+    checkedAt = now;
+    const uint64_t n = simqvfr::focus_ngx::game_evaluations();
+    if (n != evals) evals = n, evalsAt = now;
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    const bool evaluating = evalsAt && now - evalsAt < 2000;
+    const bool below = dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, evaluating);
+    switch (dlaa_notice_step(state, below, now)) {
+        case DlaaNoticeEvent::kFire:
+            simqvfr::logf(
+                "ace multiview: dlaa notice: ACE's DLSS renders its eyes at %ux%u below its output %ux%u (mode %d): "
+                "its render-size targets get no focus views on this path, so the focus view and frame generation stop; "
+                "the headset notice asks for DLAA or the classic replay (shown %llu time(s) this session)",
+                ci.width, ci.height, ci.outWidth, ci.outHeight, ci.quality,
+                static_cast<unsigned long long>(state.fired));
+            [[fallthrough]];
+        case DlaaNoticeEvent::kRepeat:
+            simqvfr::games::game_notice(utf8_of(kNoticeDlaaTitle).c_str(),
+                                        (utf8_of(kNoticeDlaaLine1) + "\n" + utf8_of(kNoticeDlaaLine2)).c_str(), 12000);
+            break;
+        case DlaaNoticeEvent::kClear:
+            simqvfr::logf("ace multiview: dlaa notice: cleared: ACE's DLSS %s (feature %ux%u, output %ux%u)",
+                          ci.seen && evaluating ? "at DLAA again" : "no longer evaluating", ci.width, ci.height,
+                          ci.outWidth, ci.outHeight);
+            simqvfr::games::game_notice(utf8_of(kNoticeDlaaBackTitle).c_str(), utf8_of(kNoticeDlaaBackLine).c_str(),
+                                        3000);
+            break;
+        default:
+            break;
+    }
+}
 
 // The replay's own switches, as the layer's config read them before they moved here (layer/config.cpp).
 simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
@@ -101,10 +741,232 @@ public:
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
             simqvfr::ace_fingerprints_start(ini);
+        // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
+        // read ACE's root signatures as ACE made them, before our parameter is appended. On unless 0 (0: the replay, the
+        // launcher's Render path card on the Game tab). With Sim-QVFR's frame generation on, the core supplies its
+        // inputs on the multi-view path (framegen_view); a core without that entry (an older one) leaves the default to
+        // the replay, whose NGX hooks copy ACE's DLSS vectors.
+        const bool fgWanted = s.mode == 3 && simqvfr::framegen_wanted(ini);
+        const SqvfrD3D12MultiView* offered = multiview_table();
+        const bool coreFramegen = reaches(offered, &SqvfrD3D12MultiView::framegen_view) &&
+                                  reaches(offered, &SqvfrD3D12MultiView::framegen_caps);
+        // What the core's inputs need (the core checks them again at its start): stage post, its focus aa (the
+        // player's focus_aa, on by default on this path) and our observer after ACE's DLSS (focus_aa_dlss, through
+        // set_focus_upscaler). Any missing: the multi-view path can't hand frame generation vectors, so the default is
+        // the replay, whose NGX hooks copy ACE's DLSS vectors.
+        const char* providerWhy = !offered        ? "this core has no multi-view service"
+                                  : !coreFramegen ? "this core has no framegen_view (an older core)"
+                                  : !reaches(offered, &SqvfrD3D12MultiView::set_focus_upscaler)
+                                      ? "this core has no set_focus_upscaler"
+                                  : read_uint(ini, L"ace_multiview_post", 1) == 0 ? "ace_multiview_post=0"
+                                  : read_uint(ini, L"focus_aa", 1) == 0           ? "focus_aa=0"
+                                  : read_uint(ini, L"focus_aa_dlss", 1) == 0      ? "focus_aa_dlss=0"
+                                                                                  : nullptr;
+        const bool replayForFramegen = fgWanted && providerWhy;
+        const bool multiview = read_uint(ini, L"ace_multiview", replayForFramegen ? 0 : 1) != 0;
+        if (replayForFramegen && !key_set(ini, L"ace_multiview"))
+            simqvfr::logf(
+                "ace multiview: not on by default here: Sim-QVFR's frame generation is on and the multi-view path "
+                "can't supply its inputs (%s); the replay runs, its NGX hooks copy ACE's DLSS vectors (ace_multiview=1 "
+                "asks for the multi-view path all the same, without frame generation's vectors)",
+                providerWhy);
+        else if (replayForFramegen && multiview)
+            simqvfr::logf(
+                "ace multiview: ace_multiview=1 set with Sim-QVFR's frame generation on, but the multi-view path can't "
+                "supply its inputs (%s): frame generation gets NO vectors this launch (ace_multiview=0, or the "
+                "default, runs the replay with them)",
+                providerWhy);
+        else if (fgWanted && multiview)
+            simqvfr::log_line(
+                "ace multiview: Sim-QVFR's frame generation is on: the multi-view path runs and asks the core for its "
+                "inputs (the \"ace framegen: multi-view:\" lines below say whether it supplies them)");
+        // The multi-view path's own defaults (focus aa with our DLSS) apply only where it can start; a key the player
+        // set is taken as set. A default that the path then doesn't use is dropped below, so the replay runs as before.
+        const bool mvWanted = multiview && s.mode == 3 && s.compose && !simqvfr::ace_fingerprints_closed() &&
+                              multiview_table() != nullptr;
+        const bool aaSet = key_set(ini, L"focus_aa");
+        // [experiment] focus_aa=1: no NGX hook of ours anywhere in ACE for the process (the multi-view path, the
+        // replay's DLSS and frame generation's alike): the core's FSR anti-aliases the focus views instead.
+        bool focusAa = read_uint(ini, L"focus_aa", mvWanted ? 1 : 0) != 0;
+        // [experiment] focus_aa_dlss=1 (with focus_aa=1): our DLSS as focus_aa's upscaler (StrictDlss), NGX's exports
+        // detoured as the replay route has them (ACE's exposure read from its evaluations); FSR its fallback.
+        bool focusDlss = focusAa && read_uint(ini, L"focus_aa_dlss", mvWanted ? 1 : 0) != 0;
+        simqvfr::logf(
+            "ace multiview: defaults: focus_aa=%d (%s), focus_aa_dlss=%d, ace_multiview=%d (%s)", focusAa ? 1 : 0,
+            aaSet      ? "set by the player"
+            : mvWanted ? "on with the multi-view path"
+                       : "off: the replay runs",
+            focusDlss ? 1 : 0, multiview ? 1 : 0, key_set(ini, L"ace_multiview") ? "set by the player" : "the default");
+        if (focusAa && !focusDlss && (aaSet || !mvWanted)) simqvfr::focus_ngx::forbid();
+        if (multiview && (s.mode != 3 || !s.compose)) {
+            simqvfr::logf(
+                "ace multiview: ace_multiview=1 ignored: it needs the API path composing (mode %d, compose %d)", s.mode,
+                s.compose ? 1 : 0);
+        } else if (multiview && simqvfr::ace_fingerprints_closed()) {
+            // (ace.md: an ACE build the fingerprints don't know runs as without Sim-QVFR, never with our hooks on it)
+            simqvfr::log_line(
+                "ace multiview: ace_multiview=1 not started: ACE's fingerprints are closed (pass-through)");
+        } else if (multiview) {
+            const SqvfrD3D12MultiView* t = multiview_table();
+            // A/B switches for a test run: ace_multiview_second_draw=0 (no focus pass), ace_multiview_bind=0 (the room
+            // never bound); ace_multiview_census=1: each second, the stereo passes' draws without a twin by pipeline.
+            SqvfrD3D12MultiViewStart start{
+                sizeof(SqvfrD3D12MultiViewStart), 0, 0, read_uint(ini, L"ace_multiview_debug", 0) != 0,
+                read_uint(ini, L"ace_multiview_second_draw", 1) == 0, read_uint(ini, L"ace_multiview_bind", 1) == 0,
+                read_uint(ini, L"ace_multiview_census", 0) != 0, read_uint(ini, L"ace_multiview_rooms", 1) == 0,
+                read_uint(ini, L"ace_multiview_root", 1) == 0,
+                // A/B of the launch: twins from ACE's first frame on, one thread (as run 4)
+                read_uint(ini, L"ace_multiview_twins_after_first_frame", 0) != 0,
+                read_uint(ini, L"ace_multiview_twin_threads", 0)};
+            // F1b's stages (each on by default; 0 for an A/B run): ace_multiview_post (ACE's post and compute passes
+            // made again on slice 1; the focus image then its final output), ace_multiview_per_eye, ace_multiview_dlss.
+            start.stages = (read_uint(ini, L"ace_multiview_post", 1) ? SQVFR_MV12_STAGE_POST : 0u) |
+                           (read_uint(ini, L"ace_multiview_per_eye", 1) ? SQVFR_MV12_STAGE_PER_EYE : 0u) |
+                           (read_uint(ini, L"ace_multiview_dlss", 1) ? SQVFR_MV12_STAGE_DLSS : 0u);
+            // The focus views' temporal AA by the core ([experiment] focus_aa=1): where ACE copies its DLSS output for
+            // an eye back into its room, from the inputs it copied out (HDR, depth 1 near: ACE's DLSS flags), the jitter
+            // read from its stereo shaders' two projections. No NGX hook of ours then (ACE's own NGX runs untouched).
+            // ACE's DLSS inputs (its NGX calls as logged before: create flags 0xb, MV scale 1,1): HDR colour, depth 1 near,
+            // vectors in render pixels.
+            if (focusAa) {
+                start.focusAa = SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED;
+                start.focusAaMotionScale[0] = start.focusAaMotionScale[1] = 1.0f;
+            }
+            if (focusDlss && reaches(t, &SqvfrD3D12MultiView::set_focus_upscaler))
+                start.focusAa |= SQVFR_FOCUS_AA_MOD_UPSCALER;
+            // Focus screen masks ([experiment] focus_screen_masks, on unless 0): ACE's deferred shadows drawn for
+            // the focus views and its materials' shadow reads pointed there (the core finds both by structure).
+            start.screenMasks = read_uint(ini, L"focus_screen_masks", 1) != 0 ? 1 : 0;
+            // Lower periphery texture detail: the twins carry the per-view mip bias; the player's switch and levels
+            // are the core's, live (0 until on: ACE's own detail).
+            start.peripheryMip = 1;
+            // ACE's flags pass draws a half-resolution stereo pair into its full-width flags target, which its
+            // transparency composite reads at the pixel (the car's mask for the spray): widened by the core.
+            start.widenQuarterStereo = 1;
+            // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, which needs
+            // focus_aa_dlss: the focus views' from focus_aa).
+            start.framegen = fgWanted && !providerWhy && focusDlss ? 1 : 0;
+            if (fgWanted && !start.framegen)
+                simqvfr::logf(
+                    "ace framegen: multi-view: the core's frame generation inputs NOT asked: %s; frame generation gets "
+                    "NO vectors on this path",
+                    providerWhy ? providerWhy : "focus_aa_dlss off (our observer after ACE's DLSS)");
+            if (start.screenMasks)
+                simqvfr::log_line(
+                    "ace multiview: focus screen masks: asked (focus_screen_masks=1): the core's screen masks line "
+                    "says whether they run");
+            if (!t) {
+                simqvfr::log_line(
+                    "ace multiview: ace_multiview=1 but this core has no D3D12 multi-view service: the replay runs");
+            } else if (!t->early(&start)) {
+                simqvfr::log_line(
+                    "ace multiview: the core's multi-view service didn't start (its line above says why): the replay "
+                    "runs");
+            } else {
+                mv.table = t;
+                mv.framegen = start.framegen != 0;
+                mv.debug = start.debugImage != 0;
+                mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
+                if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
+                    t->set_focus_upscaler(&strict_upscale, nullptr)) {
+                    sd.on = true;
+                    sd.drawnX =
+                        std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                    simqvfr::focus_ngx::set_after_evaluation(&strict_after_eval);
+                    simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS (as the replay)
+                    simqvfr::log_line(
+                        "ace multiview: focus dlss: on (focus_aa_dlss=1): our DLSS (DLAA, ACE's flags, presets and "
+                        "exposure) on each focus view inside the core's focus aa, exact states only; FSR the fallback");
+                } else if (focusDlss) {
+                    simqvfr::log_line(
+                        "ace multiview: focus dlss: off: this core has no set_focus_upscaler (FSR only); no NGX hook "
+                        "of ours");
+                    simqvfr::focus_ngx::forbid();
+                }
+                if (mv.framegen && !sd.on) {
+                    // (the core's start already has framegen=1: with no eye copy ever made it copies no focus view
+                    // either, and its caps say no vectors)
+                    mv.framegen = false;
+                    simqvfr::log_line(
+                        "ace framegen: multi-view: frame generation's inputs off: our observer after ACE's DLSS didn't "
+                        "start (focus dlss off above); frame generation gets NO vectors on this path (the core copies "
+                        "nothing without its eye inputs)");
+                } else if (mv.framegen) {
+                    ace::set_framegen_ini(ini);
+                    simqvfr::log_line(
+                        "ace framegen: multi-view: the core supplies frame generation's inputs (ACE's DLSS vectors, "
+                        "depth and bias mask copied at its call; the focus views' from focus_aa)");
+                }
+                if (focusAa) {
+                    simqvfr::logf(
+                        "ace multiview: focus aa: on (focus_aa=1): the core anti-aliases each focus view (FSR) where "
+                        "its trigger sites are seen (the per-second line names them); %s%s",
+                        sd.on ? "our DLSS as its upscaler (focus_aa_dlss=1, NGX's exports detoured as the replay has "
+                                "them; stage 3 off)"
+                              : "our NGX stage off (no NGX hook of ours)",
+                        reaches(t, &SqvfrD3D12MultiView::focus_aa) ? "" : "; this core has no focus_aa: nothing done");
+                } else if ((start.stages & SQVFR_MV12_STAGE_DLSS) && mv.post &&
+                           reaches(t, &SqvfrD3D12MultiView::focus_hand_back)) {
+                    fd.on = true;
+                    fd.jitterMode = read_uint(ini, L"ace_multiview_dlss_jitter", 0) ? 1 : 0;
+                    fd.drawnX =
+                        std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                    fd.sign[0] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_x", 0) ? 1.0f : -1.0f;
+                    fd.sign[1] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_y", 0) ? 1.0f : -1.0f;
+                    simqvfr::focus_ngx::set_after_evaluation(&multiview_after_dlss);
+                    simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS
+                    simqvfr::logf(
+                        "ace multiview: dlss: on (ace_multiview_dlss=1): each focus view upscaled by our own "
+                        "feature after ACE's eye's (DLAA only); jitter mode %d (%s), x drawn %.0f%%, signs "
+                        "%+.0f %+.0f",
+                        fd.jitterMode, fd.jitterMode ? "our sequence swapped in" : "the eye's scaled by the density",
+                        fd.drawnX * 100, fd.sign[0], fd.sign[1]);
+                } else if (start.stages & SQVFR_MV12_STAGE_DLSS) {
+                    simqvfr::log_line(
+                        "ace multiview: dlss: ace_multiview_dlss=1 needs ace_multiview_post=1 and a core "
+                        "with focus_hand_back: off");
+                }
+                mv.box = s.boxFraction;
+                mv.boxY = s.boxFractionY;
+                mv.scale = s.pixelScale;
+                mv.scaleY = s.pixelScaleY;
+                simqvfr::logf(
+                    "ace multiview: on (ace_multiview=1): ACE's own stereo draws draw the focus views, no replay; "
+                    "composed: %s; stages: post %d, per-eye %d, DLSS %d; box %.0f%%, %.2f focus pixels per eye pixel",
+                    mv.debug  ? "ACE's scene colour, tonemapped by us (ace_multiview_debug=1)"
+                    : mv.post ? "ACE's final pass made again on the focus views (its inputs: the core's post chain "
+                                "line says which)"
+                              : "nothing (the focus views are drawn but not composed)",
+                    (start.stages & SQVFR_MV12_STAGE_POST) ? 1 : 0, (start.stages & SQVFR_MV12_STAGE_PER_EYE) ? 1 : 0,
+                    (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
+            }
+        }
+        if (focusAa && !mv.table && !aaSet) {  // (a default of the multi-view path, which didn't start: dropped)
+            focusAa = focusDlss = false;
+            simqvfr::log_line(
+                "ace multiview: focus aa: its default (on with the multi-view path) dropped: the path didn't start, "
+                "the replay runs as before (its DLSS and frame generation as they were)");
+        }
+        if (focusAa && mv.table && !focusDlss && !aaSet)  // (the default's FSR only: no NGX hook of ours)
+            simqvfr::focus_ngx::forbid();
+        if (focusAa && !mv.table &&
+            focusDlss)  // (focus_aa=1 without the service: no NGX hook of ours, as without dlss)
+            simqvfr::focus_ngx::forbid();
+        if (focusAa && !mv.table)
+            simqvfr::log_line(
+                "ace multiview: focus aa: off: it needs ACE's multi-view path running (ace_multiview=1, the API path "
+                "composing, a core with the multi-view service: the lines above say which is missing); no NGX hook of "
+                "ours either (focus_aa=1)");
+        else if (focusAa && !reaches(mv.table, &SqvfrD3D12MultiView::focus_aa))
+            simqvfr::log_line("ace multiview: focus aa: off: this core has no focus_aa (no NGX hook of ours either)");
         simqvfr::ace_fingerprints_early_hooks();
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
         if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
+        if (s.mode == 3)  // [experiment] shader_dump: the core's dump of each pipeline's VS/PS (before ACE makes them)
+            simqvfr::shader_dump_start(ini, "ACE's mod (the replay's pipelines)");
+        if (mv.table)  // (the replay's early hooks, DLSS and frame generation below are the replay's: not installed)
+            return;
         if (s.mode == 3 && read_uint(ini, L"replay_shader_capture", 0) != 0)
             simqvfr::replay_shader_capture_enable();  // (before the game makes its pipelines)
         if (s.mode == 3)
@@ -155,6 +1017,12 @@ public:
         // Frame generation (the core's): ACE's own DLSS vectors and depth copied after each of its evaluations
         // (focus_ngx set_framegen_copies), with or without the focus views' DLSS; NGX's exports detoured for it.
         if (s.mode == 3 && simqvfr::framegen_wanted(ini)) {
+            if (focusAa) {
+                simqvfr::log_line(
+                    "ace framegen: off: frame generation copies ACE's DLSS vectors through NGX hooks of ours, and "
+                    "focus_aa=1 allows none");
+                return;
+            }
             ace::set_framegen_ini(ini);
             simqvfr::focus_ngx::set_framegen_copies(true);
             simqvfr::log_line("ace framegen: frame generation asked for: ACE's DLSS vectors and depth copied after each of "
@@ -163,16 +1031,112 @@ public:
         }
     }
     bool start(const FocusImagesStart& s) override {
+        if (mv.table) {
+            if (sd.on) {  // a new session: our creation list done, our features released, all made again
+                std::lock_guard<std::mutex> hold(sd.lock);
+                if (sd.fence && sd.fence->GetCompletedValue() < sd.fenceValue) {
+                    if (HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+                        if (SUCCEEDED(sd.fence->SetEventOnCompletion(sd.fenceValue, done)))
+                            WaitForSingleObject(done, 2000);
+                        CloseHandle(done);
+                    }
+                }
+                // (released while NGX still holds them; one from before an NGX shutdown is dropped: NGX freed it)
+                for (StrictDlss::Eye& e : sd.eyes) {
+                    simqvfr::focus_ngx::release(e.feature);
+                    simqvfr::focus_ngx::release(e.pending);
+                    e = StrictDlss::Eye{};
+                }
+                for (simqvfr::focus_ngx::Feature* f : sd.old) simqvfr::focus_ngx::release(f);
+                sd.old.clear();
+                sd.oldDue.clear();
+                sd.queue = s.queue;
+                sd.allocator.Reset();
+                sd.list.Reset();
+                sd.fence.Reset();
+                sd.fenceValue = 0;
+            }
+            const bool on = reaches(mv.table, &SqvfrD3D12MultiView::session) && mv.table->session(s.device, s.queue);
+            simqvfr::logf("ace multiview: session %s", on ? "started" : "refused (the service's line above says why)");
+            return on;
+        }
         return simqvfr::replay_probe_start(s.device, s.mode, s.queue, read_switches(s));
     }
-    void frame_end() override { simqvfr::replay_probe_frame_end(); }
-    void set_gaze(const float (&ndc)[2][2]) override { simqvfr::replay_probe_set_gaze(ndc); }
-    void set_size(double k, double kY, double renderScale) override { simqvfr::replay_probe_set_size(k, kY, renderScale); }
-    void set_box(double box, double boxY) override { simqvfr::replay_probe_set_box(box, boxY); }
-    void set_eye_scale(double scale) override { simqvfr::replay_probe_set_eye_scale(scale); }
-    void set_stock(bool on) override { simqvfr::replay_probe_set_stock(on); }
-    void set_eye_texture_match(double share, double mips) override { simqvfr::replay_probe_set_eye_texture_match(share, mips); }
+    void frame_end() override {
+        if (!mv.table) return simqvfr::replay_probe_frame_end();
+        dlaa_notice_check();
+        // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
+        SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY, 1};
+        std::memcpy(f.centre, mv.centre, sizeof(f.centre));
+        dlss_frame_shift(f.focusShift);  // (stage 3, jitter mode 1: our jitter in place of ACE's in the focus pass)
+        mv.table->frame(&f);
+    }
+    void set_gaze(const float (&ndc)[2][2]) override {
+        if (mv.table) return static_cast<void>(std::memcpy(mv.centre, ndc, sizeof(mv.centre)));
+        simqvfr::replay_probe_set_gaze(ndc);
+    }
+    void set_size(double k, double kY, double renderScale) override {
+        if (mv.table) {  // k: the focus views' output share of the eye (box x density); 0 unchanged
+            if (k > 0 && mv.box > 0) mv.scale = k / mv.box;
+            if (kY > 0) mv.scaleY = kY / (mv.boxY > 0 ? mv.boxY : mv.box);
+            return;
+        }
+        simqvfr::replay_probe_set_size(k, kY, renderScale);
+    }
+    void set_box(double box, double boxY) override {
+        if (mv.table) {
+            mv.box = box;
+            mv.boxY = boxY;
+            return;
+        }
+        simqvfr::replay_probe_set_box(box, boxY);
+    }
+    void set_eye_scale(double scale) override {
+        if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);
+        static bool said = false;
+        if (!said && scale != 1.0) {
+            said = true;
+            simqvfr::logf(
+                "ace multiview: the live periphery (%.0f%%) ignored: the eyes stay at their launch size in this mode",
+                scale * 100);
+        }
+    }
+    void set_stock(bool on) override {
+        if (!mv.table) return simqvfr::replay_probe_set_stock(on);
+        static bool said = false;
+        if (!said && on) {
+            said = true;
+            simqvfr::log_line("ace multiview: the showcase's Stock ignored in this mode (the focus views stay drawn)");
+        }
+    }
+    void set_eye_texture_match(double share, double mips) override {
+        if (!mv.table) simqvfr::replay_probe_set_eye_texture_match(share, mips);
+    }
     bool focus_image(FocusImage& out) override {
+        if (mv.table) {
+            void* image = nullptr;
+            int32_t state = 0;
+            if ((!mv.debug && !mv.post) || !reaches(mv.table, &SqvfrD3D12MultiView::debug_image) ||
+                !mv.table->debug_image(&image, &state))
+                return false;
+            out.image = static_cast<ID3D12Resource*>(image);
+            out.state = state;
+            // The box and centres this image was drawn with (not the latest frame's): from a core that offers them.
+            SqvfrD3D12MultiViewFrame drawn{sizeof(SqvfrD3D12MultiViewFrame)};
+            if (reaches(mv.table, &SqvfrD3D12MultiView::debug_frame) && mv.table->debug_frame(&drawn) &&
+                drawn.centreOffAxis) {
+                out.box = drawn.box;
+                out.boxY = drawn.boxY;
+                std::memcpy(out.offset, drawn.centre, sizeof(out.offset));
+            } else {
+                out.box = mv.box;
+                out.boxY = mv.boxY;
+                std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
+            }
+            // A new image only when ACE's passes copied new focus views (the compositor never shows a stale one).
+            if (reaches(mv.table, &SqvfrD3D12MultiView::debug_serial)) out.serial = mv.table->debug_serial();
+            return true;
+        }
         ID3D12Resource* image = nullptr;
         D3D12_RESOURCE_STATES state{};
         double box = 0, boxY = 0;
@@ -186,11 +1150,17 @@ public:
         std::memcpy(out.offset, offset, sizeof(offset));
         return true;
     }
-    bool eye_region(float& fx, float& fy) override { return simqvfr::replay_probe_eye_region(fx, fy); }
-    void eye_allow(bool composed) override { simqvfr::replay_probe_eye_allow(composed); }
-    void gpu_scope(bool compositor) override { simqvfr::replay_probe_gpu_scope(compositor); }
-    bool census(unsigned frames) override { return simqvfr::replay_probe_census(frames); }
-    void set_live_diag(unsigned bits) override { simqvfr::replay_probe_set_live_diag(bits); }
+    bool eye_region(float& fx, float& fy) override { return !mv.table && simqvfr::replay_probe_eye_region(fx, fy); }
+    void eye_allow(bool composed) override {
+        if (!mv.table) simqvfr::replay_probe_eye_allow(composed);
+    }
+    void gpu_scope(bool compositor) override {
+        if (!mv.table) simqvfr::replay_probe_gpu_scope(compositor);
+    }
+    bool census(unsigned frames) override { return !mv.table && simqvfr::replay_probe_census(frames); }
+    void set_live_diag(unsigned bits) override {
+        if (!mv.table) simqvfr::replay_probe_set_live_diag(bits);
+    }
     void set_dlss_presets(int eye, int focus) override { simqvfr::focus_ngx::set_presets(eye, focus); }
     bool dlss_state(simqvfr::FocusDlssState& out) override {
         const simqvfr::focus_ngx::State d = simqvfr::focus_ngx::state();

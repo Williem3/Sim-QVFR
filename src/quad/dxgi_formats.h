@@ -18,4 +18,15 @@ inline bool is_typeless_colour(DXGI_FORMAT f) {
     }
 }
 
+// The format a compositor reads an image in: a typeless one in its view format, a typed one as it is.
+inline DXGI_FORMAT compose_read_format(DXGI_FORMAT resource, DXGI_FORMAT view) {
+    return is_typeless_colour(resource) ? view : resource;
+}
+
+// Whether reading in `f` decodes sRGB.
+inline bool is_srgb_colour(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
 }  // namespace simqvfr

@@ -1,0 +1,98 @@
+// Frame generation's inputs from the D3D12 multi-view service (SqvfrD3D12MultiView::framegen_view): the pure rules,
+// tested offline (tests/d3d12_multiview_framegen_test.cpp). No D3D12 objects here.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+
+namespace simqvfr::mv12 {
+
+// An eye's input region in a texture the game hands its upscaler: x eye * eyeW when the texture holds both eyes side by
+// side (at least twice the eye's width), else 0 (a texture of its own per eye).
+inline uint32_t fg_default_base_x(int eye, uint64_t textureWidth, uint32_t eyeW) {
+    return eye == 1 && eyeW && textureWidth >= 2ull * eyeW ? eyeW : 0;
+}
+
+// The z row's register (the constant buffer's float4 index) from SV_Position's x, y and w rows' (dxil ProjectionPair
+// rows): y + 1 when the w row is y + 2 (a matrix's rows laid out in order), else -1 (not known: no depth terms).
+inline int fg_z_row(const int (&xyw)[3]) {
+    return xyw[2] == xyw[1] + 2 && xyw[1] >= 0 ? xyw[1] + 1 : -1;
+}
+
+// Depth = t0 + t1 / distance from a projection's z and w rows (clip z = z . p, clip w = w . p for p = (x, y, z, 1)): the
+// z row as a w + b (0, 0, 0, 1), then depth = a + b / (w . p), and w . p the distance times the length of w's first
+// three terms. A reversed infinite projection (z = (0, 0, 0, near), w = (0, 0, -1, 0)) gives 0, near; a plain one
+// t0 = -P[2][2], t1 = P[3][2]. False: z isn't a multiple of w plus a constant (residual over 1e-4 of the row's scale),
+// or w has no length.
+inline bool fg_depth_terms(const float (&z)[4], const float (&w)[4], double& t0, double& t1,
+                           double* residual = nullptr) {
+    t0 = t1 = 0;
+    int k = 0;
+    for (int i = 1; i < 3; ++i)
+        if (std::fabs(w[i]) > std::fabs(w[k])) k = i;
+    const double wk = w[k];
+    const double length = std::sqrt(double(w[0]) * w[0] + double(w[1]) * w[1] + double(w[2]) * w[2]);
+    if (!(std::fabs(wk) > 1e-9) || !(length > 1e-9)) return false;
+    const double a = z[k] / wk;
+    const double b = z[3] - a * w[3];
+    double scale = 1e-9, worst = 0;
+    for (int i = 0; i < 4; ++i) scale = std::fmax(scale, std::fabs(double(z[i])));
+    for (int i = 0; i < 3; ++i) worst = std::fmax(worst, std::fabs(z[i] - a * w[i]));
+    if (residual) *residual = worst / scale;
+    if (worst / scale > 1e-4 || !std::isfinite(a) || !std::isfinite(b)) return false;
+    t0 = a;
+    t1 = b / length;
+    return true;
+}
+
+// The content's shift in pixels (x right, y down) from a jitter in NDC (x right, y up) of an eye of eyeW x eyeH, times
+// `density` (a focus view's pixels per eye pixel; 1 for an eye): the unjittered point at q is drawn at q + shift.
+inline void fg_content_px(const float (&ndc)[2], float eyeW, float eyeH, const float (&density)[2], float (&px)[2]) {
+    px[0] = ndc[0] * eyeW * 0.5f * density[0];
+    px[1] = -ndc[1] * eyeH * 0.5f * density[1];
+}
+
+// Why a view's inputs are not fresh (the per-second line counts each).
+enum FgWhy : int {
+    kFgFresh = 0,
+    kFgNoEntry,        // nothing copied for that view yet
+    kFgNoImage,        // no focus image handed this session (nothing to pair the inputs with)
+    kFgOtherFrame,     // no copy of the frame the focus image handed was drawn in (a skipped or late copy)
+    kFgHandedAlready,  // that frame's copy was handed before (no new frame since)
+    kFgReset,          // that frame's focus view history was reset: its vectors don't reach the frame before
+    kFgWhys
+};
+inline const char* fg_why_name(int why) {
+    static const char* names[kFgWhys] = {
+        "fresh", "nothing copied", "no focus image", "no copy of the image's frame", "handed already", "history reset"};
+    return why >= 0 && why < kFgWhys ? names[why] : "?";
+}
+
+// One ring entry as framegen_view sees it.
+struct FgTag {
+    bool made = false;   // copied (its textures hold this frame)
+    uint64_t frame = 0;  // the frame (+1, as the service counts the frame being recorded) it was copied in
+    uint64_t seq = 0;    // a number that grows with every copy of that view
+    bool reset = false;  // (focus views) its history was reset: not fresh
+};
+// The entry to hand for `imageFrame` (the frame the focus image handed to the compositor was drawn in, 0: none yet):
+// the newest made entry of that frame, fresh when not reset and newer than `handedSeq`. With none of that frame, the
+// newest made entry, not fresh (the core then repeats the real frame). `index` -1: nothing made.
+inline FgWhy fg_pick(const FgTag* ring, int n, uint64_t imageFrame, uint64_t handedSeq, int& index) {
+    index = -1;
+    int newest = -1, match = -1;
+    for (int i = 0; i < n; ++i) {
+        if (!ring[i].made) continue;
+        if (newest < 0 || ring[i].seq > ring[newest].seq) newest = i;
+        if (imageFrame && ring[i].frame == imageFrame && (match < 0 || ring[i].seq > ring[match].seq)) match = i;
+    }
+    if (newest < 0) return kFgNoEntry;
+    if (!imageFrame) return index = newest, kFgNoImage;
+    if (match < 0) return index = newest, kFgOtherFrame;
+    index = match;
+    if (ring[match].reset) return kFgReset;
+    if (ring[match].seq <= handedSeq) return kFgHandedAlready;
+    return kFgFresh;
+}
+
+}  // namespace simqvfr::mv12

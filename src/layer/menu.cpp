@@ -87,6 +87,7 @@ MenuLaunch menu_launch_sizes() {
     // The pages and rows its features give (menu_features.h), then this run's own below.
     menu_game_features(m, features, game && game->qvfr_periphery_next_start());
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
+    m.textureDetail = features.peripheryTextureDetail;  // (the multi-view service applies it where a mod opted in)
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
@@ -426,9 +427,12 @@ void menu_press(MenuKey key, int64_t now) {
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
                      showcase = menu.model.launch.showcase, layer = menu.model.launch.focusLayer,
+                     detailLower = menu.model.launch.textureDetail,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
         write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase,
                           layer);
+        if (detailLower)
+            write_texture_detail(ini.c_str(), values);
         if (ownDlss)
             write_dlss_settings(ini.c_str(), values.dlss);
         if (ownNr)
@@ -437,6 +441,8 @@ void menu_press(MenuKey key, int64_t now) {
             const std::wstring target = game_settings_ini(settings);
             write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
                               layer);
+            if (detailLower)
+                write_texture_detail(target.c_str(), values);
             if (ownDlss)
                 write_dlss_settings(target.c_str(), values.dlss);
             if (ownNr)

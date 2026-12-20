@@ -1529,6 +1529,14 @@ void mod_catalog_checks() {
     check(mods.size() == 2 && mods[0].id == L"broken" && !mods[0].error.empty() && mods[1].id == L"demo" &&
               mods[1].error.empty() && mods[1].settings.size() == 2,
           "mods: the folder's mods are found by id, a broken one says why");
+    const std::wstring demoFolder = (dir / L"mods" / L"demo").wstring();
+    check(mod_listed(mods, L"DEMO", demoFolder) && mod_listed(mods, L"broken", (dir / L"mods" / L"broken").wstring()) &&
+              !mod_listed(mods, L"demo", (dir / L"elsewhere" / L"demo").wstring()) &&
+              !mod_listed(mods, L"gone", (dir / L"mods" / L"gone").wstring()) && !mod_listed({}, L"demo", demoFolder),
+          "mods: a mod is listed by its id and folder; a removed one isn't (its game leaves the rail)");
+    std::vector<ModEntry> full(static_cast<size_t>(kModsMax));
+    check(mod_listed(full, L"demo", demoFolder) && !mod_listed(full, L"gone", (dir / L"mods" / L"gone").wstring()),
+          "mods: past a full list (kModsMax), a mod whose mod.json is there counts; a removed one doesn't");
 
     const std::wstring ini = (dir / L"sim-qvfr.ini").wstring();
     WritePrivateProfileStringW(L"launcher", L"game", L"ats", ini.c_str());

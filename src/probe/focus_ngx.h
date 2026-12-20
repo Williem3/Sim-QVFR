@@ -16,6 +16,8 @@ namespace simqvfr::focus_ngx {
 // One of the game's DLSS evaluations, as its parameter bag held it.
 struct EyeEval {
     uint64_t sequence = 0;  // evaluations seen before this one (0: none kept)
+    const void* list = nullptr;  // (identity only) the command list it was recorded on
+    uint64_t lifetime = 0;       // NGX's lifetime it was recorded in (lifetime())
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;
     ID3D12Resource *transparency = nullptr, *bias = nullptr;
     std::string colorName, depthName, motionName, outputName, exposureName, biasName;
@@ -39,10 +41,16 @@ struct CreateInfo {
 
 // Hooks the exports once _nvngx.dll is loaded (cheap to call again; true once installed).
 bool install();
+// No NGX hook of ours for the rest of the process (focus_aa=1: the core's FSR instead): install and preload do nothing
+// (one line says so).
+void forbid();
+bool forbidden();
 // At instance creation: NVIDIA's NGX core (_nvngx.dll, from the folder the driver registers) loaded and detoured, so the
 // game's own load gets the same module and its feature creation is seen (its create flags, presets).
 void preload();
 bool installed();
+// This thread is inside one of the game's NGX evaluations (between its call into NGX's export and its return).
+bool inside_evaluation();
 // NGX render presets by number (0: the game's own): `eye` for the game's own feature (its eyes, the periphery), set at its
 // creation in place of the game's; `focus` for our focus features. While running, the eyes' preset waits for the game's
 // next feature, unless set_options' remakeEyes: the eyes' feature is then replaced at its next evaluation by one of ours
@@ -108,6 +116,10 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run);
 // has hooked NGX; one observer (ACE's views4 DLSS extents, which key NGX's handles).
 using ReleaseObserver = void (*)(const void* handle);
 void set_release_observer(ReleaseObserver observer);
+// Called after each of the game's DLSS evaluations, on its list, with what it sent (the D3D12 multi-view route's focus
+// DLSS: games/ace/focus_images.cpp). One observer; null removes it.
+using AfterEvaluation = void (*)(ID3D12GraphicsCommandList* list, const EyeEval& eval, int eye);
+void set_after_evaluation(AfterEvaluation after);
 
 // Frame generation (the core's, layer/framegen.h): after each of the game's DLSS evaluations, on the game's own list,
 // its eye's motion vectors and depth copied from their subrect into textures of ours at 0,0, a few in turn per eye (the

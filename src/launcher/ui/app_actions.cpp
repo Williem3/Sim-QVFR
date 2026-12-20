@@ -354,6 +354,7 @@ int* slider_value(Ctl id) {
     case kObjectDetail: return &app.s.objectDetail;
     case kSharpen: return &app.s.sharpen;
     case kTextureMatch: return &app.s.textureMatch;
+    case kDetailMips: return &app.s.detailMips;
     case kGradeExposure: return &app.s.grade.exposure;
     case kGradeBrightness: return &app.s.grade.brightness;
     case kGradeContrast: return &app.s.grade.contrast;
@@ -436,6 +437,7 @@ Range slider_range(Ctl id) {
     case kObjectDetail: return kObjectDetailRange;
     case kSharpen: return kSharpenRange;
     case kTextureMatch: return kTextureMatchRange;
+    case kDetailMips: return kDetailMipsRange;
     case kGradeExposure: return kColorExposureRange;
     case kGradeBrightness: return kColorBrightnessRange;
     case kGradeContrast: return kColorContrastRange;

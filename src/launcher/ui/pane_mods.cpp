@@ -1441,6 +1441,7 @@ void settings_rows_of(Body& b, size_t i, int section) {
         if (s.kind == ModSetting::Kind::Section || s.section != section || !mod_setting_shown(m.settings, k, values))
             continue;
         const Ctl id = setting_ctl(i, k);
+        const OwnTip ownTip(s.label, s.tooltip);  // its tooltip as the ⓘ after its label
         const bool enabled = mod_setting_enabled(m.settings, k, values);
         const std::wstring why = enabled ? std::wstring()
                                          : trf(L"Available when {condition}.",
@@ -1980,6 +1981,14 @@ float settings_pane(float x, float y, float w, bool draw) {
     return b.height();
 }
 
+
+bool mod_game_listed(const games::GameInfo& game) {
+    const games::ModGame* mg = games::mod_game(&game);
+    if (!mg)
+        return false;
+    ensure_read();
+    return mod_listed(app.mods, mg->modId, mg->folder);
+}
 
 bool mod_game_approved(const games::GameInfo& game) {
     const games::ModGame* mg = games::mod_game(&game);
