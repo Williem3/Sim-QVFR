@@ -470,6 +470,9 @@ Card render_path_card() {
                           L"with its own rain, spray and lighting.")
                      : tr(L"Off: the classic replay of earlier versions, which draws the focus views again from a copy "
                           L"of the game’s work."));
+        if (app.s.aceFourViews)
+            b.note(tr(L"Four views needs ACE’s DLSS at DLAA: in its other DLSS modes the focus view and frame "
+                      L"generation stop (the headset says so)."));
         b.note(tr(L"Applies at the next start of the game. Turn it off to go back to the classic replay if something "
                   L"looks wrong to you."));
     };

@@ -901,6 +901,11 @@ target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
 
 # Offline check of frame generation's copy rules for ACE: formats, staged depth, the jitter (tests/ace_framegen_copy_test.cpp).
+# ACE's multi-view DLAA notice: its rule (tests/ace_dlaa_notice_test.cpp).
+sim_qvfr_test(ace_dlaa_notice_test tests/ace_dlaa_notice_test.cpp)
+target_include_directories(ace_dlaa_notice_test PRIVATE src)
+target_compile_definitions(ace_dlaa_notice_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_dlaa_notice_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
 target_include_directories(ace_framegen_copy_test PRIVATE src)
 target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

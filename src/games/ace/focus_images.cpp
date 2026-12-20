@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "../../engine/d3d12_multiview_logic.h"
@@ -30,6 +31,8 @@
 #else
 #include "../../mod_api/host_services.h"
 #endif
+#include "../game_notice.h"
+#include "dlaa_notice.h"
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
 #include "replay_probe.h"
@@ -620,6 +623,51 @@ void dlss_frame_shift(float (&shift)[2][2]) {
     }
 }
 
+// The multi-view path needs ACE's DLSS at DLAA (dlaa_notice.h): checked a few times a second from frame_end, the notice
+// shown when ACE's DLSS renders below its output, again each minute while it does, and a short "back" one at DLAA.
+std::string utf8_of(const wchar_t* text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    std::string out(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+void dlaa_notice_check() {
+    static DlaaNoticeState state;
+    static ULONGLONG checkedAt = 0, evalsAt = 0;
+    static uint64_t evals = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - checkedAt < 250) return;
+    checkedAt = now;
+    const uint64_t n = simqvfr::focus_ngx::game_evaluations();
+    if (n != evals) evals = n, evalsAt = now;
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    const bool evaluating = evalsAt && now - evalsAt < 2000;
+    const bool below = dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, evaluating);
+    switch (dlaa_notice_step(state, below, now)) {
+        case DlaaNoticeEvent::kFire:
+            simqvfr::logf(
+                "ace multiview: dlaa notice: ACE's DLSS renders its eyes at %ux%u below its output %ux%u (mode %d): "
+                "its render-size targets get no focus views on this path, so the focus view and frame generation stop; "
+                "the headset notice asks for DLAA or the classic replay (shown %llu time(s) this session)",
+                ci.width, ci.height, ci.outWidth, ci.outHeight, ci.quality,
+                static_cast<unsigned long long>(state.fired));
+            [[fallthrough]];
+        case DlaaNoticeEvent::kRepeat:
+            simqvfr::games::game_notice(utf8_of(kNoticeDlaaTitle).c_str(),
+                                        (utf8_of(kNoticeDlaaLine1) + "\n" + utf8_of(kNoticeDlaaLine2)).c_str(), 12000);
+            break;
+        case DlaaNoticeEvent::kClear:
+            simqvfr::logf("ace multiview: dlaa notice: cleared: ACE's DLSS %s (feature %ux%u, output %ux%u)",
+                          ci.seen && evaluating ? "at DLAA again" : "no longer evaluating", ci.width, ci.height,
+                          ci.outWidth, ci.outHeight);
+            simqvfr::games::game_notice(utf8_of(kNoticeDlaaBackTitle).c_str(), utf8_of(kNoticeDlaaBackLine).c_str(),
+                                        3000);
+            break;
+        default:
+            break;
+    }
+}
+
 // The replay's own switches, as the layer's config read them before they moved here (layer/config.cpp).
 simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     const wchar_t* ini = s.ini ? s.ini : L"";
@@ -1016,6 +1064,7 @@ public:
     }
     void frame_end() override {
         if (!mv.table) return simqvfr::replay_probe_frame_end();
+        dlaa_notice_check();
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
         SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY, 1};
         std::memcpy(f.centre, mv.centre, sizeof(f.centre));
