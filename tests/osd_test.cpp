@@ -38,7 +38,7 @@ void save_card(const wchar_t* path, const std::vector<uint32_t>& pixels) {
     FILE* f = _wfopen(path, L"wb");
     if (!f)
         return;
-    const int w = kOsdWidth, h = kOsdHeight;
+    const int w = kOsdWidth, h = static_cast<int>(pixels.size() / kOsdWidth);  // the card's own height
     BITMAPFILEHEADER file{0x4D42, static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + w * h * 4), 0, 0,
                           sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)};
     BITMAPINFOHEADER info{sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
@@ -474,6 +474,54 @@ int SIM_QVFR_TEST_MAIN() {
         const std::vector<uint32_t> pixels =
             draw_osd_panel(s, history, osd_tiles(full, s), osd_rows(full, s), osd_badge(full), osd_clock(21, 47));
         save_card(path, pixels);
+    }
+    {
+        // Every optional row on (the regulator, frame generation, eye tracking): ten rows, a fourth row of cells. The
+        // card grows to hold it: the last row's bottom inside the card, its text drawn, the corners still clear.
+        OsdInput in = measured(24.6, 9.1, 12.5, 10.9, 97, 64);
+        in.gaze = OsdGaze::Runtime;
+        in.regulatorOn = in.regulatorPeriphery = in.regulatorFocus = true;
+        in.regulatorPeripheryPercent = 40;
+        in.regulatorDensityPercent = 120;
+        in.fg = OsdFg::On;
+        in.fgMultiplier = 2;
+        in.fgOutputFps = 81;
+        const OsdSummary s = osd_summary(in);
+        const std::vector<OsdRow> rows = osd_rows(in, s);
+        const std::vector<uint32_t> pixels =
+            draw_osd_panel(s, std::vector<OsdFrame>(120, OsdFrame{24.6}), osd_tiles(in, s), rows);
+        const int height = static_cast<int>(pixels.size() / kOsdWidth);
+        const int lines = static_cast<int>((rows.size() + 2) / 3), lastBottom = kOsdCellTop + lines * kOsdCellHeight;
+        const size_t last = rows.size() - 1;
+        const int cellWidth = (kOsdWidth - 2 * 36) / 3, left = 36 + static_cast<int>(last % 3) * cellWidth,
+                  top = kOsdCellTop + static_cast<int>(last / 3) * kOsdCellHeight;
+        bool lastDrawn = false;  // its label or value: a bright pixel in its cell
+        for (int y = top; y < std::min(height, top + 64) && !lastDrawn; ++y)
+            for (int x = left; x < left + 200; ++x)
+                for (int shift : {0, 8, 16})  // any channel: grey text or a coloured pill's
+                    lastDrawn |= ((pixels[static_cast<size_t>(y) * kOsdWidth + x] >> shift) & 0xff) > 0x90;
+        const auto alpha = [&](int x, int y) { return pixels[static_cast<size_t>(y) * kOsdWidth + x] >> 24; };
+        check(rows.size() == 10 && rows.back().label == L"Eye tracking" && height == osd_panel_height(rows.size()) &&
+                  height > kOsdHeight && height <= kOsdHeightMax && lastBottom <= height - kOsdCellBottom &&
+                  lastDrawn && alpha(kOsdWidth / 2, lastBottom - 1) > 0xc0 && alpha(0, height - 1) == 0 &&
+                  alpha(kOsdWidth - 1, height - 1) == 0,
+              "the card with every optional row: a fourth row of cells, the last row (Eye tracking) drawn inside it");
+        // Every combination of the optional rows (the regulator; frame generation off, starting, on, Automatic at the
+        // full rate; game lighting): never more rows than a card draws, and nine still the standard card.
+        bool fits = true, nineStandard = true;
+        for (int mask = 0; mask < 16; ++mask) {
+            OsdInput c = measured(24.6, 9.1, 12.5, 10.9, 97, 64);
+            c.regulatorOn = (mask & 1) != 0;
+            c.fg = (mask & 2) ? OsdFg::On : (mask & 4) ? OsdFg::Starting : OsdFg::Off;
+            c.fgAutoFull = (mask & 8) != 0;
+            c.carLightGpuMs = c.carLightCpuMs = 0.4;
+            const OsdSummary cs = osd_summary(c);
+            const size_t n = osd_rows(c, cs).size();
+            fits &= n <= static_cast<size_t>(kOsdMaxRows) && osd_panel_height(n) <= kOsdHeightMax;
+            nineStandard &= c.regulatorOn || osd_panel_height(n) == kOsdHeight;
+        }
+        check(fits && nineStandard && osd_panel_height(9) == kOsdHeight,
+              "every combination of optional rows fits a card (kOsdMaxRows); without the regulator the standard height");
     }
     {
         OsdInput in = steady(11.111, 5, 7);

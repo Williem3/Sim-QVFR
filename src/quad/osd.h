@@ -212,12 +212,24 @@ double panel_corner_coverage(int x, int y, int width, int height, int radius);
 // ("21:05", "09:05"): the cards' clock.
 std::wstring osd_clock(int hour, int minute, bool hour24 = false);
 
-// RGBA8 pixels (sRGB, premultiplied alpha: panel_rgba), kOsdWidth x kOsdHeight: a rounded translucent card with the
+// The full card's cells: three across, kOsdCellHeight each, from kOsdCellTop (under the tiles and the graph); the card is
+// as tall as its rows of cells need (osd_panel_height), so no row is ever cut: nine rows fill kOsdHeight, the regulator's
+// tenth adds a row of cells. At most kOsdMaxRows are drawn; the layer's swapchain is kOsdHeightMax tall and shows the
+// card's own height of it.
+inline constexpr int kOsdCellTop = 244, kOsdCellHeight = 76, kOsdCellBottom = 24, kOsdMaxRows = 12;
+inline constexpr int osd_panel_height(size_t rows) {
+    return kOsdCellTop + static_cast<int>(((rows < kOsdMaxRows ? rows : kOsdMaxRows) + 2) / 3) * kOsdCellHeight +
+           kOsdCellBottom;
+}
+
+// RGBA8 pixels (sRGB, premultiplied alpha: panel_rgba), kOsdWidth x osd_panel_height(rows): a rounded translucent card with the
 // `tiles` across the top, a strip graph of the recent frames (`history`, oldest first: each bar its frame time against
 // the budget, coloured by its refreshes: green shown on its refresh, yellow one missed, red more), then `rows` as a
 // grid of three columns; `badge` (osd_badge) at the right of the CPU tile's label;
 // `clock` (osd_clock, empty: none) at the graph's right end, which then leaves room for it.
-inline constexpr int kOsdWidth = 1024, kOsdHeight = 496;
+// kOsdHeight: the card with nine rows (the notice's and the A/B table's size, and the launcher's placement preview).
+inline constexpr int kOsdWidth = 1024, kOsdHeight = 496, kOsdHeightMax = osd_panel_height(kOsdMaxRows);
+static_assert(osd_panel_height(9) == kOsdHeight, "nine rows fill the standard card");
 std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<OsdFrame>& history,
                                      const std::vector<OsdTile>& tiles, const std::vector<OsdRow>& rows,
                                      const OsdRow& badge = {}, const std::wstring& clock = {});

@@ -332,10 +332,27 @@ namespace {
 // [osd] style=compact, unless the card is the showcase's A/B table (full size).
 bool osd_compact() { return osd.placement.compact && !osd.placement.abTable; }
 
+// The full card's height as last drawn (osd_panel_height: its rows of cells; kOsdHeight for nine, the notice and the
+// A/B table): the quad shows that much of the kOsdHeightMax image.
+int osdCardHeight = kOsdHeight;
+
+// A full card's pixels (its own height) padded to the swapchain image's kOsdHeightMax, clear below it; its height, or
+// 0 for a size that isn't a full card's.
+int pad_full_card(std::vector<uint32_t>& pixels) {
+    const size_t rows = pixels.size() / kOsdWidth;
+    // (A compact card's 768 x 128 is a whole number of 1024 rows too: under any full card's height, refused.)
+    if (pixels.size() % kOsdWidth != 0 || rows < static_cast<size_t>(osd_panel_height(0)) ||
+        rows > static_cast<size_t>(kOsdHeightMax))
+        return 0;
+    pixels.resize(static_cast<size_t>(kOsdWidth) * kOsdHeightMax, 0);
+    return static_cast<int>(rows);
+}
+
 void osd_place() {
     const bool noticeShown = notice_pending(), compact = !noticeShown && osd_compact();
     const OsdPlacement& p = noticeShown ? kNoticePlacement : osd.placement;
-    const int w = compact ? kOsdCompactWidth : kOsdWidth, h = compact ? kOsdCompactHeight : kOsdHeight;
+    const int w = compact ? kOsdCompactWidth : kOsdWidth,
+              h = compact ? kOsdCompactHeight : noticeShown ? kOsdHeight : osdCardHeight;
     const MenuPose pose = menu_pose({p.yaw, p.pitch, p.width}, static_cast<float>(h) / w);
     osd.layer.pose.position = {pose.position[0], pose.position[1], pose.position[2]};
     osd.layer.pose.orientation = {pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]};
@@ -579,7 +596,7 @@ bool osd_resources(XrSession session) {
     chainInfo.format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     chainInfo.sampleCount = 1;
     chainInfo.width = kOsdWidth;
-    chainInfo.height = kOsdHeight;
+    chainInfo.height = kOsdHeightMax;  // the tallest card; the quad shows the card's own height (osd_place)
     chainInfo.faceCount = 1;
     chainInfo.arraySize = 1;
     chainInfo.mipCount = 1;
@@ -589,7 +606,7 @@ bool osd_resources(XrSession session) {
     if (XR_SUCCEEDED(r))
         r = swapchain_textures(graphics, next.EnumerateSwapchainImages, osd.chain, osd.images);
     if (XR_SUCCEEDED(r) && !osd.images.empty()) {
-        osd.upload = make_panel_upload(graphics, kOsdWidth, kOsdHeight);
+        osd.upload = make_panel_upload(graphics, kOsdWidth, kOsdHeightMax);
         osd.compactUpload = make_panel_upload(graphics, kOsdCompactWidth, kOsdCompactHeight);
     }
     if (XR_FAILED(r) || osd.images.empty() || !osd.upload || !osd.compactUpload) {
@@ -780,7 +797,8 @@ const XrCompositionLayerBaseHeader* notice_frame(XrSession session, int64_t now)
     }
     if (!notice.uploaded) {
         osd_place();
-        const std::vector<uint32_t> pixels = draw_notice_panel(notice.title, notice.lines);  // once: a few ms
+        std::vector<uint32_t> pixels = draw_notice_panel(notice.title, notice.lines);  // once: a few ms
+        pad_full_card(pixels);  // kOsdHeight, in the taller image
         uint32_t index = 0;
         // A timed-out wait: the image stays acquired (not released), waited on again at the next frame.
         if (acquire_wait(osd.chain, osd.pending, kImageWaitNs, 1, index) == XR_SUCCESS) {
@@ -855,9 +873,17 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         std::vector<uint32_t> pixels = osd.drawing.get();
         // Kept at full opacity for the uploads below (look to show's fades); one of the other style's (switched while
         // it was drawn) is dropped.
-        const size_t size = osd_compact() ? static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
-                                          : static_cast<size_t>(kOsdWidth) * kOsdHeight;
-        if (pixels.size() == size) {
+        // A full card comes at its own height (its rows of cells): padded to the image, and the quad re-placed only
+        // when that height changes (a row added or gone), never every drawing.
+        const bool compact = osd_compact();
+        const int height = compact ? 0 : pad_full_card(pixels);
+        const bool fits = compact ? pixels.size() == static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight : height > 0;
+        if (fits) {
+            if (!compact && height != osdCardHeight) {
+                logf("performance overlay: card height %d -> %d px (its rows of cells)", osdCardHeight, height);
+                osdCardHeight = height;
+                osd_place();
+            }
             osd.look.full = std::make_shared<const std::vector<uint32_t>>(std::move(pixels));
             ++osd.look.fullGen;
         } else {
