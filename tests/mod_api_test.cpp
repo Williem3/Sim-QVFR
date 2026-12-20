@@ -3355,6 +3355,84 @@ void d3d12_multiview_append() {
     check(widenOk,
           "d3d12_multiview: widenQuarterStereo appended after peripheryMip; cut before it, or 0: pairs taken as they "
           "are");
+    {  // Frame generation's inputs from the service (appended 2026-12-20): SqvfrD3D12MultiViewStart::framegen after
+        // widenQuarterStereo, SqvfrFocusAaInputs' reactive, reactiveBits and inputBase after exposure, the table's
+        // framegen_view and framegen_caps after focus_aa_after_upscaler. A mod built before them (each cut at its old
+        // size) asks for nothing and gets the defaults; a core built before them doesn't reach the entries (ACE then
+        // keeps its replay for frame generation).
+        SqvfrD3D12MultiViewStart fgStart{sizeof(SqvfrD3D12MultiViewStart)};
+        fgStart.framegen = 1;
+        const simqvfr::mv12::Options fgFull = simqvfr::mod_api::mv12_start_options(&fgStart);
+        fgStart.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, framegen));
+        const simqvfr::mv12::Options fgCut = simqvfr::mod_api::mv12_start_options(&fgStart);
+        SqvfrFocusAaInputs fgIn{sizeof(SqvfrFocusAaInputs)};
+        fgIn.eye = 1;
+        fgIn.exposure = reinterpret_cast<void*>(0x70);
+        fgIn.reactive = reinterpret_cast<void*>(0x80);
+        fgIn.reactiveBits = 0xff;
+        fgIn.inputBase[1][0] = 2076;
+        const simqvfr::mv12::FocusAaInputs inFull = simqvfr::mod_api::mv12_focus_aa_args(&fgIn);
+        SqvfrFocusAaInputs fgOld = fgIn;
+        fgOld.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, reactive));
+        const simqvfr::mv12::FocusAaInputs inOld = simqvfr::mod_api::mv12_focus_aa_args(&fgOld);
+        SqvfrFocusAaInputs fgNoBase = fgIn;
+        fgNoBase.size = static_cast<uint32_t>(offsetof(SqvfrFocusAaInputs, inputBase));
+        const simqvfr::mv12::FocusAaInputs inNoBase = simqvfr::mod_api::mv12_focus_aa_args(&fgNoBase);
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, framegen_view));
+        const auto* preFg = &olderCore;
+        SqvfrFramegenView noView{sizeof(SqvfrFramegenView)};
+        SqvfrFramegenCaps noCaps{sizeof(SqvfrFramegenCaps)};
+        noCaps.vectors = noCaps.depth = noCaps.focusVectors = 7;
+        const bool tableOk =
+            t->framegen_view && t->framegen_caps &&
+            offsetof(SqvfrD3D12MultiView, framegen_view) ==
+                offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(t->focus_aa_after_upscaler) &&
+            offsetof(SqvfrD3D12MultiView, framegen_caps) + sizeof(t->framegen_caps) == sizeof(SqvfrD3D12MultiView) &&
+            t->framegen_view(0, &noView) == 0 && t->framegen_view(2, nullptr) == 0;
+        t->framegen_caps(&noCaps);
+        const bool startOk =
+            fgFull.framegen && !fgCut.framegen &&
+            offsetof(SqvfrD3D12MultiViewStart, framegen) ==
+                offsetof(SqvfrD3D12MultiViewStart, widenQuarterStereo) + sizeof(fgStart.widenQuarterStereo);
+        const bool inputsOk =
+            inFull.reactive == reinterpret_cast<ID3D12Resource*>(0x80) && inFull.reactiveBits == 0xff &&
+            inFull.basesGiven && inFull.inputBase[1][0] == 2076 && inOld.reactive == nullptr &&
+            inOld.reactiveBits == 0 && !inOld.basesGiven && inOld.exposure == reinterpret_cast<ID3D12Resource*>(0x70) &&
+            inOld.eye == 1 && inNoBase.reactive == reinterpret_cast<ID3D12Resource*>(0x80) && !inNoBase.basesGiven &&
+            offsetof(SqvfrFocusAaInputs, reactive) == offsetof(SqvfrFocusAaInputs, exposure) + sizeof(fgIn.exposure);
+        const bool capsOk = noCaps.vectors == 0 && noCaps.depth == 0 && noCaps.focusVectors == 0;
+        const bool olderOk = offsetof(SqvfrD3D12MultiView, framegen_view) + sizeof(preFg->framegen_view) > preFg->size;
+        const bool pass = tableOk && startOk && inputsOk && capsOk && olderOk;
+        std::printf(
+            "ace gate p1-abi: start full=%d cut=%d; inputs full reactive=%d bits=0x%x bases=%d, old reactive=%d "
+            "bases=%d; table entries=%d caps(nothing started)=%d/%d/%d; older core reaches=%d -> %s\n",
+            fgFull.framegen ? 1 : 0, fgCut.framegen ? 1 : 0, inFull.reactive ? 1 : 0,
+            static_cast<unsigned>(inFull.reactiveBits), inFull.basesGiven ? 1 : 0, inOld.reactive ? 1 : 0,
+            inOld.basesGiven ? 1 : 0, tableOk ? 1 : 0, noCaps.vectors, noCaps.depth, noCaps.focusVectors,
+            olderOk ? 0 : 1, pass ? "PASS" : "CHECK (an append moved, or an old size reads a new field)");
+        check(pass,
+              "d3d12_multiview: framegen appended after widenQuarterStereo, reactive / reactiveBits / inputBase after "
+              "exposure, framegen_view / framegen_caps after focus_aa_after_upscaler; old sizes: none asked, no mask, "
+              "the default bases; an older core's table doesn't reach them; nothing started: no view, no caps");
+        // Control: a mod's own ABI reach test against the older core says no (ACE then keeps the replay for frame
+        // generation, as before this core).
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, framegen_view) + sizeof(preFg->framegen_view) <= preFg->size;
+        std::printf("ace gate p1-abi control: an older core's table reaches framegen_view=%d -> %s\n",
+                    olderReaches ? 1 : 0, olderReaches ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
+        check(!olderReaches, "d3d12_multiview: a table cut before framegen_view doesn't offer it");
+        // A mod built before it (its own caps say no vectors) with the provider asked but no session: no vectors, as
+        // before (the service's answer only once its copies run).
+        simqvfr::mv12::set_framegen_for_tests(true);
+        const bool offStill = !simqvfr::mv12::framegen_on() && !simqvfr::mv12::framegen_caps().vectors;
+        simqvfr::mv12::FramegenView fv;
+        const bool noneHanded = !simqvfr::mv12::framegen_view(0, fv) && fv.motion == nullptr;
+        simqvfr::mv12::set_framegen_for_tests(false);
+        check(offStill && noneHanded,
+              "framegen provider: asked but no session: no vectors, nothing handed (a mod without vectors keeps "
+              "frame generation off as before)");
+    }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
     // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed
@@ -3444,11 +3522,11 @@ void d3d12_multiview_append() {
     SqvfrFocusAaInputs armIn{sizeof(SqvfrFocusAaInputs)};
     check(t->focus_aa_after_upscaler &&
               offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(t->focus_aa_after_upscaler) ==
-                  sizeof(SqvfrD3D12MultiView) &&
+                  offsetof(SqvfrD3D12MultiView, framegen_view) &&  // (framegen's entries appended after it since)
               offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(preArmCore->focus_aa_after_upscaler) >
                   preArmCore->size &&
               t->focus_aa_after_upscaler(&armIn) == 0 && t->focus_aa_after_upscaler(nullptr) == 0,
-          "d3d12_multiview: focus_aa_after_upscaler appended after list_state (the table's end); a core's table "
+          "d3d12_multiview: focus_aa_after_upscaler appended after list_state (framegen_view after it); a core's table "
           "before it doesn't reach it; refused with nothing started");
     check(SQVFR_MV12_FOCUS_AA == 53 && SQVFR_MV12_FOCUS_AA_RESETS == 54 && t->count(SQVFR_MV12_FOCUS_AA) == 0 &&
               t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0,

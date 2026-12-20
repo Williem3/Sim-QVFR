@@ -546,6 +546,11 @@ typedef struct SqvfrD3D12MultiViewStart {
      * its transparency composite then reads at the pixel) has them, and its scissors, widened to the target's halves
      * before the core binds its four views. 0 (and a mod built before it): such a pair is taken as it is. */
     int32_t widenQuarterStereo;
+    /* Appended to ABI 1 (2026-12-20): 1, the core supplies frame generation's inputs (SqvfrD3D12MultiView::
+     * framegen_view): the eyes' from what the mod's focus_aa_after_upscaler names at the game's upscaler call (its
+     * vectors, depth and reactive mask, copied there), the focus views' from focus_aa. Needs stage POST and focusAa
+     * SQVFR_FOCUS_AA_AUTO (the log says when it stays off). 0 (and a mod built before it): none. */
+    int32_t framegen;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
@@ -602,6 +607,14 @@ typedef struct SqvfrFocusAaInputs {
     /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
      * it for the mod's upscaler (SqvfrFocusUpscale::exposure) where its state is exact (focus_aa_after_upscaler). */
     void* exposure;
+    /* Appended to ABI 1 (2026-12-20), with SqvfrD3D12MultiViewStart::framegen (focus_aa_after_upscaler only): the
+     * game's reactive mask for that eye (ID3D12Resource*, one channel, the upscaler's "bias current colour" mask; null:
+     * none), how frame generation reads its bits (SqvfrFramegenView::reactiveBits), and each input's eye region base
+     * in its texture, x then y: [0] depth, [1] motion, [2] reactive (the upscaler's subrect bases). A mod built before
+     * them: no mask, and each base x = eye x the eye's width when the texture holds both eyes side by side, else 0. */
+    void* reactive;
+    int32_t reactiveBits;
+    uint32_t inputBase[3][2];
 } SqvfrFocusAaInputs;
 enum {
     SQVFR_FOCUS_AA_HDR = 1,            /* linear HDR colour (FSR's own exposure); else 0..1 */
@@ -644,6 +657,8 @@ typedef struct SqvfrFocusUpscale {
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
 
+struct SqvfrFramegenView; /* (below: frame generation's structs, named by the table's framegen entries) */
+struct SqvfrFramegenCaps;
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
     /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
@@ -702,6 +717,13 @@ typedef struct SqvfrD3D12MultiView {
      * slice 1 of `in->gameOutput` when that is a room texture, else of the room texture the colour input came from.
      * Once per eye and list; the jitter is the core's own. 1 armed, 0 not. */
     int32_t (*focus_aa_after_upscaler)(const SqvfrFocusAaInputs* in);
+    /* Appended to ABI 1 (2026-12-20), with SqvfrD3D12MultiViewStart::framegen: frame generation's inputs as the core
+     * supplies them, for a mod's own framegen_view and framegen_caps to answer with (or the core answers them for a
+     * mod whose own report no vectors). framegen_view: view 0-1 the eyes, 2-3 the focus views; api 1, the textures
+     * the core's (a ring of 3 per view) in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; 1 answered, 0 nothing
+     * copied for that view. framegen_caps: what it can answer now. */
+    int32_t (*framegen_view)(int32_t view, struct SqvfrFramegenView* out);
+    void (*framegen_caps)(struct SqvfrFramegenCaps* out);
 } SqvfrD3D12MultiView;
 
 enum {

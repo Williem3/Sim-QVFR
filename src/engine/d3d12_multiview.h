@@ -170,6 +170,10 @@ struct Options {
     // A quarter-width stereo pair widened to its target's halves (a mod's opt-in, SqvfrD3D12MultiViewStart::
     // widenQuarterStereo; live off with set_rain_switches(false, ...)).
     bool widenQuarterStereo = false;
+    // Frame generation's inputs (a mod's opt-in, SqvfrD3D12MultiViewStart::framegen): the eyes' vectors, depth and
+    // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
+    // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
+    bool framegen = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -248,8 +252,9 @@ void set_touch(bool rooms, bool root);
 // only, when it asks for one).
 void set_stages(uint32_t stages, bool debugImage);
 bool running();  // the hooks are in
-// Our own D3D12 work outside the service (the compositor's textures): never a room texture, never hooked work. While
-// one lives on this thread the service passes creations and calls through as asked.
+// Our own D3D12 work outside the service (the compositor's textures, frame generation's D3D11On12 device): never a room
+// texture, never hooked work. While one lives on this thread the service passes creations and calls through as asked
+// (counted: framegen_counts' own* fields).
 void own_begin();
 void own_end();
 struct OwnScope {
@@ -347,6 +352,13 @@ struct FocusAaInputs {
     // copy of it (`exposureWanted`: the game gave one, null when its state wasn't exact).
     ID3D12Resource* exposure = nullptr;
     bool exposureWanted = false;
+    // Frame generation's (at the trigger, focus_aa_arm with Options::framegen): the game's reactive mask for the eye
+    // (null: none), how its bits read (SqvfrFramegenView::reactiveBits), each input's eye base (depth, motion,
+    // reactive; basesGiven false: fg_default_base_x).
+    ID3D12Resource* reactive = nullptr;
+    int32_t reactiveBits = 0;
+    uint32_t inputBase[3][2] = {};
+    bool basesGiven = false;
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
@@ -354,6 +366,35 @@ int focus_aa(const FocusAaInputs& in);
 // restore records those inside its call; no draw before the list closes: declined that frame), its result into the room texture `in.gameOutput`
 // when it is one, else into the scene colour's slice 1 (aa_run). 1 armed; 0 not (no automatic focus_aa, done already).
 int focus_aa_arm(const FocusAaInputs& in);
+// Frame generation's inputs (Options::framegen; SqvfrD3D12MultiView::framegen_view and framegen_caps). Views 0-1 the
+// eyes (the game's upscaler inputs, copied at its call), 2-3 the focus views (focus_aa's vectors and depth, copied in
+// its deferred list). Textures ours, resting in NON_PIXEL_SHADER_RESOURCE, in a ring of 3 per view; `fresh` only for
+// the copy of the frame the focus image handed to the compositor was drawn in, once. `jitter` the content's shift in
+// the view's texels; depth = depthTerms[0] + depthTerms[1] / distance (both 0 and `depth` null: not known).
+struct FramegenView {
+    ID3D12Resource *motion = nullptr, *depth = nullptr, *reactive = nullptr;
+    uint32_t width = 0, height = 0;
+    double depthTerms[2] = {};
+    float jitter[2] = {};
+    bool fresh = false;
+    int32_t reactiveBits = 0;
+    int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+};
+bool framegen_view(int view, FramegenView& out);
+struct FramegenCaps {
+    bool vectors = false, depth = false, focusVectors = false;
+};
+FramegenCaps framegen_caps();
+bool framegen_on();  // the mod asked for it and the service runs
+// (the tests) the provider on or off for the lists recorded from now on, and what it did so far.
+void set_framegen_for_tests(bool on);
+struct FramegenCounts {
+    uint64_t eyeCopies = 0, focusCopies = 0, refusedState = 0, refusedOther = 0, handed[4] = {}, fresh[4] = {};
+    uint64_t ownScopes = 0, ownExecutes = 0, ownRoots = 0, ownLists = 0, ownHeaps = 0;
+};
+FramegenCounts framegen_counts();
+// (the tests) the frame the focus image handed last was drawn in (+1, as the service counts), 0: none.
+uint64_t framegen_image_frame();
 // (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
 void set_focus_aa_for_tests(bool on, int32_t flags);
 void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);

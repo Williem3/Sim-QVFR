@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -889,6 +890,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
     o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
     o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
     o.widenQuarterStereo = st.widenQuarterStereo != 0;  // (0 from a mod built before it: taken as it is)
+    o.framegen = st.framegen != 0;  // (0 from a mod built before it: no frame generation inputs from the core)
     o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED |
                                    SQVFR_FOCUS_AA_MOD_UPSCALER);
     for (int c = 0; c < 2; ++c)
@@ -1094,6 +1096,11 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
     f.cameraFar = pos(a.cameraFar);
     f.fovY = pos(a.fovY);
     f.exposure = static_cast<ID3D12Resource*>(a.exposure);  // (null for a mod whose struct ends before it)
+    // Frame generation's (appended 2026-12-20): a mod's struct ending before them gives no mask and the default bases.
+    f.reactive = static_cast<ID3D12Resource*>(a.reactive);
+    f.reactiveBits = a.reactiveBits;
+    f.basesGiven = in && in->size >= offsetof(SqvfrFocusAaInputs, inputBase) + sizeof(a.inputBase);
+    if (f.basesGiven) std::memcpy(f.inputBase, a.inputBase, sizeof(f.inputBase));
     return f;
 }
 int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
@@ -1186,6 +1193,49 @@ static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));
 }
+// Frame generation's inputs from the service (appended 2026-12-20): the mod's struct written as far as its size.
+int32_t mv12_framegen_view(int32_t view, SqvfrFramegenView* out) {
+    if (!out) return 0;
+    mv12::FramegenView v;
+    try {
+        if (!mv12::framegen_view(view, v)) return 0;
+    } catch (...) {
+        return 0;
+    }
+    SqvfrFramegenView o{};
+    o.size = sizeof(o);
+    o.api = 1;
+    o.motion = v.motion;
+    o.depth = v.depth;
+    o.reactive = v.reactive;
+    o.motionState = o.depthState = o.reactiveState =
+        static_cast<int32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    o.width = o.viewWidth = v.width;
+    o.height = o.viewHeight = v.height;
+    o.depthTerms[0] = v.depthTerms[0];
+    o.depthTerms[1] = v.depthTerms[1];
+    o.fresh = v.fresh ? 1 : 0;
+    o.headRemoved = 0;  // (the game's vectors: the head's own motion in them)
+    o.jitter[0] = v.jitter[0];
+    o.jitter[1] = v.jitter[1];
+    o.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    sqvfr::write_sized(out, o);
+    return 1;
+}
+void mv12_framegen_caps(SqvfrFramegenCaps* out) {
+    if (!out) return;
+    mv12::FramegenCaps c;
+    try {
+        c = mv12::framegen_caps();
+    } catch (...) {
+    }
+    SqvfrFramegenCaps o{};
+    o.size = sizeof(o);
+    o.vectors = c.vectors ? 1 : 0;
+    o.depth = c.depth ? 1 : 0;
+    o.focusVectors = c.focusVectors ? 1 : 0;
+    sqvfr::write_sized(out, o);
+}
 const SqvfrD3D12MultiView* host_d3d12_multiview() {
     static const SqvfrD3D12MultiView table = {sizeof(SqvfrD3D12MultiView),
                                               mv12_early,
@@ -1201,7 +1251,9 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_aa,
                                               mv12_set_focus_upscaler,
                                               mv12_list_state,
-                                              mv12_focus_aa_after_upscaler};
+                                              mv12_focus_aa_after_upscaler,
+                                              mv12_framegen_view,
+                                              mv12_framegen_caps};
     return &table;
 }
 

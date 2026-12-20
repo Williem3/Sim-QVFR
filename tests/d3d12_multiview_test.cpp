@@ -10270,6 +10270,55 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 const std::vector<uint8_t> img2 = focusImage();
                 const int aa1 = wrongVsNoAa(img1), aa12 = differ(img1, img2);
                 const bool aaOk = v1 == v0 + 2 && d1 == d0 && fake.calls >= 4 && aa1 > total / 4 && aa12 > total / 4;
+                // 2b: frame generation's inputs (the mod's start framegen=1): the deferred list copies focus_aa's
+                // vectors and depth of each focus view into the provider's ring right after it ran, the trigger the
+                // eyes' upscaler inputs; both handed fresh with the focus image of their frame, once. Control: the
+                // provider off copies nothing (what today's core does).
+                {
+                    const mv::FramegenCounts fc0 = mv::framegen_counts();
+                    mv::set_framegen_for_tests(true);
+                    fake.pattern = pat[0].Get();
+                    both(true);
+                    (void)focusImage();
+                    const mv::FramegenCounts fc1 = mv::framegen_counts();
+                    mv::FramegenView f2, f3, e0, again2;
+                    const bool got2 = mv::framegen_view(2, f2), got3 = mv::framegen_view(3, f3);
+                    const bool gotE = mv::framegen_view(0, e0);
+                    const bool gotAgain = mv::framegen_view(2, again2);
+                    const DXGI_FORMAT vf = f2.motion ? f2.motion->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+                    const bool focusOk = fc1.focusCopies == fc0.focusCopies + 2 && got2 && got3 && f2.fresh &&
+                                         f3.fresh && f2.width == used.focusW && f2.height == used.focusH &&
+                                         vf == DXGI_FORMAT_R16G16_FLOAT && f2.motion != f3.motion && gotAgain &&
+                                         !again2.fresh;
+                    const bool eyeOk =
+                        fc1.eyeCopies == fc0.eyeCopies + 2 && gotE && e0.fresh && e0.width == kAtlasW / 2;
+                    std::printf(
+                        "ace gate p1-focus-copies: focus copies +%llu (view 2 %ux%u fmt %d fresh=%d, view 3 "
+                        "fresh=%d, again fresh=%d); eye copies +%llu (view 0 %ux%u fresh=%d); image frame %llu "
+                        "-> %s\n",
+                        static_cast<unsigned long long>(fc1.focusCopies - fc0.focusCopies), f2.width, f2.height,
+                        static_cast<int>(vf), f2.fresh ? 1 : 0, f3.fresh ? 1 : 0, again2.fresh ? 1 : 0,
+                        static_cast<unsigned long long>(fc1.eyeCopies - fc0.eyeCopies), e0.width, e0.height,
+                        e0.fresh ? 1 : 0, static_cast<unsigned long long>(mv::framegen_image_frame()),
+                        focusOk && eyeOk ? "PASS" : "CHECK (see the framegen lines in the log)");
+                    check(focusOk,
+                          "framegen: the deferred list copied both focus views' vectors (RG16F, focus size) "
+                          "and depth, handed fresh once with their frame's focus image");
+                    check(eyeOk, "framegen: the eyes' upscaler inputs copied at the trigger, handed fresh");
+                    mv::set_framegen_for_tests(false);
+                    const mv::FramegenCounts fc2 = mv::framegen_counts();
+                    both(true);
+                    (void)focusImage();
+                    const mv::FramegenCounts fc3 = mv::framegen_counts();
+                    const bool copiedOff = fc3.focusCopies != fc2.focusCopies || fc3.eyeCopies != fc2.eyeCopies;
+                    mv::FramegenView off;
+                    const bool handedOff = mv::framegen_view(2, off);
+                    std::printf(
+                        "ace gate p1-focus-copies control: provider off: copies +%llu, a view handed=%d -> %s\n",
+                        static_cast<unsigned long long>(fc3.focusCopies - fc2.focusCopies), handedOff ? 1 : 0,
+                        copiedOff || handedOff ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
+                    check(!copiedOff && !handedOff, "framegen control: off, nothing copied or handed (today's core)");
+                }
                 // 3: the work queued in A, submitted in an earlier call than B's final pass
                 fake.pattern = pat[0].Get();
                 mv::deferred_views(v0, d0);
