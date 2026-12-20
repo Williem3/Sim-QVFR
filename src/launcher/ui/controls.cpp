@@ -15,7 +15,10 @@ namespace simqvfr::launcher::ui::win {
 // ---- Controls ----------------------------------------------------------------------------------
 
 void focus_ring(const Rect& r, float radius) {
-    // A 2px ring 3px outside the control (:focus-visible).
+    // A 2px ring 3px outside the control, only while the focus came from the keyboard (:focus-visible): never after a
+    // click, whoever calls it.
+    if (!app.keyboard)
+        return;
     app.canvas.stroke({r.x - 5, r.y - 5, r.w + 10, r.h + 10}, col(app.c->focus_ring), 2, radius + 5);
 }
 

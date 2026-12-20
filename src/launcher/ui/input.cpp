@@ -752,7 +752,9 @@ void on_key(WPARAM key) {
             launch();
         return;
     }
-    app.keyboard = true;
+    // A modifier alone (Ctrl before Ctrl+Z, Shift before a click) isn't keyboard use: no rings for it (:focus-visible).
+    if (key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU && key != VK_LWIN && key != VK_RWIN)
+        app.keyboard = true;
     if (const int* v = slider_value(app.focus)) {
         const Range r = slider_range(app.focus);
         int nv = *v;

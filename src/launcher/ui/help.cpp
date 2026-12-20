@@ -474,11 +474,13 @@ void help_icon(const std::wstring& label, float x, float y) {
         return;
     const Rect r{x, y + (t::kBody.lineHeight - 14) / 2, 14, 14};
     const int index = help_index(label);
-    const Color c = col(app.tip == index ? app.c->accent : app.c->label_muted);
+    // Quiet at rest; full text colour while its tip shows (hovered or focused) or under the pointer.
+    const Rect hit{r.x - 5, r.y - 5, r.w + 10, r.h + 10};
+    const Color c = col(app.tip == index || hit.contains(app.mouseX, app.mouseY) ? app.c->text : app.c->text_disabled);
     app.canvas.circle(r.x + 7, r.y + 7, 6.25f, c, false, 1.3f);
     app.canvas.line(r.x + 7, r.y + 6.25f, r.x + 7, r.y + 10.25f, c, 1.4f);
     app.canvas.circle(r.x + 7, r.y + 4.2f, 0.85f, c, true);
-    app.hits.push_back({kHelpIcon, {r.x - 5, r.y - 5, r.w + 10, r.h + 10}, index});
+    app.hits.push_back({kHelpIcon, hit, index});
     if (app.tip == index)
         app.tipAnchor = r;
 }
