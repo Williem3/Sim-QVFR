@@ -23,8 +23,11 @@
 #include "layer/ini_diff.h"
 #include "engine/dlss_views_shaders.h"
 
+#include <d3d11.h>
 #include <d3dcompiler.h>
+#include <wrl/client.h>
 #include "layer/layer.h"
+#include "log.h"
 #include "test_util.h"
 
 using namespace simqvfr::layer;
@@ -1526,6 +1529,153 @@ int SIM_QVFR_TEST_MAIN() {
         check(XR_SUCCEEDED(r) && waits == 1 && s.predictedDisplayTime == 1000 + kPeriod,
               "the layer: not LMU, one runtime wait as it is");
         experiment.framegen = false;
+    }
+    {   // A runtime that shares a released swapchain image with its compositor (Varjo's): our output image read after
+        // its release is black. The slot between's source (v4d3d11_submitted_image, what the warp reads) on a WARP
+        // device whose fake runtime blackens every image released: a copy taken before the release on such a runtime
+        // (auto, or forced by framegen_copy_before_release=1), the released image itself on any other (no copy).
+        using Microsoft::WRL::ComPtr;
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+                                     nullptr, &context))) {
+            check(false, "copy before release: a WARP device");
+            return test_result();
+        }
+        constexpr UINT kW = 64, kH = 32, kImages = 3;
+        static ID3D11DeviceContext* blackContext = nullptr;
+        static ID3D11RenderTargetView* rtvs[kImages] = {};
+        static uint32_t releasing = 0;
+        ComPtr<ID3D11Texture2D> images[kImages];
+        ComPtr<ID3D11RenderTargetView> views[kImages];
+        D3D11_TEXTURE2D_DESC desc{kW,
+                                  kH,
+                                  1,
+                                  1,
+                                  DXGI_FORMAT_R8G8B8A8_UNORM,
+                                  {1, 0},
+                                  D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                  0,
+                                  0};
+        for (UINT i = 0; i < kImages; ++i) {
+            device->CreateTexture2D(&desc, nullptr, &images[i]);
+            device->CreateRenderTargetView(images[i].Get(), nullptr, &views[i]);
+            rtvs[i] = views[i].Get();
+        }
+        blackContext = context.Get();
+        next.ReleaseSwapchainImage = [](XrSwapchain, const XrSwapchainImageReleaseInfo*) -> XrResult {
+            const float black[4] = {0, 0, 0, 0};
+            blackContext->ClearRenderTargetView(rtvs[releasing], black);  // the runtime has it now
+            return XR_SUCCESS;
+        };
+        ComPtr<ID3D11Texture2D> staging;
+        D3D11_TEXTURE2D_DESC sd = desc;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        device->CreateTexture2D(&sd, nullptr, &staging);
+        const auto pixel = [&](ID3D11Texture2D* t) {
+            context->CopyResource(staging.Get(), t);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            uint32_t p = 0;
+            if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                std::memcpy(&p, static_cast<const uint8_t*>(m.pData) + (kH / 2) * m.RowPitch + (kW / 2) * 4, 4);
+                context->Unmap(staging.Get(), 0);
+            }
+            return p;  // R | G << 8 | B << 16 | A << 24
+        };
+        const XrSwapchain out = reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(0x5150));
+        const std::wstring ini = temp_path(L"sqvfr_framegen_copy_test.ini");
+        struct Case {
+            const char* runtime;
+            bool shares;
+            const wchar_t* key;  // framegen_copy_before_release (null: unset)
+        };
+        struct Seen {
+            uint32_t pixel = 0;
+            bool copy = false;  // the source isn't the chain's own image
+            int outIndex = -1;  // v4d3d11_out_index of the source
+            uint64_t copies = 0;
+        };
+        const auto run = [&](const Case& c) {
+            DeleteFileW(ini.c_str());
+            if (c.key) WritePrivateProfileStringW(L"experiment", L"framegen_copy_before_release", c.key, ini.c_str());
+            framegen_configure(ini.c_str());
+            experiment.framegen = true;  // (the decision's line is written with frame generation on)
+            framegen_copy_for_runtime(c.runtime, c.shares);
+            {
+                std::lock_guard guard(v4d3d11.mutex);
+                v4d3d11.outChain = out;
+                v4d3d11.outImages.clear();
+                for (UINT i = 0; i < kImages; ++i) v4d3d11.outImages.push_back(images[i].Get());
+            }
+            const float colour[4] = {0.2f, 0.6f, 0.4f, 1.0f};  // frame N, composed into image 1
+            context->ClearRenderTargetView(rtvs[1], colour);
+            releasing = 1;
+            {
+                std::lock_guard guard(v4d3d11.mutex);
+                v4d3d11_release_output(1);
+            }
+            Seen seen;
+            ID3D11Texture2D* source = nullptr;
+            int64_t format = 0;
+            if (v4d3d11_submitted_image(out, &source, &format) && source) {
+                seen.pixel = pixel(source);
+                seen.copy = source != images[1].Get();
+                seen.outIndex = v4d3d11_out_index(source);
+            }
+            uint64_t failed = 0, bytes = 0;
+            v4d3d11_framegen_copies(seen.copies, failed, bytes);
+            std::lock_guard guard(v4d3d11.mutex);
+            v4d3d11_framegen_copies_end();
+            v4d3d11.outImages.clear();
+            v4d3d11.outChain = XR_NULL_HANDLE;
+            v4d3d11.outLast = UINT32_MAX;
+            experiment.framegen = false;
+            return seen;
+        };
+        const auto rgb = [](uint32_t p) { return p & 0xffffffu; };
+        const uint32_t kColour = 51u | 153u << 8 | 102u << 16;
+        const size_t logStart = read_text(simqvfr::log_file()).size();
+        const Seen varjo = run({"Varjo OpenXR Runtime", true, nullptr});
+        const std::string lines = read_text(simqvfr::log_file()).substr(logStart);
+        const bool logged =
+            lines.find(
+                "framegen: the warp reads a copy taken before release (runtime Varjo OpenXR Runtime, which "
+                "shares a released image with its compositor; [experiment] framegen_copy_before_release=auto)") !=
+                std::string::npos &&
+            lines.find("framegen: copy before release: the output's 64x32 image") != std::string::npos;
+        const bool varjoOk = varjo.copy && rgb(varjo.pixel) == kColour && varjo.outIndex == 1 && varjo.copies == 1;
+        char what[320];
+        std::snprintf(
+            what, sizeof(what),
+            "framegen gate copy-before-release: runtime=Varjo source=%s pixel=0x%06x out_index=%d copies=%llu "
+            "logged=%d -> %s",
+            varjo.copy ? "copy" : "released", rgb(varjo.pixel), varjo.outIndex,
+            static_cast<unsigned long long>(varjo.copies), logged ? 1 : 0,
+            varjoOk && logged ? "PASS" : "CHECK (the warp's source isn't frame N as composed)");
+        simqvfr::log_line(what);
+        check(varjoOk && logged, what);
+        const Seen forcedOff = run({"Varjo OpenXR Runtime", true, L"0"});
+        const bool controlBlack = !forcedOff.copy && rgb(forcedOff.pixel) == 0 && forcedOff.copies == 0;
+        std::snprintf(what, sizeof(what),
+                      "framegen gate copy-before-release control: framegen_copy_before_release=0 source=released "
+                      "pixel=0x%06x -> %s",
+                      rgb(forcedOff.pixel),
+                      controlBlack ? "FAIL as it must" : "CHECK (the released image wasn't black)");
+        simqvfr::log_line(what);
+        check(controlBlack, what);
+        const Seen steam = run({"SteamVR/OpenXR", false, nullptr});
+        check(!steam.copy && steam.copies == 0 && steam.outIndex == 1,
+              "copy before release: another runtime reads the released image as before (no copy, no memory)");
+        const Seen forcedOn = run({"SteamVR/OpenXR", false, L"1"});
+        check(forcedOn.copy && rgb(forcedOn.pixel) == kColour && forcedOn.copies == 1,
+              "copy before release: framegen_copy_before_release=1 copies on any runtime");
+        DeleteFileW(ini.c_str());
+        next.ReleaseSwapchainImage = nullptr;
+        blackContext = nullptr;
+        framegen_copy_for_runtime("", false);
     }
     return test_result();
 }

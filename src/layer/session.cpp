@@ -350,17 +350,23 @@ static void focus_layer_alpha_for_runtime(XrInstance instance) {
          encoded ? "in sRGB-encoded values (Pimax blends those)" : "in linear light (as OpenXR says)");
 }
 
-// copy_at_release unset in the ini: on for Varjo's runtime only. Varjo shares a released swapchain image with its
-// compositor, so the D3D11 compositor's reads at xrEndFrame came back black or stale (issue 61); other runtimes give
-// the image as released and skip the copy's GPU time and memory.
+// Varjo's runtime shares a released swapchain image with its compositor: a read after xrReleaseSwapchainImage comes
+// back black or stale (issue 61). Other runtimes give the image as released.
+static bool runtime_shares_released(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("varjo") != std::string::npos;
+}
+
+// copy_at_release unset in the ini: on for a runtime that shares released images (runtime_shares_released), so the
+// D3D11 compositor's reads at xrEndFrame aren't black; other runtimes skip the copy's GPU time and memory.
 static void copy_at_release_for_runtime(XrInstance instance) {
     if (!experiment.views4ComposeD3D11 || game->qvfr_separate_views())
         return;  // not read from the game's swapchain image (LMU: its own eye images)
     const std::string name = runtime_name(instance);
     const bool known = !name.empty();
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    experiment.copyAtRelease = lower.find("varjo") != std::string::npos;
+    experiment.copyAtRelease = runtime_shares_released(name);
     logf("experiment: copy_at_release for the runtime %s: %s", known ? name.c_str() : "(unknown)",
          experiment.copyAtRelease ? "on (Varjo shares a released image: composed from a copy taken at release)"
                                   : "off (the released image read at xrEndFrame; [experiment] copy_at_release=1 forces it)");
@@ -386,6 +392,10 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
         copy_at_release_for_runtime(instance);
+    if (XR_SUCCEEDED(r)) {
+        const std::string name = runtime_name(instance);
+        framegen_copy_for_runtime(name, runtime_shares_released(name));
+    }
     if (XR_SUCCEEDED(r)) {
         {
             std::lock_guard guard(quad.mutex);
@@ -495,6 +505,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.outChain = XR_NULL_HANDLE;  // the session's: destroyed with it
         v4d3d11.outImages.clear();
         v4d3d11.outLast = v4d3d11.focusLast = UINT32_MAX;
+        v4d3d11_framegen_copies_end();
         v4d3d11.outDensity = {};
         v4d3d11.retiredChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.retiredFrames = 0;

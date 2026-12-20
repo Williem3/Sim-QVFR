@@ -1866,6 +1866,23 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   the game's back after (the core's own services already do this for their work).
 - **Field:** none: your own draws.
 
+### Flickering black frames on Varjo headsets
+
+- **See it:** with frame generation on, every other frame is black (or stale) on a Varjo headset; the same game is
+  fine with frame generation off, and on other headsets.
+- **Log:** at the session's start, `framegen: the warp reads the released output image (runtime Varjo ...)` (the bug)
+  or, with the fix, `framegen: the warp reads a copy taken before release (runtime Varjo ..., which shares a released
+  image with its compositor; [experiment] framegen_copy_before_release=auto)`, then
+  `framegen: copy before release: the output's WxH image ... copied before each release`.
+- **Cause:** in the core: the generated frame was warped from the image the real frame was composed into, read after
+  that image went back to the runtime (xrReleaseSwapchainImage). Varjo's runtime shares a released image with its
+  compositor, so the read came back black.
+- **Fix:** in the core: on such a runtime the composed image (and the focus layer's) is copied just before its
+  release and the warp reads the copy; other runtimes read the released image as before, with no copy.
+  `[experiment] framegen_copy_before_release=1` / `0` forces it on or off for an A/B. Your own mod's reads of the
+  game's swapchain images have the same trap: read the game's own render targets, never a released swapchain image.
+- **Field:** none.
+
 ## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.

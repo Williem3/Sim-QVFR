@@ -4,11 +4,13 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "engine/context_hooks.h"
 #include "engine/d3d11_copy_guard.h"
 #include "probe/frame_parts.h"
 #include "games/adapter.h"
@@ -385,6 +387,108 @@ void v4d3d11_hold_released(XrSwapchain swapchain) {
              "composed from the copy, not the runtime's image",
              desc.Width, desc.Height, static_cast<unsigned>(desc.Format), static_cast<void*>(swapchain));
     }
+}
+
+namespace {
+// Frame generation on a runtime that shares released images (framegen_copy_before_release): our chain's image as it
+// went out, copied just before its release; the slot between reads this, not the released image (black on Varjo).
+// Under v4d3d11.mutex.
+struct FgHeld {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> copy;
+    uint32_t index = UINT32_MAX;  // the chain's image it holds (UINT32_MAX: none, read the released image)
+};
+FgHeld fgHeldOut, fgHeldFocus;
+uint64_t fgHeldCopies = 0, fgHeldFailed = 0;
+bool fgHeldFailLogged = false;
+
+uint64_t texture_bytes(const D3D11_TEXTURE2D_DESC& d) {
+    const uint64_t bpp =
+        d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? 8 : 4;
+    return static_cast<uint64_t>(d.Width) * d.Height * d.ArraySize * d.SampleDesc.Count * bpp;
+}
+
+// Before `image` (chain image `index`) is released: copied into `held` when the copy is on and frame generation is.
+void fg_hold(FgHeld& held, ID3D11Texture2D* image, uint32_t index, const char* what) {
+    held.index = UINT32_MAX;  // set again only by a copy taken now
+    if (!experiment.framegen || !framegen_copy_before_release() || !image) {
+        held.copy.Reset();
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    image->GetDesc(&desc);
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    image->GetDevice(&device);
+    if (held.copy) {
+        D3D11_TEXTURE2D_DESC have;
+        held.copy->GetDesc(&have);
+        Microsoft::WRL::ComPtr<ID3D11Device> haveDevice;
+        held.copy->GetDevice(&haveDevice);
+        if (haveDevice != device || have.Width != desc.Width || have.Height != desc.Height ||
+            have.Format != desc.Format || have.ArraySize != desc.ArraySize || have.MipLevels != desc.MipLevels ||
+            have.SampleDesc.Count != desc.SampleDesc.Count)
+            held.copy.Reset();  // the chain made again (live size) or a new session's device
+    }
+    if (!held.copy) {
+        D3D11_TEXTURE2D_DESC own = desc;
+        own.Usage = D3D11_USAGE_DEFAULT;
+        own.CPUAccessFlags = 0;
+        own.MiscFlags = 0;  // not shared: the runtime's flags stay on its own image
+        own.BindFlags = desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        own.BindFlags |= D3D11_BIND_SHADER_RESOURCE;  // the warp samples it
+        const HRESULT hr = device->CreateTexture2D(&own, nullptr, &held.copy);
+        if (FAILED(hr)) {
+            ++fgHeldFailed;
+            if (!fgHeldFailLogged) {
+                fgHeldFailLogged = true;
+                logf(
+                    "framegen: copy before release: the %s's %ux%u image (format %u) can't be copied "
+                    "(CreateTexture2D 0x%08lX): the slot between reads the released image (black on a runtime that "
+                    "shares it)",
+                    what, desc.Width, desc.Height, static_cast<unsigned>(desc.Format), static_cast<unsigned long>(hr));
+            }
+            return;
+        }
+        logf(
+            "framegen: copy before release: the %s's %ux%u image (format %u, %u slices) copied before each release, "
+            "%.1f MB of our own; the slot between reads the copy",
+            what, desc.Width, desc.Height, static_cast<unsigned>(desc.Format), desc.ArraySize,
+            static_cast<double>(texture_bytes(desc)) / (1024.0 * 1024.0));
+    }
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;  // the layer's copy, not the game's: its adapter's hooks don't take it
+    context->CopyResource(held.copy.Get(), image);
+    held.index = index;
+    ++fgHeldCopies;
+}
+}  // namespace
+
+void v4d3d11_release_output(uint32_t index) {
+    if (index < v4d3d11.outImages.size())
+        fg_hold(fgHeldOut, v4d3d11.outImages[index], index, "output");  // before the runtime shares it
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+    v4d3d11.outLast = index;
+}
+
+void v4d3d11_framegen_copies(uint64_t& copies, uint64_t& failed, uint64_t& bytes) {
+    std::lock_guard guard(v4d3d11.mutex);
+    copies = std::exchange(fgHeldCopies, 0);
+    failed = std::exchange(fgHeldFailed, 0);
+    bytes = 0;
+    for (const FgHeld* h : {&fgHeldOut, &fgHeldFocus})
+        if (h->copy) {
+            D3D11_TEXTURE2D_DESC d;
+            h->copy->GetDesc(&d);
+            bytes += texture_bytes(d);
+        }
+}
+
+void v4d3d11_framegen_copies_end() {
+    fgHeldOut = FgHeld{};
+    fgHeldFocus = FgHeld{};
+    fgHeldCopies = fgHeldFailed = 0;
+    fgHeldFailLogged = false;
 }
 
 // The game's image (eye columns: the whole target in the first eye's swapchain) to the game's adapter, with each
@@ -883,6 +987,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
         d3d11_capture_acquired(v4d3d11.focusChain, index);
         d3d11_capture_release(v4d3d11.focusChain, endFrames);
     }
+    fg_hold(fgHeldFocus, v4d3d11.focusImages[index], index, "focus layer");  // before the runtime shares it
     next.ReleaseSwapchainImage(v4d3d11.focusChain, &release);
     v4d3d11.focusLast = index;
     if (!ok)
@@ -1035,8 +1140,7 @@ bool v4d3d11_fixed_upscale(XrSession session, const XrCompositionLayerProjection
     }
     {
         FramePartTimer part(FramePart::chain);
-        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
-        v4d3d11.outLast = index;
+        v4d3d11_release_output(index);
     }
     if (!ok)
         return false;
@@ -1299,8 +1403,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     }
     {
         FramePartTimer part(FramePart::chain);
-        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
-        v4d3d11.outLast = outIndex;
+        v4d3d11_release_output(outIndex);
     }
     if (!ok)
         return fallback("compose failed");
@@ -1388,6 +1491,8 @@ int v4d3d11_out_index(ID3D11Texture2D* image) {
     for (size_t i = 0; i < v4d3d11.outImages.size(); ++i)
         if (v4d3d11.outImages[i] == image)
             return static_cast<int>(i);
+    if (image && image == fgHeldOut.copy.Get() && fgHeldOut.index < v4d3d11.outImages.size())
+        return static_cast<int>(fgHeldOut.index);
     return -1;
 }
 
@@ -1421,14 +1526,16 @@ bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t
     if (chain == v4d3d11.outChain) {
         if (v4d3d11.outLast >= v4d3d11.outImages.size())
             return false;
-        *image = v4d3d11.outImages[v4d3d11.outLast];
+        // A runtime that shares released images: the copy taken before the release (fg_hold).
+        *image = fgHeldOut.index == v4d3d11.outLast ? fgHeldOut.copy.Get() : v4d3d11.outImages[v4d3d11.outLast];
         *format = v4d3d11.outFormat;
         return true;
     }
     if (chain == v4d3d11.focusChain) {
         if (v4d3d11.focusLast >= v4d3d11.focusImages.size())
             return false;
-        *image = v4d3d11.focusImages[v4d3d11.focusLast];
+        *image =
+            fgHeldFocus.index == v4d3d11.focusLast ? fgHeldFocus.copy.Get() : v4d3d11.focusImages[v4d3d11.focusLast];
         *format = v4d3d11.focusFormat;
         return true;
     }
