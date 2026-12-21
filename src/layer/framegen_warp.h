@@ -1112,7 +1112,15 @@ float2 push(float2 q) {
     return f;
 }
 float distance_at(float2 q) {
-    float2 uv = outer_uv(tangents(q));
+    float2 t = tangents(q);
+    if (focus.x > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) >= 0.5) {
+            int2 ftexel = clamp(int2(fuv * focus.zw + jit.zw), int2(0, 0), int2(focus.zw) - 1);
+            return distance_of(focusDepthIn.Load(int3(ftexel, 0)));
+        }
+    }
+    float2 uv = outer_uv(t);
     if (!inside(uv))
         return 1e30;
     int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
@@ -1546,11 +1554,15 @@ float4 shade(float4 pos) {
         float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
         float apartPx = length(fp - fq);
         float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, apartPx);
-        float farther = 0;
-        if (apart > 0)
-            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
+        float farther = 0, nearer = 0;
+        if (apart > 0) {
+            float dq = max(distance_at(q), 1e-6), dp = max(distance_at(p), 1e-6);
+            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
+            nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
+        }
         float disocc = apart * farther;
-        blend = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, disocc);
+        float occ = apart * nearer;
+        blend = cnt.y > 0 ? max(unsettled * (1 - disocc), occ) : max(unsettled, max(disocc, occ));
     }
     // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
     float held = max(mismatch(q, fq), mismatch(p, fp));
@@ -1566,10 +1578,15 @@ float4 shade(float4 pos) {
         if (thr.w > 0) {
             float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
             float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, length(fp - fq));
-            float farther = apart > 0 ? smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5,
-                                                   distance_at(p) / max(distance_at(q), 1e-6)) : 0;
+            float farther = 0, nearer = 0;
+            if (apart > 0) {
+                float dq = max(distance_at(q), 1e-6), dp = max(distance_at(p), 1e-6);
+                farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
+                nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
+            }
             float disocc = apart * farther;
-            motion = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, disocc);
+            float occ = apart * nearer;
+            motion = cnt.y > 0 ? max(unsettled * (1 - disocc), occ) : max(unsettled, max(disocc, occ));
         }
         float3 pc = moved ? float3(0, 0.8, 0) : float3(0, 0.35, 0);
         pc = lerp(pc, float3(1, 0, 0), motion);

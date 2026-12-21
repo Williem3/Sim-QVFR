@@ -1,4 +1,5 @@
 #include "vectors_service.h"
+#include "d3d12_vectors.h"
 
 #include <windows.h>
 
@@ -1872,8 +1873,10 @@ int32_t make_locked(State& s, const char* mod, void* contextPtr, const SqvfrVect
     }
     Slot& slot = s.slots[view][purpose];
     char why[256];
+    if (in.api == 1)
+        return d3d12_vectors::make(mod, contextPtr, in, out);
     if (in.api != 0) {
-        std::snprintf(why, sizeof(why), "api %d isn't offered (0, D3D11, only in this version)", in.api);
+        std::snprintf(why, sizeof(why), "api %d isn't offered (0 D3D11 or 1 D3D12 only)", in.api);
         refuse(mod, view, purpose, &slot, why);
         return 0;
     }
@@ -2726,6 +2729,7 @@ void set_verbose(bool on) {
 }
 
 void session_ended() {
+    d3d12_vectors::session_ended();
     State& s = st();
     {  // the compile task finished before the layer could be unloaded (never at a frame: at the session's end)
         std::shared_future<GpuBlobs> blobs;

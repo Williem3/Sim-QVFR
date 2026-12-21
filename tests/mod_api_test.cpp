@@ -3898,6 +3898,27 @@ void host_vectors_older_mod() {
               padded.out.fresh == 1 && untouched,
           "vectors_make: an out struct cut short is written only as far as its size");
 
+    // ABI 1 append (2026-12-21): an older mod's SqvfrVectorsView (cut before depthState) and SqvfrVectorsOut
+    // (cut before flowBackend) still succeed with identical D3D11 behaviour and zero out-of-bounds writes.
+    {
+        SqvfrVectorsView preFlowIn = in;
+        preFlowIn.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, depthState));
+        struct PaddedFlow {
+            SqvfrVectorsOut out;
+            unsigned char guard[8];
+        } pf;
+        std::memset(&pf, 0xCD, sizeof(pf));
+        pf.out.size = static_cast<uint32_t>(offsetof(SqvfrVectorsOut, flowBackend));
+        const int32_t okFlow = h.vectors_make(&h, context.Get(), &preFlowIn, &pf.out);
+        const auto* fbytes = reinterpret_cast<const unsigned char*>(&pf.out);
+        bool fUntouched = true;
+        for (size_t i = offsetof(SqvfrVectorsOut, flowBackend); i < sizeof(pf); ++i)
+            fUntouched = fUntouched && fbytes[i] == 0xCD;
+        check(okFlow == 1 && pf.out.size == offsetof(SqvfrVectorsOut, flowBackend) && pf.out.width == W &&
+                  pf.out.fresh == 1 && fUntouched,
+              "vectors_make: ABI 1 compat (2026-12-21): view/out cut before D3D12 flow fields still work and leave tail untouched");
+    }
+
     // framegen_view_from: frame generation's fields, the rest as it was.
     SqvfrFramegenView fv = sqvfr::sized<SqvfrFramegenView>();
     fv.reactive = &fv;

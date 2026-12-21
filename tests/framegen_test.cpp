@@ -19,6 +19,7 @@
 
 #include "layer/framegen.h"
 #include "layer/framegen_d3d12.h"
+#include "engine/d3d12_vectors.h"
 #include "layer/framegen_warp.h"
 #include "layer/ini_diff.h"
 #include "engine/dlss_views_shaders.h"
@@ -1732,5 +1733,9 @@ int SIM_QVFR_TEST_MAIN() {
         blackContext = nullptr;
         framegen_copy_for_runtime("", false);
     }
+    // Native D3D12 geometric vectors + hybrid optical flow offline WARP gate: verifies 10 km static background,
+    // cockpit headBox protection (0 px error), and moving textured car picked up by hybrid flow.
+    check(simqvfr::d3d12_vectors::selftest_warp(),
+          "d3d12_vectors WARP gate: 10 km background, cockpit headBox (0 px), and moving textured car hybrid flow");
     return test_result();
 }

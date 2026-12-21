@@ -1283,9 +1283,10 @@ its own motion only where you hand it as **moving volumes** (below; appended 202
 
 **What you hand over** (`SqvfrVectorsView`, sized; `mod_api.h` has the convention in full above the struct):
 
-- `api` 0 (D3D11; anything else is refused), `view` (0-1 the eyes, 2-3 their focus views) and `purpose`:
+- `api` 0 (D3D11) or 1 (D3D12, appended 2026-12-21: `context` is `ID3D12GraphicsCommandList*`, `depth` is `ID3D12Resource*` in `depthState`; `out.motion`/`out.depth` and `out.motionTexture`/`out.depthTexture` are `ID3D12Resource*` resting in `NON_PIXEL_SHADER_RESOURCE`; anything else is refused), `view` (0-1 the eyes, 2-3 their focus views) and `purpose`:
   `SQVFR_VECTORS_FRAMEGEN` or `SQVFR_VECTORS_UPSCALER`. The core keeps one result per view and purpose, so asking for
   frame generation's vectors never wipes an upscaler's.
+- **D3D12 hybrid optical flow** (appended 2026-12-21, `api` = 1): set `flowColour` (`ID3D12Resource*` resolved scene colour in `flowColourState`), `flowRect` (or all 0 to reuse `rect`), and `flowFlags = SQVFR_VECTORS_FLOW_HYBRID` (`1`). The core runs geometric reprojection first, uses those vectors as external hints for optical flow (native NVOFA D3D12 on NVIDIA with automatic fallback to a vendor-neutral D3D12 compute flow on AMD/Intel; `[experiment] vectors_flow_backend=auto|nvofa|compute|off`), and merges flow only outside `headBox` and `[flowNearM, flowFarM]` where `|flow - geom| > flowThresholdPx`. `SqvfrVectorsOut` reports `flowBackend` (`0` none, `1` NVOFA, `2` compute), `flowActive`, and `flowReplacedPct`. Older mods and older cores see 0/null and behave unchanged.
 - `depth`: the view's depth texture (the `ID3D11Texture2D`), one sample, bound as a shader resource, `R32_FLOAT` or a
   typeless depth format (`R32_TYPELESS`, `R24G8_TYPELESS`, `R32G8X24_TYPELESS`, `R16_TYPELESS`), and `rect`: the view's
   x, y, width and height in it (the view's render size). A multisampled depth, or one no shader can read, is refused
