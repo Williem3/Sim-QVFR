@@ -108,6 +108,7 @@ Settings load_settings(const std::wstring& ini) {
     s.focusLayer = ini_flag(f, kFocusLayer);
     s.aceFourViews = read_int(ini, L"experiment", L"ace_multiview", 1) != 0;
     s.ownFg = ini_flag(f, kFramegenOn);
+    s.ownFgInterpolate = _wcsicmp(read_string(ini, kFramegenModeSection, kFramegenModeKey).c_str(), L"interpolate") == 0;
     s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
     s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
     s.ownFgHeadroom = ini_int(f, kFramegenAutoHeadroom);
@@ -278,6 +279,10 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     else if (ini_get(ini.c_str(), L"experiment", L"ace_multiview", kIniAbsent) != kIniAbsent)
         ok &= WritePrivateProfileStringW(L"experiment", L"ace_multiview", nullptr, ini.c_str()) != 0;
     ok &= write(ini, kFramegenOn, s.ownFg ? L"1" : L"0");
+    if (s.ownFgInterpolate)
+        ok &= write(ini, kFramegenModeSection, kFramegenModeKey, L"interpolate");
+    else if (_wcsicmp(read_string(ini, kFramegenModeSection, kFramegenModeKey).c_str(), L"copy") != 0)
+        ok &= write(ini, kFramegenModeSection, kFramegenModeKey, L"extrapolate");
     ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
     ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));
     ok &= write(ini, kFramegenAutoHeadroom, n(kFramegenAutoHeadroom.clamp(s.ownFgHeadroom)));

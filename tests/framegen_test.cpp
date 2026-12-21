@@ -1737,5 +1737,24 @@ int SIM_QVFR_TEST_MAIN() {
     // cockpit headBox protection (0 px error), and moving textured car picked up by hybrid flow.
     check(simqvfr::d3d12_vectors::selftest_warp(),
           "d3d12_vectors WARP gate: 10 km background, cockpit headBox (0 px), and moving textured car hybrid flow");
+    {  // Picture Perfect (bidirectional interpolation): mode parsing + depth-aware blend weights + shader compile.
+        check(warp_mode_of(L"interpolate") == FramegenMode::Interpolate &&
+                  warp_mode_of(L"INTERPOLATE") == FramegenMode::Interpolate &&
+                  warp_mode_of(L"extrapolate") == FramegenMode::Extrapolate &&
+                  warp_mode_of(L"copy") == FramegenMode::Copy &&
+                  warp_mode_of(L"") == FramegenMode::Extrapolate &&
+                  warp_mode_of(L"unknown") == FramegenMode::Extrapolate,
+              "warp_mode_of parses interpolate, extrapolate, copy, and defaults safely");
+        check(std::fabs(warp_interp_weight(20.0f, 20.0f, 1.25f) - 0.5f) < 1e-5f,
+              "warp_interp_weight: matching depths blend 50/50");
+        check(warp_interp_weight(100.0f, 10.0f, 1.25f) > 0.99f,
+              "warp_interp_weight: trailing disocclusion (N farther than N-1) picks N (1.0)");
+        check(warp_interp_weight(10.0f, 100.0f, 1.25f) < 0.01f,
+              "warp_interp_weight: leading occlusion (N-1 farther than N) picks N-1 (0.0)");
+        check(framegen_d3d12_native_selftest(),
+              "framegen_d3d12_native_selftest: compiles vs, ps, push_ps, luma_ps, dist_ps, and interp_ps");
+        check(framegen_d3d12_native_interp_warp_selftest(),
+              "framegen_d3d12_native_interp_warp_selftest: pixel-level WARP gate (slow/med/60px fast/diagonal/curved car)");
+    }
     return test_result();
 }

@@ -5,6 +5,7 @@
 
 #include <d3d11on12.h>
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <atomic>
@@ -46,11 +47,11 @@ struct Skip {
 
 // Native D3D12 warp state (dedicated DIRECT command queue, fence-synced with quad.queue).
 constexpr UINT kNativeFrames = 3;
-constexpr UINT kNativeDrawsPerFrame = 8;
+constexpr UINT kNativeDrawsPerFrame = 12;
 constexpr UINT kNativeDescsPerDraw = 16;  // 15 SRVs (t0..t14) + 1 UAV (u1)
 constexpr UINT kNativeDescsPerFrame = kNativeDrawsPerFrame * kNativeDescsPerDraw;
 constexpr UINT kNativeCbStride = 1024;    // >= sizeof(WarpConstants) (720), 256-byte aligned
-constexpr UINT kNativeRtvsPerFrame = 8;
+constexpr UINT kNativeRtvsPerFrame = 12;
 
 struct NativeTex {
     ComPtr<ID3D12Resource> res;
@@ -62,6 +63,14 @@ struct NativeTex {
 struct NativeLuma : NativeTex {
     XrTime time = 0;
     float orientation[4] = {0, 0, 0, 1};
+};
+
+struct NativeHistFrame {
+    NativeTex color;               // single full-res copy (updated in-place after interp_ps to halve VRAM)
+    NativeTex dist[2];             // quarter-res linear distance (R16_FLOAT) per eye (updated after interp_ps)
+    XrTime realTime = 0;
+    float orientation[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    bool valid = false;
 };
 
 struct NativeRetired {
@@ -82,9 +91,10 @@ struct NativeD3D12 {
     ComPtr<ID3D12CommandAllocator> alloc[kNativeFrames];
     ComPtr<ID3D12GraphicsCommandList> cmdList;
     ComPtr<ID3D12RootSignature> rootSig;
-    ComPtr<ID3DBlob> vsBlob, psBlob, pushPsBlob, lumaPsBlob;
-    ComPtr<ID3D12PipelineState> pushPso, lumaPso, warpPso;
+    ComPtr<ID3DBlob> vsBlob, psBlob, pushPsBlob, lumaPsBlob, distPsBlob, interpPsBlob;
+    ComPtr<ID3D12PipelineState> pushPso, lumaPso, warpPso, distPso, interpPso;
     DXGI_FORMAT warpPsoFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT interpPsoFormat = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12DescriptorHeap> srvHeap;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     UINT srvInc = 0, rtvInc = 0;
@@ -102,6 +112,10 @@ struct NativeD3D12 {
     UINT64 tsFreq = 0;
     NativeTex push[4];
     NativeLuma luma[2][2];
+    NativeHistFrame hist;
+    ComPtr<IDXGIAdapter3> adapter;
+    bool vramLogged = false;
+    uint32_t vramSkipCooldown = 0;
     std::vector<NativeRetired> retired;
     UINT frameCursor = 0;
     double gpuSumMs = 0, lastGpuMs = -1.0;
@@ -280,14 +294,22 @@ Wrapped* wrap_output(XrSwapchain chain, uint32_t index) {
 }
 
 // Native D3D12 helpers: shader compilation, PSO creation, texture ring, descriptor setup, and teardown.
-bool native_compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& out) {
+bool native_compile_src(const char* src, size_t len, const char* name, const char* entry, const char* profile,
+                        ComPtr<ID3DBlob>& out) {
     ComPtr<ID3DBlob> errors;
-    if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp-d3d12", nullptr, nullptr, entry,
-                             profile, 0, 0, &out, &errors)))
+    if (SUCCEEDED(D3DCompile(src, len, name, nullptr, nullptr, entry, profile, 0, 0, &out, &errors)))
         return true;
     logf("framegen: D3D12 native: shader %s compile failed: %s", entry,
          errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
     return false;
+}
+
+bool native_compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& out) {
+    return native_compile_src(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp-d3d12", entry, profile, out);
+}
+
+bool native_compile_interp(const char* entry, const char* profile, ComPtr<ID3DBlob>& out) {
+    return native_compile_src(kInterpShader, sizeof(kInterpShader) - 1, "framegen-interp-d3d12", entry, profile, out);
 }
 
 bool native_make_pso(ID3D12Device* device, ID3D12RootSignature* rs, ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rtvFormat,
@@ -338,6 +360,81 @@ bool native_ensure_tex(NativeD3D12& n, NativeTex& t, unsigned w, unsigned h, DXG
     return true;
 }
 
+UINT64 tex_bytes_per_pixel(DXGI_FORMAT fmt) {
+    switch (fmt) {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT: return 8ull;
+    default: return 4ull;
+    }
+}
+
+bool native_vram_allows(NativeD3D12& n, UINT64 addBytes, UINT64& usedMbOut, UINT64& budgetMbOut) {
+    usedMbOut = budgetMbOut = 0;
+    if (!n.adapter)
+        return true;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(n.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || info.Budget == 0)
+        return true;
+    usedMbOut = info.CurrentUsage / (1024ull * 1024ull);
+    budgetMbOut = info.Budget / (1024ull * 1024ull);
+    // Keep total usage below 82% of the OS budget (below d3d12_multiview's 85% shedding guard) so allocating
+    // Picture Perfect's history texture never triggers ring shedding and shuts off frame generation.
+    return (info.CurrentUsage + addBytes) * 100ull <= info.Budget * 82ull;
+}
+
+bool native_ensure_copy_tex(NativeD3D12& n, NativeTex& t, unsigned w, unsigned h, DXGI_FORMAT fmt) {
+    if (t.res && t.w == w && t.h == h && t.format == fmt)
+        return true;
+    if (n.vramSkipCooldown > 0) {
+        --n.vramSkipCooldown;
+        return false;
+    }
+    const UINT64 estBytes = static_cast<UINT64>(w) * h * tex_bytes_per_pixel(fmt);
+    UINT64 usedMb = 0, budgetMb = 0;
+    if (!native_vram_allows(n, estBytes, usedMb, budgetMb)) {
+        n.vramSkipCooldown = 120;
+        if (!n.vramLogged) {
+            n.vramLogged = true;
+            logf("framegen: D3D12 native interp: skipping %ux%u history allocation (%llu MB; VRAM %llu / %llu MB "
+                 "would exceed 82%% headroom); falling back to Lowest Latency",
+                 w, h, static_cast<unsigned long long>(estBytes / (1024ull * 1024ull)),
+                 static_cast<unsigned long long>(usedMb), static_cast<unsigned long long>(budgetMb));
+        }
+        return false;
+    }
+    if (t.res) {
+        n.retired.push_back({t.res, n.fenceValue});
+        t.res.Reset();
+        t.w = t.h = 0;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = fmt;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(n.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&t.res))))
+        return false;
+    t.w = w;
+    t.h = h;
+    t.format = fmt;
+    t.state = D3D12_RESOURCE_STATE_COPY_DEST;
+    return true;
+}
+
 void native_retire_collect(NativeD3D12& n) {
     if (!n.fence || n.retired.empty())
         return;
@@ -366,6 +463,11 @@ void native_shutdown(NativeD3D12& n) {
 bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue) {
     n.device = device;
     n.gameQueue = gameQueue;
+    {
+        ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+            factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&n.adapter));
+    }
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
@@ -391,7 +493,9 @@ bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQ
     }
     n.cmdList->Close();
     if (!native_compile("vs", "vs_5_0", n.vsBlob) || !native_compile("ps", "ps_5_0", n.psBlob) ||
-        !native_compile("push_ps", "ps_5_0", n.pushPsBlob) || !native_compile("luma_ps", "ps_5_0", n.lumaPsBlob))
+        !native_compile("push_ps", "ps_5_0", n.pushPsBlob) || !native_compile("luma_ps", "ps_5_0", n.lumaPsBlob) ||
+        !native_compile_interp("dist_ps", "ps_5_0", n.distPsBlob) ||
+        !native_compile_interp("interp_ps", "ps_5_0", n.interpPsBlob))
         return false;
 
     D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 15, 0, 0, 0};
@@ -423,8 +527,10 @@ bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQ
     if (!native_make_pso(device, n.rootSig.Get(), n.vsBlob.Get(), n.pushPsBlob.Get(), DXGI_FORMAT_R16G16_FLOAT,
                          n.pushPso) ||
         !native_make_pso(device, n.rootSig.Get(), n.vsBlob.Get(), n.lumaPsBlob.Get(), DXGI_FORMAT_R16_FLOAT,
-                         n.lumaPso)) {
-        log_line("framegen: D3D12 native: push/luma PSO creation failed");
+                         n.lumaPso) ||
+        !native_make_pso(device, n.rootSig.Get(), n.vsBlob.Get(), n.distPsBlob.Get(), DXGI_FORMAT_R16_FLOAT,
+                         n.distPso)) {
+        log_line("framegen: D3D12 native: push/luma/dist PSO creation failed");
         return false;
     }
     D3D12_DESCRIPTOR_HEAP_DESC shd{};
@@ -553,6 +659,674 @@ bool framegen_d3d12_native_luma_orientation(int eye, XrTime previousRealTime, un
             return true;
         }
     return false;
+}
+
+bool framegen_d3d12_native_hist_orientation(int eye, XrTime previousRealTime, float (&orientation)[4]) {
+    if (!framegen_d3d12_native_active() || eye < 0 || eye >= 2 || previousRealTime <= 0)
+        return false;
+    const NativeHistFrame& prev = fg12.native.hist;
+    if (prev.valid && prev.realTime == previousRealTime) {
+        std::memcpy(orientation, prev.orientation[eye], sizeof(orientation));
+        return true;
+    }
+    return false;
+}
+
+void framegen_d3d12_native_interp_reset() {
+    if (!framegen_d3d12_native_active())
+        return;
+    fg12.native.hist.valid = false;
+}
+
+bool framegen_d3d12_native_interp_present(XrSwapchain chain, const NativeD3D12WarpEye* eyes, size_t eyeCount,
+                                          bool canPresentInterp, uint32_t* countsOut, uint64_t countsSeqIn,
+                                          bool& countsReady, uint64_t& countsSeqOut, double& slotGpuMs,
+                                          int& outIndexUsed, int& frameIndexUsed) {
+    countsReady = false;
+    countsSeqOut = 0;
+    slotGpuMs = -1.0;
+    outIndexUsed = -1;
+    frameIndexUsed = -1;
+    if (!framegen_d3d12_native_active() || chain == XR_NULL_HANDLE || !eyes || eyeCount == 0 || eyeCount > 2)
+        return false;
+    const OwnScope own;
+    NativeD3D12& n = fg12.native;
+    native_retire_collect(n);
+
+    ID3D12Resource* frameN = eyes[0].frameN;
+    if (!frameN)
+        return false;
+    const D3D12_RESOURCE_DESC frameDesc = frameN->GetDesc();
+    const unsigned frameW = static_cast<unsigned>(frameDesc.Width);
+    const unsigned frameH = frameDesc.Height;
+    const DXGI_FORMAT rtvFmt = static_cast<DXGI_FORMAT>(eyes[0].format);
+
+    // Quarter-res distance per eye (1/4 each axis): keeps VRAM tiny (~6 MB/eye) while staying sharper than outer depth.
+    unsigned distW[2] = {}, distH[2] = {};
+    for (size_t i = 0; i < eyeCount; ++i) {
+        const int ei = eyes[i].eye & 1;
+        distW[ei] = std::max(1u, (eyes[i].lumaW + 1) / 2);
+        distH[ei] = std::max(1u, (eyes[i].lumaH + 1) / 2);
+    }
+
+    bool prevValid = canPresentInterp && n.hist.valid && n.hist.color.res && n.hist.color.w == frameW &&
+                     n.hist.color.h == frameH && n.hist.color.format == frameDesc.Format &&
+                     eyes[0].previousRealTime > 0 && n.hist.realTime == eyes[0].previousRealTime;
+    if (prevValid) {
+        for (size_t i = 0; i < eyeCount; ++i) {
+            const int ei = eyes[i].eye & 1;
+            const NativeTex& pd = n.hist.dist[ei];
+            if (!pd.res || pd.w != distW[ei] || pd.h != distH[ei]) {
+                prevValid = false;
+                break;
+            }
+        }
+    }
+
+    std::unique_lock lock(quad.mutex);
+    if (chain != quad.outChain)
+        return false;
+    const int submittedIdx = quad.fgSubmitted < quad.outImages.size() ? static_cast<int>(quad.fgSubmitted) : -1;
+
+    // Complete all fallible setup (PSO, fence wait, history/push allocations, command list reset) BEFORE acquiring
+    // quad.outChain so a VRAM-guard fallback or OOM never acquires and releases an undrawn swapchain image.
+    if (prevValid && (!n.interpPso || n.interpPsoFormat != rtvFmt)) {
+        ComPtr<ID3D12PipelineState> made;
+        if (!native_make_pso(n.device, n.rootSig.Get(), n.vsBlob.Get(), n.interpPsBlob.Get(), rtvFmt, made)) {
+            fg12.acquireFailed = "native interp PSO creation failed";
+            return false;
+        }
+        if (n.interpPso)
+            n.retired.push_back({n.interpPso, n.fenceValue});
+        n.interpPso = std::move(made);
+        n.interpPsoFormat = rtvFmt;
+    }
+
+    const UINT slot = n.frameCursor % kNativeFrames;
+    if (n.slotFence[slot] > 0 && !wait_native_fence(n, n.slotFence[slot], 200)) {
+        fg12.acquireFailed = "native interp allocator fence timed out";
+        return false;
+    }
+    n.slotRefs[slot].clear();
+    if (n.countsPending[slot]) {
+        n.countsPending[slot] = false;
+        if (countsOut) {
+            void* p = nullptr;
+            D3D12_RANGE r{0, static_cast<SIZE_T>(kWarpCountsTotal) * 4};
+            if (SUCCEEDED(n.countsReadback[slot]->Map(0, &r, &p)) && p) {
+                std::memcpy(countsOut, p, static_cast<size_t>(kWarpCountsTotal) * 4);
+                D3D12_RANGE none{0, 0};
+                n.countsReadback[slot]->Unmap(0, &none);
+                countsReady = true;
+                countsSeqOut = n.countsSeq[slot];
+            }
+        }
+    }
+    if (n.tsPending[slot] && n.tsReadback && n.tsFreq > 0) {
+        n.tsPending[slot] = false;
+        void* p = nullptr;
+        const SIZE_T off = static_cast<SIZE_T>(slot) * 2 * sizeof(UINT64);
+        D3D12_RANGE r{off, off + 2 * sizeof(UINT64)};
+        if (SUCCEEDED(n.tsReadback->Map(0, &r, &p)) && p) {
+            UINT64 t[2] = {};
+            std::memcpy(t, static_cast<const uint8_t*>(p) + off, sizeof(t));
+            D3D12_RANGE none{0, 0};
+            n.tsReadback->Unmap(0, &none);
+            if (t[1] >= t[0]) {
+                n.lastGpuMs = static_cast<double>(t[1] - t[0]) * 1000.0 / static_cast<double>(n.tsFreq);
+                n.gpuSumMs += n.lastGpuMs;
+                ++n.gpuSamples;
+                slotGpuMs = n.lastGpuMs;
+            }
+        }
+    }
+
+    // Ensure single history color + quarter-res depth targets (and push maps when interpolating).
+    if (!native_ensure_copy_tex(n, n.hist.color, frameW, frameH, frameDesc.Format)) {
+        fg12.acquireFailed = "native interp history color allocation failed";
+        return false;
+    }
+    for (size_t i = 0; i < eyeCount; ++i) {
+        const int ei = eyes[i].eye & 1;
+        if (!native_ensure_tex(n, n.hist.dist[ei], distW[ei], distH[ei], DXGI_FORMAT_R16_FLOAT)) {
+            fg12.acquireFailed = "native interp history depth allocation failed";
+            return false;
+        }
+        if (prevValid && !native_ensure_tex(n, n.push[ei], eyes[i].texW, eyes[i].texH, DXGI_FORMAT_R16G16_FLOAT)) {
+            fg12.acquireFailed = "native interp outer push allocation failed";
+            return false;
+        }
+    }
+
+    if (FAILED(n.alloc[slot]->Reset()) || FAILED(n.cmdList->Reset(n.alloc[slot].Get(), nullptr))) {
+        fg12.acquireFailed = "native interp command list reset failed";
+        return false;
+    }
+
+    // Now acquire the output chain's next image (all fallible setup above has already succeeded).
+    uint32_t outIndex = 0;
+    ID3D12Resource* target = nullptr;
+    bool acquiredOut = false;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (prevValid) {
+        fg12.acquireFailed = nullptr;
+        if (!quad.outPending.acquired && quad.outImages.size() >= 2 &&
+            acquire_wait(quad.outChain, quad.outPending, kImageWaitNs, kImageWaitTries, outIndex,
+                         "framegen: D3D12 native interp output wait") == XR_SUCCESS) {
+            if (outIndex < quad.outImages.size() && outIndex != quad.fgSubmitted) {
+                target = quad.outImages[outIndex];
+                acquiredOut = true;
+            } else {
+                next.ReleaseSwapchainImage(quad.outChain, &release);
+                fg12.acquireFailed = "the output's next image was frame N's";
+                prevValid = false;
+            }
+        } else {
+            fg12.acquireFailed = "the output's next image not to be had for interpolation";
+            prevValid = false;
+        }
+    }
+    const auto abort_out = [&]() {
+        if (acquiredOut)
+            next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    };
+
+    D3D12_RESOURCE_STATES nextCountsState = n.countsState;
+    D3D12_RESOURCE_STATES nextPushState[4] = {n.push[0].state, n.push[1].state, n.push[2].state, n.push[3].state};
+    D3D12_RESOURCE_STATES nextHistColorState = n.hist.color.state;
+    D3D12_RESOURCE_STATES nextHistDistState[2] = {n.hist.dist[0].state, n.hist.dist[1].state};
+
+    ID3D12GraphicsCommandList* cl = n.cmdList.Get();
+    if (n.tsHeap)
+        cl->EndQuery(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+
+    struct Tracked {
+        ID3D12Resource* res;
+        D3D12_RESOURCE_STATES state;
+    };
+    std::vector<Tracked> toRestore;
+    std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+    std::vector<ComPtr<ID3D12Resource>> slotRefs;
+    const auto retain = [&](ID3D12Resource* r) {
+        if (!r)
+            return;
+        for (const ComPtr<ID3D12Resource>& existing : slotRefs)
+            if (existing.Get() == r)
+                return;
+        slotRefs.emplace_back(r);
+    };
+    retain(frameN);
+    retain(n.hist.color.res.Get());
+    if (prevValid)
+        retain(target);
+    const auto add_input_barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES st) {
+        if (!r)
+            return;
+        retain(r);
+        if (!needs_psr_transition(st))
+            return;
+        for (const Tracked& t : toRestore)
+            if (t.res == r)
+                return;
+        toRestore.push_back({r, st});
+        preBarriers.push_back(make_barrier(r, st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+    };
+
+    for (size_t i = 0; i < eyeCount; ++i) {
+        const NativeD3D12WarpEye& e = eyes[i];
+        add_input_barrier(e.depth, static_cast<D3D12_RESOURCE_STATES>(e.depthState));
+        if (e.focus)
+            add_input_barrier(e.focusDepth, static_cast<D3D12_RESOURCE_STATES>(e.focusDepthState));
+        if (prevValid) {
+            add_input_barrier(e.motion, static_cast<D3D12_RESOURCE_STATES>(e.motionState));
+            if (e.focus)
+                add_input_barrier(e.focusMotion, static_cast<D3D12_RESOURCE_STATES>(e.focusMotionState));
+            add_input_barrier(e.reactive, static_cast<D3D12_RESOURCE_STATES>(e.reactiveState));
+            add_input_barrier(e.focusReactive, static_cast<D3D12_RESOURCE_STATES>(e.focusReactiveState));
+            add_input_barrier(e.glassOpaque, static_cast<D3D12_RESOURCE_STATES>(e.glassState));
+            add_input_barrier(e.glassComposed, static_cast<D3D12_RESOURCE_STATES>(e.glassState));
+            add_input_barrier(e.focusGlassOpaque, static_cast<D3D12_RESOURCE_STATES>(e.focusGlassState));
+            add_input_barrier(e.focusGlassComposed, static_cast<D3D12_RESOURCE_STATES>(e.focusGlassState));
+        }
+    }
+    if (prevValid) {
+        preBarriers.push_back(make_barrier(frameN, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        if (nextHistColorState != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+            preBarriers.push_back(
+                make_barrier(n.hist.color.res.Get(), nextHistColorState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+            nextHistColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        if (nextCountsState != D3D12_RESOURCE_STATE_COPY_DEST) {
+            preBarriers.push_back(make_barrier(n.countsBuf.Get(), nextCountsState, D3D12_RESOURCE_STATE_COPY_DEST));
+            nextCountsState = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+    }
+    if (!preBarriers.empty())
+        cl->ResourceBarrier(static_cast<UINT>(preBarriers.size()), preBarriers.data());
+
+    if (prevValid) {
+        cl->CopyBufferRegion(n.countsBuf.Get(), 0, n.countsZeroUpload.Get(), 0,
+                             static_cast<UINT64>(kWarpCountsTotal) * 4);
+        const D3D12_RESOURCE_BARRIER b =
+            make_barrier(n.countsBuf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cl->ResourceBarrier(1, &b);
+        nextCountsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+
+    ID3D12DescriptorHeap* heaps[] = {n.srvHeap.Get()};
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetGraphicsRootSignature(n.rootSig.Get());
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE srvCpuBase = n.srvHeap->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_GPU_DESCRIPTOR_HANDLE srvGpuBase = n.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpuBase = n.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    UINT drawIdx = 0, rtvIdx = 0;
+    bool overflow = false;
+
+    const auto alloc_rtv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
+        if (rtvIdx >= kNativeRtvsPerFrame) {
+            overflow = true;
+            return false;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE h = rtvCpuBase;
+        h.ptr += static_cast<SIZE_T>(slot * kNativeRtvsPerFrame + rtvIdx++) * n.rtvInc;
+        D3D12_RENDER_TARGET_VIEW_DESC rd{};
+        rd.Format = fmt;
+        rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        n.device->CreateRenderTargetView(res, &rd, h);
+        out = h;
+        return true;
+    };
+    const auto bind_draw = [&](const WarpConstants& c, ID3D12Resource* const (&srvs)[15],
+                               const DXGI_FORMAT (&fmts)[15], bool bindCounts) {
+        if (drawIdx >= kNativeDrawsPerFrame) {
+            overflow = true;
+            return false;
+        }
+        const UINT cbSlot = slot * kNativeDrawsPerFrame + drawIdx;
+        const SIZE_T cbOff = static_cast<SIZE_T>(cbSlot) * kNativeCbStride;
+        std::memcpy(n.cbMapped + cbOff, &c, sizeof(c));
+        cl->SetGraphicsRootConstantBufferView(0, n.cbUpload->GetGPUVirtualAddress() + cbOff);
+        const UINT descBase = slot * kNativeDescsPerFrame + drawIdx * kNativeDescsPerDraw;
+        for (UINT s = 0; s < 15; ++s) {
+            D3D12_CPU_DESCRIPTOR_HANDLE srvDst = srvCpuBase;
+            srvDst.ptr += static_cast<SIZE_T>(descBase + s) * n.srvInc;
+            write_srv_2d(n.device, srvs[s], fmts[s], srvDst);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpuBase;
+        uavCpu.ptr += static_cast<SIZE_T>(descBase + 15) * n.srvInc;
+        write_counts_uav(n.device, bindCounts ? n.countsBuf.Get() : nullptr, uavCpu);
+        D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = srvGpuBase;
+        srvGpu.ptr += static_cast<UINT64>(descBase) * n.srvInc;
+        D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpuBase;
+        uavGpu.ptr += static_cast<UINT64>(descBase + 15) * n.srvInc;
+        cl->SetGraphicsRootDescriptorTable(1, srvGpu);
+        cl->SetGraphicsRootDescriptorTable(2, uavGpu);
+        ++drawIdx;
+        return true;
+    };
+    const auto set_vp = [&](float x, float y, float w, float h) {
+        D3D12_VIEWPORT vp{x, y, w, h, 0.0f, 1.0f};
+        D3D12_RECT sc{static_cast<LONG>(x), static_cast<LONG>(y), static_cast<LONG>(x + w), static_cast<LONG>(y + h)};
+        cl->RSSetViewports(1, &vp);
+        cl->RSSetScissorRects(1, &sc);
+    };
+
+    // Step 1: When N-1 is in hist, run push + interp_ps reading frameN and hist (N-1) into target (N-0.5).
+    D3D12_CPU_DESCRIPTOR_HANDLE outRtv{};
+    if (prevValid)
+        alloc_rtv(target, rtvFmt, outRtv);
+
+    uint64_t eyesWarped = 0;
+    if (prevValid) {
+        for (size_t i = 0; i < eyeCount && !overflow; ++i) {
+            const NativeD3D12WarpEye& e = eyes[i];
+            const int ei = e.eye & 1;
+
+            // Outer push pass
+            if (nextPushState[ei] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                const D3D12_RESOURCE_BARRIER b =
+                    make_barrier(n.push[ei].res.Get(), nextPushState[ei], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                cl->ResourceBarrier(1, &b);
+                nextPushState[ei] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+                if (!alloc_rtv(n.push[ei].res.Get(), DXGI_FORMAT_R16G16_FLOAT, rtv))
+                    break;
+                cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                cl->SetPipelineState(n.pushPso.Get());
+                set_vp(0, 0, static_cast<float>(e.texW), static_cast<float>(e.texH));
+                ID3D12Resource* srvs[15] = {};
+                DXGI_FORMAT fmts[15] = {};
+                srvs[1] = e.motion;
+                srvs[2] = e.depth;
+                if (!bind_draw(e.pushOuter, srvs, fmts, false))
+                    break;
+                cl->DrawInstanced(3, 1, 0, 0);
+                const D3D12_RESOURCE_BARRIER b =
+                    make_barrier(n.push[ei].res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                cl->ResourceBarrier(1, &b);
+                nextPushState[ei] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+
+            // Focus push pass
+            const bool hasFocus = e.focus && e.focusMotion && e.focusTexW && e.focusTexH &&
+                                  native_ensure_tex(n, n.push[2 + ei], e.focusTexW, e.focusTexH, DXGI_FORMAT_R16G16_FLOAT);
+            if (hasFocus) {
+                if (n.push[2 + ei].state == D3D12_RESOURCE_STATE_RENDER_TARGET &&
+                    nextPushState[2 + ei] != D3D12_RESOURCE_STATE_RENDER_TARGET)
+                    nextPushState[2 + ei] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                if (nextPushState[2 + ei] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    const D3D12_RESOURCE_BARRIER b =
+                        make_barrier(n.push[2 + ei].res.Get(), nextPushState[2 + ei], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    cl->ResourceBarrier(1, &b);
+                    nextPushState[2 + ei] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                }
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+                if (!alloc_rtv(n.push[2 + ei].res.Get(), DXGI_FORMAT_R16G16_FLOAT, rtv))
+                    break;
+                cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                cl->SetPipelineState(n.pushPso.Get());
+                set_vp(0, 0, static_cast<float>(e.focusTexW), static_cast<float>(e.focusTexH));
+                ID3D12Resource* srvs[15] = {};
+                DXGI_FORMAT fmts[15] = {};
+                srvs[1] = e.focusMotion;
+                srvs[2] = e.focusDepth;
+                if (!bind_draw(e.pushFocus, srvs, fmts, false))
+                    break;
+                cl->DrawInstanced(3, 1, 0, 0);
+                const D3D12_RESOURCE_BARRIER b =
+                    make_barrier(n.push[2 + ei].res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                cl->ResourceBarrier(1, &b);
+                nextPushState[2 + ei] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+
+            // Bidirectional interpolation pass into target (N-0.5)
+            {
+                WarpConstants ic = e.warp;
+                ic.hist[1] = static_cast<float>(distW[ei]);
+                ic.hist[2] = static_cast<float>(distH[ei]);
+                if (!hasFocus) {
+                    ic.focus[0] = 0.0f;
+                    ic.react[1] = 0.0f;
+                    ic.glass[1] = 0.0f;
+                }
+                cl->OMSetRenderTargets(1, &outRtv, FALSE, nullptr);
+                cl->SetPipelineState(n.interpPso.Get());
+                set_vp(static_cast<float>(e.dstX), static_cast<float>(e.dstY), static_cast<float>(e.dstW),
+                       static_cast<float>(e.dstH));
+                ID3D12Resource* srvs[15] = {};
+                DXGI_FORMAT fmts[15] = {};
+                srvs[0] = e.frameN;
+                fmts[0] = rtvFmt;
+                srvs[1] = n.push[ei].res.Get();
+                srvs[2] = e.depth;
+                srvs[3] = hasFocus ? n.push[2 + ei].res.Get() : nullptr;
+                srvs[4] = hasFocus ? e.focusDepth : nullptr;
+                srvs[7] = e.reactive;
+                srvs[8] = hasFocus ? e.focusReactive : nullptr;
+                srvs[9] = e.glassOpaque;
+                srvs[10] = e.glassComposed;
+                srvs[11] = hasFocus ? e.focusGlassOpaque : nullptr;
+                srvs[12] = hasFocus ? e.focusGlassComposed : nullptr;
+                srvs[13] = n.hist.color.res.Get();
+                fmts[13] = rtvFmt;
+                srvs[14] = n.hist.dist[ei].res.Get();
+                if (!bind_draw(ic, srvs, fmts, true))
+                    break;
+                cl->DrawInstanced(3, 1, 0, 0);
+            }
+            ++eyesWarped;
+        }
+    }
+
+    // Step 2: Update single history color + quarter-res depth in-place with real frame N (used by held slot + next N-1).
+    if (!overflow) {
+        std::vector<D3D12_RESOURCE_BARRIER> copyPre;
+        copyPre.push_back(make_barrier(frameN,
+                                       prevValid ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                                 : D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                       D3D12_RESOURCE_STATE_COPY_SOURCE));
+        if (nextHistColorState != D3D12_RESOURCE_STATE_COPY_DEST) {
+            copyPre.push_back(
+                make_barrier(n.hist.color.res.Get(), nextHistColorState, D3D12_RESOURCE_STATE_COPY_DEST));
+            nextHistColorState = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        cl->ResourceBarrier(static_cast<UINT>(copyPre.size()), copyPre.data());
+        cl->CopyResource(n.hist.color.res.Get(), frameN);
+        D3D12_RESOURCE_BARRIER copyPost[2] = {
+            make_barrier(n.hist.color.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(frameN, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+        nextHistColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        cl->ResourceBarrier(2, copyPost);
+
+        for (size_t i = 0; i < eyeCount && !overflow; ++i) {
+            const NativeD3D12WarpEye& e = eyes[i];
+            const int ei = e.eye & 1;
+            NativeTex& dt = n.hist.dist[ei];
+            if (nextHistDistState[ei] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                const D3D12_RESOURCE_BARRIER b =
+                    make_barrier(dt.res.Get(), nextHistDistState[ei], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                cl->ResourceBarrier(1, &b);
+                nextHistDistState[ei] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+            if (!alloc_rtv(dt.res.Get(), DXGI_FORMAT_R16_FLOAT, rtv))
+                break;
+            WarpConstants dc = e.warp;
+            dc.hist[1] = static_cast<float>(distW[ei]);
+            dc.hist[2] = static_cast<float>(distH[ei]);
+            cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            cl->SetPipelineState(n.distPso.Get());
+            set_vp(0, 0, static_cast<float>(distW[ei]), static_cast<float>(distH[ei]));
+            ID3D12Resource* srvs[15] = {};
+            DXGI_FORMAT fmts[15] = {};
+            srvs[2] = e.depth;
+            srvs[4] = e.focus ? e.focusDepth : nullptr;
+            if (!bind_draw(dc, srvs, fmts, false))
+                break;
+            cl->DrawInstanced(3, 1, 0, 0);
+            const D3D12_RESOURCE_BARRIER b =
+                make_barrier(dt.res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cl->ResourceBarrier(1, &b);
+            nextHistDistState[ei] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+    }
+
+    if (overflow) {
+        cl->Close();
+        fg12.acquireFailed = "native interp draw or RTV descriptor budget exceeded";
+        return abort_out();
+    }
+
+    std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+    if (prevValid) {
+        postBarriers.push_back(
+            make_barrier(n.countsBuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        nextCountsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    for (const Tracked& t : toRestore)
+        postBarriers.push_back(make_barrier(t.res, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, t.state));
+    if (!postBarriers.empty())
+        cl->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+    if (prevValid)
+        cl->CopyBufferRegion(n.countsReadback[slot].Get(), 0, n.countsBuf.Get(), 0,
+                             static_cast<UINT64>(kWarpCountsTotal) * 4);
+
+    if (n.tsHeap && n.tsReadback) {
+        cl->EndQuery(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+        cl->ResolveQueryData(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, n.tsReadback.Get(),
+                             static_cast<UINT64>(slot) * 2 * sizeof(UINT64));
+    }
+    if (FAILED(cl->Close())) {
+        fg12.acquireFailed = "native interp command list close failed";
+        return abort_out();
+    }
+
+    n.countsState = nextCountsState;
+    for (int i = 0; i < 4; ++i)
+        n.push[i].state = nextPushState[i];
+    n.hist.color.state = nextHistColorState;
+    n.hist.dist[0].state = nextHistDistState[0];
+    n.hist.dist[1].state = nextHistDistState[1];
+    n.hist.realTime = eyes[0].realTime;
+    for (size_t i = 0; i < eyeCount; ++i)
+        std::memcpy(n.hist.orientation[eyes[i].eye & 1], eyes[i].orientation, sizeof(eyes[i].orientation));
+    n.hist.valid = true;
+
+    if (prevValid) {
+        n.countsPending[slot] = true;
+        n.countsSeq[slot] = countsSeqIn;
+    }
+    if (n.tsHeap && n.tsReadback)
+        n.tsPending[slot] = true;
+    n.slotRefs[slot] = std::move(slotRefs);
+    ++n.frameCursor;
+
+    if (n.keptFence > 0)
+        n.warpQueue->Wait(n.fence.Get(), n.keptFence);
+    ID3D12CommandList* lists[] = {cl};
+    n.warpQueue->ExecuteCommandLists(1, lists);
+    const UINT64 doneVal = n.fenceValue + 1;
+    if (SUCCEEDED(n.warpQueue->Signal(n.fence.Get(), doneVal))) {
+        n.fenceValue = doneVal;
+        n.slotFence[slot] = doneVal;
+        quad.queue->Wait(n.fence.Get(), doneVal);
+    } else {
+        n.slotFence[slot] = 0;
+    }
+
+    if (prevValid) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        fg12.warped += eyesWarped;
+        ++fg12.ranSlots;
+        ++fg12.inPlaceSlots;
+        outIndexUsed = static_cast<int>(outIndex);
+        frameIndexUsed = submittedIdx;
+        return true;
+    }
+    return false;
+}
+
+bool framegen_d3d12_native_present_held(XrSwapchain chain, double& slotGpuMs, int& outIndexUsed) {
+    slotGpuMs = -1.0;
+    outIndexUsed = -1;
+    if (!framegen_d3d12_native_active() || chain == XR_NULL_HANDLE)
+        return false;
+    const OwnScope own;
+    NativeD3D12& n = fg12.native;
+    native_retire_collect(n);
+
+    NativeHistFrame& cur = n.hist;
+    if (!cur.valid || !cur.color.res)
+        return false;
+
+    std::unique_lock lock(quad.mutex);
+    if (chain != quad.outChain || quad.outPending.acquired || quad.outImages.size() < 2)
+        return false;
+    uint32_t outIndex = 0;
+    if (acquire_wait(quad.outChain, quad.outPending, kImageWaitNs, kImageWaitTries, outIndex,
+                     "framegen: D3D12 native held frame wait") != XR_SUCCESS)
+        return false;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (outIndex >= quad.outImages.size()) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    }
+    ID3D12Resource* target = quad.outImages[outIndex];
+    const D3D12_RESOURCE_DESC td = target->GetDesc();
+    if (td.Width != cur.color.w || td.Height != cur.color.h || td.Format != cur.color.format) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    }
+
+    const UINT slot = n.frameCursor % kNativeFrames;
+    if (n.slotFence[slot] > 0 && !wait_native_fence(n, n.slotFence[slot], 200)) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    }
+    n.slotRefs[slot].clear();
+    if (n.tsPending[slot] && n.tsReadback && n.tsFreq > 0) {
+        n.tsPending[slot] = false;
+        void* p = nullptr;
+        const SIZE_T off = static_cast<SIZE_T>(slot) * 2 * sizeof(UINT64);
+        D3D12_RANGE r{off, off + 2 * sizeof(UINT64)};
+        if (SUCCEEDED(n.tsReadback->Map(0, &r, &p)) && p) {
+            UINT64 t[2] = {};
+            std::memcpy(t, static_cast<const uint8_t*>(p) + off, sizeof(t));
+            D3D12_RANGE none{0, 0};
+            n.tsReadback->Unmap(0, &none);
+            if (t[1] >= t[0]) {
+                n.lastGpuMs = static_cast<double>(t[1] - t[0]) * 1000.0 / static_cast<double>(n.tsFreq);
+                n.gpuSumMs += n.lastGpuMs;
+                ++n.gpuSamples;
+                slotGpuMs = n.lastGpuMs;
+            }
+        }
+    }
+
+    if (FAILED(n.alloc[slot]->Reset()) || FAILED(n.cmdList->Reset(n.alloc[slot].Get(), nullptr))) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    }
+    ID3D12GraphicsCommandList* cl = n.cmdList.Get();
+    if (n.tsHeap)
+        cl->EndQuery(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+
+    D3D12_RESOURCE_BARRIER pre[2] = {};
+    UINT preN = 0;
+    pre[preN++] = make_barrier(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (cur.color.state != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        pre[preN++] = make_barrier(cur.color.res.Get(), cur.color.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->ResourceBarrier(preN, pre);
+
+    cl->CopyResource(target, cur.color.res.Get());
+
+    D3D12_RESOURCE_BARRIER post[2] = {
+        make_barrier(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        make_barrier(cur.color.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
+    cl->ResourceBarrier(2, post);
+
+    if (n.tsHeap && n.tsReadback) {
+        cl->EndQuery(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+        cl->ResolveQueryData(n.tsHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, n.tsReadback.Get(),
+                             static_cast<UINT64>(slot) * 2 * sizeof(UINT64));
+    }
+    if (FAILED(cl->Close())) {
+        next.ReleaseSwapchainImage(quad.outChain, &release);
+        return false;
+    }
+
+    cur.color.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if (n.tsHeap && n.tsReadback)
+        n.tsPending[slot] = true;
+    n.slotRefs[slot].emplace_back(target);
+    n.slotRefs[slot].emplace_back(cur.color.res.Get());
+    ++n.frameCursor;
+
+    ID3D12CommandList* lists[] = {cl};
+    n.warpQueue->ExecuteCommandLists(1, lists);
+    const UINT64 doneVal = n.fenceValue + 1;
+    if (SUCCEEDED(n.warpQueue->Signal(n.fence.Get(), doneVal))) {
+        n.fenceValue = doneVal;
+        n.slotFence[slot] = doneVal;
+        quad.queue->Wait(n.fence.Get(), doneVal);
+    } else {
+        n.slotFence[slot] = 0;
+    }
+
+    next.ReleaseSwapchainImage(quad.outChain, &release);
+    ++fg12.copied;
+    outIndexUsed = static_cast<int>(outIndex);
+    return true;
 }
 
 bool framegen_d3d12_native_warp_slot(XrSwapchain chain, const NativeD3D12WarpEye* eyes, size_t eyeCount,
@@ -1020,9 +1794,11 @@ bool framegen_d3d12_native_warp_slot(XrSwapchain chain, const NativeD3D12WarpEye
 }
 
 bool framegen_d3d12_native_selftest() {
-    ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs;
+    ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, distPs, interpPs;
     const bool shadersOk = native_compile("vs", "vs_5_0", vs) && native_compile("ps", "ps_5_0", ps) &&
-                           native_compile("push_ps", "ps_5_0", pushPs) && native_compile("luma_ps", "ps_5_0", lumaPs);
+                           native_compile("push_ps", "ps_5_0", pushPs) && native_compile("luma_ps", "ps_5_0", lumaPs) &&
+                           native_compile_interp("dist_ps", "ps_5_0", distPs) &&
+                           native_compile_interp("interp_ps", "ps_5_0", interpPs);
     const bool barriersOk = needs_psr_transition(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) &&
                             needs_psr_transition(D3D12_RESOURCE_STATE_RENDER_TARGET) &&
                             !needs_psr_transition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
@@ -1030,6 +1806,366 @@ bool framegen_d3d12_native_selftest() {
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
     return shadersOk && barriersOk && sizeof(WarpConstants) <= kNativeCbStride;
+}
+
+bool framegen_d3d12_native_interp_warp_selftest() {
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return false;
+    ComPtr<IDXGIAdapter> warpAdapter;
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter))))
+        return false;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+        return false;
+
+    NativeD3D12 n{};
+    if (!native_init(n, device.Get(), nullptr)) {
+        native_shutdown(n);
+        return false;
+    }
+    if (!native_make_pso(device.Get(), n.rootSig.Get(), n.vsBlob.Get(), n.interpPsBlob.Get(),
+                         DXGI_FORMAT_R8G8B8A8_UNORM, n.interpPso)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    constexpr unsigned kW = 256, kH = 128;
+    constexpr unsigned kDistW = kW / 4, kDistH = kH / 4;
+    const auto make_tex = [&](unsigned w, unsigned h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags,
+                              D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                                         IID_PPV_ARGS(&out)));
+    };
+    const auto make_buf = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state,
+                              ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = type;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                                         IID_PPV_ARGS(&out)));
+    };
+
+    ComPtr<ID3D12Resource> colorPrev, colorNow, depthPrev, depthNow, motionNow, pushTex, prevDistTex, outTex;
+    if (!make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, colorPrev) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, colorNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, depthPrev) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, depthNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, motionNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, pushTex) ||
+        !make_tex(kDistW, kDistH, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, prevDistTex) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, outTex)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRgba{}, fpR32{}, fpRg32{};
+    UINT64 szRgba = 0, szR32 = 0, szRg32 = 0;
+    const D3D12_RESOURCE_DESC dRgba = colorNow->GetDesc(), dR32 = depthNow->GetDesc(), dRg32 = motionNow->GetDesc();
+    device->GetCopyableFootprints(&dRgba, 0, 1, 0, &fpRgba, nullptr, nullptr, &szRgba);
+    device->GetCopyableFootprints(&dR32, 0, 1, 0, &fpR32, nullptr, nullptr, &szR32);
+    device->GetCopyableFootprints(&dRg32, 0, 1, 0, &fpRg32, nullptr, nullptr, &szRg32);
+
+    ComPtr<ID3D12Resource> upColorPrev, upColorNow, upDepthPrev, upDepthNow, upMotionNow, rbOut;
+    if (!make_buf(D3D12_HEAP_TYPE_UPLOAD, szRgba, D3D12_RESOURCE_STATE_GENERIC_READ, upColorPrev) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szRgba, D3D12_RESOURCE_STATE_GENERIC_READ, upColorNow) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szR32, D3D12_RESOURCE_STATE_GENERIC_READ, upDepthPrev) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szR32, D3D12_RESOURCE_STATE_GENERIC_READ, upDepthNow) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szRg32, D3D12_RESOURCE_STATE_GENERIC_READ, upMotionNow) ||
+        !make_buf(D3D12_HEAP_TYPE_READBACK, szRgba, D3D12_RESOURCE_STATE_COPY_DEST, rbOut)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    struct Scene {
+        const char* name;
+        int prevX0, prevY0, carW, carH;
+        int dx, dy;          // car motion from N-1 to N (pixels)
+        int roadDx, roadDy;  // background/road motion from N-1 to N (pixels, e.g. own car moving / spinning)
+        float velGradX;      // optional horizontal velocity gradient across car (curved panel test)
+        float headYawRad;    // optional head yaw rotation between N-1 and N (non-identity hrot test)
+    };
+    const Scene scenes[] = {
+        {"slow_4px", 80, 32, 60, 64, 4, 0, 0, 0, 0.0f, 0.0f},
+        {"med_16px", 60, 32, 60, 64, 16, 0, 0, 0, 0.0f, 0.0f},
+        {"fast_60px_left_to_right", 40, 32, 60, 64, 60, 0, 0, 0, 0.0f, 0.0f},
+        {"fast_60px_right_to_left", 150, 32, 60, 64, -60, 0, 0, 0, 0.0f, 0.0f},
+        {"oversteer_left_slide", 60, 32, 60, 64, 30, 0, 36, 0, 0.0f, 0.0f},
+        {"oversteer_right_slide", 136, 32, 60, 64, -30, 0, -36, 0, 0.0f, 0.0f},
+        {"spin_opposing_car_lr", 130, 32, 60, 64, -24, 0, 48, 0, 0.0f, 0.0f},
+        {"spin_opposing_car_rl", 66, 32, 60, 64, 24, 0, -48, 0, 0.0f, 0.0f},
+        {"diag_36x20px", 50, 20, 60, 56, 36, 20, 0, 0, 0.0f, 0.0f},
+        {"diag_pass_moving_road", 50, 20, 60, 56, 40, 16, -10, 4, 0.0f, 0.0f},
+        {"diag_reverse_moving_road", 146, 52, 60, 56, -40, -16, 10, -4, 0.0f, 0.0f},
+        {"curved_grad_20px", 60, 32, 60, 64, 20, 0, 0, 0, 0.08f, 0.0f},
+        {"head_yaw_turn_3deg", 80, 32, 60, 64, 16, 0, 0, 0, 0.0f, 0.05236f},
+    };
+
+    bool firstScene = true;
+    bool allPassed = true;
+    for (const Scene& sc : scenes) {
+        const int nowX0 = sc.prevX0 + sc.dx, nowY0 = sc.prevY0 + sc.dy;
+        const int midX0 = sc.prevX0 + sc.dx / 2, midY0 = sc.prevY0 + sc.dy / 2;
+
+        // Fill upload buffers: road = dark blue (20, 40, 200) at 100 m; car = bright red (230, 30, 20) at 10 m.
+        const auto fill_frame = [&](ID3D12Resource* upC, ID3D12Resource* upD, ID3D12Resource* upM, int cx0, int cy0,
+                                    bool writeMotion) {
+            uint8_t *pC = nullptr, *pD = nullptr, *pM = nullptr;
+            upC->Map(0, nullptr, reinterpret_cast<void**>(&pC));
+            upD->Map(0, nullptr, reinterpret_cast<void**>(&pD));
+            if (writeMotion)
+                upM->Map(0, nullptr, reinterpret_cast<void**>(&pM));
+            for (unsigned y = 0; y < kH; ++y) {
+                uint8_t* rowC = pC + static_cast<size_t>(y) * fpRgba.Footprint.RowPitch;
+                float* rowD = reinterpret_cast<float*>(pD + static_cast<size_t>(y) * fpR32.Footprint.RowPitch);
+                float* rowM = writeMotion ? reinterpret_cast<float*>(pM + static_cast<size_t>(y) * fpRg32.Footprint.RowPitch)
+                                          : nullptr;
+                for (unsigned x = 0; x < kW; ++x) {
+                    const bool inCar = static_cast<int>(x) >= cx0 && static_cast<int>(x) < cx0 + sc.carW &&
+                                       static_cast<int>(y) >= cy0 && static_cast<int>(y) < cy0 + sc.carH;
+                    if (inCar) {
+                        rowC[x * 4 + 0] = 230;
+                        rowC[x * 4 + 1] = 30;
+                        rowC[x * 4 + 2] = 20;
+                        rowC[x * 4 + 3] = 255;
+                        rowD[x] = 0.1f / 10.0f;  // reversed-Z: depth = 0.1 / distance
+                        if (rowM) {
+                            const float relX = static_cast<float>(static_cast<int>(x) - cx0) - sc.carW * 0.5f;
+                            // Motion vector points from N toward N-1: -(dx, dy)
+                            rowM[x * 2 + 0] = -(static_cast<float>(sc.dx) + sc.velGradX * relX);
+                            rowM[x * 2 + 1] = -static_cast<float>(sc.dy);
+                        }
+                    } else {
+                        rowC[x * 4 + 0] = 20;
+                        rowC[x * 4 + 1] = 40;
+                        rowC[x * 4 + 2] = 200;
+                        rowC[x * 4 + 3] = 255;
+                        rowD[x] = 0.1f / 100.0f;
+                        if (rowM) {
+                            rowM[x * 2 + 0] = -static_cast<float>(sc.roadDx);
+                            rowM[x * 2 + 1] = -static_cast<float>(sc.roadDy);
+                        }
+                    }
+                }
+            }
+            upC->Unmap(0, nullptr);
+            upD->Unmap(0, nullptr);
+            if (writeMotion)
+                upM->Unmap(0, nullptr);
+        };
+        const int headShiftPx = static_cast<int>(std::lround(-std::tan(sc.headYawRad) * (kW * 0.5f)));
+        fill_frame(upColorPrev.Get(), upDepthPrev.Get(), nullptr, sc.prevX0 + headShiftPx, sc.prevY0, false);
+        fill_frame(upColorNow.Get(), upDepthNow.Get(), upMotionNow.Get(), nowX0, nowY0, true);
+
+        n.alloc[0]->Reset();
+        n.cmdList->Reset(n.alloc[0].Get(), nullptr);
+        ID3D12GraphicsCommandList* cl = n.cmdList.Get();
+
+        if (!firstScene) {
+            D3D12_RESOURCE_BARRIER prep[8] = {
+                make_barrier(colorPrev.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(colorNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(depthPrev.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(depthNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(motionNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(pushTex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_barrier(prevDistTex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_barrier(outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            };
+            cl->ResourceBarrier(8, prep);
+        }
+        firstScene = false;
+
+        const auto copy_up = [&](ID3D12Resource* dst, ID3D12Resource* src, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp) {
+            D3D12_TEXTURE_COPY_LOCATION dl{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            D3D12_TEXTURE_COPY_LOCATION sl{src, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            sl.PlacedFootprint = fp;
+            cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        };
+        copy_up(colorPrev.Get(), upColorPrev.Get(), fpRgba);
+        copy_up(colorNow.Get(), upColorNow.Get(), fpRgba);
+        copy_up(depthPrev.Get(), upDepthPrev.Get(), fpR32);
+        copy_up(depthNow.Get(), upDepthNow.Get(), fpR32);
+        copy_up(motionNow.Get(), upMotionNow.Get(), fpRg32);
+
+        D3D12_RESOURCE_BARRIER toPsr[5] = {
+            make_barrier(colorPrev.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(colorNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(depthPrev.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(depthNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(motionNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        cl->ResourceBarrier(5, toPsr);
+
+        ID3D12DescriptorHeap* heaps[] = {n.srvHeap.Get()};
+        cl->SetDescriptorHeaps(1, heaps);
+        cl->SetGraphicsRootSignature(n.rootSig.Get());
+        cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const D3D12_CPU_DESCRIPTOR_HANDLE srvCpuBase = n.srvHeap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_GPU_DESCRIPTOR_HANDLE srvGpuBase = n.srvHeap->GetGPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpuBase = n.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        UINT drawIdx = 0, rtvIdx = 0;
+
+        const auto make_rtv = [&](ID3D12Resource* res, DXGI_FORMAT fmt) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = rtvCpuBase;
+            h.ptr += static_cast<SIZE_T>(rtvIdx++) * n.rtvInc;
+            D3D12_RENDER_TARGET_VIEW_DESC rd{};
+            rd.Format = fmt;
+            rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(res, &rd, h);
+            return h;
+        };
+        const auto draw_pass = [&](ID3D12PipelineState* pso, ID3D12Resource* rt, DXGI_FORMAT rtFmt, unsigned vw,
+                                   unsigned vh, const WarpConstants& c, ID3D12Resource* const (&srvs)[15]) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtv = make_rtv(rt, rtFmt);
+            cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            cl->SetPipelineState(pso);
+            D3D12_VIEWPORT vp{0, 0, static_cast<float>(vw), static_cast<float>(vh), 0, 1};
+            D3D12_RECT sr{0, 0, static_cast<LONG>(vw), static_cast<LONG>(vh)};
+            cl->RSSetViewports(1, &vp);
+            cl->RSSetScissorRects(1, &sr);
+            const SIZE_T cbOff = static_cast<SIZE_T>(drawIdx) * kNativeCbStride;
+            std::memcpy(n.cbMapped + cbOff, &c, sizeof(c));
+            cl->SetGraphicsRootConstantBufferView(0, n.cbUpload->GetGPUVirtualAddress() + cbOff);
+            const UINT base = drawIdx * kNativeDescsPerDraw;
+            for (UINT s = 0; s < 15; ++s) {
+                D3D12_CPU_DESCRIPTOR_HANDLE dst = srvCpuBase;
+                dst.ptr += static_cast<SIZE_T>(base + s) * n.srvInc;
+                write_srv_2d(device.Get(), srvs[s], DXGI_FORMAT_UNKNOWN, dst);
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpuBase;
+            uavCpu.ptr += static_cast<SIZE_T>(base + 15) * n.srvInc;
+            write_counts_uav(device.Get(), n.countsBuf.Get(), uavCpu);
+            D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = srvGpuBase;
+            srvGpu.ptr += static_cast<UINT64>(base) * n.srvInc;
+            D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpuBase;
+            uavGpu.ptr += static_cast<UINT64>(base + 15) * n.srvInc;
+            cl->SetGraphicsRootDescriptorTable(1, srvGpu);
+            cl->SetGraphicsRootDescriptorTable(2, uavGpu);
+            ++drawIdx;
+            cl->DrawInstanced(3, 1, 0, 0);
+        };
+
+        const WarpThresholds thr = warp_thresholds(90);
+        WarpConstants c{};
+        c.outTan[0] = -1, c.outTan[1] = 1, c.outTan[2] = 1, c.outTan[3] = -1;
+        c.outerTan[0] = -1, c.outerTan[1] = 1, c.outerTan[2] = 1, c.outerTan[3] = -1;
+        c.size[0] = kW, c.size[1] = kH, c.size[2] = kW, c.size[3] = kH;
+        c.src[0] = 0, c.src[1] = 0, c.src[2] = kW, c.src[3] = kH;
+        c.dst[0] = 0, c.dst[1] = 0, c.dst[2] = kW * 0.4f, c.dst[3] = 0.5f;
+        c.dsz[0] = kW, c.dsz[1] = kH;
+        c.thr[0] = thr.residualPx, c.thr[1] = thr.motionPx, c.thr[2] = thr.depthRatio, c.thr[3] = 1.0f;
+        c.misc[0] = 1.0f, c.misc[1] = 1.0f, c.misc[2] = 0.0f, c.misc[3] = 0.0f;
+        c.misc2[0] = 0.1f, c.misc2[1] = kWarpStill, c.misc2[2] = 1.0f;  // reversed-Z: 0.1 / distance
+        c.hrot0[0] = std::cos(sc.headYawRad);
+        c.hrot0[2] = std::sin(sc.headYawRad);
+        c.hrot1[1] = 1.0f;
+        c.hrot2[0] = -std::sin(sc.headYawRad);
+        c.hrot2[2] = std::cos(sc.headYawRad);
+        c.hist[0] = 1, c.hist[1] = kDistW, c.hist[2] = kDistH;
+
+        // Pass 1: dist_ps on N-1 depth -> prevDistTex
+        {
+            ID3D12Resource* srvs[15] = {};
+            srvs[2] = depthPrev.Get();
+            draw_pass(n.distPso.Get(), prevDistTex.Get(), DXGI_FORMAT_R16_FLOAT, kDistW, kDistH, c, srvs);
+            const D3D12_RESOURCE_BARRIER b = make_barrier(prevDistTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cl->ResourceBarrier(1, &b);
+        }
+        // Pass 2: push_ps on N motion + depth -> pushTex
+        {
+            ID3D12Resource* srvs[15] = {};
+            srvs[1] = motionNow.Get();
+            srvs[2] = depthNow.Get();
+            draw_pass(n.pushPso.Get(), pushTex.Get(), DXGI_FORMAT_R16G16_FLOAT, kW, kH, c, srvs);
+            const D3D12_RESOURCE_BARRIER b = make_barrier(pushTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cl->ResourceBarrier(1, &b);
+        }
+        // Pass 3: interp_ps -> outTex
+        {
+            ID3D12Resource* srvs[15] = {};
+            srvs[0] = colorNow.Get();
+            srvs[1] = pushTex.Get();
+            srvs[2] = depthNow.Get();
+            srvs[13] = colorPrev.Get();
+            srvs[14] = prevDistTex.Get();
+            draw_pass(n.interpPso.Get(), outTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, kW, kH, c, srvs);
+        }
+
+        const D3D12_RESOURCE_BARRIER toCopy =
+            make_barrier(outTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->ResourceBarrier(1, &toCopy);
+        D3D12_TEXTURE_COPY_LOCATION dl{rbOut.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dl.PlacedFootprint = fpRgba;
+        D3D12_TEXTURE_COPY_LOCATION sl{outTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        cl->Close();
+
+        ID3D12CommandList* lists[] = {cl};
+        n.warpQueue->ExecuteCommandLists(1, lists);
+        const UINT64 fv = ++n.fenceValue;
+        n.warpQueue->Signal(n.fence.Get(), fv);
+        wait_native_fence(n, fv, 5000);
+
+        uint8_t* pOut = nullptr;
+        D3D12_RANGE rr{0, static_cast<SIZE_T>(szRgba)};
+        rbOut->Map(0, &rr, reinterpret_cast<void**>(&pOut));
+        int badInterior = 0, badRoad = 0, totalInterior = 0, totalRoad = 0;
+        // Check every pixel outside a 2-pixel anti-aliasing margin around the exact midpoint car box.
+        for (unsigned y = 0; y < kH; ++y) {
+            const uint8_t* row = pOut + static_cast<size_t>(y) * fpRgba.Footprint.RowPitch;
+            for (unsigned x = 0; x < kW; ++x) {
+                const int ix = static_cast<int>(x), iy = static_cast<int>(y);
+                const bool strictlyCar =
+                    ix >= midX0 + 2 && ix < midX0 + sc.carW - 2 && iy >= midY0 + 2 && iy < midY0 + sc.carH - 2;
+                const bool strictlyRoad =
+                    ix < midX0 - 2 || ix >= midX0 + sc.carW + 2 || iy < midY0 - 2 || iy >= midY0 + sc.carH + 2;
+                const int r = row[x * 4 + 0], b = row[x * 4 + 2];
+                if (strictlyCar) {
+                    ++totalInterior;
+                    if (r < 200 || b > 50)
+                        ++badInterior;
+                } else if (strictlyRoad) {
+                    ++totalRoad;
+                    if (b < 170 || r > 50)
+                        ++badRoad;
+                }
+            }
+        }
+        D3D12_RANGE none{0, 0};
+        rbOut->Unmap(0, &none);
+        const bool ok = badInterior == 0 && badRoad == 0;
+        std::printf("     interp WARP [%s]: badCar=%d/%d badRoad=%d/%d -> %s\n", sc.name, badInterior, totalInterior,
+                    badRoad, totalRoad, ok ? "PASS" : "FAIL");
+        logf("framegen interp WARP gate [%s]: badCar=%d/%d badRoad=%d/%d -> %s", sc.name, badInterior, totalInterior,
+             badRoad, totalRoad, ok ? "PASS" : "FAIL");
+        allPassed = allPassed && ok;
+    }
+
+    native_shutdown(n);
+    return allPassed;
 }
 
 bool framegen_d3d12_composited() {
@@ -1419,6 +2555,7 @@ void framegen_d3d12_chain_destroyed(XrSwapchain chain) {
             wait_native_fence(n, n.fenceValue, 500);
         for (auto& refs : n.slotRefs)
             refs.clear();
+        n.hist.valid = false;
         native_retire_collect(n);
     }
     if (chain != XR_NULL_HANDLE && chain == fg12.outChain) {

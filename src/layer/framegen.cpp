@@ -118,6 +118,7 @@ struct KeptFrame {
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
+    bool interpHeld = false;          // Picture Perfect: real N held in native D3D12 history while N-0.5 was submitted
     std::vector<XrSwapchain> chains;  // every swapchain the frame shows (dropped if one of them goes)
     std::vector<XrSpace> spaces;      // every space its layers are in (dropped if one of them goes)
 };
@@ -755,7 +756,7 @@ WarpHead head_of(const Framegen::EyeRecord& now, const Framegen::EyeRecord& befo
 
 // A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
 void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s, XrTime displayTime) {
-    if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
+    if (warpSettings.mode == FramegenMode::Copy || v > 1)
         return;
     ComposedEyes eyes;
     games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
@@ -2179,35 +2180,39 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     return true;
 }
 
-// Native D3D12 warp path (dedicated DIRECT queue, no D3D11On12): builds NativeD3D12WarpEye per eye and executes the
-// slot through framegen_d3d12_native_warp_slot.
-void copy_kept_native_d3d12() {
-    KeptFrame& k = fg.kept;
+// Builds NativeD3D12WarpEye descriptors for either extrapolation (copy_kept_native_d3d12) or bidirectional
+// interpolation (framegen_keep).
+bool build_native_d3d12_eyes(KeptFrame& k, XrTime thisRealTime, XrTime prevRealTime, float fraction, bool forInterp,
+                             std::vector<KeptFrame::Source*>& inPlace, XrSwapchain& outChain,
+                             std::vector<NativeD3D12WarpEye>& eyes) {
+    inPlace.clear();
+    eyes.clear();
+    outChain = XR_NULL_HANDLE;
     if (k.sources.empty())
-        return;
-    const int64_t t0 = fg_qpc_ns();
-    std::vector<KeptFrame::Source*> inPlace;
+        return false;
     for (KeptFrame::Source& s : k.sources)
         if (s.warp && s.image12 && s.motion12 && s.original.imageArrayIndex == 0)
             inPlace.push_back(&s);
     if (inPlace.empty()) {
-        for (const KeptFrame::Source& s : k.sources)
-            framegen_d3d12_skipped(s.warp ? "no native D3D12 image or motion resource"
-                                          : "no vectors of its frame (none from the game's mod, or not fresh)");
-        return;
+        if (!forInterp) {
+            for (const KeptFrame::Source& s : k.sources)
+                framegen_d3d12_skipped(s.warp ? "no native D3D12 image or motion resource"
+                                              : "no vectors of its frame (none from the game's mod, or not fresh)");
+        }
+        return false;
     }
     if (inPlace.size() > 2) {
-        framegen_d3d12_skipped("more than two eyes in a native D3D12 slot", inPlace.size());
-        return;
+        if (!forInterp)
+            framegen_d3d12_skipped("more than two eyes in a native D3D12 slot", inPlace.size());
+        return false;
     }
-    const XrSwapchain outChain = inPlace[0]->original.swapchain;
-    bool sameChain = true;
+    outChain = inPlace[0]->original.swapchain;
     for (const KeptFrame::Source* s : inPlace)
-        sameChain &= s->original.swapchain == outChain;
-    if (!sameChain) {
-        framegen_d3d12_skipped("the eyes in more than one chain", inPlace.size());
-        return;
-    }
+        if (s->original.swapchain != outChain) {
+            if (!forInterp)
+                framegen_d3d12_skipped("the eyes in more than one chain", inPlace.size());
+            return false;
+        }
     const auto headConstants = [](WarpConstants& c, const WarpHead& h, const float (&tan)[4], float vecW, float vecH,
                                   unsigned texW, unsigned texH, float jx, float jy) {
         c.hmMisc[0] = h.on && texW && texH && vecW > 0 && vecH > 0 ? 1.0f : 0.0f;
@@ -2226,7 +2231,6 @@ void copy_kept_native_d3d12() {
     WarpPass& w = fg.warp;
     const WarpThresholds thr = warp_thresholds(warpSettings.suppression);
     const int headMode = warpSettings.headRemoval;
-    std::vector<NativeD3D12WarpEye> eyes;
     eyes.reserve(inPlace.size());
     for (KeptFrame::Source* sp : inPlace) {
         KeptFrame::Source& s = *sp;
@@ -2263,8 +2267,8 @@ void copy_kept_native_d3d12() {
         ne.focusGlassComposed = ne.focus ? s.focusGlassComposed12.Get() : nullptr;
         ne.glassState = s.glassState;
         ne.focusGlassState = s.focusGlassState;
-        ne.realTime = fg.realTime;
-        ne.previousRealTime = fg.previousRealTime;
+        ne.realTime = thisRealTime;
+        ne.previousRealTime = prevRealTime;
         std::memcpy(ne.orientation, s.orientation, sizeof(ne.orientation));
         ne.lumaW = (static_cast<unsigned>(g.outW) + 1) / 2;
         ne.lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
@@ -2278,7 +2282,7 @@ void copy_kept_native_d3d12() {
         c.dst[0] = static_cast<float>(r.offset.x), c.dst[1] = static_cast<float>(r.offset.y);
         c.dsz[0] = static_cast<float>(s.dstW), c.dsz[1] = static_cast<float>(s.dstH);
         c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
-        c.dst[3] = fg.fraction;
+        c.dst[3] = fraction;
         c.thr[0] = thr.residualPx, c.thr[1] = thr.motionPx, c.thr[2] = thr.depthRatio;
         c.thr[3] = thr.on && warpSettings.softBlend ? 1.0f : 0.0f;
         c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
@@ -2308,14 +2312,18 @@ void copy_kept_native_d3d12() {
             c.focus[0] = 1, c.focus[1] = s.focusFeather;
             c.focus[2] = static_cast<float>(s.focusTexW), c.focus[3] = static_cast<float>(s.focusTexH);
             c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
-            ++w.focusWarped;
+            if (!forInterp)
+                ++w.focusWarped;
         }
         c.cnt[0] = trim_on(warpSettings.trimCounts) ? static_cast<float>(kWarpCountMaskTrimmed) : 0.0f;
         c.cnt[1] = warpSettings.disocclusionBg ? 1.0f : 0.0f;
         w.countEvery = warp_count_every(c.cnt[0] > 0 ? kWarpCountMaskTrimmed : kWarpCountMaskDefault);
 
         float prevOri[4] = {};
-        if (framegen_d3d12_native_luma_orientation(e, fg.previousRealTime, ne.lumaW, ne.lumaH, prevOri)) {
+        const bool havePrevOri = forInterp
+                                     ? framegen_d3d12_native_hist_orientation(e, prevRealTime, prevOri)
+                                     : framegen_d3d12_native_luma_orientation(e, prevRealTime, ne.lumaW, ne.lumaH, prevOri);
+        if (havePrevOri) {
             float turn[9];
             warp_turn(prevOri, s.orientation, turn);
             for (int row = 0; row < 3; ++row) {
@@ -2324,10 +2332,14 @@ void copy_kept_native_d3d12() {
             }
             c.hist[0] = 1, c.hist[1] = static_cast<float>(ne.lumaW), c.hist[2] = static_cast<float>(ne.lumaH);
             c.hist[3] = kWarpColourMismatch;
-            ++w.checked;
+            if (!forInterp)
+                ++w.checked;
+        } else {
+            c.hrot0[0] = 1, c.hrot1[1] = 1, c.hrot2[2] = 1;
+            c.hist[1] = static_cast<float>(ne.lumaW), c.hist[2] = static_cast<float>(ne.lumaH);
         }
         // The head's motion to the slot (its predicted pose): drawn here, the slot's pose submitted (end_generated).
-        if (warpSettings.head && fg.slotPoseValid && e < 2) {
+        if (!forInterp && warpSettings.head && fg.slotPoseValid && e < 2) {
             const XrPosef& p = fg.slotPose[e];
             const float slotQ[4] = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
             float rel[9];
@@ -2354,15 +2366,17 @@ void copy_kept_native_d3d12() {
             ++fg.headSlots;
         }
         s.headed = c.head[3] > 0;
-        c.ui[1] = fg.cover ? 1.0f : 0.0f;
+        c.ui[1] = (!forInterp && fg.cover) ? 1.0f : 0.0f;
         if (ne.reactive || ne.focusReactive) {
             c.react[0] = ne.reactive ? 1.0f : 0.0f;
             c.react[1] = ne.focusReactive ? 1.0f : 0.0f;
             c.react[2] = warpSettings.reactiveThreshold;
             c.react[3] = static_cast<float>(reactive_bits());
             c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
-            ++w.reactiveEyes;
-            w.focusReactiveEyes += ne.focusReactive ? 1 : 0;
+            if (!forInterp) {
+                ++w.reactiveEyes;
+                w.focusReactiveEyes += ne.focusReactive ? 1 : 0;
+            }
         }
         const bool outerGlass = ne.glassOpaque && ne.glassComposed;
         const bool focusGlass = ne.focusGlassOpaque && ne.focusGlassComposed;
@@ -2372,12 +2386,61 @@ void copy_kept_native_d3d12() {
             c.glass[2] = warpSettings.glassThreshold;
             c.glass[3] = static_cast<float>(warp_glass_mode_run(warpSettings.glassMode));
             c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
-            ++w.glassEyes;
-            w.focusGlassEyes += focusGlass ? 1 : 0;
+            if (!forInterp) {
+                ++w.glassEyes;
+                w.focusGlassEyes += focusGlass ? 1 : 0;
+            }
         }
         ne.warp = c;
         eyes.push_back(ne);
     }
+    return !eyes.empty();
+}
+
+// Native D3D12 warp path (dedicated DIRECT queue, no D3D11On12): builds NativeD3D12WarpEye per eye and executes the
+// slot through framegen_d3d12_native_warp_slot (or presents the held real frame N in Picture Perfect / Interpolate).
+void copy_kept_native_d3d12() {
+    KeptFrame& k = fg.kept;
+    if (k.sources.empty())
+        return;
+    const int64_t t0 = fg_qpc_ns();
+    // Picture Perfect (Interpolate): if real frame N was held when N-0.5 was submitted on the real slot, present real N
+    // on this intermediate slot via a fast CopyResource (~0.1 ms GPU). On a late-frame cover, fall through to extrapolate.
+    if (warpSettings.mode == FramegenMode::Interpolate && k.interpHeld && !fg.cover) {
+        const XrSwapchain outChain = k.sources[0].original.swapchain;
+        double slotGpuMs = -1.0;
+        int outIndex = -1;
+        if (framegen_d3d12_native_present_held(outChain, slotGpuMs, outIndex)) {
+            k.interpHeld = false;
+            for (KeptFrame::Source& s : k.sources) {
+                if (s.original.swapchain == outChain) {
+                    const XrRect2Di& r = s.original.imageRect;
+                    auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(
+                        const_cast<XrCompositionLayerBaseHeader*>(k.layers[s.layer]));
+                    XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s.view].subImage;
+                    sub.imageRect = {r.offset, {s.dstW, s.dstH}};
+                    s.inPlace = true;
+                    ++fg.current.eyes;
+                    fg.current.genIndex = outIndex;
+                }
+            }
+            if (slotGpuMs >= 0.0) {
+                fg.gpu.lastMs = slotGpuMs;
+                fg.gpu.sumMs += slotGpuMs;
+                ++fg.gpu.count;
+            }
+            fg.copyNs += fg_qpc_ns() - t0;
+            ++fg.copySlots;
+            return;
+        }
+        k.interpHeld = false;
+    }
+    std::vector<KeptFrame::Source*> inPlace;
+    XrSwapchain outChain = XR_NULL_HANDLE;
+    std::vector<NativeD3D12WarpEye> eyes;
+    if (!build_native_d3d12_eyes(k, fg.realTime, fg.previousRealTime, fg.fraction, false, inPlace, outChain, eyes))
+        return;
+    WarpPass& w = fg.warp;
 
     std::vector<uint32_t> counts(kWarpCountsTotal, 0);
     bool countsReady = false;
@@ -2773,7 +2836,7 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
     fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
     ++fg.warp.fractions;
     fg.slotPoseValid = false;
-    if (warpSettings.head && warpSettings.mode == FramegenMode::Extrapolate) {
+    if (warpSettings.head && warpSettings.mode != FramegenMode::Copy) {
         // The slot's predicted eye poses, in the space of the kept frame's (first) projection layer.
         XrSpace space = XR_NULL_HANDLE;
         for (const XrCompositionLayerBaseHeader* l : fg.kept.layers)
@@ -3202,8 +3265,60 @@ bool framegen_keep(const XrFrameEndInfo* submitted) {
         return false;
     std::lock_guard guard(fg.mutex);
     fg.candidateReady = deep_copy(submitted, fg.candidate);
-    if (fg.candidateReady)
+    if (fg.candidateReady) {
         framegen_d3d12_mark_kept();
+        // Picture Perfect (Interpolate): copy real frame N into the 2-slot native D3D12 history ring and, when armed
+        // with N-1 in history, render midpoint N-0.5 into the next output image so next.EndFrame presents N-0.5 while
+        // real N is held for the intermediate slot.
+        if (warpSettings.mode == FramegenMode::Interpolate && framegen_d3d12_native_active() && submitted) {
+            if (!fg.armed) {
+                framegen_d3d12_native_interp_reset();
+            } else {
+                std::vector<KeptFrame::Source*> inPlace;
+                XrSwapchain outChain = XR_NULL_HANDLE;
+                std::vector<NativeD3D12WarpEye> eyes;
+                if (build_native_d3d12_eyes(fg.candidate, submitted->displayTime, fg.realTime, 0.5f, true, inPlace,
+                                            outChain, eyes)) {
+                    std::vector<uint32_t> counts(kWarpCountsTotal, 0);
+                    bool countsReady = false;
+                    uint64_t countsSeqOut = 0;
+                    double slotGpuMs = -1.0;
+                    int outIndex = -1, frameIndex = -1;
+                    if (framegen_d3d12_native_interp_present(outChain, eyes.data(), eyes.size(), true, counts.data(),
+                                                             fg.ringCount, countsReady, countsSeqOut, slotGpuMs,
+                                                             outIndex, frameIndex)) {
+                        fg.candidate.interpHeld = true;
+                        WarpPass& w = fg.warp;
+                        w.warped += inPlace.size();
+                        w.inPlace += inPlace.size();
+                        for (const NativeD3D12WarpEye& ne : eyes) {
+                            if (ne.focus)
+                                ++w.focusWarped;
+                            if (ne.reactive || ne.focusReactive) {
+                                ++w.reactiveEyes;
+                                w.focusReactiveEyes += ne.focusReactive ? 1 : 0;
+                            }
+                            if ((ne.glassOpaque && ne.glassComposed) || (ne.focusGlassOpaque && ne.focusGlassComposed)) {
+                                ++w.glassEyes;
+                                w.focusGlassEyes += (ne.focusGlassOpaque && ne.focusGlassComposed) ? 1 : 0;
+                            }
+                        }
+                        if (countsReady) {
+                            w.sampled += counts[0];
+                            w.suppressed += counts[1];
+                            w.moved += counts[2];
+                            w.edges += counts[3];
+                        }
+                        if (slotGpuMs >= 0.0) {
+                            fg.gpu.lastMs = slotGpuMs;
+                            fg.gpu.sumMs += slotGpuMs;
+                            ++fg.gpu.count;
+                        }
+                    }
+                }
+            }
+        }
+    }
     return fg.candidateReady;
 }
 
@@ -4337,7 +4452,9 @@ bool framegen_copy_before_release() {
 
 void framegen_configure(const wchar_t* ini) {
     FramegenWarpSettings w;
-    w.mode = framegen_mode_copy(ini) ? FramegenMode::Copy : FramegenMode::Extrapolate;
+    wchar_t modeText[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", modeText, 32, ini);
+    w.mode = warp_mode_of(modeText);
     w.motionLimitPercent =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
     w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);
@@ -4403,12 +4520,13 @@ void framegen_configure(const wchar_t* ini) {
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
     fg.automatic.headroomShare = w.autoHeadroomPercent / 100.0;
     fg.automatic.cycleNs = static_cast<int64_t>(w.autoCycleSeconds) * 1'000'000'000;
-    fg.pacer.cover = w.cover && w.mode == FramegenMode::Extrapolate;
+    fg.pacer.cover = w.cover && w.mode != FramegenMode::Copy;
     logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, reactive threshold %.2f "
          "(live), debug %d, the head's motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
          w.automatic ? "Automatic" : "Fixed",
-         w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
-                                      : "the slot between extrapolated half a game frame on",
+         w.mode == FramegenMode::Copy          ? "the slot between a copy of the last frame"
+         : w.mode == FramegenMode::Interpolate ? "Picture Perfect (bidirectional interpolation between N-1 and N)"
+                                               : "Lowest Latency (extrapolated half a game frame on)",
          w.motionLimitPercent, w.suppression, w.reactiveThreshold, w.debug,
          w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
          w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
