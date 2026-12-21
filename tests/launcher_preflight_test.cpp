@@ -107,6 +107,8 @@ int SIM_QVFR_TEST_MAIN() {
                   build_state("00", false) == BuildState::Unsupported &&
                   build_state(ace::kBuilds[0], false) == BuildState::Supported &&
                   build_state("3f92e5da45c940868adde809c1aed837bbf3f8dabf923ce87cddc6d0b84199d3", false) ==
+                      BuildState::Supported &&
+                  build_state("a8d671543a04dbe0797c00e762be70a70bd52400d491074c874dea899ce4b3a1", false) ==
                       BuildState::Supported,
               "preflight: build_state from the exe's hash");
         // The games: found by exe name in any case; the launcher starts ACE; ACC's build isn't ACE's.
@@ -142,7 +144,10 @@ int SIM_QVFR_TEST_MAIN() {
                       lmu::kGame.openComposite == nullptr && lmu::kGame.features.fovCrop && lmu::kGame.features.helmet &&
                       lmu::kGame.features.liveResolution &&
                       simqvfr::games::game_for_exe(L"le mans ultimate.exe") == &lmu::kGame &&
-                      simqvfr::games::supported_build(lmu::kGame, lmu::kBuilds[0]) && lmuAntiCheatListed,
+                      simqvfr::games::supported_build(lmu::kGame, lmu::kBuilds[0]) &&
+                      simqvfr::games::supported_build(
+                          lmu::kGame, "1cfbeb123d0314589e18e4bb406278d0112754d6604fca8c3bab11417ad9eccc") &&
+                      lmuAntiCheatListed,
                   "games: Le Mans Ultimate's identity (own OpenXR, +XR, FOV crop, helmet and live resolution, "
                   "anti-cheat listed)");
         }

@@ -9,9 +9,11 @@
 namespace lmu {
 
 // 1.4.2.0 (Core\Version.txt 1.4200), Steam build; 1.5 (Steam build of early December 2026, its hash from a
-// user's 2.0.1 log, where its YEBIS copy and composite matched by checksum: issue 66).
+// user's 2.0.1 log, where its YEBIS copy and composite matched by checksum: issue 66); 1.5.0.0 (Steam build of
+// 2026-12-16, in players' hands with 2.0.5).
 inline constexpr const char* kBuilds[] = {"66942337813b301b87d12edfa330f33354a2a4b8cd9b048885cbf77eb6f940cf",
-                                          "24cb5ac908a0c377b95853385f86f073cd4170109dbd34ccbbc1d2a40bc603c0"};
+                                          "24cb5ac908a0c377b95853385f86f073cd4170109dbd34ccbbc1d2a40bc603c0",
+                                          "1cfbeb123d0314589e18e4bb406278d0112754d6604fca8c3bab11417ad9eccc"};
 
 // Steam starts LMU through EasyAntiCheat's bootstrapper. Sim-QVFR starts the exe itself (offline sessions only), and the
 // layer only logs while either of these runs, unless the user chose to run with EAC ([launcher] anticheat=1): then the
