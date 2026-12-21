@@ -37,7 +37,9 @@ std::wstring log_file();
 // (the session's end, the process's exit): what is queued is written, then each line at once again.
 void log_async(bool on);
 // DllMain at DLL_PROCESS_DETACH when the process ends: the writer's end waits for nothing then (the other threads are
-// gone, perhaps holding a mutex).
+// gone, perhaps holding a mutex). What is queued is written with a last line, "process ending: ...", if the mutexes are
+// free. Windows calls it when a program exits by itself, not when it is terminated (Task Manager, a crash), so the
+// launcher tells a slow quit from a stuck game by it (launch_watch.h hang_end).
 void log_process_ending();
 
 }  // namespace simqvfr

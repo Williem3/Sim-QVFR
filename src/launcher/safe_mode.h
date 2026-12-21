@@ -23,7 +23,7 @@ struct SafeMode {
 SafeMode read_safe_mode(const std::wstring& ini, const std::wstring& game);
 bool write_safe_mode(const std::wstring& ini, const std::wstring& game, const SafeMode& state);
 
-// What a finished launch does to the state: `crashed` (a crash or a hang), `clean` (closed after Sim-QVFR loaded),
+// What a finished launch does to the state: `crashed` (a crash or a hang it never got over), `clean` (closed after Sim-QVFR loaded),
 // `communityMod` (the id of the community mod that loaded, empty: none). Pure, for the test.
 SafeMode after_launch(SafeMode state, bool crashed, bool clean, const std::wstring& communityMod);
 

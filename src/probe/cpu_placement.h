@@ -56,6 +56,8 @@ void cpu_placement_start();
 void cpu_placement_stop();
 // On the render thread at each xrEndFrame: which kind of core it is on (a counter).
 void cpu_placement_frame();
+// The process's own window that is the largest visible one: -1 none, 0 behind another, 1 in front, 2 minimized.
+int game_window_state();
 // With the load report: the window's placement and state, the busiest threads' ideal processors (one line).
 void cpu_placement_report(const std::vector<ThreadLoad>& busiest);
 

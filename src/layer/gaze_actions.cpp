@@ -516,9 +516,11 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
         if (event->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             static const char* const kStates[] = {"UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE",
                                                   "FOCUSED", "STOPPING", "LOSS_PENDING", "EXITING"};
-            const auto state = reinterpret_cast<const XrEventDataSessionStateChanged*>(event)->state;
+            const auto& changed = *reinterpret_cast<const XrEventDataSessionStateChanged*>(event);
+            const XrSessionState state = changed.state;
             logf("session state: %s", state >= 0 && state < 9 ? kStates[state] : "?");
             gaze_session_state(state);
+            hang_watch_session_state(changed.session, state);
         } else if (event->type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
             logf("input: interaction profile changed (session %p)",
                  static_cast<void*>(reinterpret_cast<const XrEventDataInteractionProfileChanged*>(event)->session));
