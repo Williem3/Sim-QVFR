@@ -716,6 +716,11 @@ sim_qvfr_test(d3d12_multiview_framegen_test tests/d3d12_multiview_framegen_test.
 target_include_directories(d3d12_multiview_framegen_test PRIVATE src)
 target_compile_definitions(d3d12_multiview_framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_framegen_test PRIVATE /W4 /permissive- /utf-8)
+# The focus views' home beyond slice 1 (report only): its pure rules (tests/focus_home_test.cpp).
+sim_qvfr_test(focus_home_test tests/focus_home_test.cpp)
+target_include_directories(focus_home_test PRIVATE src)
+target_compile_definitions(focus_home_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_home_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(d3d12_multiview_test tests/d3d12_multiview_test.cpp)
 target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

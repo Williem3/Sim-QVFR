@@ -1,0 +1,397 @@
+// Offline check of the focus views' home beyond slice 1 (engine/focus_home_logic.h, reported by d3d12_multiview.cpp's
+// "focus home: report:" line): three 2.0.6 players whose asked size didn't fit slice 1 get a companion texture drawn
+// at the asked size; a fitting setting stays in the slice; the 8192 px view limit and the memory guard upscale from the
+// largest size they leave; the hysteresis holds over dithering; bad inputs plan nothing or stay in bounds; and
+// focus_size's asked size (Geometry::askedW/H) leaves focusW/H/capped as they were. Each rung prints its verdict line
+// and a control.
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
+
+#include "engine/d3d12_multiview_logic.h"
+#include "engine/focus_home_logic.h"
+#include "test_util.h"
+
+namespace mv = simqvfr::mv12;
+
+namespace {
+
+constexpr uint64_t kNoLimit = UINT64_MAX;
+constexpr double kBytes = 16;  // bytes per focus pixel over all rooms (a colour, a depth and a velocity target, say)
+
+uint64_t up(uint64_t v) {
+    return (v + 63) / 64 * 64;
+}
+uint64_t bytes_of(uint64_t tw, uint64_t th, double b) {
+    return static_cast<uint64_t>(std::ceil(2.0 * tw * th * b));
+}
+bool same(const mv::FocusHomePlan& a, const mv::FocusHomePlan& b) {
+    return a.valid == b.valid && a.home == b.home && a.drawnW == b.drawnW && a.drawnH == b.drawnH && a.texW == b.texW &&
+           a.texH == b.texH && a.extraBytes == b.extraBytes && a.limit == b.limit && a.sliceInstead == b.sliceInstead &&
+           a.held == b.held;
+}
+std::string verdict(bool pass, const char* what) {
+    return pass ? "PASS" : std::string("CHECK (") + what + ")";
+}
+const char* control_verdict(bool controlHolds) {
+    return controlHolds ? "PASS (CHECK: the control should fail)" : "FAIL as it must";
+}
+
+// A player's companion: drawn = asked (even) in full, textures 64 steps at least the asked size, bytes as the formula.
+bool companion_ok(const mv::FocusHomePlan& p, uint32_t askedW, uint32_t askedH) {
+    return p.valid && p.home == mv::FocusHome::kCompanion && p.drawnW == (askedW & ~1u) && p.drawnH == (askedH & ~1u) &&
+           p.texW % 64 == 0 && p.texH % 64 == 0 && p.texW >= askedW && p.texH >= askedH && p.texW == up(askedW & ~1u) &&
+           p.texH == up(askedH & ~1u) && p.extraBytes == bytes_of(p.texW, p.texH, kBytes) &&
+           p.limit == mv::HomeLimit::kNone && !p.held && close_to(p.share, 1.0, 0.001);
+}
+
+void player_checks() {
+    struct Player {
+        const char* name;
+        uint32_t eyeW, eyeH, askedW, askedH;
+    };
+    // The eye here is what slice 1 drew in each player's log (the asked size scaled down whole to fit): the asked size
+    // is larger than it both ways. PSVR2: the log said about 67% fit; an eye of 1000x800 asked at 1.5x gives that.
+    const Player players[] = {
+        {"quest2-30/57/165", 492, 474, 2347, 2262},
+        {"quest3-40/55/117", 858, 840, 1606, 1572},
+        {"psvr2-20/25/120", 1000, 800, 1500, 1200},
+    };
+    for (const Player& pl : players) {
+        const mv::FocusHomePlan p = mv::plan_focus_home(pl.eyeW, pl.eyeH, pl.askedW, pl.askedH, 3, kBytes, kNoLimit);
+        uint32_t sw, sh;
+        mv::focus_slice_size(pl.eyeW, pl.eyeH, pl.askedW, pl.askedH, sw, sh);
+        const bool pass = companion_ok(p, pl.askedW, pl.askedH);
+        std::printf(
+            "ace gate focus-home-player: player=%s eye=%ux%u asked=%ux%u home=%s drawn=%ux%u tex=%ux%u "
+            "extraMB=%.1f slice=%ux%u (%.0f%%) -> %s\n",
+            pl.name, pl.eyeW, pl.eyeH, pl.askedW, pl.askedH, mv::focus_home_name(p.home), p.drawnW, p.drawnH, p.texW,
+            p.texH, p.extraBytes / 1048576.0, sw, sh, 100.0 * sw / pl.askedW,
+            verdict(pass, "not a companion at the asked size").c_str());
+        check(pass,
+              (std::string("player ") + pl.name + ": a companion drawn at the asked size, 64-step textures").c_str());
+        // Control: slice 1 alone (focus_size's rule) draws the capped size, never the asked one.
+        const bool control = sw >= (pl.askedW & ~1u) && sh >= (pl.askedH & ~1u);
+        std::printf("ace gate focus-home-player control: player=%s slice draws=%ux%u of %ux%u -> %s\n", pl.name, sw, sh,
+                    pl.askedW, pl.askedH, control_verdict(control));
+        check(!control,
+              (std::string("player ") + pl.name + " control: slice 1 alone can't draw the asked size").c_str());
+    }
+    check(mv::plan_focus_home(1000, 800, 1500, 1200, 3, kBytes, kNoLimit).share > 0.99 &&
+              std::fabs(1000.0 / 1500 - 0.667) < 0.001,
+          "psvr2: the slice held 67% of asked; the companion draws all of it");
+
+    // focus_size itself (Quest 3's numbers): the slice's cap, and the asked size it now keeps.
+    mv::Geometry g;
+    g.eyeW = 858;
+    g.eyeH = 840;
+    g.box = 0.5;
+    g.boxY = 0.5;
+    mv::focus_size(g, 1606.5 / 429, 1572.5 / 420);  // (asks 1606.5 x 1572.5 pixels)
+    uint32_t sw, sh;
+    mv::focus_slice_size(g.eyeW, g.eyeH, g.askedW, g.askedH, sw, sh);
+    const bool fsOk = g.capped && g.askedW == 1606 && g.askedH == 1572 && g.focusW == 858 && g.focusH == 838 &&
+                      sw == g.focusW && sh == g.focusH;
+    std::printf("ace gate focus-home-focus-size: eye=%ux%u asked=%ux%u focus=%ux%u capped=%d slice-rule=%ux%u -> %s\n",
+                g.eyeW, g.eyeH, g.askedW, g.askedH, g.focusW, g.focusH, g.capped ? 1 : 0, sw, sh,
+                verdict(fsOk, "focus_size's cap or asked size off").c_str());
+    check(fsOk,
+          "focus_size: Quest 3 asks 1606x1572, slice 1 holds 858x838 (the log's 858x840 before even rounding); "
+          "focus_slice_size agrees");
+}
+
+void fitting_checks() {
+    // A Dream Air like setting (periphery 50, focus 35, density 100): the asked size fits the eye.
+    const mv::FocusHomePlan p = mv::plan_focus_home(3000, 2900, 1050, 1016, 3, kBytes, kNoLimit);
+    const bool pass = p.valid && p.home == mv::FocusHome::kSlice && p.drawnW == 1050 && p.drawnH == 1016 &&
+                      p.texW == 0 && p.texH == 0 && p.extraBytes == 0 && !p.sliceInstead &&
+                      p.limit == mv::HomeLimit::kNone && close_to(p.share, 1.0, 1e-9);
+    std::printf("ace gate focus-home-fits: eye=3000x2900 asked=1050x1016 home=%s drawn=%ux%u extra=%llu -> %s\n",
+                mv::focus_home_name(p.home), p.drawnW, p.drawnH, static_cast<unsigned long long>(p.extraBytes),
+                verdict(pass, "a fitting size left the slice").c_str());
+    check(pass, "fits: asked within the eye stays in slice 1, no extra memory");
+    const bool control = p.home == mv::FocusHome::kCompanion;
+    std::printf("ace gate focus-home-fits control: companion for a fitting size=%d -> %s\n", control ? 1 : 0,
+                control_verdict(control));
+    check(!control, "fits control: no companion made for a size slice 1 holds");
+}
+
+void limit_checks() {
+    // Exactly at the view limit: two 8192 views side by side are D3D12's 16384.
+    const mv::FocusHomePlan at = mv::plan_focus_home(2000, 2000, 8192, 4096, 3, kBytes, kNoLimit);
+    const bool atOk = at.home == mv::FocusHome::kCompanion && at.texW == 8192 && at.texH == 4096 && at.drawnW == 8192 &&
+                      at.limit == mv::HomeLimit::kNone;
+    const mv::FocusHomePlan past = mv::plan_focus_home(2000, 2000, 8194, 4098, 3, kBytes, kNoLimit);
+    const double aspect = double(past.drawnW) / past.drawnH, asked = 8194.0 / 4098.0;
+    const bool pastOk = past.home == mv::FocusHome::kUpscale && past.limit == mv::HomeLimit::kSize &&
+                        past.drawnW == 8192 && past.texW == 8192 && past.texH <= 8192 && past.drawnW % 2 == 0 &&
+                        past.drawnH % 2 == 0 && std::fabs(aspect - asked) < 0.001 && past.share < 1;
+    std::printf(
+        "ace gate focus-home-8192: at=%s %ux%u tex %ux%u; past=%s %ux%u tex %ux%u limit=%s aspect=%.4f/%.4f -> %s\n",
+        mv::focus_home_name(at.home), at.drawnW, at.drawnH, at.texW, at.texH, mv::focus_home_name(past.home),
+        past.drawnW, past.drawnH, past.texW, past.texH, mv::home_limit_name(past.limit), aspect, asked,
+        verdict(atOk && pastOk, "the 8192 view limit").c_str());
+    check(atOk, "8192: a view of exactly 8192 gets its companion (16384 wide)");
+    check(pastOk, "8192: past it, upscaled from the largest size within it, aspect kept, limited by size");
+    // Control: the asked size past the limit as a texture would be wider than D3D12 allows side by side.
+    const bool control = 2 * up(8194) <= 16384;
+    std::printf("ace gate focus-home-8192 control: asked 8194 as texture=%llu wide -> %s\n",
+                static_cast<unsigned long long>(2 * up(8194)), control_verdict(control));
+    check(!control, "8192 control: the asked size itself would pass D3D12's 16384");
+    // A long thin view past the limit one way: the other way scaled with it.
+    const mv::FocusHomePlan tall = mv::plan_focus_home(500, 500, 600, 16384, 3, kBytes, kNoLimit);
+    check(tall.home == mv::FocusHome::kUpscale && tall.drawnH == 8192 && tall.drawnW == 300 && tall.texH == 8192,
+          "8192: a tall view past it scaled whole (600x16384 -> 300x8192)");
+}
+
+void guard_checks() {
+    // Quest 2 at 16 bytes per focus pixel: the companion takes 2 x 2368 x 2304 x 16 = about 167 MB.
+    const uint64_t budget = 10ull << 30;  // the OS's budget for the process
+    const uint32_t pct = 85;
+    const uint64_t guard = mv::vram_guard_bytes(budget, pct);
+    auto freeAt = [&](uint64_t usage) { return mv::vram_less(guard, usage); };
+    const uint64_t need = bytes_of(2368, 2304, kBytes);
+    const mv::FocusHomePlan enough = mv::plan_focus_home(492, 474, 2347, 2262, 3, kBytes, freeAt(6ull << 30));
+    const uint64_t little = 100ull << 20;
+    const mv::FocusHomePlan some = mv::plan_focus_home(492, 474, 2347, 2262, 3, kBytes, freeAt(guard - little));
+    const mv::FocusHomePlan none = mv::plan_focus_home(492, 474, 2347, 2262, 3, kBytes, freeAt(guard + 1));
+    const mv::FocusHomePlan off = mv::plan_focus_home(492, 474, 2347, 2262, 3, kBytes, kNoLimit);  // (pct 0)
+    const bool enoughOk = companion_ok(enough, 2347, 2262) && enough.extraBytes == need;
+    const double aspect = double(some.drawnW) / some.drawnH, asked = 2346.0 / 2262.0;
+    const bool someOk = some.home == mv::FocusHome::kUpscale && some.limit == mv::HomeLimit::kMemory &&
+                        some.extraBytes <= little && some.extraBytes > little * 8 / 10 && some.drawnW > 492 &&
+                        some.drawnW < 2346 && std::fabs(aspect - asked) < 0.01 && some.texW % 64 == 0 &&
+                        some.texH % 64 == 0 && some.texW >= some.drawnW && some.texH >= some.drawnH;
+    uint32_t sw, sh;
+    mv::focus_slice_size(492, 474, 2347, 2262, sw, sh);
+    const bool noneOk = none.home == mv::FocusHome::kSlice && none.sliceInstead && none.drawnW == sw &&
+                        none.drawnH == sh && none.extraBytes == 0 && none.texW == 0 &&
+                        none.limit == mv::HomeLimit::kMemory;
+    const bool offOk = companion_ok(off, 2347, 2262);
+    std::printf(
+        "ace gate focus-home-guard: need=%.1fMB enough=%s; free=100MB -> %s %ux%u tex %ux%u %.1fMB limit=%s; "
+        "free=0 -> %s %ux%u extra=%llu instead=%d; off -> %s -> %s\n",
+        need / 1048576.0, mv::focus_home_name(enough.home), mv::focus_home_name(some.home), some.drawnW, some.drawnH,
+        some.texW, some.texH, some.extraBytes / 1048576.0, mv::home_limit_name(some.limit),
+        mv::focus_home_name(none.home), none.drawnW, none.drawnH, static_cast<unsigned long long>(none.extraBytes),
+        none.sliceInstead ? 1 : 0, mv::focus_home_name(off.home),
+        verdict(enoughOk && someOk && noneOk && offOk, "a home past the guard").c_str());
+    check(enoughOk, "guard: enough free memory: the companion at the asked size");
+    check(someOk, "guard: 100 MB free: upscaled from the largest size that fits it, aspect kept");
+    check(noneOk, "guard: nothing free: the slice's own size, no extra memory, said so");
+    check(offOk, "guard: off (no limit): the companion at the asked size");
+    // Control: the asked size's companion ignoring the guard needs more than the 100 MB left.
+    const bool control = need <= little;
+    std::printf("ace gate focus-home-guard control: asked companion=%.1fMB within free=100MB -> %s\n", need / 1048576.0,
+                control_verdict(control));
+    check(!control, "guard control: the asked companion doesn't fit 100 MB");
+    // The memory unknown (no rooms yet): never the limit, the bytes 0.
+    const mv::FocusHomePlan unknown = mv::plan_focus_home(492, 474, 2347, 2262, 0, 0, 0);
+    check(unknown.home == mv::FocusHome::kCompanion && unknown.extraBytes == 0 && unknown.texW == 2368,
+          "guard: no rooms yet: the home reported, its memory not known (0), never limited by it");
+}
+
+void hysteresis_checks() {
+    const uint32_t eyeW = 1000, eyeH = 800;
+    auto plan = [&](uint32_t w, uint32_t h, const mv::FocusHomePlan* prev, uint64_t budget = kNoLimit) {
+        return mv::plan_focus_home(eyeW, eyeH, w, h, 3, kBytes, budget, prev);
+    };
+    // Around the eye size: off the slice at once, back only a step below it.
+    const mv::FocusHomePlan a = plan(990, 790, nullptr);
+    const mv::FocusHomePlan b = plan(1010, 790, &a);
+    const mv::FocusHomePlan c = plan(990, 790, &b);
+    const mv::FocusHomePlan d = plan(936, 790, &c);  // (a step below in width, not in height)
+    const mv::FocusHomePlan e = plan(930, 730, &d);
+    const bool eyeOk = a.home == mv::FocusHome::kSlice && b.home == mv::FocusHome::kCompanion && b.drawnW == 1010 &&
+                       c.home == mv::FocusHome::kCompanion && c.held && c.drawnW == 990 && c.texW == b.texW &&
+                       d.home == mv::FocusHome::kCompanion && d.held && e.home == mv::FocusHome::kSlice && !e.held;
+    std::printf("ace gate focus-home-hysteresis-eye: 990=%s 1010=%s 990=%s%s 936x790=%s 930x730=%s -> %s\n",
+                mv::focus_home_name(a.home), mv::focus_home_name(b.home), mv::focus_home_name(c.home),
+                c.held ? "(held)" : "", mv::focus_home_name(d.home), mv::focus_home_name(e.home),
+                verdict(eyeOk, "the home flipped around the eye").c_str());
+    check(eyeOk, "hysteresis: off the slice once asked exceeds the eye, back only a step below it each way");
+    // A held companion never breaks the memory limit: no budget, the slice (which holds it).
+    const mv::FocusHomePlan cb = plan(990, 790, &b, 0);
+    check(cb.home == mv::FocusHome::kSlice && cb.extraBytes == 0 && cb.drawnW == 990,
+          "hysteresis: held off the slice only while the memory allows; else the slice, which holds it");
+
+    // Dithering around the eye: one change, then steady.
+    mv::FocusHomePlan p = plan(990, 790, nullptr), q = p;
+    int flips = 0, texChanges = 0, flipsBare = 0;
+    for (int i = 0; i < 40; ++i) {
+        const uint32_t w = i % 2 ? 990 : 1010;
+        const mv::FocusHomePlan n = plan(w, 790, &p), bare = plan(w, 790, nullptr);
+        flips += n.home != p.home;
+        texChanges += n.home == p.home && n.texW != p.texW;
+        flipsBare += bare.home != q.home;
+        p = n;
+        q = bare;
+    }
+    std::printf("ace gate focus-home-hysteresis-dither: flips=%d texture-changes=%d -> %s\n", flips, texChanges,
+                verdict(flips == 1 && texChanges == 0, "flip-flop over dithering").c_str());
+    check(flips == 1 && texChanges == 0,
+          "hysteresis: a dithering size around the eye leaves the slice once, then holds");
+    std::printf("ace gate focus-home-hysteresis-dither control: no previous, flips=%d -> %s\n", flipsBare,
+                control_verdict(flipsBare <= 1));
+    check(flipsBare > 1, "hysteresis control: without the previous plan the home flips each frame");
+
+    // Around a 64 step: kept a step larger, grown at once, shrunk only past a step.
+    const mv::FocusHomePlan s1 = plan(1100, 900, nullptr);
+    const mv::FocusHomePlan s2 = plan(1080, 900, &s1);
+    const mv::FocusHomePlan s3 = plan(1150, 900, &s2);
+    const mv::FocusHomePlan s4 = plan(1160, 900, &s3);
+    const mv::FocusHomePlan s5 = plan(1150, 900, &s4);
+    const mv::FocusHomePlan s6 = plan(1080, 900, &s5);
+    const bool stepOk = s1.texW == 1152 && s2.texW == 1152 && s3.texW == 1152 && s4.texW == 1216 && s5.texW == 1216 &&
+                        s6.texW == 1088 && s6.drawnW == 1080 && s1.texH == 960 && s6.texH == 960 &&
+                        s2.extraBytes == bytes_of(1152, 960, kBytes);
+    std::printf("ace gate focus-home-hysteresis-step: tex 1100=%u 1080=%u 1150=%u 1160=%u 1150=%u 1080=%u -> %s\n",
+                s1.texW, s2.texW, s3.texW, s4.texW, s5.texW, s6.texW,
+                verdict(stepOk, "a texture reallocated within a step").c_str());
+    check(stepOk, "hysteresis: a companion kept within a step, grown at once, made smaller past a step");
+    const mv::FocusHomePlan s2bare = plan(1080, 900, nullptr);
+    std::printf("ace gate focus-home-hysteresis-step control: 1080 without previous tex=%u -> %s\n", s2bare.texW,
+                control_verdict(s2bare.texW == 1152));
+    check(s2bare.texW != 1152, "hysteresis control: without the previous plan 1080 would reallocate");
+    // The kept texture never breaks the memory limit: a budget for 1152 only, not 1216.
+    const mv::FocusHomePlan tight = plan(1150, 900, &s4, bytes_of(1152, 960, kBytes));
+    check(tight.home == mv::FocusHome::kCompanion && tight.texW == 1152,
+          "hysteresis: a kept texture over the budget is made smaller instead");
+    // A previous plan of another eye carries nothing.
+    const mv::FocusHomePlan other = mv::plan_focus_home(2000, 2000, 990, 790, 3, kBytes, kNoLimit, &b);
+    check(other.home == mv::FocusHome::kSlice && !other.held, "hysteresis: a previous plan of another eye is ignored");
+
+    // Stable: the same input with its own result as the previous gives the same result.
+    bool stable = true;
+    const uint32_t sizes[][2] = {{990, 790}, {1010, 790}, {1100, 900}, {8194, 4098}, {2347, 2262}, {600, 16384}};
+    const uint64_t budgets[] = {kNoLimit, 100ull << 20, 0, bytes_of(1152, 960, kBytes)};
+    for (const auto& s : sizes)
+        for (const uint64_t bu : budgets) {
+            const mv::FocusHomePlan once = plan(s[0], s[1], nullptr, bu);
+            const mv::FocusHomePlan twice = plan(s[0], s[1], &once, bu);
+            const mv::FocusHomePlan thrice = plan(s[0], s[1], &twice, bu);
+            stable = stable && same(once, twice) && same(twice, thrice);
+        }
+    std::printf("ace gate focus-home-stable: %zu inputs x %zu budgets re-planned with their own result -> %s\n",
+                std::size(sizes), std::size(budgets),
+                verdict(stable, "a plan changed with its own result as previous").c_str());
+    check(stable, "hysteresis: the same input with its own result as previous is stable");
+}
+
+void bad_input_checks() {
+    const mv::FocusHomePlan z1 = mv::plan_focus_home(0, 800, 1000, 800, 3, kBytes, kNoLimit);
+    const mv::FocusHomePlan z2 = mv::plan_focus_home(1000, 800, 0, 0, 3, kBytes, kNoLimit);
+    check(!z1.valid && !z2.valid && z1.drawnW == 0 && z2.extraBytes == 0,
+          "bad input: an eye or asked size of 0 plans nothing");
+    const mv::FocusHomePlan nan = mv::plan_focus_home(500, 500, 1000, 1000, 3, std::nan(""), 1000);
+    const mv::FocusHomePlan neg = mv::plan_focus_home(500, 500, 1000, 1000, 3, -5, 1000);
+    const mv::FocusHomePlan inf =
+        mv::plan_focus_home(500, 500, 1000, 1000, 3, std::numeric_limits<double>::infinity(), 1000);
+    check(nan.home == mv::FocusHome::kCompanion && nan.extraBytes == 0 && neg.extraBytes == 0 && inf.extraBytes == 0,
+          "bad input: NaN, negative or infinite bytes count as memory not known");
+    const mv::FocusHomePlan huge = mv::plan_focus_home(500, 500, UINT32_MAX, UINT32_MAX, 3, kBytes, kNoLimit);
+    check(huge.valid && huge.home == mv::FocusHome::kUpscale && huge.drawnW <= 8192 && huge.drawnH <= 8192 &&
+              huge.texW <= 8192 && huge.texH <= 8192,
+          "bad input: a huge asked size upscaled within the view limit");
+    const mv::FocusHomePlan thin = mv::plan_focus_home(500, 500, UINT32_MAX, 16, 3, kBytes, kNoLimit);
+    check(thin.valid && thin.home == mv::FocusHome::kSlice && thin.sliceInstead && thin.drawnW <= 500,
+          "bad input: a size too thin to scale whole stays in the slice");
+    const mv::FocusHomePlan heavy = mv::plan_focus_home(500, 500, 1000, 1000, 3, 1e300, 1ull << 40);
+    const mv::FocusHomePlan heavyOpen = mv::plan_focus_home(500, 500, 1000, 1000, 3, 1e300, kNoLimit);
+    check(heavy.home == mv::FocusHome::kSlice && heavy.sliceInstead && heavy.extraBytes == 0 &&
+              heavyOpen.home == mv::FocusHome::kCompanion && heavyOpen.extraBytes == UINT64_MAX,
+          "bad input: bytes that overflow saturate (refused by a budget, kept with no limit)");
+    const mv::FocusHomePlan odd = mv::plan_focus_home(1001, 801, 1003, 803, 3, kBytes, kNoLimit);
+    check(odd.home == mv::FocusHome::kCompanion && odd.drawnW == 1002 && odd.drawnH == 802,
+          "bad input: odd sizes drawn even");
+    std::printf("ace gate focus-home-bad-input: zero=%d/%d nan-extra=%llu huge=%ux%u thin=%s heavy=%s -> %s\n",
+                z1.valid ? 1 : 0, z2.valid ? 1 : 0, static_cast<unsigned long long>(nan.extraBytes), huge.drawnW,
+                huge.drawnH, mv::focus_home_name(thin.home), mv::focus_home_name(heavy.home),
+                verdict(!z1.valid && !z2.valid && huge.drawnW <= 8192, "a bad input planned").c_str());
+    // Control: the same bytes unsaturated are past what a uint64 holds (why they saturate).
+    const bool control = 2.0 * 1024 * 1024 * 1e300 <= 18446744073709549568.0;
+    std::printf("ace gate focus-home-bad-input control: unsaturated bytes fit a uint64=%d -> %s\n", control ? 1 : 0,
+                control_verdict(control));
+    check(!control, "bad input control: 1e300 bytes per pixel overflow a uint64 unless saturated");
+}
+
+// focus_size as it was before askedW/H (the rule kept bit for bit).
+void old_focus_size(mv::Geometry& g, double scale, double scaleY) {
+    if (!(scaleY > 0) || !std::isfinite(scaleY)) scaleY = scale;
+    const double boxY = g.boxY > 0 ? g.boxY : g.box;
+    double w = g.eyeW * g.box * scale, h = g.eyeH * boxY * scaleY;
+    if (!std::isfinite(w) || !(w > 0)) w = 16;
+    if (!std::isfinite(h) || !(h > 0)) h = 16;
+    g.capped = false;
+    const double fit = std::min(w > g.eyeW ? g.eyeW / w : 1.0, h > g.eyeH ? g.eyeH / h : 1.0);
+    if (fit < 1.0) {
+        w *= fit;
+        h *= fit;
+        g.capped = true;
+    }
+    w = std::clamp(w, 16.0, static_cast<double>(std::max<uint32_t>(16, g.eyeW)));
+    h = std::clamp(h, 16.0, static_cast<double>(std::max<uint32_t>(16, g.eyeH)));
+    auto even = [](double v) { return std::max<uint32_t>(16, static_cast<uint32_t>(v) & ~1u); };
+    g.focusW = std::min(even(w), std::max<uint32_t>(16, g.eyeW & ~1u));
+    g.focusH = std::min(even(h), std::max<uint32_t>(16, g.eyeH & ~1u));
+}
+
+void focus_size_checks() {
+    const uint32_t eyes[][2] = {{2076, 1667}, {492, 474}, {858, 840}, {1001, 799}, {16, 16}, {7, 9}, {0, 0}};
+    const double boxes[] = {0.05, 0.23, 0.5, 1.0};
+    const double scales[] = {0.0, -1.0,  0.3,   1.0,          2.75,
+                             6.0, 400.0, 1e300, std::nan(""), std::numeric_limits<double>::infinity()};
+    int cases = 0, differ = 0, askedBad = 0;
+    for (const auto& e : eyes)
+        for (const double box : boxes)
+            for (const double sx : scales)
+                for (const double sy : {0.0, 1.5, std::nan("")}) {
+                    mv::Geometry a, b;
+                    a.eyeW = b.eyeW = e[0];
+                    a.eyeH = b.eyeH = e[1];
+                    a.box = b.box = box;
+                    mv::focus_size(a, sx, sy);
+                    old_focus_size(b, sx, sy);
+                    ++cases;
+                    differ += a.focusW != b.focusW || a.focusH != b.focusH || a.capped != b.capped;
+                    // asked: even, at least 16, at least the focus size, and the focus size itself when not capped
+                    askedBad +=
+                        a.askedW % 2 || a.askedH % 2 || a.askedW < 16 || a.askedH < 16 ||
+                        (!a.capped && e[0] >= 16 && e[1] >= 16 && (a.askedW != a.focusW || a.askedH != a.focusH)) ||
+                        (a.capped && a.askedW < a.focusW && a.askedH < a.focusH);
+                }
+    std::printf("ace gate focus-home-asked: cases=%d focus-size-differs=%d asked-bad=%d -> %s\n", cases, differ,
+                askedBad, verdict(!differ && !askedBad, "focus_size changed or asked size bad").c_str());
+    check(!differ, "focus_size: focusW/H and capped bit-identical to the rule before askedW/H, every input");
+    check(!askedBad, "focus_size: askedW/H even, at least 16, the focus size when uncapped, saturated");
+    mv::Geometry g;
+    g.eyeW = 2076;
+    g.eyeH = 1667;
+    g.box = 0.23;
+    mv::focus_size(g, 2.75, 0);
+    check(!g.capped && g.askedW == 1312 && g.askedH == 1054 && g.focusW == 1312,
+          "focus_size: uncapped, asked = the focus size");
+    mv::focus_size(g, 6.0, 0);
+    check(g.capped && g.askedW == 2864 && g.focusW < g.askedW, "focus_size: capped, asked = the size before the cap");
+    mv::focus_size(g, 1e300, 0);
+    check(g.capped && g.askedW == 2147483646u && g.askedH == 2147483646u, "focus_size: a huge asked size saturates");
+    // Control: the capped focus size isn't the asked one (why askedW/H is kept).
+    mv::focus_size(g, 6.0, 0);
+    std::printf("ace gate focus-home-asked control: capped focus=%u asked=%u -> %s\n", g.focusW, g.askedW,
+                control_verdict(g.focusW == g.askedW));
+    check(g.focusW != g.askedW, "focus_size control: a capped focus size loses the asked size");
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    player_checks();
+    fitting_checks();
+    limit_checks();
+    guard_checks();
+    hysteresis_checks();
+    bad_input_checks();
+    focus_size_checks();
+    return test_result();
+}

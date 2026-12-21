@@ -187,6 +187,9 @@ struct Geometry {
     // F1b stage 3: a sub-pixel shift of each focus view's geometry in the focus pass, in focus pixels (x right, y down):
     // the caller's own jitter for the focus views' DLSS in place of the eye's (0, 0: none).
     float shift[2][2] = {};
+    // The focus view's size as asked (focus_size, before the room's cap; even, saturated): what a home beyond slice 1
+    // would draw (focus_home_logic.h). 0: not sized by focus_size (the caller's focusW/H stand).
+    uint32_t askedW = 0, askedH = 0;
 };
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
@@ -231,6 +234,9 @@ inline void focus_size(Geometry& g, double scale, double scaleY) {
     double w = g.eyeW * g.box * scale, h = g.eyeH * boxY * scaleY;
     if (!std::isfinite(w) || !(w > 0)) w = 16;  // (geometry_usable refuses these first; never a cast of a NaN)
     if (!std::isfinite(h) || !(h > 0)) h = 16;
+    auto asked = [](double v) { return static_cast<uint32_t>(std::clamp(v, 16.0, 2147483646.0)) & ~1u; };
+    g.askedW = asked(w);
+    g.askedH = asked(h);
     g.capped = false;
     const double fit = std::min(w > g.eyeW ? g.eyeW / w : 1.0, h > g.eyeH ? g.eyeH / h : 1.0);
     if (fit < 1.0) {
