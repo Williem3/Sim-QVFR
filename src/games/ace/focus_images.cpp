@@ -34,6 +34,7 @@
 #include "../game_notice.h"
 #include "dlaa_notice.h"
 #include "fingerprint_gate.h"
+#include "live_focus_size.h"
 #include "replay_mirror.h"
 #include "replay_probe.h"
 #include "screen_shadow.h"
@@ -76,7 +77,8 @@ struct Multiview {
     bool framegen = false;  // the core supplies frame generation's inputs (start framegen=1, its entries reached)
     bool debug = false;
     bool post = false;  // the focus image is ACE's final output (stage post)
-    double box = 0, boxY = 0, scale = 1, scaleY = 0;
+    ace::LiveFocusSize size;  // the box and density the frames are drawn with (set_size and set_box, live)
+    ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
 };
 Multiview mv;
@@ -608,8 +610,8 @@ void dlss_frame_shift(float (&shift)[2][2]) {
         std::memcpy(predicted, fd.predicted, sizeof(predicted));
         known = fd.predictedKnown;
     }
-    const float density[2] = {static_cast<float>(mv.scale),
-                              static_cast<float>(mv.scaleY > 0 ? mv.scaleY : mv.scale)};  // (focus px per eye px)
+    const float density[2] = {static_cast<float>(mv.size.scale),
+                              static_cast<float>(ace::scale_y_of(mv.size))};  // (focus px per eye px)
     float one[2];
     simqvfr::mv12::focus_shift(own, predicted, fd.drawnX, density, fd.sign, one);
     shift[0][0] = shift[1][0] = one[0];
@@ -927,10 +929,8 @@ public:
                         "ace multiview: dlss: ace_multiview_dlss=1 needs ace_multiview_post=1 and a core "
                         "with focus_hand_back: off");
                 }
-                mv.box = s.boxFraction;
-                mv.boxY = s.boxFractionY;
-                mv.scale = s.pixelScale;
-                mv.scaleY = s.pixelScaleY;
+                ace::live_focus_start(mv.size, s.boxFraction, s.boxFractionY, s.pixelScale, s.pixelScaleY);
+                ace::live_focus_said_differs(mv.said, mv.size);  // (the start's size: said by the line below)
                 simqvfr::logf(
                     "ace multiview: on (ace_multiview=1): ACE's own stereo draws draw the focus views, no replay; "
                     "composed: %s; stages: post %d, per-eye %d, DLSS %d; box %.0f%%, %.2f focus pixels per eye pixel",
@@ -1067,7 +1067,16 @@ public:
         if (!mv.table) return simqvfr::replay_probe_frame_end();
         dlaa_notice_check();
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
-        SqvfrD3D12MultiViewFrame f{sizeof(SqvfrD3D12MultiViewFrame), mv.box, mv.boxY, {}, mv.scale, mv.scaleY, 1};
+        if (ace::live_focus_said_differs(mv.said, mv.size)) {  // (once per live change, after set_size and set_box)
+            const double boxY = ace::box_y_of(mv.size), scaleY = ace::scale_y_of(mv.size);
+            simqvfr::logf(
+                "ace multiview: live focus size: box %.1f%% x %.1f%%, %.2f x %.2f focus pixels per eye pixel (the "
+                "focus views %.1f%% x %.1f%% of the eye's size)",
+                mv.size.box * 100, boxY * 100, mv.size.scale, scaleY, mv.size.box * mv.size.scale * 100,
+                boxY * scaleY * 100);
+        }
+        SqvfrD3D12MultiViewFrame f{
+            sizeof(SqvfrD3D12MultiViewFrame), mv.size.box, mv.size.boxY, {}, mv.size.scale, mv.size.scaleY, 1};
         std::memcpy(f.centre, mv.centre, sizeof(f.centre));
         dlss_frame_shift(f.focusShift);  // (stage 3, jitter mode 1: our jitter in place of ACE's in the focus pass)
         mv.table->frame(&f);
@@ -1078,16 +1087,14 @@ public:
     }
     void set_size(double k, double kY, double renderScale) override {
         if (mv.table) {  // k: the focus views' output share of the eye (box x density); 0 unchanged
-            if (k > 0 && mv.box > 0) mv.scale = k / mv.box;
-            if (kY > 0) mv.scaleY = kY / (mv.boxY > 0 ? mv.boxY : mv.box);
+            ace::live_focus_set_size(mv.size, k, kY);  // (the density from k and the box, whichever comes first)
             return;
         }
         simqvfr::replay_probe_set_size(k, kY, renderScale);
     }
     void set_box(double box, double boxY) override {
         if (mv.table) {
-            mv.box = box;
-            mv.boxY = boxY;
+            ace::live_focus_set_box(mv.size, box, boxY);  // (the same focus pixels over another share of the eye)
             return;
         }
         simqvfr::replay_probe_set_box(box, boxY);
@@ -1130,8 +1137,8 @@ public:
                 out.boxY = drawn.boxY;
                 std::memcpy(out.offset, drawn.centre, sizeof(out.offset));
             } else {
-                out.box = mv.box;
-                out.boxY = mv.boxY;
+                out.box = mv.size.box;
+                out.boxY = mv.size.boxY;
                 std::memcpy(out.offset, mv.centre, sizeof(mv.centre));
             }
             // A new image only when ACE's passes copied new focus views (the compositor never shows a stale one).
