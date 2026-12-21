@@ -45,6 +45,7 @@
 #include "engine/d3d12_multiview_framegen_logic.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/focus_home_logic.h"
+#include "engine/focus_store_logic.h"
 #include "engine/fsr_upscale.h"
 #include "engine/ghost_probe_logic.h"
 #include "engine/object_vtable.h"
@@ -399,6 +400,18 @@ bool room_of(ID3D12Resource* r, Room* out = nullptr) {
     if (found && out) *out = it->second;
     ReleaseSRWLockShared(&roomLock);
     return found;
+}
+// Where a room texture's focus views are stored (focus_store_logic.h): its resource, the subresource of a mip there,
+// and what its views are made of. Today always the room texture's own slice 1.
+struct FocusStore {
+    ID3D12Resource* resource = nullptr;
+    FocusLayout layout;
+    uint32_t samples = 1, width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT sub(UINT mip = 0) const { return focus_subresource(layout, mip); }
+};
+FocusStore focus_store(ID3D12Resource* room, const Room& info) {
+    return {room, room_focus_layout(info.mips), info.samples, info.width, info.height, info.format};
 }
 
 // Slice 1's freshness per room texture (SliceWrites: by the writes D3D12 shows, never a game's pass order), and the
@@ -2002,6 +2015,7 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
     both.ptr += static_cast<SIZE_T>(slot) * (depth ? dsvStep : rtvStep);
     D3D12_CPU_DESCRIPTOR_HANDLE second = both;
     second.ptr += depth ? dsvStep : rtvStep;
+    const FocusStore fs = focus_store(r, room);  // (`second`: the focus views alone, where they are stored)
     Own own;
     if (depth) {
         D3D12_DEPTH_STENCIL_VIEW_DESC v{};
@@ -2010,31 +2024,28 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
         if (room.samples > 1) {
             v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
             v.Texture2DMSArray = {0, 2};
-            dsvOriginal(d, r, &v, both);
-            v.Texture2DMSArray = {1, 1};
         } else {
             v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
             v.Texture2DArray = {mip, 0, 2};
-            dsvOriginal(d, r, &v, both);
-            v.Texture2DArray = {mip, 1, 1};
         }
-        dsvOriginal(d, r, &v, second);
+        dsvOriginal(d, r, &v, both);
+        const D3D12_DEPTH_STENCIL_VIEW_DESC f = focus_dsv(fs.layout, format, fs.samples, mip, dsvFlags);
+        dsvOriginal(d, fs.resource, &f, second);
     } else {
         D3D12_RENDER_TARGET_VIEW_DESC v{};
         v.Format = format;
         if (room.samples > 1) {
             v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
             v.Texture2DMSArray = {0, 2};
-            rtvOriginal(d, r, &v, both);
-            v.Texture2DMSArray = {1, 1};
         } else {
             v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
             v.Texture2DArray = {mip, 0, 2, 0};
-            rtvOriginal(d, r, &v, both);
-            v.Texture2DArray = {mip, 1, 1, 0};
         }
-        rtvOriginal(d, r, &v, second);
+        rtvOriginal(d, r, &v, both);
+        const D3D12_RENDER_TARGET_VIEW_DESC f = focus_rtv(fs.layout, format, fs.samples, mip);
+        rtvOriginal(d, fs.resource, &f, second);
     }
+
     views[game.ptr] = {r, both, second, depth, depth && (dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0};
     ReleaseSRWLockExclusive(&viewLock);
 }
@@ -5322,9 +5333,12 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
     if (!room_of(src->pResource, &rs) || !room_of(dst->pResource, &rd) || src->SubresourceIndex >= rs.mips ||
         dst->SubresourceIndex >= rd.mips || rs.samples != rd.samples)
         return false;
+    const FocusStore fd = focus_store(dst->pResource, rd), fs = focus_store(src->pResource, rs);
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
-    d1.SubresourceIndex = subresource(dst->SubresourceIndex, 1, 0, rd.mips, 2);
-    s1.SubresourceIndex = subresource(src->SubresourceIndex, 1, 0, rs.mips, 2);
+    d1.pResource = fd.resource;
+    d1.SubresourceIndex = fd.sub(dst->SubresourceIndex);
+    s1.pResource = fs.resource;
+    s1.SubresourceIndex = fs.sub(src->SubresourceIndex);
     if (!slice1_kept(state_of(l))) return false;  // (the GPU profile's P2 or the ghost bisect: slice 1 not kept)
     if (!safe_copy(kSiteSliceCopy, d1, x, y, z, s1, box)) return false;
     const uint64_t timed = prof_begin(l, state_of(l));
@@ -5377,13 +5391,14 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
         return single("a resolve from a texture outside the room (slice 1 not written)");
     if (!slice1_kept(state_of(l)))
         return single("the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not kept)");
-    const UINT dst1 = subresource(dstSub, 1, 0, rd.mips, 2), src1 = subresource(srcSub, 1, 0, rs.mips, 2);
-    if (!safe_resolve(kSiteSliceResolve, dst, dst1, src, src1, format))
+    const FocusStore fd = focus_store(dst, rd), fs = focus_store(src, rs);
+    const UINT dst1 = fd.sub(dstSub), src1 = fs.sub(srcSub);
+    if (!safe_resolve(kSiteSliceResolve, fd.resource, dst1, fs.resource, src1, format))
         return single("a resolve from a room texture not made for slice 1 (refused by the validation)");
     const uint64_t timed = prof_begin(l, state_of(l));
     {
         Own own;
-        resolveOriginal(l, dst, dst1, src, src1, format);
+        resolveOriginal(l, fd.resource, dst1, fs.resource, src1, format);
     }
     prof::end(l, timed, prof::kSliceCopy);
     bump(kSliceResolves);
@@ -6813,19 +6828,21 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         debug.h = g.focusH;
         debug.rawGeometry = g;
     }
-    const UINT second = sub >= 0 ? static_cast<UINT>(sub) : subresource(0, 1, 0, room.mips, 2);
+    const FocusStore fs = focus_store(target, room);  // (sub >= 0: a texture of one slice, as given)
+    ID3D12Resource* const from = sub >= 0 ? target : fs.resource;
+    const UINT second = sub >= 0 ? static_cast<UINT>(sub) : fs.sub(0);
     if (room.samples >
         1) {  // MSAA: slice 1 resolved whole into our single-sample copy (the focus views at its top left)
         D3D12_RESOURCE_BARRIER rb[2] = {};
-        rb[0].Transition = {target, second, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+        rb[0].Transition = {from, second, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
         rb[1].Transition = {raw.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST};
         const bool moveSource = state != D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
         if (!safe_barriers(kSiteDebugCopy, rb, 2) ||
-            !safe_resolve(kSiteDebugCopy, raw.Get(), 0, target, second, readable(room.format)))
+            !safe_resolve(kSiteDebugCopy, raw.Get(), 0, from, second, readable(room.format)))
             return;
         barrierOriginal(l, 1, &rb[moveSource ? 0 : 1]);
         if (moveSource) barrierOriginal(l, 1, &rb[1]);
-        l->ResolveSubresource(raw.Get(), 0, target, second, readable(room.format));
+        l->ResolveSubresource(raw.Get(), 0, from, second, readable(room.format));
         std::swap(rb[0].Transition.StateBefore, rb[0].Transition.StateAfter);
         std::swap(rb[1].Transition.StateBefore, rb[1].Transition.StateAfter);
         barrierOriginal(l, 1, &rb[1]);
@@ -6841,11 +6858,11 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         return;
     }
     D3D12_RESOURCE_BARRIER to{}, back{};
-    to.Transition = {target, second, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    back.Transition = {target, second, D3D12_RESOURCE_STATE_COPY_SOURCE, state};
+    to.Transition = {from, second, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    back.Transition = {from, second, D3D12_RESOURCE_STATE_COPY_SOURCE, state};
     const bool move = state != D3D12_RESOURCE_STATE_COPY_SOURCE;
     const D3D12_TEXTURE_COPY_LOCATION dst{raw.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION src{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     src.SubresourceIndex = second;
     const D3D12_BOX box{0, 0, 0, 2 * g.focusW, g.focusH, 1};
     if (!safe_barriers(kSiteDebugCopy, &to, 1) || !safe_copy(kSiteDebugCopy, dst, 0, 0, 0, src, &box)) return;
@@ -6940,8 +6957,11 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
             x.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
             !room_of(x.Transition.pResource, &room) || x.Transition.Subresource >= room.mips)
             continue;
+        const FocusStore store = focus_store(x.Transition.pResource, room);
         D3D12_RESOURCE_BARRIER m = x;
-        m.Transition.Subresource = subresource(x.Transition.Subresource, 1, 0, room.mips, 2);
+        m.Transition.pResource = store.resource;
+        m.Transition.Subresource = store.sub(x.Transition.Subresource);
+
         if (!safe_barriers(kSiteMirror, &m, 1)) continue;
         if (mirrored.size() < 256) mirrored.emplace_back(i, m.Transition.Subresource);
         if (extra < 16)
@@ -8967,32 +8987,33 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
         }
         ours = post.sceneTex;
     }
-    const UINT second = subresource(0, 1, 0, room.mips, 2);
+    const FocusStore store = focus_store(target, room);
+    const UINT second = store.sub(0);
     const D3D12_RESOURCE_STATES srcOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 dstOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
     D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
     UINT nb = 0;
-    if (s.debugState != srcOp) to[nb++].Transition = {target, second, s.debugState, srcOp};
+    if (s.debugState != srcOp) to[nb++].Transition = {store.resource, second, s.debugState, srcOp};
     to[nb++].Transition = {ours.Get(), 0, kSceneRest, dstOp};
     for (UINT i = 0; i < nb; ++i) {
         back[i] = to[i];
         std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
     }
     D3D12_TEXTURE_COPY_LOCATION dst{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        src{store.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     src.SubresourceIndex = second;
     const D3D12_BOX box{
         0, 0, 0, static_cast<UINT>(std::min<uint64_t>(2ull * g.focusW, rd.Width)), std::min<UINT>(g.focusH, rd.Height),
         1};
     if (!safe_barriers(kSiteDebugCopy, to, nb) ||
-        (ms ? !safe_resolve(kSiteDebugCopy, ours.Get(), 0, target, second, typed)
+        (ms ? !safe_resolve(kSiteDebugCopy, ours.Get(), 0, store.resource, second, typed)
             : !safe_copy(kSiteDebugCopy, dst, 0, 0, 0, src, &box)))
         return;
     {
         Own own;
         barrierOriginal(l, nb, to);
         if (ms)
-            resolveOriginal(l, ours.Get(), 0, target, second, typed);
+            resolveOriginal(l, ours.Get(), 0, store.resource, second, typed);
         else
             copyRegionOriginal(l, &dst, 0, 0, 0, &src, &box);
         barrierOriginal(l, nb, back);
@@ -9154,18 +9175,19 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
         }
         ours = c.tex;
     }
-    const UINT second = subresource(0, 1, 0, info.mips, 2);
+    const FocusStore store = focus_store(room, info);
+    const UINT second = store.sub(0);
     D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
     UINT nb = 0;
     if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        to[nb++].Transition = {room, second, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        to[nb++].Transition = {store.resource, second, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
     to[nb++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_COPY_DEST};
     for (UINT i = 0; i < nb; ++i) {
         back[i] = to[i];
         std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
     }
     D3D12_TEXTURE_COPY_LOCATION dst{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        src{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        src{store.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     src.SubresourceIndex = second;
     // (a depth-stencil texture copies only whole; the vectors only their focus views)
     const D3D12_BOX box{
@@ -13710,7 +13732,8 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     }
     const D3D12_RESOURCE_DESC rd = real_desc(r);
     const UINT w = std::min<UINT>(2 * g.focusW, static_cast<UINT>(rd.Width)), h = std::min<UINT>(g.focusH, rd.Height);
-    const UINT msSub = subresource(0, 1, 0, dr.mips, 2), toSub = subresource(0, 1, 0, info.mips, 2);
+    const FocusStore msStore = focus_store(msDepth, dr), toStore = focus_store(r, info);
+    const UINT msSub = msStore.sub(0), toSub = toStore.sub(0);
     // Each subresource's state, exact (this list's barriers, or carried exactly from the list that closed last).
     const auto exact = [&](ID3D12Resource* res, UINT sub, D3D12_RESOURCE_STATES& st) -> const char* {
         if (state_in_flight(s, res, sub)) return "a split barrier on it begun and not ended in this list";
@@ -13720,8 +13743,8 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
         return carried ? "its state isn't exactly carried into this list" : nullptr;
     };
     D3D12_RESOURCE_STATES msSt{}, toSt{};
-    if (const char* e = exact(msDepth, msSub, msSt)) return why = e, false;
-    if (const char* e = exact(r, toSub, toSt)) return why = e, false;
+    if (const char* e = exact(msStore.resource, msSub, msSt)) return why = e, false;
+    if (const char* e = exact(toStore.resource, toSub, toSt)) return why = e, false;
     if (!(msSt & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) && !msaa_read_state(msSt))
         return why = "the multisampled depth's slice 1 is in a write state", false;
     if (toSt != D3D12_RESOURCE_STATE_COPY_DEST && (toSt & ~D3D12_RESOURCE_STATE_GENERIC_READ))
@@ -13759,17 +13782,13 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     if (!ring_take(s, heap, 2, at)) return why = "our heap tail is full (slots in flight)", false;
     const auto cpu = [&](uint32_t k) { return heap->cpu + static_cast<SIZE_T>(heap->count + at + k) * heap->step; };
     const UINT64 gpu = heap->gpu + static_cast<UINT64>(heap->count + at) * heap->step;
-    D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
-    dv.Format = DXGI_FORMAT_R32_FLOAT;
-    dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-    dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    dv.Texture2DMSArray = {1, 1};
+    const D3D12_SHADER_RESOURCE_VIEW_DESC dv = focus_ms_srv(msStore.layout, DXGI_FORMAT_R32_FLOAT);
     D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
     du.Format = DXGI_FORMAT_R32_FLOAT;
     du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    if (!safe_srv(kSiteRemake, msDepth, &dv) || !safe_uav(kSiteRemake, ours.Get(), &du))
+    if (!safe_srv(kSiteRemake, msStore.resource, &dv) || !safe_uav(kSiteRemake, ours.Get(), &du))
         return why = "safe validation refused our depth copy's views", false;
-    D3D12_TEXTURE_COPY_LOCATION dst{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+    D3D12_TEXTURE_COPY_LOCATION dst{toStore.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dst.SubresourceIndex = toSub;
     const D3D12_BOX box{0, 0, 0, w, h, 1};
@@ -13778,14 +13797,15 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     UINT nTo = 0, nBack = 0;
     to[nTo++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     if (!(msSt & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) {
-        to[nTo++].Transition = {msDepth, msSub, msSt, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-        back[nBack++].Transition = {msDepth, msSub, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, msSt};
+        to[nTo++].Transition = {msStore.resource, msSub, msSt, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        back[nBack++].Transition = {msStore.resource, msSub, msSt | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    msSt};
     }
     UINT nMid = 0;
     mid[nMid++].Transition = {ours.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     if (toSt != D3D12_RESOURCE_STATE_COPY_DEST) {
-        mid[nMid++].Transition = {r, toSub, toSt, D3D12_RESOURCE_STATE_COPY_DEST};
-        back[nBack++].Transition = {r, toSub, D3D12_RESOURCE_STATE_COPY_DEST, toSt};
+        mid[nMid++].Transition = {toStore.resource, toSub, toSt, D3D12_RESOURCE_STATE_COPY_DEST};
+        back[nBack++].Transition = {toStore.resource, toSub, D3D12_RESOURCE_STATE_COPY_DEST, toSt};
     }
     back[nBack++].Transition = {ours.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, kSceneRest};
     if (!safe_barriers(kSiteSliceFill, to, nTo) || !safe_barriers(kSiteSliceFill, mid, nMid) ||
@@ -13796,7 +13816,7 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     std::memcpy(&k[8], k2, sizeof(k2));
     {
         Own own;
-        srvOriginal(device.Get(), msDepth, &dv, {cpu(0)});
+        srvOriginal(device.Get(), msStore.resource, &dv, {cpu(0)});
         uavOriginal(device.Get(), ours.Get(), nullptr, &du, {cpu(1)});
         barrierOriginal(l, nTo, to);
         psoOriginal(l, msaaF.depthCopy.Get());
@@ -14914,29 +14934,30 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     const D3D12_RESOURCE_STATES dstOp = resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
     const D3D12_RESOURCE_STATES srcOp =
         resolve ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
-    const UINT d1 = subresource(0, 1, 0, to.mips, 2), s1 = subresource(0, 1, 0, fr.mips, 2);
+    const FocusStore toStore = focus_store(r, to), frStore = focus_store(from, fr);
+    const UINT d1 = toStore.sub(0), s1 = frStore.sub(0);
     D3D12_RESOURCE_BARRIER to2[2] = {}, back[2] = {};
     UINT nb = 0;
-    if (ts != dstOp) to2[nb++].Transition = {r, d1, ts, dstOp};
-    if (fs != srcOp) to2[nb++].Transition = {from, s1, fs, srcOp};
+    if (ts != dstOp) to2[nb++].Transition = {toStore.resource, d1, ts, dstOp};
+    if (fs != srcOp) to2[nb++].Transition = {frStore.resource, s1, fs, srcOp};
     for (UINT i = 0; i < nb; ++i) {
         back[i] = to2[i];
         std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
     }
     if (nb && !safe_barriers(kSiteSliceFill, to2, nb)) return why = "safe validation refused its barriers", false;
     const DXGI_FORMAT f = readable(to.format);
-    D3D12_TEXTURE_COPY_LOCATION dl{r, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        sl{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION dl{toStore.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        sl{frStore.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dl.SubresourceIndex = d1;
     sl.SubresourceIndex = s1;
-    if (resolve ? !safe_resolve(kSiteSliceFill, r, d1, from, s1, f)
+    if (resolve ? !safe_resolve(kSiteSliceFill, toStore.resource, d1, frStore.resource, s1, f)
                 : !safe_copy(kSiteSliceFill, dl, 0, 0, 0, sl, nullptr))
         return why = "safe validation refused it", false;
     {
         Own own;
         if (nb) barrierOriginal(l, nb, to2);
         if (resolve)
-            resolveOriginal(l, r, d1, from, s1, f);
+            resolveOriginal(l, toStore.resource, d1, frStore.resource, s1, f);
         else
             copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
         if (nb) barrierOriginal(l, nb, back);
@@ -15212,7 +15233,8 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
     uint32_t rect[2][4];
     float density[2];
     focus_rects(g, rect, density);
-    const UINT sub = subresource(0, 1, 0, r.mips, 2);
+    const FocusStore store = focus_store(room, r);
+    const UINT sub = store.sub(0);
     std::vector<D3D12_RESOURCE_BARRIER> to, back;
     auto move = [&](ID3D12Resource* res, UINT s1, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES into) {
         if (from == into) return;
@@ -15222,9 +15244,9 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
     };
-    move(room, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
+    move(store.resource, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
     move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    D3D12_TEXTURE_COPY_LOCATION dst{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+    D3D12_TEXTURE_COPY_LOCATION dst{store.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dst.SubresourceIndex = sub;
     const D3D12_BOX box{
@@ -15898,14 +15920,15 @@ void msaa_again(List* l, ListState& s) {
     // The rooms' slice 1 as this list's barriers left them (readable by a compute shader, or made so and put back).
     std::vector<D3D12_RESOURCE_BARRIER> to, back;
     for (const auto& [res, info] : {std::pair<ID3D12Resource*, Room>{rec[0].resource, ms}, {depthRoom, dr}}) {
-        const UINT sub = subresource(0, 1, 0, info.mips, 2);
+        const FocusStore store = focus_store(res, info);
+        const UINT sub = store.sub(0);
         D3D12_RESOURCE_STATES st{};
-        if (state_in_flight(s, res, sub))
+        if (state_in_flight(s, store.resource, sub))
             return refuse("a multisampled room's slice 1 in a split barrier begun and not ended in this list");
-        if (!state_in_list(s, res, sub, st)) {
+        if (!state_in_list(s, store.resource, sub, st)) {
             // (no barrier of this list: the state the list closed last left, when that is exact for this list)
             const char* carried = nullptr;
-            if (!closed_state_exact(res, sub, l, st, carried) || carried) {
+            if (!closed_state_exact(store.resource, sub, l, st, carried) || carried) {
                 thread_local char text[200];
                 std::snprintf(text, sizeof(text),
                               "a multisampled room's slice 1 state isn't known in this list, nor exactly carried (%s)",
@@ -15916,7 +15939,7 @@ void msaa_again(List* l, ListState& s) {
         if (st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) continue;
         if (!msaa_read_state(st)) return refuse("a multisampled room's slice 1 is in a write state");
         D3D12_RESOURCE_BARRIER b{};
-        b.Transition = {res, sub, st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        b.Transition = {store.resource, sub, st, st | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         to.push_back(b);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
@@ -16039,17 +16062,14 @@ void msaa_again(List* l, ListState& s) {
     }
     {
         Own own;
-        D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
-        dv.Format = DXGI_FORMAT_R32_FLOAT;
-        dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-        dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        dv.Texture2DMSArray = {1, 1};
+        const FocusStore depthStore = focus_store(depthRoom, dr);
+        const D3D12_SHADER_RESOURCE_VIEW_DESC dv = focus_ms_srv(depthStore.layout, DXGI_FORMAT_R32_FLOAT);
         D3D12_UNORDERED_ACCESS_VIEW_DESC du{};
         du.Format = DXGI_FORMAT_R32_FLOAT;
         du.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        if (!safe_srv(kSiteRemake, depthRoom, &dv) || !safe_uav(kSiteRemake, depth.Get(), &du))
+        if (!safe_srv(kSiteRemake, depthStore.resource, &dv) || !safe_uav(kSiteRemake, depth.Get(), &du))
             return refuse("safe validation refused our depth copy's views");
-        srvOriginal(device.Get(), depthRoom, &dv, {cpu(depthAt)});
+        srvOriginal(device.Get(), depthStore.resource, &dv, {cpu(depthAt)});
         uavOriginal(device.Get(), depth.Get(), nullptr, &du, {cpu(depthAt + 1)});
     }
     // Our constants: k0 rows, k1 y up / resets / slot, k2 focus size and the eye split, each eye's boxes.
@@ -20918,8 +20938,9 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
                 static_cast<void*>(resource));
         return false;
     }
-    out.room = room;
-    out.subresource = subresource(0, 1, 0, r.mips, 2);
+    const FocusStore store = focus_store(room, r);
+    out.room = store.resource;
+    out.subresource = store.sub(0);
     out.how = how;
     out.format = r.format;
     focus_rects(g, out.rect, out.density);
