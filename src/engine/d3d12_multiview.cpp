@@ -371,6 +371,7 @@ enum Said {
     kSayFramegen,        // (frame generation's inputs: a copy refused, by why)
     kSayFramegenTerms,   // (... an eye's depth terms found or not)
     kSayFocusHome,       // (where the focus views would live beyond slice 1: report only)
+    kSayFocusHomeWatch,  // (... reported again as the memory moved or settled: its own cap)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -20043,21 +20044,66 @@ void vram_frame() {
     }
 }
 
+// The "focus home: report:" line. why: null for a first report, else the word the watch's re-report leads with.
+void focus_home_say(const Geometry& g, const FocusHomePlan& p, uint32_t aW, uint32_t aH, uint32_t matched, double bytes,
+                    const char* why, const char* freeText) {
+    auto mb = [](uint64_t v) { return static_cast<double>(v) / (1024.0 * 1024.0); };
+    const uint32_t eyeW = p.eyeW, eyeH = p.eyeH;
+    char roomText[160];
+    if (bytes > 0)
+        std::snprintf(roomText, sizeof(roomText), "%u room(s) of the %ux%u atlas, %.2f bytes per focus pixel", matched,
+                      2 * eyeW, eyeH, bytes);
+    else
+        std::snprintf(roomText, sizeof(roomText), "%u room(s) of the %ux%u atlas, memory not known yet", matched,
+                      2 * eyeW, eyeH);
+    char home[256];
+    if (p.home == FocusHome::kSlice)
+        std::snprintf(home, sizeof(home), "kept in slice 1 at %ux%u (%.0f%% of asked), no extra memory%s%s", p.drawnW,
+                      p.drawnH, p.share * 100, p.sliceInstead ? ": the limits leave no more than it holds, by " : "",
+                      p.sliceInstead ? home_limit_name(p.limit) : "");
+    else
+        std::snprintf(
+            home, sizeof(home),
+            "drawn %ux%u (%.0f%% of asked) in a companion texture %ux%u (two views of %ux%u) per room, %s%s", p.drawnW,
+            p.drawnH, p.share * 100, 2 * p.texW, p.texH, p.texW, p.texH,
+            bytes > 0 ? (std::to_string(static_cast<uint64_t>(mb(p.extraBytes) + 0.5)) + " MB for all rooms").c_str()
+                      : "MB for all rooms not known yet",
+            p.held ? " (held off the slice: asked within a step of the eye)" : "");
+    char limitText[96];  // (refused for memory: what the full companions would have needed)
+    if (p.limit == HomeLimit::kMemory)
+        std::snprintf(limitText, sizeof(limitText), "memory (the full companions would need %.0f MB for all rooms)",
+                      mb(p.neededBytes));
+    else
+        std::snprintf(limitText, sizeof(limitText), "%s", home_limit_name(p.limit));
+    char whyText[40] = "";
+    if (why) std::snprintf(whyText, sizeof(whyText), "(%s) ", why);
+    const double now = std::min(static_cast<double>(g.focusW) / aW, static_cast<double>(g.focusH) / aH) * 100;
+    logf(
+        "d3d12 multiview: focus home: report: %s%s: asked %ux%u per view, eye %ux%u; slice 1 draws %ux%u now (%.0f%% "
+        "of asked); %s; %s; %s; limit: %s; report only: nothing drawn differently",
+        whyText, focus_home_name(p.home), aW, aH, eyeW, eyeH, g.focusW, g.focusH, now, home, roomText, freeText,
+        limitText);
+}
+
 // Where the focus views would live if slice 1 didn't limit them (focus_home_logic.h): reported once the eye size, the
 // asked size and the rooms have held for about a second (rooms made after the geometry counted, a slider drag said
-// once), again only when the eye atlas's rooms or the sizes change. Report only: nothing is drawn differently. Steady
-// frames: compares and two atomic loads; the rooms are walked only to report. frame()'s thread alone (as its statics).
+// once), again when the eye atlas's rooms or the sizes change. After a report made with the guard on and the memory
+// known, the memory is read about once a second (HomeWatch) and the report given again when the game's filling of its
+// memory, or the OS's budget, changes the answer or settles it. Report only: nothing is drawn differently. Steady
+// frames: compares, two atomic loads and a tick compare; the rooms are walked only to report. frame()'s thread alone.
 void focus_home_frame(const Geometry& g) {
     static uint32_t eyeW = 0, eyeH = 0, askedW = 0, askedH = 0, liveRooms = 0;
     static uint64_t generation = 0;
-    static ULONGLONG changedAt = 0;
+    static ULONGLONG changedAt = 0, sampledAt = 0;
     static bool pending = false;
     static FocusHomePlan previous;  // (the hysteresis's input; nothing carried across an eye size change)
     static uint32_t saidEye[2] = {}, saidAsked[2] = {}, saidRooms = UINT32_MAX;
     static uint64_t saidSlice = 0;
+    static HomeWatch watch;
     const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;  // (tests: not sized)
     const uint64_t gen = roomGeneration.load(std::memory_order_relaxed);
     const uint32_t n = roomsLive.load(std::memory_order_relaxed);
+    auto mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     if (g.eyeW != eyeW || g.eyeH != eyeH || aW != askedW || aH != askedH || gen != generation || n != liveRooms) {
         if (g.eyeW != eyeW || g.eyeH != eyeH) previous = {};
         eyeW = g.eyeW;
@@ -20070,7 +20116,33 @@ void focus_home_frame(const Geometry& g) {
         pending = true;
         return;
     }
-    if (!pending || GetTickCount64() - changedAt < 1000) return;
+    if (!pending) {
+        if (!watch.armed) return;
+        const ULONGLONG t = GetTickCount64();
+        if (t - sampledAt < 1000) return;
+        sampledAt = t;
+        const uint32_t pct = opts.vramGuardPercent;
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (!pct) {
+            watch.stop();  // (the guard turned off: no limit, nothing to watch)
+            return;
+        }
+        if (!memory_info(device.Get(), m) || !m.Budget) return;
+        const HomeWatch::Step st =
+            watch.sample({m.CurrentUsage, m.Budget, vram_less(vram_guard_bytes(m.Budget, pct), m.CurrentUsage)});
+        if (st.why == HomeWhy::kNone) return;
+        previous = st.plan;  // (the next size change's hysteresis starts from what was last reported)
+        if (!say(kSayFocusHomeWatch, 48)) return;
+        char freeText[256];
+        std::snprintf(freeText, sizeof(freeText),
+                      "free under the guard: lowest %.0f MB of the last %u s (%u%% of the %.0f MB budget then, %.0f MB "
+                      "used; now %.0f MB used of %.0f MB)",
+                      mb(st.lowest.free), st.samples, pct, mb(st.lowest.budget), mb(st.lowest.usage), mb(st.now.usage),
+                      mb(st.now.budget));
+        focus_home_say(g, st.plan, aW, aH, watch.rooms, watch.bytes, home_why_name(st.why), freeText);
+        return;
+    }
+    if (GetTickCount64() - changedAt < 1000) return;
     pending = false;
     uint32_t matched = 0;  // the rooms of this eye atlas (others left out: a previous eye size's, still alive)
     uint64_t sliceBytes = 0;
@@ -20083,15 +20155,15 @@ void focus_home_frame(const Geometry& g) {
     ReleaseSRWLockShared(&roomLock);
     if (saidEye[0] == eyeW && saidEye[1] == eyeH && saidAsked[0] == aW && saidAsked[1] == aH && saidRooms == matched &&
         saidSlice == sliceBytes)
-        return;  // (only rooms of another size came or went)
+        return;  // (only rooms of another size came or went: the watch goes on)
     saidEye[0] = eyeW;
     saidEye[1] = eyeH;
     saidAsked[0] = aW;
     saidAsked[1] = aH;
     saidRooms = matched;
     saidSlice = sliceBytes;
+    watch.stop();  // (new sizes or rooms: watched again from their own report)
 
-    auto mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     const uint32_t pct = opts.vramGuardPercent;
     DXGI_QUERY_VIDEO_MEMORY_INFO m{};
     const bool known = pct && memory_info(device.Get(), m) && m.Budget;
@@ -20109,35 +20181,15 @@ void focus_home_frame(const Geometry& g) {
                       mb(m.Budget), mb(m.CurrentUsage));
     }
     const double bytes = matched && sliceBytes ? static_cast<double>(sliceBytes) / (2.0 * eyeW * eyeH) : 0;
+    const FocusHomePlan anchor = previous;  // (the watch re-plans with this one: see HomeWatch)
     const FocusHomePlan p = plan_focus_home(eyeW, eyeH, aW, aH, matched, bytes, budget, &previous);
     previous = p;
     if (!p.valid || !say(kSayFocusHome, 64)) return;
-
-    char roomText[160];
-    if (bytes > 0)
-        std::snprintf(roomText, sizeof(roomText), "%u room(s) of the %ux%u atlas, %.2f bytes per focus pixel", matched,
-                      2 * eyeW, eyeH, bytes);
-    else
-        std::snprintf(roomText, sizeof(roomText), "%u room(s) of the %ux%u atlas, memory not known yet", matched,
-                      2 * eyeW, eyeH);
-    char home[256];
-    if (p.home == FocusHome::kSlice)
-        std::snprintf(home, sizeof(home), "kept in slice 1 at %ux%u (%.0f%% of asked), no extra memory%s%s", p.drawnW,
-                      p.drawnH, p.share * 100, p.sliceInstead ? ": the limits leave no more than it holds, by " : "",
-                      p.sliceInstead ? home_limit_name(p.limit) : "");
-    else
-        std::snprintf(home, sizeof(home),
-                      "drawn %ux%u (%.0f%% of asked) in a companion texture %ux%u (two views of %ux%u) per room: %s%s",
-                      p.drawnW, p.drawnH, p.share * 100, 2 * p.texW, p.texH, p.texW, p.texH,
-                      bytes > 0 ? (std::to_string(static_cast<uint64_t>(mb(p.extraBytes) + 0.5)) + " MB").c_str()
-                                : "MB not known yet",
-                      p.held ? " (held off the slice: asked within a step of the eye)" : "");
-    const double now = std::min(static_cast<double>(g.focusW) / aW, static_cast<double>(g.focusH) / aH) * 100;
-    logf(
-        "d3d12 multiview: focus home: report: %s: asked %ux%u per view, eye %ux%u; slice 1 draws %ux%u now (%.0f%% of "
-        "asked); %s; %s; %s; limit: %s; report only: nothing drawn differently",
-        focus_home_name(p.home), aW, aH, eyeW, eyeH, g.focusW, g.focusH, now, home, roomText, freeText,
-        home_limit_name(p.limit));
+    focus_home_say(g, p, aW, aH, matched, bytes, nullptr, freeText);
+    if (known && bytes > 0) {  // (the guard off or the memory not known: no limit, nothing to watch)
+        watch.start(eyeW, eyeH, aW, aH, matched, bytes, anchor, p, {m.CurrentUsage, m.Budget, budget});
+        sampledAt = GetTickCount64();
+    }
 }
 
 void frame(const Geometry& g) {

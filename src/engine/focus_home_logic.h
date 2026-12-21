@@ -36,6 +36,7 @@ struct FocusHomePlan {
     double share = 0;           // drawn / asked, linear (the smaller of the two ways)
     bool sliceInstead = false;  // the limits left no more than the slice holds: drawn in the slice
     bool held = false;          // kept off the slice although asked fits the eye (within one step of it)
+    uint64_t neededBytes = 0;   // the full companion (asked, within the size limit, 64 steps): what memory refused
 };
 
 namespace home_detail {
@@ -131,6 +132,9 @@ inline FocusHomePlan plan_focus_home(uint32_t eyeW, uint32_t eyeH, uint32_t aske
         return p;
     };
 
+    const double fSize = std::min({1.0, double(kHomeViewMax) / askedW, double(kHomeViewMax) / askedH});
+    p.neededBytes = companion_bytes(round_up_step(std::max<uint32_t>(16, even_floor(askedW * fSize))),
+                                    round_up_step(std::max<uint32_t>(16, even_floor(askedH * fSize))), bytes);
     const bool fits = askedW <= eyeW && askedH <= eyeH;
     const uint32_t wantW = std::max<uint32_t>(16, askedW & ~1u), wantH = std::max<uint32_t>(16, askedH & ~1u);
     const bool wantFits = round_up_step(wantW) <= kHomeViewMax && round_up_step(wantH) <= kHomeViewMax;
@@ -153,7 +157,6 @@ inline FocusHomePlan plan_focus_home(uint32_t eyeW, uint32_t eyeH, uint32_t aske
     }
 
     // Upscale: the largest size (aspect kept) within both limits. The size limit alone first.
-    const double fSize = std::min({1.0, double(kHomeViewMax) / askedW, double(kHomeViewMax) / askedH});
     uint32_t bestW = even_floor(askedW * fSize), bestH = even_floor(askedH * fSize);
     HomeLimit why = HomeLimit::kSize;
     if (companion_bytes(round_up_step(bestW), round_up_step(bestH), bytes) > budget) {
@@ -180,5 +183,108 @@ inline FocusHomePlan plan_focus_home(uint32_t eyeW, uint32_t eyeH, uint32_t aske
     // The kept texture (hysteresis) only where it still keeps the limits: offSlice's texture() checks the budget.
     return offSlice(FocusHome::kUpscale, bestW, bestH, why);
 }
+
+// Why a report after the first one for the same sizes and rooms.
+enum class HomeWhy : uint8_t { kNone, kMoved, kSettled };
+inline const char* home_why_name(HomeWhy w) {
+    return w == HomeWhy::kMoved ? "memory moved" : w == HomeWhy::kSettled ? "memory settled" : "none";
+}
+
+// Watches memory after a first report (one sample about a second): the game fills its memory after the first frames,
+// and the OS's budget jumps from one reading to the next. Pure: fed samples, says whether to report again and why.
+//  - Planned with the smallest free bytes of the last `window` samples (a budget that jumps up for a reading changes
+//    nothing; one that dips counts).
+//  - kMoved: that plan's home or limit (or an upscale's texture) differs from the one last reported, `hold` samples in
+//    a row past the `spike` samples a short dip stays in the window: a dip of one or two samples holds the smallest
+//    free 5 or 6 samples, so it never reports, while a dip that recurs (a budget low every third reading) does, once.
+//  - kSettled: usage moved more than `movedPct` of the budget from the reported figure, then held within
+//    `settlePct` of it `settle` samples in a row; the verdict may be the same (a reading "on track").
+//  Hysteresis: every re-plan passes the `previous` the first report was planned with (`anchor`), never the last
+//  re-plan, so the answer depends on the sizes and the memory alone: the reported memory gives the reported plan,
+//  and a dip that went away leaves nothing held behind. The caller keeps the last reported plan as its next size
+//  change's previous.
+struct HomeWatch {
+    static constexpr uint32_t kWindowMax = 8;
+    struct Sample {
+        uint64_t usage = 0, budget = 0, free = 0;  // free: under the guard (0 past it)
+    };
+    struct Step {
+        HomeWhy why = HomeWhy::kNone;
+        FocusHomePlan plan;  // planned with lowest.free (valid only when armed and the sample known)
+        Sample lowest, now;
+        uint32_t samples = 0;  // in the window
+    };
+    uint32_t window = 5, hold = 5, spike = 2, settle = 10, movedPct = 10, settlePct = 2;
+
+    bool armed = false;
+    uint32_t eyeW = 0, eyeH = 0, askedW = 0, askedH = 0, rooms = 0;
+    double bytes = 0;
+    FocusHomePlan anchor, reported;
+    Sample win[kWindowMax];
+    uint32_t count = 0, next = 0, differ = 0, settled = 0;
+    uint64_t reportedUsage = 0, settleRef = 0;
+
+    // After a first report made with the guard on and the memory known; `first` is its own sample.
+    void start(uint32_t ew, uint32_t eh, uint32_t aw, uint32_t ah, uint32_t r, double b, const FocusHomePlan& previous,
+               const FocusHomePlan& reportedPlan, Sample first) {
+        window = std::clamp<uint32_t>(window, 1, kWindowMax);
+        hold = std::max<uint32_t>(1, hold);
+        settle = std::max<uint32_t>(1, settle);
+        armed = reportedPlan.valid && first.budget;
+        eyeW = ew;
+        eyeH = eh;
+        askedW = aw;
+        askedH = ah;
+        rooms = r;
+        bytes = b;
+        anchor = previous;
+        reported = reportedPlan;
+        reportedUsage = settleRef = first.usage;
+        win[0] = first;
+        count = settled = 1;
+        next = 1 % window;
+        differ = 0;
+    }
+    void stop() { armed = false; }
+
+    static bool differs(const FocusHomePlan& a, const FocusHomePlan& b) {
+        return a.home != b.home || a.limit != b.limit ||
+               (a.home == FocusHome::kUpscale && (a.texW != b.texW || a.texH != b.texH));
+    }
+    static uint64_t apart(uint64_t a, uint64_t b) { return a > b ? a - b : b - a; }
+
+    // One sample (usage, budget, free under the guard). A budget of 0 (not known) is skipped.
+    Step sample(Sample s) {
+        Step st;
+        if (!armed || !s.budget) return st;
+        win[next] = s;
+        next = (next + 1) % window;
+        count = std::min(count + 1, window);
+        st.lowest = win[0];
+        for (uint32_t i = 1; i < count; ++i)
+            if (win[i].free < st.lowest.free) st.lowest = win[i];
+        st.now = s;
+        st.samples = count;
+        st.plan = plan_focus_home(eyeW, eyeH, askedW, askedH, rooms, bytes, st.lowest.free, &anchor);
+        differ = differs(st.plan, reported) ? differ + 1 : 0;
+        if (settled && apart(s.usage, settleRef) <= s.budget / 100 * settlePct) {
+            ++settled;
+        } else {
+            settleRef = s.usage;
+            settled = 1;
+        }
+        if (differ >= hold + spike)
+            st.why = HomeWhy::kMoved;
+        else if (settled >= settle && apart(s.usage, reportedUsage) > s.budget / 100 * movedPct)
+            st.why = HomeWhy::kSettled;
+        if (st.why != HomeWhy::kNone) {
+            reported = st.plan;
+            reportedUsage = settleRef = s.usage;
+            differ = 0;
+            settled = 1;
+        }
+        return st;
+    }
+};
 
 }  // namespace simqvfr::mv12

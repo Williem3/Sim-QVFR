@@ -316,6 +316,271 @@ void bad_input_checks() {
     check(!control, "bad input control: 1e300 bytes per pixel overflow a uint64 unless saturated");
 }
 
+// ---- the memory watch after a first report (HomeWatch), on the numbers of Willie's 2026-12-21 runs ----
+
+constexpr uint64_t kMB = 1ull << 20;
+constexpr uint32_t kGuardPct = 85;
+
+mv::HomeWatch::Sample mem(uint64_t usedMB, uint64_t budgetMB) {
+    const uint64_t used = usedMB * kMB, budget = budgetMB * kMB;
+    return {used, budget, mv::vram_less(mv::vram_guard_bytes(budget, kGuardPct), used)};
+}
+
+struct WatchRun {
+    uint32_t eyeW, eyeH, askedW, askedH, rooms;
+    double bytes;
+};
+// Run C (periphery 30, focus 57, density 165) and run B, as their first reports logged them.
+constexpr WatchRun kRunC = {1557, 1250, 4880, 3918, 10, 40.91};
+constexpr WatchRun kRunB = {1038, 833, 1556, 1248, 10, 43.20};
+
+// The first report as focus_home_frame makes it, then the watch started from it.
+mv::FocusHomePlan first_report(mv::HomeWatch& w, const WatchRun& r, mv::HomeWatch::Sample s) {
+    const mv::FocusHomePlan anchor;  // (no previous plan: the first sizes of a session)
+    const mv::FocusHomePlan p =
+        mv::plan_focus_home(r.eyeW, r.eyeH, r.askedW, r.askedH, r.rooms, r.bytes, s.free, &anchor);
+    w.start(r.eyeW, r.eyeH, r.askedW, r.askedH, r.rooms, r.bytes, anchor, p, s);
+    return p;
+}
+
+struct Fed {
+    int fed = 0, reports = 0, firstAt = -1, lastAt = -1;  // (firstAt, lastAt: 1-based over every feed into it)
+    mv::HomeWatch::Step first, last;
+};
+template <size_t N>
+Fed feed(mv::HomeWatch& w, const mv::HomeWatch::Sample (&seq)[N], int repeat = 1, Fed f = {}) {
+    int& i = f.fed;
+    for (int k = 0; k < repeat; ++k)
+        for (const auto& s : seq) {
+            const mv::HomeWatch::Step st = w.sample(s);
+            ++i;
+            if (st.why == mv::HomeWhy::kNone) continue;
+            if (!f.reports++) {
+                f.first = st;
+                f.firstAt = i;
+            }
+            f.last = st;
+            f.lastAt = i;
+        }
+    return f;
+}
+
+void watch_checks() {
+    // Run C: 8840 of 15227 MB at 14:08:07 (a 1526 MB companion fits 4103 MB free); then the game fills its memory
+    // (12185 MB used two seconds later, 12715 of 12625 MB at 14:08:24) while the budget jumps 12175 / 12625 / 13046.
+    {
+        mv::HomeWatch w;
+        const mv::FocusHomePlan p = first_report(w, kRunC, mem(8840, 15227));
+        const mv::HomeWatch::Sample filled[] = {mem(12185, 12175), mem(12185, 12625), mem(12185, 13046),
+                                                mem(12185, 12175), mem(12715, 12625), mem(12517, 13046),
+                                                mem(12593, 12175), mem(12686, 12625), mem(12593, 13046)};
+        const mv::HomeWatch::Sample start[] = {mem(11353, 12981)};
+        Fed f = feed(w, start);
+        f = feed(w, filled, 6, f);  // (55 samples: about a minute)
+        const mv::FocusHomePlan& q = f.first.plan;
+        const bool firstOk =
+            p.home == mv::FocusHome::kCompanion && std::lround(p.extraBytes / double(kMB)) == 1526 && p.texW == 4928;
+        const bool pass = firstOk && f.reports == 1 && f.first.why == mv::HomeWhy::kMoved &&
+                          q.home != mv::FocusHome::kCompanion && q.limit == mv::HomeLimit::kMemory &&
+                          f.first.lowest.free == 0 && f.firstAt == 7 && q.neededBytes == p.extraBytes;
+        std::printf(
+            "ace gate focus-home-watch-run-c: first=%s %lluMB; re-reports=%d at sample %d why=%s home=%s limit=%s "
+            "lowest-free=%lluMB of %u samples needed=%.0fMB -> %s\n",
+            mv::focus_home_name(p.home), static_cast<unsigned long long>(std::lround(p.extraBytes / double(kMB))),
+            f.reports, f.firstAt, mv::home_why_name(f.first.why), mv::focus_home_name(q.home),
+            mv::home_limit_name(q.limit), static_cast<unsigned long long>(f.first.lowest.free / kMB), f.first.samples,
+            q.neededBytes / double(kMB), verdict(pass, "not one re-report to a memory limited home").c_str());
+        check(firstOk, "watch run C: the first report as logged (a 1526 MB companion, 4928 wide)");
+        check(pass, "watch run C: one re-report, memory moved, to a memory limited home; no flapping after it");
+    }
+
+    // Run B: 7695 of 15227 MB (a 169 MB companion), then 10363 MB used and steady: one settled re-report, still the
+    // companion (2580 MB free), at the tenth steady sample.
+    {
+        mv::HomeWatch w;
+        const mv::FocusHomePlan p = first_report(w, kRunB, mem(7695, 15227));
+        const mv::HomeWatch::Sample steady[] = {mem(10363, 15227)};
+        const Fed f = feed(w, steady, 40);
+        const bool pass = p.home == mv::FocusHome::kCompanion && p.extraBytes / kMB == 168 && f.reports == 1 &&
+                          f.first.why == mv::HomeWhy::kSettled && f.first.plan.home == mv::FocusHome::kCompanion &&
+                          f.first.plan.extraBytes == p.extraBytes && f.firstAt == 10 &&
+                          f.first.now.usage == 10363 * kMB;
+        std::printf(
+            "ace gate focus-home-watch-run-b: first=%s %.0fMB; re-reports=%d at sample %d why=%s home=%s "
+            "lowest-free=%lluMB -> %s\n",
+            mv::focus_home_name(p.home), p.extraBytes / double(kMB), f.reports, f.firstAt,
+            mv::home_why_name(f.first.why), mv::focus_home_name(f.first.plan.home),
+            static_cast<unsigned long long>(f.first.lowest.free / kMB),
+            verdict(pass, "not one settled re-report, still companion").c_str());
+        check(pass, "watch run B: one settled re-report at the tenth steady sample, still the companion");
+        // Control: a watch that only reports a changed answer (no settled rule) never corrects the 7695 MB figure.
+        mv::HomeWatch c;
+        c.movedPct = 1000;
+        first_report(c, kRunB, mem(7695, 15227));
+        const Fed fc = feed(c, steady, 40);
+        std::printf("ace gate focus-home-watch-run-b control: no settled rule, re-reports=%d -> %s\n", fc.reports,
+                    control_verdict(fc.reports == 1));
+        check(fc.reports == 0, "watch run B control: without the settled rule the reading is never corrected");
+    }
+
+    // Steady memory: nothing. A budget that jumps up for a reading: nothing (the lowest counts).
+    {
+        mv::HomeWatch w;
+        first_report(w, kRunB, mem(7695, 15227));
+        const mv::HomeWatch::Sample steady[] = {mem(7695, 15227), mem(7712, 15227), mem(7690, 15227)};
+        const Fed f = feed(w, steady, 20);
+        mv::HomeWatch u;
+        first_report(u, kRunC, mem(12185, 12625));
+        const mv::HomeWatch::Sample up[] = {mem(12185, 12625), mem(12185, 15227), mem(12185, 12625), mem(12185, 12625),
+                                            mem(12185, 12625)};
+        const Fed fu = feed(u, up, 10);
+        const bool pass = f.reports == 0 && fu.reports == 0;
+        std::printf("ace gate focus-home-watch-steady: steady re-reports=%d, budget up a reading re-reports=%d -> %s\n",
+                    f.reports, fu.reports, verdict(pass, "a re-report with nothing moved").c_str());
+        check(pass, "watch: steady memory, or a budget up for one reading, never reports again");
+    }
+
+    // A spike of one or two samples (the game loads something, or the budget dips): nothing; one that stays: once,
+    // and once more when it is gone (there the usage settles back at the tenth sample, a sample before the changed
+    // answer's own hold would say it).
+    {
+        const mv::HomeWatch::Sample calm[] = {mem(7695, 15227)}, high[] = {mem(12900, 15227)};
+        int spikes[3] = {};
+        for (int len = 1; len <= 2; ++len) {
+            mv::HomeWatch w;
+            first_report(w, kRunB, mem(7695, 15227));
+            Fed f = feed(w, calm, 3);
+            f = feed(w, high, len, f);
+            f = feed(w, calm, 20, f);
+            spikes[len] = f.reports;
+        }
+        mv::HomeWatch w;
+        first_report(w, kRunB, mem(7695, 15227));
+        Fed f = feed(w, calm, 3);
+        f = feed(w, high, 12, f);
+        const Fed back = feed(w, calm, 30);
+        const bool pass = spikes[1] == 0 && spikes[2] == 0 && f.reports == 1 &&
+                          f.first.plan.limit == mv::HomeLimit::kMemory && back.reports == 1 &&
+                          back.first.plan.home == mv::FocusHome::kCompanion && back.firstAt == 10;
+        std::printf(
+            "ace gate focus-home-watch-spike: 1-sample=%d 2-sample=%d re-reports; 12 samples high=%d (%s, limit %s), "
+            "back=%d at sample %d (%s) -> %s\n",
+            spikes[1], spikes[2], f.reports, mv::focus_home_name(f.first.plan.home),
+            mv::home_limit_name(f.first.plan.limit), back.reports, back.firstAt,
+            mv::focus_home_name(back.first.plan.home), verdict(pass, "a spike re-reported, or a move not").c_str());
+        check(pass, "watch: a one or two sample spike says nothing; a lasting move says it once, its end once");
+        // Control: without the spike's allowance a one-sample spike reports (and its end again: a flap).
+        mv::HomeWatch c;
+        c.spike = 0;
+        first_report(c, kRunB, mem(7695, 15227));
+        Fed fc = feed(c, calm, 3);
+        fc = feed(c, high, 1, fc);
+        fc = feed(c, calm, 20, fc);
+        std::printf("ace gate focus-home-watch-spike control: no spike allowance, 1-sample re-reports=%d -> %s\n",
+                    fc.reports, control_verdict(fc.reports == 0));
+        check(fc.reports > 0, "watch control: without the spike allowance a one-sample spike re-reports");
+    }
+
+    // A budget that is low every third reading at a usage where only its low reading refuses the companion: the
+    // lowest decides, said once; never flapping. Control: each reading alone flaps.
+    {
+        const mv::HomeWatch::Sample jumping[] = {mem(10300, 12175), mem(10300, 12625), mem(10300, 13046)};
+        mv::HomeWatch w;
+        first_report(w, kRunB, mem(7695, 15227));
+        const Fed f = feed(w, jumping, 20);
+        mv::HomeWatch c;
+        c.window = 1;
+        c.hold = 1;
+        c.spike = 0;
+        first_report(c, kRunB, mem(7695, 15227));
+        const Fed fc = feed(c, jumping, 20);
+        const bool pass = f.reports == 1 && f.first.plan.limit == mv::HomeLimit::kMemory &&
+                          f.first.plan.home != mv::FocusHome::kCompanion && f.first.lowest.budget == 12175 * kMB;
+        std::printf("ace gate focus-home-watch-jumping: re-reports=%d (%s, limit %s, lowest budget %lluMB) -> %s\n",
+                    f.reports, mv::focus_home_name(f.first.plan.home), mv::home_limit_name(f.first.plan.limit),
+                    static_cast<unsigned long long>(f.first.lowest.budget / kMB),
+                    verdict(pass, "a jumping budget flapped or went unsaid").c_str());
+        check(pass, "watch: a jumping budget's lowest reading decides, said once");
+        std::printf("ace gate focus-home-watch-jumping control: each reading alone, re-reports=%d -> %s\n", fc.reports,
+                    control_verdict(fc.reports <= 1));
+        check(fc.reports > 1, "watch control: each reading alone flaps with a jumping budget");
+    }
+
+    // The guard off or the memory not known: no watch (the caller starts none; a start without a budget arms none),
+    // and a sample whose budget isn't known is skipped.
+    {
+        mv::HomeWatch w;
+        const mv::HomeWatch::Sample unknownFirst{8840 * kMB, 0, 0};
+        const mv::FocusHomePlan anchor;
+        const mv::FocusHomePlan p = mv::plan_focus_home(kRunC.eyeW, kRunC.eyeH, kRunC.askedW, kRunC.askedH, kRunC.rooms,
+                                                        kRunC.bytes, kNoLimit, &anchor);
+        w.start(kRunC.eyeW, kRunC.eyeH, kRunC.askedW, kRunC.askedH, kRunC.rooms, kRunC.bytes, anchor, p, unknownFirst);
+        const mv::HomeWatch::Sample full[] = {mem(12715, 12625)};
+        const Fed f = feed(w, full, 20);
+        mv::HomeWatch s;
+        first_report(s, kRunC, mem(8840, 15227));
+        const mv::HomeWatch::Sample unknown[] = {{12715 * kMB, 0, 0}};
+        const Fed fs = feed(s, unknown, 20);
+        mv::HomeWatch t;
+        first_report(t, kRunC, mem(8840, 15227));
+        t.stop();
+        const Fed ft = feed(t, full, 20);
+        const bool pass = !w.armed && f.reports == 0 && fs.reports == 0 && ft.reports == 0;
+        std::printf("ace gate focus-home-watch-off: unknown at the report=%d, unknown samples=%d, stopped=%d -> %s\n",
+                    f.reports, fs.reports, ft.reports, verdict(pass, "a re-report with no limit to watch").c_str());
+        check(pass, "watch: the memory not known (or stopped: guard off) never re-reports");
+    }
+
+    // A size change restarts the watch (focus_home_frame's new report starts it again): a move counted before it
+    // counts nothing after it.
+    {
+        const mv::HomeWatch::Sample full[] = {mem(12185, 12625)};
+        mv::HomeWatch w;
+        first_report(w, kRunC, mem(8840, 15227));
+        Fed before = feed(w, full, 6);
+        WatchRun r = kRunC;
+        r.askedW = 4800;
+        r.askedH = 3854;
+        first_report(w, r, mem(8840, 15227));  // (the new size's first report: memory read as low as at the start)
+        const Fed after = feed(w, full, 12);
+        mv::HomeWatch c;
+        first_report(c, kRunC, mem(8840, 15227));
+        feed(c, full, 6);
+        const Fed fc = feed(c, full, 12);  // (no restart: the count before the size change carried on)
+        const bool pass = before.reports == 0 && after.reports == 1 && after.firstAt == 7 &&
+                          after.first.plan.limit == mv::HomeLimit::kMemory && w.askedW == 4800;
+        std::printf(
+            "ace gate focus-home-watch-restart: 6 before=%d, after the size change re-report at sample %d (%d) -> "
+            "%s\n",
+            before.reports, after.firstAt, after.reports,
+            verdict(pass, "the count carried over a size change").c_str());
+        check(pass, "watch: a size change restarts the count");
+        std::printf("ace gate focus-home-watch-restart control: no restart, re-report at sample %d -> %s\n", fc.firstAt,
+                    control_verdict(fc.firstAt == 7));
+        check(fc.firstAt == 1, "watch control: without the restart the first sample after the change reports");
+    }
+
+    // The figure a memory refusal prints: 3282x2634 per view at 42.77 bytes per pixel (eye 2076x1667, 0 MB free)
+    // needs two views of 3328x2688.
+    {
+        const mv::FocusHomePlan p = mv::plan_focus_home(2076, 1667, 3282, 2634, 10, 42.77, 0);
+        const uint64_t want = static_cast<uint64_t>(std::ceil(2.0 * 3328 * 2688 * 42.77));
+        const double neededMB = p.neededBytes / double(kMB);
+        const bool pass = p.limit == mv::HomeLimit::kMemory && p.home == mv::FocusHome::kSlice && p.sliceInstead &&
+                          p.neededBytes == want && std::lround(neededMB) == 730;
+        std::printf("ace gate focus-home-needed: 3282x2634 at 42.77 B/px limit=%s needed=%.1fMB (%llu bytes) -> %s\n",
+                    mv::home_limit_name(p.limit), neededMB, static_cast<unsigned long long>(p.neededBytes),
+                    verdict(pass, "the full companion's figure off").c_str());
+        check(pass, "needed: the full companion 3328x2688 x2 x 42.77 B = 730 MB");
+        // Past 8192: the figure is the size-limited companion's (what memory refused), never the asked one's.
+        const mv::FocusHomePlan big = mv::plan_focus_home(500, 500, 16384, 8192, 1, 16, 0);
+        check(big.neededBytes == bytes_of(8192, 4096, 16), "needed: past 8192 the size-limited companion's bytes");
+        std::printf("ace gate focus-home-needed control: the drawn size's bytes=%llu -> %s\n",
+                    static_cast<unsigned long long>(p.extraBytes), control_verdict(p.extraBytes == want));
+        check(p.extraBytes != want, "needed control: the refused plan's own bytes are not the figure");
+    }
+}
+
 // focus_size as it was before askedW/H (the rule kept bit for bit).
 void old_focus_size(mv::Geometry& g, double scale, double scaleY) {
     if (!(scaleY > 0) || !std::isfinite(scaleY)) scaleY = scale;
@@ -392,6 +657,7 @@ int SIM_QVFR_TEST_MAIN() {
     guard_checks();
     hysteresis_checks();
     bad_input_checks();
+    watch_checks();
     focus_size_checks();
     return test_result();
 }
