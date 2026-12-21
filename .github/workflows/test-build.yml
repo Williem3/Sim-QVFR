@@ -36,6 +36,10 @@ env:
   FFX_COMMIT: 7539ae8b6568ad29ed78a753404351daf3b5cca7
   # Microsoft's DirectX Shader Compiler release whose Windows zip (dxc_<date>.zip) ships its dxcompiler.dll and dxil.dll.
   DXC_TAG: v1.9.2609
+  # Tests left out (VERSION.txt in the zip lists them): load_test needs a real GPU's engine counters; the two Assetto
+  # Corsa WARP tests run 3.5 to 4.7 minutes on a fast runner and pass their 5-minute limit on a slow one (Willie's
+  # call, 2026-12-20: skipped in test builds only; they still run in every local package).
+  SKIP_TESTS: load_test,ac_dlss_warp_test,ac_w4_warp_test
 
 jobs:
   package:
@@ -163,7 +167,7 @@ jobs:
         working-directory: src
         run: |
           ./package.ps1 -Version $env:TEST_VERSION -IncludeMods -NgxSdk "$env:RUNNER_TEMP\nvidia-dlss-sdk" `
-            -FfxSdk "$env:RUNNER_TEMP\amd-fsr-sdk" -DxcDir "$env:RUNNER_TEMP\dxc" -NoScan -SkipTest load_test `
+            -FfxSdk "$env:RUNNER_TEMP\amd-fsr-sdk" -DxcDir "$env:RUNNER_TEMP\dxc" -NoScan -SkipTest ($env:SKIP_TESTS -split ',') `
             -OutputDirectory "$env:RUNNER_TEMP\dist"
           if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed (exit $LASTEXITCODE)" }
 
@@ -176,13 +180,16 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead($zip)
           try { $listed = @($archive.Entries | ForEach-Object { $_.FullName.Replace('/', '\') }) } finally { $archive.Dispose() }
-          foreach ($needed in 'layer\dxcompiler.dll', 'layer\dxil.dll', 'layer\nvngx_dlss.dll', 'mods\ace\sim-qvfr-ace.dll') {
+          foreach ($needed in 'layer\dxcompiler.dll', 'layer\dxil.dll', 'layer\nvngx_dlss.dll',
+                              'layer\amd_fidelityfx_loader_dx12.dll', 'layer\amd_fidelityfx_upscaler_dx12.dll',
+                              'mods\ace\sim-qvfr-ace.dll') {
             if ($listed -notcontains $needed) { throw "The package has no $needed" }
           }
           $out = Join-Path $env:RUNNER_TEMP 'test-build'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item -LiteralPath $zip -Destination (Join-Path $out "sqvfr-unsigned-test-$env:TEST_VERSION-$env:TEST_COMMIT.zip")
           Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+          $listed | Where-Object { $_ -like 'layer\*.dll' -or $_ -like 'mods\*.dll' } | ForEach-Object { Write-Host "  $_" }
 
       - name: Upload the test build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
