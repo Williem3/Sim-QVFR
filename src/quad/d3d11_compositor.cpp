@@ -228,7 +228,8 @@ bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, c
         helmet_constants(e, pieceMask, visor_tints(e.visorBlend), visor_white_point(), constants);
         if (!set_constants(eye, constants))
             return discard();
-        // The viewport maps the full submitted projection. Scissoring leaves that mapping intact.
+        // The FOV crop draws the eye into the top left of its half (slice), at the same density (as the D3D12 compositor).
+        // With `clips` the viewport is the whole eye and the scissor cuts it to the crop.
         const float w = eyeWidth * (e.outputSize[0] > 0 ? e.outputSize[0] : 1.0f),
                     h = static_cast<float>(outDesc.Height) * (e.outputSize[1] > 0 ? e.outputSize[1] : 1.0f);
         const D3D11_VIEWPORT viewport{slices ? 0.0f : eye * eyeWidth, 0, w, h, 0, 1};

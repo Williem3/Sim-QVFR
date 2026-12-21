@@ -752,8 +752,11 @@ struct V4D3D11 {
     std::vector<ID3D11Texture2D*> focusImages;
     uint32_t focusW = 0, focusH = 0;
     bool focusFailed = false;  // its swapchain failed: composed as without focus_layer
-    // Full-eye copies for native quad views and fixed-FOV stereo. Each eye starts at x = e * padW.
-    // Allocate on demand and retire the previous chain after pending frames have cleared.
+    // Native quad views with the FOV crop (v4d3d11_pad_periphery): each eye's periphery as rendered copied texel for
+    // texel into a chain of the game's format over the runtime's whole eye, black around it (eye e from x = e x padW),
+    // since the runtime may draw views 0-1 over its eye whatever FOV they carry (issue 29). Made at the first such race
+    // frame, again larger when a frame needs more (the old one destroyed a few frames later).
+    // A fixed stereo FOV (pad_stereo_crop): the same for a frame without a focus atlas.
     XrSwapchain padChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> padImages;
     std::vector<ID3D11RenderTargetView*> padTargets;  // per image, made at its first use; owned

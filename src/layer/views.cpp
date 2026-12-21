@@ -401,7 +401,10 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                         offset_tan(tan[e], offsetX, offset);
                 if (tracing)
                     trace_end(trace, tan, valid, distance, fromGame);
-                // Keep both focus boxes inside the visible region while preserving stereo convergence.
+                // A crop asked tighter than the one the game renders with (live_ini.cpp crop_shown_apply: Assetto
+                // Corsa): the boxes kept inside the crop shown now, the convergence kept (games/ac/crop_live.h). An
+                // untracked eye's box (straight ahead) is placed too, so it is kept as well. Never for a game
+                // whose crop isn't held (live_ini.cpp crop_held).
                 if (experiment.cropMasked && stereo) {
                     float located[2][4];
                     for (int e = 0; e < 2; ++e) {

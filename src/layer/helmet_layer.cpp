@@ -313,10 +313,13 @@ bool pad_stereo_crop() {
     return quad.v4Crop.on() || launch.cropWidth < 1 || launch.cropHeight < 1 || experiment.cropMasked;
 }
 
-// Choose the output extent and matching projection for one eye. The rendered view can cover
-// only part of that projection when the runtime fixes the FOV or the helmet fills the edges.
+// Eye e's helmet and output (as views4_helmet_start), once views4_eye has filled `c` from the frame: the FOV the
+// output is submitted with, and the eye's size in the output from the top left of its half (native, or with the
+// FOV crop its kept share; with the pieces in the scene, the whole uncropped eye at native size;
+// with pad_stereo_crop, the whole eye, submitted with the FOV the runtime located).
 void views4_helmet_eye(const HelmetSettings& helmet, V4Helmet& h, int e, EyeComposition& c, XrFovf& submitFov,
                        XrExtent2Di& extent, OutputDensity& out, double focusTexels) {
+    // The output covers the outer view's tangents, so that is the FOV it is submitted with.
     submitFov = tangents_fov(c.outerTan);
     float full[4];
     const bool pad = pad_stereo_crop();
@@ -350,7 +353,9 @@ void views4_helmet_eye(const HelmetSettings& helmet, V4Helmet& h, int e, EyeComp
         c.helmet = helmet.debugLight ? 3 : 1;
     }
     if (h.piecesInScene || pad) {
-        // Map the cropped image into the full eye. Preserve the runtime's exact angles on submission.
+        // Fallback (no layer of their own): the output covers the whole uncropped eye at the output's scale;
+        // the pieces fill what the game did not render.
+        // With pad_stereo_crop the same, black where the game did not render (the caller clips to the rendered view).
         std::memcpy(c.viewTan, full, sizeof(full));
         submitFov = pad ? quad.v4RuntimeFov[e] : tangents_fov(full);
         extent = {output_density_pixels(quad.nativeW, out.scale, 1, eyeW),
@@ -382,8 +387,9 @@ void views4_helmet_eye(const HelmetSettings& helmet, V4Helmet& h, int e, EyeComp
     }
     // The FOV crop: the output keeps its density over the cropped FOV (views4_output_extent).
     extent = views4_output_extent(out);
-    // Native quad views can map the periphery across the whole eye. Pad it at the rendered
-    // density so its projection stays aligned with the separate focus views.
+    // A quad view session (native quad views): the output covers at least the runtime's located eye, black past the
+    // crop at the same density, since the runtime may draw views 0-1 over its eye whatever FOV they carry (Pimax showed
+    // the cropped output stretched over the whole eye, the focus views at their place: issue 29).
     float runtimeEyes[2][4];
     float both[4];
     if (quad.v4Crop.on() && runtime_eye_tangents(0, runtimeEyes)) {

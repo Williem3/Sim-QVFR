@@ -565,12 +565,21 @@ void v4d3d11_region_note() {
     v4d3d11.regionShareMin = 1;
 }
 
-// Copy each outer view at its rendered density and fill the uncovered area with black.
-// Fixed-FOV stereo supplies the original angles in stereoEyes. Native quad views use the
-// runtime's eye projections for displayTime. On failure, copy still describes the source views.
-// Pass own to isolate the periphery from adjacent atlas pixels during reprojection.
-// When grade is supplied, graded tells the caller whether to grade the focus views too.
-// The caller holds v4d3d11.mutex and passes the device because it may already hold quad.mutex.
+// Native quad views with the FOV crop, a race frame (under v4d3d11.mutex): each eye's periphery as rendered (`copy`,
+// the game's own image) copied texel for texel into the pad chain over the runtime's whole located eye, black around
+// it, and `copy` pointed there with that FOV. The runtime may draw views 0-1 over its eye whatever FOV they carry
+// (issue 29: Pimax stretched the cropped periphery over the whole eye, a picture in the picture). False: `copy` as it
+// was (no crop, the runtime's eyes unknown, or a chain, view or copy that failed or wasn't ready this frame).
+// `device` the session's (sessionGraphics.d3d11): read by the caller, which may hold quad.mutex (the race path does), so
+// this takes no lock but v4d3d11.mutex's, held by the caller too.
+// `grade` (colour correction, color_grade_constants'; a race frame's): the periphery drawn graded into the pad chain
+// instead of copied (compose_shader.h GradePS), padded or not (without the runtime's eyes too: each eye as rendered), so
+// it matches the graded focus views; `*graded` says whether it was, the focus views graded only then.
+// `own` (focus_layer on eye columns, ACC): the periphery always copied into the chain, padded or not, so the runtime
+// never reads the game's image around it (the focus views sit right below the outer views there: a reprojected frame
+// showed them creeping up from the bottom).
+// `stereoEyes` (a fixed stereo FOV, pad_stereo_crop): each eye's FOV as the runtime located it, padded out to and
+// submitted in place of the quad view session's eyes.
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
                            ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
                            bool own = false, const XrFovf* stereoEyes = nullptr) {
@@ -611,8 +620,10 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     }
     if (!any && !grade && !own)
         return false;
-    // Disable the failed path for this session. A grading-only failure must leave padding
-    // available if cropping is enabled later.
+    // Off for the session: the padding when the crop needed it (with colour correction, both), only colour correction
+    // when the copy was for it alone, so a crop turned on later is still padded (issue 29).
+    // focus_layer's own copy (`own`, eye columns): off for the session too, so a failure isn't retried every frame;
+    // the runtime then reads the game's image around the periphery, as before focus_layer copied it.
     const auto fail = [any, own](const char* why) {
         if (own && !any) {
             logf("focus_layer: the periphery can't be copied into its own chain (%s): the game's image as rendered, for "
@@ -783,8 +794,13 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     return true;
 }
 
-// For a tighter live crop, shrink the submitted rectangle and its FOV together to preserve pixel density.
-// Fixed-FOV stereo clips during composition. The helmet needs the area beyond the crop for its shell.
+// A crop asked tighter than the one the game renders with (live_ini.cpp crop_shown_apply: Assetto Corsa, whose crop
+// waits for its next race): each composed eye submitted as its part inside the crop shown now, with the FOV that part
+// covers (fov_crop.h shown_rect, rounded inward, nothing stretched), so the runtime shows nothing past it, as it shows
+// nothing past a crop the game rendered. The composed image is the same; colour correction and sharpening as before.
+// Not with the helmet on: its shell is drawn past the launch's crop and stays as it is (the asked crop shows at the next
+// race). experiment.cropMasked is set only for a game whose crop is held (live_ini.cpp crop_held). Not with
+// pad_stereo_crop: compose clips to the shown crop instead.
 void v4d3d11_crop_mask(std::vector<XrCompositionLayerProjectionView>& copy, bool helmetOn) {
     static FovCrop said;
     static bool saidHelmet = false, saidOn = false;
@@ -948,8 +964,12 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
                 static_cast<int32_t>(std::lround(eyes[v].outerSource[0] * texW)),
                 static_cast<int32_t>(std::lround(eyes[v].outerSource[1] * texH))};
     }
-    // Prepare the periphery first so the focus views use the same colour correction.
-    // Copy eye columns to a separate chain to keep adjacent focus pixels out of reprojection.
+    // Native quad views: the periphery padded out to the runtime's eyes with the FOV crop (issue 29), and drawn graded
+    // with colour correction. First, so the focus views are graded only when the periphery was: the two always match.
+    // With focus_layer alone the runtime shows the game's own periphery, so neither is graded.
+    // Under quad.mutex (v4d3d11_compose): the device read here, not inside (a second lock of it threw: issue 29).
+    // Eye columns (ACC): the periphery copied into a chain of its own (graded there with colour correction), never
+    // submitted out of the game's image with the focus views right below it.
     const bool ownPeriphery = nativeQuad.active || !separate;
     const bool wantGrade = ownPeriphery && drawn[0].color[0] > 0;
     bool graded = false;
@@ -1171,7 +1191,9 @@ bool v4d3d11_fixed_again(std::vector<XrCompositionLayerProjectionView>& copy, co
 
 }  // namespace
 
-// Frames without a focus atlas bypass composition, so their eye images need padding here.
+// A frame that goes out with the game's own views 0-1 (no four views: menus, loading, or multi-view without its focus
+// views) under native quad views with the FOV crop: padded out to the runtime's eyes as a race frame's periphery is.
+// The same with a fixed stereo FOV (pad_stereo_crop).
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime) {
     if (!nativeQuad.active && !experiment.fixedStereoFov)
         return false;
@@ -1444,7 +1466,9 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         v4d3d11.lastFallback = nullptr;
     }
     for (uint32_t v = 0; v < 2; ++v) {
-        // Keep the original pose and submit the projection used to compose this eye.
+        // The game's own pose; the FOV the output was composed over (the game's rendered projection, or with the
+        // helmet's pieces in the scene the uncropped eye), which the runtime must display it with.
+        // With pad_stereo_crop: the FOV the runtime located.
         copy[v].fov = submitFov[v];
         copy[v].next = nullptr;  // depth info would describe the game's views, not the output
         // Side by side, eye v from v x the eye's width; in slices (Varjo), eye v in slice v from its left.
