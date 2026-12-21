@@ -83,8 +83,7 @@ renders now, for example "185% (160% now)".
 for you: press **Right** and keep driving. It measures your GPU time for a few seconds at a time and sets the periphery
 resolution, focus density and focus size to fill about 88% of the frame budget (90 fps at 90 Hz). It lowers them when
 frames run late and raises them, up to the launch size, when there's headroom. **Left** puts back what you had. It
-can't help when the CPU limits the frame rate, and it says so. A game whose resolution changes apply only at its next
-launch doesn't offer it: it measures each step while you drive.
+can't help when the CPU limits the frame rate, and it says so.
 
 | Keys | What it does |
 | --- | --- |

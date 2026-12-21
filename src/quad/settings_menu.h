@@ -218,8 +218,7 @@ struct MenuLaunch {
     // so, from the launch's sides (percent; cropNextStart only).
     bool cropNextStart = false;
     int cropLaunchTop = 0, cropLaunchBottom = 0, cropLaunchOuter = 0, cropLaunchInner = 0;
-    // The Focus shape page and the optimizer: off for a game whose path has neither (ATS); the optimizer also for a game
-    // without live resolution (layer/menu_features.h).
+    // The Focus shape page and the optimizer: off for a game whose path has neither (ATS).
     bool shapePage = true, optimize = true;
     // The sizes follow the corner path's rule (quad/corner_fit.h: the SCS games), not the four views' fit.
     bool cornerFit = false;

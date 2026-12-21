@@ -20,8 +20,6 @@ inline void menu_game_features(MenuLaunch& m, const games::GameFeatures& feature
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.regulator = features.gpuRegulator;  // the overlay's Regulator gauges switch (RF2)
     m.liveResolution = features.liveResolution;
-    // Auto-fit measures each step it writes, so only a game whose views resize live (live_apply's gate); without it the
-    // optimizer would write sizes that apply only at the next launch.
     m.optimize = features.liveResolution;
     // A game whose periphery waits for its next start while its focus sizes are live (its adapter or mod says so).
     m.peripheryNextStart = m.liveResolution && peripheryNextStart;
