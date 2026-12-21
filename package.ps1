@@ -40,6 +40,9 @@
 # folder, with the source tree it was configured from, instead of a clean checkout, a second build and a second test run
 # (about 5 minutes less). The folder's last ctest run must be newer than every binary and have passed. No SDK zip. Pass
 # the same -NgxSdk / -FfxSdk the folder was configured with: the checks below refuse a mismatch. Releases never use it.
+# -NoModSign (with -Sign): a core-only release that republishes no mod. The mods' DLLs are built and tested as always but
+# not signed, and no sqvfr-mod-*.zip is made, so no unsigned mod zip sits beside the release to be published by mistake.
+# Each signature is counted: only what is published gets one (the launcher, the layer, the installer and its uninstaller).
 # -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
 # game picker's mods from a local stand-in (test-releases.txt beside the launcher, src/launcher/mod_update.h) and says TEST BUILD.
 param([string]$Version = '',
@@ -59,6 +62,7 @@ param([string]$Version = '',
       [switch]$Installer,    # also sim-qvfr-setup-<release>.exe (Inno Setup 6)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$FromBuild = '',  # local test packages only: a build folder build.ps1 built and tested (see above)
+      [switch]$NoModSign,  # with -Sign: a core-only release, its mods not signed and not zipped (see above)
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
@@ -66,6 +70,8 @@ if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package i
 if ($FromBuild -and ($Sign -or $Nightly -or $Installer -or $TestBuild -or $SkipTest)) {
     throw '-FromBuild makes local test packages only: not with -Sign, -Nightly, -Installer, -TestBuild (a CMake option of the build) or -SkipTest'
 }
+if ($NoModSign -and -not $Sign) { throw '-NoModSign goes with -Sign: it leaves the mods out of the signing' }
+if ($NoModSign -and $IncludeMods) { throw '-NoModSign with -IncludeMods would ship unsigned mods: pick one' }
 if ($Installer -and $IncludeMods) { throw '-Installer installs the core only: not with -IncludeMods' }
 # Inno Setup 6's compiler, checked before anything is built.
 $iscc = ''
@@ -476,7 +482,7 @@ try {
         # NVIDIA's signature.
         # The first-party mod DLLs too: the guard above made sure mods\ holds nothing else.
         $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll')
-        $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' }
+        if (-not $NoModSign) { $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' } }
         $binaries = $ours | ForEach-Object { Join-Path $stage $_ }
         foreach ($binary in $binaries) {
             Invoke-Native "signing $binary" {
@@ -545,6 +551,10 @@ try {
     # Each first-party mod on its own too (src/launcher/mod_update.h): sqvfr-mod-<id>-<version>.zip, the mod folder's
     # (signed) files and their SHA256.txt, for a release tagged mod-<id>-v<version>.
     $modIds = $firstPartyMods | ForEach-Object { ($_ -split '\\')[1] } | Sort-Object -Unique
+    if ($NoModSign) {
+        Write-Host "  mods: not signed and not zipped (-NoModSign: this release republishes no mod)"
+        $modIds = @()
+    }
     foreach ($id in $modIds) {
         $modFolder = Join-Path $modsRoot "mods\$id"
         Get-ChildItem -LiteralPath $modFolder -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' } |
