@@ -759,6 +759,25 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
         }
         {
+            // Auto-fit to headset rate measures each step it writes, so only a game whose views resize live offers it
+            // (menu_game_features): a mod's game without liveResolution has no Optimize row; every built-in game with
+            // live resolution keeps it.
+            SettingsMenu g = c;
+            games::GameFeatures nextLaunch{};  // a mod.json without "liveResolution"
+            nextLaunch.sharpening = true;
+            layer::menu_game_features(g.launch, nextLaunch, false);
+            check(!g.launch.optimize && go(g, MenuPage::Picture) && has(g, MenuItem::Density) &&
+                      !has(g, MenuItem::Optimize),
+                  "a game without live resolution: no Auto-fit on the Picture page");
+            for (const games::GameInfo* game : {&ac::kGame, &ace::kGame, &acc::kGame, &lmu::kGame, &xplane::kGame}) {
+                SettingsMenu o = c;
+                layer::menu_game_features(o.launch, game->features, false);
+                check(game->features.liveResolution && o.launch.optimize && go(o, MenuPage::Picture) &&
+                          has(o, MenuItem::Optimize),
+                      "AC, ACE, ACC, LMU and X-Plane (live resolution): Auto-fit on the Picture page");
+            }
+        }
+        {
             // A game whose focus sizes are live but whose periphery waits for its next start (Assetto Corsa:
             // GameAdapter::qvfr_periphery_next_start): the Resolution section says so; without the flag (every other
             // game, an older mod) no such note, as before; without live resolution the old note, not this one.

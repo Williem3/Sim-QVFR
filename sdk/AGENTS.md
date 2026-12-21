@@ -1948,7 +1948,7 @@ for your game. Turn one on only once your mod supports it:
 
 | Flag | Offers |
 | --- | --- |
-| `liveResolution` | resolution changes while playing (else: at the next launch) |
+| `liveResolution` | resolution changes while playing, and the headset menu's Auto-fit to headset rate (else: at the next launch, no Auto-fit) |
 | `helmet` | the helmet overlay |
 | `fovCrop` | the view crop |
 | `sharpening` | CAS sharpening and colour correction (the core's compositor applies them; a mod composing its own box gets them in `SqvfrLiveView`'s `sharpness` and `grade`, since 2.0.1) |
