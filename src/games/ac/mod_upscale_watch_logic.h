@@ -575,7 +575,7 @@ inline float ut_half_round(float f) {
     if (!std::isfinite(f) || f == 0) return f;
     const float a = std::fabs(f);
     int e = 0;
-    std::frexp(a, &e);                     // a = m 2^e, m in [0.5, 1)
+    (void)std::frexp(a, &e);               // a = m 2^e, m in [0.5, 1) (only e is wanted)
     const int ex = std::max(e - 11, -24);  // 11 significant bits; subnormals step 2^-24
     const float step = std::ldexp(1.0f, ex);
     const float r = std::nearbyint(a / step) * step;
