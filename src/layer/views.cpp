@@ -238,9 +238,13 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
     const FovCrop crop = experiment.crop();
     const bool stereo = XR_SUCCEEDED(r) && views && countOutput && std::min(*countOutput, capacity) >= 2 &&
                         info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    // Save the original angles before exposing the cropped projection to the renderer.
+    XrFovf runtimeFov[2];
     if (stereo)
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < 2; ++i) {
+            runtimeFov[i] = views[i].fov;
             views[i].fov = crop_fov(views[i].fov, crop, i);
+        }
     if (!experiment.views4 && stereo && game->wants_gaze() &&
         !(experiment.gaze && gaze_skips_space(info->space, info->displayTime))) {
         // The gaze as tangents in each eye's frame, converged as for views4 below.
@@ -293,6 +297,8 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                 quad.v4Fov[1] = views[1].fov;
                 if (stereo) {
                     quad.v4Crop = crop;
+                    quad.v4RuntimeFov[0] = runtimeFov[0];
+                    quad.v4RuntimeFov[1] = runtimeFov[1];
                     // Each eye against the head (the eyes' middle orientation): canted displays turn the eyes.
                     XrQuaternionf a = views[0].pose.orientation, b = views[1].pose.orientation;
                     if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0)
@@ -395,9 +401,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                         offset_tan(tan[e], offsetX, offset);
                 if (tracing)
                     trace_end(trace, tan, valid, distance, fromGame);
-                // A crop asked tighter than the one the game renders with (live_ini.cpp crop_shown_apply: Assetto
-                // Corsa): the boxes kept inside the crop shown now, the convergence kept (games/ac/crop_live.h). An
-                // untracked eye's box (straight ahead) is placed too, so it is kept as well. Never for another game.
+                // Keep both focus boxes inside the visible region while preserving stereo convergence.
                 if (experiment.cropMasked && stereo) {
                     float located[2][4];
                     for (int e = 0; e < 2; ++e) {

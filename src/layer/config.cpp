@@ -51,6 +51,9 @@ games::GameFeatures game_features() {
     const games::GameInfo* g = games::current_game();
     games::GameFeatures f = g ? g->features : games::GameFeatures{};
     f.liveResolution = g && game->qvfr_live_resolution();  // the adapter knows it for this run
+    // A fixed render size alone doesn't tell us whether the projection can change at runtime.
+    if (f.fovCrop && !f.liveResolution && !f.peripheryNextStart && !nativeQuad.active && game->qvfr_compose_d3d11())
+        f.peripheryNextStart = game->qvfr_periphery_next_start();
     return f;
 }
 

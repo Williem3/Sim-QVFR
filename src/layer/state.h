@@ -120,6 +120,8 @@ struct Experiment {
     // that chain from its first (ACE's API path).
     int wmrFixedOutputSetting = kFixedOutputAuto;
     bool fixedOutput = false;
+    // Stereo submissions must retain the runtime's original per-eye FOV.
+    bool fixedStereoFov = false;
     // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
@@ -594,6 +596,7 @@ struct Quad {
     uint64_t composed = 0, fallbacks = 0;
     // views4 composition: done at ACE's image release, submitted at xrEndFrame.
     XrFovf v4Fov[2] = {};
+    XrFovf v4RuntimeFov[2] = {};  // Original stereo angles before cropping.
     FovCrop v4Crop;  // the FOV crop ACE last located with (views4_output_extent, the helmet's uncropped eye)
     std::wstring helmetPiecesTried[3];  // the pieces' images last loaded (or tried) into the compositor, HelmetPiece order
     std::filesystem::file_time_type helmetPiecesWritten[3] = {};  // their files' write times then (min: missing)
@@ -749,10 +752,8 @@ struct V4D3D11 {
     std::vector<ID3D11Texture2D*> focusImages;
     uint32_t focusW = 0, focusH = 0;
     bool focusFailed = false;  // its swapchain failed: composed as without focus_layer
-    // Native quad views with the FOV crop (v4d3d11_pad_periphery): each eye's periphery as rendered copied texel for
-    // texel into a chain of the game's format over the runtime's whole eye, black around it (eye e from x = e x padW),
-    // since the runtime may draw views 0-1 over its eye whatever FOV they carry (issue 29). Made at the first such race
-    // frame, again larger when a frame needs more (the old one destroyed a few frames later).
+    // Full-eye copies for native quad views and fixed-FOV stereo. Each eye starts at x = e * padW.
+    // Allocate on demand and retire the previous chain after pending frames have cleared.
     XrSwapchain padChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> padImages;
     std::vector<ID3D11RenderTargetView*> padTargets;  // per image, made at its first use; owned
