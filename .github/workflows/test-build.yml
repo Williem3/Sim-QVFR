@@ -1,0 +1,193 @@
+# A test build to hand to a few players before a release: the whole package of a branch, with the game mods inside it
+# (package.ps1 -IncludeMods), NVIDIA's DLSS and AMD's FSR (the pinned SDKs, as mod-build.yml fetches them) and
+# Microsoft's shader compiler for AC EVO's four views (-DxcDir: a pinned DirectX Shader Compiler release, its two DLLs
+# checked as Microsoft-signed by package.ps1). Started by a push to a branch named test-build/<anything> (a push uses
+# this file as that commit has it, so it runs from any branch); workflow_dispatch stays for the day it is on main.
+#
+# The result is an artifact kept 14 days, for downloading and passing on by hand:
+#   sqvfr-unsigned-test-<version>-<commit>.zip  the package (core and mods), UNSIGNED
+# Never a release, and no launcher offers it as an update: the sqvfr-unsigned-* name matches neither channel's package
+# prefix, and launchers install only what Sim-QVFR signed. Windows SmartScreen and anti-cheats may warn about its
+# unsigned files. Defender's scan is skipped (-NoScan) and load_test is left out (-SkipTest), as in
+# nightly-package.yml: a runner keeps no current Defender signatures and has only Microsoft's Basic Render Driver.
+name: Test build
+
+on:
+  push:
+    branches: ['test-build/**']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch, tag or commit to build
+        type: string
+        default: development
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same pinned SDKs as mod-build.yml (each file checked against its git blob below).
+  DLSS_COMMIT: 374959484e79a640feaba44c93ac8cfb0a03f5b5
+  FFX_COMMIT: 7539ae8b6568ad29ed78a753404351daf3b5cca7
+  # Microsoft's DirectX Shader Compiler release whose Windows zip (dxc_<date>.zip) ships its dxcompiler.dll and dxil.dll.
+  DXC_TAG: v1.9.2609
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Check out Sim-QVFR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.ref }}
+          path: src
+          fetch-depth: 0  # package.ps1 reads the commit and its history
+          persist-credentials: false
+
+      - name: Check out NVIDIA's DLSS SDK (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NVIDIA/DLSS
+          ref: ${{ env.DLSS_COMMIT }}
+          path: nvidia-dlss
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /include/
+            /LICENSE.txt
+            /lib/Windows_x86_64/x64/nvsdk_ngx_s.lib
+            /lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib
+            /lib/Windows_x86_64/rel/nvngx_dlss.dll
+
+      - name: Check out AMD's FidelityFX SDK (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+          ref: ${{ env.FFX_COMMIT }}
+          path: fidelityfx
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Kits/FidelityFX/api/include/
+            /Kits/FidelityFX/upscalers/include/
+            /Kits/FidelityFX/docs/license.md
+            /Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll
+            /Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll
+
+      - name: Check the SDK files and lay them out for package.ps1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pinned = @(
+            @('nvidia-dlss', 'LICENSE.txt', '80756566d773cdac55179c5ae16c4495df7f73b5'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib', 'fcd9adc26d111e7013be555d27a4cf60e5753eb5'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib', '3f73215a02142f3db9cc337d5e6868f02601f976'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/rel/nvngx_dlss.dll', '875981984f56e71b4fde6605484ef767dadf9910'),
+            @('fidelityfx', 'Kits/FidelityFX/docs/license.md', 'aef7adddbcf121c1f7f1248fe97de0f7f7a3d719'),
+            @('fidelityfx', 'Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll', 'f1afee09dd3bcded005c722b1e94befb3ee3f9e6'),
+            @('fidelityfx', 'Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll', '6d01d9f52c412fc336350f04e948eb1bee196a38'),
+            @('fidelityfx', 'Kits/FidelityFX/upscalers/include/ffx_upscale.h', '9d4a3e5f6c60cf601c42bfb9953c6e1a1a481891'),
+            @('fidelityfx', 'Kits/FidelityFX/api/include/dx12/ffx_api_dx12.h', '1b711807c597630f4a8d2dfa2572a845c069829a'))
+          foreach ($p in $pinned) {
+            $committed = (git -C $p[0] rev-parse "HEAD:$($p[1])").Trim()
+            if ($LASTEXITCODE -ne 0 -or $committed -ne $p[2]) { throw "$($p[0])/$($p[1]) is blob $committed, not the pinned $($p[2])" }
+            if ($p[1] -match '\.(dll|lib)$') {
+              $onDisk = (git hash-object --no-filters (Join-Path $p[0] $p[1])).Trim()
+              if ($onDisk -ne $p[2]) { throw "$($p[0])/$($p[1]) on disk is blob $onDisk, not the pinned $($p[2])" }
+            }
+          }
+          $ngx = Join-Path $env:RUNNER_TEMP 'nvidia-dlss-sdk'
+          New-Item -ItemType Directory -Force -Path $ngx | Out-Null
+          Copy-Item -Recurse -LiteralPath 'nvidia-dlss\include' -Destination (Join-Path $ngx 'include')
+          Copy-Item -LiteralPath 'nvidia-dlss\LICENSE.txt', 'nvidia-dlss\lib\Windows_x86_64\x64\nvsdk_ngx_s.lib',
+                                 'nvidia-dlss\lib\Windows_x86_64\x64\nvsdk_ngx_s_dbg.lib',
+                                 'nvidia-dlss\lib\Windows_x86_64\rel\nvngx_dlss.dll' -Destination $ngx
+          $ffx = Join-Path $env:RUNNER_TEMP 'amd-fsr-sdk'
+          New-Item -ItemType Directory -Force -Path (Join-Path $ffx 'bin') | Out-Null
+          Copy-Item -Recurse -LiteralPath 'fidelityfx\Kits' -Destination (Join-Path $ffx 'Kits')
+          Copy-Item -LiteralPath 'fidelityfx\Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll',
+                                 'fidelityfx\Kits\FidelityFX\signedbin\amd_fidelityfx_upscaler_dx12.dll' -Destination (Join-Path $ffx 'bin')
+          Remove-Item -Recurse -Force -LiteralPath (Join-Path $ffx 'Kits\FidelityFX\signedbin')
+
+      - name: Fetch Microsoft's shader compiler (pinned release) and lay it out for package.ps1
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = Join-Path $env:RUNNER_TEMP 'dxc-download'
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          gh release download $env:DXC_TAG --repo microsoft/DirectXShaderCompiler --pattern 'dxc_*.zip' --dir $download
+          if ($LASTEXITCODE -ne 0) { throw "gh release download $env:DXC_TAG failed" }
+          $zip = @(Get-ChildItem -LiteralPath $download -Filter 'dxc_*.zip')
+          if ($zip.Count -ne 1) { throw "Expected one dxc_*.zip in $env:DXC_TAG, found $($zip.Count)" }
+          Write-Host "$($zip[0].Name) SHA256 $((Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash)"
+          $unzipped = Join-Path $env:RUNNER_TEMP 'dxc-unzipped'
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $unzipped
+          # package.ps1 -DxcDir: the two x64 DLLs and the release's licence files side by side (it checks Microsoft's
+          # signatures on the DLLs itself).
+          $dxc = Join-Path $env:RUNNER_TEMP 'dxc'
+          New-Item -ItemType Directory -Force -Path $dxc | Out-Null
+          foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
+            $found = @(Get-ChildItem -LiteralPath $unzipped -Recurse -File -Filter $dll | Where-Object { $_.Directory.Name -eq 'x64' })
+            if ($found.Count -ne 1) { throw "Expected one x64\$($dll) in $($zip[0].Name), found $($found.Count)" }
+            Copy-Item -LiteralPath $found[0].FullName -Destination $dxc
+            Write-Host "$dll $($found[0].VersionInfo.FileVersion) from $($found[0].FullName.Substring($unzipped.Length))"
+          }
+          $licences = @(Get-ChildItem -LiteralPath $unzipped -Recurse -File | Where-Object { $_.Name -match '^LICENSE.*\.(txt|md)$' })
+          if (-not $licences) { throw "No LICENSE*.txt in $($zip[0].Name)" }
+          foreach ($l in $licences) { Copy-Item -LiteralPath $l.FullName -Destination $dxc; Write-Host "licence $($l.Name)" }
+
+      - name: The test build's version
+        shell: powershell
+        working-directory: src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmake = Get-Content -LiteralPath 'CMakeLists.txt' -Raw
+          if ($cmake -notmatch 'set\(SIM_QVFR_RELEASE "([0-9.]+)"\)') { throw 'No SIM_QVFR_RELEASE in CMakeLists.txt' }
+          $short = (git rev-parse --short=7 HEAD).Trim()
+          "TEST_VERSION=$($Matches[1])-test" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TEST_COMMIT=$short" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Test build $($Matches[1])-test of $short"
+
+      - name: Package (unsigned, mods inside, DLSS, FSR, shader compiler)
+        shell: powershell
+        working-directory: src
+        run: |
+          ./package.ps1 -Version $env:TEST_VERSION -IncludeMods -NgxSdk "$env:RUNNER_TEMP\nvidia-dlss-sdk" `
+            -FfxSdk "$env:RUNNER_TEMP\amd-fsr-sdk" -DxcDir "$env:RUNNER_TEMP\dxc" -NoScan -SkipTest load_test `
+            -OutputDirectory "$env:RUNNER_TEMP\dist"
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed (exit $LASTEXITCODE)" }
+
+      - name: Name the package unsigned
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP "dist\sim-qvfr-$env:TEST_VERSION.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try { $listed = @($archive.Entries | ForEach-Object { $_.FullName.Replace('/', '\') }) } finally { $archive.Dispose() }
+          foreach ($needed in 'layer\dxcompiler.dll', 'layer\dxil.dll', 'layer\nvngx_dlss.dll', 'mods\ace\sim-qvfr-ace.dll') {
+            if ($listed -notcontains $needed) { throw "The package has no $needed" }
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'test-build'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item -LiteralPath $zip -Destination (Join-Path $out "sqvfr-unsigned-test-$env:TEST_VERSION-$env:TEST_COMMIT.zip")
+          Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+
+      - name: Upload the test build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sqvfr-unsigned-test-${{ env.TEST_VERSION }}-${{ env.TEST_COMMIT }}
+          path: ${{ runner.temp }}/test-build/
+          if-no-files-found: error
+          retention-days: 14
