@@ -504,6 +504,7 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     out.jitter[0] = v.jitter[0];
     out.jitter[1] = v.jitter[1];
     out.reactiveBits = v.reactiveBits;  // (a mod built before leaves it 0: none said)
+    out.frameTimeMs = v.frameTimeMs;    // (a mod built before leaves it 0: core uses smoothed interval)
     return true;
 }
 

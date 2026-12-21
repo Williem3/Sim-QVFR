@@ -977,6 +977,10 @@ typedef struct SqvfrFramegenView {
      * held fully where its byte has one of these bits, -1 by its value over framegen_reactive_threshold, 0 nothing said
      * (the core's default: the mask off). */
     int32_t reactiveBits;
+    /* Appended to ABI 1 (2026-12-20; a core or mod built before passes a `size` without it, read as 0): the simulation
+     * frame delta in milliseconds that produced `motion` (e.g. an upscaler's FrameTimeDeltaInMsec). 0: not supplied (the
+     * core uses a smoothed median of the game's xrBeginFrame intervals instead). */
+    float frameTimeMs;
 } SqvfrFramegenView;
 
 /* The vector helper (appended to ABI 1, 2026-12-12; SqvfrHost::vectors_make): a view's motion vectors made by the core

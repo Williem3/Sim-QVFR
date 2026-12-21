@@ -2337,6 +2337,9 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   reprojection alone doesn't.
 - **Depth.** `depthTerms` such that `depth = depthTerms[0] + depthTerms[1] / distance` (a reversed infinite
   projection: 0 and its near plane). The core uses depth to tell near from far at edges and in the forward splat.
+- **Simulation frame delta (`frameTimeMs`, optional).** If your mod knows the exact frame delta in milliseconds that
+  produced `motion` (for example an upscaler's `FrameTimeDeltaInMsec`), set `SqvfrFramegenView::frameTimeMs`. Left at 0,
+  the core uses a 5-frame median of the game's `xrBeginFrame` intervals.
 
 ### The image swims or wobbles when you turn your head, even parked
 

@@ -165,6 +165,7 @@ void live_apply_framegen(const LiveSettings& l) {
         framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
         framegen_live_head_removal(l.fgHeadRemoval);
         framegen_live_soft_blend(l.fgSoftBlend);
+        framegen_live_disocclusion_bg(l.fgDisocclusionBg);
     }
 }
 

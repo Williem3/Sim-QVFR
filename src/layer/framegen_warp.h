@@ -102,6 +102,10 @@ struct FramegenWarpSettings {
     // surfaces come apart (disoccluded: the suppression's blend); 0 not: the warped pixel alone there (the colour check,
     // the UI, the reactive flags and the glass still hold). Isolates that blend as the ghost's maker in one run.
     bool softBlend = true;
+    // framegen_disocclusion_bg (live): 1 (the default) when a pixel is disoccluded (p lies farther than q's departed
+    // foreground), keep the background sample read(p) instead of blending back to read(q) (which ghosts the foreground);
+    // 0 restores the old suppression blend to read(q) for A/B comparison.
+    bool disocclusionBg = true;
     // The diagnostic lines and their read-backs (framegen_diag=1, or framegen_debug over 0): the head removal check, the
     // reactive mask's read-back and its bytes over the counted pixels, the glass mask's line, each stats window. Off by
     // default so a normal log stays short; the stats, reactive and stall lines stay.
@@ -645,6 +649,45 @@ inline float warp_fraction_game(int64_t slotPastN, int64_t gameInterval) {
                                          static_cast<double>(kWarpGameFractionMax)));
 }
 
+// A 5-sample median of the game's xrBeginFrame intervals (ns), rejecting non-positive values and long stalls (> 250 ms)
+// so a single irregular frame on split threads doesn't bounce the push fraction.
+struct WarpIntervalMedian {
+    static constexpr int kWindow = 5;
+    static constexpr int64_t kMaxValidNs = 250'000'000;
+    int64_t samples[kWindow] = {};
+    int count = 0;
+    int next = 0;
+
+    void reset() {
+        count = next = 0;
+    }
+    void push(int64_t ns) {
+        if (ns <= 0 || ns > kMaxValidNs)
+            return;
+        samples[next] = ns;
+        next = (next + 1) % kWindow;
+        if (count < kWindow)
+            ++count;
+    }
+    int64_t median() const {
+        if (count <= 0)
+            return 0;
+        int64_t tmp[kWindow];
+        for (int i = 0; i < count; ++i)
+            tmp[i] = samples[i];
+        std::nth_element(tmp, tmp + count / 2, tmp + count);
+        return tmp[count / 2];
+    }
+};
+
+// The simulation step (ns) that produced frame N's motion vectors: the mod's own frameTimeMs when valid (2-100 ms, e.g.
+// ACE's NGX FrameTimeDeltaInMsec), else the smoothed xrBeginFrame median.
+inline int64_t warp_game_interval_ns(float modFrameTimeMs, int64_t medianBeginNs) {
+    if (std::isfinite(modFrameTimeMs) && modFrameTimeMs >= 2.0f && modFrameTimeMs <= 100.0f)
+        return static_cast<int64_t>(static_cast<double>(modFrameTimeMs) * 1e6);
+    return medianBeginNs;
+}
+
 // The push's fraction of the vectors for a generated frame at `slotTime`: its time past real frame N over the time the
 // vectors span (N-1 -> N, their display times). 0.5 at half rate; a third after a frame that took three periods (the
 // vectors then span three periods, the slot is one on). Clamped to [0.2, 1]; 0.5 without both frames.
@@ -654,7 +697,7 @@ inline float warp_fraction(XrTime slotTime, XrTime realTime, XrTime previousReal
     const double f = static_cast<double>(slotTime - realTime) / static_cast<double>(realTime - previousRealTime);
     return static_cast<float>(std::clamp(f, 0.2, 1.0));
 }
-inline constexpr int kWarpIterations = 3;
+inline constexpr int kWarpIterations = 5;
 // A push this short: the pixel stays (the gather from q stays at q). A hundredth of a pixel: the read at q and at q
 // moved by this are the same, so there is no edge where it starts. (0.05 px with the colour check from 1 px drew an oval
 // about the point driven towards, where the far road and the sky move less than that: frame N's own pixels inside, the
@@ -742,21 +785,25 @@ inline float warp_smoothstep(float e0, float e1, float x) {
 
 // Soft suppression (the shader's): the unwarped pixel's share by how unsettled the gather is (a ramp around the
 // residual threshold) and by how disoccluded (motions apart around the motion threshold, times p farther than q
-// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends.
-inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t) {
+// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends. With `disocclusionBg`,
+// disoccluded pixels keep the farther background sample `p` instead of blending back to `q` (ghosting the foreground).
+inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t,
+                        bool disocclusionBg = false) {
     if (!t.on)
         return 0;
     const float unsettled = warp_smoothstep(t.residualPx * 0.5f, t.residualPx * 1.5f, residual);
     const float apart = warp_smoothstep(t.motionPx * 0.5f, t.motionPx * 1.5f, motionApart);
     const float farther = warp_smoothstep(1.0f + (t.depthRatio - 1.0f) * 0.5f, 1.0f + (t.depthRatio - 1.0f) * 1.5f,
                                           depthRatio);
-    return std::max(unsettled, apart * farther);
+    const float disocc = apart * farther;
+    return disocclusionBg ? unsettled * (1.0f - disocc) : std::max(unsettled, disocc);
 }
 
 // The gather for output pixel q (its centre), `push(p)` the push at p (the output's pixels) and `distance(p)` the
 // surface's distance there.
 template <class Push, class Distance>
-WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t) {
+WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t,
+                       bool disocclusionBg = false) {
     if (const Vec2 f0 = push(q); std::hypot(f0.x, f0.y) < kWarpStill) {  // still (the shader's early way out)
         WarpSample still;
         still.from = q;
@@ -775,7 +822,7 @@ WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const
     if (t.on) {
         const float apart = std::hypot(fp.x - fq.x, fp.y - fq.y);
         const float ratio = apart > t.motionPx * 0.5f ? distance(p) / std::max(distance(q), 1e-6f) : 1.0f;
-        s.blend = warp_blend(s.residual, apart, ratio, t);
+        s.blend = warp_blend(s.residual, apart, ratio, t, disocclusionBg);
         s.suppressed = s.blend >= 0.5f;
         if (s.suppressed)
             s.from = q;
@@ -913,6 +960,24 @@ inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w,
 //   its luma at half size, kept by luma_ps), frame N's own pixel is held (soft): what depth's vectors can't move, a
 //   car's shadow over the road above all. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
 //   moved, at an edge, held by the colour check.
+// Constant buffer layout shared by kWarpShader (D3D11 in framegen.cpp and native D3D12 in framegen_d3d12.cpp).
+struct WarpConstants {
+    float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
+    float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
+    float jit[4];
+    float hist[4], hrot0[4], hrot1[4], hrot2[4];
+    float ui[4], uiOuter[4], uiFocus[4];
+    float hrel0[4], hrel1[4], hrel2[4], head[4];
+    float snap[4];
+    float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
+    float react[4];   // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
+    float react2[4];  // framegen_debug_reactive on
+    float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
+    float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
+    float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
+    float cnt[4];     // ps: x counted pixels' mask; y framegen_disocclusion_bg
+};
+
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
@@ -949,7 +1014,8 @@ cbuffer W : register(b0) {
     float4 hmVar;       // push_ps: head_vector's factor on x, y (framegen_head_removal); z: 1 subtracted, 0 not (off)
     float4 diag;        // diag_ps: x the image (0 the game's vectors, 1 head_vector, 2 the push), y the view (0 outer,
                         // 1 focus: only where its share is over a half)
-    float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th)
+    float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th);
+                        // y: framegen_disocclusion_bg (1: keep background read(p) on disocclusion; 0: blend to read(q))
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -1470,7 +1536,7 @@ float4 shade(float4 pos) {
         return uq > 0 ? ui_shown(still, uq) : still;
     }
     float2 p = q - fq;
-    [unroll] for (int i = 1; i < 3; ++i)
+    [unroll] for (int i = 1; i < 5; ++i)
         p = q - push(p);
     float2 fp = push(p);
     float residual = length(p + fp - q);
@@ -1483,7 +1549,8 @@ float4 shade(float4 pos) {
         float farther = 0;
         if (apart > 0)
             farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
-        blend = max(unsettled, apart * farther);
+        float disocc = apart * farther;
+        blend = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, disocc);
     }
     // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
     float held = max(mismatch(q, fq), mismatch(p, fp));
@@ -1497,10 +1564,12 @@ float4 shade(float4 pos) {
     if (misc.z == 3) {
         float motion = 0;  // the unsettled / apart part of the blend alone
         if (thr.w > 0) {
+            float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
             float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, length(fp - fq));
             float farther = apart > 0 ? smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5,
                                                    distance_at(p) / max(distance_at(q), 1e-6)) : 0;
-            motion = max(smoothstep(thr.x * 0.5, thr.x * 1.5, residual), apart * farther);
+            float disocc = apart * farther;
+            motion = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, disocc);
         }
         float3 pc = moved ? float3(0, 0.8, 0) : float3(0, 0.35, 0);
         pc = lerp(pc, float3(1, 0, 0), motion);
