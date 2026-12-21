@@ -313,6 +313,15 @@ powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxS
 powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder>
 ```
 
+**A core-only release** (no mod changed since the last tag, e.g. 2.0.6): sign only what is published. Each signature is
+counted, and `-Sign` alone also signs the seven first-party mod DLLs. Add `-NoModSign`: the launcher, the layer, the
+installer and its uninstaller are signed (4 signatures), the mods are built and tested but not signed, and no
+`sqvfr-mod-*.zip` is made. Then tag, fast-forward `main` and `gh release create` the zip, the installer and the SDK zip.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File package.ps1 -Commit <merge commit> -Sign -NoModSign -Installer -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DxcDir <your DXC folder>
+```
+
 Before the real run, on top of section 9's steps:
 
 1. **The mods first.** A 2.0.0 launcher has no game until its mod is in the mods index: publish the mods (or let this
