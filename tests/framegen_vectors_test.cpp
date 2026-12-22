@@ -200,7 +200,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(carInside < 0.15 && worldBelow > 0.3, "the other car's own motion in the vectors (it keeps pace: still)");
         check(carEdge < 0.15, "at half size its edge keeps the car's vector (the nearer surface wins its block)");
     }
-    // The warp's shaders on the GPU (layer/framegen_warp.h kWarpShader, as framegen.cpp draws them): push_ps per view,
+    // The warp's shaders on the GPU (layer/framegen_warp.h kWarpShader, as framegen/ draws them): push_ps per view,
     // then ps. (1) A white bar over black in frame N, the vectors (half the output's size, in the view's pixels) saying
     // everything moved 8 px right: drawn at half the output's size, the bar comes out half a frame on. (2) A still,
     // near cockpit beside a far world moving on: no dilation (the world's push its own up to the edge), the world beside
@@ -456,7 +456,7 @@ int SIM_QVFR_TEST_MAIN() {
                 ComPtr<ID3D11Texture2D> colour = bar(30, 34, 0, OH);
                 Constants c = base();
                 draw_push(c, srv_of(motion.Get()).Get(), farSrv.Get(), pushRtv.Get(), VW, VH);
-                // luma_ps: a frame's luma at half the output's size (OW/2 x OH/2), as framegen.cpp keeps it.
+                // luma_ps: a frame's luma at half the output's size (OW/2 x OH/2), as framegen/warp_d3d11.cpp keeps it.
                 const auto luma_of = [&](ID3D11Texture2D* frame) {
                     ComPtr<ID3D11Texture2D> l = texture(OW / 2, OH / 2, DXGI_FORMAT_R16_FLOAT, nullptr, 0);
                     ComPtr<ID3D11RenderTargetView> lr = rtv_of(l.Get());

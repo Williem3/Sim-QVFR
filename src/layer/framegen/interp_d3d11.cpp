@@ -20,7 +20,7 @@ void d3d11_interp_reset() { fg.warp.interp.valid = false; }
 
 namespace {
 
-// 82% DXGI VRAM headroom guard for D3D11 Picture Perfect history allocation (same policy as framegen_d3d12.cpp).
+// 82% DXGI VRAM headroom guard for D3D11 Picture Perfect history allocation (same policy as framegen_d3d12/).
 bool d3d11_interp_vram_ok(ID3D11Device* device, uint64_t extraBytes) {
     WarpPass::InterpHist& h = fg.warp.interp;
     if (h.vramCooldown > 0) {

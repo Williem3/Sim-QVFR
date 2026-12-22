@@ -982,7 +982,7 @@ inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w,
     return {px - x, py - y};
 }
 
-// Constant buffer layout shared by kWarpShader (D3D11 in framegen.cpp and native D3D12 in framegen_d3d12.cpp).
+// Constant buffer layout shared by kWarpShader (D3D11 in framegen/ and native D3D12 in framegen_d3d12/).
 struct WarpConstants {
     float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
     float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];

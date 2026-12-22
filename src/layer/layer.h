@@ -142,7 +142,7 @@ void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
 // The GPU watch's latest video memory sample (every 30th frame): this process's use and budget, what it has in system
 // memory (MB), and how long ago it was taken (ms). False: none yet.
 bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo);
-// Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
+// Frame generation 2x (layer/framegen.h, framegen/; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
 bool framegen_keep(const XrFrameEndInfo* submitted);

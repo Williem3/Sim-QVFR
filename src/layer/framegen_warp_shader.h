@@ -1,5 +1,5 @@
 // Frame generation's warp shader (layer/framegen_warp.h): kWarpShader, the HLSL of vs, push_ps, ps, luma_ps,
-// copy_ps and diag_ps, compiled by framegen.cpp (D3D11) and framegen_d3d12.cpp. Its constant buffer is WarpConstants.
+// copy_ps and diag_ps, compiled by framegen/ (D3D11) and framegen_d3d12/. Its constant buffer is WarpConstants.
 #pragma once
 
 namespace simqvfr::layer {

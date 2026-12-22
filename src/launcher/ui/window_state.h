@@ -187,7 +187,7 @@ enum Ctl {
     // The Developer tab (developer.cpp): the showcase's Stock/QVFR in the running game and its A/B table, then one
     // switch per dev_switches.h entry (kDevSwitch0 + its index).
     kDevStock, kDevAbTable, kDevSwitch0, kDevSwitchLast = kDevSwitch0 + 31,
-    // The Mods card (pane_mods.cpp): a mod's Approve / Take back approval and its Allow online (kModApprove0 /
+    // The Mods card (pane_mods/): a mod's Approve / Take back approval and its Allow online (kModApprove0 /
     // kModOnline0 + the mod's index in app.mods), and a mod's setting (kModSetting0 + the mod's index * kModSettingsMax + the
     // setting's; option: a choice's item), then the list read again.
     kModApprove0, kModApproveLast = kModApprove0 + 7, kModOnline0, kModOnlineLast = kModOnline0 + 7,
@@ -202,7 +202,7 @@ enum Ctl {
     kStreamingOpen, kStreamOn, kStreamWindow, kStreamSpout, kStreamEye, kStreamFov, kStreamFeed, kStreamColor,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
     kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
-    // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
+    // A mod's Details… (its window over the Settings panel: pane_mods/details.cpp open_mod_details).
     kModDetails0, kModDetailsLast = kModDetails0 + 7,
     // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View source,
     // Remove mod…, Approve…, Open on the Game tab.
@@ -282,7 +282,7 @@ inline constexpr UINT kInstallProgressMessage = WM_APP + 3, kInstallDoneMessage 
 inline constexpr UINT kRestoreDoneMessage = WM_APP + 9;
 
 // The mods' update check and a mod's install or Go back (mod_update.h), done on a worker: each message a new
-// ModWork (pane_mods.cpp mods_work_done).
+// ModWork (pane_mods/actions.cpp mods_work_done).
 inline constexpr UINT kModWorkMessage = WM_APP + 10;
 
 // Going back to stable (a nightly's Settings panel): the newest stable release looked up on a worker, its message a new
@@ -690,7 +690,7 @@ struct App {
     int modsQueueCount = 0;
     std::wstring modsQueueNote;
     std::function<void()> modsQueueDone;
-    int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
+    int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods/); -1 none
     bool modDetailTech = false;   // its Technical details shown
     float modDetailScroll = 0, modDetailScrollMax = 0;
     // The scrollbars as last drawn (scroll_marks), by ScrollTarget: the view, the thumb's top and height, the length it
@@ -920,7 +920,7 @@ bool game_shown(const games::GameInfo& game);
 bool game_available(const games::GameInfo& game);
 // The selected game moved to the first one shown, when it isn't (its mod removed); after the mods list is read again.
 void keep_selected_game_shown();
-// Sim-QVFR's own mods installed, by id (pane_mods.cpp, from the mods list).
+// Sim-QVFR's own mods installed, by id (pane_mods/actions.cpp, from the mods list).
 std::set<std::wstring> installed_own_mods();
 int shown_game_count();
 const games::GameInfo& color_game();
@@ -938,22 +938,22 @@ void choose_color_menu(int option);
 float color_panel(float x, float y, float w, bool draw);
 float game_page(float x, float y, float w, bool draw);
 
-// pane_mods.cpp: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
+// pane_mods/: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
 void mods_refresh();
 // The mods' status.json read again where it changed (the window's 500 ms timer): repaints when a line did.
 void mods_status_poll();
-// The Game tab's card of a game a mod adds: its icon, "Mod by <author>, v<version>", its source link (pane_mods.cpp).
+// The Game tab's card of a game a mod adds: its icon, "Mod by <author>, v<version>", its source link (pane_mods/).
 // False (no card) for one of Sim-QVFR's own games.
 struct Card;
 bool mod_game_card(Card& card);
-// The shown game's mod as Report an issue sees it (pane_mods.cpp): whose it is (`community`: not Sim-QVFR's), where its
+// The shown game's mod as Report an issue sees it (pane_mods/): whose it is (`community`: not Sim-QVFR's), where its
 // reports go (mod.json "issues"). False when it isn't a game a mod adds, or the mod names no repository.
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
 // A game a mod adds whose mod is still in the mods list (mod_catalog.h mod_listed): false once the mod is removed.
 bool mod_game_listed(const games::GameInfo& game);
-// A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
+// A mod covering the shown game says "experimental": true in its mod.json (pane_mods/game_cards.cpp).
 bool shown_game_experimental();
 // The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.
 void implicit_action(int action);
@@ -1026,8 +1026,8 @@ void read_games_index();
 void refresh_game_rows();
 class Body;
 void more_games_group(Body& b);
-// The package's mods folder (pane_mods.cpp).
-std::wstring launcher_mods_folder();  // a mod's Details over the Settings panel (pane_mods.cpp)
+// The package's mods folder (pane_mods/actions.cpp).
+std::wstring launcher_mods_folder();  // a mod's Details over the Settings panel (pane_mods/details.cpp)
 void close_mod_details();
 
 // accessibility.cpp: UI Automation (screen readers): the window's provider (WM_GETOBJECT), the focus and state events
@@ -1082,7 +1082,7 @@ void paint();
 // shell.cpp: the tabs and their pages, the rail, the top bar and the page strip.
 // The tabs shown: the Developer tab only with [launcher] developer=1 (the last of kTabs).
 int tab_count();
-// The shown game's layout from its mod (layout.json, pane_mods.cpp), if it has one: `custom`; then the page in tab
+// The shown game's layout from its mod (layout.json, pane_mods/), if it has one: `custom`; then the page in tab
 // `tab`'s place (Picture: its first, Headset: its second, ModTab3..5: the rest), or null when that tab isn't shown.
 // Not custom: null.
 const ModPage* layout_page(Tab tab, bool& custom);

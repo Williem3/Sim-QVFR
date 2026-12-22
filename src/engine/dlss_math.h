@@ -247,7 +247,7 @@ struct CarBox {
 };
 
 // Whether the point at NDC (nx, ny) with depth `depth` lies in that box: through `clipToTracking` (the inverse of the
-// head's view x the projection as rendered), about the head's position. As the shaders test it (dlss_views.cpp).
+// head's view x the projection as rendered), about the head's position. As the shaders test it (dlss_views/).
 inline bool in_car_box(const M4& clipToTracking, double nx, double ny, double depth, const double head[3], const CarBox& box) {
     const M4& m = clipToTracking;
     const double w = nx * m[3] + ny * m[7] + depth * m[11] + m[15];
@@ -289,7 +289,7 @@ inline bool reprojection(const M4& renderedNow, const M4& unjitteredBefore, M4& 
 
 // The motion vector at pixel centre (px, py) of a width x height view with depth `depth`: to where that point was in
 // the frame before, in pixels, both positions without jitter (clipX, clipY: this frame's clip shift). As the shader
-// computes it (dlss_views.cpp). False: behind the previous camera.
+// computes it (dlss_views/). False: behind the previous camera.
 inline bool motion_vector(const M4& r, double clipX, double clipY, unsigned width, unsigned height, double px, double py,
                           double depth, double& mx, double& my) {
     const double nx = px / width * 2 - 1, ny = 1 - py / height * 2;

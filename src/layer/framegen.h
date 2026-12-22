@@ -131,7 +131,7 @@ struct FramegenGuards {
     bool chained = false;
     uint32_t waitThread = 0, endThread = 0;  // the game's waiting thread and ending thread (framegen_threads)
     bool automatic = false;                  // Automatic 2x asked for (one thread or split)
-    bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
+    bool automaticIdle = false;  // Automatic 2x's decision (framegen/framegen.cpp framegen_automatic_idle)
     bool sweepOff = false;       // framegen_sweep's step with frame generation off (a test)
     bool menuOff = false;        // turned off live ([experiment] framegen=0 re-read while it runs)
     bool failed = false;

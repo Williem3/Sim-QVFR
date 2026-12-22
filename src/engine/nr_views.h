@@ -1,7 +1,7 @@
 // NVIDIA's DLSS neural rendering ("DLSS-NR") on the views Sim-QVFR's own DLSS works on (engine/dlss_views.h), for a
 // game that ships neither: the model changes a view's lighting and materials from its colour, depth and motion vectors.
 // The same API-level rule as DLSS here: nothing of the game's code is touched; the inputs are the ones dlss_views
-// already makes. Called by dlss_views.cpp for each view, either on DLSS's output or (NrSettings::beforeDlss) on the
+// already makes. Called by dlss_views/ for each view, either on DLSS's output or (NrSettings::beforeDlss) on the
 // view as drawn, before DLSS.
 //   - where: the focus views; with NrSettings::periphery the eyes' views too, all of each or a part about the focus
 //     view (peripheryCoverage).
@@ -54,7 +54,8 @@ struct NrView {
     double focusU = 0.5, focusV = 0.5;
 };
 // The view through the model and back into `scene`, on the game's immediate context. The caller holds the context's
-// state (dlss_views.cpp's guard) and has a plain pipeline set; this leaves render targets and shader resources unbound.
+// state (dlss_views/dlss_views.cpp's guard) and has a plain pipeline set; this leaves render targets and
+// shader resources unbound.
 // False: the view was left as it came.
 bool nr_run_view(ID3D11DeviceContext* context, const NrView& view);
 void nr_frame_end(unsigned long long frame);

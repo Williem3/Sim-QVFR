@@ -1,5 +1,5 @@
 // The immediate context's state saved and put back around our own draws and NGX's evaluations on a game's
-// context (engine/dlss_views.cpp, games/acc/focus_dlaa.cpp).
+// context (engine/dlss_views/, games/acc/focus_dlaa.cpp).
 #pragma once
 
 #include <d3d11.h>

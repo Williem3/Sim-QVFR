@@ -32,7 +32,8 @@ using namespace gate_impl;
 
 namespace {
 
-constexpr uint64_t kFenceSummaryEvery = 600;  // W0's summary period (mod_w0.cpp kSummaryEvery): its sampled frame
+constexpr uint64_t kFenceSummaryEvery = 600;  // W0's summary period (mod_w0_internal.h kSummaryEvery): its sampled
+                                              // frame
 constexpr uint64_t kFenceCensusFrame = 600;   // the census's first line, session frames in
 constexpr uint32_t kFenceEventLines = 10;
 constexpr size_t kFencePendingMax = 24;  // read-backs waiting (8 frames of 3 views): more, the oldest waited for

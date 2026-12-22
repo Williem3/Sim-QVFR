@@ -148,7 +148,7 @@ void host_focus_mask_mesh() {
 // a core cut before the entry offers nothing and leaves the mod's out struct as it was; a view struct cut before the
 // head's options (garbage past its size) is made with them off, while the whole struct with them on takes the head out
 // (the control: the options do work when the size reaches them); an out struct cut short is written only as far as its
-// size; framegen_view_from fills frame generation's fields and no others. The numbers: tests/vectors_service_test.cpp.
+// size; framegen_view_from fills frame generation's fields and no others. The numbers: tests/vectors_service_test/.
 void host_vectors_older_mod() {
     using Microsoft::WRL::ComPtr;
     const SqvfrHost& h = simqvfr::mod_api::host_table();
@@ -349,7 +349,7 @@ int32_t vectors_make_before_volumes(const SqvfrHost* host, void* context, const 
 // cut before them (garbage past its size, pointers that would crash if read) makes byte for byte the vectors of the
 // whole struct with them zero; control: the whole struct with a moving volume over the view makes other vectors (the
 // size is what decided). An out struct cut before the counts is written only as far as its size. A newer mod on a core
-// built before the volumes gets its vectors and the counts 0 (none taken). The numbers: tests/vectors_service_test.cpp.
+// built before the volumes gets its vectors and the counts 0 (none taken). The numbers: tests/vectors_service_test/.
 void host_vectors_volumes_older_mod() {
     using Microsoft::WRL::ComPtr;
     const SqvfrHost& h = simqvfr::mod_api::host_table();

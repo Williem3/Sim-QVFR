@@ -49,7 +49,7 @@ float about_pane(float x, float y, float w, bool draw) {
     if (draw)
         button(kSupport, {x, y + h, bw, t::kControlHeight}, supportLabel, Btn::Support, kIconHeart);
     h += t::kControlHeight + t::kSpace6;
-    // (The launcher's language is in Settings, with the app's other settings: pane_mods.cpp settings_pane.)
+    // (The launcher's language is in Settings, with the app's other settings: pane_mods/list.cpp settings_pane.)
     // Updates (update_check.h): the start-up window's switch, then where the last check stands with Check now and Download.
     Row autoCheck;
     const std::wstring autoDesc = tr(L"The launcher always asks GitHub for the newest Sim-QVFR and mod releases when it "

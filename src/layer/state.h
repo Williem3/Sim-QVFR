@@ -670,7 +670,7 @@ struct Quad {
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
-    // Frame generation on this D3D12 composition (layer/framegen_d3d12.cpp): each output image's eyes as replay_compose
+    // Frame generation on this D3D12 composition (layer/framegen_d3d12/): each output image's eyes as replay_compose
     // composed them (by its index), the image it last composed, and the one this frame submitted with its frame
     // (endFrames).
     struct FgEyes {
@@ -720,7 +720,7 @@ struct V4D3D11 {
     XrSwapchain outChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> outImages;
     PendingImage outPending, focusPending;  // each chain's image left acquired by a timed-out wait
-    // Frame generation (layer/framegen.cpp): the output's and the focus layer's images last released, and the formats
+    // Frame generation (layer/framegen/): the output's and the focus layer's images last released, and the formats
     // their chains were made with (UINT32_MAX: none since the chain was made).
     uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
     int64_t outFormat = 0, focusFormat = 0;

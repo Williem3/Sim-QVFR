@@ -182,7 +182,7 @@ void views4_compose() {
              eyes[0].focusTan[2], quad.v4Extent[0].width, quad.v4Extent[0].height);
 }
 
-// Frame generation (layer/framegen_d3d12.cpp): output image `index`'s eyes as composed, and that it is the last.
+// Frame generation (layer/framegen_d3d12/bridge.cpp): output image `index`'s eyes as composed, and that it is the last.
 void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
     if (quad.fgEyes.size() < quad.outImages.size())
         quad.fgEyes.resize(quad.outImages.size());
@@ -683,7 +683,7 @@ static void replay_upscale_chain(XrSession session) {
          info.width, info.height, count);
 }
 
-// The clean mirror's D3D12 copies on the game's queue (layer/mirror.cpp) as the layer's own GPU work, as the compositor's
+// The clean mirror's D3D12 copies on the game's queue (layer/mirror/) as the layer's own GPU work, as the compositor's
 // (FocusImages::gpu_scope: ACE's replay hooks skip it); nothing for a game without focus images.
 void layer_gpu_scope(bool ours) {
     if (FocusImages* images = focus_images())
@@ -947,7 +947,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
-                quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12.cpp)
+                quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12/)
                 quad.fgSubmittedFrame = endFrames;
                 for (uint32_t v = 0; v < 2; ++v) {
                     log_submitted_fov(v, copy[v].fov, quad.v4SubmitFov[v]);

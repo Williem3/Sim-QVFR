@@ -33,8 +33,9 @@ namespace acmod {
 
 namespace {
 
-constexpr uint64_t kResolveSummaryEvery = 600;  // W0's summary period (mod_w0.cpp kSummaryEvery)
-constexpr uint64_t kResolveSampledFrames = 3;   // W0's census frames at a session's start (mod_w0.cpp kSampledFrames)
+constexpr uint64_t kResolveSummaryEvery = 600;  // W0's summary period (mod_w0_internal.h kSummaryEvery)
+constexpr uint64_t kResolveSampledFrames = 3;   // W0's census frames at a session's start (mod_w0_draws.cpp
+                                                // kSampledFrames)
 constexpr uint64_t kResolveDiffWait = 24;       // frames after a watched one before its diff line (its neighbours in)
 constexpr uint64_t kResolveReadGiveUp = 120;    // a read-back not back after this many frames is dropped
 constexpr size_t kResolveDiffsKept = 256;       // measured frames kept per eye
@@ -64,7 +65,7 @@ DXGI_FORMAT resolve_view_format(DXGI_FORMAT f) {
     }
 }
 
-// A float target (the resolve draw's: 0.9.16's rule, as mod_gate.cpp's).
+// A float target (the resolve draw's: 0.9.16's rule, as mod_fence.cpp's).
 bool resolve_float_format(DXGI_FORMAT f) {
     return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R32G32B32A32_FLOAT ||
            f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS ||

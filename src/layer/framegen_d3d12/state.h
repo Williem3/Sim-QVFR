@@ -129,7 +129,7 @@ struct Fg12 {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11On12Device> on12;
     NativeD3D12 native;
-    // Under fg.mutex (framegen.cpp):
+    // Under fg.mutex (framegen/state.h):
     std::vector<Wrapped> wraps;
     XrSwapchain outChain = XR_NULL_HANDLE;  // the chain the output wrappers are of
     std::unique_lock<std::mutex> quadHold;  // quad.mutex from the acquire of the output's next image to its release

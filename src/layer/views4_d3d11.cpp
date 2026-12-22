@@ -1507,7 +1507,7 @@ void v4d3d11_prepare(int64_t format) {
         v4d3d11_compositor_ready(format);
 }
 
-// Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
+// Frame generation (layer/framegen/): the image `chain` last showed (the layer's output or focus layer chain, or
 // one of the game's), with the format its chain was made with. False: not a chain known here.
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
     std::lock_guard guard(v4d3d11.mutex);
