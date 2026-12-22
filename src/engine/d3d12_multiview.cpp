@@ -5022,26 +5022,90 @@ std::shared_ptr<const std::vector<uint8_t>> live_code_kept(uint64_t hash, const 
     }
     return kept;
 }
-// The rows a shader's reflection declares for a cbuffer (its disassembly read once per shader and cbuffer; 0: not
-// known: no bytecode kept, no dxcompiler, not found).
+// The rows a shader's reflection declares for a cbuffer (its disassembly read once per shader; 0: not known: no
+// bytecode kept, no dxcompiler, not found). The disassembly costs 1.4 ms median, 7 ms p90, 34 ms at most a shader on
+// ACE's own containers: done on a worker when the pipeline is made (live_declared_queue), the render thread's first
+// call that needs it finds it ready; only one the worker hasn't reached yet is read there (counted, said).
 std::mutex liveDeclaredLock;
 std::unordered_map<uint64_t, uint32_t> liveDeclared;  // (hash ^ cbuffer key) -> rows
+std::atomic<uint64_t> liveDeclaredOnWorker{0}, liveDeclaredOnRender{0};
+std::atomic<bool> liveDeclaredWorkerOff{false};  // (the tests' control: every read on the render thread, as before)
+uint64_t live_declared_key(uint64_t hash, uint32_t space, uint32_t reg) {
+    return hash ^ (static_cast<uint64_t>(space << 16 | (reg & 0xffff)) * 0x9e3779b97f4a7c15ull);
+}
+// One disassembly for every cbuffer of `keys` (space << 16 | reg) not known yet, each kept and said.
+void live_declared_read(uint64_t hash, const std::vector<uint8_t>& code, const std::vector<uint32_t>& keys,
+                        bool worker) {
+    std::vector<uint32_t> want;
+    {
+        std::lock_guard<std::mutex> lock(liveDeclaredLock);
+        for (const uint32_t k : keys)
+            if (!liveDeclared.count(live_declared_key(hash, k >> 16, k & 0xffff))) want.push_back(k);
+    }
+    if (want.empty()) return;
+    std::string error;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string ir = dxil::disassemble(code.data(), code.size(), &error);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    (worker ? liveDeclaredOnWorker : liveDeclaredOnRender).fetch_add(1, std::memory_order_relaxed);
+    for (const uint32_t k : want) {
+        const uint32_t space = k >> 16, reg = k & 0xffff;
+        const uint32_t rows = ir.empty() ? 0 : cbuffer_declared_rows(ir, space, reg);
+        logf(
+            "d3d12 multiview: live eyes: constants: shader %016llx declares cbuffer b%u space%u as %u row(s)%s%s (read "
+            "in %.1f ms %s)",
+            static_cast<unsigned long long>(hash), reg, space, rows, ir.empty() ? ": not disassembled: " : "",
+            ir.empty() ? (error.empty() ? "no dxcompiler" : error.c_str()) : "", ms,
+            worker ? "on the worker, as its pipeline was made"
+                   : "on the render thread: the worker hadn't reached it yet");
+        std::lock_guard<std::mutex> lock(liveDeclaredLock);
+        liveDeclared[live_declared_key(hash, space, reg)] = rows;
+    }
+}
+struct LiveDeclWork {
+    uint64_t hash = 0;
+    std::shared_ptr<const std::vector<uint8_t>> code;
+    std::vector<uint32_t> keys;
+};
+std::mutex liveDeclQueueLock;
+std::condition_variable liveDeclWake;
+std::deque<LiveDeclWork> liveDeclQueue;
+bool liveDeclWorker = false;
+void live_declared_queue(uint64_t hash, std::shared_ptr<const std::vector<uint8_t>> code, std::vector<uint32_t> keys) {
+    if (!code || keys.empty() || liveDeclaredWorkerOff.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(liveDeclQueueLock);
+    liveDeclQueue.push_back({hash, std::move(code), std::move(keys)});
+    if (!liveDeclWorker) {
+        liveDeclWorker = true;
+        std::thread([] {
+            for (;;) {
+                LiveDeclWork w;
+                {
+                    std::unique_lock<std::mutex> lock(liveDeclQueueLock);
+                    liveDeclWake.wait(lock, [] { return !liveDeclQueue.empty(); });
+                    w = std::move(liveDeclQueue.front());
+                    liveDeclQueue.pop_front();
+                }
+                try {
+                    live_declared_read(w.hash, *w.code, w.keys, true);
+                } catch (...) {
+                }
+            }
+        }).detach();
+    }
+    liveDeclWake.notify_one();
+}
 uint32_t live_declared_rows(const LiveShader& sh, uint32_t space, uint32_t reg) {
     if (!sh.code) return 0;
-    const uint64_t key = sh.hash ^ (static_cast<uint64_t>(space << 16 | (reg & 0xffff)) * 0x9e3779b97f4a7c15ull);
+    const uint64_t key = live_declared_key(sh.hash, space, reg);
     {
         std::lock_guard<std::mutex> lock(liveDeclaredLock);
         if (const auto it = liveDeclared.find(key); it != liveDeclared.end()) return it->second;
     }
-    std::string error;
-    const std::string ir = dxil::disassemble(sh.code->data(), sh.code->size(), &error);
-    const uint32_t rows = ir.empty() ? 0 : cbuffer_declared_rows(ir, space, reg);
-    logf("d3d12 multiview: live eyes: constants: shader %016llx declares cbuffer b%u space%u as %u row(s)%s%s",
-         static_cast<unsigned long long>(sh.hash), reg, space, rows, ir.empty() ? ": not disassembled: " : "",
-         ir.empty() ? (error.empty() ? "no dxcompiler" : error.c_str()) : "");
+    live_declared_read(sh.hash, *sh.code, {space << 16 | (reg & 0xffff)}, false);
     std::lock_guard<std::mutex> lock(liveDeclaredLock);
-    liveDeclared[key] = rows;
-    return rows;
+    const auto it = liveDeclared.find(key);
+    return it != liveDeclared.end() ? it->second : 0;
 }
 // A pipeline made: its shaders' hashes and CBV bindings (live eyes on only).
 void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps,
@@ -5059,12 +5123,15 @@ void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D1
         // (its bytecode kept when a rule patches a cbuffer it binds: the size its reflection declares bounds our copy
         // where the buffer's allocation wasn't seen made: live_copy)
         if (!rules || !sh.cbvsKnown) return;
+        std::vector<uint32_t> keys;  // (the cbuffers rules patch: their declared rows read on the worker now)
         for (const LiveRule& r : *rules)
             if ((r.stage & stage) && (!r.shader || r.shader == sh.hash) && r.op != kLiveKeep && r.op != kLiveHold &&
                 std::find(sh.cbvs.begin(), sh.cbvs.end(), r.space << 16 | (r.reg & 0xffff)) != sh.cbvs.end()) {
-                sh.code = live_code_kept(sh.hash, b);
-                break;
+                if (!sh.code) sh.code = live_code_kept(sh.hash, b);
+                const uint32_t k = r.space << 16 | (r.reg & 0xffff);
+                if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
             }
+        live_declared_queue(sh.hash, sh.code, std::move(keys));
     };
     if (cs.pShaderBytecode) {
         add(cs, kLiveStageCs);
@@ -26341,6 +26408,26 @@ void set_vram_guard_rooms(bool asBefore) {
 void set_focus_textures(bool on) {
     opts.focusTextures = on;
     if (on) aa_state_hooks(true);  // (focus groups follow the graphics state; the tests' sets go out with their own)
+}
+uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& code, uint32_t space, uint32_t reg,
+                                 uint64_t& onWorker, uint64_t& onRender) {
+    liveDeclaredWorkerOff.store(workerOff);
+    {
+        std::lock_guard<std::mutex> lock(liveDeclaredLock);
+        liveDeclared.clear();
+    }
+    const uint64_t w0 = liveDeclaredOnWorker.load(), r0 = liveDeclaredOnRender.load();
+    auto kept = std::make_shared<const std::vector<uint8_t>>(code);
+    LiveShader sh;
+    sh.hash = live_hash(code.data(), code.size());
+    sh.code = kept;
+    live_declared_queue(sh.hash, kept, {space << 16 | (reg & 0xffff)});  // (the pipeline made)
+    for (int i = 0; i < 500 && !workerOff && liveDeclaredOnWorker.load() == w0; ++i) Sleep(10);
+    const uint32_t rows = live_declared_rows(sh, space, reg);  // (the render thread's first call that needs it)
+    onWorker = liveDeclaredOnWorker.load() - w0;
+    onRender = liveDeclaredOnRender.load() - r0;
+    liveDeclaredWorkerOff.store(false);
+    return rows;
 }
 void focus_textures_settle_ms(uint32_t ms) {
     compSettleMs.store(ms);

@@ -3774,6 +3774,33 @@ float4 main(float2 p : POSITION, uint id : SV_InstanceID) : SV_Position { return
 
 // The stereo classifier reads the container's signature parts (it runs on the game's threads at every pipeline: no
 // compiler there), DXIL (ISG1/OSG1) and DXBC (ISGN/OSGN, from d3dcompiler_47 when Windows has it).
+// Live eyes' constants: a cbuffer's declared rows (the bound of our copy where its buffer wasn't seen made) read on a
+// worker as the pipeline is made, the render thread's first call finding them ready (its disassembly cost 1.4 ms median,
+// 34 ms at most a shader on ACE's). Control: the worker off, the read on the render thread as before.
+void live_declared_checks() {
+    std::string err;
+    const auto ps = dxil::compile_hlsl(R"(
+cbuffer Game : register(b1, space2) { float4 a; float4 b; float4 c; float d; };
+float4 main(float4 pos : SV_Position) : SV_Target { return a + b + c + d; }
+)",
+                                       {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+    uint64_t onWorker = 0, onRender = 0, ctlWorker = 0, ctlRender = 0;
+    const uint32_t rows = mv::live_declared_for_tests(false, ps, 2, 1, onWorker, onRender);
+    const uint32_t ctlRows = mv::live_declared_for_tests(true, ps, 2, 1, ctlWorker, ctlRender);
+    const bool ok = !ps.empty() && rows == 4 && onWorker == 1 && onRender == 0;
+    std::printf(
+        "d3d12 multiview gate live declared rows: cbuffer b1 space2 %u row(s), disassemblies on the worker %llu, on "
+        "the render thread %llu -> %s\n",
+        rows, static_cast<unsigned long long>(onWorker), static_cast<unsigned long long>(onRender),
+        ok ? "PASS" : "CHECK (see the numbers)");
+    std::printf("     log: %s\n", log_last("as its pipeline was made").c_str());
+    std::printf(
+        "d3d12 multiview gate live declared rows control: the worker off, %u row(s), on the render thread %llu -> %s\n",
+        ctlRows, static_cast<unsigned long long>(ctlRender),
+        ctlRender == 1 && ctlRows == 4 ? "FAIL as it must" : "CHECK (not read on the render thread)");
+    check(ok && ctlRender == 1, "live eyes: a cbuffer's declared rows read on the worker as its pipeline is made");
+}
+
 void signature_checks() {
     std::string err;
     const std::vector<std::wstring> vs60{L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"};
@@ -21482,6 +21509,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         return test_result();
     }
     signature_checks();
+    live_declared_checks();
     mask_cache_checks();
     mask_logic_checks();
     ghost_logic_checks();

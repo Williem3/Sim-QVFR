@@ -14,6 +14,7 @@
 // The corpus run (local only, never a game's shaders in the repository) counts round trips, transforms and pipelines
 // made from each vertex shader, with the reasons of the refusals. The DXC folder: SIM_QVFR_DXC_DIR, else the Windows SDK's.
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -39,6 +40,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_logic.h"
+#include "engine/d3d12_multiview_live_consts.h"
 #include "engine/dxbc_patch.h"
 #include "engine/dxil_rewrite.h"
 #include "games/ace/shader_names.h"
@@ -4057,6 +4059,46 @@ int mask_ir(const char* path, const std::string& kind) {
 // --divisor-container <container> <row> <srcRow> <components>: live eyes' divisor edit (kDivisorFromRow) on a game's
 // own container (local only): a round trip and the edit each validated and signed by dxil.dll, the edit's uitofp
 // operands reading srcRow. Control: the edit asked of srcRow itself (no divisor made from it) is refused.
+// --declared-rows-corpus <folder of .dxil containers>: what live eyes' bound on a cbuffer whose allocation wasn't seen
+// (live_declared_rows: a disassembly, then its reflection's size) costs per shader on a game's real containers: the
+// time of the disassembly and of the read, per container, and the share over 1 ms. A measurement for where it runs.
+int declared_rows_corpus(const char* folder) {
+    std::vector<double> dis, read;
+    size_t files = 0, empty = 0, cbuffers = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+        if (entry.path().extension() != ".dxil") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        ++files;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string ir = dxil::disassemble(bytes.data(), bytes.size());
+        const auto t1 = std::chrono::steady_clock::now();
+        if (ir.empty()) {
+            ++empty;
+            continue;
+        }
+        for (uint32_t reg = 0; reg < 4; ++reg) cbuffers += mv::cbuffer_declared_rows(ir, 0, reg) ? 1 : 0;
+        const auto t2 = std::chrono::steady_clock::now();
+        dis.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        read.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
+    const auto pct = [](std::vector<double> v, double q) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))];
+    };
+    size_t over = 0;
+    double sum = 0;
+    for (size_t i = 0; i < dis.size(); ++i) over += dis[i] + read[i] > 1.0 ? 1 : 0, sum += dis[i] + read[i];
+    std::printf(
+        "declared rows corpus: %zu containers (%zu not disassembled), %zu cbuffers b0-b3 found; disassembly ms median "
+        "%.2f p90 %.2f p99 %.2f max %.2f; the read ms median %.3f max %.3f; over 1 ms: %zu (%.0f%%); mean %.2f ms\n",
+        files, empty, cbuffers, pct(dis, 0.5), pct(dis, 0.9), pct(dis, 0.99), pct(dis, 1.0), pct(read, 0.5),
+        pct(read, 1.0), over, dis.empty() ? 0.0 : 100.0 * static_cast<double>(over) / static_cast<double>(dis.size()),
+        dis.empty() ? 0.0 : sum / static_cast<double>(dis.size()));
+    return dis.empty() ? 1 : 0;
+}
+
 int divisor_container(const char* path, int row, int srcRow, uint32_t comps) {
     std::vector<uint8_t> bytes;
     if (FILE* f = nullptr; fopen_s(&f, path, "rb") == 0 && f) {
@@ -4583,6 +4625,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--msaa-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("msaa corpus: no dxcompiler.dll"), 1;
             return msaa_corpus(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--declared-rows-corpus") == 0 && i + 1 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("declared rows corpus: no dxcompiler.dll"), 1;
+            return declared_rows_corpus(argv[i + 1]);
         } else if (std::strcmp(argv[i], "--divisor-container") == 0 && i + 4 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("divisor container: no dxcompiler.dll"), 1;
             return divisor_container(argv[i + 1], std::atoi(argv[i + 2]), std::atoi(argv[i + 3]),

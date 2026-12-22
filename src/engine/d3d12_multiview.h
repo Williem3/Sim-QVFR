@@ -539,6 +539,11 @@ void vram_kinds(int& optionalRefused, int& focusImageMade);
 // made (0: at once), the next `n` creations failing as a full heap answers; the focus texture of `room` in the set in
 // use (no reference; null: none), and the set's size per view (0: none in use).
 void set_focus_textures(bool on);
+// (the tests) a shader's declared rows for a cbuffer as live eyes' constants read them: queued as its pipeline is made,
+// then the render thread's first call that needs them; the disassemblies done on the worker and on the render thread.
+// workerOff: the control, every read on the render thread as before.
+uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& code, uint32_t space, uint32_t reg,
+                                 uint64_t& onWorker, uint64_t& onRender);
 void focus_textures_settle_ms(uint32_t ms);
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);
