@@ -502,11 +502,13 @@ struct WarpPass {
     static constexpr size_t kCachedViews = 8;
     std::vector<CachedView> views;
     uint64_t viewClock = 0;
-    // D3D11 Picture Perfect (bidirectional interpolation) history: single in-place colour texture + quarter-res linear
-    // distance per eye, guarded by an 82% DXGI VRAM headroom check (same design as framegen_d3d12.cpp).
+    // D3D11 Picture Perfect (bidirectional interpolation) history: ping-pong colour textures (N-1 and N, so N can be
+    // copied off the swapchain image before overwriting the unconsumed output image with N-0.5) + quarter-res linear
+    // distance per eye, guarded by an 82% DXGI VRAM headroom check.
     struct InterpHist {
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> color;
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colorSrv;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> color[2];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colorSrv[2];
+        int cur = 0;  // index of the latest real frame N (1 - cur holds N-1)
         unsigned colorW = 0, colorH = 0;
         DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT colorViewFmt = DXGI_FORMAT_UNKNOWN;
@@ -2626,8 +2628,8 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
     D3D11_TEXTURE2D_DESC fd{};
     frameN->GetDesc(&fd);
     const DXGI_FORMAT texFmt = d3d11_typeless_of(fd.Format);
-    const bool needColor = !h.color || h.colorW != fd.Width || h.colorH != fd.Height || h.colorFmt != texFmt ||
-                           h.colorViewFmt != viewFmt;
+    const bool needColor = !h.color[0] || !h.color[1] || h.colorW != fd.Width || h.colorH != fd.Height ||
+                           h.colorFmt != texFmt || h.colorViewFmt != viewFmt;
     bool needDist[2] = {false, false};
     for (size_t i = 0; i < eyeCount; ++i)
         needDist[i] = !h.dist[i] || h.distW[i] != distW[i] || h.distH[i] != distH[i];
@@ -2639,15 +2641,17 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
                              ? 8
                              : 4;
     if (needColor)
-        extra += static_cast<uint64_t>(fd.Width) * fd.Height * bpp;
+        extra += static_cast<uint64_t>(fd.Width) * fd.Height * bpp * 2;
     for (size_t i = 0; i < eyeCount; ++i)
         if (needDist[i])
             extra += static_cast<uint64_t>(distW[i]) * distH[i] * 2;
     if (!d3d11_interp_vram_ok(device, extra))
         return false;
     if (needColor) {
-        h.color.Reset();
-        h.colorSrv.Reset();
+        for (int k = 0; k < 2; ++k) {
+            h.color[k].Reset();
+            h.colorSrv[k].Reset();
+        }
         h.valid = false;
         D3D11_TEXTURE2D_DESC cd{};
         cd.Width = fd.Width, cd.Height = fd.Height, cd.MipLevels = 1, cd.ArraySize = 1;
@@ -2659,18 +2663,25 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
         sv.Format = viewFmt;
         sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sv.Texture2D.MipLevels = 1;
-        HRESULT hr = device->CreateTexture2D(&cd, nullptr, &h.color);
-        if (FAILED(hr)) {
-            d3d11_interp_log_skip("CreateTexture2D for hist.color failed", hr);
-            h.color.Reset();
-            return false;
-        }
-        hr = device->CreateShaderResourceView(h.color.Get(), &sv, &h.colorSrv);
-        if (FAILED(hr)) {
-            d3d11_interp_log_skip("CreateShaderResourceView for hist.color failed", hr);
-            h.color.Reset();
-            h.colorSrv.Reset();
-            return false;
+        for (int k = 0; k < 2; ++k) {
+            HRESULT hr = device->CreateTexture2D(&cd, nullptr, &h.color[k]);
+            if (FAILED(hr)) {
+                d3d11_interp_log_skip("CreateTexture2D for hist.color failed", hr);
+                h.color[0].Reset();
+                h.color[1].Reset();
+                h.colorSrv[0].Reset();
+                h.colorSrv[1].Reset();
+                return false;
+            }
+            hr = device->CreateShaderResourceView(h.color[k].Get(), &sv, &h.colorSrv[k]);
+            if (FAILED(hr)) {
+                d3d11_interp_log_skip("CreateShaderResourceView for hist.color failed", hr);
+                h.color[0].Reset();
+                h.color[1].Reset();
+                h.colorSrv[0].Reset();
+                h.colorSrv[1].Reset();
+                return false;
+            }
         }
         h.colorW = fd.Width, h.colorH = fd.Height, h.colorFmt = texFmt, h.colorViewFmt = viewFmt;
     }
@@ -2739,13 +2750,16 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
 
     WarpPass& w = fg.warp;
     WarpPass::InterpHist& h = w.interp;
-    const bool prevValid = h.valid && h.color && h.colorSrv && h.realTime > 0 && h.realTime != displayTime;
+    const int prevSlot = h.cur & 1;
+    const int nextSlot = 1 - prevSlot;
+    const bool prevValid =
+        h.valid && h.color[prevSlot] && h.colorSrv[prevSlot] && h.realTime > 0 && h.realTime != displayTime;
 
     ID3D11Texture2D* target = nullptr;
     if (prevValid) {
-        target = v4d3d11_framegen_acquire(out);
+        target = v4d3d11_framegen_acquire_any(out);
         if (!target) {
-            d3d11_interp_log_skip("v4d3d11_framegen_acquire returned null on real slot");
+            d3d11_interp_log_skip("v4d3d11_framegen_acquire_any returned null on real slot");
             return false;
         }
     }
@@ -2754,6 +2768,10 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;
     const int timing = prevValid ? gpu_timing_start(fg.gpu, device, context.Get()) : -1;
+
+    // Copy real frame N into nextSlot FIRST so reading real N and overwriting target (even if target == frameN) has
+    // zero read/write hazard, while prevSlot still holds real N-1.
+    context->CopyResource(h.color[nextSlot].Get(), frameN);
 
     d3d11_state::Spec spec;
     spec.parts = d3d11_state::kAll;
@@ -2855,9 +2873,8 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
         warp_counts_read(context.Get());
         static const uint32_t zero[kWarpCountsTotal] = {};
         context->UpdateSubresource(w.counts.Get(), 0, nullptr, zero, 0, 0);
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colorNSrv = cached_srv(device, frameN, inPlace[0]->format);
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> outRtv = cached_rtv(device, target, inPlace[0]->format);
-        bool drewAll = colorNSrv && outRtv;
+        bool drewAll = h.colorSrv[nextSlot] && outRtv;
         for (size_t i = 0; i < inPlace.size() && drewAll; ++i) {
             const KeptFrame::Source& s = *inPlace[i];
             const int ei = s.view & 1;
@@ -2930,11 +2947,11 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
             ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
             context->OMSetRenderTargetsAndUnorderedAccessViews(1, outRtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
             ID3D11ShaderResourceView* in[15] = {
-                colorNSrv.Get(), w.pushSrv[ei].Get(), s.depth.Get(), focus ? w.pushSrv[2 + ei].Get() : nullptr,
+                h.colorSrv[nextSlot].Get(), w.pushSrv[ei].Get(), s.depth.Get(), focus ? w.pushSrv[2 + ei].Get() : nullptr,
                 focus ? s.focusDepth.Get() : nullptr, nullptr, uiSrv.Get(), s.reactive.Get(),
                 focusReactive ? s.focusReactive.Get() : nullptr, outerGlass ? s.glassOpaque.Get() : nullptr,
                 outerGlass ? s.glassComposed.Get() : nullptr, focusGlass ? s.focusGlassOpaque.Get() : nullptr,
-                focusGlass ? s.focusGlassComposed.Get() : nullptr, h.colorSrv.Get(), h.distSrv[ei].Get()};
+                focusGlass ? s.focusGlassComposed.Get() : nullptr, h.colorSrv[prevSlot].Get(), h.distSrv[ei].Get()};
             context->PSSetShaderResources(0, 15, in);
             context->PSSetShader(w.interpPs.Get(), nullptr, 0);
             context->Draw(3, 0);
@@ -2954,8 +2971,7 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
         }
     }
 
-    // Update history in-place with real frame N (colour + quarter-res linear distance per eye).
-    context->CopyResource(h.color.Get(), frameN);
+    // Update quarter-res linear distance per eye and advance cur to nextSlot (already holds real frame N).
     for (size_t i = 0; i < inPlace.size(); ++i) {
         const KeptFrame::Source& s = *inPlace[i];
         const int ei = s.view & 1;
@@ -2979,6 +2995,7 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
         context->OMSetRenderTargets(0, nullptr, nullptr);
         std::memcpy(h.orientation[ei], s.orientation, sizeof(s.orientation));
     }
+    h.cur = nextSlot;
     h.realTime = displayTime;
     h.valid = true;
 
@@ -2998,7 +3015,8 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
 // D3D11 Picture Perfect (Interpolate) on the intermediate slot: copies held real frame N into the output chain.
 bool d3d11_present_held(KeptFrame& k) {
     WarpPass::InterpHist& h = fg.warp.interp;
-    if (!h.valid || !h.color)
+    const int curSlot = h.cur & 1;
+    if (!h.valid || !h.color[curSlot])
         return false;
     ID3D11Device* device = session_device();
     if (!device)
@@ -3024,7 +3042,7 @@ bool d3d11_present_held(KeptFrame& k) {
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;
     const int timing = gpu_timing_start(fg.gpu, device, context.Get());
-    context->CopyResource(target, h.color.Get());
+    context->CopyResource(target, h.color[curSlot].Get());
     gpu_timing_end(fg.gpu, context.Get(), timing);
     v4d3d11_framegen_release(out);
     fg.copied += count;

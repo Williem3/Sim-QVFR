@@ -1486,6 +1486,24 @@ ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
     return v4d3d11.outImages[index];
 }
 
+// Like v4d3d11_framegen_acquire, but allows acquiring outLast (before xrEndFrame has consumed it, when Picture
+// Perfect has already copied real frame N into its own history texture and overwrites the output with N-0.5).
+ID3D11Texture2D* v4d3d11_framegen_acquire_any(XrSwapchain chain) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.outPending.acquired || v4d3d11.outImages.size() < 2)
+        return nullptr;
+    uint32_t index = 0;
+    if (acquire_wait(v4d3d11.outChain, v4d3d11.outPending, kImageWaitNs, kImageWaitTries, index,
+                     "framegen: output image wait") != XR_SUCCESS)
+        return nullptr;
+    if (index >= v4d3d11.outImages.size()) {
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        return nullptr;
+    }
+    return v4d3d11.outImages[index];
+}
+
 int v4d3d11_out_index(ID3D11Texture2D* image) {
     std::lock_guard guard(v4d3d11.mutex);
     for (size_t i = 0; i < v4d3d11.outImages.size(); ++i)
