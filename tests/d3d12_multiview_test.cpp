@@ -14752,6 +14752,138 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                               "first hand-back into their set (the last good image held)");
                         mv::set_stages(mv::kStagePost, false);
                     }
+                    // ---- As ACE's frame runs with focus AA: the scene, then the final list (the game's
+                    // upscaler call armed there), submitted through the hooked queue; our deferred list after it runs
+                    // the focus AA (a stub upscaler writing a known colour), puts it in the scene copy and draws the
+                    // final pass again over the focus texture: the colour reaches the focus image at 1.5x and 2x.
+                    // The focus textures at rest in COMMON between lists (read back from COMMON, GPU-based validation
+                    // on): 0 debug layer errors. Control: no AA armed, the image is the scene's.
+                    {
+                        D3D12_RESOURCE_DESC pd2 = colour->GetDesc();
+                        pd2.Width = 256, pd2.Height = 256, pd2.DepthOrArraySize = 1;
+                        pd2.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                        ComPtr<ID3D12Resource> patTex;
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pd2,
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                          IID_PPV_ARGS(&patTex));
+                        ComPtr<ID3D12DescriptorHeap> patHeap;
+                        const D3D12_DESCRIPTOR_HEAP_DESC phd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                        r.device->CreateDescriptorHeap(&phd, IID_PPV_ARGS(&patHeap));
+                        r.device->CreateRenderTargetView(patTex.Get(), nullptr,
+                                                         patHeap->GetCPUDescriptorHandleForHeapStart());
+                        constexpr float kAa = 0.9f;
+                        {
+                            r.allocator->Reset();
+                            r.list->Reset(r.allocator.Get(), nullptr);
+                            const float pc[4] = {kAa, 0.1f, 0.2f, 1};
+                            r.list->ClearRenderTargetView(patHeap->GetCPUDescriptorHandleForHeapStart(), pc, 0,
+                                                          nullptr);
+                            D3D12_RESOURCE_BARRIER b{};
+                            b.Transition = {patTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+                            r.list->ResourceBarrier(1, &b);
+                            r.list->Close();
+                            ID3D12CommandList* lists[] = {r.list.Get()};
+                            r.queue->ExecuteCommandLists(1, lists);
+                            r.wait();
+                        }
+                        struct Stub {
+                            ID3D12Resource* pattern = nullptr;
+                            int calls = 0;
+                        } stub{patTex.Get(), 0};
+                        const auto stubUpscale = [](void* context, const mv::FocusUpscale& u) -> bool {
+                            auto* f = static_cast<Stub*>(context);
+                            if (!u.list || !u.output || u.width > 256 || u.height > 256) return false;
+                            D3D12_RESOURCE_BARRIER b{};
+                            b.Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_COPY_DEST};
+                            u.list->ResourceBarrier(1, &b);
+                            D3D12_TEXTURE_COPY_LOCATION to{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                from{f->pattern, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            const D3D12_BOX box{0, 0, 0, u.width, u.height, 1};
+                            u.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                            u.list->ResourceBarrier(1, &b);
+                            ++f->calls;
+                            return true;
+                        };
+                        mv::set_focus_upscaler(stubUpscale, &stub);
+                        mv::set_stages(mv::kStagePost | mv::kStageDlss, false);
+                        mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);
+                        const uint32_t packingWas = mv::packing_found_for_tests(0);  // (no packing pass in this frame)
+                        // (the chain on, as the shipped hooks' deferred test: the AA handed back into the colour's
+                        // focus views, which the final pass reads; no other post pass in this frame)
+                        mv::set_post_chain(true);
+                        bool arm = true;
+                        between = [&]() {  // (the game's upscaler call: the observer armed after it, both eyes)
+                            for (int e = 0; arm && e < 2; ++e) {
+                                mv::FocusAaInputs in;
+                                in.list = r.list.Get();
+                                in.eye = e;
+                                in.colour = in.depth = in.motion = colour.Get();
+                                in.gameOutput = colour.Get();
+                                mv::focus_aa_arm(in);
+                            }
+                        };
+                        // The image's red channel (the scene copy at TEXCOORD) against the stub's colour: pixels unlike.
+                        auto notAa = [&]() {
+                            ID3D12Resource* img = nullptr;
+                            D3D12_RESOURCE_STATES st{};
+                            if (!mv::debug_image(img, st) || !img) return -1;
+                            const UINT iw = UINT(img->GetDesc().Width), ih = img->GetDesc().Height;
+                            UINT pitch = 0;
+                            const std::vector<uint8_t> q = bytesP(img, st, iw, ih, pitch);
+                            int n = 0;
+                            for (UINT y = 0; y < ih; ++y)
+                                for (UINT x = 0; x < iw; ++x)
+                                    n += close_to(q[y * pitch + x * 4] / 255.0, srgb(kAa), 2.5 / 255) ? 0 : 1;
+                            return n;
+                        };
+                        int aaWrong[2] = {-9, -9};
+                        UINT aaW[2] = {};
+                        uint64_t dl0 = 0, df0 = 0, dx0 = 0, dl1 = 0, df1 = 0, dx1 = 0;
+                        mv::deferred_counts(dl0, df0, dx0);
+                        for (int k = 0; k < 2; ++k) {
+                            for (int i = 0; i < 5; ++i) frame(densities[k], acePso.Get(), true);
+                            aaWrong[k] = notAa();
+                            uint32_t fw2 = 0, fh2 = 0;
+                            mv::focus_textures_size(fw2, fh2);
+                            aaW[k] = 2 * fw2;
+                        }
+                        mv::deferred_counts(dl1, df1, dx1);
+                        // (at rest between lists: read from COMMON; GPU-based validation names any other state)
+                        UINT rw = 0, rh = 0;
+                        if (ID3D12Resource* ct = mv::focus_texture_of(colour.Get()))
+                            (void)read_sub0(r, ct, D3D12_RESOURCE_STATE_COMMON, 16, rw, rh);
+                        const int defErr = errors("focus textures: the deferred redraw");
+                        arm = false;  // (control: no AA queued: the deferred list's redraw alone, the scene's image)
+                        for (int i = 0; i < 2; ++i) frame(densities[1], acePso.Get(), true);
+                        const int ctlNotAa = notAa();
+                        between = nullptr;
+                        mv::set_focus_upscaler(nullptr, nullptr);
+                        mv::set_focus_aa_for_tests(false, 0);
+                        mv::packing_found_for_tests(packingWas);
+                        mv::set_post_chain(false);
+                        mv::set_stages(mv::kStagePost, false);
+                        const bool defOk = aaWrong[0] == 0 && aaWrong[1] == 0 && aaW[0] == 192 && aaW[1] == 256 &&
+                                           stub.calls >= 4 && df1 > df0 && rw == aaW[1] && defErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus-textures deferred: 1.5x %u wide not_aa=%d, 2x %u wide "
+                            "not_aa=%d, "
+                            "stub calls=%d, deferred lists=%llu finals=%llu refused=%llu, at rest in COMMON %ux%u, "
+                            "errors=%d -> %s\n",
+                            aaW[0], aaWrong[0], aaW[1], aaWrong[1], stub.calls,
+                            static_cast<unsigned long long>(dl1 - dl0), static_cast<unsigned long long>(df1 - df0),
+                            static_cast<unsigned long long>(dx1 - dx0), rw, rh, defErr,
+                            defOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf(
+                            "d3d12 multiview gate focus-textures deferred control: no AA armed, not_aa=%d -> %s\n",
+                            ctlNotAa, ctlNotAa > 0 ? "FAIL as it must" : "CHECK (the stub's colour without AA)");
+                        check(defOk && ctlNotAa > 0,
+                              "focus textures: focus AA in our deferred list (a stub upscaler) reaches the focus image "
+                              "through the final pass drawn again over the focus texture; the textures at rest in "
+                              "COMMON, 0 debug errors");
+                    }
                     mv::set_focus_textures(false);
                     mv::focus_textures_settle_ms(500);
                     mv::frame_from(g, 1.0, 0);

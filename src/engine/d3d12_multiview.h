@@ -485,6 +485,8 @@ void focus_textures_refuse_any_epoch(bool on);
 void focus_textures_final_atlas_vp(bool on);
 // (the tests' control) no hold of the focus image for a set the upscaler hasn't handed back into yet.
 void focus_textures_hand_hold_off(bool off);
+// (the tests) the count of packing passes found (a frame without one then gets no focus AA): set, the old one back.
+uint32_t packing_found_for_tests(uint32_t set);
 // (the tests) the guard's kept pixel shaders not read yet (their bytes) and the answers kept.
 void focus_textures_kept(size_t& shaders, uint64_t& bytes, size_t& answers);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)

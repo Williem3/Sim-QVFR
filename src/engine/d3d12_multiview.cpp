@@ -19641,6 +19641,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         prof::end(l, timed, prof::kUpscale);
         spliceGameList = nullptr;
         if (ran == 1) {
+            if (j.comp) {  // (its output into this set's focus views or our scene copy of them: a hand-back)
+                compHanded.store(true, std::memory_order_relaxed);
+                compHandedEpoch.store(j.compEpoch, std::memory_order_relaxed);
+            }
             if (opts.framegen) fg_focus_after(l, j.eye, j.frame);  // (its vectors and depth, ours, into the ring)
             ++done;
             shown.aa[j.eye & 1] = true;
@@ -22314,6 +22318,9 @@ void focus_textures_kept(size_t& shaders, uint64_t& bytes, size_t& answers) {
     AcquireSRWLockShared(&compPsLock);
     shaders = compPs.size(), bytes = compPsBytes, answers = compGuards.size();
     ReleaseSRWLockShared(&compPsLock);
+}
+uint32_t packing_found_for_tests(uint32_t set) {
+    return packingFound.exchange(set);
 }
 void focus_textures_hand_hold_off(bool off) {
     compHandHoldOff.store(off);
