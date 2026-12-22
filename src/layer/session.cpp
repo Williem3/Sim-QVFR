@@ -34,6 +34,7 @@
 #include "quad/session_graphics.h"
 #include "xr.h"
 #include "layer/frame_latency.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
@@ -676,7 +677,8 @@ bool turbo_armed(const XrFrameWaitInfo* info, const XrFrameState* state) {
     const bool vectorXr = experiment.vectorXrLoaded ||
                           turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
                                                  gameEnds.load(std::memory_order_relaxed));
-    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next);
+    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next,
+                                     framegen_paced::has_session());
     if (b != turboShown) {
         // Off from the start is the default: said once at load (config.cpp), not here.
         log_line(turbo_log_line(b));

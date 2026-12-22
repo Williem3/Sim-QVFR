@@ -455,7 +455,9 @@ Removing it: delete the folder. Nothing else was changed on your PC.
 
 Licence: PolyForm Noncommercial 1.0.0 (LICENSE.md): free for noncommercial use; commercial use needs
 the author's permission. If you share any part of it, changed or not, pass on LICENSE.md with its
-line "Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)".
+lines "Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)"
+and "Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)"
+(the second for the paced frame generator, ported from AMS2 QVFR).
 Third-party notices: THIRD_PARTY_NOTICES.md.
 NVIDIA's DLSS SDK parts (the NGX library in sim-qvfr.dll and layer\nvngx_dlss.dll, for DLSS in LMU)
 are NVIDIA's and not covered by the PolyForm licence. Your terms for them are in THIRD_PARTY_NOTICES.md
