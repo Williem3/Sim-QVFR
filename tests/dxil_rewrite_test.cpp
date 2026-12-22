@@ -8,6 +8,7 @@
 //   sim_qvfr_tests dxil_rewrite_test [--hardware] [--dump-twin] [--runtime <an Agility SDK's folder>]
 //                                    [--corpus <folder of a game's .bin/.dxil containers> [--lower-valver]]
 //   sim_qvfr_tests dxil_rewrite_test --ir <container> stereo|pereye|pixel   (one shader's edited IR, or the refusal)
+//   sim_qvfr_tests dxil_rewrite_test --divisor-container <container> <row> <srcRow> <components>   (live eyes' edit)
 //   sim_qvfr_tests dxil_rewrite_test [--hardware] --eye-corpus <folder>   (every stereo pair's eyes, the game's against
 //                                    the doubled twin's, bit for bit; --eye-pair <vs> <ps>: one pair, its child process)
 // The corpus run (local only, never a game's shaders in the repository) counts round trips, transforms and pipelines
@@ -4053,6 +4054,51 @@ int mask_ir(const char* path, const std::string& kind) {
     return e.error.empty() ? 0 : 1;
 }
 
+// --divisor-container <container> <row> <srcRow> <components>: live eyes' divisor edit (kDivisorFromRow) on a game's
+// own container (local only): a round trip and the edit each validated and signed by dxil.dll, the edit's uitofp
+// operands reading srcRow. Control: the edit asked of srcRow itself (no divisor made from it) is refused.
+int divisor_container(const char* path, int row, int srcRow, uint32_t comps) {
+    std::vector<uint8_t> bytes;
+    if (FILE* f = nullptr; fopen_s(&f, path, "rb") == 0 && f) {
+        std::fseek(f, 0, SEEK_END);
+        bytes.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        bytes.resize(std::fread(bytes.data(), 1, bytes.size(), f));
+        std::fclose(f);
+    }
+    if (!dxil::is_dxil_container(bytes.data(), bytes.size()))
+        return std::printf("dxil gate divisor container: %s is not a DXIL container -> CHECK\n", path), 1;
+    dxil::Options o;
+    o.lowerValidatorVersion = true;  // (a game's newer DXC)
+    const dxil::Result trip = dxil::rewrite(bytes.data(), bytes.size(), o);
+    o.transform = dxil::Transform::kDivisorFromRow;
+    o.divRow = row;
+    o.divSrcRow = srcRow;
+    o.divComps = comps;
+    const dxil::Result edit = dxil::rewrite(bytes.data(), bytes.size(), o);
+    const std::string ir =
+        edit.container.empty() ? std::string() : dxil::disassemble(edit.container.data(), edit.container.size());
+    int ours = 0, uitofp = 0;
+    for (size_t at = ir.find("%sq."); at != std::string::npos; at = ir.find("%sq.", at + 1)) ++ours;
+    for (size_t at = ir.find("uitofp"); at != std::string::npos; at = ir.find("uitofp", at + 1)) ++uitofp;
+    const bool ok = trip.validated && edit.error.empty() && edit.changed && edit.validated && ours > 0;
+    std::printf(
+        "dxil gate divisor container: %s: round trip validated=%d; edit row %d -> %d comps 0x%x: changed=%d "
+        "validated=%d (%zu bytes), our values %d, uitofp %d -> %s\n",
+        std::filesystem::path(path).filename().string().c_str(), trip.validated, row, srcRow, comps, edit.changed,
+        edit.validated, edit.container.size(), ours, uitofp,
+        ok ? "PASS" : ("CHECK (" + (trip.error.empty() ? edit.error : trip.error) + ")").c_str());
+    std::printf("     notes: %s\n", edit.notes.c_str());
+    if (GetEnvironmentVariableA("SQVFR_DIVISOR_IR_DUMP", nullptr, 0)) std::printf("%s\n", ir.c_str());
+    o.divRow = srcRow;
+    const dxil::Result wrong = dxil::rewrite(bytes.data(), bytes.size(), o);
+    const bool refused = wrong.container.empty() && !wrong.error.empty();
+    std::printf(
+        "dxil gate divisor container control: the edit asked of row %d (no divisor from it): refused=%d (%s) -> %s\n",
+        srcRow, refused, wrong.error.c_str(), refused ? "FAIL as it must" : "CHECK");
+    return ok && refused ? 0 : 1;
+}
+
 // --mask-corpus <folder> [...]: both screen-mask rules over a game's shaders (.dxil/.bin containers, or .txt
 // disassemblies), local only: the producers found and the reads rewritten, and why each near miss was left.
 int mask_corpus(const std::vector<std::filesystem::path>& folders) {
@@ -4537,6 +4583,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--msaa-corpus") == 0 && i + 1 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("msaa corpus: no dxcompiler.dll"), 1;
             return msaa_corpus(argv[i + 1]);
+        } else if (std::strcmp(argv[i], "--divisor-container") == 0 && i + 4 < argc) {
+            if (!dxil::dxc_load().compiler) return std::puts("divisor container: no dxcompiler.dll"), 1;
+            return divisor_container(argv[i + 1], std::atoi(argv[i + 2]), std::atoi(argv[i + 3]),
+                                     static_cast<uint32_t>(std::strtoul(argv[i + 4], nullptr, 0)));
         } else if (std::strcmp(argv[i], "--mask-ir") == 0 && i + 2 < argc) {
             if (!dxil::dxc_load().compiler) return std::puts("mask ir: no dxcompiler.dll"), 1;
             return mask_ir(argv[i + 1], argv[i + 2]);
