@@ -714,7 +714,7 @@ target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
 # Offline check of the DXIL edits by semantics (gate F0 of the four-view stereo route): fixtures compiled with dxcompiler,
 # validated with dxil.dll, drawn on WARP (tests/dxil_rewrite_test.cpp).
 # The D3D12 multi-view service (gate F1a): its pure parts, the root signature append, the twin cache, and the service
-# end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/d3d12_multiview_test.cpp).
+# end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/multiview/).
 # Frame generation's inputs from the D3D12 multi-view service: its pure rules (tests/d3d12_multiview_framegen_test.cpp).
 sim_qvfr_test(d3d12_multiview_framegen_test tests/d3d12_multiview_framegen_test.cpp)
 target_include_directories(d3d12_multiview_framegen_test PRIVATE src)
@@ -730,9 +730,11 @@ sim_qvfr_test(focus_store_test tests/focus_store_test.cpp)
 target_include_directories(focus_store_test PRIVATE src)
 target_compile_definitions(focus_store_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(focus_store_test PRIVATE /W4 /permissive- /utf-8)
-sim_qvfr_test(d3d12_multiview_test tests/d3d12_multiview_test.cpp)
-target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Its files are tests/multiview/ (main.cpp first: the one test program reads its entry from the first source); they
+# share one failure count (SIM_QVFR_TEST_SHARED_COUNT, tests/test_util.h).
+sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_rows_queue.cpp tests/multiview/service.cpp)
+target_include_directories(d3d12_multiview_test PRIVATE src tests ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(d3d12_multiview_test PRIVATE SIM_QVFR_TEST_SHARED_COUNT UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(d3d12_multiview_test PRIVATE sim_qvfr_core d3d12 dxgi)
 # The multi-view service's GPU profile (mv12_gpu_profile): its phase cycle and filters, its timestamps read on WARP

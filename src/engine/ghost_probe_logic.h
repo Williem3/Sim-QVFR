@@ -1,5 +1,5 @@
 // The spray ghost's diagnostics ([experiment] ace_multiview_ghost_probe, ace_multiview_ghost_bisect): the pure parts,
-// tested offline (tests/d3d12_multiview_test.cpp ghost_logic_checks). (recon: ace/multiview-spray-ghost)
+// tested offline (tests/multiview/ ghost_logic_checks). (recon: ace/multiview-spray-ghost)
 #pragma once
 
 #include <dxgiformat.h>

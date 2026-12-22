@@ -12,9 +12,19 @@
 // kernel32's GetTempPathW, as fileapi.h declares it (without pulling in <windows.h>).
 extern "C" __declspec(dllimport) unsigned long __stdcall GetTempPathW(unsigned long nBufferLength, wchar_t* lpBuffer);
 
+// A test made of several files (SIM_QVFR_TEST_SHARED_COUNT, set for its target): one count for all of them, defined
+// in the file with its main.
+#ifdef SIM_QVFR_TEST_SHARED_COUNT
+extern int sim_qvfr_test_failures;
+#endif
+
 namespace {
 
+#ifdef SIM_QVFR_TEST_SHARED_COUNT
+int& failures = sim_qvfr_test_failures;
+#else
 int failures = 0;
+#endif
 
 // One line per check ("ok   <what>" or "FAIL <what>"), counted in `failures`.
 inline void check(bool ok, const char* what) {

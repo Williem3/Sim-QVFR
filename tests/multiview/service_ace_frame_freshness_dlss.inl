@@ -1,0 +1,422 @@
+// Part of service_checks() (tests/multiview/service.cpp), read into its body there (#include), not a file to compile on
+// its own. ACE's frame with focus AA, slice 1's freshness under an unseen writer and the core's half of DLSS per focus
+// view.
+                    // ---- As ACE's frame runs with focus AA: the scene, then the final list (the game's
+                    // upscaler call armed there), submitted through the hooked queue; our deferred list after it runs
+                    // the focus AA (a stub upscaler writing a known colour), puts it in the scene copy and draws the
+                    // final pass again over the focus texture: the colour reaches the focus image at 1.5x and 2x.
+                    // The focus textures at rest in COMMON between lists (read back from COMMON, GPU-based validation
+                    // on): 0 debug layer errors. Control: no AA armed, the image is the scene's.
+                    {
+                        D3D12_RESOURCE_DESC pd2 = colour->GetDesc();
+                        pd2.Width = 256, pd2.Height = 256, pd2.DepthOrArraySize = 1;
+                        pd2.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                        ComPtr<ID3D12Resource> patTex;
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pd2,
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                          IID_PPV_ARGS(&patTex));
+                        ComPtr<ID3D12DescriptorHeap> patHeap;
+                        const D3D12_DESCRIPTOR_HEAP_DESC phd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                        r.device->CreateDescriptorHeap(&phd, IID_PPV_ARGS(&patHeap));
+                        r.device->CreateRenderTargetView(patTex.Get(), nullptr,
+                                                         patHeap->GetCPUDescriptorHandleForHeapStart());
+                        constexpr float kAa = 0.9f;
+                        {
+                            r.allocator->Reset();
+                            r.list->Reset(r.allocator.Get(), nullptr);
+                            const float pc[4] = {kAa, 0.1f, 0.2f, 1};
+                            r.list->ClearRenderTargetView(patHeap->GetCPUDescriptorHandleForHeapStart(), pc, 0,
+                                                          nullptr);
+                            D3D12_RESOURCE_BARRIER b{};
+                            b.Transition = {patTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+                            r.list->ResourceBarrier(1, &b);
+                            r.list->Close();
+                            ID3D12CommandList* lists[] = {r.list.Get()};
+                            r.queue->ExecuteCommandLists(1, lists);
+                            r.wait();
+                        }
+                        struct Stub {
+                            ID3D12Resource* pattern = nullptr;
+                            int calls = 0;
+                        } stub{patTex.Get(), 0};
+                        const auto stubUpscale = [](void* context, const mv::FocusUpscale& u) -> bool {
+                            auto* f = static_cast<Stub*>(context);
+                            if (!u.list || !u.output || u.width > 256 || u.height > 256) return false;
+                            D3D12_RESOURCE_BARRIER b{};
+                            b.Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_COPY_DEST};
+                            u.list->ResourceBarrier(1, &b);
+                            D3D12_TEXTURE_COPY_LOCATION to{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                from{f->pattern, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            const D3D12_BOX box{0, 0, 0, u.width, u.height, 1};
+                            u.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                            u.list->ResourceBarrier(1, &b);
+                            ++f->calls;
+                            return true;
+                        };
+                        mv::set_focus_upscaler(stubUpscale, &stub);
+                        mv::set_stages(mv::kStagePost | mv::kStageDlss, false);
+                        mv::set_focus_aa_for_tests(true, mv::kFocusAaAuto | mv::kFocusAaModUpscaler);
+                        const uint32_t packingWas = mv::packing_found_for_tests(0);  // (no packing pass in this frame)
+                        // (the chain on, as the shipped hooks' deferred test: the AA handed back into the colour's
+                        // focus views, which the final pass reads; no other post pass in this frame)
+                        mv::set_post_chain(true);
+                        bool arm = true;
+                        between = [&]() {  // (the game's upscaler call: the observer armed after it, both eyes)
+                            for (int e = 0; arm && e < 2; ++e) {
+                                mv::FocusAaInputs in;
+                                in.list = r.list.Get();
+                                in.eye = e;
+                                in.colour = in.depth = in.motion = colour.Get();
+                                in.gameOutput = colour.Get();
+                                mv::focus_aa_arm(in);
+                            }
+                        };
+                        // The image's red channel (the scene copy at TEXCOORD) against the stub's colour: pixels unlike.
+                        auto notAa = [&]() {
+                            ID3D12Resource* img = nullptr;
+                            D3D12_RESOURCE_STATES st{};
+                            if (!mv::debug_image(img, st) || !img) return -1;
+                            const UINT iw = UINT(img->GetDesc().Width), ih = img->GetDesc().Height;
+                            UINT pitch = 0;
+                            const std::vector<uint8_t> q = bytesP(img, st, iw, ih, pitch);
+                            int n = 0;
+                            for (UINT y = 0; y < ih; ++y)
+                                for (UINT x = 0; x < iw; ++x)
+                                    n += close_to(q[y * pitch + x * 4] / 255.0, srgb(kAa), 2.5 / 255) ? 0 : 1;
+                            return n;
+                        };
+                        int aaWrong[2] = {-9, -9};
+                        UINT aaW[2] = {};
+                        uint64_t dl0 = 0, df0 = 0, dx0 = 0, dl1 = 0, df1 = 0, dx1 = 0;
+                        mv::deferred_counts(dl0, df0, dx0);
+                        for (int k = 0; k < 2; ++k) {
+                            for (int i = 0; i < 5; ++i) frame(densities[k], acePso.Get(), true);
+                            aaWrong[k] = notAa();
+                            uint32_t fw2 = 0, fh2 = 0;
+                            mv::focus_textures_size(fw2, fh2);
+                            aaW[k] = 2 * fw2;
+                        }
+                        mv::deferred_counts(dl1, df1, dx1);
+                        // (at rest between lists: read from COMMON; GPU-based validation names any other state)
+                        UINT rw = 0, rh = 0;
+                        if (ID3D12Resource* ct = mv::focus_texture_of(colour.Get()))
+                            (void)read_sub0(r, ct, D3D12_RESOURCE_STATE_COMMON, 16, rw, rh);
+                        const int defErr = errors("focus textures: the deferred redraw");
+                        arm = false;  // (control: no AA queued: the deferred list's redraw alone, the scene's image)
+                        for (int i = 0; i < 2; ++i) frame(densities[1], acePso.Get(), true);
+                        const int ctlNotAa = notAa();
+                        between = nullptr;
+                        mv::set_focus_upscaler(nullptr, nullptr);
+                        mv::set_focus_aa_for_tests(false, 0);
+                        mv::packing_found_for_tests(packingWas);
+                        mv::set_post_chain(false);
+                        mv::set_stages(mv::kStagePost, false);
+                        const bool defOk = aaWrong[0] == 0 && aaWrong[1] == 0 && aaW[0] == 192 && aaW[1] == 256 &&
+                                           stub.calls >= 4 && df1 > df0 && rw == aaW[1] && defErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus-textures deferred: 1.5x %u wide not_aa=%d, 2x %u wide "
+                            "not_aa=%d, "
+                            "stub calls=%d, deferred lists=%llu finals=%llu refused=%llu, at rest in COMMON %ux%u, "
+                            "errors=%d -> %s\n",
+                            aaW[0], aaWrong[0], aaW[1], aaWrong[1], stub.calls,
+                            static_cast<unsigned long long>(dl1 - dl0), static_cast<unsigned long long>(df1 - df0),
+                            static_cast<unsigned long long>(dx1 - dx0), rw, rh, defErr,
+                            defOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf(
+                            "d3d12 multiview gate focus-textures deferred control: no AA armed, not_aa=%d -> %s\n",
+                            ctlNotAa, ctlNotAa > 0 ? "FAIL as it must" : "CHECK (the stub's colour without AA)");
+                        check(defOk && ctlNotAa > 0,
+                              "focus textures: focus AA in our deferred list (a stub upscaler) reaches the focus image "
+                              "through the final pass drawn again over the focus texture; the textures at rest in "
+                              "COMMON, 0 debug errors");
+                    }
+                    mv::set_focus_textures(false);
+                    mv::focus_textures_settle_ms(500);
+                    mv::frame_from(g, 1.0, 0);
+                    mv::frame_from(g, 1.0, 0);
+                }
+                mv::set_post_chain(true);
+                tonemap();
+                mv::frame_from(g, 1.0, 0);
+            }
+            mv::submitted(nullptr, 0);
+            mv::swapchain_gone(&chainKey);
+            mv::set_stages(mv::kStagePost, true);
+        }
+        // ---- Slice 1's freshness: C written on slice 0 by an unseen writer (an indirect dispatch: its writes aren't
+        // enumerated) with the scene colour made readable as its window opened; the doubled pass that reads C (C into
+        // D) finds C's slice 1 stale and fills it from the scene colour's slice 1 first (a copy). Control: the same
+        // with no input made readable as the window opened: not filled, the focus image held.
+        {
+            mv::set_stages(mv::kStagePost, false);
+            ComPtr<ID3D12CommandSignature> sig;
+            const D3D12_INDIRECT_ARGUMENT_DESC arg{D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+            const D3D12_COMMAND_SIGNATURE_DESC sd{sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg, 0};
+            r.device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&sig));
+            D3D12_RESOURCE_DESC ad = bd;
+            ad.Width = 256;
+            ComPtr<ID3D12Resource> args;
+            r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                              nullptr, IID_PPV_ARGS(&args));
+            {
+                D3D12_DISPATCH_ARGUMENTS* a = nullptr;
+                args->Map(0, nullptr, reinterpret_cast<void**>(&a));
+                *a = {kAtlasW / 8, kEye / 8, 1};
+                args->Unmap(0, nullptr);
+            }
+            // withInput: the scene colour made readable in the barrier that opens C's write window.
+            auto unseenThenRead = [&](bool withInput) {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                ID3D12DescriptorHeap* hs[] = {big.Get()};
+                r.list->SetDescriptorHeaps(1, hs);
+                D3D12_RESOURCE_BARRIER open[3] = {};  // (the scene colour first: of B's format too, the first wins)
+                open[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                open[1].Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                open[2].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                if (withInput) {
+                    r.list->ResourceBarrier(3, open);
+                } else {
+                    r.list->ResourceBarrier(2, open);  // (the inputs readable first, on their own)
+                    r.list->ResourceBarrier(1, &open[2]);
+                }
+                r.list->SetPipelineState(csPso2.Get());  // (B into C, through an indirect dispatch: unseen)
+                r.list->SetComputeRootSignature(cRoot.Get());
+                r.list->SetComputeRootDescriptorTable(0, gpuAt(200));
+                r.list->ExecuteIndirect(sig.Get(), 1, args.Get(), 0, nullptr, 0);
+                D3D12_RESOURCE_BARRIER fb[2] = {};
+                fb[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                fb[1].Transition = {dTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                r.list->ResourceBarrier(2, fb);
+                r.list->SetPipelineState(finalPso.Get());  // (C into D: doubled, it reads C)
+                r.list->SetComputeRootSignature(cRoot.Get());
+                r.list->SetComputeRootDescriptorTable(0, gpuAt(500));
+                r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                D3D12_RESOURCE_BARRIER back[4] = {};
+                back[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET};
+                back[1].Transition = {dTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET};
+                back[2] = open[0];
+                back[3] = open[1];
+                for (int k = 2; k < 4; ++k) std::swap(back[k].Transition.StateBefore, back[k].Transition.StateAfter);
+                r.list->ResourceBarrier(4, back);
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            auto sameAsScene = [&]() {  // C's slice 1 against the scene colour's (the fill's copy), in the focus area
+                const std::vector<float> c1 = read_slice(r, cTex.Get(), 1), s1 = read_slice(r, colour.Get(), 1);
+                int wrong = 0;
+                for (UINT y = 0; y < used.focusH; ++y)
+                    for (UINT x = 0; x < 2 * used.focusW; ++x)
+                        for (int c = 0; c < 4; ++c)
+                            wrong += c1[(y * kAtlasW + x) * 4 + c] == s1[(y * kAtlasW + x) * 4 + c] ? 0 : 1;
+                return wrong;
+            };
+            // Control first: no input as the window opened (C's slice 1 as the last doubled pass left it).
+            record(true);
+            mv::frame_from(g, 1.0, 0);
+            const uint64_t held0 = mv::count(mv::kPostHeld);
+            unseenThenRead(false);
+            mv::frame_from(g, 1.0, 0);
+            const int ctlWrong = sameAsScene();
+            const bool ctlHeld = mv::count(mv::kPostHeld) > held0;
+            std::printf(
+                "d3d12 multiview gate F1b freshness fill control: no input as the window opened, slice 1 differs in "
+                "%d, held=%d (%llu frames) -> %s\n",
+                ctlWrong, ctlHeld ? 1 : 0, static_cast<unsigned long long>(mv::count(mv::kPostHeld) - held0),
+                ctlWrong && ctlHeld ? "FAIL as it must" : "CHECK (filled without lineage)");
+            record(true);
+            mv::frame_from(g, 1.0, 0);
+            unseenThenRead(true);
+            mv::frame_from(g, 1.0, 0);
+            const int wrong = sameAsScene();
+            const bool ok = wrong == 0 && ctlWrong && ctlHeld && errors("freshness fill") == 0;
+            std::printf("d3d12 multiview gate F1b freshness fill: slice1_wrong=%d of %u -> %s\n", wrong,
+                        2 * used.focusW * used.focusH * 4, ok ? "PASS" : "CHECK (see the FAIL lines)");
+            check(ok,
+                  "freshness: a slice 1 left stale by an unseen writer is filled from the input made readable as its "
+                  "window opened, before the doubled pass reads it; without one the focus image is held");
+            mv::set_stages(mv::kStagePost, true);
+        }
+        // ---- F1b stage 3 (DLSS per focus view): the core's half (NGX doesn't run on WARP: the mod's evaluation isn't
+        // here). An upscaler input traced to its room texture (itself, copied from it); our focus output handed back
+        // into slice 1 now (the game's output a room texture), after the game copies its output into one, and after
+        // a full-screen pass reads it and writes one. The focus shift moves slice 1's coverage by its pixels.
+        {
+            mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
+            const UINT fw = used.focusW, fh = used.focusH;
+            // upscaled: a focus view's upscaled image, 0.75 everywhere; the game's per-view output (not a room texture).
+            ComPtr<ID3D12Resource> upscaled, perView;
+            D3D12_RESOURCE_DESC od = colour->GetDesc();
+            od.Width = fw;
+            od.Height = fh;
+            od.Flags = D3D12_RESOURCE_FLAG_NONE;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&upscaled));
+            od.Width = kEye;
+            od.Height = kEye;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              IID_PPV_ARGS(&perView));
+            {
+                float* q = nullptr;
+                up2->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                for (UINT i = 0; i < 256 * fh / 4; ++i) q[i] = 0.75f;  // (rows of 256 bytes: 16 texels)
+                up2->Unmap(0, nullptr);
+            }
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            for (UINT x0 = 0; x0 < fw; x0 += 16) {  // (the upload's rows hold 16 texels: the image in strips)
+                D3D12_TEXTURE_COPY_LOCATION to{upscaled.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                    from{up2.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                from.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, std::min(16u, fw - x0), fh, 1, 256};
+                r.list->CopyTextureRegion(&to, x0, 0, 0, &from, nullptr);
+            }
+            D3D12_RESOURCE_BARRIER ob{};
+            ob.Transition = {upscaled.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &ob);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            // focus_source: the room colour itself; the per-view texture once copied from it; a texture of a format
+            // several room textures share and no lineage: none.
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER cb[2] = {};
+            cb[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, cb);
+            D3D12_TEXTURE_COPY_LOCATION to{perView.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                from{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            const D3D12_BOX left{0, 0, 0, kEye, kEye, 1};
+            r.list->CopyTextureRegion(&to, 0, 0, 0, &from, &left);
+            mv::FocusSource itself, copied, none;
+            const bool srcItself = mv::focus_source(r.list.Get(), colour.Get(), itself) && itself.how == 1 &&
+                                   itself.subresource == 1 && itself.rect[1][0] == fw && itself.rect[1][2] == fw &&
+                                   itself.state == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                                   close_to(itself.density[0], fw / (kEye * g.box), 1e-4);
+            const bool srcCopied =
+                mv::focus_source(r.list.Get(), perView.Get(), copied) && copied.how == 2 && copied.room == colour.Get();
+            const bool srcNone = !mv::focus_source(r.list.Get(), veilTex.Get(), none);
+            std::swap(cb[0].Transition.StateBefore, cb[0].Transition.StateAfter);
+            r.list->ResourceBarrier(1, cb);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            check(srcItself && srcCopied && srcNone && errors("dlss sources") == 0,
+                  "dlss: upscaler inputs traced (the room texture itself with its state in the list; a copy of it); "
+                  "a texture with no lineage and no single room of its format: none");
+            // Hand-backs: into cTex (a room texture, its slice 1 cleared to -3 by postRecord's clear) now; then a copy
+            // of the game's per-view output into bTex; then a full-screen pass that reads it and writes bTex.
+            auto rect_is = [&](const std::vector<float>& px, int eye, float v) {
+                int wrong = 0;
+                for (UINT y = 0; y < fh; ++y)
+                    for (UINT x = eye * fw; x < (eye + 1) * fw; ++x) wrong += px[(y * kAtlasW + x) * 4] == v ? 0 : 1;
+                return wrong;
+            };
+            const uint64_t hands0 = mv::count(mv::kHandBacks);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            const float clearC[4] = {-3, -3, -3, -3}, clearB[4] = {-2, -2, -2, -2};
+            r.list->ClearRenderTargetView(cRtv, clearC, 0, nullptr);
+            r.list->ClearRenderTargetView(bRtv, clearB, 0, nullptr);
+            cb[0].Transition = {cTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            r.list->ResourceBarrier(1, cb);
+            const int now =
+                mv::focus_hand_back(r.list.Get(), cTex.Get(), 1, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const int later =
+                mv::focus_hand_back(r.list.Get(), perView.Get(), 0, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            std::swap(cb[0].Transition.StateBefore, cb[0].Transition.StateAfter);
+            cb[1].Transition = {perView.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(2, cb);
+            D3D12_RESOURCE_BARRIER bb{};
+            bb.Transition = {bTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                             D3D12_RESOURCE_STATE_COPY_DEST};
+            r.list->ResourceBarrier(1, &bb);
+            D3D12_TEXTURE_COPY_LOCATION intoB{bTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                fromView{perView.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            r.list->CopyTextureRegion(&intoB, 0, 0, 0, &fromView, nullptr);  // (the game composing its eye's output)
+            std::swap(bb.Transition.StateBefore, bb.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &bb);
+            std::swap(cb[1].Transition.StateBefore, cb[1].Transition.StateAfter);
+            r.list->ResourceBarrier(1, &cb[1]);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            const std::vector<float> c1h = read_slice(r, cTex.Get(), 1), b1h = read_slice(r, bTex.Get(), 1),
+                                     b0h = read_slice(r, bTex.Get(), 0);
+            const int nowWrong = rect_is(c1h, 1, 0.75f) + rect_is(c1h, 0, -3.0f);
+            const int copyWrong = rect_is(b1h, 0, 0.75f) + rect_is(b1h, 1, -2.0f);
+            const bool b0Kept = b0h[0] != 0.75f;  // (slice 0 holds the game's copy, never upscaled)
+            // The pass trigger: the game's composite reads the per-view output (table at 400) and writes bTex.
+            r.device->CreateShaderResourceView(perView.Get(), &sv2, cpuAt(stage.Get(), 6));
+            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 400), cpuAt(stage.Get(), 6),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 401));
+            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 402), cpuAt(stage.Get(), 2),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), postPso.Get());
+            const int laterPass =
+                mv::focus_hand_back(r.list.Get(), perView.Get(), 1, upscaled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12DescriptorHeap* hs[] = {big.Get()};
+            r.list->SetDescriptorHeaps(1, hs);
+            D3D12_RESOURCE_BARRIER pb[3] = {};
+            pb[0].Transition = {perView.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            pb[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            pb[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            r.list->ResourceBarrier(3, pb);
+            r.list->OMSetRenderTargets(1, &bRtv, FALSE, nullptr);
+            r.list->ClearRenderTargetView(bRtv, clearB, 0, nullptr);
+            r.list->RSSetViewports(1, &whole);
+            const D3D12_RECT wholeRect{0, 0, LONG(kAtlasW), LONG(kEye)};
+            r.list->RSSetScissorRects(1, &wholeRect);
+            r.list->SetGraphicsRootSignature(gRoot.Get());
+            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(400));
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            r.list->DrawInstanced(3, 1, 0, 0);
+            for (auto& x : pb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+            r.list->ResourceBarrier(3, pb);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            const int passWrong = rect_is(read_slice(r, bTex.Get(), 1), 1, 0.75f);
+            const uint64_t hands = mv::count(mv::kHandBacks) - hands0;
+            std::snprintf(what, sizeof(what),
+                          "dlss: focus outputs handed back into slice 1 (now %d wrong; after the game's copy %d wrong; "
+                          "after its composite pass %d wrong; %llu in all), slice 0 left the game's",
+                          nowWrong, copyWrong, passWrong, static_cast<unsigned long long>(hands));
+            const bool handsOk = now == 1 && later == 2 && laterPass == 2 && nowWrong == 0 && copyWrong == 0 &&
+                                 passWrong == 0 && b0Kept && hands == 3;
+            check(handsOk && errors("dlss hand-backs") == 0, what);
