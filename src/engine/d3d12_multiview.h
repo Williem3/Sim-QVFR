@@ -547,6 +547,10 @@ uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& cod
 // (the tests) the share the focus views are drawn at for a render scale asked, and the focus upscale gate's runs it made.
 float comp_share_for_tests(float renderScale, uint64_t& gateRuns);
 void focus_textures_settle_ms(uint32_t ms);
+// (the tests) video memory at a set's size change: 0 measured, 1 short (the old set let go first), 2 room; holdOff: the
+// control, the focus image not held while a drop-first change waits. drop_waiting: one waits now (the image held).
+void focus_textures_memory_for_tests(int shortOrRoom, bool holdOff);
+bool focus_textures_drop_waiting();
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);
 // The focus geometry the latest frame published (its focus size, capped, in focus textures); false: none yet.

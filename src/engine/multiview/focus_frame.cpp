@@ -25,6 +25,11 @@ uint64_t compFailUsage = 0;  // the process's usage when a creation failed (a re
 uint32_t compRoomsLive = 0;
 bool compMsaaSaid = false;
 bool compFreedWatching = false;
+DropFirst compDropFirst;
+std::weak_ptr<const CompSet> compDropWatch;  // the set let go first, until nothing holds it
+std::atomic<bool> compDropHold{false};
+std::atomic<int> compDropShortForTests{0};
+std::atomic<bool> compDropHoldOffForTests{false};
 constexpr uint64_t kCompHeldFrames = 64;
 void comp_watch_retired(const std::shared_ptr<const CompSet>& old) {
     const uint64_t now = frames.load(std::memory_order_relaxed);
@@ -392,6 +397,8 @@ void comp_frame(Geometry& g) {
         }
     }
     if (!opts.focusTextures) {
+        compDropFirst.on = false;  // (a drop-first wait ends with them: nothing to make)
+        compDropHold.store(false, std::memory_order_relaxed);
         compRefused = nullptr;
         compRefusedW = compRefusedH = 0;
         compRefusedSaid = false;
@@ -505,10 +512,71 @@ void comp_frame(Geometry& g) {
         }
     }
     compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
-    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged || outChanged, freed);
+    // Video memory short (looked at only when a set changes): DropFirst's rule, the tests' answer when they force one.
+    DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
+    bool memAsked = false, memKnown = false;
+    const auto memoryShort = [&](uint64_t newBytes) {
+        if (const int forced = compDropShortForTests.load(std::memory_order_relaxed)) return forced == 1;
+        if (!memAsked) memAsked = true, memKnown = memory_info(device.Get(), mem);
+        return memKnown && drop_first_needed(mem.CurrentUsage, mem.Budget, newBytes);
+    };
+    const bool dropNow = compNow && !need && memoryShort(0);
+    const uint64_t nowMs = GetTickCount64(), frameNow = frames.load();
+    TexAction a = compPlan.step(need, w, h, nowMs, frameNow, roomsChanged || outChanged, freed, dropNow);
+    bool dropMade = false;  // (this frame makes the set a drop-first change waited for)
+    if (compDropFirst.on) {
+        if (!need || w != compDropFirst.w || h != compDropFirst.h) {  // (another size asked: as before from here)
+            logf(
+                "d3d12 multiview: focus textures: memory short: the %ux%u set the old %ux%u one was let go for isn't "
+                "asked any more (now %ux%u%s): the focus image no longer held (%llu frames, %llu ms)",
+                compDropFirst.w, compDropFirst.h, compDropFirst.oldW, compDropFirst.oldH, need ? w : 0, need ? h : 0,
+                need ? "" : ", slice 1", static_cast<unsigned long long>(frameNow - compDropFirst.startFrame),
+                static_cast<unsigned long long>(nowMs - compDropFirst.startMs));
+            compDropFirst.on = false;
+            compDropHold.store(false, std::memory_order_relaxed);
+        } else if (const DropStep st = compDropFirst.step(!compDropWatch.expired(), frameNow, nowMs, kGraveFrames);
+                   st == DropStep::kWait) {
+            a = TexAction::kKeep;  // (the old set's textures still on the GPU's hands: the image held)
+        } else {
+            a = TexAction::kMake, dropMade = true;
+            if (st == DropStep::kTimeout)
+                logf(
+                    "d3d12 multiview: focus textures: memory short: the old %ux%u set still held after %llu frames, "
+                    "%llu ms (the bound): the %ux%u one made now, as before (both may be alive a moment)",
+                    compDropFirst.oldW, compDropFirst.oldH,
+                    static_cast<unsigned long long>(frameNow - compDropFirst.startFrame),
+                    static_cast<unsigned long long>(nowMs - compDropFirst.startMs), w, h);
+        }
+    }
+    if (a == TexAction::kMake && !dropMade && !compDropFirst.on && compNow &&
+        (compNow->focusW != w || compNow->focusH != h)) {
+        // A size change with video memory short: the old set let go first (both alive would pass the budget).
+        const uint64_t newBytes = set_bytes_at(compNow->bytes, compNow->focusW, compNow->focusH, w, h);
+        if (memoryShort(newBytes)) {
+            // (forced by the tests: the figures said too)
+            if (!memAsked) memAsked = true, memKnown = memory_info(device.Get(), mem);
+            compDropFirst.start(compNow->focusW, compNow->focusH, w, h, compNow->bytes, memKnown ? mem.CurrentUsage : 0,
+                                memKnown ? mem.Budget : 0, frameNow, nowMs);
+            compDropWatch = compNow;
+            comp_drop();
+            compDropHold.store(true, std::memory_order_relaxed);
+            logf(
+                "d3d12 multiview: focus textures: memory short: set %ux%u (%.0f MB) let go before the %ux%u one (about "
+                "%.0f MB) is made: the process uses %llu of %llu MB; the last focus image held until the GPU is done "
+                "with the old set (at most %llu frames or %llu ms)",
+                compDropFirst.oldW, compDropFirst.oldH, compDropFirst.oldBytes / (1024.0 * 1024.0), w, h,
+                newBytes / (1024.0 * 1024.0), static_cast<unsigned long long>(compDropFirst.usageBefore >> 20),
+                static_cast<unsigned long long>(compDropFirst.budget >> 20),
+                static_cast<unsigned long long>(kDropFirstMaxFrames), static_cast<unsigned long long>(kDropFirstMaxMs));
+            a = TexAction::kKeep;
+        }
+    }
     if (a == TexAction::kDrop) {
-        comp_say(false, "the asked size fits slice 1 again: drawn there, the focus textures let go", g, aW, aH,
-                 compNow.get(), false, atlasRooms);
+        comp_say(false,
+                 dropNow ? "the asked size fits slice 1 again: drawn there, the focus textures let go at once (video "
+                           "memory short: no settle)"
+                         : "the asked size fits slice 1 again: drawn there, the focus textures let go",
+                 g, aW, aH, compNow.get(), false, atlasRooms);
         comp_drop();
     } else if (a == TexAction::kMake) {
         bool past = false;
@@ -570,6 +638,27 @@ void comp_frame(Geometry& g) {
                           limited ? " (scaled down whole to 8192 px a view, D3D12's 16384 for two side by side)" : "");
             comp_say(true, text, g, aW, aH, set.get(), past, atlasRooms);
         }
+    }
+    if (dropMade) {  // (the one line per drop-first change: sizes, memory before and after, the hold)
+        DXGI_QUERY_VIDEO_MEMORY_INFO after{};
+        const bool afterKnown = memory_info(device.Get(), after);
+        const bool made = compNow && compNow->focusW == w && compNow->focusH == h;
+        logf(
+            "d3d12 multiview: focus textures: memory short: size change %ux%u -> %ux%u %s: the process used %llu MB "
+            "before, %llu MB now (budget %llu MB); the focus image held %llu frames, %llu ms (the old set free after "
+            "%llu frames, then %llu grave frames)",
+            compDropFirst.oldW, compDropFirst.oldH, w, h,
+            made ? "done, the new set made" : "NOT done: the new set not made (slice 1 at its capped size, as before)",
+            static_cast<unsigned long long>(compDropFirst.usageBefore >> 20),
+            static_cast<unsigned long long>(afterKnown ? after.CurrentUsage >> 20 : 0),
+            static_cast<unsigned long long>((afterKnown ? after.Budget : compDropFirst.budget) >> 20),
+            static_cast<unsigned long long>(frameNow - compDropFirst.startFrame),
+            static_cast<unsigned long long>(nowMs - compDropFirst.startMs),
+            static_cast<unsigned long long>(
+                compDropFirst.freedFrame ? compDropFirst.freedFrame - compDropFirst.startFrame : 0),
+            static_cast<unsigned long long>(kGraveFrames));
+        compDropFirst.on = false;
+        compDropHold.store(false, std::memory_order_relaxed);
     }
     if (compNow) {
         g.focusW = compNow->focusW;

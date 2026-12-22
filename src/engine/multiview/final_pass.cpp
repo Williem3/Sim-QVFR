@@ -15,6 +15,7 @@
 #include "engine/multiview/slice1_fresh.h"
 #include "engine/multiview/slice_probe.h"
 #include "engine/multiview/post_prepare.h"
+#include "engine/multiview/focus_frame.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -352,6 +353,13 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
     if (opts.debugImage) return;  // (the debug source's copies make the image then)
     if (post_fallback()) {        // (seen: the post source is back from the next frame on)
         post.finalThis.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // A drop-first size change (video memory short): the old set let go, the new not made yet: the last good image held
+    // (bounded by comp_frame's DropFirst), never the capped slice-1 views drawn meanwhile.
+    if (compDropHold.load(std::memory_order_relaxed) && !compDropHoldOffForTests.load(std::memory_order_relaxed)) {
+        post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (a final pass was drawn: its source stays)
+        compHolds.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     // Focus textures, the upscaler or focus AA in use: until a hand-back went into this set (its first frames, a size

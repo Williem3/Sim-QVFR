@@ -105,10 +105,20 @@ void release(Feature* f);
 // BudgetRules, ngx_budget.h). charge: `n` counted when there is room (true); false: nothing counted, the caller waits
 // (`wait`: which limit), what it runs stays. charge false: the room looked at only. One line when a wait starts.
 // dlaa: DLAA features (render = output), never held by the session's limit (DLAA always reachable).
-bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait = nullptr, bool dlaa = false);
+// focus: a focus view's feature, which may use a creation a decision kept (creation_reserve); anything else never does
+// and leaves the last BudgetRules::modeRoom free for a focus mode.
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait = nullptr, bool dlaa = false,
+                     bool focus = false);
+// A decision (a focus mode or size sent) keeps the `n` creations it needs now, replacing what that holder kept before:
+// true when kept (the decision goes ahead), false: it waits (`wait`: which limit; one line when a wait starts). The
+// creations then use them; what isn't used in BudgetRules::holdMs is given back (a line says so).
+bool creation_reserve(BudgetUse use, unsigned n, const char* who, BudgetWait* wait = nullptr, bool dlaa = false);
+// What `use` kept, given back (a decision superseded or not needing it); `why` for its line (none when nothing kept).
+void creation_give_back(BudgetUse use, const char* why);
 struct BudgetState {
     uint32_t made = 0, thisMinute = 0;
     BudgetRules rules;
+    uint32_t held = 0;  // kept by decisions, not made yet
 };
 BudgetState budget_state();
 void budget_reset_for_tests(const BudgetRules& rules);  // (the tests) emptied, with these rules

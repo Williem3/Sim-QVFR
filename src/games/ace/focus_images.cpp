@@ -92,6 +92,7 @@ struct Multiview {
     // ... and those the frames are drawn with: a size that changes the output waits for the one NGX budget (frame_end)
     ace::LiveFocusSize sent;
     bool sentSeen = false;
+    ace::SizeRest sizeRest;   // a size that moves the output, sent once it stood kSizeRestMs (frame_end's thread)
     ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
     // Focus quality: the focus views' DLSS mode the player asks (set_size's render scale), sent once it rests.
@@ -382,6 +383,7 @@ struct StrictDlss {
         bool reset = true, said = false;
         unsigned ow = 0, oh = 0;  // focus quality: the output size of `feature` (or `pending`)
         ace::FeatureKey live, waiting;  // (what `feature` and `pending` were made for: sizes, preset, ACE's flags)
+        ace::KeyRest rest;              // a new output size at DLAA made once it rests (kOutputRestMs)
     } eyes[2];
     // Replaced: a spare per key and eye kept to be taken again (focus quality), the rest released 64 of ACE's
     // evaluations later.
@@ -400,6 +402,9 @@ struct StrictDlss {
     std::atomic<float> sessionHeldShare{0.0f};
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
+    bool memoryShort = false;         // ... over 90% of the OS's budget then: no spares, the old let go first
+    // The mode sent whose feature waits for the one NGX budget at its creation (0: none): the menu says "(waits)".
+    std::atomic<float> makeWaitShare{0.0f};
 };
 StrictDlss sd;
 constexpr uint64_t kRetryEvaluations = 600;  // a refused creation tried again ~5 s later (or after an NGX shutdown)
@@ -417,7 +422,16 @@ void strict_decline(const char* why, int eye) {  // (FSR does this focus view; t
         simqvfr::logf("ace multiview: focus dlss: eye %d declined (FSR this frame): %s", eye, why);
 }
 void strict_retire(simqvfr::focus_ngx::Feature* f, int eye, const ace::FeatureKey& key, uint64_t readyAt = 0) {
-    sd.old.retire(f, eye, key, simqvfr::focus_ngx::game_evaluations(), readyAt);
+    // (video memory short: no spare kept, released after its lists' window as any retired feature)
+    if (f && sd.memoryShort) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8)
+            simqvfr::logf(
+                "ace multiview: focus dlss: eye %d: a replaced feature %ux%u -> %ux%u not kept as a spare: video "
+                "memory over 90%% of the budget (released after its lists' window)",
+                eye, key.w, key.h, key.ow, key.oh);
+    }
+    sd.old.retire(f, eye, key, simqvfr::focus_ngx::game_evaluations(), readyAt, !sd.memoryShort);
 }
 // What a creation bakes in now besides the sizes: the focus preset override, ACE's create flags, its presets' hash.
 void bake_now(int& preset, int& flags, uint32_t& gamePresets) {
@@ -468,7 +482,7 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
     if (simqvfr::mv12::upscale_pair(w, h, ow, oh, notMode) == simqvfr::mv12::UpscalePair::kNone)
         return how = StrictMade::kNotAMode, nullptr;
     simqvfr::focus_ngx::BudgetWait bw = simqvfr::focus_ngx::BudgetWait::kNone;
-    if (!simqvfr::focus_ngx::creation_budget(1, "a focus view's feature", false, &bw, w == ow && h == oh))
+    if (!simqvfr::focus_ngx::creation_budget(1, "a focus view's feature", false, &bw, w == ow && h == oh, true))
         return how = bw == simqvfr::focus_ngx::BudgetWait::kSession ? StrictMade::kBudgetSession : StrictMade::kBudget,
                nullptr;  // (waits: not a refusal)
     if (FAILED(sd.allocator->Reset()) || FAILED(sd.list->Reset(sd.allocator.Get(), nullptr))) return nullptr;
@@ -580,18 +594,26 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                        });
     StrictDlss::Eye& me = sd.eyes[in->eye];
     const uint64_t life = simqvfr::focus_ngx::lifetime(), now = simqvfr::focus_ngx::game_evaluations();
-    // Video memory short (over 90% of the OS's budget): the least recently used spare goes first, one a look.
-    if (const uint64_t ms = GetTickCount64(); ms >= sd.memoryCheckMs + 250 && sd.old.spares()) {
+    // Video memory short (over 90% of the OS's budget): every spare let go at once (one a look kept a 200 MB spare
+    // alive past the budget), none kept, and a new size's features wait for the old ones' release.
+    if (const uint64_t ms = GetTickCount64(); ms >= sd.memoryCheckMs + 250) {
         sd.memoryCheckMs = ms;
         uint64_t used = 0, budget = 0;
         ComPtr<ID3D12Device> dev;
-        if (SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&dev))) && simqvfr::focus_ngx::video_memory(dev.Get(), used, budget) &&
-            budget && used > budget / 10 * 9 && sd.old.shed_one(now))
+        const bool known =
+            SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&dev))) && simqvfr::focus_ngx::video_memory(dev.Get(), used, budget);
+        const bool wasShort = sd.memoryShort;
+        sd.memoryShort = known && !ace::spare_fits(used, budget);
+        size_t shed = 0;
+        while (sd.memoryShort && sd.old.shed_one(now)) ++shed;
+        if (shed || sd.memoryShort != wasShort)
             simqvfr::logf(
-                "ace multiview: focus dlss: video memory short (%llu of %llu MB): the least recently used spare "
-                "feature let go (%zu spares left)",
-                static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(budget >> 20),
-                sd.old.spares());
+                "ace multiview: focus dlss: video memory %s (%llu of %llu MB): %zu spare feature(s) let go (released "
+                "after their lists' window), %s",
+                sd.memoryShort ? "short" : "back under 90% of the budget", static_cast<unsigned long long>(used >> 20),
+                static_cast<unsigned long long>(budget >> 20), shed,
+                sd.memoryShort ? "no spares kept and a new size's features wait for the old ones' release"
+                               : "spares kept again and new features made at once");
     }
     // A made feature in use only once its creation list has completed (so it ran before ACE's list, which ACE
     // submits after this call returns).
@@ -637,6 +659,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
             me.w = in->width, me.h = in->height, me.ow = ow, me.oh = oh;
             me.reset = true;
             ++sd.reused;
+            sd.makeWaitShare.store(0.0f);
             simqvfr::logf(
                 "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u (preset %d) taken again off the shelf, "
                 "no NGX creation%s (%llu made, %llu taken again, %llu released, %zu spares)",
@@ -645,6 +668,28 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                 static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.reused),
                 static_cast<unsigned long long>(sd.released), sd.old.spares());
         } else {
+            // With video memory short the old features go before a new one is made (not both alive at the peak):
+            // retired at once, so their release runs alongside the size's rest and the core's focus-texture change.
+            // At DLAA a new output size first rests (the core may still change its drawn size).
+            if (sd.memoryShort && !sized) {  // (the old key's features can't serve this one: retired now, no spare)
+                strict_retire(me.feature, in->eye, me.live);
+                strict_retire(me.pending, in->eye, me.waiting, me.readyAt);
+                me.feature = me.pending = nullptr;
+            }
+            if (!ace::key_rested(me.rest, want, have, GetTickCount64()))
+                return strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
+            if (const size_t retiring = sd.old.retiring(simqvfr::focus_ngx::alive);
+                ace::make_waits_for_release(sd.memoryShort, retiring)) {
+                static uint64_t saidAt = 0;
+                if (const uint64_t ms = GetTickCount64(); ms >= saidAt + 1000) {
+                    saidAt = ms;
+                    simqvfr::logf(
+                        "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u waits: video memory short, %zu "
+                        "replaced feature(s) released first (their lists' window), the last image held meanwhile",
+                        in->eye, in->width, in->height, ow, oh, retiring);
+                }
+                return strict_decline("video memory short: the replaced features released first", in->eye), 0;
+            }
             if (now < me.retryAfter && me.retryLife == life)
                 return strict_decline("our feature was refused: tried again later (or after an NGX shutdown)", in->eye),
                        0;
@@ -671,6 +716,16 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                                     "another mode is asked"
                                   : "a size of a mode asked before (its set still in use): no mode marked refused",
                         mv.mode.sent * 100.0);
+                }
+                // (the minute's limit holds the mode sent at its creation: the menu says it waits, not that it runs)
+                if (how == StrictMade::kBudget && (ow != in->width || oh != in->height)) {
+                    std::lock_guard<std::mutex> modeHold(mv.modeLock);
+                    const float share = ace::refused_share(in->width, in->height, ow, oh, mv.mode.sent);
+                    if (share > 0 && sd.makeWaitShare.exchange(share) != share)
+                        simqvfr::logf(
+                            "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u for the mode %.0f%% waits "
+                            "for the one NGX budget's minute (the menu says it waits)",
+                            in->eye, in->width, in->height, ow, oh, share * 100.0);
                 }
                 // (the mode sent can't be made again this session: DLAA from the next frame, the menu says why)
                 if (how == StrictMade::kBudgetSession && (ow != in->width || oh != in->height)) {
@@ -710,6 +765,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
             me.ow = ow;
             me.oh = oh;
             ++sd.made;
+            sd.makeWaitShare.store(0.0f);
             const simqvfr::focus_ngx::BudgetState b = simqvfr::focus_ngx::budget_state();
             simqvfr::logf(
                 "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u made (%s, preset %d, flags 0x%x, about "
@@ -795,8 +851,9 @@ void focus_mode_ask(double share) {
     }
 }
 // Whether the mode `share` can be sent now: the DLSS features it needs that neither eye has in use, pending or on the
-// shelf fit the one NGX budget (`need` of them; `why` the limit that holds it: 1 the minute's, 2 the session's; 0 with
-// false: not decided this frame). sd.lock only tried: the frame thread never waits for a creation under it.
+// shelf are kept for it in the one NGX budget at once (`need` of them, a mode may take the minute's last two; `why`
+// the limit that holds it: 1 the minute's, 2 the session's; 0 with false: not decided this frame). sd.lock only
+// tried: the frame thread never waits for a creation under it.
 // (Lock order: sd.lock, then the budget's; mv.modeLock is never held here.)
 bool mode_affordable(float share, int& why, unsigned& need) {
     std::unique_lock<std::mutex> hold(sd.lock, std::try_to_lock);
@@ -807,7 +864,9 @@ bool mode_affordable(float share, int& why, unsigned& need) {
     need = ace::mode_cost(
         share, have, [](const ace::FeatureKey& k) { return sd.old.count(k, simqvfr::focus_ngx::alive); }, want);
     simqvfr::focus_ngx::BudgetWait w = simqvfr::focus_ngx::BudgetWait::kNone;
-    if (!need || simqvfr::focus_ngx::creation_budget(need, "a focus mode", false, &w, share >= 1.0f)) return true;
+    if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kMode, need, "a focus mode", &w,
+                                             share >= 1.0f))
+        return true;
     why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
     return false;
 }
@@ -849,26 +908,36 @@ float focus_mode_now() {
 }
 
 // Each frame: the live focus size the frames carry. One that changes the focus views' output needs both eyes' features
-// made again: sent while the one NGX budget has room for them (looked at only: the creations count it), else the size
-// before still drawn (never no image), the menu told, and the one asked sent once there is room. Nothing waits at
-// start or for a box change that keeps the output.
+// made again: sent once it stood kSizeRestMs (a player still stepping makes none) and both eyes' creations are kept
+// for it in the one NGX budget (never the minute's last two: a mode's), else the size before still drawn (never no
+// image), the menu told, and the one asked sent once there is room. Nothing waits at start or for a box change that
+// keeps the output.
 void focus_size_now() {
     const ace::LiveFocusSize asked = mv.size;
     if (!mv.sentSeen || !ace::size_moves_output(mv.sent, asked) || !sd.on) {
         mv.sent = asked, mv.sentSeen = true;
         sd.sizeWaitWhy.store(0);
+        mv.sizeRest = {};
         return;
     }
+    if (!ace::size_rested(mv.sizeRest, asked, GetTickCount64())) return;  // (the size before drawn, its features too)
     float sent = 1.0f;
     {
         std::lock_guard<std::mutex> hold(mv.modeLock);
         sent = mv.mode.sent;
     }
     simqvfr::focus_ngx::BudgetWait w = simqvfr::focus_ngx::BudgetWait::kNone;
-    if (simqvfr::focus_ngx::creation_budget(ace::kSizeCost, "a focus size", false, &w, sent >= 1.0f)) {
+    if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kSize, ace::kSizeCost, "a focus size", &w,
+                                             sent >= 1.0f)) {
         if (sd.sizeWaitWhy.exchange(0))
             simqvfr::log_line("ace multiview: live focus size: the size that waited for the one NGX budget sent");
+        simqvfr::logf(
+            "ace multiview: live focus size: %.1f%% x %.1f%% of the eye sent after it stood %llu ms (both eyes' "
+            "creations kept for it)",
+            asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100,
+            static_cast<unsigned long long>(ace::kSizeRestMs));
         mv.sent = asked;
+        mv.sizeRest = {};
         return;
     }
     const int why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
@@ -1657,6 +1726,8 @@ public:
             out.liveHold = ace::live_eyes_hold_code(live_inputs_now());
         out.focusWaitScale = sd.waitShare.load();        // (the mode asked that waits for the one NGX budget)
         out.focusWaitWhy = sd.waitWhy.load();
+        if (out.focusWaitScale <= 0 && sd.makeWaitShare.load() > 0)  // (sent, its feature waits at its creation)
+            out.focusWaitScale = sd.makeWaitShare.load(), out.focusWaitWhy = 1;
         if (out.focusWaitScale <= 0 && sd.sizeWaitWhy.load()) {  // (a focus size waits: +4, the mode asked now)
             std::lock_guard<std::mutex> hold(mv.modeLock);
             out.focusWaitScale = mv.mode.pending;
