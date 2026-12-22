@@ -3275,6 +3275,52 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewFrame, focusShift) ==
                   offsetof(SqvfrD3D12MultiViewFrame, centreOffAxis) + sizeof(shifted.centreOffAxis),
           "d3d12_multiview: focusShift appended (a NaN read as 0); a frame cut before it shifts nothing");
+    // Focus quality (appended 2026-12-22): renderScale after focusShift (a frame cut before it, a mod built before
+    // it: 1, DLAA; 0 or NaN: 1; clamped to 0.5..1); SqvfrFocusUpscale's outWidth/outHeight after exposureWanted; the
+    // drawn size's rounding. Control: the cut frame read past its size (as a core ignoring `size` would).
+    {
+        SqvfrD3D12MultiViewFrame q{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {}, 2.0, 0.0, 1};
+        q.renderScale = 0.67f;
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float asked = g.renderScale;
+        q.renderScale = std::nanf("");
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float nanRead = g.renderScale;
+        q.renderScale = 0.3f;
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float low = g.renderScale;
+        q.renderScale = 0.5f;  // (left in the memory past the cut: a mod built before it never wrote it)
+        q.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, renderScale));
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float cutBefore = g.renderScale;
+        SqvfrD3D12MultiViewFrame naive{};
+        std::memcpy(&naive, &q, sizeof(naive));  // (the control: read past the mod's size)
+        uint32_t w67 = 0, h67 = 0, w58 = 0, h58 = 0, w50 = 0, h50 = 0, w100 = 0, h100 = 0, wMin = 0, hMin = 0;
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.67f, w67, h67);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.58f, w58, h58);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.5f, w50, h50);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 1.0f, w100, h100);
+        simqvfr::mv12::focus_drawn_size(20, 18, 0.5f, wMin, hMin);
+        const bool layout =
+            offsetof(SqvfrD3D12MultiViewFrame, renderScale) ==
+                offsetof(SqvfrD3D12MultiViewFrame, focusShift) + sizeof(q.focusShift) &&
+            offsetof(SqvfrFocusUpscale, outWidth) == offsetof(SqvfrFocusUpscale, exposureWanted) + sizeof(int32_t) &&
+            offsetof(SqvfrFocusUpscale, outHeight) == offsetof(SqvfrFocusUpscale, outWidth) + 4 &&
+            int{SQVFR_MV12_FOCUS_UPSCALED} == int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} + 1;
+        const bool sizesOk = w67 == 2198 && h67 == 1764 && w58 == 1904 && h58 == 1528 && w50 == 1640 && h50 == 1316 &&
+                             w100 == 3282 && h100 == 2634 && wMin == 16 && hMin == 16;
+        const bool ok = asked == 0.67f && nanRead == 1.0f && low == 0.5f && cutBefore == 1.0f && layout && sizesOk;
+        std::printf(
+            "mod_api gate focus quality: renderScale read=%.2f nan=%.2f 0.3->%.2f cut_before=%.2f layout=%d drawn of "
+            "3282x2634: 67%% %ux%u, 58%% %ux%u, 50%% %ux%u, 100%% %ux%u; 20x18 at 50%% %ux%u -> %s\n",
+            asked, nanRead, low, cutBefore, layout ? 1 : 0, w67, h67, w58, h58, w50, h50, w100, h100, wMin, hMin,
+            ok ? "PASS" : "CHECK (see the numbers)");
+        std::printf("mod_api gate focus quality control: the cut frame read past its size, renderScale=%.2f -> %s\n",
+                    naive.renderScale, naive.renderScale != 1.0f ? "FAIL as it must" : "CHECK (it read 1)");
+        check(ok && naive.renderScale != 1.0f,
+              "d3d12_multiview: renderScale appended after focusShift (a frame cut before it: DLAA), SqvfrFocusUpscale "
+              "outWidth/outHeight after exposureWanted, SQVFR_MV12_FOCUS_UPSCALED 58; drawn sizes even, at least 16");
+    }
     SqvfrD3D12MultiViewSource source{sizeof(source)};
     check(t && t->focus_source && t->focus_hand_back &&
               offsetof(SqvfrD3D12MultiView, focus_source) ==

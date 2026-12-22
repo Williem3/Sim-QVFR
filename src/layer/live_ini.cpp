@@ -240,6 +240,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_flags_eyes_game(l.mvFlagsEyesGame);  // (logs a change itself: "d3d12 multiview: flags eyes")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)
     mv12::set_focus_group(l.mvFocusGroup);  // (logs a change itself: "d3d12 multiview: focus groups")
+    mv12::set_focus_quality_keys(l.mvFocusUpscale, l.mvFocusJitter, l.mvFocusMip);  // (logs a change itself)
     mv12::set_ghost_probe(l.mvGhostProbe);
     mv12::set_ghost_bisect(l.mvGhostBisect);
     if (experiment.sharpen.exchange(l.sharpen) != l.sharpen)

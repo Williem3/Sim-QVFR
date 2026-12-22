@@ -775,7 +775,17 @@ pass and switches them in. What each side does:
   every 600 frames) and the game's exposure texture (`in.exposure`, appended 2026-12-17): the core copies it into a 1x1
   of its own in the deferred list from the state the queue's book holds and hands it to your upscaler as
   `in->exposure` (appended 2026-12-17); null with `exposureWanted` 1 when that state isn't exact (`focus aa: deferred:
-  the game's exposure not copied: ...`): decline rather than guess one. Once your upscaler has done a focus view, FSR
+  the game's exposure not copied: ...`): decline rather than guess one. **Focus quality** (appended to ABI 1 2026-12-22):
+  `SqvfrD3D12MultiViewFrame.renderScale` is the share of the focus size the game draws each way before your focus AA
+  upscales it to the size asked (1 DLAA, 0.67 Quality, 0.58 Balanced, 0.5 Performance; clamped to 0.5..1; 0, and a mod
+  built before it: 1, drawn at the size asked as before). Below 1 the focus views always go to focus textures (even
+  where the drawn size fits slice 1), drawn at the share of the size asked (even, at least 16, rounded to nearest by the
+  core: not NGX's own query); `SqvfrFocusUpscale.outWidth`/`outHeight` (appended the same day; a core before them:
+  `width` x `height`) is the size your upscaler writes `output` at, larger than the inputs' `width` x `height` below
+  DLAA. Upscaled views are counted in `SQVFR_MV12_FOCUS_UPSCALED` (58). `[experiment] ace_multiview_focus_upscale=0`
+  (live) keeps DLAA whatever you ask. Lines: `focus upscale: on: drawn WxH -> WxH a view (P% asked, ...)`, `focus
+  upscale: off: <why> (asked P%; drawn at the full WxH a view)` (the key off, focus textures off, the game's MSAA, the
+  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a

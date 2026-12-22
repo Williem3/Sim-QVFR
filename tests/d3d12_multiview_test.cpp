@@ -6308,6 +6308,53 @@ bool service_checks() {
             std::printf("d3d12 multiview gate focus-textures fits: made=%d slice1_wrong=%d errors=%d -> %s\n",
                         fitNone ? 0 : 1, fitWrong, fitErr, fitOk ? "PASS" : "CHECK (see the numbers)");
             check(fitOk, "focus textures: a size slice 1 holds makes nothing and draws as before");
+            // Focus quality (the mod's render scale): drawn at the share of the size asked, focus textures even where
+            // the drawn size fits slice 1; the output size published with the frame. Density 3 (96 a view) at 50%:
+            // drawn 48, out 96; density 1 (32, fits slice 1) at 50%: drawn 16 in focus textures, out 32; at 100%: as
+            // before (out = drawn). Control: ace_multiview_focus_upscale=0, the full size drawn.
+            {
+                auto sizes = [&](double density, float rs) {
+                    mv::Geometry x = g;
+                    x.renderScale = rs;
+                    mv::frame_from(x, density, 0);
+                    mv::Geometry now;
+                    mv::geometry_latest(now);
+                    uint32_t tw = 0, th = 0;
+                    mv::focus_textures_size(tw, th);
+                    char t[160];
+                    std::snprintf(t, sizeof(t), "drawn=%ux%u out=%ux%u textures=%ux%u companion=%d", now.focusW,
+                                  now.focusH, now.outW, now.outH, tw, th, now.companion ? 1 : 0);
+                    return std::make_pair(now, std::string(t));
+                };
+                const auto [half3, half3s] = sizes(3.0, 0.5f);
+                const std::string onLine = log_last_here("focus upscale: on");
+                const auto [half1, half1s] = sizes(1.0, 0.5f);
+                const auto [full3, full3s] = sizes(3.0, 1.0f);
+                mv::set_focus_quality_keys(false, true, true);
+                const auto [off3, off3s] = sizes(3.0, 0.5f);
+                const std::string offLine = log_last_here("focus upscale: off");
+                mv::set_focus_quality_keys(true, true, true);
+                sizes(1.0, 1.0f);  // (back to slice 1 for the gates below)
+                const int qErr = errors("focus quality sizes");
+                const bool qOk = half3.focusW == 48 && half3.focusH == 48 && half3.outW == 96 && half3.outH == 96 &&
+                                 half3.companion && half1.focusW == 16 && half1.outW == 32 && half1.companion &&
+                                 full3.focusW == 96 && full3.outW == 96 && full3.renderScale == 1.0f &&
+                                 !onLine.empty() && !qErr;
+                std::printf(
+                    "d3d12 multiview gate focus quality sizes: 50%% at 96: %s; 50%% at 32: %s; 100%% at 96: %s; "
+                    "errors=%d -> %s\n",
+                    half3s.c_str(), half1s.c_str(), full3s.c_str(), qErr, qOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n     log: %s\n", onLine.c_str(), offLine.c_str());
+                const bool ctl = off3.focusW == 96 && off3.outW == 96 &&
+                                 offLine.find("ace_multiview_focus_upscale=0") != std::string::npos;
+                std::printf(
+                    "d3d12 multiview gate focus quality sizes control: ace_multiview_focus_upscale=0 at 50%%: "
+                    "%s -> %s\n",
+                    off3s.c_str(), ctl ? "FAIL as it must" : "CHECK (drawn smaller with the key off)");
+                check(qOk && ctl,
+                      "focus quality: drawn at the render scale's share in focus textures, the output size published; "
+                      "100% and the key off draw the size asked");
+            }
 
             // On, the size doesn't fit (density 3: 96 a view, the eye 64): textures of 192x96 per room, every stereo
             // draw split; each kind of draw compared with the focus views computed directly at 96x96.

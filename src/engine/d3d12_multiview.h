@@ -508,6 +508,10 @@ uint64_t focus_textures_skipped(const char* name);
 // textures, a pass's focus draws recorded and drawn after its eyes' draws in one bind of the focus textures' targets
 // (0: one bind and one restore per focus draw, as before). Says a line when it changes.
 void set_focus_group(bool on);
+// Focus quality ([experiment], live, on unless 0): ace_multiview_focus_upscale (0: always DLAA, whatever the mod's
+// render scale), ace_multiview_focus_jitter (0: ACE's jitter for the focus views), ace_multiview_focus_mip (0: no
+// texture detail bias for the drawn size). Says a line when one changes.
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
@@ -798,6 +802,7 @@ enum Count : uint32_t {
     kFocusTexturesMade,
     kFocusTexturesPastGuard,
     kFocusTexturesFailed,
+    kFocusUpscaled,  // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
     kCounts
 };
 uint64_t count(Count which);

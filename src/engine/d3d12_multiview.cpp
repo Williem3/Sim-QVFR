@@ -3765,6 +3765,7 @@ struct CompSet {
     CompSet& operator=(const CompSet&) = delete;
     uint64_t epoch = 0;
     uint32_t focusW = 0, focusH = 0;  // one focus view as drawn
+    uint32_t outW = 0, outH = 0;      // focus AA's output for one (as drawn at DLAA; larger below it)
     uint64_t bytes = 0;
     std::unordered_map<ID3D12Resource*, std::shared_ptr<Companion>> rooms;
     mutable std::atomic<uint32_t> lists{0};  // the game's lists holding it (ListState::compCounted)
@@ -22871,7 +22872,9 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
 }
 // The set just made holds exactly the textures of the one in use (every one reused, no room added or removed).
 bool comp_same(const CompSet& a, const CompSet* b) {
-    if (!b || a.focusW != b->focusW || a.focusH != b->focusH || a.rooms.size() != b->rooms.size()) return false;
+    if (!b || a.focusW != b->focusW || a.focusH != b->focusH || a.outW != b->outW || a.outH != b->outH ||
+        a.rooms.size() != b->rooms.size())
+        return false;
     for (const auto& [r, c] : a.rooms)
         if (const auto it = b->rooms.find(r); it == b->rooms.end() || it->second != c) return false;
     return true;
@@ -22891,6 +22894,42 @@ struct CompWait {
     uint64_t frame = 0, ms = 0;
 };
 CompWait compWait;
+// Focus quality ([experiment] ace_multiview_focus_upscale, live, on unless 0): the share of the focus size drawn, from
+// the mod's render scale; 1 (DLAA) with the key off.
+std::atomic<bool> focusUpscaleKey{true}, focusJitterKey{true}, focusMipKey{true};
+float comp_share(const Geometry& g) {
+    if (!focusUpscaleKey.load(std::memory_order_relaxed)) return 1.0f;
+    return render_scale(g.renderScale);
+}
+// The output size published with the frame: the set's (drawn below DLAA at focusW/H, its output outW/H), else what is
+// drawn, at a share of 1. The share in force set to what is drawn.
+// `why`: what keeps a share below 1 from running (null: nothing). One line when the outcome changes.
+void comp_out_size(Geometry& g, const CompSet* set, const char* why) {
+    const bool below = set && (set->outW != set->focusW || set->outH != set->focusH);
+    const float asked = render_scale(g.renderScale);
+    g.outW = below ? set->outW : g.focusW;
+    g.outH = below ? set->outH : g.focusH;
+    if (!below) g.renderScale = 1.0f;
+    if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) why = "ace_multiview_focus_upscale=0";
+    if (!(asked < 1.0f)) why = "DLAA asked (a render scale of 1)";
+    struct Said {
+        bool below = false;
+        uint32_t w = 0, h = 0, ow = 0, oh = 0;
+        const char* why = nullptr;
+        bool operator==(const Said&) const = default;
+    };
+    static Said last{false, 0, 0, 0, 0, "DLAA asked (a render scale of 1)"};
+    const Said now{below, g.focusW, g.focusH, g.outW, g.outH, below ? nullptr : why};
+    if (now == last) return;
+    last = now;
+    if (below)
+        logf("d3d12 multiview: focus upscale: on: drawn %ux%u -> %ux%u a view (%.0f%% asked, %.1f%% x %.1f%% drawn)",
+             g.focusW, g.focusH, g.outW, g.outH, asked * 100.0, 100.0 * g.focusW / std::max<uint32_t>(1, g.outW),
+             100.0 * g.focusH / std::max<uint32_t>(1, g.outH));
+    else
+        logf("d3d12 multiview: focus upscale: off: %s (asked %.0f%%; drawn at the full %ux%u a view)",
+             why ? why : "nothing upscales the focus views", asked * 100.0, g.focusW, g.focusH);
+}
 void comp_frame(Geometry& g) {
     const bool sourced = compSourced.exchange(false, std::memory_order_relaxed),
                handed = compHanded.exchange(false, std::memory_order_relaxed);
@@ -22946,14 +22985,19 @@ void comp_frame(Geometry& g) {
             comp_say(false, "ace_multiview_focus_textures off", g, g.askedW, g.askedH, compNow.get(), false, 0);
             comp_drop();
         }
-        return;
+        return comp_out_size(g, nullptr, "focus textures off (ace_multiview_focus_textures=0)");
     }
-    if (!device) return;
+    if (!device) return comp_out_size(g, nullptr, "no device yet");
     const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;
-    bool need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH);
-    uint32_t w = 0, h = 0;
+    // (below DLAA: always focus textures, drawn at the share of the output's size; their UV is 0..1, slice 1's not)
+    const float share = comp_share(g);
+    bool need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH) || share < 1.0f;
+    uint32_t w = 0, h = 0, outW = 0, outH = 0;
     bool limited = false;
-    if (need) focus_texture_size(aW, aH, w, h, limited);
+    if (need) {
+        focus_texture_size(aW, aH, outW, outH, limited);
+        focus_drawn_size(outW, outH, share, w, h);
+    }
     uint32_t atlasRooms = 0;
     uint64_t atlasSig = 0;  // (the eye atlas's rooms, which ones: rooms of another size change nothing here)
     bool msaa = false;
@@ -23002,6 +23046,9 @@ void comp_frame(Geometry& g) {
     const uint64_t gen = oldRooms ? roomGeneration.load(std::memory_order_relaxed) : atlasSig;
     const uint32_t nLive = oldRooms ? roomsLive.load(std::memory_order_relaxed) : atlasRooms;
     const bool roomsChanged = (compNow || compPlan.failed) && (gen != compRoomsGen || nLive != compRoomsLive);
+    // (another output size at the same drawn size, a rounding's: made again as a size change)
+    const bool outChanged = need && compNow && compNow->focusW == w && compNow->focusH == h &&
+                            (compNow->outW != outW || compNow->outH != outH);
     bool freed = false;  // (after a failure: the process's usage dropped by what the set needs)
     if (compPlan.failed && compFailUsage && compLastFresh) {
         DXGI_QUERY_VIDEO_MEMORY_INFO m{};
@@ -23019,7 +23066,7 @@ void comp_frame(Geometry& g) {
         }
     }
     compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
-    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged, freed);
+    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged || outChanged, freed);
     if (a == TexAction::kDrop) {
         comp_say(false, "the asked size fits slice 1 again: drawn there, the focus textures let go", g, aW, aH,
                  compNow.get(), false, atlasRooms);
@@ -23029,6 +23076,7 @@ void comp_frame(Geometry& g) {
         const char* why = nullptr;
         HRESULT hr = S_OK;
         std::shared_ptr<CompSet> set = comp_make(g, w, h, past, why, hr);
+        if (set) set->outW = outW, set->outH = outH;
         compRoomsGen = gen;
         compRoomsLive = nLive;
         if (!set) {
@@ -23062,7 +23110,7 @@ void comp_frame(Geometry& g) {
                     "added or removed: the set kept (its epoch, hold and slots unchanged)",
                     static_cast<unsigned long long>(compNow->epoch));
         } else {
-            const bool sizeChange = !compNow || compNow->focusW != w || compNow->focusH != h;
+            const bool sizeChange = !compNow || compNow->focusW != w || compNow->focusH != h || outChanged;
             size_t kept = 0;  // (textures of the set in use taken over)
             for (const auto& [r, c] : set->rooms)
                 if (compNow)
@@ -23089,6 +23137,11 @@ void comp_frame(Geometry& g) {
         g.capped = false;
         g.companion = true;
     }
+    comp_out_size(g, compNow.get(),
+                  msaa          ? "multisampled rooms (the game's MSAA): focus textures can't take them"
+                  : compRefused ? "the focus textures refused (a reader can't take them)"
+                  : !compNow    ? "the focus textures not made (yet)"
+                                : nullptr);
 }
 namespace {
 // Focus groups: the one line saying whether they are on and why (at instance creation and when the key changes).
@@ -24590,6 +24643,15 @@ void set_flags_fixes(bool wholeClear, bool twoViewports) {
 }
 void set_focus_group(bool on) {
     if (groupKey.exchange(on) != on) group_said(true);
+}
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip) {
+    const bool a = focusUpscaleKey.exchange(upscale) != upscale, b = focusJitterKey.exchange(jitter) != jitter,
+               c = focusMipKey.exchange(mip) != mip;
+    if (a || b || c)
+        logf(
+            "d3d12 multiview: focus upscale: keys ace_multiview_focus_upscale=%d ace_multiview_focus_jitter=%d "
+            "ace_multiview_focus_mip=%d",
+            upscale ? 1 : 0, jitter ? 1 : 0, mip ? 1 : 0);
 }
 FocusGroupCounts focus_group_counts() {
     static_assert(std::size(FocusGroupCounts{}.flushes) == kGrpWhys && std::size(FocusGroupCounts{}.kept) == kKeeps);

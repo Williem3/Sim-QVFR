@@ -192,7 +192,30 @@ struct Geometry {
     uint32_t askedW = 0, askedH = 0;
     // The focus views drawn into focus textures of their own (ace_multiview_focus_textures), not slice 1: row 6.w 0.
     bool companion = false;
+    // Focus quality: the share of the focus size drawn each way, as the mod asked it (render_scale; 1 DLAA), and the
+    // size focus AA's output takes (the focus view as asked: focusW/H is what is drawn). outW/H 0: as focusW/H.
+    float renderScale = 1.0f;
+    uint32_t outW = 0, outH = 0;
 };
+
+// A mod's render scale (SqvfrD3D12MultiViewFrame::renderScale): 0 or not a number 1 (DLAA), else within 0.5..1.
+inline float render_scale(float asked) {
+    if (!std::isfinite(asked) || asked <= 0.0f) return 1.0f;
+    return std::clamp(asked, 0.5f, 1.0f);
+}
+// The size drawn for an output of outW x outH at `share` each way: even, at least 16, our own rounding (to nearest);
+// the output's own at a share of 1.
+inline void focus_drawn_size(uint32_t outW, uint32_t outH, float share, uint32_t& w, uint32_t& h) {
+    if (!(share < 1.0f)) {
+        w = outW, h = outH;
+        return;
+    }
+    auto drawn = [&](uint32_t out) {
+        const uint32_t v = static_cast<uint32_t>(static_cast<double>(out) * share + 0.5) & ~1u;
+        return std::min(out, std::max<uint32_t>(16, v));
+    };
+    w = drawn(outW), h = drawn(outH);
+}
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
 inline void axis_ndc(const float (&t)[4], float (&out)[2]) {
