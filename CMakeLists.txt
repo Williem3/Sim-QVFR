@@ -2000,7 +2000,10 @@ target_include_directories(launcher_test PRIVATE src)
 target_compile_definitions(launcher_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(launcher_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(launcher_test PRIVATE sim_qvfr_launcher_shared)
-sim_qvfr_test(launcher_state_test tests/launcher_state_test.cpp)
+sim_qvfr_test(launcher_state_test
+  tests/launcher_state_test/main.cpp tests/launcher_state_test/crash_launch.cpp tests/launcher_state_test/logs_sessions.cpp
+  tests/launcher_state_test/game_settings.cpp tests/launcher_state_test/mods.cpp tests/launcher_state_test/layer_registration.cpp
+  tests/launcher_state_test/upscaler.cpp)
 target_include_directories(launcher_state_test PRIVATE src)
 target_compile_definitions(launcher_state_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(launcher_state_test PRIVATE /W4 /permissive- /utf-8)
