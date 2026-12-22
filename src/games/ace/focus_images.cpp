@@ -102,7 +102,7 @@ struct FocusDlss {
     bool on = false;
     int jitterMode = 0;        // ace_multiview_dlss_jitter: 0 the eye's scaled, 1 our own sequence swapped in
     float drawnX = 0.5f;       // ace_multiview_dlss_jitter_x_percent: the share of x jitter ACE draws
-    float sign[2] = {-1, -1};  // ace_multiview_dlss_jitter_sign_x / _y: how a jitter moves the geometry
+    float sign[2] = {1, 1};    // ace_multiview_dlss_jitter_sign_x / _y: how a jitter moves the geometry (+1: with it)
     // ACE's evaluations run on its render threads, frame_end on the compositor's: the jitter's history and what the
     // frames recorded now were drawn with are handed over under this lock.
     std::mutex jitterLock;
@@ -1057,8 +1057,9 @@ public:
                     fd.jitterMode = read_uint(ini, L"ace_multiview_dlss_jitter", 0) ? 1 : 0;
                     fd.drawnX =
                         std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
-                    fd.sign[0] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_x", 0) ? 1.0f : -1.0f;
-                    fd.sign[1] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_y", 0) ? 1.0f : -1.0f;
+                    // (+1 each: the remap scales the eye's jittered geometry into the focus view, same direction)
+                    fd.sign[0] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_x", 1) ? 1.0f : -1.0f;
+                    fd.sign[1] = read_uint(ini, L"ace_multiview_dlss_jitter_sign_y", 1) ? 1.0f : -1.0f;
                     simqvfr::focus_ngx::set_after_evaluation(&multiview_after_dlss);
                     simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS
                     simqvfr::logf(

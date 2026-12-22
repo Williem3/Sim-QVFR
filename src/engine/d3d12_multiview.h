@@ -410,6 +410,11 @@ struct FocusAaInputs {
     // Focus quality (focus_aa's deferred list): the core's shift the focus image was drawn with (focus pixels), added
     // to the jitter the upscaler is told (0: none).
     float coreShift[2] = {};
+    // ... the jitter check's: the slot that shift came from (UINT32_MAX: none followed) and the eye's measured jitter
+    // at the trigger (eye px as drawn; `measuredKnown` false: none).
+    uint32_t shiftSlot = UINT32_MAX;
+    float measured[2] = {};
+    bool measuredKnown = false;
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs

@@ -202,6 +202,7 @@ struct Geometry {
     // Focus quality: `shift` is the core's own jitter for the focus views drawn below their output size
     // (ace_multiview_focus_jitter), not the mod's: rows 2-5 move with it and the upscaler is told it.
     bool coreShift = false;
+    float predicted[2][2] = {};  // ... the eye's jitter it took out (eye px as drawn, the measured sequence's)
 };
 
 // A mod's render scale (SqvfrD3D12MultiViewFrame::renderScale): 0 or not a number 1 (DLAA), else within 0.5..1.
@@ -2735,6 +2736,52 @@ struct ShiftSlotsSubmitted {
         used = pending;
         latest = last;
         pending = 0;
+    }
+};
+
+// The jitter check (focus quality below DLAA): how far the slot's clip rows move focus view `eye`'s geometry (focus
+// pixels, x right, y down), read back from remap_rows against the same geometry unshifted.
+inline void focus_row_displacement(const Geometry& g, int eye, float (&d)[2]) {
+    d[0] = d[1] = 0.0f;
+    if (eye < 0 || eye > 1 || !g.focusW || !g.focusH) return;
+    Geometry plain = g;
+    plain.shift[0][0] = plain.shift[0][1] = plain.shift[1][0] = plain.shift[1][1] = 0.0f;
+    float a[kRows * 4], b[kRows * 4];
+    remap_rows(g, true, a);
+    remap_rows(plain, true, b);
+    d[0] = (a[4 * eye + 2] - b[4 * eye + 2]) * 0.5f * static_cast<float>(g.focusW);
+    d[1] = -(a[4 * eye + 3] - b[4 * eye + 3]) * 0.5f * static_cast<float>(g.focusH);
+}
+// The image's real displacement (the slot's rows plus the eye's measured jitter, scaled into the focus view) against the
+// jitter told: the larger axis's gap in focus pixels.
+inline float focus_jitter_gap(const float (&rowDisp)[2], const float (&measured)[2], const float (&density)[2],
+                              const float (&told)[2], float (&displacement)[2]) {
+    float gap = 0.0f;
+    for (int c = 0; c < 2; ++c) {
+        displacement[c] = rowDisp[c] + density[c] * measured[c];
+        gap = std::max(gap, std::fabs(told[c] - displacement[c]));
+    }
+    return gap;
+}
+// The jitter check's watch: a few lines per eye and per mode (a render scale), each disagreement counted; past
+// kDisagreeLimit the core's jitter is off for the session (the game's kept).
+struct FocusJitterWatch {
+    static constexpr uint32_t kLinesPerMode = 3;
+    static constexpr uint64_t kDisagreeLimit = 3;
+    static constexpr float kTolerance = 0.05f;  // focus px
+    float mode = -1.0f;
+    uint32_t lines[2] = {};
+    uint64_t checked = 0, disagreed = 0;
+    bool fallback = false;
+    // Returns whether to log this check; `fellBack` true on the check that turned the core's jitter off.
+    bool note(int eye, float renderScale, bool agree, bool& fellBack) {
+        fellBack = false;
+        if (renderScale != mode) mode = renderScale, lines[0] = lines[1] = 0;
+        ++checked;
+        if (!agree && ++disagreed >= kDisagreeLimit && !fallback) fallback = fellBack = true;
+        const bool say = lines[eye & 1] < kLinesPerMode || (!agree && disagreed <= kDisagreeLimit);
+        if (say) ++lines[eye & 1];
+        return say;
     }
 };
 

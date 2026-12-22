@@ -1793,28 +1793,37 @@ void dlss_logic_checks() {
     const bool predicted = h.predict(p) && close_to(p[0], want[0] * 0.9f, 1e-6) &&
                            close_to(p[1], want[1] * 0.9f, 1e-6) && !noise.predict(q);
     check(inHalf && predicted, "dlss: our jitter stays within half a pixel; ACE's periodic jitter predicted");
-    // What the focus pass draws and what the upscaler is told agree: drawn = sign x (shift / sign + the eye's jitter
-    // x density as drawn) = sign x told, in mode 1 (with a prediction off by a bit) and mode 0 (no shift).
+    // What the focus pass draws and what the upscaler is told agree. The remap scales the eye's jittered geometry into
+    // the focus view (same direction), so it moves by the shift plus the eye's jitter x density as drawn: drawn =
+    // shift + d x 0.5 x eye = told, in mode 1 (with a prediction off by a bit) and mode 0 (no shift), with sign +1.
     const float own[2] = {0.25f, -0.125f}, pred[2] = {0.2f, -0.3f}, eye[2] = {0.23f, -0.31f}, d[2] = {2.5f, 2.2f},
-                sign[2] = {-1, -1};
-    float shift[2], told1[2], told0[2];
+                sign[2] = {1, 1}, flipped[2] = {-1, -1};
+    float shift[2], shiftFlipped[2], told1[2], told0[2];
     mv::focus_shift(own, pred, 0.5f, d, sign, shift);
+    mv::focus_shift(own, pred, 0.5f, d, flipped, shiftFlipped);
     mv::focus_told_jitter(1, eye, own, pred, 0.5f, d, told1);
     mv::focus_told_jitter(0, eye, own, pred, 0.5f, d, told0);
-    const float drawn1[2] = {shift[0] + sign[0] * d[0] * 0.5f * eye[0], shift[1] + sign[1] * d[1] * eye[1]};
-    const float drawn0[2] = {sign[0] * d[0] * 0.5f * eye[0], sign[1] * d[1] * eye[1]};
-    const bool agree = close_to(drawn1[0], sign[0] * told1[0], 1e-6) && close_to(drawn1[1], sign[1] * told1[1], 1e-6) &&
-                       close_to(drawn0[0], sign[0] * told0[0], 1e-6) && close_to(drawn0[1], sign[1] * told0[1], 1e-6) &&
+    const float drawn1[2] = {shift[0] + d[0] * 0.5f * eye[0], shift[1] + d[1] * eye[1]};
+    const float drawn0[2] = {d[0] * 0.5f * eye[0], d[1] * eye[1]};
+    const float drawnFlipped[2] = {shiftFlipped[0] + d[0] * 0.5f * eye[0], shiftFlipped[1] + d[1] * eye[1]};
+    const bool agree = close_to(drawn1[0], told1[0], 1e-6) && close_to(drawn1[1], told1[1], 1e-6) &&
+                       close_to(drawn0[0], told0[0], 1e-6) && close_to(drawn0[1], told0[1], 1e-6) &&
                        std::fabs(told1[0] - own[0]) < 0.1f;
-    // Control: a told jitter that ignores the density (the eye's as it is) disagrees with what the focus pass drew.
+    // Controls: the old signs (-1, -1) shift the other way, and a told jitter that ignores the density (the eye's as
+    // it is): both disagree with what the focus pass drew.
+    const float flippedOff = std::max(std::fabs(drawnFlipped[0] - told1[0]), std::fabs(drawnFlipped[1] - told1[1]));
     const float naive = eye[1];
     std::printf(
-        "d3d12 multiview gate F1b dlss jitter: shift=%.4f,%.4f told1=%.4f,%.4f told0=%.4f,%.4f agree=%d -> %s\n",
-        shift[0], shift[1], told1[0], told1[1], told0[0], told0[1], agree ? 1 : 0,
+        "d3d12 multiview gate F1b dlss jitter: sign=%+.0f,%+.0f shift=%.4f,%.4f told1=%.4f,%.4f told0=%.4f,%.4f "
+        "agree=%d -> %s\n",
+        sign[0], sign[1], shift[0], shift[1], told1[0], told1[1], told0[0], told0[1], agree ? 1 : 0,
         agree ? "PASS" : "CHECK (see the FAIL lines)");
+    std::printf("d3d12 multiview gate F1b dlss jitter control: the signs flipped (-1,-1), off by %.4f px -> %s\n",
+                flippedOff, flippedOff > 1e-3 ? "FAIL as it must" : "CHECK (the control passed)");
     std::printf("d3d12 multiview gate F1b dlss jitter control: the eye's jitter told unscaled, off by %.4f px -> %s\n",
-                std::fabs(drawn0[1] - sign[1] * naive),
-                std::fabs(drawn0[1] - sign[1] * naive) > 1e-3 ? "FAIL as it must" : "CHECK (the control passed)");
+                std::fabs(drawn0[1] - naive),
+                std::fabs(drawn0[1] - naive) > 1e-3 ? "FAIL as it must" : "CHECK (the control passed)");
+    check(flippedOff > 1e-3, "dlss: the old signs (-1, -1) would draw against the told jitter");
     check(agree, "dlss: the focus pass's drawn jitter and the told one agree in both modes");
     // Retired textures and features (a live resize): handed back only once the count passed their due.
     mv::RetireQueue<int> rq;
@@ -3110,6 +3119,61 @@ void focus_quality_jitter_checks() {
         "d3d12 multiview gate focus-quality mask read control: rows 2-5 unshifted, off by up to %.3f focus px -> %s\n",
         maskErrUnshifted, maskErrUnshifted > 0.1 ? "FAIL as it must" : "CHECK (the control can't tell)");
     check(maskOk && maskErrUnshifted > 0.1, "focus quality: a mask read lands on its own pixel with rows 2-5 shifted");
+    // (f) The jitter check (focus_jitter_check): the slot's clip rows plus the eye's measured jitter x density is the
+    // told jitter, the prediction a bit off (0.01 px) every frame: agree over 32 frames, a few lines per eye and mode.
+    // Controls: the shift drawn with the sign flipped (-1), and ACE's raw NGX x (2x what it draws) told: DISAGREE,
+    // and past three the core's jitter goes for the session.
+    {
+        mv::FocusJitterWatch watch, flippedWatch;
+        float worst = 0, flippedBest = 1e9f;
+        uint32_t rawDisagreed = 0;
+        uint32_t said = 0;
+        bool fell = false, flippedFell = false;
+        for (uint64_t n = 1; n <= 32; ++n) {
+            float pred[2], own[2], shift[2], flippedShift[2], measured[2], toldNow[2], rawTold[2];
+            mv::focus_own_jitter(n, 8, pred);
+            measured[0] = pred[0] + 0.01f, measured[1] = pred[1] - 0.01f;
+            mv::focus_own_jitter(n, phases, own);
+            mv::focus_core_shift(own, pred, density, shift);
+            for (int c = 0; c < 2; ++c) flippedShift[c] = -shift[c];
+            mv::focus_told_shifted(measured, density, shift, toldNow);
+            const float raw[2] = {2 * measured[0], measured[1]};
+            mv::focus_told_shifted(raw, density, shift, rawTold);
+            mv::Geometry s = g, f = g;
+            for (int e = 0; e < 2; ++e)
+                for (int c = 0; c < 2; ++c) s.shift[e][c] = shift[c], f.shift[e][c] = flippedShift[c];
+            s.coreShift = f.coreShift = true;
+            float row[2], disp[2], frow[2], fdisp[2], rdisp[2];
+            mv::focus_row_displacement(s, 0, row);
+            mv::focus_row_displacement(f, 0, frow);
+            const float gap = mv::focus_jitter_gap(row, measured, density, toldNow, disp);
+            const float fgap = mv::focus_jitter_gap(frow, measured, density, toldNow, fdisp);
+            const float rgap = mv::focus_jitter_gap(row, measured, density, rawTold, rdisp);
+            worst = std::max(worst, gap);
+            flippedBest = std::min(flippedBest, fgap);
+            rawDisagreed += rgap > mv::FocusJitterWatch::kTolerance ? 1 : 0;
+            bool fellNow = false;
+            said += watch.note(0, n <= 16 ? 0.5f : 0.67f, gap <= mv::FocusJitterWatch::kTolerance, fellNow) ? 1 : 0;
+            fell = fell || fellNow;
+            if (n <= 3) flippedWatch.note(0, 0.5f, fgap <= mv::FocusJitterWatch::kTolerance, fellNow);
+            flippedFell = flippedFell || fellNow;
+        }
+        const bool ok = worst <= mv::FocusJitterWatch::kTolerance && !fell && !watch.fallback && said == 6;
+        std::printf(
+            "d3d12 multiview gate focus-quality jitter check: 32 frames, worst gap %.2g focus px, lines said %u (3 per "
+            "mode, 2 modes), fallback=%d -> %s\n",
+            worst, said, watch.fallback, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus-quality jitter check control: sign flipped, smallest gap %.3f px, fallback "
+            "after 3=%d; ACE's raw NGX x toldNow, %u of 32 frames disagree -> %s\n",
+            flippedBest, flippedWatch.fallback, rawDisagreed,
+            flippedBest > mv::FocusJitterWatch::kTolerance && flippedFell && rawDisagreed >= 3
+                ? "FAIL as it must"
+                : "CHECK (the control can't tell)");
+        check(ok && flippedBest > mv::FocusJitterWatch::kTolerance && flippedFell && flippedWatch.fallback &&
+                  rawDisagreed >= 3,
+              "focus quality: the jitter check agrees with the rows and the measured jitter; flipped or raw disagree");
+    }
     // (c) The rows without the core's shift (DLAA, the key off): shift_pixel_rows leaves every byte.
     {
         mv::Geometry s = g;

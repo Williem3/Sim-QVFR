@@ -619,6 +619,8 @@ Geometry slotGeometry[kFrames];  // under geometryLock: what each ring slot's co
 // may carry the core's shift; the watch over images drawn with two.
 static_assert(kFrames <= 32, "the slots' bits fit a word");
 std::atomic<bool> shiftWatchOn{false}, shiftFallback{false};
+std::atomic<bool> jitterDisagreed{false};  // (shiftFallback's reason: the jitter check, focus_jitter_check)
+FocusJitterWatch jitterWatch;              // under aa.lock (focus_jitter_check)
 std::mutex shiftWatchLock;
 FocusShiftWatch shiftWatch;              // under shiftWatchLock
 ShiftSlotsSubmitted shiftSubmitted;      // under shiftWatchLock
@@ -13188,6 +13190,8 @@ struct AaJob {
     ID3D12Resource* in[3] = {};  // the room textures: colour, depth, vectors
     ID3D12Resource* target = nullptr;
     float jitter[2] = {}, motionScale[2] = {1, 1};
+    float measured[2] = {};  // the eye's measured jitter (proj_jitter) at the trigger, `measuredKnown`
+    bool measuredKnown = false;
     int32_t flags = 0;
     bool exactOnly = false;
     int site = 0;
@@ -13210,6 +13214,9 @@ struct AaJob {
 // The core's shift a job's image was drawn with (its slot's, when the core's: focus quality's jitter), into `a`.
 void job_shift(const AaJob& j, FocusAaInputs& a) {
     a.coreShift[0] = a.coreShift[1] = 0.0f;
+    a.shiftSlot = j.shiftSlot;
+    a.measured[0] = j.measured[0], a.measured[1] = j.measured[1];
+    a.measuredKnown = j.measuredKnown;
     if (j.shiftSlot >= kFrames) return;
     AcquireSRWLockShared(&geometryLock);
     const Geometry& g = slotGeometry[j.shiftSlot];
@@ -13357,6 +13364,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     std::string jwhy;
     const uint64_t frame = s.projFrame ? s.projFrame : frames.load(std::memory_order_relaxed) + 1;
     const bool measured = proj_jitter(eye, frame, a.jitter, cut, jwhy);
+    const float measuredJ[2] = {a.jitter[0], a.jitter[1]};  // (the jitter check's: what the eye really drew)
     if (arm && arm->hasTold) {  // the jitter the mod told (its game's own), the measured one its cross-check
         static std::atomic<uint32_t> told{0};
         if (told.fetch_add(1) % 600 == 0)
@@ -13385,6 +13393,8 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     }
     j.target = a.gameOutput;
     j.jitter[0] = a.jitter[0], j.jitter[1] = a.jitter[1];
+    j.measured[0] = measuredJ[0], j.measured[1] = measuredJ[1];
+    j.measuredKnown = measured;
     j.flags = a.flags;
     j.motionScale[0] = a.motionScale[0], j.motionScale[1] = a.motionScale[1];
     j.exactOnly = true;
@@ -24828,7 +24838,9 @@ void focus_jitter_frame(Geometry& g, uint64_t n) {
         if (!focusJitterKey.load(std::memory_order_relaxed)) {
             jit = "the game's kept: ace_multiview_focus_jitter=0";
         } else if (shiftFallback.load(std::memory_order_relaxed)) {
-            jit = "the game's kept for the session: images drawn with two constant slots";
+            jit = jitterDisagreed.load(std::memory_order_relaxed)
+                      ? "the game's kept for the session: the jitter check disagreed (its lines above)"
+                      : "the game's kept for the session: images drawn with two constant slots";
         } else if (!opts.focusAa) {
             jit = "the game's kept: its jitter isn't measured (no focus AA)";
         } else {
@@ -24851,7 +24863,9 @@ void focus_jitter_frame(Geometry& g, uint64_t n) {
                 const uint32_t phases = dlss::jitter_phases(g.renderScale);
                 float own[2];
                 focus_own_jitter(n, phases, own);
+                // (pred: the measured drawn jitter, proj.seq, never the game's NGX value: ACE's x there is 2x)
                 for (int e = 0; e < 2; ++e) focus_core_shift(own, pred[e], density, g.shift[e]);
+                std::memcpy(g.predicted, pred, sizeof(pred));
                 g.coreShift = true;
                 char t[200];
                 std::snprintf(t, sizeof(t),
@@ -26445,6 +26459,8 @@ void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset) {
     if (reset) {
         shiftWatch = FocusShiftWatch{};
         shiftFallback.store(false);
+        jitterDisagreed.store(false);
+        jitterWatch = FocusJitterWatch{};  // (the tests': nothing in focus_aa then)
         shiftSubmitted = ShiftSlotsSubmitted{};
     }
     mixed = shiftWatch.mixed;
@@ -26928,6 +26944,41 @@ void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
          fn ? "set (used with its start flag, FSR the fallback)" : "removed (FSR)");
 }
 
+// Focus quality's jitter check (under aa.lock), for an image drawn below DLAA from a followed slot: the jitter told
+// against how far its geometry really moved (the slot's clip rows plus the eye's measured jitter x density). A few
+// lines per eye and mode; past a few disagreements the core's jitter is off for the session (the game's kept).
+void focus_jitter_check(const FocusAaInputs& in, const float (&density)[2], const float (&told)[2]) {
+    if (in.shiftSlot >= kFrames || !in.measuredKnown) return;
+    AcquireSRWLockShared(&geometryLock);
+    const Geometry g = slotGeometry[in.shiftSlot];
+    ReleaseSRWLockShared(&geometryLock);
+    if (!focus_below(g)) return;
+    const int e = in.eye & 1;
+    float row[2], disp[2];
+    focus_row_displacement(g, e, row);
+    const float gap = focus_jitter_gap(row, in.measured, density, told, disp);
+    const bool agree = gap <= FocusJitterWatch::kTolerance;
+    bool fellBack = false;
+    if (jitterWatch.note(e, g.renderScale, agree, fellBack))
+        logf(
+            "d3d12 multiview: focus upscale: jitter check: slot %u shift %.4f,%.4f; eye %d measured %.4f,%.4f "
+            "(predicted %.4f,%.4f); told %.4f,%.4f; displacement from the slot's remap row and the eye's offset "
+            "%.4f,%.4f: %s by %.4f px",
+            in.shiftSlot, g.coreShift ? g.shift[e][0] : 0.0f, g.coreShift ? g.shift[e][1] : 0.0f, e, in.measured[0],
+            in.measured[1], g.predicted[e][0], g.predicted[e][1], told[0], told[1], disp[0], disp[1],
+            agree ? "agree" : "DISAGREE", gap);
+    if (fellBack) {
+        jitterDisagreed.store(true, std::memory_order_relaxed);
+        shiftFallback.store(true, std::memory_order_relaxed);
+        logf(
+            "d3d12 multiview: focus upscale: jitter: the game's kept for the session: the jitter check disagreed %llu "
+            "time(s) in %llu (its limit %llu)",
+            static_cast<unsigned long long>(jitterWatch.disagreed),
+            static_cast<unsigned long long>(jitterWatch.checked),
+            static_cast<unsigned long long>(FocusJitterWatch::kDisagreeLimit));
+    }
+}
+
 int focus_aa(const FocusAaInputs& in) {
     // (every exit says why: the per-second "not done, by reason" line counts it even when its own line is spent)
     if (!opts.focusAa) return aa_count("focus_aa off (the player's [experiment] focus_aa)"), 0;
@@ -27138,6 +27189,7 @@ int focus_aa(const FocusAaInputs& in) {
         e.height = h;
         float told[2];
         focus_told_shifted(in.jitter, density, in.coreShift, told);  // (+ focus quality's shift; 0 without it)
+        focus_jitter_check(in, density, told);
         e.jitterX = told[0];
         e.jitterY = told[1];
         e.reset = reset != kAaKeep;
