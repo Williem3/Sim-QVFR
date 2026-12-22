@@ -54,15 +54,20 @@ enum class TurboBlock {
     BaselineRun,      // a baseline or log-only run: the game's frame pacing left as it is
     VectorXr,         // VectorXR's frame generation: its layer loaded, or xrEndFrame outnumbering xrBeginFrame
     Chained,          // the game chains structures into xrWaitFrame, which a wait on the worker can't carry
+    PacedFramegen,    // the paced frame generator has the session (layer/framegen_paced/): it paces the game itself
 };
 
-inline TurboBlock turbo_block(bool wanted, bool cpuSettings, bool vectorXr, bool chained) {
+inline TurboBlock turbo_block(bool wanted, bool cpuSettings, bool vectorXr, bool chained, bool pacedFramegen = false) {
     if (!wanted)
         return TurboBlock::Off;
     if (!cpuSettings)
         return TurboBlock::BaselineRun;
     if (vectorXr)
         return TurboBlock::VectorXr;
+    // Turbo asked for at the start gives the session to the other engine (framegen_paced/hooks.cpp); switched on later,
+    // it waits for the next start: the paced engine's session can't be handed over.
+    if (pacedFramegen)
+        return TurboBlock::PacedFramegen;
     if (chained)
         return TurboBlock::Chained;
     return TurboBlock::None;
@@ -77,6 +82,8 @@ inline const char* turbo_log_line(TurboBlock b) {
     case TurboBlock::BaselineRun: return "turbo: off (a baseline or log-only run)";
     case TurboBlock::VectorXr: return "turbo: off (VectorXR frame generation)";
     case TurboBlock::Chained: return "turbo: off (the game chains structures into xrWaitFrame)";
+    case TurboBlock::PacedFramegen: return "turbo: off (the paced frame generator runs this session; turbo starts with "
+                                           "the game's next start)";
     }
     return "turbo: off";
 }
