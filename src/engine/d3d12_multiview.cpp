@@ -17602,8 +17602,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
         if (!why && say(finalPass ? kSayCompFinal : kSayCompComposite, 8))
             logf(
-                "d3d12 multiview: focus textures: %s pipeline %p drawn %ux%u over its list's set %llu (%zu read(s) of "
-                "focus textures or the scene copy, each at TEXCOORD as the guard proved)",
+                "d3d12 multiview: focus textures: %s pipeline %p drawn %ux%u over its list's set %llu (%zu replaced "
+                "binding(s) of focus textures or the scene copy; the guard checked their reads in the pixel shader, "
+                "at an interpolated TEXCOORD or at the pixel; the vertex shader isn't checked)",
                 finalPass ? "the final pass's" : "the composite's", static_cast<void*>(s.gamePso), 2 * g.focusW,
                 g.focusH, static_cast<unsigned long long>(s.compEpoch), replaced.size());
     }
