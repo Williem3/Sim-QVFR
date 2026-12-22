@@ -774,8 +774,13 @@ struct PeripheryMipCounts {
     uint64_t samples = 0;   // samples biased in the rewritten ones
     uint64_t without = 0;   // twins whose pixel shader refused the bias (made without it: the log says why)
     uint64_t eyeDraws = 0;  // split draws whose eyes the focus-flag twin drew
+    // Twins whose biased pipeline D3D12 refused: made again without the bias, that failing too, and made without it
+    // from the start (refused in an earlier launch: the twin cache remembers).
+    uint64_t retried = 0, retryFailed = 0, skipped = 0;
 };
 PeripheryMipCounts periphery_mip_counts();
+// (the tests) every biased twin's pipeline refused as if by D3D12 (`refuse`), and the unbiased retry on or off.
+void twin_bias_refusal_for_tests(bool refuse, bool retry);
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
 struct FocusCullCounts {
     uint64_t cullPipes = 0, finalizePipes = 0, dispatches = 0, dual = 0, finalizes = 0, barriers = 0, copies = 0,

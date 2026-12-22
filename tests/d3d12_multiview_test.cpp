@@ -11152,6 +11152,66 @@ POut main(float4 pos : SV_Position) {
               "size shown at once; the old rule leaves the area without its new image");
     }
 
+    // A biased twin's pipeline refused by D3D12 (forced): made again from the unbiased rewrite, the refusal remembered
+    // beside the twin cache so the next pipeline of the same shaders goes straight to the unbiased twin. Control: the
+    // retry off, the twin lost as before.
+    {
+        std::error_code rec;
+        const auto clearRefused = [&] {
+            std::vector<std::filesystem::path> gone;
+            for (const auto& f : std::filesystem::directory_iterator(cache, rec))
+                if (f.path().filename().wstring().find(L".refused.txt") != std::wstring::npos) gone.push_back(f.path());
+            for (const auto& f : gone) std::filesystem::remove(f, rec);
+            return gone.size();
+        };
+        const auto makeOne = [&](uint64_t& made, uint64_t& refused) {
+            const uint64_t m0 = mv::count(mv::kTwinsMade), r0 = mv::count(mv::kTwinsRefused);
+            ComPtr<ID3D12PipelineState> p;
+            r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&p));
+            const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (mv::count(mv::kTwinsMade) == m0 && mv::count(mv::kTwinsRefused) == r0 &&
+                   std::chrono::steady_clock::now() < by)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            made = mv::count(mv::kTwinsMade) - m0;
+            refused = mv::count(mv::kTwinsRefused) - r0;
+        };
+        clearRefused();
+        const mv::TwinShaders biasedPs = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache, false, false, false, true);
+        mv::set_periphery_mip_twins(true);
+        mv::twin_bias_refusal_for_tests(true, true);
+        const mv::PeripheryMipCounts c0 = mv::periphery_mip_counts();
+        uint64_t m1 = 0, r1 = 0, m2 = 0, r2 = 0, m3 = 0, r3 = 0;
+        makeOne(m1, r1);
+        const mv::PeripheryMipCounts c1 = mv::periphery_mip_counts();
+        const std::string retryLine = log_last("biased pipeline refused by D3D12");
+        makeOne(m2, r2);  // (remembered: no biased attempt)
+        const mv::PeripheryMipCounts c2 = mv::periphery_mip_counts();
+        const std::string skipLine = log_last("D3D12 refused its biased pipeline before");
+        const size_t remembered = clearRefused();
+        mv::twin_bias_refusal_for_tests(true, false);
+        makeOne(m3, r3);
+        const mv::PeripheryMipCounts c3 = mv::periphery_mip_counts();
+        mv::twin_bias_refusal_for_tests(false, true);
+        mv::set_periphery_mip_twins(false);
+        clearRefused();
+        const bool ok = biasedPs.biased && m1 == 1 && r1 == 0 && c1.retried > c0.retried &&
+                        c1.retryFailed == c0.retryFailed && remembered >= 1 && m2 == 1 && r2 == 0 &&
+                        c2.skipped > c1.skipped && c2.retried == c1.retried;
+        std::printf(
+            "d3d12 multiview gate biased twin refused: biased_ps=%d; refused then: twin made=%llu refused=%llu "
+            "retried=%llu; next pipeline: made=%llu skipped=%llu (no biased attempt), remembered files=%zu -> %s\n",
+            biasedPs.biased, static_cast<unsigned long long>(m1), static_cast<unsigned long long>(r1),
+            static_cast<unsigned long long>(c1.retried - c0.retried), static_cast<unsigned long long>(m2),
+            static_cast<unsigned long long>(c2.skipped - c1.skipped), remembered, ok ? "PASS" : "CHECK");
+        std::printf("     log: %s\n     log: %s\n", retryLine.c_str(), skipLine.c_str());
+        const bool lost = m3 == 0 && r3 == 1 && c3.retried == c2.retried;
+        std::printf("d3d12 multiview gate biased twin refused control: no retry, twin made=%llu refused=%llu -> %s\n",
+                    static_cast<unsigned long long>(m3), static_cast<unsigned long long>(r3),
+                    lost ? "FAIL as it must (the twin lost)" : "CHECK (the control made a twin)");
+        check(ok && lost,
+              "twin bias: a refused biased pipeline gives the plain twin, remembered; without the retry none");
+    }
+
     // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
     // drawn from StartInstanceLocation 1, directly and by an ExecuteIndirect whose signature sets the game's root
     // constants before its draw, its arguments and count written by a compute pass on the GPU (2 commands at most, the

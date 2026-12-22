@@ -2749,6 +2749,80 @@ void note_bias(const TwinShaders& t, const void* game, const char* which) {
             game, which, t.biasWhy.c_str());
 }
 
+// A biased twin's pipeline D3D12 refused: made again from the unbiased rewrite (the same twin less the mip bias),
+// counted and logged, and remembered beside the twin cache (the biased key + ".refused.txt") so later launches go
+// straight to the unbiased one. (Before this the refusal lost the twin: its draws stayed eyes only.)
+std::atomic<uint64_t> biasRetried{0}, biasRetryFailed{0}, biasSkipped{0};
+std::atomic<bool> biasRefuseForTests{false}, biasRetryOn{true};
+bool write_file(const std::filesystem::path& f, const std::vector<uint8_t>& data);
+std::filesystem::path bias_refused_file(const Job& job, bool focusFlag) {
+    const std::wstring dir = cache_dir();
+    if (dir.empty()) return {};
+    const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
+    return std::filesystem::path(dir) /
+           (twin_cache_key(vs, ps, opts.space, opts.reg, kTwinRewriteVersion, job.perEye, job.masks, focusFlag, true) +
+            ".refused.txt");
+}
+// The bias still asked for this twin: false when D3D12 refused its biased pipeline before (the cache remembers).
+bool bias_still_asked(const Job& job, bool focusFlag, const char* which) {
+    const std::filesystem::path f = bias_refused_file(job, focusFlag);
+    std::error_code ec;
+    if (f.empty() || !std::filesystem::exists(f, ec)) return true;
+    biasSkipped.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> skipSaid{0};
+    if (skipSaid.fetch_add(1) < 8)
+        logf(
+            "d3d12 multiview: pipeline %p: its %s twin made without the mip bias: D3D12 refused its biased pipeline "
+            "before (%ls)",
+            static_cast<void*>(job.game), which, f.filename().c_str());
+    return false;
+}
+// D3D12's pipeline for the job's stream with `t`'s shaders; the stream back on the job's own copies after.
+HRESULT twin_pipeline(Job& job, const TwinShaders& t, ID3D12PipelineState** pso) {
+    *pso = nullptr;
+    if (t.biased && biasRefuseForTests.load(std::memory_order_relaxed)) return E_INVALIDARG;  // (the tests' refusal)
+    set_stream_shader(job.stream, job.stream.vsAt, t.vs);
+    set_stream_shader(job.stream, job.stream.psAt, t.ps.empty() ? job.ps : t.ps);
+    const D3D12_PIPELINE_STATE_STREAM_DESC desc{job.stream.bytes.size(), job.stream.bytes.data()};
+    HRESULT hr;
+    {
+        Own own;
+        hr = streamPsoOriginal(job.device.Get(), &desc, IID_PPV_ARGS(pso));
+    }
+    set_stream_shader(job.stream, job.stream.vsAt, job.vs);
+    set_stream_shader(job.stream, job.stream.psAt, job.ps);
+    return hr;
+}
+// `refused` (D3D12's answer to the biased twin) once more with the unbiased rewrite into `plain`; true with `pso`.
+bool twin_pipeline_unbiased(Job& job, bool focusFlag, HRESULT refused, const char* which, TwinShaders& plain,
+                            ID3D12PipelineState** pso) {
+    *pso = nullptr;
+    if (!biasRetryOn.load(std::memory_order_relaxed)) return false;
+    const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
+    plain = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, focusFlag, false);
+    HRESULT hr = E_FAIL;
+    if (plain.why.empty()) hr = twin_pipeline(job, plain, pso);
+    const bool made = SUCCEEDED(hr) && *pso;
+    (made ? biasRetried : biasRetryFailed).fetch_add(1, std::memory_order_relaxed);
+    if (made) {  // (remembered only when the unbiased one worked: the refusal was the bias's)
+        const std::filesystem::path f = bias_refused_file(job, focusFlag);
+        char t[48];
+        std::snprintf(t, sizeof(t), "D3D12 0x%08lx\n", static_cast<unsigned long>(refused));
+        if (!f.empty()) write_file(f, std::vector<uint8_t>(t, t + std::strlen(t)));
+        plain.biasWhy = "D3D12 refused the biased pipeline";
+        note_bias(plain, job.game, which);
+    }
+    static std::atomic<int> retrySaid{0};
+    if (retrySaid.fetch_add(1) < 16)
+        logf("d3d12 multiview: pipeline %p: its %s twin's biased pipeline refused by D3D12 (0x%08lx): %s",
+             static_cast<void*>(job.game), which, static_cast<unsigned long>(refused),
+             made ? "made again without the mip bias (remembered in the twin cache)"
+                  : (std::string("the unbiased one failed too (") +
+                     (plain.why.empty() ? "D3D12 refused it" : plain.why) + ")")
+                        .c_str());
+    return made;
+}
+
 // Focus culling's split: a stereo pipeline's focus-flag twin (its focus views where row 6.x is 1, the game's instances
 // and layout as they are), made from the job's stream before the doubled twin rewrites its shaders and step rates.
 std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
@@ -2756,20 +2830,17 @@ std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
 std::atomic<bool> flagsEyesGame{true};
 void make_flag_twin(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const bool bias = mipTwins.load(std::memory_order_relaxed) || mipFocusTwins.load(std::memory_order_relaxed);
-    const TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true, bias);
-    if (bias && f.why.empty()) note_bias(f, job.game, "focus-flag");
+    const bool bias = (mipTwins.load(std::memory_order_relaxed) || mipFocusTwins.load(std::memory_order_relaxed)) &&
+                      bias_still_asked(job, true, "focus-flag");
+    TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true, bias);
     ID3D12PipelineState* pso = nullptr;
     HRESULT hr = E_FAIL;
-    if (f.why.empty()) {
-        set_stream_shader(job.stream, job.stream.vsAt, f.vs);
-        set_stream_shader(job.stream, job.stream.psAt, f.ps.empty() ? job.ps : f.ps);
-        const D3D12_PIPELINE_STATE_STREAM_DESC desc{job.stream.bytes.size(), job.stream.bytes.data()};
-        Own own;
-        hr = streamPsoOriginal(job.device.Get(), &desc, IID_PPV_ARGS(&pso));
-        // (the stream back on the job's own copies of the game's shaders: f's go with this call)
-        set_stream_shader(job.stream, job.stream.vsAt, job.vs);
-        set_stream_shader(job.stream, job.stream.psAt, job.ps);
+    if (f.why.empty()) hr = twin_pipeline(job, f, &pso);  // (the stream back on the job's own copies after)
+    if (f.why.empty() && (FAILED(hr) || !pso) && f.biased) {
+        TwinShaders plain;
+        if (twin_pipeline_unbiased(job, true, hr, "focus-flag", plain, &pso)) f = std::move(plain);
+    } else if (bias && f.why.empty()) {
+        note_bias(f, job.game, "focus-flag");
     }
     if (!pso) {
         job.twin->flagRefused.store(true);
@@ -2808,10 +2879,11 @@ void make_twin_now(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased; biased for the focus views'
     // texture detail at their drawn size, 6.z, with focus quality's)
+    const char* which = job.perEye ? "per-eye" : "doubled";
     const bool bias =
-        job.perEye ? mipFocusTwins.load(std::memory_order_relaxed) : mipTwins.load(std::memory_order_relaxed);
-    const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
-    if (bias && s.why.empty()) note_bias(s, job.game, job.perEye ? "per-eye" : "doubled");
+        (job.perEye ? mipFocusTwins.load(std::memory_order_relaxed) : mipTwins.load(std::memory_order_relaxed)) &&
+        bias_still_asked(job, false, which);
+    TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
     if (!s.why.empty()) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
@@ -2859,14 +2931,16 @@ void make_twin_now(Job& job) {
         masks_register(job, *m);
         job.twin->masks = std::move(m);
     }
-    set_stream_shader(job.stream, job.stream.vsAt, s.vs);
-    set_stream_shader(job.stream, job.stream.psAt, s.ps.empty() ? job.ps : s.ps);  // (the game's desc memory is gone)
-    const D3D12_PIPELINE_STATE_STREAM_DESC desc{job.stream.bytes.size(), job.stream.bytes.data()};
     ID3D12PipelineState* pso = nullptr;
-    HRESULT hr;
-    {
-        Own own;
-        hr = streamPsoOriginal(job.device.Get(), &desc, IID_PPV_ARGS(&pso));
+    HRESULT hr = twin_pipeline(job, s, &pso);  // (the game's desc memory is gone: the job's own copies after)
+    if ((FAILED(hr) || !pso) && s.biased) {    // (the twin less its bias, rather than none)
+        TwinShaders plain;
+        if (twin_pipeline_unbiased(job, false, hr, which, plain, &pso)) {
+            s = std::move(plain);
+            hr = S_OK;
+        }
+    } else if (bias) {
+        note_bias(s, job.game, which);
     }
     if (FAILED(hr) || !pso) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
@@ -26562,7 +26636,14 @@ PeripheryMipCounts periphery_mip_counts() {
     c.samples = mipSamples.load();
     c.without = mipWithout.load();
     c.eyeDraws = mipEyeDraws.load();
+    c.retried = biasRetried.load();
+    c.retryFailed = biasRetryFailed.load();
+    c.skipped = biasSkipped.load();
     return c;
+}
+void twin_bias_refusal_for_tests(bool refuse, bool retry) {
+    biasRefuseForTests.store(refuse);
+    biasRetryOn.store(retry);
 }
 
 FocusCullCounts focus_cull_counts(bool readNow) {
