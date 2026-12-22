@@ -43,17 +43,16 @@ std::vector<mv::LiveRule> ace_rules(size_t first = 0, size_t count = ace::kLiveC
 // The rules before this change (the table's first 73): the controls' rule set.
 constexpr size_t kRulesBefore = 73;
 
-// The passes outside the eyes the 2026-12-22 run met with no rule (the core's post lines), and the two left held:
-// an eye-shaped output whose input isn't known (447ee44c: 1298x1042, half an eye) and a scattering grid sized from the
-// launch eye (832bf3b4: 163x131, an eye / 16).
+// The passes outside the eyes the 2026-12-22 run met with no rule (the core's post lines), the sky scattering chain
+// (832bf3b4's 163x131 grid of view rays, 447ee44c's upscaling to half an eye: chain_checks) among them.
 constexpr uint64_t kWholeCs[] = {
     0x0064638ff1a7e55dull, 0x9970eac4b5c80525ull, 0x2071ac624c7e45a4ull, 0xea419e5bad40ebe0ull, 0x979c597741e22a43ull,
     0xe5d897e985f0fa91ull, 0x6cccb69c7e45f958ull, 0x4205f91e7e293a7full, 0x6b6a63a9c24a510eull, 0x6774e6afa855bbb1ull,
     0x3bf9677ef2c34d28ull, 0xd8c84b69fe3e5709ull, 0x59597ad29b109750ull, 0x4bc1c220932a4d5bull, 0x878a4564b6140681ull,
     0x1369866de5d2cc19ull, 0x035f22e02f8bba54ull, 0xd321bac3020a8c05ull, 0xcdc13d05810c9f44ull, 0x8d95067ebe19a168ull,
     0x0157e3127880ffc9ull, 0x2411962e4e2588fbull, 0x5698b674822de8bdull, 0x97f60be571414a67ull, 0xb50d971b7173188bull,
-    0xd171047ced7f4ad8ull};
-constexpr uint64_t kLeftHeld[] = {0x447ee44c3309710aull, 0x832bf3b4f9e79a54ull};
+    0xd171047ced7f4ad8ull, 0x832bf3b4f9e79a54ull, 0x447ee44c3309710aull};
+constexpr uint64_t kChain[] = {0x832bf3b4f9e79a54ull, 0x447ee44c3309710aull};
 constexpr uint64_t kKeepPs[] = {
     0xd9f63f9710bd01f4ull, 0x075aac9fb66cc61eull, 0x26b426fb597f330aull, 0x0c077c58c218c591ull, 0x3ce955ee611a18a9ull,
     0xea96138d4f5cc133ull, 0x3a4402865fd0e7eaull, 0x70d989021695dcceull, 0x62af5630733eb56full, 0xbece6ca5657e6fb6ull,
@@ -98,13 +97,13 @@ void retry_checks() {
 }
 
 // Every rule passes the core's check; each pass outside the eyes plans whole with nothing patched; each pixel shader
-// with a KEEP is known with nothing patched; the two left held have no rule. Control: the rules before this change
+// with a KEEP is known with nothing patched. Control: the rules before this change
 // leave them all unknown (held: the run's hold).
 void plan_checks() {
     const std::vector<mv::LiveRule> rules = ace_rules();
     int bad = 0;
     for (const mv::LiveRule& r : rules) bad += mv::live_rule_bad(r) ? 1 : 0;
-    int whole = 0, keep = 0, held = 0;
+    int whole = 0, keep = 0;
     for (const uint64_t h : kWholeCs) {
         const mv::LivePlan p = plan_of(rules, h, mv::kLiveStageCs);
         whole += p.known && p.wholeGroups && p.params.empty() && p.edits.empty() && !p.hold ? 1 : 0;
@@ -113,13 +112,11 @@ void plan_checks() {
         const mv::LivePlan p = plan_of(rules, h, mv::kLiveStagePs, 2);
         keep += p.known && !p.wholeGroups && p.params.empty() && !p.hold ? 1 : 0;
     }
-    for (const uint64_t h : kLeftHeld) held += plan_of(rules, h, mv::kLiveStageCs).known ? 0 : 1;
-    const bool ok = bad == 0 && whole == static_cast<int>(std::size(kWholeCs)) &&
-                    keep == static_cast<int>(std::size(kKeepPs)) && held == 2;
-    std::printf(
-        "ace gate live-rules plans: %zu rules refused=%d; whole cs=%d/%zu; keep ps=%d/%zu; left held=%d/2 -> %s\n",
-        rules.size(), bad, whole, std::size(kWholeCs), keep, std::size(kKeepPs), held, ok ? "PASS" : "CHECK");
-    check(ok, "live rules: every pass outside the eyes whole, every pixel shader KEEP, the unproven two held");
+    const bool ok =
+        bad == 0 && whole == static_cast<int>(std::size(kWholeCs)) && keep == static_cast<int>(std::size(kKeepPs));
+    std::printf("ace gate live-rules plans: %zu rules refused=%d; whole cs=%d/%zu; keep ps=%d/%zu -> %s\n",
+                rules.size(), bad, whole, std::size(kWholeCs), keep, std::size(kKeepPs), ok ? "PASS" : "CHECK");
+    check(ok, "live rules: every pass outside the eyes whole, every pixel shader KEEP");
     const std::vector<mv::LiveRule> before = ace_rules(0, kRulesBefore);
     int unknown = 0;
     for (const uint64_t h : kWholeCs) unknown += plan_of(before, h, mv::kLiveStageCs).known ? 0 : 1;
@@ -278,7 +275,7 @@ void capture_checks() {
     const int rooms = unruled(rules, missing);
     int post = 0;
     for (const uint64_t h : kWholeCs) post += plan_of(rules, h, mv::kLiveStageCs).known ? 0 : 1;
-    for (const uint64_t h : kLeftHeld) post += shaders.count(h) ? 0 : 1;
+    for (const uint64_t h : kChain) post += shaders.count(h) ? 0 : 1;
     const bool ok = !shaders.empty() && notCaptured == 0 && missing == 0 && rooms == 0 && post == 0;
     std::printf(
         "ace gate live-rules capture: %zu shaders hashed, rules naming no captured shader=%d, room writers without a "
@@ -296,12 +293,123 @@ void capture_checks() {
     check(ctl == 1, "live rules: the control: a room writer without a rule is caught");
 }
 
+// The sky scattering chain as ACE runs it: atmosphericScattering (832bf3b4) fills a 163x131 grid by view ray (a share
+// of the frustum: here a smooth function of its uv), its upscaling (447ee44c) blurs it by uv over its own texture to
+// 1298x131 then 1298x1042 (out = 1/4 S(uv - d) + 1/2 S(uv) + 1/4 S(uv + d), uv = (id + 0.5) / outputTextureSize, d =
+// direction x texelSize), and a scene pixel shader reads it at view uv = (SV_Position - 98.xy) / 98.zw, row 98 patched
+// by ACE's rules. At 58% and 25% of a 2595x2084 eye, each region pixel of both eyes must read what a game of the
+// region's size reads at that pixel (uv = (x + 0.5) / w): the chain whole (its rule), the reader's uv by the region.
+// Controls: the old rule (row 98.zw as 1 / size: x 1/f) and the chain cut to the region's share (its groups by the
+// share, the rest of the texture not written) both miss.
+struct Tex {
+    uint32_t w = 0, h = 0;
+    std::vector<float> v;
+    float at(int x, int y) const {
+        x = std::clamp(x, 0, static_cast<int>(w) - 1), y = std::clamp(y, 0, static_cast<int>(h) - 1);
+        return v[static_cast<size_t>(y) * w + x];
+    }
+    float sample(float u, float t) const {  // (a bilinear tap, clamped, as the sampler)
+        const float sx = u * w - 0.5f, sy = t * h - 0.5f;
+        const int x0 = static_cast<int>(std::floor(sx)), y0 = static_cast<int>(std::floor(sy));
+        const float ax = sx - x0, ay = sy - y0;
+        return (at(x0, y0) * (1 - ax) + at(x0 + 1, y0) * ax) * (1 - ay) +
+               (at(x0, y0 + 1) * (1 - ax) + at(x0 + 1, y0 + 1) * ax) * ay;
+    }
+};
+// One upscaling pass into `out`, groups of 16x16, `gx` x `gy` of them run (the rest left 0: not written).
+void upscale(const Tex& in, Tex& out, float dirX, float dirY, uint32_t gx, uint32_t gy) {
+    out.v.assign(static_cast<size_t>(out.w) * out.h, 0.0f);
+    const float dx = dirX / in.w, dy = dirY / in.h;
+    for (uint32_t y = 0; y < out.h && y < gy * 16; ++y)
+        for (uint32_t x = 0; x < out.w && x < gx * 16; ++x) {
+            const float u = (x + 0.5f) / out.w, t = (y + 0.5f) / out.h;
+            out.v[static_cast<size_t>(y) * out.w + x] =
+                0.25f * in.sample(u - dx, t - dy) + 0.5f * in.sample(u, t) + 0.25f * in.sample(u + dx, t + dy);
+        }
+}
+struct ChainRun {
+    int wrong = 0, checked = 0;
+    double worst = 0;
+};
+ChainRun chain_run(const std::vector<mv::LiveRule>& rules, double share, bool cutChain) {
+    constexpr uint32_t kW = 2595, kH = 2084;
+    const mv::LiveEyes le = mv::live_eye_size(kW, kH, share, share);
+    const uint32_t w = le.on() ? le.w : kW, h = le.on() ? le.h : kH;
+    Tex grid{163, 131, {}};
+    for (uint32_t y = 0; y < grid.h; ++y)
+        for (uint32_t x = 0; x < grid.w; ++x) {
+            const float u = (x + 0.5f) / grid.w, t = (y + 0.5f) / grid.h;  // (the ray's share of the frustum)
+            grid.v.push_back(std::sin(3.1f * u) + std::cos(2.3f * t) + 0.7f * u * t);
+        }
+    // The chain's groups: as given under its whole rule; the control cuts them by the share (by pixel, as a plan
+    // without WHOLE_GROUPS would).
+    auto groups = [&](uint32_t n, uint32_t launch, uint32_t live, bool x) {
+        return cutChain ? mv::live_groups(n, 16, launch, live, x) : n;
+    };
+    Tex mid{1298, 131, {}}, up{1298, 1042, {}}, ref{1298, 1042, {}}, refMid{1298, 131, {}};
+    upscale(grid, mid, 1, 0, groups(82, kW, w, true), groups(9, kH, h, false));
+    upscale(mid, up, 0, 1, groups(82, kW, w, true), groups(66, kH, h, false));
+    upscale(grid, refMid, 1, 0, 82, 9);  // (the chain as a game whose eye is the region's size runs it: whole)
+    upscale(refMid, ref, 0, 1, 82, 66);
+    ChainRun out;
+    const mv::LiveFactors f = mv::live_factors(kW, kH, w, h);
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+        // Row 98 as the game writes it for this eye (screenOffset e x W, 0; the view's size), then ACE's rules.
+        std::vector<uint32_t> words(128 * 4, 0u);
+        const float launch[4] = {static_cast<float>(eye * kW), 0.0f, static_cast<float>(kW), static_cast<float>(kH)};
+        std::memcpy(&words[98 * 4], launch, sizeof(launch));
+        for (const mv::LiveRule& r : rules)
+            if (!r.shader && r.stage == mv::kLiveStagePs && r.row == 98) {
+                const mv::LiveOp op{r.row, r.components, r.op, r.type, r.srcRow, r.srcComp, r.coef};
+                mv::live_apply({op}, words.data(), 128 * 4, f);
+            }
+        float row[4];
+        std::memcpy(row, &words[98 * 4], sizeof(row));
+        for (uint32_t y = 0; y < h; y += 7)
+            for (uint32_t x = 0; x < w; x += 7) {
+                const float px = eye * w + x + 0.5f, py = y + 0.5f;  // (SV_Position in the eye's region)
+                const float got = up.sample((px - row[0]) / row[2], (py - row[1]) / row[3]);
+                const float want = ref.sample((x + 0.5f) / w, (y + 0.5f) / h);
+                const double d = std::fabs(static_cast<double>(got) - want);
+                out.worst = std::max(out.worst, d);
+                out.wrong += d > 1e-3 ? 1 : 0;
+                ++out.checked;
+            }
+    }
+    return out;
+}
+void chain_checks() {
+    const std::vector<mv::LiveRule> rules = ace_rules();
+    bool ok = true;
+    for (const double share : {0.58, 0.25}) {
+        const ChainRun r = chain_run(rules, share, false);
+        const bool pass = r.wrong == 0 && r.checked > 0;
+        ok = ok && pass;
+        std::printf(
+            "ace gate live-rules scattering chain %.0f%%: whole chain, reader by row 98: pixels=%d wrong=%d worst=%.2g "
+            "-> %s\n",
+            share * 100, r.checked, r.wrong, r.worst, pass ? "PASS" : "CHECK");
+    }
+    check(ok, "live rules: the scattering chain whole and its reader by the region's view uv match the region's game");
+    std::vector<mv::LiveRule> inv = rules;  // (the rule before: 98.zw as 1 / size)
+    for (mv::LiveRule& r : inv)
+        if (!r.shader && r.row == 98 && (r.components == 4 || r.components == 8))
+            r.op = r.components == 4 ? mv::kLiveInvX : mv::kLiveInvY;
+    const ChainRun ctlInv = chain_run(inv, 0.58, false);
+    const ChainRun ctlCut = chain_run(rules, 0.58, true);
+    std::printf(
+        "ace gate live-rules scattering chain control: row 98.zw as 1 / size wrong=%d; the chain cut to the region's "
+        "share wrong=%d -> %s\n",
+        ctlInv.wrong, ctlCut.wrong, ctlInv.wrong > 0 && ctlCut.wrong > 0 ? "FAIL as it must" : "CHECK");
+    check(ctlInv.wrong > 0 && ctlCut.wrong > 0, "live rules: the controls: the old row 98 rule and a cut chain miss");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     retry_checks();
     plan_checks();
     mip_checks();
+    chain_checks();
     capture_checks();
     return test_result();
 }

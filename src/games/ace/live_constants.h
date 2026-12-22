@@ -34,13 +34,14 @@ inline constexpr uint32_t kCoefFm1 = 0, kCoef1mF = 1, kCoef1mInv = 2, kCoefInvM1
 inline constexpr uint32_t kRuleF = 0, kRuleI = 1, kRuleU = 2, kRulePx = 3;
 
 inline constexpr LiveConstRule kLiveConstRules[] = {
-    // Scene pixel shaders: renderPassData screenOffset 98.xy, screenSizeDiv 98.zw (1 / size), eyeHalfWidthPixels 127.z.
+    // Scene pixel shaders: renderPassData screenOffset 98.xy, screenSizeDiv 98.zw (the view's size in pixels, despite
+    // its name: every shader divides by it, view uv = (SV_Position - 98.xy) / 98.zw), eyeHalfWidthPixels 127.z.
     // jitter 99.xy (eye NDC) and globalMaterialMipBias 105.x kept: the eyes' upscaler at the live size takes the
     // jitter as it is in NDC (step 4).
     {kRulePs, 0, 1, 128, 98, 1, kRuleX, kRuleF, "scene: screenOffset.x"},
     {kRulePs, 0, 1, 128, 98, 2, kRuleY, kRuleF, "scene: screenOffset.y"},
-    {kRulePs, 0, 1, 128, 98, 4, kRuleInvX, kRuleF, "scene: screenSizeDiv.x"},
-    {kRulePs, 0, 1, 128, 98, 8, kRuleInvY, kRuleF, "scene: screenSizeDiv.y"},
+    {kRulePs, 0, 1, 128, 98, 4, kRuleX, kRuleF, "scene: screenSizeDiv.x (the view's width)"},
+    {kRulePs, 0, 1, 128, 98, 8, kRuleY, kRuleF, "scene: screenSizeDiv.y (the view's height)"},
     {kRulePs, 0, 1, 128, 127, 4, kRuleX, kRuleF, "scene: eyeHalfWidthPixels"},
     // tileFrustums: cBuffer rcpResolution 4.xy (root constants 16-17 or a CBV: the root signature says).
     {kRuleCs, 0x9727e7181ec4691cull, 0, 5, 4, 1, kRuleInvX, kRuleF, "tileFrustums: rcpResolution.x"},
@@ -181,6 +182,13 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     {kRuleCs, 0x97f60be571414a67ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "irradiance volume (world)"},
     {kRuleCs, 0xb50d971b7173188bull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "mirror: FSR1 EASU (1536x384)"},
     {kRuleCs, 0xd171047ced7f4ad8ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "mirror: FSR1 RCAS (1536x384)"},
+    // The sky scattering chain, kept whole at the launch size: atmosphericScattering's grid (163x131 at a 2595x2084
+    // eye) holds view rays (eyeDirection + x dx + y dy), a share of the frustum and no pixel; its upscaling to half the
+    // eye (1298x131, 1298x1042) blurs by uv over its own texture. Their readers take a share of the view too: the
+    // scene by view uv (row 98, the region's at the live size), the sky by NDC. A chain cut to the region instead
+    // would shrink the sky's scattering into the region's corner.
+    {kRuleCs, 0x832bf3b4f9e79a54ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "atmospheric scattering (view rays)"},
+    {kRuleCs, 0x447ee44c3309710aull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "scattering upscaling (by uv)"},
     // Pixel shaders that may draw into rooms without renderPassData: no eye size in their constants, no SV_Position
     // or screen position read (a mesh's own values: flags, colours, alpha tests), or integer loads at SV_Position
     // (the region's pixel reads its own pixel of a room laid out the same way).

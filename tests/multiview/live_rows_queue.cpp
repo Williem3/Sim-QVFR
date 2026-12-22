@@ -523,6 +523,33 @@ void live_queue_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     check(named && !live && heldWrong == 0,
           "live eyes: an indirect dispatch of a pass with rules holds the launch size");
     errors("live compute queue indirect");
+    // The same ExecuteIndirect under WHOLE_GROUPS (its groups as given anyway: the GPU's count is what the rule wants)
+    // with its constants still patched: no hold, the region stays. The rung above is its control (rules that cut).
+    {
+        std::vector<mv::LiveRule> whole = rules;
+        mv::LiveRule w = rules[0];
+        w.op = mv::kLiveWholeGroups;
+        w.row = 0, w.components = 0;
+        whole.push_back(w);
+        mv::set_live_constants(whole);
+        const int held0 = log_print("an indirect dispatch's group count is the GPU's", 1 << 30);
+        mv::set_eye_region(0.6, 0.6);  // (a new share: the hold above, not a still one, tried again)
+        for (int i = 0; i < 4; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            pass(i == 0 ? false : true);
+        }
+        mv::frame_from(g, 3.0, 0);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        const bool liveNow = st.hold == 0 && st.liveW && st.liveW < st.launchW;
+        const int held1 = log_print("an indirect dispatch's group count is the GPU's", 1 << 30);
+        const int errs = errors("live compute queue indirect whole");
+        const bool ok = liveNow && held1 == held0 && errs == 0;
+        std::printf(
+            "d3d12 multiview gate live-queue indirect whole: WHOLE_GROUPS, 3 indirect dispatches: live=%d, new "
+            "holds=%d, debug errors=%d -> %s\n",
+            liveNow ? 1 : 0, held1 - held0, errs, ok ? "PASS" : "CHECK");
+        check(ok, "live eyes: an indirect dispatch of a WHOLE_GROUPS pass keeps the region");
+    }
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);
     mv::frame_from(g, 3.0, 0);
