@@ -47,6 +47,21 @@ constexpr uint32_t kNativeW = 160, kNativeH = 144;  // runtime's recommended eye
 constexpr int64_t kFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 constexpr XrFovf kFullFov{-0.80f, 0.70f, 0.75f, -0.85f};  // left, right, up, down
 
+XrBool32 mutableFov = XR_FALSE;
+XrResult XRAPI_CALL fakeProperties(XrInstance, XrSystemId, XrViewConfigurationType type,
+                                   XrViewConfigurationProperties* properties) {
+    if (type != XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO || properties->type != XR_TYPE_VIEW_CONFIGURATION_PROPERTIES)
+        return XR_ERROR_VALIDATION_FAILURE;
+    properties->fovMutable = mutableFov;
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fakeProc(XrInstance, const char* name, PFN_xrVoidFunction* function) {
+    if (std::strcmp(name, "xrGetViewConfigurationProperties") != 0)
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    *function = reinterpret_cast<PFN_xrVoidFunction>(fakeProperties);
+    return XR_SUCCESS;
+}
+
 struct Gpu {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -78,6 +93,7 @@ struct FakeChain {
 };
 
 struct FakeRuntime {
+    XrFovf located[2] = {kFullFov, kFullFov};
     int waits = 0, begins = 0, ends = 0, violations = 0;
     bool waited = false, begun = false;
     XrTime time = 1000;
@@ -276,7 +292,7 @@ XrResult XRAPI_CALL fakeLocate(XrSession, const XrViewLocateInfo*, XrViewState*,
     *count = 2;
     for (uint32_t i = 0; i < capacity && i < 2; ++i) {
         views[i].pose = {{0, 0, 0, 1}, {i ? 0.032f : -0.032f, 1.2f, 0}};
-        views[i].fov = kFullFov;
+        views[i].fov = rt.located[i];
     }
     return XR_SUCCESS;
 }
@@ -886,6 +902,78 @@ int SIM_QVFR_TEST_MAIN() {
               "helmet: the scene is submitted cropped, not over the whole eye");
         helmetSettings = HelmetSettings{};
         experiment.set_crop(FovCrop{});
+        // Verify the stereo FOV policy through the shared projection and submission path.
+        {
+            const auto saved = next.GetInstanceProcAddr;
+            next.GetInstanceProcAddr = nullptr;
+            check(!fixed_stereo_fov(nullptr, 1, "Unknown"), "an unknown runtime without an FOV query keeps its default path");
+            next.GetInstanceProcAddr = fakeProc;
+            mutableFov = XR_TRUE;
+            check(!fixed_stereo_fov(nullptr, 1, "SteamVR/OpenXR") && fixed_stereo_fov(nullptr, 1, "Oculus"),
+                  "the runtime override applies to Oculus even when it reports a mutable FOV");
+            mutableFov = XR_FALSE;
+            experiment.fixedStereoFov = fixed_stereo_fov(nullptr, 1, "Test runtime");
+            next.GetInstanceProcAddr = saved;
+            check(experiment.fixedStereoFov, "a fixed stereo FOV requires padding for cropped views");
+            const FovCrop launch = fov_crop(20, 20, 0, 0);
+            experiment.set_crop(launch);
+            // Record the cropped projection the renderer used for this frame.
+            Views4Frame cropped{};
+            for (int e = 0; e < 2; ++e) {
+                fov_tangents(crop_fov(kFullFov, launch, e), cropped.outerTan[e]);
+                const float focus[4] = {static_cast<float>(-hw), static_cast<float>(hw),
+                                        static_cast<float>(hh), static_cast<float>(-hh)};
+                std::memcpy(cropped.focusTan[e], focus, sizeof(focus));
+                cropped.turn[e] = {0, 0, 0, 1};
+            }
+            views4_push_frame(cropped);
+            const bool ok = XR_SUCCEEDED(game_views4_frame(helmeted, v4EyeW, v4EyeH));
+            bool full = ok && rt.submittedChain == quad.outChain && !rt.violations &&
+                        std::abs(quad.outDensity.scale - 1.05) < 1e-9;
+            for (int e = 0; e < 2; ++e) {
+                const auto& submitted = rt.submittedViews[e];
+                full &= std::memcmp(&submitted.fov, &kFullFov, sizeof(kFullFov)) == 0 &&
+                        submitted.subImage.imageRect.extent.height ==
+                            output_density_pixels(kNativeH, 1.05, 1, quad.outDensity.eyeH) &&
+                        quad.v4Fov[e].angleUp < kFullFov.angleUp && quad.v4Fov[e].angleDown > kFullFov.angleDown;
+            }
+            check(full, "the renderer sees the vertical crop and the runtime receives the original FOV and full height");
+            const FovCrop off{};
+            check(crop_waits(off, launch) && !crop_masks(shown_crop(off, launch), launch) &&
+                      held_crop(off, launch, true).kept_height() == launch.kept_height(),
+                  "disabling a held crop preserves the launch projection until restart");
+            // Asymmetric projections expose swapped eyes or an outer crop applied on the same side of both eyes.
+            rt.located[0] = {-0.9425f, 0.6981f, 0.7679f, -0.9599f};
+            rt.located[1] = {-0.6981f, 0.9425f, 0.7679f, -0.9599f};
+            const FovCrop topAndOuter = fov_crop(20, 0, 20, 0);
+            experiment.set_crop(topAndOuter);
+            // Capture this frame's extent before composition updates the density for the next frame.
+            const int fullWidth = output_density_pixels(kNativeW, quad.outDensity.scale, 1, quad.outDensity.eyeW);
+            const int fullHeight = output_density_pixels(kNativeH, quad.outDensity.scale, 1, quad.outDensity.eyeH);
+            for (int e = 0; e < 2; ++e)
+                fov_tangents(crop_fov(rt.located[e], topAndOuter, e), cropped.outerTan[e]);
+            views4_push_frame(cropped);
+            bool mirrored = XR_SUCCEEDED(game_views4_frame(helmeted, v4EyeW, v4EyeH)) &&
+                            rt.submittedChain == quad.outChain && !rt.violations;
+            for (int e = 0; e < 2; ++e) {
+                const auto& submitted = rt.submittedViews[e];
+                const XrFovf& seen = quad.v4Fov[e];
+                mirrored &= std::memcmp(&submitted.fov, &rt.located[e], sizeof(XrFovf)) == 0 &&
+                            submitted.subImage.imageRect.extent.width == fullWidth &&
+                            submitted.subImage.imageRect.extent.height == fullHeight &&
+                            std::abs(seen.angleUp - 0.4531f) < 0.0002f &&
+                            std::abs(seen.angleDown + 0.9599f) < 0.0002f &&
+                            std::abs((e ? seen.angleRight : -seen.angleLeft) - 0.7509f) < 0.0002f &&
+                            std::abs((e ? -seen.angleLeft : seen.angleRight) - 0.6981f) < 0.0002f;
+                rt.located[e] = kFullFov;
+            }
+            check(mirrored, "the outer crop mirrors across eyes and each eye retains its original projection");
+            experiment.set_crop({});
+            game_views4_frame(helmeted, v4EyeW, v4EyeH);
+            check(!pad_stereo_crop(), "uncropped stereo views skip padding");
+            experiment.fixedStereoFov = false;
+        }
+
         DeleteFileW(brow.c_str());
     }
     // The pacing line: frames sorted by the display periods they took (a 22.5 ms frame is two of 11.1 ms).

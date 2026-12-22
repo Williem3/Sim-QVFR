@@ -32,6 +32,7 @@
 #include "dev_build.h"
 #include "engine/periphery_mip.h"
 #include "engine/upscale_service.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
@@ -47,7 +48,7 @@ bool liveMaskHandedAny = false;
 // A game that takes its field of view once per start (GameFeatures fovCrop with peripheryNextStart: Assetto Corsa,
 // whose projection is taken when the race starts, a new acs.exe per race): the FOV crop it launched with stays until
 // its next start (fov_crop.h held_crop). A live change would move the FOV the layer locates and composes while the game
-// kept drawing the launch's frustum.
+// kept drawing the launch's frustum. A mod's game too, by its qvfr_periphery_next_start (config.cpp game_features).
 // [mod_ac] ac_crop_live_probe=1 (development builds, config.cpp): not held, live as for any other game (a probe of whether
 // the game follows a crop changed while it runs: the mod's crop check says).
 bool crop_held() {
@@ -64,7 +65,8 @@ const char* sides_text(const FovCrop& c, char (&out)[96]) {
 // The crop asked while it is held (crop_held): shown at once as a mask wherever it is tighter than the launch's (each
 // side the larger: fov_crop.h shown_crop; views4_d3d11.cpp submits that part of the composed eyes, views.cpp keeps the
 // focus boxes inside it); a side asked looser than the launch's waits for the game's next start, and so does the
-// tighter crop's pixel saving (the game renders the launch's view until then). One line per change.
+// tighter crop's pixel saving (the game renders the launch's view until then). With pad_stereo_crop the part is
+// clipped while composing instead. One line per change.
 void crop_shown_apply(const FovCrop& asked) {
     static FovCrop said;
     static bool saidOnce = false;
@@ -158,6 +160,7 @@ void live_resolution(const LiveSettings& l) {
 // (IniSnapshot::framegenOnly).
 void live_apply_framegen(const LiveSettings& l) {
     framegen_note_ini_applied();
+    framegen_paced::live(l);  // (nothing where engine core runs)
     if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
         framegen_live_on(l.fgOn);
         framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);

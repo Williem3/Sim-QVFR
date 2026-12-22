@@ -120,6 +120,8 @@ struct Experiment {
     // that chain from its first (ACE's API path).
     int wmrFixedOutputSetting = kFixedOutputAuto;
     bool fixedOutput = false;
+    // Stereo submissions must retain the runtime's original per-eye FOV.
+    bool fixedStereoFov = false;
     // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
@@ -594,6 +596,7 @@ struct Quad {
     uint64_t composed = 0, fallbacks = 0;
     // views4 composition: done at ACE's image release, submitted at xrEndFrame.
     XrFovf v4Fov[2] = {};
+    XrFovf v4RuntimeFov[2] = {};  // Original stereo angles before cropping.
     FovCrop v4Crop;  // the FOV crop ACE last located with (views4_output_extent, the helmet's uncropped eye)
     std::wstring helmetPiecesTried[3];  // the pieces' images last loaded (or tried) into the compositor, HelmetPiece order
     std::filesystem::file_time_type helmetPiecesWritten[3] = {};  // their files' write times then (min: missing)
@@ -753,6 +756,7 @@ struct V4D3D11 {
     // texel into a chain of the game's format over the runtime's whole eye, black around it (eye e from x = e x padW),
     // since the runtime may draw views 0-1 over its eye whatever FOV they carry (issue 29). Made at the first such race
     // frame, again larger when a frame needs more (the old one destroyed a few frames later).
+    // A fixed stereo FOV (pad_stereo_crop): the same for a frame without a focus atlas.
     XrSwapchain padChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> padImages;
     std::vector<ID3D11RenderTargetView*> padTargets;  // per image, made at its first use; owned
@@ -784,6 +788,7 @@ struct V4D3D11 {
     double regionShareSum = 0, regionShareMin = 1;
     bool regionLogged = false;  // the first region frame's geometry logged
     bool helmetComposedLogged = false;
+    bool padComposedLogged = false;  // focus_layer composed for pad_stereo_crop: said once
     uint64_t composed = 0, fallbacks = 0;
     const char* lastFallback = nullptr;
     // copy_at_release: copies taken, reads that had no fresh copy (the image read after its release, as before),

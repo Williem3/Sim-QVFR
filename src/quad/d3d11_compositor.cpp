@@ -188,7 +188,8 @@ bool D3D11Compositor::record_light(ID3D11ShaderResourceView* views, const float 
     return true;
 }
 
-bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2]) {
+bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2],
+                              const D3D11_RECT* clips) {
     if (!ready_ || !views || !output)
         return false;
     D3D11_TEXTURE2D_DESC outDesc;
@@ -211,6 +212,13 @@ bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, c
     bind_sources(srv);  // t0 outer, t1 focus: both views are in the one image
     const float eyeWidth = static_cast<float>(outDesc.Width) / (slices ? 1.0f : 2.0f);
     const unsigned pieceMask = helmet_piece_mask();
+    if (clips) {
+        const float black[4] = {0, 0, 0, 1};
+        c->ClearRenderTargetView(rtvs[0], black);
+        if (slices)
+            c->ClearRenderTargetView(rtvs[1], black);
+        c->RSSetState(scissored_.Get());
+    }
     for (int eye = 0; eye < 2; ++eye) {
         if (slices)
             c->OMSetRenderTargets(1, &rtvs[eye], nullptr);
@@ -221,9 +229,16 @@ bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, c
         if (!set_constants(eye, constants))
             return discard();
         // The FOV crop draws the eye into the top left of its half (slice), at the same density (as the D3D12 compositor).
+        // With `clips` the viewport is the whole eye and the scissor cuts it to the crop.
         const float w = eyeWidth * (e.outputSize[0] > 0 ? e.outputSize[0] : 1.0f),
                     h = static_cast<float>(outDesc.Height) * (e.outputSize[1] > 0 ? e.outputSize[1] : 1.0f);
         const D3D11_VIEWPORT viewport{slices ? 0.0f : eye * eyeWidth, 0, w, h, 0, 1};
+        if (clips) {
+            D3D11_RECT clip = clips[eye];
+            clip.left += static_cast<LONG>(viewport.TopLeftX);
+            clip.right += static_cast<LONG>(viewport.TopLeftX);
+            c->RSSetScissorRects(1, &clip);
+        }
         c->RSSetViewports(1, &viewport);
         c->Draw(3, 0);
     }
