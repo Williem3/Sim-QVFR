@@ -821,6 +821,12 @@ typedef struct SqvfrD3D12MultiView {
      * given before; count 0 clears them). Returns the rules taken (a bad one is refused and logged). A core before it:
      * no entry; hold the launch size (set_eye_region's hold 1). */
     int32_t (*set_live_constants)(const SqvfrLiveConstantRule* rules, uint32_t count);
+    /* Appended to ABI 1 (2026-12-22), with liveEyes: the region the game's work recorded on `list` (an
+     * ID3D12GraphicsCommandList*) is drawn with, for the mod's upscaler call on that list (call it while recording,
+     * on that thread): out[0..1] the launch eye size, out[2..3] the live size (0, 0: the launch size). The list keeps
+     * one region (latched at its first live use: the frame its draws take), so inputs drawn on it and the call agree.
+     * 1 answered, 0 not known (no geometry yet, live eyes off). A core before it: no entry; hold the launch size. */
+    int32_t (*list_eye_region)(void* list, uint32_t* out);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -905,7 +911,11 @@ enum {
     SQVFR_MV12_FOCUS_TEXTURES_FAILED = 57,
     /* Appended to ABI 1 (2026-12-22): focus views upscaled by the core's focus AA from a smaller drawn size
      * (SqvfrD3D12MultiViewFrame::renderScale below 1). 0 from a core before it. */
-    SQVFR_MV12_FOCUS_UPSCALED = 58
+    SQVFR_MV12_FOCUS_UPSCALED = 58,
+    /* Appended to ABI 1 (2026-12-22): the game's own MSAA resolve dispatches seen (stage SQVFR_MV12_STAGE_POST finds
+     * them: a dispatch that reads a multisampled room texture and writes another texture). Rising: the game's MSAA
+     * runs now. 0 from a core before it. */
+    SQVFR_MV12_GAME_MSAA_RESOLVES = 59
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
@@ -974,6 +984,11 @@ typedef struct SqvfrFocusDlssState {
 #define SQVFR_LIVE_HOLD_MSAA 2     /* the game's MSAA (its resolves and history at the launch size) */
 #define SQVFR_LIVE_HOLD_FSR 3      /* the game's FSR (its render size isn't resized) */
 #define SQVFR_LIVE_HOLD_FRAMEGEN 4 /* frame generation (its inputs at the launch size) */
+/* Appended to ABI 1 (2026-12-22): the game's DLSS in a mode below DLAA (its render size isn't resized), and no DLSS
+ * evaluation of the game's seen (its upscaler unknown: the launch size until it evaluates). A core before them names
+ * them as the mod holding it. */
+#define SQVFR_LIVE_HOLD_DLSS_MODE 5
+#define SQVFR_LIVE_HOLD_NO_DLSS 6
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye
  * its half), the mod draws both focus views into an image of its own, and the core composes the two. The core takes

@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -136,6 +138,8 @@ struct LiveShader {
     uint32_t stage = 0;  // kLiveStage*
     std::vector<uint32_t> cbvs;
     bool cbvsKnown = false;
+    // (kept when a rule names a cbuffer it binds) its bytecode: the size its reflection declares, read when needed
+    std::shared_ptr<const std::vector<uint8_t>> code;
 };
 
 // One patched operation, packed for the GPU in two words: row (bits 0-11), components (12-15), operation (16-23), type
@@ -382,4 +386,49 @@ inline uint32_t live_groups(uint32_t groups, uint32_t threads, uint32_t launchEy
     return static_cast<uint32_t>(std::clamp(cut, 1.0, static_cast<double>(groups)));
 }
 
+}  // namespace simqvfr::mv12
+
+namespace simqvfr::mv12 {
+// The rows the cbuffer at register(b<reg>, space<space>) declares, from a shader's disassembly (its reflection: the
+// "Resource Bindings" row that binds it, then that cbuffer's "Size: N" in "Buffer Definitions"), rounded up to whole
+// rows. 0: not found. The game's shader reads that much at the address it binds, so the game allocated at least that
+// much there: the bound of our patch's read where the buffer's own allocation wasn't seen.
+inline uint32_t cbuffer_declared_rows(const std::string& ir, uint32_t space, uint32_t reg) {
+    const size_t table = ir.find("; Resource Bindings:");
+    if (table == std::string::npos) return 0;
+    std::string name;
+    for (size_t line = ir.find('\n', table); line != std::string::npos && line + 1 < ir.size() && name.empty();
+         line = ir.find('\n', line + 1)) {
+        if (ir[line + 1] != ';') break;
+        const size_t eol = ir.find('\n', line + 1);
+        const std::string row = ir.substr(line + 2, (eol == std::string::npos ? ir.size() : eol) - line - 2);
+        std::vector<std::string> t;
+        for (size_t p = 0; p < row.size();) {
+            while (p < row.size() && (row[p] == ' ' || row[p] == '\r')) ++p;
+            size_t q = p;
+            while (q < row.size() && row[q] != ' ' && row[q] != '\r') ++q;
+            if (q > p) t.push_back(row.substr(p, q - p));
+            p = q;
+        }
+        if (t.size() < 7 || t[1] != "cbuffer") continue;
+        const std::string& bind = t[t.size() - 2];  // cb0, or cb1,space2
+        if (bind.size() < 3 || bind.compare(0, 2, "cb") != 0) continue;
+        const uint32_t r = static_cast<uint32_t>(std::strtoul(bind.c_str() + 2, nullptr, 10));
+        const size_t sp = bind.find(",space");
+        const uint32_t s =
+            sp == std::string::npos ? 0 : static_cast<uint32_t>(std::strtoul(bind.c_str() + sp + 6, nullptr, 10));
+        if (r == reg && s == space) name = t[0];
+    }
+    if (name.empty()) return 0;
+    const std::string head = "; cbuffer " + name + "\n";
+    size_t at = ir.find(head);
+    if (at == std::string::npos) at = ir.find("; cbuffer " + name + "\r\n");
+    if (at == std::string::npos) return 0;
+    size_t end = ir.find("\n; }", at);
+    if (end == std::string::npos) end = ir.size();
+    const size_t size = ir.rfind("Size:", end);
+    if (size == std::string::npos || size < at) return 0;
+    const unsigned long bytes = std::strtoul(ir.c_str() + size + 5, nullptr, 10);
+    return bytes ? static_cast<uint32_t>((bytes + 15) / 16) : 0;
+}
 }  // namespace simqvfr::mv12

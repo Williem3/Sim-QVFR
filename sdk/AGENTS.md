@@ -572,7 +572,8 @@ pass and switches them in. What each side does:
   does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on.
   Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
   focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
-  `_FRAMEGEN`; 0 (and a mod built before it) lets the menu say only that the mod holds it. The menu's Periphery row then
+  `_FRAMEGEN`, and (appended 2026-12-22) `_DLSS_MODE` (5: your game's DLSS below DLAA) and `_NO_DLSS` (6: no DLSS
+  evaluation of the game's seen yet); 0 (and a mod built before it) lets the menu say only that the mod holds it. The menu's Periphery row then
   reads `(launch size now)` with the reason in plain words; with nothing held it is live from the launch size down and
   says that above it needs a relaunch. The launcher's Resolution card follows the layer's `launch_periphery_live` (0
   next launch, 1 live, 2 held now); the layer logs `frame: four views: the periphery ... (told the launcher)` on each
@@ -594,7 +595,10 @@ pass and switches them in. What each side does:
   root CBV is copied into a buffer of ours and patched on the GPU in the game's list right before the eyes' call that
   first reads it (so it sees what that call sees, however and whenever the game wrote it), then the game's address put
   back; root constants are patched as set and put back. A copy is read only as far as the game's buffer goes (a
-  buffer made while live eyes are on: one made before them, or one the core didn't see made, holds the launch size,
+  buffer made while live eyes are on, CreateCommittedResource3 included; one the core didn't see made is bounded by
+  the size the bound shader's own reflection declares for that cbuffer, which the game must back: read once per shader
+  from its disassembly, `... shader H declares cbuffer bR spaceS as N row(s)` and `... pipeline P: cbuffer bR spaceS's
+  buffer wasn't seen made: our copy reads the N row(s) its shader declares`; neither known holds the launch size,
   named), is reused for the list's later eye calls until a copy in that list writes the buffer again (then made
   again; a compute shader's write into a constant buffer between two eye calls of one list isn't seen), and lives in
   a ring of ours freed as the core's other rings are (our fence on the queue, or 8 frames with
@@ -640,6 +644,25 @@ pass and switches them in. What each side does:
   N`. A room a dispatch writes through a UAV (found by the post stage) is cleared outside the region at that mip once
   per region and room, right after the first eye dispatch that writes it there (a copy from 4 MB of zeros of the
   core's: `... compute rooms' outside clear ready`): a filter's taps past the region's edge read 0 there.
+  **Live eyes with the game's own upscaler** (appended to ABI 1 2026-12-22): a part copied between a room and a
+  texture of one of its eyes (half the room's width, all its height: an upscaler's per-eye inputs and output, ACE's
+  `dlss_*_viewN`) is moved: out of the room, the eye's region (at e x the live width) into the texture's top left; back
+  in, the texture's top left into the room at e x the live width. The texture copied into is cleared outside the
+  region to 0 (colour black, an inverted depth's far, no motion) right after the game's copy, once per region (kept on
+  the texture: one made again at the same address is cleared again), so an upscaler that reads the whole launch-size
+  texture never pulls in an older region. An eye-atlas texture that isn't a room copied out by part holds the launch
+  size. `SqvfrD3D12MultiView::list_eye_region(list, out[4])` (call it while recording, on the list's thread) answers
+  the region the work on `list` is drawn with (launch then live sizes; 0, 0: the launch size): the list keeps one
+  region, so the inputs drawn on it and the upscaler call agree. Keep the game's own upscaler feature and its own call;
+  in your evaluate detour tell it, for that call only, the jitter x the region's share each way (the game's NDC jitter
+  moves the geometry by its told pixels x the share), the vectors' scale x the share when the game hands them in uv
+  (a scale of its launch eye; 1, 1 pixels need nothing once its packing pass runs at the region's resolution), and a
+  reset on the call the region changed for (each eye once), then put the game's values back right after its call.
+  `SQVFR_MV12_GAME_MSAA_RESOLVES` counts the game's MSAA resolve dispatches (the post stage finds them): rising, the
+  game's MSAA runs now. Log: `d3d12 multiview: live eyes: eye texture copies out of a room|back into a room: box
+  ... to x,y (launch WxH -> live wxh ...)`, `... eye texture P (WxH fmt F) cleared outside its wxh region ...`, the
+  per-second line's `eye texture copies moved N, eye textures cleared outside N`. A core before the entry: hold the
+  launch size.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

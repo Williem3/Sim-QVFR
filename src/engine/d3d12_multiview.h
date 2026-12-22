@@ -233,6 +233,14 @@ LiveEyesState live_eyes_state();
 void live_eyes_settle(uint32_t frames);
 void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)
 void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
+// The region the game's work recorded on `list` is drawn with (latched at the list's first live use, the frame its
+// focus draws take): the launch eye size and the live size (0, 0: the launch size). False: not known (no geometry yet,
+// or live eyes off). The game's upscaler evaluation on that list is told by it (its jitter in the region's pixels).
+bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// (the tests) the control: copies between a room and a texture of one of its eyes left as the game gave them; and the
+// counts of those moved and of eye textures cleared outside the region.
+void live_eye_copy_old_for_tests(bool on);
+void live_eye_counts(uint64_t& moved, uint64_t& cleared);
 // (the tests) live eyes' arming (set_eye_region's first live request the mod doesn't hold), and the work it gates:
 // lists that latched a region, ExecuteIndirects whose signature was looked up.
 void live_arm_for_tests(bool on);
@@ -918,7 +926,8 @@ enum Count : uint32_t {
     kFocusTexturesMade,
     kFocusTexturesPastGuard,
     kFocusTexturesFailed,
-    kFocusUpscaled,  // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
+    kFocusUpscaled,     // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
+    kGameMsaaResolves,  // the game's own MSAA resolve dispatches seen (msaa_resolve_seen: its MSAA running now)
     kCounts
 };
 uint64_t count(Count which);

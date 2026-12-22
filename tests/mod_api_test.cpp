@@ -3766,7 +3766,7 @@ void d3d12_multiview_append() {
         const bool olderReaches =
             offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) <= olderCore.size;
         const bool appended = offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) ==
-                              sizeof(SqvfrD3D12MultiView);
+                              offsetof(SqvfrD3D12MultiView, list_eye_region);
         SqvfrLiveConstantRule rules[3] = {};
         for (SqvfrLiveConstantRule& r : rules) {
             r.size = sizeof(SqvfrLiveConstantRule);
@@ -3796,6 +3796,39 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate live-constants control: the table read at this core's size reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches set_live_constants");
+    }
+    {  // An evaluation's region (appended 2026-12-22): list_eye_region after set_live_constants, the table's new end.
+        // A core's table cut before it (every core up to set_live_constants) doesn't reach it: the mod holds the launch
+        // size (ACE's DLAA can't be told the region). With live eyes off it answers 0 and zeros; null out: 0. The
+        // game's MSAA resolves counter after SQVFR_MV12_FOCUS_UPSCALED; the hold codes 5 and 6 after FRAMEGEN.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, list_eye_region));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) <= olderCore.size;
+        const bool appended =
+            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) == sizeof(SqvfrD3D12MultiView);
+        uint32_t out[4] = {7, 7, 7, 7};
+        const int32_t idle = t->list_eye_region ? t->list_eye_region(nullptr, out) : -1;
+        const int32_t noOut = t->list_eye_region ? t->list_eye_region(nullptr, nullptr) : -1;
+        const bool zeros = out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0;
+        const bool counter = int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{SQVFR_MV12_FOCUS_UPSCALED} + 1 &&
+                             t->count(SQVFR_MV12_GAME_MSAA_RESOLVES) != UINT64_MAX;
+        const bool codes = SQVFR_LIVE_HOLD_DLSS_MODE == SQVFR_LIVE_HOLD_FRAMEGEN + 1 &&
+                           SQVFR_LIVE_HOLD_NO_DLSS == SQVFR_LIVE_HOLD_DLSS_MODE + 1;
+        const bool ok = !olderReaches && appended && idle == 0 && noOut == 0 && zeros && counter && codes;
+        std::printf(
+            "mod_api gate list-eye-region: older core reaches=%d; appended=%d; idle answer=%d zeros=%d, null out=%d; "
+            "msaa resolves counter 59=%d; hold codes 5,6=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, idle, zeros ? 1 : 0, noOut, counter ? 1 : 0, codes ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: list_eye_region appended after set_live_constants; an older core doesn't reach it; "
+              "nothing started answers 0; the MSAA resolves counter and the hold codes appended");
+        const bool wholeReaches =
+            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) <= static_cast<size_t>(t->size);
+        std::printf("mod_api gate list-eye-region control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches list_eye_region");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

@@ -283,3 +283,40 @@ inline bool live_move_copy(const LiveEyes& le, uint32_t srcW, uint32_t srcH, uin
     return true;
 }
 }  // namespace simqvfr::mv12
+
+namespace simqvfr::mv12 {
+// A part copied between a room and a texture of one of its eyes (texW x texH = the room's eye: half its width, all its
+// height; the game's upscaler inputs and output, ACE's dlss_*_viewN): the room's side moved into the region by its eye
+// (live_move_x/y), the eye texture's side to its own top left at the region's size (its one eye at the share). False
+// with `why`: the texture isn't one eye of the room, the box spans both eyes, or it doesn't move to whole pixels.
+inline bool live_move_eye_copy(const LiveEyes& le, bool fromRoom, uint32_t roomW, uint32_t roomH, uint32_t texW,
+                               uint32_t texH, UINT x, UINT y, const D3D12_BOX* box, UINT& ox, UINT& oy, D3D12_BOX& ob,
+                               bool& empty, const char*& why) {
+    why = nullptr;
+    empty = false;
+    if (!texW || 2ull * texW != roomW || texH != roomH) {
+        why = "a part of a room copied to or from a texture that is neither a room nor one eye of it";
+        return false;
+    }
+    // (the eye texture read as a room of two such eyes: its one eye is eye 0, moved the same way)
+    const uint32_t srcW = fromRoom ? roomW : 2 * texW, dstW = fromRoom ? 2 * texW : roomW;
+    const D3D12_BOX b = box ? *box : D3D12_BOX{0, 0, 0, fromRoom ? roomW : texW, roomH, 1};
+    const uint32_t eye = roomW / 2;
+    if (fromRoom ? (b.left < eye && b.right > eye) : (x < eye && x + (b.right - b.left) > eye)) {
+        why = "a part of a room copied to or from an eye texture spans both eyes";
+        return false;
+    }
+    return live_move_copy(le, srcW, roomH, dstW, roomH, x, y, &b, ox, oy, ob, empty, why);
+}
+// What lies outside the region in a texture of one eye (texW x texH, the region at its top left: live_move_eye_copy):
+// the strip right of the region and the one below it. The count of non-empty rects.
+inline uint32_t live_outside_eye(const LiveEyes& le, uint32_t texW, uint32_t texH, D3D12_RECT (&out)[2]) {
+    if (!le.on() || !texW || !texH) return 0;
+    const uint32_t rw = std::min(texW, live_move_x(le, texW, 2 * texW)),
+                   rh = std::min(texH, live_move_y(le, texH, texH));
+    uint32_t n = 0;
+    if (rw < texW) out[n++] = {static_cast<LONG>(rw), 0, static_cast<LONG>(texW), static_cast<LONG>(texH)};
+    if (rh < texH && rw) out[n++] = {0, static_cast<LONG>(rh), static_cast<LONG>(rw), static_cast<LONG>(texH)};
+    return n;
+}
+}  // namespace simqvfr::mv12

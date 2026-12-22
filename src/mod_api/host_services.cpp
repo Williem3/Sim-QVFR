@@ -1223,7 +1223,7 @@ static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_FOCUS_UPSCALED} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 == int{mv12::kCounts} &&
                   int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
                   int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
@@ -1239,7 +1239,8 @@ static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_FOCUS_TEXTURES_MADE} == int{mv12::kFocusTexturesMade} &&
                   int{SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD} == int{mv12::kFocusTexturesPastGuard} &&
                   int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} == int{mv12::kFocusTexturesFailed} &&
-                  int{SQVFR_MV12_FOCUS_UPSCALED} == int{mv12::kFocusUpscaled},
+                  int{SQVFR_MV12_FOCUS_UPSCALED} == int{mv12::kFocusUpscaled} &&
+                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{mv12::kGameMsaaResolves},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));
@@ -1321,6 +1322,18 @@ int32_t mv12_set_live_constants(const SqvfrLiveConstantRule* rules, uint32_t cou
         return 0;
     }
 }
+// The region a list's work is drawn with (live eyes): launch then live sizes into out[4].
+int32_t mv12_list_eye_region(void* list, uint32_t* out) {
+    if (!out) return 0;
+    uint32_t v[4] = {};
+    bool known = false;
+    try {
+        known = mv12::list_eye_region(list, v[0], v[1], v[2], v[3]);
+    } catch (...) {
+    }
+    std::memcpy(out, v, sizeof(v));
+    return known ? 1 : 0;
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1355,7 +1368,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_framegen_caps,
                                               mv12_set_eye_region,
                                               mv12_drawn_eye_region,
-                                              mv12_set_live_constants};
+                                              mv12_set_live_constants,
+                                              mv12_list_eye_region};
     return &table;
 }
 
