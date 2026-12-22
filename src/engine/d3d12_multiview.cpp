@@ -373,6 +373,7 @@ enum Said {
     kSayFramegenTerms,   // (... an eye's depth terms found or not)
     kSayFocusHome,       // (where the focus views would live beyond slice 1: report only)
     kSayFocusHomeWatch,  // (... reported again as the memory moved or settled: its own cap)
+    kSayCompRefuse,      // (focus textures: a refusal by a list of a set no longer in use, ignored)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3655,11 +3656,21 @@ constexpr const char* kCompSkipNames[kCompSkips] = {"none",
 std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
 // All or nothing: a reader of the focus views that can't take the focus textures (the upscaler, focus AA) refuses them
 // (`why`: static text, said once by comp_frame); every focus view then goes to slice 1 at its capped size until the
-// asked size or the key changes. The first refusal wins.
-std::atomic<const char*> compRefused{nullptr};
-void comp_refuse(const char* why) {
-    const char* none = nullptr;
-    compRefused.compare_exchange_strong(none, why);
+// asked size or the key changes. A refusal names the refusing list's set: comp_frame ignores one of a set no longer in
+// use (a list, deferred list or job of an older set, a size change in between). The newest set's first refusal wins.
+struct CompRefusal {
+    const char* why = nullptr;
+    uint64_t epoch = 0;
+    uint32_t w = 0, h = 0;  // the set's focus size
+};
+std::mutex compRefuseLock;
+CompRefusal compRefusal;                      // under compRefuseLock: the pending refusal, taken by comp_frame
+std::atomic<bool> compRefuseAnyEpoch{false};  // (the tests' control: a refusal applied whatever its set)
+void comp_refuse(const char* why, const CompSet* set) {
+    if (!set) return;
+    std::lock_guard<std::mutex> lock(compRefuseLock);
+    if (compRefusal.why && compRefusal.epoch >= set->epoch) return;
+    compRefusal = {why, set->epoch, set->focusW, set->focusH};
 }
 // comp_frame's watch: the upscaler's focus inputs taken from focus textures, and hand-backs put into them, since the
 // last frame.
@@ -21074,7 +21085,9 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
 }
 // Each frame, before its constants: whether the focus views go to focus textures this frame, and at which size. `g`
 // is changed to the size drawn there (not capped) while a set is in use.
-uint32_t compRefusedW = 0, compRefusedH = 0;  // the asked size a refusal was said at (0: none said)
+const char* compRefused = nullptr;            // the refusal in force (comp_frame's), null: none
+uint32_t compRefusedW = 0, compRefusedH = 0;  // the refused set's focus size
+bool compRefusedSaid = false;
 uint32_t compNoHand = 0;                      // frames the upscaler took focus inputs from a set and handed none back
 constexpr uint32_t kCompNoHandFrames = 30;
 void comp_frame(Geometry& g) {
@@ -21082,10 +21095,33 @@ void comp_frame(Geometry& g) {
                handed = compHanded.exchange(false, std::memory_order_relaxed);
     compNoHand = compNow && sourced && !handed ? compNoHand + 1 : 0;
     if (compNoHand >= kCompNoHandFrames)
-        comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames");
+        comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames",
+                    compNow.get());
+    CompRefusal pending;
+    {
+        std::lock_guard<std::mutex> lock(compRefuseLock);
+        pending = std::exchange(compRefusal, CompRefusal{});
+    }
+    if (pending.why) {  // (a set no longer in use: its refusal says nothing about the one in use now)
+        const uint64_t nowEpoch = compNow ? compNow->epoch : 0;
+        if (pending.epoch == nowEpoch || compRefuseAnyEpoch.load(std::memory_order_relaxed)) {
+            if (!compRefused) {
+                compRefused = pending.why;
+                compRefusedW = compNow ? compNow->focusW : pending.w,
+                compRefusedH = compNow ? compNow->focusH : pending.h;
+            }
+        } else if (say(kSayCompRefuse, 4)) {
+            logf(
+                "d3d12 multiview: focus textures: a refusal by a list of set %llu (%ux%u) ignored: set %llu in use now "
+                "(%s)",
+                static_cast<unsigned long long>(pending.epoch), pending.w, pending.h,
+                static_cast<unsigned long long>(nowEpoch), pending.why);
+        }
+    }
     if (!opts.focusTextures) {
-        compRefused.store(nullptr);
+        compRefused = nullptr;
         compRefusedW = compRefusedH = 0;
+        compRefusedSaid = false;
         if (compNow) {
             comp_say(false, "ace_multiview_focus_textures off", g, g.askedW, g.askedH, compNow.get(), false, 0);
             comp_drop();
@@ -21117,13 +21153,14 @@ void comp_frame(Geometry& g) {
     } else if (!msaa) {
         compMsaaSaid = false;
     }
-    if (const char* refused = compRefused.load()) {  // (all or nothing: one look for the whole frame's focus views)
-        if (compRefusedW && (aW != compRefusedW || aH != compRefusedH)) {
-            compRefused.store(nullptr);  // (another asked size: tried again)
+    if (const char* refused = compRefused) {  // (all or nothing: one look for the whole frame's focus views)
+        if (!need || w != compRefusedW || h != compRefusedH) {
+            compRefused = nullptr;  // (another asked size: tried again)
             compRefusedW = compRefusedH = 0;
-        } else if (need) {
-            if (!compRefusedW) {
-                compRefusedW = aW, compRefusedH = aH;
+            compRefusedSaid = false;
+        } else {
+            if (!compRefusedSaid) {
+                compRefusedSaid = true;
                 char text[300];
                 std::snprintf(text, sizeof(text),
                               "a reader can't take them (%s): every focus view drawn in slice 1 at its capped size "
@@ -21944,6 +21981,9 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
 void focus_textures_scale_off(bool off) {
     compScaleOff.store(off);
 }
+void focus_textures_refuse_any_epoch(bool on) {
+    compRefuseAnyEpoch.store(on);
+}
 bool geometry_latest(Geometry& out) {
     return geometry_now(out);
 }
@@ -22165,7 +22205,7 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
     }
     const D3D12_RESOURCE_DESC rd = comp ? comp->tex->GetDesc() : real_desc(room), od = ours->GetDesc();
     if (!copy_compatible(od.Format, rd.Format) || planar_format(od.Format)) {
-        if (comp) comp_refuse("the upscaler's input texture can't take a focus texture's format");
+        if (comp) comp_refuse("the upscaler's input texture can't take a focus texture's format", ls.comp.get());
         if (say(kSayCopyOut, 8))
             logf(
                 "d3d12 multiview: dlss: room texture %p fmt %d can't be copied into a texture of fmt %d: focus view "
@@ -23070,7 +23110,7 @@ int focus_aa(const FocusAaInputs& in) {
         !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], false, read) ||
         !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
         !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
-        if (state_of(in.list).comp) comp_refuse("focus AA: a texture of ours at the focus textures' size not made");
+        comp_refuse("focus AA: a texture of ours at the focus textures' size not made", state_of(in.list).comp.get());
         return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
     }
     if (remade || (!me.view && !strict)) {
@@ -23093,7 +23133,7 @@ int focus_aa(const FocusAaInputs& in) {
         return me.view != nullptr;
     };
     if (!strict && !fsr_view()) {
-        if (state_of(in.list).comp) comp_refuse("focus AA: FSR refused a context at the focus textures' size");
+        comp_refuse("focus AA: FSR refused a context at the focus textures' size", state_of(in.list).comp.get());
         char t[96];
         std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, fsrResult);
         return aa_refuse(t, in.eye);

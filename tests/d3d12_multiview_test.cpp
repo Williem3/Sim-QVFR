@@ -7287,6 +7287,46 @@ POut main(float4 pos : SV_Position) {
             std::printf("d3d12 multiview gate focus-textures refused control: no refusal, the set kept=%d -> %s\n",
                         keptBefore, keptBefore ? "FAIL as it must (no fallback without a refusal)" : "CHECK");
             check(rfOk, "focus textures: an upscaler that can't take them sends every focus view to capped slice 1");
+            // A refusal by a list of the old set, in the frame the asked size changes, leaves the new set in use.
+            // Control: the epoch check off, the new set refused for the old one's failure.
+            auto late_refusal = [&](double from, double to, bool anyEpoch, uint32_t& newW, bool& kept) {
+                mv::focus_textures_refuse_any_epoch(anyEpoch);
+                mv::frame_from(g, from, 0);
+                mv::frame_from(g, from, 0);
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);  // (takes the set made for `from`)
+                mv::FocusSource os{};
+                const bool src = mv::focus_source(r.list.Get(), colour.Get(), os);
+                uint32_t ow = 0, oh = 0, nh = 0;
+                mv::focus_textures_size(ow, oh);
+                mv::frame_from(g, to, 0);  // (a new set at another size)
+                mv::focus_textures_size(newW, nh);
+                const int c = src ? mv::focus_copy(r.list.Get(), os, 0, bad.Get(), D3D12_RESOURCE_STATE_COMMON) : -1;
+                r.list->Close();
+                mv::frame_from(g, to, 0);
+                mv::frame_from(g, to, 0);
+                uint32_t kw = 0, kh = 0;
+                mv::focus_textures_size(kw, kh);
+                kept = src && c == 0 && newW && newW != ow && kw == newW && mv::focus_texture_of(colour.Get());
+                mv::focus_textures_refuse_any_epoch(false);
+            };
+            const int ign0 = log_count("focus textures: a refusal by a list of set");
+            uint32_t lw = 0, cw = 0;
+            bool lateKept = false, ctlKept = true;
+            late_refusal(3.0, 2.8, false, lw, lateKept);
+            const int ignored = log_count("focus textures: a refusal by a list of set") - ign0;
+            late_refusal(3.0, 2.7, true, cw, ctlKept);
+            mv::frame_from(g, 2.6, 0);  // (the control's refusal let go)
+            const bool lateOk = lateKept && ignored >= 1;
+            std::printf(
+                "d3d12 multiview gate focus-textures late refusal: new set %u wide kept=%d ignored lines=%d -> %s\n",
+                lw, lateKept, ignored, lateOk ? "PASS" : "CHECK (see the numbers)");
+            std::printf("     log: %s\n", log_last("focus textures: a refusal by a list of set").c_str());
+            std::printf(
+                "d3d12 multiview gate focus-textures late refusal control: epoch check off, new set %u wide kept=%d -> "
+                "%s\n",
+                cw, ctlKept, !ctlKept ? "FAIL as it must" : "CHECK (kept without the check)");
+            check(lateOk && !ctlKept, "focus textures: a refusal of the old set leaves the new set in use");
             mv::set_stages(0, true);
         }
         mv::set_focus_textures(false);
