@@ -1765,5 +1765,70 @@ int SIM_QVFR_TEST_MAIN() {
               "framegen_d3d11_interp_warp_selftest: D3D11 pixel-level WARP gate (8 VR driving + LMU HUD mask scenarios)");
         std::fflush(stdout);
     }
+    {  // The native warp's fence wait after one that timed out: that value's late signal is left on the shared event; the
+        // next wait still waits to its own value (it ended at once before, a skipped frame on a loaded GPU).
+        bool stale = false, waited = false;
+        const bool setUp = framegen_d3d12_fence_wait_selftest(stale, waited);
+        std::printf("framegen gate fence wait: timed_out_first=%d stale_wake=%d next_waited=%d -> %s\n", setUp ? 1 : 0,
+                    stale ? 1 : 0, waited ? 1 : 0, setUp && stale && waited ? "PASS" : "CHECK");
+        std::printf("framegen gate fence wait control: the stale wake present=%d (the old wait ended on it) -> %s\n",
+                    stale ? 1 : 0, stale ? "FAIL as it must" : "CHECK (no stale wake: nothing tested)");
+        check(setUp && stale && waited,
+              "fence wait: a stale wake from a timed-out wait doesn't end the next wait early");
+    }
+    {  // A loaded PC: every fence wait of the two WARP gates shorter than the GPU's work (slice 0). Both still exact: they
+        // wait on. The old rule (one 5 s wait, then on) reset the allocator under the list in flight on such a PC (its
+        // first draw alone took 4.1 s): an access violation on WARP's thread.
+        const uint32_t past0 = framegen_d3d12_selftest_past_slice();
+        framegen_d3d12_selftest_slice_ms(0);
+        const bool interp = framegen_d3d12_native_interp_warp_selftest();
+        const bool extrap = framegen_d3d12_native_extrap_warp_selftest();
+        framegen_d3d12_selftest_slice_ms(5000);
+        const uint32_t past = framegen_d3d12_selftest_past_slice() - past0;
+        std::printf("framegen gate selftest slow gpu: slice_ms=0 interp=%d extrap=%d waits_past_slice=%u -> %s\n",
+                    interp ? 1 : 0, extrap ? 1 : 0, past, interp && extrap && past > 0 ? "PASS" : "CHECK");
+        std::printf(
+            "framegen gate selftest slow gpu control: waits the old rule would have gone on from with the list in "
+            "flight=%u -> %s\n",
+            past, past > 0 ? "FAIL as it must" : "CHECK (the slow path not taken)");
+        check(interp && extrap && past > 0,
+              "WARP gates on a slow GPU: every wait past its slice waited on, both gates exact, nothing reused in "
+              "flight");
+        std::fflush(stdout);
+    }
+    {  // A native session's end with its warp queue's work still on the GPU (held on a fence): its objects are kept,
+        // not freed under the GPU; a chain's end keeps the slot's inputs; a later start gets a state of its own, a
+        // finished end frees, and the kept states stop at their cap and go once the work is done.
+        NativeShutdownSelftest r;
+        const bool ran = framegen_d3d12_native_shutdown_selftest(true, r);
+        const bool kept = ran && r.queueRefsAfterEnd > 0 && r.keptAfterEnd == 1;
+        const bool inputs = ran && r.inputsKept == 1 && r.inputRefsAfterRelease > 0;
+        const bool normal = ran && r.restartFresh && r.normalQueueRefsAfterEnd == 0;
+        const bool capped = ran && r.capRefused && r.keptAtCap >= 1;
+        const bool freed = ran && r.keptAfterDone == 0 && r.queueRefsAfterDone == 0 && r.inputRefsAfterDone == 0;
+        std::printf(
+            "framegen gate native end held: queue_refs_after_end=%d kept=%d inputs_kept=%zu input_refs=%d "
+            "restart_fresh=%d normal_end_queue_refs=%d cap_refused=%d kept_at_cap=%d kept_after_done=%d "
+            "queue_refs_after_done=%d input_refs_after_done=%d -> %s\n",
+            r.queueRefsAfterEnd, r.keptAfterEnd, r.inputsKept, r.inputRefsAfterRelease, r.restartFresh ? 1 : 0,
+            r.normalQueueRefsAfterEnd, r.capRefused ? 1 : 0, r.keptAtCap, r.keptAfterDone, r.queueRefsAfterDone,
+            r.inputRefsAfterDone, kept && inputs && normal && capped && freed ? "PASS" : "CHECK");
+        NativeShutdownSelftest c;
+        const bool controlRan = framegen_d3d12_native_shutdown_selftest(false, c);
+        std::printf(
+            "framegen gate native end held control: old rule (freed after the wait either way) "
+            "queue_refs_after_end=%d kept=%d -> %s\n",
+            c.queueRefsAfterEnd, c.keptAfterEnd,
+            controlRan && c.queueRefsAfterEnd == 0 && c.keptAfterEnd == 0 ? "FAIL as it must"
+                                                                          : "CHECK (the old rule kept it)");
+        check(kept, "native end held: the queue's objects kept, not freed under the GPU");
+        check(inputs, "chain end held: the slot's inputs kept until the list is done");
+        check(normal, "native end done: a restarted session gets its own state, freed at its end");
+        check(capped, "native end held: starts refused at the kept cap");
+        check(freed, "native end held: kept states freed once their work is done");
+        check(controlRan && c.queueRefsAfterEnd == 0 && c.keptAfterEnd == 0,
+              "native end held control: the old rule freed the queue under its work");
+        std::fflush(stdout);
+    }
     return test_result();
 }

@@ -107,6 +107,29 @@ bool framegen_d3d12_native_selftest();
 // (Lowest Latency) across symmetric VR driving scenarios and assert zero doubling, slivers, or clipping.
 bool framegen_d3d12_native_interp_warp_selftest();
 bool framegen_d3d12_native_extrap_warp_selftest();
+// The two gates' fence wait slice (5000 ms; 0: a GPU never done within one wait, as on a loaded PC) and how many of
+// their waits ran past a slice (they wait on until done, never reuse what is in flight).
+// wait_native_fence after a timed-out wait: `stale` the event left set by the earlier value, `waited` the next value
+// waited for to its own completion (not ended by that wake). False: the setup failed.
+bool framegen_d3d12_fence_wait_selftest(bool& stale, bool& waited);
+void framegen_d3d12_selftest_slice_ms(unsigned long ms);
+uint32_t framegen_d3d12_selftest_past_slice();
+// A native session ended with its warp queue's last work held on the GPU (a WARP queue waiting on a fence the gate
+// signals later). Counts are references besides the gate's own; kept counts are states kept past their end.
+struct NativeShutdownSelftest {
+    int queueRefsAfterEnd = -1;        // the held session's queue, right after its end
+    int keptAfterEnd = -1;             // states kept after that end (from none)
+    int inputRefsAfterRelease = -1;    // a slot reference of the held list, after a chain's end let the slots go
+    size_t inputsKept = 0;             // slot references kept by that release
+    bool restartFresh = false;         // a new session on the same device started with its own queue
+    int normalQueueRefsAfterEnd = -1;  // that session (its work done) after its end
+    bool capRefused = false;           // a start refused once the most states are kept
+    int keptAtCap = -1;
+    int keptAfterDone = -1;  // once the held work finished: states still kept
+    int queueRefsAfterDone = -1, inputRefsAfterDone = -1;
+};
+// keepOnTimeout false: the old rule (freed after the wait either way), the control; it stops after queueRefsAfterEnd.
+bool framegen_d3d12_native_shutdown_selftest(bool keepOnTimeout, NativeShutdownSelftest& out);
 
 // The guard's composedD3D12: replay compose on a D3D12 session, the D3D12/D3D11On12 backend made (made here at the
 // first call, its outcome logged once). False elsewhere (a D3D11 session, a test with no device).
