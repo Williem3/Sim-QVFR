@@ -53,10 +53,44 @@ constexpr uint64_t kWholeCs[] = {
     0x0157e3127880ffc9ull, 0x2411962e4e2588fbull, 0x5698b674822de8bdull, 0x97f60be571414a67ull, 0xb50d971b7173188bull,
     0xd171047ced7f4ad8ull, 0x832bf3b4f9e79a54ull, 0x447ee44c3309710aull};
 constexpr uint64_t kChain[] = {0x832bf3b4f9e79a54ull, 0x447ee44c3309710aull};
+// The captured pixel shaders without a rule (they would hold as a draw into room textures), each with its reason.
+struct Unruled {
+    uint64_t hash;
+    const char* why;
+};
+constexpr Unruled kUnruledPs[] = {
+    {0x9debdb3df0ff11eaull, "full-screen sample by a vertex uv (a room read whole, not the region)"},
+    {0x5256c7d573613b1cull, "full-screen sample by a vertex uv"},
+    {0xbbb63cc8945e0fc4ull, "full-screen sample by a vertex uv"},
+    {0x386253c264674bb4ull, "colour LUT by a vertex uv"},
+    {0x6c4b66ea74395433ull, "sample by a vertex uv (seen into a non-room target)"},
+    {0xa0d3d14560426c27ull, "sample by a vertex uv (seen into a non-room target)"},
+    {0xa38b25bace59cee0ull, "windscreen rain by a vertex uv"},
+    {0xfebbc9d793696830ull, "windscreen rain particles by a vertex uv"},
+    {0xb061783a6e679565ull, "particle model textures by a vertex uv"},
+    {0x823e23b79b3c6a20ull, "noise by a vertex uv"},
+    {0x89238c38d9344e37ull, "mirror reprojection (depth, colour, car id by its own params)"},
+    {0xa87ad5e3f6505a07ull, "shadow view by its own params"},
+    {0x131c1344d4bd7555ull, "UI (PSConstants, SV_Position)"},
+    {0xdaa1ffe8a3f7480bull, "UI (PSConstants, SV_Position)"},
+    {0xf79b80f0f2f58f68ull, "UI composite (the back buffer at SV_Position)"},
+    {0xc5d251d673359098ull, "FSR's UI composite"},
+    {0x0a4d6ebd15b1daf6ull, "debug cursor (mousePos, resolution)"},
+    {0x6b2178246bd320e2ull, "FSR frame generation's debug bars (pixel x)"},
+    {0x1b20537ff13af6a2ull, "DXBC UI (DataPS cb0[2048] indexed, textures by uv)"},
+    {0x379566a82d7ae5a8ull, "DXBC UI"},
+    {0x0b964d8b61351ef2ull, "DXBC UI"},
+    {0x8bbf4d786e48087bull, "DXBC UI"},
+    {0x66edd27d0eee6832ull, "DXBC UI"},
+    {0x856a6b7b9b7c29c1ull, "DXBC UI (DataPS cb0[2048] indexed)"},
+    {0xc3cdb0ab85bcf8bbull, "DXBC UI"},
+};
 constexpr uint64_t kKeepPs[] = {
     0xd9f63f9710bd01f4ull, 0x075aac9fb66cc61eull, 0x26b426fb597f330aull, 0x0c077c58c218c591ull, 0x3ce955ee611a18a9ull,
     0xea96138d4f5cc133ull, 0x3a4402865fd0e7eaull, 0x70d989021695dcceull, 0x62af5630733eb56full, 0xbece6ca5657e6fb6ull,
-    0x77c0ee0832aff0caull, 0x9fdb2113b0f48e3bull, 0x238e8e095a885a2cull, 0x9ca1098f94c049faull, 0xc42939d8217e535dull};
+    0x77c0ee0832aff0caull, 0x9fdb2113b0f48e3bull, 0x238e8e095a885a2cull, 0x9ca1098f94c049faull, 0xc42939d8217e535dull,
+    0x7afcce3f72bd9f2eull, 0x75b4c8e2a6751b88ull, 0x36c92530328fff4bull, 0x390c2ff1ba39cc92ull, 0x90e32d3dc844dd2full,
+    0xc8ace9ad551099c9ull, 0xff49679fc319524bull, 0x72b0d916a7aafd67ull};
 
 // A shader's plan with no root signature (a whole rule or a KEEP finds no cbuffer: none needed).
 mv::LivePlan plan_of(const std::vector<mv::LiveRule>& rules, uint64_t hash, uint32_t stage, uint32_t cbv = 0) {
@@ -226,7 +260,7 @@ void mip_checks() {
     check(cut.unwritten > 0, "live rules: the control: KEEP alone cuts the mip chain's groups by the share");
 }
 
-// The capture of build 27449094 (manifest.csv: digest, bytes, kind, stage; containers\<digest>.<kind>): every shader a
+// The capture of build 27449094 (manifest.csv: digest, bytes, kind, stage; containers\<digest>.dxil, DXBC too): every shader a
 // rule names is in it (a typo fails), every shader the run saw write a room or draw into one has a rule (its own, or
 // renderPassData's b1 for a pixel shader binding it), every pass of the run's post lines outside the eyes is ruled or
 // one of the two left held. Control: the flags shader's KEEP taken out fails the room check.
@@ -237,6 +271,8 @@ std::vector<uint8_t> read_all(const std::filesystem::path& p) {
 struct Captured {
     uint32_t stage = 0;
     bool bindsB1 = false;
+    bool cbvsKnown = false;
+    std::vector<uint32_t> cbvs;
 };
 void capture_checks() {
     char* env = nullptr;
@@ -261,13 +297,16 @@ void capture_checks() {
             p = q + 1;
         }
         if (f.size() < 4) continue;
-        const std::vector<uint8_t> code = read_all(dir / "containers" / (f[0] + "." + f[2]));
+        // (a DXBC container is kept with the .dxil extension too: by its digest)
+        std::vector<uint8_t> code = read_all(dir / "containers" / (f[0] + ".dxil"));
+        if (code.empty()) code = read_all(dir / "containers" / (f[0] + "." + f[2]));
         if (code.empty()) continue;
         Captured c;
         c.stage = f[3] == "ps" ? mv::kLiveStagePs : f[3] == "cs" ? mv::kLiveStageCs : mv::kLiveStageVs;
         std::vector<uint32_t> cbvs;
-        c.bindsB1 =
-            mv::psv_cbvs(code.data(), code.size(), cbvs) && std::find(cbvs.begin(), cbvs.end(), 1u) != cbvs.end();
+        c.cbvsKnown = mv::psv_cbvs(code.data(), code.size(), cbvs);
+        c.bindsB1 = c.cbvsKnown && std::find(cbvs.begin(), cbvs.end(), 1u) != cbvs.end();
+        c.cbvs = cbvs;
         shaders[mv::live_hash(code.data(), code.size())] = c;
     }
     // The shaders the run saw write rooms (post lines' room UAVs: hiZ, the depth resolves) or draw into them (its
@@ -315,6 +354,50 @@ void capture_checks() {
         "ace gate live-rules capture control: the flags shader's rule out, room writers without a rule=%d -> %s\n", ctl,
         ctl == 1 ? "FAIL as it must" : "CHECK");
     check(ctl == 1, "live rules: the control: a room writer without a rule is caught");
+    // Every captured pixel shader through the core's plan as a draw into room textures (its CBVs from its PSV0): one
+    // that would hold must be on the explained list; one on the list must still hold (a rule added: off the list).
+    auto holds = [&](const std::vector<mv::LiveRule>& rs, std::vector<uint64_t>& unexplained) {
+        int n = 0;
+        for (const auto& [h, c] : shaders) {
+            if (c.stage != mv::kLiveStagePs) continue;
+            mv::LiveShader sh;
+            sh.hash = h;
+            sh.stage = mv::kLiveStagePs;
+            sh.cbvsKnown = c.cbvsKnown;
+            sh.cbvs = c.cbvs;
+            if (mv::live_plan(rs, &sh, 1, nullptr).known) continue;
+            ++n;
+            if (std::none_of(std::begin(kUnruledPs), std::end(kUnruledPs), [&](const Unruled& u) { return u.hash == h; }))
+                unexplained.push_back(h);
+        }
+        return n;
+    };
+    std::vector<uint64_t> unexplained;
+    const int wouldHold = holds(rules, unexplained);
+    int listedRuled = 0;
+    for (const Unruled& u : kUnruledPs) {
+        const auto it = shaders.find(u.hash);
+        mv::LiveShader sh;
+        sh.hash = u.hash;
+        sh.stage = mv::kLiveStagePs;
+        if (it != shaders.end()) sh.cbvsKnown = it->second.cbvsKnown, sh.cbvs = it->second.cbvs;
+        listedRuled += mv::live_plan(rules, &sh, 1, nullptr).known ? 1 : 0;
+    }
+    const bool psOk = unexplained.empty() && listedRuled == 0 && wouldHold == static_cast<int>(std::size(kUnruledPs));
+    std::printf(
+        "ace gate live-rules pixel shaders: would hold as a draw into rooms=%d, explained=%zu, unexplained=%zu, listed "
+        "but ruled=%d -> %s\n",
+        wouldHold, std::size(kUnruledPs), unexplained.size(), listedRuled, psOk ? "PASS" : "CHECK");
+    for (const uint64_t h : unexplained) std::printf("     unexplained: ps %016llx\n", static_cast<unsigned long long>(h));
+    check(psOk, "live rules: every captured pixel shader that would hold is on the explained list");
+    std::vector<mv::LiveRule> lessVelocity;
+    for (const mv::LiveRule& r : rules)
+        if (r.shader != 0x7afcce3f72bd9f2eull) lessVelocity.push_back(r);
+    std::vector<uint64_t> ctlUnexplained;
+    holds(lessVelocity, ctlUnexplained);
+    std::printf("ace gate live-rules pixel shaders control: the velocity shader's rule out, unexplained=%zu -> %s\n",
+                ctlUnexplained.size(), ctlUnexplained.size() == 1 ? "FAIL as it must" : "CHECK");
+    check(ctlUnexplained.size() == 1, "live rules: the control: the run's velocity shader without its rule is caught");
 }
 
 // The sky scattering chain as ACE runs it: atmosphericScattering (832bf3b4) fills a 163x131 grid by view ray (a share

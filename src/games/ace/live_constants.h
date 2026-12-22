@@ -207,6 +207,18 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     {kRulePs, 0x238e8e095a885a2cull, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth resolve: loads at SV_Position"},
     {kRulePs, 0x9ca1098f94c049faull, 0, 1, 0, 0, kRuleKeep, kRuleF, "normals resolve: loads at SV_Position"},
     {kRulePs, 0xc42939d8217e535dull, 0, 1, 0, 0, kRuleKeep, kRuleF, "colour by mask: loads at SV_Position"},
+    // Velocity (7afcce3f: (SCREEN_POS.xy / w - SCREEN_POS_PREVIOUS.xy / w) / 2 into the R16G16 room, an NDC motion,
+    // its vertex shader 864c4dbe reading matrices only), normals (75b4c8e2), a copy by integer load at SV_Position
+    // (36c92530), and DXBC shaders writing a constant (390c2ff1, 90e32d3d), an interpolant (c8ace9ad) or shapes from
+    // interpolants and their derivatives (ff49679f, 72b0d916): nothing of the view's size.
+    {kRulePs, 0x7afcce3f72bd9f2eull, 0, 1, 0, 0, kRuleKeep, kRuleF, "velocity: NDC motion from clip positions"},
+    {kRulePs, 0x75b4c8e2a6751b88ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "normals and positions from the mesh"},
+    {kRulePs, 0x36c92530328fff4bull, 0, 1, 0, 0, kRuleKeep, kRuleF, "copy: loads at SV_Position"},
+    {kRulePs, 0x390c2ff1ba39cc92ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "constant 0"},
+    {kRulePs, 0x90e32d3dc844dd2full, 0, 1, 0, 0, kRuleKeep, kRuleF, "constant 1"},
+    {kRulePs, 0xc8ace9ad551099c9ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "colour from the vertices"},
+    {kRulePs, 0xff49679fc319524bull, 0, 1, 0, 0, kRuleKeep, kRuleF, "shapes from interpolants"},
+    {kRulePs, 0x72b0d916a7aafd67ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "shapes and depth from interpolants"},
 };
 inline constexpr size_t kLiveConstRuleCount = sizeof(kLiveConstRules) / sizeof(kLiveConstRules[0]);
 
