@@ -668,15 +668,16 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                 static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.reused),
                 static_cast<unsigned long long>(sd.released), sd.old.spares());
         } else {
-            // At DLAA a new output size first rests (the core may still change its drawn size), and with video
-            // memory short the old features go before a new one is made (not both alive at the peak).
-            if (!ace::key_rested(me.rest, want, have, GetTickCount64()))
-                return strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
+            // With video memory short the old features go before a new one is made (not both alive at the peak):
+            // retired at once, so their release runs alongside the size's rest and the core's focus-texture change.
+            // At DLAA a new output size first rests (the core may still change its drawn size).
             if (sd.memoryShort && !sized) {  // (the old key's features can't serve this one: retired now, no spare)
                 strict_retire(me.feature, in->eye, me.live);
                 strict_retire(me.pending, in->eye, me.waiting, me.readyAt);
                 me.feature = me.pending = nullptr;
             }
+            if (!ace::key_rested(me.rest, want, have, GetTickCount64()))
+                return strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
             if (const size_t retiring = sd.old.retiring(simqvfr::focus_ngx::alive);
                 ace::make_waits_for_release(sd.memoryShort, retiring)) {
                 static uint64_t saidAt = 0;

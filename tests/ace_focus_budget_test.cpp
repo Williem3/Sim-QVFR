@@ -23,7 +23,9 @@ namespace fn = simqvfr::focus_ngx;
 namespace mv = simqvfr::mv12;
 
 constexpr uint32_t kEyeW = 2595, kEyeH = 2084;  // the run's eye (Varjo, periphery 50 %)
-constexpr uint64_t kFrameMs = 40;               // the run's ~25 fps
+constexpr uint64_t kFrameMs = 40;
+constexpr uint64_t kGrave =
+    16;  // (the core's kGraveFrames, barriers_debug.h: not a pure header)               // the run's ~25 fps
 
 uint32_t even(double v) {
     return static_cast<uint32_t>(v) & ~1u;
@@ -343,6 +345,178 @@ void fits_every_mode() {
     check(good == 4 && ctlMade == 0, "focus budget: a focus that fits the eye gets its focus textures at every mode");
 }
 
+// The memory of a size change with the run's sizes (2568x2062 in slice 1 -> 2854x2292 in focus textures -> 1426x1146
+// in slice 1 again) with a set to set change between (2854x2292 -> 3114x2500), modelled frame by frame at 25 fps: our focus
+// textures (465 MB at 2854x2292, by area) and DLSS features (241 MB each there, by area), released as the code
+// releases them (a dropped set after its lists, 2 frames here, and kGraveFrames; a retired feature after 64 of ACE's
+// evaluations, 2 a frame). New rules: the old set let go first and the features' memory-short order; old: as the run.
+struct PeakRun {
+    double peakMb = 0;
+    uint64_t doneMs[3] = {};  // each change: from the core's new size to the new size running (set and features)
+    uint64_t heldFrames = 0, heldMs = 0;  // the longest drop-first hold
+    bool dropFirstSeen = false;
+};
+PeakRun peak_run(bool rulesNew, bool memoryShort) {
+    constexpr double kSetBpp = 465.0 * 1048576 / (2854.0 * 2292), kFeatBpp = 241.0 * 1048576 / (2854.0 * 2292);
+    const uint64_t base = 12000ull << 20, budget = (memoryShort ? 12400ull : 30000ull) << 20;
+    struct Freed {
+        uint64_t bytes, atFrame;
+    };
+    std::vector<Freed> pending, feats;  // released sets and features, still alive until atFrame
+    uint64_t setBytes = 0;
+    uint32_t setW = 0, setH = 0;
+    bool setOn = false;
+    uint64_t featBytes[2] = {};
+    ace::FeatureKey key[2];
+    ace::KeyRest rest[2];
+    mv::FocusTexturesPlan plan;
+    mv::DropFirst drop;
+    uint64_t dropHeldUntil = 0;  // (the old set's lists done: frame)
+    PeakRun r;
+    struct Step {
+        uint64_t at;
+        uint32_t w, h;
+    };
+    const Step steps[3] = {{1000, 2854, 2292}, {8000, 3114, 2500}, {15000, 1426, 1146}};
+    uint32_t aW = 2568, aH = 2062;
+    for (int e = 0; e < 2; ++e) key[e] = {aW, aH, aW, aH}, featBytes[e] = uint64_t(kFeatBpp * aW * aH);
+    int stepAt = -1;
+    uint64_t stepMs = 0;
+    for (uint64_t t = 0, frame = 0; t <= 22000; t += kFrameMs, ++frame) {
+        for (int i = 0; i < 3; ++i)
+            if (steps[i].at == t) aW = steps[i].w, aH = steps[i].h, stepAt = i, stepMs = t;
+        uint64_t alive = setBytes + featBytes[0] + featBytes[1];
+        for (auto* list : {&pending, &feats})
+            for (auto it = list->begin(); it != list->end();)
+                if (frame >= it->atFrame)
+                    it = list->erase(it);
+                else
+                    alive += it->bytes, ++it;
+        r.peakMb = std::max(r.peakMb, alive / 1048576.0);
+        const uint64_t usage = base + alive;
+        const bool shortNow = rulesNew && mv::drop_first_needed(usage, budget, 0);
+        // The core.
+        const bool need = mv::focus_textures_needed(kEyeW, kEyeH, aW, aH);
+        mv::TexAction a = plan.step(need, aW, aH, t, frame, false, false, rulesNew && setOn && !need && shortNow);
+        bool dropMade = false;
+        if (drop.on) {
+            const mv::DropStep st = drop.step(frame < dropHeldUntil, frame, t, kGrave);
+            if (st == mv::DropStep::kWait)
+                a = mv::TexAction::kKeep;
+            else
+                a = mv::TexAction::kMake, dropMade = true;
+        }
+        if (a == mv::TexAction::kMake && !dropMade && setOn && (setW != aW || setH != aH) && rulesNew &&
+            mv::drop_first_needed(usage, budget, mv::set_bytes_at(setBytes, setW, setH, aW, aH))) {
+            drop.start(setW, setH, aW, aH, setBytes, usage, budget, frame, t);
+            r.dropFirstSeen = true;
+            pending.push_back({setBytes, frame + 2 + kGrave});
+            dropHeldUntil = frame + 2;
+            setBytes = 0, setOn = false, plan.dropped();
+            a = mv::TexAction::kKeep;
+        }
+        if (a == mv::TexAction::kDrop) {
+            pending.push_back({setBytes, frame + 2 + kGrave});
+            setBytes = 0, setOn = false, plan.dropped();
+        } else if (a == mv::TexAction::kMake) {
+            if (setOn) pending.push_back({setBytes, frame + 2 + kGrave});
+            setBytes = uint64_t(kSetBpp * aW * aH), setW = aW, setH = aH, setOn = true, plan.made(aW, aH);
+            if (dropMade) {
+                r.heldFrames = std::max(r.heldFrames, frame - drop.startFrame);
+                r.heldMs = std::max(r.heldMs, t - drop.startMs);
+                drop.on = false;
+            }
+        }
+        // What the frame draws: the set's size, slice 1's capped size while none (DLAA).
+        ace::FeatureKey drawn;
+        if (setOn) {
+            drawn = {setW, setH, setW, setH};
+        } else {
+            const double f = std::min({1.0, double(kEyeW) / aW, double(kEyeH) / aH});
+            const uint32_t w = even(aW * f), h = even(aH * f);
+            drawn = {w, h, w, h};
+        }
+        // The mod's features (no budget wait here: the budget gates are above).
+        for (int e = 0; e < 2; ++e) {
+            if (key[e] == drawn) continue;
+            if (rulesNew && shortNow && featBytes[e]) {  // (retired at once: released after 64 evaluations)
+                feats.push_back({featBytes[e], frame + 32});
+                featBytes[e] = 0;
+            }
+            if (rulesNew && !ace::key_rested(rest[e], drawn, key[e], t)) continue;
+            if (rulesNew && ace::make_waits_for_release(shortNow, feats.size())) continue;
+            // (the run's order: a spare kept, let go at the next memory look, 250 ms, then its 64 evaluations)
+            if (featBytes[e]) feats.push_back({featBytes[e], frame + 32 + 250 / kFrameMs});
+            featBytes[e] = uint64_t(kFeatBpp * drawn.w * drawn.h);
+            key[e] = drawn;
+        }
+        if (stepAt >= 0 && !r.doneMs[stepAt] && key[0] == drawn && key[1] == drawn &&
+            (drawn.w == aW || !mv::focus_textures_needed(kEyeW, kEyeH, aW, aH)) && !drop.on && t > stepMs)
+            r.doneMs[stepAt] = t - stepMs;
+    }
+    return r;
+}
+
+void peak_sizes() {
+    const PeakRun n = peak_run(true, true), o = peak_run(false, true), room = peak_run(true, false),
+                  roomOld = peak_run(false, false);
+    const bool ok = n.peakMb < o.peakMb && n.dropFirstSeen && n.doneMs[0] && n.doneMs[1] && n.doneMs[2];
+    std::printf(
+        "ace gate focus-budget memory peak: 2568x2062 -> 2854x2292 -> 3114x2500 -> 1426x1146, memory short: ours at "
+        "most %.0f MB; each change running after %llu / %llu / %llu ms; the drop-first hold %llu frames, %llu ms -> "
+        "%s\n",
+        n.peakMb, static_cast<unsigned long long>(n.doneMs[0]), static_cast<unsigned long long>(n.doneMs[1]),
+        static_cast<unsigned long long>(n.doneMs[2]), static_cast<unsigned long long>(n.heldFrames),
+        static_cast<unsigned long long>(n.heldMs), ok ? "PASS" : "CHECK (see the numbers)");
+    std::printf(
+        "ace gate focus-budget memory peak control: the run's order: at most %.0f MB; running after %llu / %llu / %llu "
+        "ms -> %s\n",
+        o.peakMb, static_cast<unsigned long long>(o.doneMs[0]), static_cast<unsigned long long>(o.doneMs[1]),
+        static_cast<unsigned long long>(o.doneMs[2]), o.peakMb > n.peakMb ? "FAIL as it must" : "CHECK");
+    const bool roomOk = !room.dropFirstSeen;
+    std::printf(
+        "ace gate focus-budget memory room: the same with room: drop first used=%d, ours at most %.0f MB (the run's "
+        "order %.0f MB) -> %s\n",
+        room.dropFirstSeen, room.peakMb, roomOld.peakMb, roomOk ? "PASS" : "CHECK");
+    std::printf("ace gate focus-budget memory room control: memory short: drop first used=%d -> %s\n", n.dropFirstSeen,
+                n.dropFirstSeen ? "FAIL as it must" : "CHECK");
+    check(ok && o.peakMb > n.peakMb && roomOk && n.dropFirstSeen,
+          "focus budget: with memory short the old set and features go before the new ones; with room as before");
+}
+
+// The drop-first hold is bounded: an old set never freed ends the wait at 2000 ms or 60 frames, whichever first (at
+// 25 fps the time; at 90 fps the frames). Control: no bound: still waiting after 10 s.
+void hold_bound() {
+    auto wait = [](uint64_t frameMs, uint64_t maxFrames, uint64_t maxMs, uint64_t& frames, uint64_t& ms) {
+        mv::DropFirst d;
+        d.start(2854, 2292, 3114, 2500, 1, 1, 1, 0, 0);
+        for (uint64_t f = 0; f < 1000; ++f)
+            if (d.step(true, f, f * frameMs, kGrave, maxFrames, maxMs) != mv::DropStep::kWait)
+                return frames = f, ms = f * frameMs, true;
+        return frames = ms = 0, false;
+    };
+    uint64_t f25 = 0, m25 = 0, f90 = 0, m90 = 0, fc = 0, mc = 0;
+    const bool a = wait(40, mv::kDropFirstMaxFrames, mv::kDropFirstMaxMs, f25, m25),
+               b = wait(11, mv::kDropFirstMaxFrames, mv::kDropFirstMaxMs, f90, m90),
+               c = wait(40, UINT64_MAX, UINT64_MAX, fc, mc);
+    // (freed after 3 frames: made kGraveFrames + 1 later)
+    mv::DropFirst d;
+    d.start(2854, 2292, 3114, 2500, 1, 1, 1, 0, 0);
+    uint64_t madeAt = 0;
+    for (uint64_t f = 0; f < 100 && !madeAt; ++f)
+        if (d.step(f < 3, f, f * 40, kGrave) == mv::DropStep::kMake) madeAt = f;
+    const bool ok = a && m25 == 2000 && f25 == 50 && b && f90 == 60 && madeAt == 3 + kGrave + 1;
+    std::printf(
+        "ace gate focus-budget hold bound: never freed: ends at %llu frames / %llu ms (25 fps), %llu frames / %llu "
+        "ms (90 fps); freed after 3 frames: made at frame %llu -> %s\n",
+        static_cast<unsigned long long>(f25), static_cast<unsigned long long>(m25),
+        static_cast<unsigned long long>(f90), static_cast<unsigned long long>(m90),
+        static_cast<unsigned long long>(madeAt), ok ? "PASS" : "CHECK");
+    std::printf("ace gate focus-budget hold bound control: no bound: ended=%d in 1000 frames (40 s) -> %s\n", c,
+                !c ? "FAIL as it must" : "CHECK");
+    check(ok && !c, "focus budget: the drop-first hold is bounded (60 frames or 2 s)");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -352,5 +526,7 @@ int SIM_QVFR_TEST_MAIN() {
     spares_short();
     peak_order();
     fits_every_mode();
+    peak_sizes();
+    hold_bound();
     return test_result();
 }

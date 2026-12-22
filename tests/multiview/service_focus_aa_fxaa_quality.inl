@@ -513,6 +513,70 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                     modesCtl.off == mv::UpscaleOff::kTexturesOff ? "FAIL as it must" : "CHECK");
                         check(modesOk == 4 && modesErr == 0 && modesCtl.off == mv::UpscaleOff::kTexturesOff,
                               "focus quality: every mode runs at a focus that fits the eye (its focus textures made)");
+                        // ---- Video memory short at a set's size change (forced): the old set let go first, the
+                        // last good image held while the GPU finishes with it (no image published), then the new set
+                        // and a correct image; bounded. With room (forced): today's order, nothing held. Control:
+                        // the hold off: images published from the capped views drawn meanwhile.
+                        auto dropRun = [&](float to, int mode, bool holdOff, uint64_t& heldSerials, int& waitFrames,
+                                           bool& everWaited) {
+                            mv::focus_textures_memory_for_tests(mode, holdOff);
+                            for (int i = 0; i < 2; ++i) frameUp(to);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(650));
+                            frameUp(to);  // (the plan settled: the change starts here)
+                            everWaited = mv::focus_textures_drop_waiting();
+                            (void)imgNow();
+                            const uint64_t serial0 = mv::debug_serial();
+                            for (int i = 0; i < 3; ++i) frameUp(to);
+                            (void)imgNow();
+                            heldSerials = mv::debug_serial() - serial0;
+                            waitFrames = 4;
+                            while (mv::focus_textures_drop_waiting() && waitFrames < 80) frameUp(to), ++waitFrames;
+                            for (int i = 0; i < 4; ++i) frameUp(to);
+                            mv::focus_textures_memory_for_tests(0, false);
+                        };
+                        uint64_t dropSerials = 0, ctlSerials = 0, roomSerials = 0;
+                        int dropFrames = 0, ctlFrames = 0, roomFrames = 0;
+                        bool dropWaited = false, ctlWaited = false, roomWaited = false;
+                        dropRun(0.67f, 1, false, dropSerials, dropFrames, dropWaited);
+                        const Img dropImg = imgNow();
+                        const int dropWrong = patWrong(dropImg);
+                        const mv::UpscaleState dropState = mv::focus_upscale_state();
+                        const std::string dropLine = log_last("focus textures: memory short: size change");
+                        const int dropErr = errors("focus textures drop first");
+                        dropRun(0.5f, 1, true, ctlSerials, ctlFrames, ctlWaited);
+                        (void)errors("focus textures drop first control");
+                        dropRun(0.58f, 2, false, roomSerials, roomFrames, roomWaited);
+                        const int roomErr = errors("focus textures drop first room");
+                        const bool dropOk = dropWaited && dropSerials == 0 && dropFrames < 80 && dropWrong == 0 &&
+                                            dropImg.w == 128 && dropImg.h == 64 && dropState.off == mv::UpscaleOff::kNone &&
+                                            dropState.drawnW == 42 &&
+                                            dropLine.find("done, the new set made") != std::string::npos &&
+                                            dropErr == 0;
+                        const bool roomOk = !roomWaited && roomSerials > 0 && roomErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus textures drop first: memory short, 32 -> 42 a view: waited=%d, "
+                            "images published while it waited %llu, done after %d frames; image %ux%u "
+                            "pattern_wrong=%d, drawn %u (off=%d); errors=%d -> %s\n",
+                            dropWaited, static_cast<unsigned long long>(dropSerials), dropFrames, dropImg.w,
+                            dropImg.h, dropWrong, dropState.drawnW, static_cast<int>(dropState.off), dropErr,
+                            dropOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n", dropLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus textures drop first control: the hold off: %llu image(s) "
+                            "published from the capped views while it waited (waited=%d) -> %s\n",
+                            static_cast<unsigned long long>(ctlSerials), ctlWaited,
+                            ctlWaited && ctlSerials > 0 ? "FAIL as it must" : "CHECK");
+                        std::printf(
+                            "d3d12 multiview gate focus textures drop first room: memory with room, 42 -> 36 a view: "
+                            "waited=%d, images published %llu; errors=%d -> %s\n",
+                            roomWaited, static_cast<unsigned long long>(roomSerials), roomErr,
+                            roomOk ? "PASS" : "CHECK");
+                        check(dropOk && roomOk && ctlWaited && ctlSerials > 0,
+                              "focus textures: with memory short the old set goes first, the image held meanwhile "
+                              "and right after; with room, today's order");
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(650));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
                         for (int i = 0; i < 4; ++i) frameUp(1.0f);
                         uint32_t upW1 = 0, upH1 = 0;
                         mv::focus_upscale_texture_size(upW1, upH1);
