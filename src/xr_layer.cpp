@@ -19,6 +19,7 @@
 #include "probe/pix_capture.h"
 #include "xr.h"
 #include "layer/xr_clock.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/implicit_start.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
@@ -496,6 +497,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(PathToString)
 #undef SIMQVFR_LOAD
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
+    // The paced frame generator ([experiment] framegen_engine=paced): in the runtime's place for everything above.
+    if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info()))
+        framegen_paced::wrap_dispatch(d, read_live(live.ini.c_str()));
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);

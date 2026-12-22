@@ -340,9 +340,11 @@ if(SIM_QVFR_FFX)
   set_property(SOURCE src/engine/fsr_upscale.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_FFX)
 endif()
 if(SIM_QVFR_NVOF_INCLUDE)
-  # Only nvof_flow.cpp (D3D11) and d3d12_vectors.cpp (D3D12) include NVIDIA's optical flow headers.
+  # Only nvof_flow.cpp, framegen_paced/flow.cpp (D3D11) and d3d12_vectors.cpp (D3D12) include NVIDIA's optical flow headers.
   set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
   set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF)
+  set_property(SOURCE src/layer/framegen_paced/flow.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
+  set_property(SOURCE src/layer/framegen_paced/flow.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF)
   if(EXISTS "${SIM_QVFR_NVOF_INCLUDE}/nvOpticalFlowD3D12.h")
     set_property(SOURCE src/engine/d3d12_vectors.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
     set_property(SOURCE src/engine/d3d12_vectors.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF_D3D12)
@@ -362,6 +364,9 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
   src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
+  src/layer/framegen_paced/hooks.cpp src/layer/framegen_paced/engine.cpp src/layer/framegen_paced/chains.cpp
+  src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
+  src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
   src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
