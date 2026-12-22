@@ -173,10 +173,11 @@ struct LivePlan {
     bool wholeGroups = false;  // (kLiveWholeGroups) its dispatches aren't cut to the region
 };
 
-// The plan: each shader's own rules (its hash and stage), else the wildcard rules (hash 0) of its stage whose cbuffer it
-// binds; each rule's cbuffer found among the root signature's root CBVs (rows copied: the largest a rule gives) or root
-// constants (rows: 32-bit values in fours). A cbuffer reached otherwise (a descriptor table, or not in the root
-// signature) holds the launch size: its eyes would read launch-size values.
+// The plan: each shader's own rules (its hash and stage) for the cbuffers they name, and the wildcard rules (hash 0) of
+// its stage for every other cbuffer it binds (a shader with rules of its own for one cbuffer still reads the wildcard's
+// rows of another it binds); each rule's cbuffer found among the root signature's root CBVs (rows copied: the largest a
+// rule gives) or root constants (rows: 32-bit values in fours). A cbuffer reached otherwise (a descriptor table, or not
+// in the root signature) holds the launch size: its eyes would read launch-size values.
 inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* shaders, size_t n,
                           const RootShape* root) {
     LivePlan plan;
@@ -184,22 +185,22 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
     for (size_t s = 0; s < n; ++s) {
         const LiveShader& sh = shaders[s];
         if (!sh.stage) continue;
-        bool own = false;
+        std::vector<uint32_t> own;  // (the cbuffers its own rules name: space << 16 | register)
         for (const LiveRule& r : rules)
             if (r.shader && r.shader == sh.hash && (r.stage & sh.stage)) {
                 picked.push_back(&r);
-                own = true;
+                own.push_back(r.space << 16 | (r.reg & 0xffff));
             }
-        if (own) {
-            if (!plan.shader) plan.shader = sh.hash;
-            continue;
-        }
-        for (const LiveRule& r : rules)
+        if (!own.empty() && !plan.shader) plan.shader = sh.hash;
+        for (const LiveRule& r : rules) {
+            const uint32_t cb = r.space << 16 | (r.reg & 0xffff);
             if (!r.shader && (r.stage & sh.stage) && sh.cbvsKnown &&
-                std::find(sh.cbvs.begin(), sh.cbvs.end(), r.space << 16 | (r.reg & 0xffff)) != sh.cbvs.end()) {
+                std::find(own.begin(), own.end(), cb) == own.end() &&
+                std::find(sh.cbvs.begin(), sh.cbvs.end(), cb) != sh.cbvs.end()) {
                 picked.push_back(&r);
                 if (!plan.shader) plan.shader = sh.hash;
             }
+        }
     }
     plan.known = !picked.empty();
     for (const LiveRule* r : picked) {

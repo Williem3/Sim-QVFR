@@ -103,6 +103,12 @@ inline uint32_t live_outside(const LiveEyes& le, D3D12_RECT (&out)[2]) {
     return n;
 }
 
+// What lies outside the region in one room texture (`width` x `height` as made: two eyes side by side, at any size, a
+// half or quarter resolution one too) at `mip`, in that mip's own pixels: the strip right of both eyes' live width and
+// the one below the live height (the region's place in the room as live_move_x/y put it). The count of non-empty rects.
+inline uint32_t live_outside_room(const LiveEyes& le, uint32_t width, uint32_t height, uint32_t mip,
+                                  D3D12_RECT (&out)[2]);
+
 // The settle: a new share is taken once it has stood for `frames` frames (a slider moved step by step is one change).
 struct LiveSettle {
     uint32_t frames = 30;
@@ -134,7 +140,7 @@ enum class LiveHold : uint8_t {
     kNoSlots,  // focus textures off: a list reads the latest geometry, not its frame's (drawn and composed may differ)
     kMod,      // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
     kPass,     // a pass the region can't serve ran (named once in the log): until the periphery is asked again
-    kConstRoom,  // our patched copies of the game's constants ran out of room in a frame
+    kConstRoom,  // our patched copies of the game's constants ran out of room (our ring: the GPU behind)
     // The focus fits slice 1 (eyes and focus views one call, one constant buffer): the focus textures are made for the
     // live region; until they are in use (kWaitSet), or for good while they are refused (kNoSet, the line above says
     // why).
@@ -161,7 +167,7 @@ inline const char* live_hold_name(LiveHold h) {
         case LiveHold::kPass:
             return "a pass the region can't serve ran (the line above names it)";
         case LiveHold::kConstRoom:
-            return "our patched copies of the game's constants ran out of room in a frame";
+            return "our patched copies of the game's constants ran out of room (our ring: the GPU behind)";
         case LiveHold::kWaitSet:
             return "the focus fits slice 1: its focus textures are being made for the live region (the eyes need a "
                    "call of their own)";
@@ -182,14 +188,16 @@ inline LiveHold live_hold(bool key, bool opted, uint32_t launchW, uint32_t launc
 }
 
 // A room's clear outside the region: due once per region and per room as made (`generation`: a room re-created at
-// the same address is another room and is cleared again). `kept`: what was last cleared at that address.
+// the same address is another room and is cleared again) and per `epoch` (it rises each time the frames go back to
+// the launch size: those frames draw the outside again, so the same region asked after them is cleared again).
+// `kept`: what was last cleared at that address.
 struct LiveCleared {
-    uint64_t generation = 0, region = 0;
+    uint64_t generation = 0, region = 0, epoch = 0;
     bool any = false;
 };
-inline bool live_clear_due(LiveCleared& kept, uint64_t generation, uint64_t region) {
-    const bool due = !kept.any || kept.generation != generation || kept.region != region;
-    kept = {generation, region, true};
+inline bool live_clear_due(LiveCleared& kept, uint64_t generation, uint64_t region, uint64_t epoch = 0) {
+    const bool due = !kept.any || kept.generation != generation || kept.region != region || kept.epoch != epoch;
+    kept = {generation, region, epoch, true};
     return due;
 }
 
@@ -224,6 +232,31 @@ inline uint32_t live_move_y(const LiveEyes& le, uint64_t y, uint32_t height) {
     const uint64_t live = std::min<uint64_t>(height, static_cast<uint64_t>(std::llround(height * le.fy())));
     return static_cast<uint32_t>(std::llround(static_cast<double>(std::min<uint64_t>(y, height)) * live / height));
 }
+inline uint32_t live_outside_room(const LiveEyes& le, uint32_t width, uint32_t height, uint32_t mip,
+                                  D3D12_RECT (&out)[2]) {
+    if (!le.on() || !width || !height || mip > 15) return 0;
+    const uint32_t wm = std::max(1u, width >> mip), hm = std::max(1u, height >> mip), up = (1u << mip) - 1;
+    const uint32_t rw = std::min(wm, (live_move_x(le, width, width) + up) >> mip);
+    const uint32_t rh = std::min(hm, (live_move_y(le, height, height) + up) >> mip);
+    uint32_t n = 0;
+    if (rw < wm) out[n++] = {static_cast<LONG>(rw), 0, static_cast<LONG>(wm), static_cast<LONG>(hm)};
+    if (rh < hm && rw) out[n++] = {0, static_cast<LONG>(rh), static_cast<LONG>(rw), static_cast<LONG>(hm)};
+    return n;
+}
+
+// Work of ours recorded into a game's list for live eyes: a patch (barriers, a dispatch, compute root arguments), a
+// render target or depth clear, a compute room's clear (barriers, copies). Why it can't be recorded there (null: it
+// can): never inside a render pass, in a bundle or on a copy list; target clears on a direct list only. A compute list
+// takes patches and copies (ACE's async compute).
+enum class LiveRecord : uint8_t { kPatch, kTargetClear, kUavClear };
+inline const char* live_record_refused(bool renderPass, D3D12_COMMAND_LIST_TYPE type, LiveRecord what) {
+    if (renderPass) return "inside a render pass (no barrier, dispatch, clear or copy of ours there)";
+    if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE) return "in a bundle (no barrier, clear or copy there)";
+    if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) return nullptr;
+    if (type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return "on a list that is neither direct nor compute";
+    return what == LiveRecord::kTargetClear ? "on a compute list (target clears are a direct list's)" : nullptr;
+}
+
 // A copy between two rooms (sizes as the game made them): the source box (null: the whole source) and the destination
 // point moved into the region. False with `why`: it can't be moved to whole pixels (the box's moved size differs from
 // its moved place in the destination). `empty`: nothing of it lies in the region (skipped).

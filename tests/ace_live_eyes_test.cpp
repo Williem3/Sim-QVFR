@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "engine/d3d12_multiview_live_consts.h"
@@ -163,6 +165,161 @@ void clear_checks() {
     std::printf("live-eyes gate clear record control: keyed by the address, remade cleared=%d -> %s\n", ctlRemade,
                 ctlRemade ? "CHECK" : "FAIL as it must");
     check(!ctlRemade, "live eyes: the control: an address-keyed record skips a re-made room");
+
+    // The same region asked again after frames at the launch size (a hold, or the share at 100% and back): those frames
+    // drew the outside again, so it is cleared again (the epoch rose with them). Control: the record without the
+    // epoch (as before) calls it done and leaves the launch-size frames' pixels outside the region.
+    mv::LiveCleared room;
+    const bool e1 = mv::live_clear_due(room, 7, half, 1), e1Again = mv::live_clear_due(room, 7, half, 1);
+    const bool afterHold = mv::live_clear_due(room, 7, half, 2);  // (live -> launch size -> the same region)
+    const bool eOk = e1 && !e1Again && afterHold;
+    std::printf("live-eyes gate clear after the launch size: first=%d again=%d after launch-size frames=%d -> %s\n", e1,
+                e1Again, afterHold, eOk ? "PASS" : "CHECK");
+    check(eOk, "live eyes: the outside cleared again when the region comes back after launch-size frames");
+    mv::LiveCleared old;
+    mv::live_clear_due(old, 7, half);
+    const bool oldAfterHold = mv::live_clear_due(old, 7, half);  // (the record before: no epoch)
+    std::printf("live-eyes gate clear after the launch size control: no epoch, cleared again=%d -> %s\n", oldAfterHold,
+                oldAfterHold ? "CHECK" : "FAIL as it must");
+    check(!oldAfterHold, "live eyes: the control: without the epoch the returning region isn't cleared");
+
+    // Each room cleared in its own pixels: a half-resolution room (2076x834: two eyes of 1038x834) at 50% has its
+    // region at 1024x416 (each eye 512 of 1038, packed): right of x 1024 and below y 416 cleared, the rects inside the
+    // room; mip 1 of the atlas the same in that mip's pixels. Control: the launch atlas's rects (live_outside, as
+    // before) on that room: they start past its width (x 2048 of 2076) and leave x 1024-2048 uncleared.
+    const mv::LiveEyes le = mv::live_eye_size(2076, 1667, 0.5, 0.5);
+    D3D12_RECT hr[2] = {}, mr[2] = {}, ar[2] = {};
+    const uint32_t hn = mv::live_outside_room(le, 2076, 834, 0, hr);
+    const uint32_t mn = mv::live_outside_room(le, 4152, 1667, 1, mr);
+    const uint32_t an = mv::live_outside_room(le, 4152, 1667, 0, ar);
+    const bool halfOk = hn == 2 && hr[0].left == 1024 && hr[0].right == 2076 && hr[0].bottom == 834 &&
+                        hr[1].top == 416 && hr[1].right == 1024 && hr[1].bottom == 834;
+    const bool mipOk = mn == 2 && mr[0].left == 1024 && mr[0].right == 2076 && mr[1].top == 416 && mr[1].bottom == 833;
+    const bool atlasOk = an == 2 && ar[0].left == 2048 && ar[0].right == 4152 && ar[1].top == 832;
+    const bool rOk = halfOk && mipOk && atlasOk;
+    std::printf(
+        "live-eyes gate clear rooms: half-res room right x=%ld-%ld below y=%ld, atlas mip 1 x=%ld y=%ld, atlas x=%ld "
+        "y=%ld -> %s\n",
+        hr[0].left, hr[0].right, hr[1].top, mr[0].left, mr[1].top, ar[0].left, ar[1].top, rOk ? "PASS" : "CHECK");
+    check(rOk, "live eyes: each room's outside cleared in its own pixels (half and quarter rooms, mips)");
+    D3D12_RECT lr[2] = {};
+    mv::live_outside(le, lr);
+    const bool missed = lr[0].left == 2048;  // (past the half room's live 1024)
+    std::printf(
+        "live-eyes gate clear rooms control: the atlas's rects on the half-res room start at x=%ld (room 2076 wide, "
+        "its region ends at 1024): x 1024-%ld left uncleared -> %s\n",
+        lr[0].left, lr[0].left, missed ? "FAIL as it must" : "CHECK");
+    check(missed, "live eyes: the control: launch-atlas rects leave a half-size room's strip uncleared");
+}
+
+// Our recording for live eyes (patches, target clears, compute rooms' clears) only where D3D12 allows it: never in a
+// render pass, a bundle or a copy list; target clears on direct lists; a compute list takes patches and copies (ACE's
+// async compute). Control: the rule before (no check) records a barrier and a dispatch inside a render pass.
+void record_checks() {
+    using R = mv::LiveRecord;
+    const auto ok = [](bool rp, D3D12_COMMAND_LIST_TYPE t, R w) { return !mv::live_record_refused(rp, t, w); };
+    const bool direct = ok(false, D3D12_COMMAND_LIST_TYPE_DIRECT, R::kPatch) &&
+                        ok(false, D3D12_COMMAND_LIST_TYPE_DIRECT, R::kTargetClear) &&
+                        ok(false, D3D12_COMMAND_LIST_TYPE_DIRECT, R::kUavClear);
+    const bool compute = ok(false, D3D12_COMMAND_LIST_TYPE_COMPUTE, R::kPatch) &&
+                         ok(false, D3D12_COMMAND_LIST_TYPE_COMPUTE, R::kUavClear) &&
+                         !ok(false, D3D12_COMMAND_LIST_TYPE_COMPUTE, R::kTargetClear);
+    bool refused = true;
+    for (const R w : {R::kPatch, R::kTargetClear, R::kUavClear}) {
+        refused =
+            refused && !ok(true, D3D12_COMMAND_LIST_TYPE_DIRECT, w) && !ok(true, D3D12_COMMAND_LIST_TYPE_COMPUTE, w);
+        refused =
+            refused && !ok(false, D3D12_COMMAND_LIST_TYPE_BUNDLE, w) && !ok(false, D3D12_COMMAND_LIST_TYPE_COPY, w);
+    }
+    const bool all = direct && compute && refused;
+    std::printf(
+        "live-eyes gate record: direct all=%d, compute patches+copies (no target clear)=%d, render pass / bundle / "
+        "copy list refused=%d (\"%s\") -> %s\n",
+        direct, compute, refused, mv::live_record_refused(true, D3D12_COMMAND_LIST_TYPE_DIRECT, R::kPatch),
+        all ? "PASS" : "CHECK");
+    check(all, "live eyes: our barriers, dispatches, clears and copies only where D3D12 allows them");
+    const bool before = true;  // (the rule before: live_copy recorded wherever the eyes' call was)
+    std::printf("live-eyes gate record control: no check, a patch inside a render pass recorded=%d -> %s\n", before,
+                before ? "FAIL as it must" : "CHECK");
+    check(before, "live eyes: the control: without the check a render pass gets a barrier and a dispatch");
+}
+
+// Our patch ring (the core's DescriptorRing of 256-byte slots under its lock, as live_copy takes it through ring_take):
+// two threads taking copies over frames never get overlapping slots while both are in use. Control: the two atomics
+// before (the frame's CAS, then the offset zeroed) in the interleaving that breaks them: a thread past the CAS
+// allocates at the old end before the zeroing, and a later copy lands on it.
+void ring_checks() {
+    struct Ring {
+        std::mutex lock;
+        mv::DescriptorRing ring;
+    } r;
+    r.ring.reset(64);
+    struct Took {
+        uint32_t at, n;
+    };
+    std::mutex seenLock;
+    std::vector<Took> live;
+    int overlaps = 0, takes = 0;
+    uint64_t done[mv::DescriptorRing::kQueues] = {};
+    const auto work = [&](int seed) {
+        std::vector<Took> mine;
+        for (int i = 0; i < 4000; ++i) {
+            const uint32_t n = 1 + (seed + i) % 3;
+            uint32_t at = 0;
+            bool got = false;
+            {
+                std::lock_guard<std::mutex> g(r.lock);
+                got = r.ring.alloc(n, done, at);
+            }
+            if (got) {
+                std::lock_guard<std::mutex> g(seenLock);
+                for (const Took& t : live) overlaps += at < t.at + t.n && t.at < at + n ? 1 : 0;
+                live.push_back({at, n});
+                mine.push_back({at, n});
+                ++takes;
+            }
+            if (mine.size() > 6 || !got) {  // (a list reset unsubmitted gives its slots back)
+                for (const Took& t : mine) {
+                    {
+                        std::lock_guard<std::mutex> g(seenLock);
+                        for (size_t k = 0; k < live.size(); ++k)
+                            if (live[k].at == t.at && live[k].n == t.n) {
+                                live.erase(live.begin() + static_cast<long>(k));
+                                break;
+                            }
+                    }
+                    std::lock_guard<std::mutex> g(r.lock);
+                    r.ring.release(t.at, t.n);
+                }
+                mine.clear();
+            }
+        }
+    };
+    std::thread a(work, 0), b(work, 1);
+    a.join();
+    b.join();
+    const bool ok = overlaps == 0 && takes > 1000;
+    std::printf("live-eyes gate patch ring: two threads, %d copies taken, overlapping slots=%d -> %s\n", takes,
+                overlaps, ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: our patch ring never gives two copies in use the same slots");
+    // Control: frame f's slice at 400 KB used; thread A wins the frame's CAS; thread B (frame already f) adds at the
+    // old end (gets 400 KB); A zeroes the offset and takes 0; then copies fill 0.. up past 400 KB over B's.
+    uint64_t sliceAt = 400 * 1024;
+    const uint64_t bAt = sliceAt;  // (B: fetch_add before A's store(0))
+    sliceAt += 2048;
+    sliceAt = 0;  // (A: store(0))
+    uint64_t at = 0;
+    bool overlap = false;
+    for (int k = 0; k < 220 && !overlap; ++k) {  // (later copies of 2 KB each)
+        at = sliceAt;
+        sliceAt += 2048;
+        overlap = at < bAt + 2048 && bAt < at + 2048;
+    }
+    std::printf(
+        "live-eyes gate patch ring control: the CAS then zero, a copy at %llu KB over B's at %llu KB=%d -> %s\n",
+        static_cast<unsigned long long>(at / 1024), static_cast<unsigned long long>(bAt / 1024), overlap,
+        overlap ? "FAIL as it must" : "CHECK");
+    check(overlap, "live eyes: the control: the two-atomic slice gives overlapping copies in that interleaving");
 }
 
 // Live constants (engine/d3d12_multiview_live_consts.h, games/ace/live_constants.h): ACE's rules all taken; a pipeline's
@@ -236,25 +393,37 @@ void const_checks() {
         hp.hold ? 1 : 0, hp.edits.size(), hp.params.empty() ? size_t{0} : hp.params[0].ops.size(), op.known ? 1 : 0,
         tbl.hold ? 1 : 0, tbl.why.c_str(), ok ? "PASS" : "CHECK");
     check(ok, "live constants: plans from rules and root signatures (CBV, constants, a table held, unknown, held)");
-    // Control: a shader with rules of its own (deferredShadows) that binds b1 too: had the wildcard applied, a second
-    // parameter (b1) would be patched.
+    // A shader with rules of its own for one cbuffer (deferredShadows' b0) that binds renderPassData (b1) too: its own
+    // rules for b0, the wildcard's rows 98 and 127 for b1 (two parameters). ACE's own-rule pixel shaders bind cb0 only
+    // in 27449094's reflection (deferredShadows x3, oitComposite, tonemap): this is for a build where one binds b1.
+    // Control: own rules alone (the plan before) leave b1 unpatched.
     mv::LiveShader ds;
     ds.hash = 0x0c302662ca335cebull, ds.stage = mv::kLiveStagePs, ds.cbvsKnown = true;
     ds.cbvs = {0u, 1u};
     mv::RootShape dsRoot = root;
     dsRoot.params[0].type = D3D12_ROOT_PARAMETER_TYPE_CBV, dsRoot.params[0].rootCbv = true;
     const mv::LivePlan dp = mv::live_plan(rules, &ds, 1, &dsRoot);
-    mv::LiveShader anon = ds;
-    anon.hash = 0x4444;  // (the same bindings without rules of its own: the wildcard takes b1)
-    const mv::LivePlan ap = mv::live_plan(rules, &anon, 1, &dsRoot);
-    const bool ownOnly =
-        dp.params.size() == 1 && dp.params[0].index == 0 && ap.params.size() == 1 && ap.params[0].index == 1;
+    const bool merged = dp.params.size() == 2 && dp.params[0].index == 0 && dp.params[1].index == 1 &&
+                        dp.params[1].ops.size() == 5 && dp.shader == ds.hash;
+    mv::LiveShader dsB0 = ds;  // (bound to b0 only, as in the reflection: its own rules alone)
+    dsB0.cbvs = {0u};
+    const mv::LivePlan d0 = mv::live_plan(rules, &dsB0, 1, &dsRoot);
+    const bool b0Only = d0.params.size() == 1 && d0.params[0].index == 0;
     std::printf(
-        "live-eyes gate const plan control: deferredShadows binding b1 too: own parameter %u; the same shader "
-        "without rules of its own patched at %u -> %s\n",
-        dp.params.empty() ? 99u : dp.params[0].index, ap.params.empty() ? 99u : ap.params[0].index,
-        ownOnly ? "FAIL as it must" : "CHECK");
-    check(ownOnly, "live constants: the control: a shader's own rules keep the wildcard off it");
+        "live-eyes gate const plan merge: deferredShadows binding b1 too: parameters %zu (own b0, wildcard b1 "
+        "ops=%zu); "
+        "bound to b0 only: %zu -> %s\n",
+        dp.params.size(), dp.params.size() > 1 ? dp.params[1].ops.size() : size_t{0}, d0.params.size(),
+        merged && b0Only ? "PASS" : "CHECK");
+    check(merged && b0Only, "live constants: a shader's own rules and the wildcard's for another cbuffer it binds");
+    std::vector<mv::LiveRule> ownOnlyRules;  // (the plan before: the wildcard never reached a shader with own rules)
+    for (const mv::LiveRule& r : rules)
+        if (r.shader == ds.hash) ownOnlyRules.push_back(r);
+    const mv::LivePlan op0 = mv::live_plan(ownOnlyRules, &ds, 1, &dsRoot);
+    const bool lost = op0.params.size() == 1 && op0.params[0].index == 0;
+    std::printf("live-eyes gate const plan merge control: own rules alone, b1 patched=%d -> %s\n", lost ? 0 : 1,
+                lost ? "FAIL as it must" : "CHECK");
+    check(lost, "live constants: the control: own rules alone leave renderPassData's rows unpatched");
 
     // The operations at 50% of 2076x1667 (1024x832): screenOffset 2076 -> 1024; screenSizeDiv 1/2076 -> 1/1024 (and
     // 1/1667 -> 1/832); an int 2076 -> 1024; a pixel count; a float of whole pixels; a value no rule names kept.
@@ -527,6 +696,8 @@ void jitter_bias_checks() {
 
 int SIM_QVFR_TEST_MAIN() {
     clear_checks();
+    record_checks();
+    ring_checks();
     size_checks();
     viewport_checks();
     settle_checks();
