@@ -787,7 +787,13 @@ pass and switches them in. What each side does:
   mv12_aa_trace=1` (off by default) names, once per pipeline, each pass kept single that reads three or more textures
   and writes one of the eye's or the atlas's size, with every binding: `focus aa: trace: dispatch|draw <p> (vs/cs <hash>
   ps <hash>) GxGxG kept single (<why>); reads N: [t<r> space <s>: <p> WxH fmt F view fmt V, a room|copied from a
-  room|made from a room by a pass|not a room[, the final pass's input]] ...; writes: [...]`.
+  room|made from a room by a pass|not a room[, the final pass's input]] ...; writes: [...]`. With it on, the compute
+  shaders made are kept (64 MB at most) and a dispatch it names has its DXIL saved once beside the session log
+  (`focus aa: trace shader: cs <hash> (<why>) N B saved to logs\mv12-aa-trace\cs_<hash>.dxil`, or `... not saved: its
+  bytes weren't kept ...`), its root arguments said once (`focus aa: trace args: cs <hash> (pipeline <p>) root
+  arguments at its dispatch #N: [p<i> table|constants|CBV|SRV|UAV ...]`) and its root CBVs' rows 0-3 copied on the GPU
+  and said a few frames later (`focus aa: trace cb values: pipeline <p> (cs <hash>) ..., root CBV param <i> va <a>,
+  rows 0-3: r0 = (...) ...`); the hash is the FNV-1a of the shader's bytes, as the trace line prints it.
   The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
   shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
   out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
