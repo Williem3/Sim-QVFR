@@ -32,6 +32,7 @@
 #include "dev_build.h"
 #include "engine/periphery_mip.h"
 #include "engine/upscale_service.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
@@ -158,6 +159,7 @@ void live_resolution(const LiveSettings& l) {
 // (IniSnapshot::framegenOnly).
 void live_apply_framegen(const LiveSettings& l) {
     framegen_note_ini_applied();
+    framegen_paced::live(l);  // (nothing where engine core runs)
     if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
         framegen_live_on(l.fgOn);
         framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);

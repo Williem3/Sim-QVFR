@@ -32,6 +32,7 @@
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/layer.h"
 #include "layer/menu_features.h"
 #include "probe/hang_watch.h"
@@ -348,9 +349,11 @@ void menu_open(int64_t now) {
         }
         // Sim-QVFR's own frame generation (layer/framegen.h; GameFeatures::frameGen: LMU, ACE, Assetto Corsa): its section
         // on the Perf. Enhancers page while a launch with it on runs, and the refresh to show the kick-in as fps.
-        menu.model.launch.ownFg = experiment.framegen && game && game->info() && game->info()->features.frameGen;
+        const bool paced = framegen_paced::has_session();  // (experiment.framegen is off for its session)
+        menu.model.launch.ownFg =
+            (experiment.framegen || paced) && game && game->info() && game->info()->features.frameGen;
         menu.model.launch.ownFgInterp = menu.model.launch.ownFg && framegen_supports_interpolate();
-        menu.model.launch.refreshHz = framegen_refresh_hz();
+        menu.model.launch.refreshHz = paced ? framegen_paced::refresh_hz() : framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
