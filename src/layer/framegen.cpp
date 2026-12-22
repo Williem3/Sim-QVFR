@@ -3753,6 +3753,32 @@ void framegen_live_disocclusion_bg(bool on) {
     }
 }
 
+int framegen_mode_ini(const wchar_t* ini) {
+    wchar_t modeText[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", modeText, 32, ini);
+    return static_cast<int>(warp_mode_of(modeText));
+}
+
+void framegen_live_mode(int mode) {
+    const FramegenMode nextMode =
+        mode == static_cast<int>(FramegenMode::Copy)          ? FramegenMode::Copy
+        : mode == static_cast<int>(FramegenMode::Interpolate) ? FramegenMode::Interpolate
+                                                              : FramegenMode::Extrapolate;
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.mode == nextMode)
+        return;
+    const FramegenMode was = warpSettings.mode;
+    warpSettings.mode = nextMode;
+    fg.pacer.cover = warpSettings.cover && warpSettings.mode != FramegenMode::Copy;
+    fg.candidate.interpHeld = false;
+    fg.kept.interpHeld = false;
+    if (framegen_d3d12_native_active())
+        framegen_d3d12_native_interp_reset();
+    logf("live: framegen_mode %s (was %s)", warp_mode_name(nextMode), warp_mode_name(was));
+}
+
+bool framegen_supports_interpolate() { return framegen_d3d12_native_active(); }
+
 // framegen_sweep's step k's settings applied (no ini write), its line, its headset label. Frame generation off: the
 // guards' SweepOff block at the game's next xrWaitFrame (framegen_wait), the same live disarm as Automatic's full rate
 // (a slot owed or an early wait pending finishes the split way first); on again: armed at the next xrWaitFrame.

@@ -36,8 +36,9 @@ enum class MenuItem {
     Overlay, OverlayYaw, OverlayPitch, OverlayWidth, Clock, ClockYaw, ClockPitch, MenuYaw, MenuPitch, MenuWidth,
     // The page switch.
     Page,
-    // Sim-QVFR's own frame generation (layer/framegen.h): Automatic or Fixed 2x, its kick-in and its headroom.
-    OwnFgAutomatic, OwnFgBelow, OwnFgHeadroom,
+    // Sim-QVFR's own frame generation (layer/framegen.h): Automatic or Fixed 2x, pacing (Lowest Latency / Picture
+    // Perfect), kick-in and headroom.
+    OwnFgAutomatic, OwnFgPacing, OwnFgBelow, OwnFgHeadroom,
     // The View crop page (QVFR, [crop], fov_crop.h), and the Helmet page ([helmet], helmet.h).
     Crop, CropTop, CropBottom, CropOuter, CropInner, Helmet, HelmetRim, HelmetCorners, HelmetLight, HelmetDebug,
     Visor, HelmetSize, HelmetHeight, HelmetDepth, HelmetDetail,
@@ -171,9 +172,11 @@ struct MenuValues {
     bool hotkeyFooter = true; // [menu] hotkey_footer: the in-game hotkeys listed under the panel
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;  // [cpu] isolate_main_thread: the main thread's core to itself
     bool turbo = kTurbo.def != 0;  // [cpu] turbo: the game's xrWaitFrame returns at once (layer/turbo.h)
-    // [experiment] framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent (live)
+    // [experiment] framegen_automatic, framegen_mode, framegen_auto_below_percent, framegen_auto_headroom_percent (live)
     bool fgOn = kFramegenOn.def != 0;  // [experiment] framegen (the Mode's Off; live while a launch with it on runs)
     bool fgAutomatic = kFramegenAutomatic.def != 0;
+    bool fgInterpolate = false;        // [experiment] framegen_mode: Picture Perfect (interpolate) vs Lowest Latency
+    bool fgCopy = false;               // manual [experiment] framegen_mode=copy preserved unless OwnFgPacing is toggled
     int fgAutoBelow = kFramegenAutoBelow.def, fgAutoHeadroom = kFramegenAutoHeadroom.def;
     bool crop = false;        // [crop] enabled (QVFR)
     int cropTop = 0, cropBottom = 0, cropOuter = 0, cropInner = 0;  // [crop] top, bottom, outer, inner: percent
@@ -240,9 +243,11 @@ struct MenuLaunch {
     // On as saved but off for this run: NVIDIA's optical flow takes the cars' motion for DLSS (engine/flow_cars.h). The
     // switch shows greyed (its value says so, a note says why) and doesn't change; the saved value is kept.
     bool carLightFlowOff = false;
-    // Sim-QVFR's own frame generation runs in this launch ([experiment] framegen): its section on the Game page, and the
-    // headset's refresh (Hz, 0 not known yet) to show the kick-in as fps.
+    // Sim-QVFR's own frame generation runs in this launch ([experiment] framegen): its section on the Game page,
+    // whether Picture Perfect (bidirectional interpolation) is supported on this backend, and the headset's refresh
+    // (Hz, 0 not known yet) to show the kick-in as fps.
     bool ownFg = false;
+    bool ownFgInterp = false;
     double refreshHz = 0;
     // The Showcase section on the Headset page (GameFeatures::showcase), as objectDetail; why Stock can't run now, if so.
     bool showcase = false;

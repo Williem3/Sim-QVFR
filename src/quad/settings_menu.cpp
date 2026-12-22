@@ -119,6 +119,7 @@ constexpr Spec kSpecs[] = {
     // The page switch.
     {MenuItem::Page, I18N(L"Page"), 0, 1, 1},
     {MenuItem::OwnFgAutomatic, I18N(L"Mode"), 0, 1, 1},
+    {MenuItem::OwnFgPacing, I18N(L"Frame pacing"), 0, 1, 1},
     {MenuItem::OwnFgBelow, I18N(L"Use 2x below"), kFramegenAutoBelow.min, kFramegenAutoBelow.max, kFramegenAutoBelow.step},
     {MenuItem::OwnFgHeadroom, I18N(L"Headroom before full rate"), kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max,
      kFramegenAutoHeadroom.step},
@@ -469,8 +470,10 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         }
     } else if (page == MenuPage::Game) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
-        if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
+        if (l.ownFg) {  // Sim-QVFR's frame generation: pacing (where supported) and Automatic's two settings
             add({MenuItem::HeadOwnFg, MenuItem::OwnFgAutomatic});
+            if (v.fgOn && l.ownFgInterp)
+                items.push_back(MenuItem::OwnFgPacing);
             if (v.fgOn && v.fgAutomatic)
                 add({MenuItem::OwnFgBelow, MenuItem::OwnFgHeadroom});
         }
@@ -825,6 +828,11 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
             mv.fgAutomatic = now == 2;
         return true;
     }
+    if (item == MenuItem::OwnFgPacing) {  // Lowest Latency (extrapolate) <-> Picture Perfect (interpolate)
+        menu.values.fgInterpolate = !menu.values.fgInterpolate;
+        menu.values.fgCopy = false;
+        return true;
+    }
     if (item == MenuItem::CarLightOn && menu.launch.carLightFlowOff)  // greyed: off while the optical flow runs
         return false;
     if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
@@ -914,6 +922,12 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.turbo = ini_flag(ini, kTurbo);
     v.fgOn = ini_flag(ini, kFramegenOn);
     v.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    {
+        wchar_t modeText[32] = {};
+        GetPrivateProfileStringW(kFramegenModeSection, kFramegenModeKey, L"extrapolate", modeText, 32, ini);
+        v.fgInterpolate = _wcsicmp(modeText, L"interpolate") == 0;
+        v.fgCopy = _wcsicmp(modeText, L"copy") == 0;
+    }
     v.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
     v.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     v.crop = ini_flag(ini, kCropEnabled);
@@ -1003,6 +1017,9 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
     ok &= write(ini, kTurbo, v.turbo ? 1 : 0);
     ok &= write(ini, kFramegenOn, v.fgOn ? 1 : 0);  // (live: framegen_live_on; a launch with it off has no section)
     ok &= write(ini, kFramegenAutomatic, v.fgAutomatic ? 1 : 0);
+    if (v.fgInterpolate || v.fgCopy || ini_has(ini, kFramegenModeSection, kFramegenModeKey))
+        ok &= ini_put(ini, kFramegenModeSection, kFramegenModeKey,
+                      v.fgCopy ? L"copy" : (v.fgInterpolate ? L"interpolate" : L"extrapolate"));
     ok &= write(ini, kFramegenAutoBelow, v.fgAutoBelow);
     ok &= write(ini, kFramegenAutoHeadroom, v.fgAutoHeadroom);
     return ok;
@@ -1571,6 +1588,8 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.turbo);
         else if (items[i] == MenuItem::OwnFgAutomatic)
             line.value = w.t(!v.fgOn ? I18N(L"Off") : v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
+        else if (items[i] == MenuItem::OwnFgPacing)
+            line.value = w.t(v.fgInterpolate ? I18N(L"Picture Perfect") : I18N(L"Lowest Latency"));
         else if (items[i] == MenuItem::OwnFgBelow)  // fps at the headset's refresh, the share beside it
             line.value = menu.launch.refreshHz > 0
                              ? w.f(I18N(L"{fps} fps ({percent}%)"),
