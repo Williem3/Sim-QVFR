@@ -1533,6 +1533,43 @@ float4 path_holds(float3 c, float2 a, float2 b) {
     c = lerp(c, float3(1, 0.9, 0), max(flags_at(a), flags_at(b)));
     return float4(c, 1);
 }
+// Search for a moving foreground object in N whose extrapolated N+0.5 position advances over background pixel q.
+// Single flat loop (8 directions x 2 radii = 16 taps, only when a nearer surface exists within ~24 px of q).
+bool extrap_find_car(float2 q, float dq0, out float2 pOut) {
+    pOut = q;
+    if (thr.z <= 1)
+        return false;
+    float dNear = dq0;
+    dNear = min(dNear, min(distance_at(q + float2(24, 0)), distance_at(q - float2(24, 0))));
+    dNear = min(dNear, min(distance_at(q + float2(0, 24)), distance_at(q - float2(0, 24))));
+    dNear = min(dNear, min(distance_at(q + float2(18, 18)), distance_at(q - float2(18, 18))));
+    dNear = min(dNear, min(distance_at(q + float2(18, -18)), distance_at(q - float2(18, -18))));
+    if (!(dq0 > dNear * thr.z))
+        return false;
+    const float2 offsets[16] = {
+        float2(12, 0), float2(-12, 0), float2(0, 12), float2(0, -12),
+        float2(9, 9), float2(-9, 9), float2(9, -9), float2(-9, -9),
+        float2(32, 0), float2(-32, 0), float2(0, 32), float2(0, -32),
+        float2(24, 24), float2(-24, 24), float2(24, -24), float2(-24, -24)
+    };
+    [loop] for (int i = 0; i < 16; ++i) {
+        float2 fs = push(q + offsets[i]);
+        if (length(fs) > 1.0) {
+            float2 pc = q - fs;
+            float2 fc = push(pc);
+            pc = q - fc;
+            fc = push(pc);
+            if (length(pc + fc - q) < max(thr.x * 2.0, 1.5)) {
+                float dc = min(distance_at(pc), 65000.0);
+                if (dc * thr.z < dq0) {
+                    pOut = pc;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
@@ -1571,7 +1608,25 @@ float4 shade(float4 pos) {
         }
     }
     float2 fq = push(q);
-    if (length(fq) < misc2.y) {  // still: the gather from q stays at q
+    bool wasStill = length(fq) < misc2.y;
+    float2 p = q - fq;
+    if (!wasStill) {
+        [unroll] for (int i = 1; i < 5; ++i)
+            p = q - push(p);
+    }
+    bool seededCar = false;
+    {
+        float dq0 = min(distance_at(q), 65000.0);
+        float dp0 = wasStill ? dq0 : min(distance_at(p), 65000.0);
+        if (wasStill || dp0 * thr.z >= dq0 || length(p + push(p) - q) > thr.x) {
+            float2 pc;
+            if (extrap_find_car(q, dq0, pc)) {
+                p = pc;
+                seededCar = true;
+            }
+        }
+    }
+    if (wasStill && !seededCar) {
         if (misc.z == 3)
             return float4(lerp(path_holds(float3(0.3, 0.3, 0.3), q, q).rgb, float3(1, 1, 1), uq), 1);
         float4 still = read(q);
@@ -1583,26 +1638,23 @@ float4 shade(float4 pos) {
         still = reactive_shown(still, qd, q, rq);
         return uq > 0 ? ui_shown(still, uq) : still;
     }
-    float2 p = q - fq;
-    [unroll] for (int i = 1; i < 5; ++i)
-        p = q - push(p);
     float2 fp = push(p);
     float residual = length(p + fp - q);
     bool moved = length(fp) > 0.1;
     float blend = 0;
-    if (thr.w > 0) {
+    if (thr.w > 0 && !seededCar) {
         float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
         float apartPx = length(fp - fq);
         float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, apartPx);
         float farther = 0, nearer = 0;
-        if (apart > 0) {
+        if (apart > 0 || unsettled > 0) {
             float dq = max(distance_at(q), 1e-6), dp = max(distance_at(p), 1e-6);
             farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
             nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
         }
-        float disocc = apart * farther;
+        float disocc = max(apart, unsettled) * farther;
         float occ = apart * nearer;
-        blend = cnt.y > 0 ? max(unsettled * (1 - disocc), occ) : max(unsettled, max(disocc, occ));
+        blend = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, max(disocc, occ));
     }
     // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
     float held = max(mismatch(q, fq), mismatch(p, fp));
@@ -1624,9 +1676,9 @@ float4 shade(float4 pos) {
                 farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
                 nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
             }
-            float disocc = apart * farther;
+            float disocc = max(apart, unsettled) * farther;
             float occ = apart * nearer;
-            motion = cnt.y > 0 ? max(unsettled * (1 - disocc), occ) : max(unsettled, max(disocc, occ));
+            motion = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, max(disocc, occ));
         }
         float3 pc = moved ? float3(0, 0.8, 0) : float3(0, 0.35, 0);
         pc = lerp(pc, float3(1, 0, 0), motion);

@@ -103,9 +103,10 @@ bool framegen_d3d12_native_warp_slot(XrSwapchain chain, const NativeD3D12WarpEye
 
 // Offline test helper: verifies native D3D12 barrier helper logic and compiles kWarpShader + kInterpShader entry points.
 bool framegen_d3d12_native_selftest();
-// Offline D3D12 WARP pixel-level gate: runs push_ps + dist_ps + interp_ps on synthetic slow, medium, fast (60 px),
-// diagonal, and varying-velocity car scenes and asserts zero doubling, zero quarter-panel slivers, and zero clipping.
+// Offline D3D12 WARP pixel-level gates: run push_ps + dist_ps + interp_ps (Picture Perfect) and push_ps + ps
+// (Lowest Latency) across symmetric VR driving scenarios and assert zero doubling, slivers, or clipping.
 bool framegen_d3d12_native_interp_warp_selftest();
+bool framegen_d3d12_native_extrap_warp_selftest();
 
 // The guard's composedD3D12: replay compose on a D3D12 session, the D3D12/D3D11On12 backend made (made here at the
 // first call, its outcome logged once). False elsewhere (a D3D11 session, a test with no device).

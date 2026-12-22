@@ -2168,6 +2168,311 @@ bool framegen_d3d12_native_interp_warp_selftest() {
     return allPassed;
 }
 
+bool framegen_d3d12_native_extrap_warp_selftest() {
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return false;
+    ComPtr<IDXGIAdapter> warpAdapter;
+    if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter))))
+        return false;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+        return false;
+
+    NativeD3D12 n{};
+    if (!native_init(n, device.Get(), nullptr)) {
+        native_shutdown(n);
+        return false;
+    }
+    if (!native_make_pso(device.Get(), n.rootSig.Get(), n.vsBlob.Get(), n.psBlob.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+                         n.warpPso)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    constexpr unsigned kW = 256, kH = 128;
+    const auto make_tex = [&](unsigned w, unsigned h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags,
+                              D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                                         IID_PPV_ARGS(&out)));
+    };
+    const auto make_buf = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state,
+                              ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = type;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                                         IID_PPV_ARGS(&out)));
+    };
+
+    ComPtr<ID3D12Resource> colorNow, depthNow, motionNow, pushTex, outTex;
+    if (!make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, colorNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, depthNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, motionNow) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, pushTex) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, outTex)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpRgba{}, fpR32{}, fpRg32{};
+    UINT64 szRgba = 0, szR32 = 0, szRg32 = 0;
+    const D3D12_RESOURCE_DESC dRgba = colorNow->GetDesc(), dR32 = depthNow->GetDesc(), dRg32 = motionNow->GetDesc();
+    device->GetCopyableFootprints(&dRgba, 0, 1, 0, &fpRgba, nullptr, nullptr, &szRgba);
+    device->GetCopyableFootprints(&dR32, 0, 1, 0, &fpR32, nullptr, nullptr, &szR32);
+    device->GetCopyableFootprints(&dRg32, 0, 1, 0, &fpRg32, nullptr, nullptr, &szRg32);
+
+    ComPtr<ID3D12Resource> upColorNow, upDepthNow, upMotionNow, rbOut;
+    if (!make_buf(D3D12_HEAP_TYPE_UPLOAD, szRgba, D3D12_RESOURCE_STATE_GENERIC_READ, upColorNow) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szR32, D3D12_RESOURCE_STATE_GENERIC_READ, upDepthNow) ||
+        !make_buf(D3D12_HEAP_TYPE_UPLOAD, szRg32, D3D12_RESOURCE_STATE_GENERIC_READ, upMotionNow) ||
+        !make_buf(D3D12_HEAP_TYPE_READBACK, szRgba, D3D12_RESOURCE_STATE_COPY_DEST, rbOut)) {
+        native_shutdown(n);
+        return false;
+    }
+
+    struct Scene {
+        const char* name;
+        int nowX0, nowY0, carW, carH;
+        int dx, dy;          // car motion per real frame (N-1 -> N); extrapolated N+0.5 sits at now + (dx/2, dy/2)
+        int roadDx, roadDy;  // background/road motion per real frame
+        float velGradX;
+    };
+    const Scene scenes[] = {
+        {"slow_4px", 80, 32, 60, 64, 4, 0, 0, 0, 0.0f},
+        {"med_16px", 76, 32, 60, 64, 16, 0, 0, 0, 0.0f},
+        {"fast_40px_left_to_right", 70, 32, 60, 64, 40, 0, 0, 0, 0.0f},
+        {"fast_40px_right_to_left", 120, 32, 60, 64, -40, 0, 0, 0, 0.0f},
+        {"oversteer_left_slide", 70, 32, 60, 64, 30, 0, 36, 0, 0.0f},
+        {"oversteer_right_slide", 126, 32, 60, 64, -30, 0, -36, 0, 0.0f},
+        {"spin_opposing_car_lr", 110, 32, 60, 64, -24, 0, 48, 0, 0.0f},
+        {"spin_opposing_car_rl", 86, 32, 60, 64, 24, 0, -48, 0, 0.0f},
+        {"diag_pass_moving_road", 76, 28, 60, 56, 32, 16, -10, 4, 0.0f},
+        {"diag_reverse_moving_road", 120, 44, 60, 56, -32, -16, 10, -4, 0.0f},
+        {"curved_grad_20px", 76, 32, 60, 64, 20, 0, 0, 0, 0.08f},
+    };
+
+    bool firstScene = true;
+    bool allPassed = true;
+    for (const Scene& sc : scenes) {
+        const int extX0 = sc.nowX0 + sc.dx / 2, extY0 = sc.nowY0 + sc.dy / 2;
+        uint8_t *pC = nullptr, *pD = nullptr, *pM = nullptr;
+        upColorNow->Map(0, nullptr, reinterpret_cast<void**>(&pC));
+        upDepthNow->Map(0, nullptr, reinterpret_cast<void**>(&pD));
+        upMotionNow->Map(0, nullptr, reinterpret_cast<void**>(&pM));
+        for (unsigned y = 0; y < kH; ++y) {
+            uint8_t* rowC = pC + static_cast<size_t>(y) * fpRgba.Footprint.RowPitch;
+            float* rowD = reinterpret_cast<float*>(pD + static_cast<size_t>(y) * fpR32.Footprint.RowPitch);
+            float* rowM = reinterpret_cast<float*>(pM + static_cast<size_t>(y) * fpRg32.Footprint.RowPitch);
+            for (unsigned x = 0; x < kW; ++x) {
+                const bool inCar = static_cast<int>(x) >= sc.nowX0 && static_cast<int>(x) < sc.nowX0 + sc.carW &&
+                                   static_cast<int>(y) >= sc.nowY0 && static_cast<int>(y) < sc.nowY0 + sc.carH;
+                if (inCar) {
+                    rowC[x * 4 + 0] = 230;
+                    rowC[x * 4 + 1] = 30;
+                    rowC[x * 4 + 2] = 20;
+                    rowC[x * 4 + 3] = 255;
+                    rowD[x] = 0.1f / 10.0f;
+                    const float relX = static_cast<float>(static_cast<int>(x) - sc.nowX0) - sc.carW * 0.5f;
+                    rowM[x * 2 + 0] = -(static_cast<float>(sc.dx) + sc.velGradX * relX);
+                    rowM[x * 2 + 1] = -static_cast<float>(sc.dy);
+                } else {
+                    rowC[x * 4 + 0] = 20;
+                    rowC[x * 4 + 1] = 40;
+                    rowC[x * 4 + 2] = 200;
+                    rowC[x * 4 + 3] = 255;
+                    rowD[x] = 0.1f / 100.0f;
+                    rowM[x * 2 + 0] = -static_cast<float>(sc.roadDx);
+                    rowM[x * 2 + 1] = -static_cast<float>(sc.roadDy);
+                }
+            }
+        }
+        upColorNow->Unmap(0, nullptr);
+        upDepthNow->Unmap(0, nullptr);
+        upMotionNow->Unmap(0, nullptr);
+
+        n.alloc[0]->Reset();
+        n.cmdList->Reset(n.alloc[0].Get(), nullptr);
+        ID3D12GraphicsCommandList* cl = n.cmdList.Get();
+
+        if (!firstScene) {
+            D3D12_RESOURCE_BARRIER prep[5] = {
+                make_barrier(colorNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(depthNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(motionNow.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                make_barrier(pushTex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                make_barrier(outTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            };
+            cl->ResourceBarrier(5, prep);
+        }
+        firstScene = false;
+
+        const auto copy_up = [&](ID3D12Resource* dst, ID3D12Resource* src, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp) {
+            D3D12_TEXTURE_COPY_LOCATION dl{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            D3D12_TEXTURE_COPY_LOCATION sl{src, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            sl.PlacedFootprint = fp;
+            cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        };
+        copy_up(colorNow.Get(), upColorNow.Get(), fpRgba);
+        copy_up(depthNow.Get(), upDepthNow.Get(), fpR32);
+        copy_up(motionNow.Get(), upMotionNow.Get(), fpRg32);
+
+        D3D12_RESOURCE_BARRIER toPsr[3] = {
+            make_barrier(colorNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(depthNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            make_barrier(motionNow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        cl->ResourceBarrier(3, toPsr);
+
+        ID3D12DescriptorHeap* heaps[] = {n.srvHeap.Get()};
+        cl->SetDescriptorHeaps(1, heaps);
+        cl->SetGraphicsRootSignature(n.rootSig.Get());
+        cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        const D3D12_CPU_DESCRIPTOR_HANDLE srvCpuBase = n.srvHeap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_GPU_DESCRIPTOR_HANDLE srvGpuBase = n.srvHeap->GetGPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtvCpuBase = n.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        UINT drawIdx = 0, rtvIdx = 0;
+
+        const auto draw_pass = [&](ID3D12PipelineState* pso, ID3D12Resource* rt, DXGI_FORMAT rtFmt, unsigned vw,
+                                   unsigned vh, const WarpConstants& c, ID3D12Resource* const (&srvs)[15]) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvCpuBase;
+            rtv.ptr += static_cast<SIZE_T>(rtvIdx++) * n.rtvInc;
+            D3D12_RENDER_TARGET_VIEW_DESC rd{};
+            rd.Format = rtFmt;
+            rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(rt, &rd, rtv);
+            cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            cl->SetPipelineState(pso);
+            D3D12_VIEWPORT vp{0, 0, static_cast<float>(vw), static_cast<float>(vh), 0, 1};
+            D3D12_RECT sr{0, 0, static_cast<LONG>(vw), static_cast<LONG>(vh)};
+            cl->RSSetViewports(1, &vp);
+            cl->RSSetScissorRects(1, &sr);
+            const SIZE_T cbOff = static_cast<SIZE_T>(drawIdx) * kNativeCbStride;
+            std::memcpy(n.cbMapped + cbOff, &c, sizeof(c));
+            cl->SetGraphicsRootConstantBufferView(0, n.cbUpload->GetGPUVirtualAddress() + cbOff);
+            const UINT base = drawIdx * kNativeDescsPerDraw;
+            for (UINT s = 0; s < 15; ++s) {
+                D3D12_CPU_DESCRIPTOR_HANDLE dst = srvCpuBase;
+                dst.ptr += static_cast<SIZE_T>(base + s) * n.srvInc;
+                write_srv_2d(device.Get(), srvs[s], DXGI_FORMAT_UNKNOWN, dst);
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpuBase;
+            uavCpu.ptr += static_cast<SIZE_T>(base + 15) * n.srvInc;
+            write_counts_uav(device.Get(), n.countsBuf.Get(), uavCpu);
+            D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = srvGpuBase;
+            srvGpu.ptr += static_cast<UINT64>(base) * n.srvInc;
+            D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpuBase;
+            uavGpu.ptr += static_cast<UINT64>(base + 15) * n.srvInc;
+            cl->SetGraphicsRootDescriptorTable(1, srvGpu);
+            cl->SetGraphicsRootDescriptorTable(2, uavGpu);
+            ++drawIdx;
+            cl->DrawInstanced(3, 1, 0, 0);
+        };
+
+        const WarpThresholds thr = warp_thresholds(90);
+        WarpConstants c{};
+        c.outTan[0] = -1, c.outTan[1] = 1, c.outTan[2] = 1, c.outTan[3] = -1;
+        c.outerTan[0] = -1, c.outerTan[1] = 1, c.outerTan[2] = 1, c.outerTan[3] = -1;
+        c.size[0] = kW, c.size[1] = kH, c.size[2] = kW, c.size[3] = kH;
+        c.src[0] = 0, c.src[1] = 0, c.src[2] = kW, c.src[3] = kH;
+        c.dst[0] = 0, c.dst[1] = 0, c.dst[2] = kW * 0.4f, c.dst[3] = 0.5f;
+        c.dsz[0] = kW, c.dsz[1] = kH;
+        c.thr[0] = thr.residualPx, c.thr[1] = thr.motionPx, c.thr[2] = thr.depthRatio, c.thr[3] = 1.0f;
+        c.misc[0] = 1.0f, c.misc[1] = 1.0f, c.misc[2] = 0.0f, c.misc[3] = 0.0f;
+        c.misc2[0] = 0.1f, c.misc2[1] = kWarpStill, c.misc2[2] = 1.0f;
+        c.cnt[1] = 1.0f;  // disocclusion_bg = 1 (default)
+
+        {
+            ID3D12Resource* srvs[15] = {};
+            srvs[1] = motionNow.Get();
+            srvs[2] = depthNow.Get();
+            draw_pass(n.pushPso.Get(), pushTex.Get(), DXGI_FORMAT_R16G16_FLOAT, kW, kH, c, srvs);
+            const D3D12_RESOURCE_BARRIER b = make_barrier(pushTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cl->ResourceBarrier(1, &b);
+        }
+        {
+            ID3D12Resource* srvs[15] = {};
+            srvs[0] = colorNow.Get();
+            srvs[1] = pushTex.Get();
+            srvs[2] = depthNow.Get();
+            draw_pass(n.warpPso.Get(), outTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, kW, kH, c, srvs);
+        }
+
+        const D3D12_RESOURCE_BARRIER toCopy =
+            make_barrier(outTex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->ResourceBarrier(1, &toCopy);
+        D3D12_TEXTURE_COPY_LOCATION dl{rbOut.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dl.PlacedFootprint = fpRgba;
+        D3D12_TEXTURE_COPY_LOCATION sl{outTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+        cl->Close();
+
+        ID3D12CommandList* lists[] = {cl};
+        n.warpQueue->ExecuteCommandLists(1, lists);
+        const UINT64 fv = ++n.fenceValue;
+        n.warpQueue->Signal(n.fence.Get(), fv);
+        wait_native_fence(n, fv, 5000);
+
+        uint8_t* pOut = nullptr;
+        D3D12_RANGE rr{0, static_cast<SIZE_T>(szRgba)};
+        rbOut->Map(0, &rr, reinterpret_cast<void**>(&pOut));
+        int badCar = 0, badRoad = 0, totalCar = 0, totalRoad = 0;
+        for (unsigned y = 0; y < kH; ++y) {
+            const uint8_t* row = pOut + static_cast<size_t>(y) * fpRgba.Footprint.RowPitch;
+            for (unsigned x = 0; x < kW; ++x) {
+                const int ix = static_cast<int>(x), iy = static_cast<int>(y);
+                const bool strictlyCar =
+                    ix >= extX0 + 2 && ix < extX0 + sc.carW - 2 && iy >= extY0 + 2 && iy < extY0 + sc.carH - 2;
+                const bool strictlyRoad =
+                    ix < extX0 - 2 || ix >= extX0 + sc.carW + 2 || iy < extY0 - 2 || iy >= extY0 + sc.carH + 2;
+                const int r = row[x * 4 + 0], b = row[x * 4 + 2];
+                if (strictlyCar) {
+                    ++totalCar;
+                    if (r < 200 || b > 50)
+                        ++badCar;
+                } else if (strictlyRoad) {
+                    ++totalRoad;
+                    if (b < 170 || r > 50)
+                        ++badRoad;
+                }
+            }
+        }
+        D3D12_RANGE none{0, 0};
+        rbOut->Unmap(0, &none);
+        const bool ok = badCar == 0 && badRoad == 0;
+        std::printf("     extrap WARP [%s]: badCar=%d/%d badRoad=%d/%d -> %s\n", sc.name, badCar, totalCar, badRoad,
+                    totalRoad, ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        logf("framegen extrap WARP gate [%s]: badCar=%d/%d badRoad=%d/%d -> %s", sc.name, badCar, totalCar, badRoad,
+             totalRoad, ok ? "PASS" : "FAIL");
+        allPassed = allPassed && ok;
+    }
+
+    native_shutdown(n);
+    return allPassed;
+}
+
 bool framegen_d3d12_composited() {
     if (!experiment.replayCompose)
         return false;

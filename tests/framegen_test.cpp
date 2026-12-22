@@ -1751,10 +1751,16 @@ int SIM_QVFR_TEST_MAIN() {
               "warp_interp_weight: trailing disocclusion (N farther than N-1) picks N (1.0)");
         check(warp_interp_weight(10.0f, 100.0f, 1.25f) < 0.01f,
               "warp_interp_weight: leading occlusion (N-1 farther than N) picks N-1 (0.0)");
+        std::fflush(stdout);
         check(framegen_d3d12_native_selftest(),
               "framegen_d3d12_native_selftest: compiles vs, ps, push_ps, luma_ps, dist_ps, and interp_ps");
+        std::fflush(stdout);
         check(framegen_d3d12_native_interp_warp_selftest(),
-              "framegen_d3d12_native_interp_warp_selftest: pixel-level WARP gate (slow/med/60px fast/diagonal/curved car)");
+              "framegen_d3d12_native_interp_warp_selftest: pixel-level WARP gate (13 VR driving scenarios)");
+        std::fflush(stdout);
+        check(framegen_d3d12_native_extrap_warp_selftest(),
+              "framegen_d3d12_native_extrap_warp_selftest: pixel-level WARP gate (extrapolation VR driving scenarios)");
+        std::fflush(stdout);
     }
     return test_result();
 }
