@@ -242,6 +242,18 @@ inline bool size_rested(SizeRest& r, const LiveFocusSize& asked, uint64_t nowMs,
     return nowMs >= r.since + restMs;
 }
 
+// A focus size that moves the output and a mode both asked: decided together once both rested, so the core draws the new
+// size at the new mode and one pair of features serves both (not the mode at the old size, then the size). Either
+// alone: as before. kWait: one of them still rests (the other waits for it; at most the longer rest, 1 s).
+// (Appended 2026-12-22.)
+enum class JointDecision : uint8_t { kWait, kSize, kMode, kBoth };
+inline JointDecision joint_decision(bool sizeMoves, bool sizeRested, bool modeDiffers, bool modeRested) {
+    if (sizeMoves && modeDiffers) return sizeRested && modeRested ? JointDecision::kBoth : JointDecision::kWait;
+    if (sizeMoves) return sizeRested ? JointDecision::kSize : JointDecision::kWait;
+    if (modeDiffers) return modeRested ? JointDecision::kMode : JointDecision::kWait;
+    return JointDecision::kWait;
+}
+
 // At DLAA a new output size is made only once the core asked it this long: going from slice 1 to focus textures the
 // core first draws a capped size for its own 500 ms settle, then the size asked; a feature for that first size would
 // be thrown away (and charged) half a second later. Below DLAA the core keeps the set in use until the new one is made,

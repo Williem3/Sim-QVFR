@@ -397,6 +397,7 @@ struct StrictDlss {
     std::atomic<float> waitShare{0.0f};
     std::atomic<int> waitWhy{0};
     std::atomic<int> sizeWaitWhy{0};  // the same for a live focus size that waits (the size before still drawn)
+    std::atomic<bool> jointWait{false};  // ... the size and the mode wait together, for one pair (the menu: +8)
     // The share already sent whose features the session's budget can't make any more: the frames carry DLAA (always
     // reachable) until another share is asked, never the loop of a hold, plain views and the gate's backoff (0: none).
     std::atomic<float> sessionHeldShare{0.0f};
@@ -891,6 +892,9 @@ float focus_mode_now() {
         std::lock_guard<std::mutex> hold(mv.modeLock);
         pending = mv.mode.pending, sent = mv.mode.sent, since = mv.mode.since;
     }
+    // (a size that moves the output asked too: focus_size_now decides both together, one pair for both)
+    if (sd.on && mv.sentSeen && pending != sent && ace::size_moves_output(mv.sent, mv.size))
+        return ace::frames_share(sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
     int why = 0;
     unsigned need = 0;
     const bool due = pending != sent && nowMs >= since + ace::kFocusModeSettleMs;
@@ -928,16 +932,55 @@ void focus_size_now() {
     if (!mv.sentSeen || !ace::size_moves_output(mv.sent, asked) || !sd.on) {
         mv.sent = asked, mv.sentSeen = true;
         sd.sizeWaitWhy.store(0);
+        sd.jointWait.store(false);
         mv.sizeRest = {};
         return;
     }
-    if (!ace::size_rested(mv.sizeRest, asked, GetTickCount64())) return;  // (the size before drawn, its features too)
-    float sent = 1.0f;
+    const uint64_t nowMs = GetTickCount64();
+    const bool sizeRested = ace::size_rested(mv.sizeRest, asked, nowMs);
+    float sent = 1.0f, pending = 1.0f;
+    uint64_t since = 0;
     {
         std::lock_guard<std::mutex> hold(mv.modeLock);
-        sent = mv.mode.sent;
+        sent = mv.mode.sent, pending = mv.mode.pending, since = mv.mode.since;
     }
+    const ace::JointDecision d =
+        ace::joint_decision(true, sizeRested, pending != sent, nowMs >= since + ace::kFocusModeSettleMs);
+    if (d == ace::JointDecision::kWait) return;  // (the size before drawn, its features too)
     simqvfr::focus_ngx::BudgetWait w = simqvfr::focus_ngx::BudgetWait::kNone;
+    if (d == ace::JointDecision::kBoth) {  // (one pair: the new size drawn at the new mode)
+        if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kMode, ace::kSizeCost,
+                                                 "a focus size and mode together", &w, pending >= 1.0f)) {
+            simqvfr::focus_ngx::creation_give_back(simqvfr::focus_ngx::BudgetUse::kSize, "the size goes with the mode");
+            mv.sent = asked;
+            mv.sizeRest = {};
+            {
+                std::lock_guard<std::mutex> hold(mv.modeLock);
+                ace::focus_mode_step(mv.mode, nowMs);
+            }
+            const bool waited = sd.sizeWaitWhy.exchange(0) != 0 || sd.waitShare.load() > 0;
+            sd.jointWait.store(false);
+            if (sd.sessionHeldShare.load() <= 0) sd.waitShare.store(0.0f), sd.waitWhy.store(0);
+            simqvfr::logf(
+                "ace multiview: live focus size: %.1f%% x %.1f%% of the eye and the mode %.0f%% sent together (one "
+                "pair of DLSS features for both, kept in the one NGX budget%s)",
+                asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100, pending * 100.0,
+                waited ? "; they waited for it" : "");
+            return;
+        }
+        const int why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
+        const bool said = sd.sizeWaitWhy.exchange(why) == why && sd.waitShare.load() == pending;
+        sd.waitShare.store(pending), sd.waitWhy.store(why);
+        sd.jointWait.store(true);
+        if (!said)
+            simqvfr::logf(
+                "ace multiview: live focus size: %.1f%% x %.1f%% of the eye and the mode %.0f%% wait together: their "
+                "one pair of DLSS features doesn't fit the one NGX budget now (%s); the size and mode before still "
+                "drawn, both sent at once when one pair fits",
+                asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100, pending * 100.0,
+                why == 1 ? "made often this minute" : "made many times this session");
+        return;
+    }
     if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kSize, ace::kSizeCost, "a focus size", &w,
                                              sent >= 1.0f)) {
         if (sd.sizeWaitWhy.exchange(0))
@@ -949,8 +992,10 @@ void focus_size_now() {
             static_cast<unsigned long long>(ace::kSizeRestMs));
         mv.sent = asked;
         mv.sizeRest = {};
+        sd.jointWait.store(false);
         return;
     }
+    sd.jointWait.store(false);
     const int why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
     if (sd.sizeWaitWhy.exchange(why) != why)
         simqvfr::logf(
