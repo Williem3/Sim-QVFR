@@ -15089,6 +15089,13 @@ int pairs(const std::filesystem::path& folder, const std::filesystem::path& logF
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 3 && std::strcmp(argv[1], "--pairs") == 0) return pairs(argv[2], argv[3]);
+    {  // (this process's own log, its id in the name: copies run at once never count each other's lines)
+        wchar_t lp[MAX_PATH];
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_LOG", lp, MAX_PATH);
+        if (n > 0 && n < MAX_PATH - 16)
+            SetEnvironmentVariableW(
+                L"SIM_QVFR_LOG", (std::wstring(lp) + L"-" + std::to_wstring(GetCurrentProcessId()) + L".log").c_str());
+    }
     simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (every printed line out, also when the run ends abruptly)
     AddVectoredExceptionHandler(1, crash_stack);
