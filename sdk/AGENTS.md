@@ -482,7 +482,10 @@ pass and switches them in. What each side does:
   fails lets the whole set go and draws slice 1 at its capped size (`focus textures: NOT made (<why>, hr 0x...) ...`,
   `SQVFR_MV12_FOCUS_TEXTURES_FAILED`), asked again after 300 frames or at the next size change. While a set is in use:
   `focus textures: last second: N focus draws into them, B target binds, S skipped (<reasons>), C copies, R barriers
-  mirrored; ...`. Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
+  mirrored; ...`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
+  that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
+  that store by rows 3.w and 5.w (exactly 1 in slice 1); a slot whose mask was written for another set reads the eye
+  mask that frame (`a mask written for another set` among the skip reasons). Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
   before them answers 0 for the three counters.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt

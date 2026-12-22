@@ -3612,6 +3612,10 @@ SRWLOCK compLock = SRWLOCK_INIT;                // compActive, and frame()'s pub
 std::shared_ptr<const CompSet> compActive;      // the set in use (null: slice 1)
 std::atomic<uint64_t> slotEpoch[kFrames] = {};  // the set epoch (0: slice 1) each ring slot's constants were made for
 std::atomic<uint64_t> compBytesLive{0};
+std::atomic<bool> compScaleOff{false};  // (the tests' control: rows 3.w, 5.w left at 1)
+void comp_scale_rows(float (&rows)[kRows * 4]) {
+    if (compScaleOff.load(std::memory_order_relaxed)) rows[15] = rows[23] = 1.0f;
+}
 // The per-second line's counts.
 enum CompSkip : uint8_t {
     kCompSkipNone,
@@ -3621,6 +3625,9 @@ enum CompSkip : uint8_t {
     kCompSkipNoView,      // no view of the texture made for that format (its view slots full, or a typeless format)
     kCompSkipSlot,        // its list's frame constants are gone from the ring (recorded across more than kFrames)
     kCompSkipNoFlagTwin,  // its focus-flag twin not ready (a draw can't be split without it)
+    kCompSkipMaskSet,     // a mask's focus views written for another set than its table's (the eye mask that frame)
+    kCompSkipMaskMsaa,    // a mask producer's depth fill under MSAA (never with a set: MSAA rooms keep slice 1)
+    kCompSkipNoReader,    // a reader of the focus views not made for focus textures (skipped: its eye or nothing)
     kCompSkips
 };
 constexpr const char* kCompSkipNames[kCompSkips] = {"none",
@@ -3629,7 +3636,10 @@ constexpr const char* kCompSkipNames[kCompSkips] = {"none",
                                                     "a depth target that isn't a room",
                                                     "no view of the focus texture",
                                                     "its list's frame constants gone",
-                                                    "no focus-flag twin yet"};
+                                                    "no focus-flag twin yet",
+                                                    "a mask written for another set",
+                                                    "a mask depth fill under MSAA",
+                                                    "a reader not made for focus textures"};
 std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
 void comp_skip(uint8_t why) {
     compSkips[why < kCompSkips ? why : kCompSkipNoTexture].fetch_add(1, std::memory_order_relaxed);
@@ -7213,6 +7223,41 @@ bool is_typeless(DXGI_FORMAT f) {
     }
 }
 
+DXGI_FORMAT readable(DXGI_FORMAT f);
+// A shader view of focus texture `c` for a reader that viewed its room with `rec`: the reader's format (else the
+// texture's, made readable), its one mip and slice. False: no typed format to read it in.
+bool comp_srv(const Companion& c, const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    v = {};
+    const DXGI_FORMAT made = c.tex->GetDesc().Format;
+    const bool game = rec.hasDesc && rec.srv.Format != DXGI_FORMAT_UNKNOWN && !is_typeless(rec.srv.Format);
+    v.Format = game ? rec.srv.Format : readable(made);
+    switch (v.Format) {  // (a depth texture read as its float or unorm channel)
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+            v.Format = DXGI_FORMAT_R32_FLOAT;
+            break;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+            v.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+            break;
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            v.Format = DXGI_FORMAT_R16_UNORM;
+            break;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+            v.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+            break;
+        default:
+            break;
+    }
+    v.Shader4ComponentMapping = game ? rec.srv.Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    v.Texture2D = {0, 1, 0, 0.0f};
+    return v.Format != DXGI_FORMAT_UNKNOWN &&
+           (!is_typeless(v.Format) || v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+            v.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+}
 DXGI_FORMAT readable(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
@@ -13171,6 +13216,9 @@ struct Produced {
     DXGI_FORMAT oursFormat = DXGI_FORMAT_UNKNOWN;
     // A depth derivative (mask_depth_derived): `ours` is our one-slice copy of the scene depth's slice 1, not a mask.
     bool depth = false;
+    // The focus textures' set its focus views were last written for (0: slice 1): a table of a frame slot made for
+    // another set doesn't name it (the eye mask that frame, counted).
+    uint64_t epoch = 0;
 };
 std::unordered_map<ID3D12Resource*, Produced> maskProduced;
 // The tables as last written: each resolved slot's room (held) and view; a heap made later gets them in all its slots.
@@ -14203,6 +14251,9 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     Geometry g;
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return why = "its list isn't a direct one", false;
     if (!slice1_kept(s)) return why = "the GPU profile's P2 or the ghost bisect's slice-1 phase", false;
+    // (MSAA rooms keep the focus views in slice 1 for the whole frame: never with a set; refused if one is ever in use)
+    if (s.comp)
+        return comp_skip(kCompSkipMaskMsaa), why = "focus textures in use (made for single-sample rooms)", false;
     // (no barrier, dispatch or copy of ours inside a render pass; nor on a texture the draw has bound as a target)
     if (s.renderPass) return why = "inside a render pass", false;
     if (s.dsRoomResource == msDepth || s.dsRoomResource == r)
@@ -14439,6 +14490,21 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
             ViewRec rec;
             rec_of(id, rec);
             const char* slotWhy = nullptr;
+            // (focus textures: a room read from its focus texture, in the list's set; all or nothing)
+            if (s.comp && rec.kind == 1 && rec.resource && room_of(rec.resource)) {
+                Companion* c = comp_of(s, rec.resource);
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                if (!c) {
+                    comp_skip(kCompSkipNoTexture);
+                    return why = "a mask producer reading a room without its focus texture: eye only", false;
+                }
+                if (!comp_srv(*c, rec, v) || !safe_srv(kSiteRemake, c->tex.Get(), &v))
+                    return why = "a mask producer reading a focus texture we can't view: eye only", false;
+                srvOriginal(device.Get(), c->tex.Get(), &v,
+                            {heap->cpu + static_cast<SIZE_T>(heap->count + at + k) * heap->step});
+                comp_need(l, s, *c, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                continue;
+            }
             if (!remake_descriptor(rec, id, *heap, base + k,
                                    heap->cpu + static_cast<SIZE_T>(heap->count + at + k) * heap->step, nullptr, nullptr,
                                    slotWhy, nullptr, nullptr))
@@ -14511,6 +14577,7 @@ void mask_producer_end(List* l, ListState& s, const MaskSwaps& sw) {
             Produced& p = maskProduced[s.targetRooms[i]];
             if (!p.ref) p.ref = s.targetRooms[i];  // (bound as a target on this list: alive; held from now on)
             p.frame = f;
+            p.epoch = s.compEpoch;
             p.held = std::max(p.held, f);
         }
     }
@@ -14605,16 +14672,18 @@ void mask_ours_bury(MaskOurs& m) {  // (maskOursLock)
 
 // Our texture for the game's mask `t`: the atlas's size, two slices (the per-eye twin writes slice 1), the game's
 // format; made again with its own RTV heap when the atlas, the format or the view format changes (the old pair
-// buried). The caller holds both while it records. False with why.
+// buried). With focus textures (g.companion: the list's set) one slice of the focus views' size instead (the twin
+// writes slice 0 there, row 6.w). The caller holds both while it records. False with why.
 bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>& tex,
                    ComPtr<ID3D12DescriptorHeap>& heap, const char*& why) {
     if (!device) return why = "no device yet", false;
     const D3D12_RESOURCE_DESC gd = t.resource->GetDesc();
+    const UINT16 slices = g.companion ? 1 : 2;
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                 0,
-                                2ull * g.eyeW,
-                                g.eyeH,
-                                2,
+                                g.companion ? 2ull * g.focusW : 2ull * g.eyeW,
+                                g.companion ? g.focusH : g.eyeH,
+                                slices,
                                 1,
                                 gd.Format,
                                 {1, 0},
@@ -14623,7 +14692,7 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>&
     std::lock_guard<std::mutex> lock(maskOursLock);
     MaskOurs& m = maskOurs[t.resource];
     if (!m.tex || m.made.Width != d.Width || m.made.Height != d.Height || m.made.Format != d.Format ||
-        m.view != t.format) {
+        m.made.DepthOrArraySize != d.DepthOrArraySize || m.view != t.format) {
         Own own;
         ComPtr<ID3D12DescriptorHeap> rh;
         const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
@@ -14642,7 +14711,7 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>&
         D3D12_RENDER_TARGET_VIEW_DESC v{};
         v.Format = t.format;
         v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-        v.Texture2DArray = {0, 0, 2, 0};
+        v.Texture2DArray = {0, 0, slices, 0};
         rtvOriginal(device.Get(), made.Get(), &v, rh->GetCPUDescriptorHandleForHeapStart());
         mask_ours_bury(m);
         m.tex = made;
@@ -14653,10 +14722,12 @@ bool mask_ours_for(const Geometry& g, const PlainRtv& t, ComPtr<ID3D12Resource>&
         if (say(kSayMaskOurs, 16))
             logf(
                 "d3d12 multiview: screen masks: the game's mask %p %llux%u fmt %d isn't a room (%.3f x %.3f of the "
-                "atlas): our texture %p %llux%u fmt %d made for it, its focus views in slice 1 at full focus density",
+                "atlas): our texture %p %llux%u fmt %d made for it, its focus views in slice %d at full focus "
+                "density%s",
                 static_cast<void*>(t.resource), static_cast<unsigned long long>(t.w), t.h, static_cast<int>(gd.Format),
                 t.w / (2.0 * g.eyeW), static_cast<double>(t.h) / g.eyeH, static_cast<void*>(made.Get()),
-                static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
+                static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format), slices - 1,
+                g.companion ? " (focus textures: one slice of the focus views' size)" : "");
     }
     tex = m.tex;
     heap = m.rtvHeap;
@@ -14689,7 +14760,8 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     Geometry g;
     int eye = 0;
     double scale[2];
-    if (!geometry_now(g) || !eye_of_scaled_viewport(g, s.vps[0], s.maskRt.w, s.maskRt.h, eye, scale)) return false;
+    // (the list's geometry: with focus textures its set's size, drawn into ours of that size)
+    if (!list_geometry(s, g) || !eye_of_scaled_viewport(g, s.vps[0], s.maskRt.w, s.maskRt.h, eye, scale)) return false;
     {
         std::lock_guard<std::mutex> lock(maskLock);
         mask_forget_drain();
@@ -14736,7 +14808,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
             static_cast<void*>(s.gamePso), static_cast<void*>(s.maskRt.resource),
             static_cast<unsigned long long>(s.maskRt.w), s.maskRt.h, scale[0], scale[1], eye ? "right" : "left",
             eye ? "right" : "left", static_cast<void*>(ours.Get()));
-    const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
     const uint64_t timed = prof_begin(l, s);
     D3D12_RESOURCE_BARRIER b{};
     b.Transition = {ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest,
@@ -14785,6 +14857,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
         pr.ours = ours;
         pr.oursFormat = s.maskRt.format;
         pr.frame = f;
+        pr.epoch = s.compEpoch;
         pr.held = std::max(pr.held, f);
     }
     maskProducerDraws.fetch_add(1, std::memory_order_relaxed);
@@ -14961,6 +15034,7 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
     p.ours = copy;
     p.oursFormat = DXGI_FORMAT_R32_FLOAT;
     p.depth = true;
+    p.epoch = 0;  // (the copy is slice 1's: a slot of a set doesn't name it)
     if (first && say(kSayMaskDepth, 16))
         logf(
             "d3d12 multiview: screen masks: texture %p (%llux%u fmt %d, %u mips) is made from the scene depth %p by "
@@ -14971,7 +15045,7 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
             static_cast<void*>(copy.Get()));
 }
 
-uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
+uint64_t masks_frame(uint32_t next, uint32_t (&values)[32], const CompSet* set) {
     std::memset(values, 0, sizeof(values));
     if (!opts.screenMasks) return 0;
     ao_frame();  // (the compute producers' diagnostics)
@@ -15016,6 +15090,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
         bool ours = false;  // `room` is our texture for a mask that isn't a room (its slice 1 read)
         DXGI_FORMAT oursFormat = DXGI_FORMAT_UNKNOWN;
         bool oneSlice = false;  // ... our one-slice depth copy (a depth derivative): its only slice read
+        uint64_t epoch = 0;     // the set its focus views were written for (Produced::epoch)
     };
     std::vector<Write> writes;
     {
@@ -15162,7 +15237,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
                 p.held = now + kFrames;  // (named by the tables written now, read up to kFrames frames on)
                 bits |= 1ull << slot;
                 values[slot & 31] = k.value;
-                writes.push_back({slot, ours ? p.ours : p.ref, k.rec, ours, p.oursFormat, depthCopy});
+                writes.push_back({slot, ours ? p.ours : p.ref, k.rec, ours, p.oursFormat, depthCopy, p.epoch});
             } else {
                 writes.push_back({slot, nullptr, {}});
             }
@@ -15204,16 +15279,34 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32]) {
     }
     // The tables of frame slot `next` in every heap with ours: a resolved slot's slice-1 view (its room, or our texture
     // for a mask that isn't one, held), any other a null view (never read: its bit 0).
+    // With focus textures (`set`: the set this slot's constants are made for) a room's focus views are read from its
+    // focus texture, ours (one slice, the focus views' size) as written; one written for another set isn't named.
     std::vector<TableEntry> table;
+    const uint64_t setEpoch = set ? set->epoch : 0;
     for (Write& w : writes) {
         TableEntry t;
         t.slot = w.slot;
-        if (w.room &&
-            (w.ours ? mask_ours_view(w.rec, w.oursFormat, t.view, w.oneSlice) : room_slice_view(w.rec, t.view)) &&
-            safe_srv(kSiteRemake, w.room.Get(), &t.view))
-            t.room = w.room;
+        ComPtr<ID3D12Resource> from = w.room;
+        bool viewed = false;
+        if (w.room && w.epoch != setEpoch) {
+            comp_skip(kCompSkipMaskSet);
+        } else if (w.room && set && !w.ours) {
+            const auto it = set->rooms.find(w.room.Get());
+            Room info;
+            if (it != set->rooms.end() && room_of(w.room.Get(), &info) && info.generation == it->second->roomGen) {
+                from = it->second->tex;
+                viewed = comp_srv(*it->second, w.rec, t.view);
+            } else {
+                comp_skip(kCompSkipNoTexture);
+            }
+        } else if (w.room) {
+            viewed = w.ours ? mask_ours_view(w.rec, w.oursFormat, t.view, w.oneSlice || set != nullptr)
+                            : room_slice_view(w.rec, t.view);
+        }
+        if (viewed && safe_srv(kSiteRemake, from.Get(), &t.view))
+            t.room = from;
         else if (w.room)
-            bits &= ~(1ull << w.slot);  // (no view of its slice 1: the eye mask)
+            bits &= ~(1ull << w.slot);  // (no view of its focus views: the eye mask)
         table.push_back(std::move(t));
     }
     if (!table.empty() && device) {
@@ -21078,11 +21171,13 @@ void frame(const Geometry& given) {
     comp_frame(g);
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     uint32_t maskValues[32];
-    const uint64_t maskBits = masks_frame(next, maskValues);  // (focus screen masks: the slots resolved, their tables)
+    const uint64_t maskBits =
+        masks_frame(next, maskValues, compNow.get());  // (focus screen masks: the slots resolved, their tables)
     float rows[kRows * 4];
     const float eyeMips = mipEyes.load(std::memory_order_relaxed);
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
+        comp_scale_rows(rows);
         periphery_mip_rows(rows, eyeMips, 0.0f);  // (row 6.y, z: the twins' per-view mip bias)
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
@@ -21092,6 +21187,7 @@ void frame(const Geometry& given) {
     }
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);  // (4, 5: as these, no slot resolved: the eye masks)
+        comp_scale_rows(rows);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
         for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
             std::memcpy(&rows[31], &u, sizeof(u));
@@ -21688,6 +21784,9 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
     if (!set) return nullptr;
     const auto it = set->rooms.find(room);
     return it == set->rooms.end() ? nullptr : it->second->tex.Get();
+}
+void focus_textures_scale_off(bool off) {
+    compScaleOff.store(off);
 }
 void focus_textures_size(uint32_t& w, uint32_t& h) {
     AcquireSRWLockShared(&compLock);

@@ -18,6 +18,10 @@
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
+//   3.w, 5.w: the focus views' store scale, x and y (focus screen masks: their reads and the mask producer's): a UV over
+//      the eye atlas times it is the UV over the store the focus views are read from. 1 in slice 1 (the atlas's own
+//      size); the atlas's size over the focus texture's (2 x focusW, focusH) in one of its own
+//      (ace_multiview_focus_textures). Integer loads at pixel coordinates need none (same pixels in both).
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused); y, z (Options::
 //      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples; w (Options::
 //      arrayIndex) the focus views' array slice: 1 in the targets' slice 1, 0 in a focus texture of one slice of their

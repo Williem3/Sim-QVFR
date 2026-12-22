@@ -1280,7 +1280,10 @@ bool map_producer_reads(const Module& m, const Entry& e, const Fn& fn, const Tex
                 after.push_back("  " + f + " = fdiv float " + d + ", " + inv[c]);
                 after.push_back("  " + fp + " = fadd float " + fo[c] + ", " + f);
                 after.push_back("  " + uv + " = fdiv float " + fp + ", " + as);
-                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + uv + ", float " + v);
+                // (x the store's scale: 1 in slice 1, the atlas over a focus texture's size in one: rows 3.w, 5.w)
+                const std::string su = b.tmp("ug");
+                after.push_back("  " + su + " = fmul float " + uv + ", " + rows.v[c ? 5 : 3][3]);
+                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + su + ", float " + v);
                 it = mapped[c].emplace(std::make_pair(v, bit), sel).first;
             }
             to[c] = it->second;
@@ -1389,8 +1392,10 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
         std::string xy[2];
         for (int c = 0; c < 2; ++c) {
             xy[c] = "%sq.mc" + id + "_" + std::to_string(c);
-            before.push_back("  " + xy[c] + " = " + s.coordOp[c] + " float " +
+            before.push_back("  " + xy[c] + "a = " + s.coordOp[c] + " float " +
                              (s.posFirst[c] ? raw[c] + ", " + s.k[c] : s.k[c] + ", " + raw[c]));
+            // (a UV over the atlas made one over the store: x 1 in slice 1, x atlas / size in a focus texture)
+            before.push_back("  " + xy[c] + " = fmul float " + xy[c] + "a, " + rows.v[c ? 5 : 3][3]);
         }
         const std::string tail = ", %dx.types.Handle " + h + ", %dx.types.Handle " + s.sampler + ", float " + xy[0] +
                                  ", float " + xy[1] + ", float undef, float undef, i32 0, i32 0, i32 undef, float ";

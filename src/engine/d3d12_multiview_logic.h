@@ -307,6 +307,9 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
     rows[27] = g.companion ? 0.0f : 1.0f;  // (the focus views' array slice: 1 in slice 1, 0 in a focus texture)
     rows[28] = static_cast<float>(2 * g.eyeW);
     rows[29] = static_cast<float>(g.eyeH);
+    // (3.w, 5.w: a UV over the atlas to one over the store the focus views are read from: exactly 1 in slice 1)
+    rows[15] = g.companion && g.focusW ? static_cast<float>(static_cast<double>(g.eyeW) / g.focusW) : 1.0f;
+    rows[23] = g.companion && g.focusH ? static_cast<float>(static_cast<double>(g.eyeH) / g.focusH) : 1.0f;
 }
 
 // Texture detail per view: the mip levels the twins' pixel shaders add to their implicit-LOD samples, row 6.y in an eye
@@ -1406,6 +1409,8 @@ inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
     std::memcpy(rows, all + 4 * eye, 4 * sizeof(float));
     std::memcpy(rows + 8, all + 8 + 8 * eye, 8 * sizeof(float));
     rows[24] = 1.0f;
+    rows[15] = all[15];  // (the store scale: not an eye's, both kept where its pixel shader reads them)
+    rows[23] = all[23];
     rows[27] = all[27];
     rows[28] = all[28];
     rows[29] = all[29];

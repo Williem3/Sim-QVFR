@@ -4295,6 +4295,10 @@ struct MaskCase {
     uint32_t split = 0;
     bool producerStops = false, masksBlock = false;
     bool writers = false;  // ace_multiview_mask_writers on for the run
+    // ace_multiview_focus_textures on, the density past what the eye holds: the focus views in focus textures, the
+    // mask's too (a room's, or ours one slice of their size); `scaleOff` the control: the store scale left at 1
+    bool focusTextures = false, scaleOff = false;
+    double density = 4.0;
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -4331,6 +4335,9 @@ MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::set_screen_masks(mc.on);
     mv::set_mask_writers(mc.writers);
     mv::set_tail_wanted(mc.tail);
+    mv::set_focus_textures(mc.focusTextures);
+    mv::focus_textures_settle_ms(0);
+    mv::focus_textures_scale_off(mc.scaleOff);
     const uint64_t refused0 = mv::screen_mask_counts().producerRefused;
     std::string err;
     constexpr char kQuadVs[] = R"(
@@ -4761,26 +4768,45 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     g.centre[1][0] = 0.05f;
     mv::Geometry used = g;
     used.eyeW = used.eyeH = kEye;
-    mv::focus_size(used, 4.0, 0);
+    mv::focus_size(used, mc.density, 0);
     float rr[mv::kRows * 4];
     mv::remap_rows(used, true, rr);
     auto frames = [&](int most, bool untilResolved) {
         const uint64_t perEye0 = mv::count(mv::kPerEyeTwins);
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(90);
         for (int f = 0; f < most && std::chrono::steady_clock::now() < by; ++f) {
-            mv::frame_from(g, 4.0, 0);
+            mv::frame_from(g, mc.density, 0);
             record();
             if (untilResolved && mc.on && mv::screen_mask_counts().resolvedBits && f > 12) break;
             if (mv::count(mv::kPerEyeTwins) == perEye0 && f < 30)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        mv::frame_from(g, 4.0, 0);  // (one frame more drawn with the last decision)
+        mv::frame_from(g, mc.density, 0);  // (one frame more drawn with the last decision)
         record();
         r.wait();
     };
+    // (focus textures: the focus views' size as made, the colour's focus texture read in place of slice 1)
+    UINT sw = kAtlasW;
+    auto focus_views = [&]() {
+        if (!mc.focusTextures) return read_slice(r, colourRoom.Get(), 1);
+        std::vector<float> f;
+        uint32_t fw = 0, fh = 0;
+        mv::focus_textures_size(fw, fh);
+        if (ComPtr<ID3D12Resource> t = mv::focus_texture_of(colourRoom.Get()); t && fw) {
+            UINT w = 0, h = 0;
+            const std::vector<uint8_t> b = read_sub0(r, t.Get(), D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+            f.resize(b.size() / 4);
+            std::memcpy(f.data(), b.data(), b.size());
+            used.focusW = fw, used.focusH = fh, used.capped = false, used.companion = true;
+            mv::remap_rows(used, true, rr);
+            sw = w;
+        }
+        return f;
+    };
     // Focus pixels against the analytic mask (wrong), and against the eye's own mask at their eye pixel (magnified).
     auto measure = [&](int& wrong, int& magnified, double (&edge)[2]) {
-        const std::vector<float> s1 = read_slice(r, colourRoom.Get(), 1), s0 = read_slice(r, colourRoom.Get(), 0);
+        const std::vector<float> s1 = focus_views(), s0 = read_slice(r, colourRoom.Get(), 0);
+        if (s1.size() < size_t(sw) * used.focusH * 4) return wrong = magnified = -1, -1;
         wrong = magnified = 0;
         out.pixels = 0;
         for (int e = 0; e < 2; ++e) {
@@ -4792,11 +4818,11 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 for (UINT x = 0; x < used.focusW; ++x) {
                     const UINT ax = e * used.focusW + x;
                     const double eyeAx = m[2] + (ax + 0.5 - m[0]) * m[4], eyeAy = m[3] + (y + 0.5 - m[1]) * m[5];
-                    const float got = s1[(y * kAtlasW + ax) * 4];
+                    const float got = s1[(y * sw + ax) * 4];
                     wrong += got == (eyeAx - e * kEye < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
                     magnified += got == s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4] ? 0 : 1;
                     ++out.pixels;
-                    if (firstZero < 0 && got == 0.0f && x > 0 && s1[(y * kAtlasW + ax - 1) * 4] == 1.0f)
+                    if (firstZero < 0 && got == 0.0f && x > 0 && s1[(y * sw + ax - 1) * 4] == 1.0f)
                         firstZero = static_cast<int>(x);
                 }
                 if (firstZero > 0) {
@@ -4881,7 +4907,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const uint64_t d0 = mv::count(mv::kPostDraws), f0 = mv::count(mv::kPostRingFull), h0 = mv::count(mv::kPostHeld);
         out.postFrames = 30;
         for (int f = 0; f < out.postFrames; ++f) {
-            mv::frame_from(g, 4.0, 0);
+            mv::frame_from(g, mc.density, 0);
             record();
         }
         r.wait();
@@ -4933,6 +4959,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     mv::set_tail_wanted(0);
     if (mc.split) mv::set_focus_cull(0, 0);
     mv::set_mask_writers(false);
+    if (mc.focusTextures) {
+        mv::set_focus_textures(false);
+        mv::focus_textures_scale_off(false);
+        mv::focus_textures_settle_ms(500);
+        mv::Geometry g0;
+        g0.box = 0.25;
+        mv::frame_from(g0, 4.0, 0);  // (the set let go)
+    }
     return out;
 }
 
@@ -5232,6 +5266,48 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     MaskCase tight = at;  // the control: a tail of 128, no room for our tables beside post's share
     tight.tail = 128;
     const MaskRun smallTail = screen_mask_run(r, errors, tight);
+    // Focus textures (density 6: 96 a view, the eye 64): the mask's focus views drawn into its room's focus texture (and
+    // a half-resolution mask's into ours, one slice of their size), the materials' reads at SV_Position / k scaled to
+    // the store by rows 3.w, 5.w. Control: the scale left at 1 (the atlas's size taken for the store's).
+    MaskCase ftc;
+    ftc.focusTextures = true;
+    ftc.density = 6.0;
+    const MaskRun ftOn = screen_mask_run(r, errors, ftc);
+    MaskCase ftHalfCase = ftc;
+    ftHalfCase.halfRes = true;
+    const MaskRun ftHalf = screen_mask_run(r, errors, ftHalfCase);
+    MaskCase ftScaleCase = ftc;
+    ftScaleCase.scaleOff = true;
+    const MaskRun ftScale = screen_mask_run(r, errors, ftScaleCase);
+    {
+        const double analytic6 = kMaskEdgePx / kEye, half6 = 0.5 / 6.0 / kEye;
+        auto ftGood = [&](const MaskRun& m) {
+            return m.focusWrong == 0 && m.eyesWrong == 0 && m.errors == 0 && !m.removed && m.pixels == 2u * 96 * 96 &&
+                   std::fabs(m.edge[0] - analytic6) <= half6 && std::fabs(m.edge[1] - analytic6) <= half6 &&
+                   m.counts.producerDraws > 0 && m.counts.resolvedBits != 0;
+        };
+        for (const auto& [name, m] : {std::pair<const char*, const MaskRun*>{"room mask", &ftOn},
+                                      std::pair<const char*, const MaskRun*>{"half resolution", &ftHalf}}) {
+            std::printf(
+                "d3d12 multiview gate focus-textures masks %s: producer_draws=%llu resolved_slots=%016llx "
+                "focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f (analytic %.5f, a focus pixel %.5f) "
+                "errors=%d -> %s\n",
+                name, static_cast<unsigned long long>(m->counts.producerDraws),
+                static_cast<unsigned long long>(m->counts.resolvedBits), m->focusWrong, m->pixels, m->eyesWrong,
+                m->edge[0], m->edge[1], analytic6, 2 * half6, m->errors,
+                ftGood(*m) ? "PASS" : "CHECK (see the numbers)");
+            const std::string what = std::string("focus textures: screen masks (") + name +
+                                     "): the mask's focus views at the focus views' own size, read through the "
+                                     "table at the store's UV; the eyes untouched";
+            check(ftGood(*m), what.c_str());
+        }
+        std::printf(
+            "d3d12 multiview gate focus-textures masks control: the store scale left at 1, focus_wrong=%d of %u "
+            "edge_world=%.5f,%.5f -> %s\n",
+            ftScale.focusWrong, ftScale.pixels, ftScale.edge[0], ftScale.edge[1],
+            ftScale.focusWrong > 0 ? "FAIL as it must" : "CHECK (the scale changed nothing)");
+        check(ftScale.focusWrong > 0, "focus textures: screen masks control, the atlas's size taken for the store's");
+    }
     const double analytic = kMaskEdgePx / kEye, halfFocusPx = 0.5 / 4.0 / kEye;  // (density 4)
     auto good = [&](const MaskRun& m) {
         return m.focusWrong == 0 && m.eyesWrong == 0 && m.errors == 0 && !m.removed &&

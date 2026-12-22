@@ -472,6 +472,8 @@ void focus_textures_settle_ms(uint32_t ms);
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);
 void focus_textures_size(uint32_t& w, uint32_t& h);
+// (the tests' control) the store scale (rows 3.w, 5.w) left at 1 with focus textures: reads by atlas UV off.
+void focus_textures_scale_off(bool off);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
@@ -780,7 +782,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                          bool focusFlag = false, bool mipBias = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
-inline constexpr uint32_t kTwinRewriteVersion = 6;  // (6: the render target array index from row 6.w)
+inline constexpr uint32_t kTwinRewriteVersion = 7;  // (7: mask reads scaled by rows 3.w, 5.w)
 // mipBias: the pixel shader's per-view mip bias (its own files; without it the names stay as they were).
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,
