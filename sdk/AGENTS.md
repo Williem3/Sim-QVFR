@@ -489,9 +489,16 @@ pass and switches them in. What each side does:
   skipped while a set is in use, never fed slice 1's stale focus views, each reason said once (`focus textures:
   skipped: <reason> (first time; ...)`) and counted: post passes and the final pass made again (they work their UVs
   out from the atlas size in the game's own constants, which the core's rows can't scale), the display tail, the
-  chain-off scene copy, focus AA's input copies, the upscaler's focus input and hand-back (`focus_source`,
-  `focus_copy`, `focus_hand_back`: as when they refuse), the slice probe and the box-edge check. Multisampled rooms stay
-  in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
+  slice probe and the box-edge check. The upscaler's path (stage DLSS) reads the focus textures: `focus_source` hands
+  out the list's focus texture as `room` (subresource 0, `state` that texture's in the list, `stateFrom` 1) and `rect`
+  at the size the focus views are drawn at, so a mod sizes its upscaler from `rect` as before; `focus_copy` and
+  `focus_hand_back` take it from there (a mod hands the struct back as it got it; one of another list's set is
+  refused). The core moves a focus texture itself and puts it back in COMMON when the list closes: a mod never
+  barriers it. Focus AA's input copies and the chain-off scene copy are taken from the focus textures too. All or
+  nothing: when the upscaler or focus AA can't take them (a format that doesn't copy, FSR or a texture of ours not
+  made at that size, or no hand-back for 30 frames while inputs were taken) every focus view goes back to slice 1 at
+  its capped size until the asked size changes (`focus textures: off: a reader can't take them (<why>): ...`).
+  Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
   before them answers 0 for the three counters.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
