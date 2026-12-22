@@ -7114,6 +7114,38 @@ float4 main(float4 pos : SV_Position) : SV_Target { return t.Load(int3(0, 0, 0))
                         static_cast<unsigned long long>(ctlKept), ctlKept == kRp ? "FAIL as it must" : "CHECK");
                     check(rpOk && ctlKept == kRp,
                           "focus groups: a list's stereo draws after a render pass ended are grouped (its end hooked)");
+                    // EndRenderPass refused at instance creation: the instance stands, focus groups off (per draw, the
+                    // same image). Control: the old rule (its refusal failed the whole instance).
+                    const bool grpRefused = mv::focus_group_end_pass_refused(true);
+                    const mv::FocusGroupCounts e0 = mv::focus_group_counts();
+                    const Shot epShot = run(true, passThen);
+                    const mv::FocusGroupCounts e1 = mv::focus_group_counts();
+                    const std::string epLine = log_last("EndRenderPass isn't hooked");
+                    const bool grpBack = mv::focus_group_end_pass_refused(false);
+                    const Shot epBack = run(true, passThen);
+                    const mv::FocusGroupCounts e2 = mv::focus_group_counts();
+                    const int epErr = errors("focus groups: EndRenderPass refused");
+                    const int epd = diff(rpPer.focus, epShot.focus) + diff(rpPer.eyes, epShot.eyes) +
+                                    diff(rpPer.focus, epBack.focus);
+                    bool groupsNew = true;
+                    const bool beginOk = true, endOk = false;
+                    const bool instNew = mv::render_pass_hooks(beginOk, endOk, groupsNew);
+                    const bool instOld = beginOk && endOk;  // (the old rule: both in early()'s one chain)
+                    const bool epOk = !grpRefused && e1.groups == e0.groups && grpBack && e2.groups - e1.groups == 1 &&
+                                      epd == 0 && !epErr && !epLine.empty() && instNew && !groupsNew;
+                    std::printf(
+                        "d3d12 multiview gate focus-group end pass refused: instance stands=%d, groups in=%d, "
+                        "groups=%llu (hooked again: %llu), diff=%d errors=%d -> %s\n",
+                        instNew, grpRefused, static_cast<unsigned long long>(e1.groups - e0.groups),
+                        static_cast<unsigned long long>(e2.groups - e1.groups), epd, epErr,
+                        epOk ? "PASS" : "CHECK (see the numbers)");
+                    std::printf("     log: %s\n", epLine.c_str());
+                    std::printf(
+                        "d3d12 multiview gate focus-group end pass refused control: the old rule, instance "
+                        "stands=%d -> %s\n",
+                        instOld, !instOld ? "FAIL as it must" : "CHECK");
+                    check(epOk && !instOld,
+                          "focus groups: a refused EndRenderPass turns focus groups off, never the instance");
                 }
                 // The put-back: a group drawn by a reason that binds no targets of the game's (a scissor set, a query),
                 // the draws after it relying on the root signature (changed inside the group), root constants, a
@@ -7687,6 +7719,48 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                 f2.groups - f1.groups == 1 ? "FAIL as it must" : "CHECK");
                     check(fOk && f2.groups - f1.groups == 1,
                           "focus groups: a refused flush hook turns groups off only, the state hooks stay in");
+                }
+                // A flush hook refused part-way at a first install (the 5th slot; the later ones never reached): out
+                // and in again, every slot ours and groups in, none taken as "left in". Control: the old rule (a slot
+                // never hooked taken as left in going out): in again with slots missing, groups said to be in.
+                {
+                    const auto refusedThenAgain = [&](bool oldRule, bool& groupsRefused, bool& groupsAgain, int& ours,
+                                                      int& total, int& left) {
+                        mv::focus_group_null_left_rule(oldRule);
+                        const int left0 = log_count_here("left in as a pass-through");
+                        mv::focus_group_refuse_slot(4);
+                        mv::focus_group_rehook(false);
+                        groupsRefused = mv::focus_group_hooks_in();
+                        mv::focus_group_refuse_slot(-1);
+                        mv::focus_group_rehook(false);
+                        groupsAgain = mv::focus_group_hooks_in();
+                        ours = mv::focus_group_slots_ours(total);
+                        left = log_count_here("left in as a pass-through") - left0;
+                        mv::focus_group_null_left_rule(false);
+                    };
+                    bool gRef = true, gAgain = false, cRef = true, cAgain = false;
+                    int ours = 0, total = 0, left = 0, cOurs = 0, cTotal = 0, cLeft = 0;
+                    refusedThenAgain(false, gRef, gAgain, ours, total, left);
+                    const Shot slotShot = run(true, mix);
+                    refusedThenAgain(true, cRef, cAgain, cOurs, cTotal, cLeft);
+                    mv::focus_group_rehook(false);  // (the control's missing slots patched in again)
+                    int afterTotal = 0;
+                    const int afterOurs = mv::focus_group_slots_ours(afterTotal);
+                    const int sErr = errors("focus groups: a flush hook refused part-way");
+                    const int sd = diff(perDraw.focus, slotShot.focus) + diff(perDraw.eyes, slotShot.eyes);
+                    const bool sOk = !gRef && gAgain && total > 5 && ours == total && left == 0 && sd == 0 && !sErr &&
+                                     afterOurs == afterTotal;
+                    std::printf(
+                        "d3d12 multiview gate focus-group slot refused part-way: groups while refused=%d; out and in "
+                        "again: groups=%d, slots ours %d of %d, left in=%d, diff=%d errors=%d -> %s\n",
+                        gRef, gAgain, ours, total, left, sd, sErr, sOk ? "PASS" : "CHECK (see the numbers)");
+                    std::printf(
+                        "d3d12 multiview gate focus-group slot refused part-way control: a never-hooked slot taken as "
+                        "left in: groups=%d with slots ours %d of %d, left in=%d -> %s\n",
+                        cAgain, cOurs, cTotal, cLeft,
+                        cAgain && cOurs < cTotal ? "FAIL as it must" : "CHECK (no slot missing)");
+                    check(sOk && cAgain && cOurs < cTotal,
+                          "focus groups: a slot never hooked isn't left in; out and in again hooks every slot");
                 }
                 // Another hook taking one of our slots after ours: going out leaves ours in under it (a pass-through),
                 // its hook kept; in again, nothing patched over it.

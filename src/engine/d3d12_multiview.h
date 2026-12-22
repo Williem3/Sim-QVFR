@@ -579,6 +579,15 @@ void focus_group_test(uint32_t bits);
 // (the tests) the state hooks out and in again, the groups' flush hooks refused when `refuse` (groups off, the state
 // hooks in); true when the state hooks are in.
 bool focus_group_rehook(bool refuse);
+// (the tests) the group flush hook at `index` (group_hooks' order) refused as it goes in, the later ones never reached
+// as at a first install; -1 none. The control: a slot never hooked taken as "left in" going out (the old rule).
+void focus_group_refuse_slot(int index);
+void focus_group_null_left_rule(bool on);
+bool focus_group_hooks_in();
+int focus_group_slots_ours(int& total);  // group slots holding our hook (of `total`)
+// (the tests) EndRenderPass as refused at instance creation (its slot the runtime's again), or hooked again: the state
+// hooks go out and in; true when focus groups' hooks are in.
+bool focus_group_end_pass_refused(bool refused);
 // (the tests) [experiment] mv12_aa_trace on or off ("focus aa: trace:" lines).
 void focus_aa_trace_for_tests(bool on);
 // (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it

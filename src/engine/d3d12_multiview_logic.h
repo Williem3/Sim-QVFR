@@ -226,6 +226,13 @@ inline Geometry out_geometry(Geometry g) {
     if (focus_upscaled(g)) g.focusW = g.outW, g.focusH = g.outH;
     return g;
 }
+// The render pass hooks at instance creation: BeginRenderPass is needed (a room's pass is refused there, our work
+// inside one never recorded); EndRenderPass only lets a list's stereo draws after a pass group again, so its refusal
+// turns focus groups off (`groups`) instead of the instance. True: the instance's hooks stand.
+inline bool render_pass_hooks(bool beginOk, bool endOk, bool& groups) {
+    groups = endOk;
+    return beginOk;
+}
 // Focus quality's gate: a share below 1 only while both eyes' focus AA runs. It steps down once both eyes ran within
 // the last kUpFreshMs (or kUpFreshFrames) without a break for kUpSettleMs; it steps up (DLAA) once an eye hasn't run
 // for more than kUpFreshMs and kUpFreshFrames (the focus image held until then, never longer).

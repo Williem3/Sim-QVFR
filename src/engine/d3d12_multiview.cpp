@@ -6112,6 +6112,10 @@ void** grpList9Vtable = nullptr;
 void** grpList10Vtable = nullptr;
 bool aaStateHooked = false;
 bool groupHooksIn = false;  // focus groups' own flush hooks in (a refusal turns groups off, nothing else)
+// EndRenderPass hooked (or no List4 to hook): refused, a list's render pass is never seen to end (s.renderPass stays
+// set, our work after it refused as inside one) and focus groups stay off (render_pass_hooks).
+bool endPassIn = true;
+void** endPassVtable = nullptr;
 // (focus culling) an immediate write into a followed buffer: ours can't follow it
 using WriteImmediateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList2*, UINT,
                                                   const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER*,
@@ -6202,15 +6206,19 @@ void STDMETHODCALLTYPE soHook(List* l, UINT start, UINT n, const D3D12_STREAM_OU
 // writing our original back would remove the other's hook; going in again then leaves the slot as it is (patching over
 // the other's would make it call itself).
 std::vector<std::pair<void**, size_t>> slotsLeftIn;
+std::atomic<bool> nullLeftRuleForTests{false};  // (the tests' control: a never-hooked slot taken as left in)
 bool state_patch(void** vt, size_t slot, void* hook, void** original, bool on) {
     if (!vt) return true;
     const std::pair<void**, size_t> key{vt, slot};
     const auto left = std::find(slotsLeftIn.begin(), slotsLeftIn.end(), key);
     if (on) {
         if (left == slotsLeftIn.end()) return vtable_patch(vt, slot, hook, original);
+        const bool hadOriginal = *original != nullptr || nullLeftRuleForTests.load(std::memory_order_relaxed);
         slotsLeftIn.erase(left);
-        return true;
+        return hadOriginal || vtable_patch(vt, slot, hook, original);  // (one never hooked: patched now)
     }
+    // Never hooked (an earlier slot refused before this one was reached): nothing of ours to take out or leave in.
+    if (!*original && !nullLeftRuleForTests.load(std::memory_order_relaxed)) return true;
     if (left != slotsLeftIn.end() || vt[slot] == *original) return true;
     if (vt[slot] == hook) {
         void* dummy = nullptr;
@@ -6223,11 +6231,31 @@ bool state_patch(void** vt, size_t slot, void* hook, void** original, bool on) {
         slot);
     return true;
 }
+// (the tests) the group slot (its place in group_hooks' order) refused as it goes in, the later ones never reached as
+// at a first install (their originals unset); -1: none. group_hooks' walk: 0 out, 1 in, 2 count ours in place.
+std::atomic<int> grpRefuseSlotForTests{-1};
+int grpWalkMode = 0, grpWalkIndex = 0, grpWalkOurs = 0, grpWalkTotal = 0;
 template <class H>
 bool group_patch(void** vt, size_t slot, bool on) {
+    const int index = grpWalkIndex++;
+    if (grpWalkMode == 2) {
+        if (vt) ++grpWalkTotal, grpWalkOurs += vt[slot] == reinterpret_cast<void*>(&H::hook) && H::original ? 1 : 0;
+        return true;
+    }
+    const int refuse = grpRefuseSlotForTests.load(std::memory_order_relaxed);
+    if (on && refuse >= 0 && index >= refuse && vt && vt[slot] != reinterpret_cast<void*>(&H::hook)) {
+        H::original = nullptr;  // (as never reached: a first install)
+        if (index == refuse) return false;
+    }
     return state_patch(vt, slot, reinterpret_cast<void*>(&H::hook), reinterpret_cast<void**>(&H::original), on);
 }
+bool group_walk(int mode);
 bool group_hooks(bool on) {
+    return group_walk(on ? 1 : 0);
+}
+bool group_walk(int mode) {
+    const bool on = mode == 1;
+    grpWalkMode = mode, grpWalkIndex = 0, grpWalkOurs = 0, grpWalkTotal = 0;
     return group_patch<GhClearState>(aaListVtable, simqvfr_slot_ClearState(), on) &&
            group_patch<GhDiscard>(aaListVtable, simqvfr_slot_DiscardResource(), on) &&
            group_patch<GhCopyTiles>(aaListVtable, simqvfr_slot_CopyTiles(), on) &&
@@ -6235,8 +6263,8 @@ bool group_hooks(bool on) {
            group_patch<GhEndQuery>(aaListVtable, simqvfr_slot_EndQuery(), on) &&
            group_patch<GhResolveQuery>(aaListVtable, simqvfr_slot_ResolveQueryData(), on) &&
            group_patch<GhBundle>(aaListVtable, simqvfr_slot_ExecuteBundle(), on) &&
-           state_patch(aaListVtable, simqvfr_slot_SOSetTargets(), reinterpret_cast<void*>(&soHook),
-                       reinterpret_cast<void**>(&soOriginal), on) &&
+           (mode == 2 || state_patch(aaListVtable, simqvfr_slot_SOSetTargets(), reinterpret_cast<void*>(&soHook),
+                                     reinterpret_cast<void**>(&soOriginal), on)) &&
            group_patch<GhAtomic>(aaList1Vtable, simqvfr_slot_AtomicCopyBufferUINT(), on) &&
            group_patch<GhAtomic64>(aaList1Vtable, simqvfr_slot_AtomicCopyBufferUINT64(), on) &&
            group_patch<GhDepthBounds>(aaList1Vtable, simqvfr_slot_OMSetDepthBounds(), on) &&
@@ -6300,11 +6328,15 @@ bool aa_state_hooks(bool on) {
     // (focus groups' flush hooks apart: one refused turns groups off, never the state hooks or the stages using them)
     const bool grpOk =
         (ok || !on) && (grpTest.load(std::memory_order_relaxed) & kGrpTestHooksRefused) == 0 ? group_hooks(on) : false;
-    groupHooksIn = on && ok && grpOk;
+    groupHooksIn = on && ok && grpOk && endPassIn;
     if (on && ok && !grpOk)
         logf(
             "d3d12 multiview: focus groups: a flush hook refused: focus groups off (each focus draw bound and drawn "
             "as before); the state hooks and every stage stay in");
+    else if (on && ok && !endPassIn)
+        logf(
+            "d3d12 multiview: focus groups: off: EndRenderPass isn't hooked (a list's stereo draws after a render pass "
+            "would be grouped across it); each focus draw bound and drawn as before");
     stateHookGen.fetch_add(1, std::memory_order_relaxed);  // (lists reset before follow no group: latched off)
     logf("d3d12 multiview: focus aa: the deferred redraw's state hooks %s%s", on ? "in" : "out",
          ok ? "" : " (a slot refused)");
@@ -22121,11 +22153,22 @@ bool early(const Options& o) {
     if (ok && SUCCEEDED(d.As(&d10)))
         ok = vtable_hook(*reinterpret_cast<void***>(d10.Get()), simqvfr_slot_CreateCommittedResource3(),
                          &committed3Hook, &committed3Original);
-    if (ok && SUCCEEDED(l.As(&l4)))
+    if (ok && SUCCEEDED(l.As(&l4))) {
         ok = vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_BeginRenderPass(), &renderPassHook,
-                         &renderPassOriginal) &&
-             vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_EndRenderPass(), &endPassHook,
-                         &endPassOriginal);
+                         &renderPassOriginal);
+        // (EndRenderPass apart: its refusal turns focus groups off, never the instance)
+        endPassVtable = *reinterpret_cast<void***>(l4.Get());
+        const bool endOk =
+            ok && vtable_hook(endPassVtable, simqvfr_slot_EndRenderPass(), &endPassHook, &endPassOriginal);
+        bool groups = true;
+        ok = render_pass_hooks(ok, endOk, groups);
+        endPassIn = groups;
+        if (ok && !endOk)
+            log_line(
+                "d3d12 multiview: the EndRenderPass hook refused: focus groups off; a list's render pass is taken as "
+                "running to its end (our work after one refused as inside it, as without the hook); the rest stays "
+                "in");
+    }
     if (ok && SUCCEEDED(l.As(&l7)))
         ok = vtable_hook(*reinterpret_cast<void***>(l7.Get()), simqvfr_slot_EnhancedBarrier(), &enhancedBarrierHook,
                          &enhancedBarrierOriginal);
@@ -25067,6 +25110,31 @@ bool focus_group_rehook(bool refuse) {
     const bool ok = aa_state_hooks(true);
     grpTest.store(was);
     return ok;
+}
+void focus_group_refuse_slot(int index) {
+    grpRefuseSlotForTests.store(index);
+}
+void focus_group_null_left_rule(bool on) {
+    nullLeftRuleForTests.store(on);
+}
+bool focus_group_hooks_in() {
+    return groupHooksIn;
+}
+int focus_group_slots_ours(int& total) {
+    group_walk(2);
+    total = grpWalkTotal;
+    return grpWalkOurs;
+}
+bool focus_group_end_pass_refused(bool refused) {
+    if (!endPassVtable || !endPassOriginal) return false;
+    const size_t slot = simqvfr_slot_EndRenderPass();
+    void* dummy = nullptr;
+    if (refused && endPassVtable[slot] == reinterpret_cast<void*>(&endPassHook))
+        vtable_patch(endPassVtable, slot, reinterpret_cast<void*>(endPassOriginal), &dummy);  // (as never hooked)
+    if (!refused) vtable_hook(endPassVtable, slot, &endPassHook, &endPassOriginal);
+    endPassIn = !refused;
+    focus_group_rehook(false);
+    return groupHooksIn;
 }
 void set_ghost_phase_test(int phase) {
     ghostPhase.store(phase);
