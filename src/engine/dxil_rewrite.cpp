@@ -2865,7 +2865,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!check_valver(m, o, r.notes, r.error)) return r;
 
         std::vector<int> rowList = stereo ? std::vector<int>{0, 1} : std::vector<int>{0};
-        if (o.focusFromFlag) rowList.push_back(kFlagRow);
+        if (o.focusFromFlag || rtId >= 0) rowList.push_back(kFlagRow);  // (6.x the flag, 6.w the focus views' slice)
         emit_cbuffer(b, e, o, rangeId, rowList, rows);
         // (the instance is read only where it says the eye or the original id: a per-eye shader with the focus from
         // the flag reads none, and an unused loadInput declaration fails validation)
@@ -2918,11 +2918,18 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                     edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(viewId) +
                                              ", i32 0, i8 0, i32 " + view + ")");
         }
-        if (rtId >= 0)
+        if (rtId >= 0) {
+            // The focus views' array slice is row 6.w's (1: slice 1 of the targets; 0: a focus texture of one slice):
+            // a focus vertex writes focus x (6.w != 0), never an index past a one-slice target.
+            const std::string inSlice1 = b.emit(
+                "slice1",
+                "zext i1 " + b.emit("slice1", "fcmp une float " + rows.v[kFlagRow][3] + ", 0.000000e+00") + " to i32");
+            const std::string rtIndex = b.emit("rtindex", "and i32 " + focusI + ", " + inSlice1);
             for (size_t i = body.begin; i < body.end; ++i)
                 if (trim(m.lines[i]) == "ret void")
                     edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(rtId) +
-                                             ", i32 0, i8 0, i32 " + focusI + ")");
+                                             ", i32 0, i8 0, i32 " + rtIndex + ")");
+        }
         int vpStores = 0;
         if (stereo) {
             const std::string add2 = viewInst ? std::string() : b.emit("vpadd", "shl i32 " + focusI + ", 1");
@@ -2971,13 +2978,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (viewInst) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, readsInstance, false, true, true, viewInst);
         char notes[200];
-        std::snprintf(notes, sizeof(notes),
-                      "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
-                      viewInst ? "stereo->quad by view instancing (focus = SV_ViewID)"
-                      : stereo ? "stereo->quad"
-                               : "per-eye->pair",
-                      o.focusFromFlag ? " (focus from the pass flag)" : "",
-                      rtId >= 0 ? " (focus in array slice 1)" : "", loads, vpStores, remapped);
+        std::snprintf(
+            notes, sizeof(notes), "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
+            viewInst ? "stereo->quad by view instancing (focus = SV_ViewID)"
+            : stereo ? "stereo->quad"
+                     : "per-eye->pair",
+            o.focusFromFlag ? " (focus from the pass flag)" : "",
+            rtId >= 0 ? " (focus in array slice 6.w: 1, or 0 in a focus texture)" : "", loads, vpStores, remapped);
         r.notes += notes;
     } else {  // kPixelFocusToEye
         const Element* pos = find_kind(e.in, kKindPosition);

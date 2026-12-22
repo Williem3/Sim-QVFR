@@ -190,6 +190,8 @@ struct Geometry {
     // The focus view's size as asked (focus_size, before the room's cap; even, saturated): what a home beyond slice 1
     // would draw (focus_home_logic.h). 0: not sized by focus_size (the caller's focusW/H stand).
     uint32_t askedW = 0, askedH = 0;
+    // The focus views drawn into focus textures of their own (ace_multiview_focus_textures), not slice 1: row 6.w 0.
+    bool companion = false;
 };
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
@@ -302,6 +304,7 @@ inline void remap_rows(const Geometry& g, bool focus, float (&rows)[kRows * 4]) 
         map[5] = static_cast<float>(g.eyeH * by / v.Height);
     }
     rows[24] = focus ? 1.0f : 0.0f;
+    rows[27] = g.companion ? 0.0f : 1.0f;  // (the focus views' array slice: 1 in slice 1, 0 in a focus texture)
     rows[28] = static_cast<float>(2 * g.eyeW);
     rows[29] = static_cast<float>(g.eyeH);
 }
@@ -1403,6 +1406,7 @@ inline void per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
     std::memcpy(rows, all + 4 * eye, 4 * sizeof(float));
     std::memcpy(rows + 8, all + 8 + 8 * eye, 8 * sizeof(float));
     rows[24] = 1.0f;
+    rows[27] = all[27];
     rows[28] = all[28];
     rows[29] = all[29];
 }

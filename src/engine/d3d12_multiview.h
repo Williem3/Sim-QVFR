@@ -176,6 +176,13 @@ struct Options {
     // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
     // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
     bool framegen = false;
+    // Focus textures ([experiment] ace_multiview_focus_textures, 0 by default): 1, when the asked focus size doesn't fit
+    // slice 1 (the eye), each room of the eye atlas gets a one-slice texture of the focus views' own size (2 focusW x
+    // focusH) beside it, every stereo draw split (the eyes into the room as bound, the focus views into these), the
+    // focus views drawn at the asked size (8192 a view at most). A size that fits stays in slice 1 (nothing made); 0:
+    // slice 1 always, as before. Made past the memory guard (logged, SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD); a creation
+    // that fails falls back to slice 1's capped size (SQVFR_MV12_FOCUS_TEXTURES_FAILED). MSAA rooms: slice 1 for now.
+    bool focusTextures = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -457,6 +464,14 @@ uint32_t focus_image_failures();
 // its copy (how many made), the counts put back.
 void focus_image_release();
 void vram_kinds(int& optionalRefused, int& focusImageMade);
+// (the tests) focus textures: on or off live (Options::focusTextures), the time a new size must hold before they are
+// made (0: at once), the next `n` creations failing as a full heap answers; the focus texture of `room` in the set in
+// use (no reference; null: none), and the set's size per view (0: none in use).
+void set_focus_textures(bool on);
+void focus_textures_settle_ms(uint32_t ms);
+void focus_textures_fail_next(uint32_t n);
+ID3D12Resource* focus_texture_of(ID3D12Resource* room);
+void focus_textures_size(uint32_t& w, uint32_t& h);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
@@ -710,6 +725,11 @@ enum Count : uint32_t {
     kFocusCopies,      // F1b stage 3: focus views copied out of slice 1 for the mod's upscaler (focus_copy)
     kFocusAa,          // focus views anti-aliased by FSR and handed back (focus_aa)
     kFocusAaResets,    // ... their histories reset (a first frame, a size or density change, a box jump, the game's)
+    // Focus textures (Options::focusTextures): sets of them made (a set: one per room of the atlas), sets made past the
+    // memory guard (the mod's notice: "may stutter"), creations that failed (slice 1's capped size used instead).
+    kFocusTexturesMade,
+    kFocusTexturesPastGuard,
+    kFocusTexturesFailed,
     kCounts
 };
 uint64_t count(Count which);
@@ -760,7 +780,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                          bool focusFlag = false, bool mipBias = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
-inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
+inline constexpr uint32_t kTwinRewriteVersion = 6;  // (6: the render target array index from row 6.w)
 // mipBias: the pixel shader's per-view mip bias (its own files; without it the names stay as they were).
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,

@@ -184,6 +184,75 @@ inline FocusHomePlan plan_focus_home(uint32_t eyeW, uint32_t eyeH, uint32_t aske
     return offSlice(FocusHome::kUpscale, bestW, bestH, why);
 }
 
+// ---- focus textures ([experiment] ace_multiview_focus_textures): the focus views in a one-slice texture of their own
+// size beside each room, used only when slice 1 can't hold the asked size ----
+
+// Whether the asked size needs them: slice 1 (the eye) doesn't hold it whole.
+inline bool focus_textures_needed(uint32_t eyeW, uint32_t eyeH, uint32_t askedW, uint32_t askedH) {
+    return eyeW && eyeH && askedW && askedH && (askedW > eyeW || askedH > eyeH);
+}
+
+// The size one focus view is drawn at in them: as asked (even, at least 16), scaled down whole (aspect kept) to
+// kHomeViewMax each way past it (`limited` then: the caller says so). Two views side by side: 2 w x h.
+inline void focus_texture_size(uint32_t askedW, uint32_t askedH, uint32_t& w, uint32_t& h, bool& limited) {
+    const double f = std::min({1.0, double(kHomeViewMax) / std::max<uint32_t>(1, askedW),
+                               double(kHomeViewMax) / std::max<uint32_t>(1, askedH)});
+    limited = f < 1.0;
+    w = std::clamp<uint32_t>(home_detail::even_floor(askedW * f), 16, kHomeViewMax);
+    h = std::clamp<uint32_t>(home_detail::even_floor(askedH * f), 16, kHomeViewMax);
+}
+
+// When to make, keep or let go of them, fed once a frame. A new size (or need) is acted on once it held `settleMs`
+// (a slider drag makes them once, at the end); rooms made or released while they are in use make the set again at
+// once (every room in use has its texture or none is used). A failed creation is asked again after `retryFrames`
+// frames, or at once for another size.
+enum class TexAction : uint8_t { kKeep, kMake, kDrop };
+struct FocusTexturesPlan {
+    uint64_t settleMs = 500, retryFrames = 300;
+    bool on = false;  // in use (the size below)
+    uint32_t w = 0, h = 0;
+    bool wanted = false;
+    uint32_t wantW = 0, wantH = 0;
+    uint64_t wantSince = 0;
+    bool failed = false;
+    uint32_t failW = 0, failH = 0;
+    uint64_t failFrame = 0;
+
+    TexAction step(bool needed, uint32_t sw, uint32_t sh, uint64_t nowMs, uint64_t frame, bool roomsChanged) {
+        if (!needed) sw = sh = 0;
+        if (needed != wanted || sw != wantW || sh != wantH) {
+            wanted = needed;
+            wantW = sw;
+            wantH = sh;
+            wantSince = nowMs;
+        }
+        const bool settled = nowMs - wantSince >= settleMs;
+        if (!needed) return on && settled ? TexAction::kDrop : TexAction::kKeep;
+        if (on && sw == w && sh == h) return roomsChanged ? TexAction::kMake : TexAction::kKeep;
+        if (!settled) return TexAction::kKeep;
+        if (failed && sw == failW && sh == failH && frame - failFrame < retryFrames) return TexAction::kKeep;
+        return TexAction::kMake;
+    }
+    void made(uint32_t mw, uint32_t mh) {
+        on = true;
+        w = mw;
+        h = mh;
+        failed = false;
+    }
+    void failed_at(uint32_t fw, uint32_t fh, uint64_t frame) {
+        on = false;
+        w = h = 0;
+        failed = true;
+        failW = fw;
+        failH = fh;
+        failFrame = frame;
+    }
+    void dropped() {
+        on = false;
+        w = h = 0;
+    }
+};
+
 // Why a report after the first one for the same sizes and rooms.
 enum class HomeWhy : uint8_t { kNone, kMoved, kSettled };
 inline const char* home_why_name(HomeWhy w) {

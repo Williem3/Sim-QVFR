@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "games/ace/dlaa_notice.h"
+#include "games/ace/focus_textures_notice.h"
 #include "test_util.h"
 
 namespace {
@@ -49,9 +50,31 @@ void notice_checks() {
         "dlaa notice: nothing while ACE's DLSS isn't evaluating or no feature was seen; Balanced and Performance fire");
 }
 
+// Focus textures: a set made past the memory guard shows the memory notice, a failed creation the "drawn smaller" one (it
+// wins when both moved), at most once a minute; nothing while the counters stay.
+void focus_textures_notice_checks() {
+    using N = ace::FocusTexturesNotice;
+    ace::FocusTexturesNoticeState s;
+    const bool ok = ace::focus_textures_notice_step(s, 0, 0, 0) == N::kNone &&
+                    ace::focus_textures_notice_step(s, 1, 0, 1000) == N::kMemory &&
+                    ace::focus_textures_notice_step(s, 1, 0, 2000) == N::kNone &&
+                    ace::focus_textures_notice_step(s, 2, 0, 30000) == N::kNone &&    // (within the minute)
+                    ace::focus_textures_notice_step(s, 2, 1, 70000) == N::kFailed &&  // (a failure)
+                    ace::focus_textures_notice_step(s, 3, 2, 140000) == N::kFailed;   // (both: the failure's)
+    std::printf("ace gate focus-textures-notice: memory, failure, once a minute -> %s\n", ok ? "PASS" : "CHECK");
+    check(ok, "focus textures notice: past the guard and failures shown, at most once a minute");
+    ace::FocusTexturesNoticeState c;  // control: a core without the counters (0 always) never shows one
+    const bool none = ace::focus_textures_notice_step(c, 0, 0, 0) == N::kNone &&
+                      ace::focus_textures_notice_step(c, 0, 0, 100000) == N::kNone;
+    std::printf("ace gate focus-textures-notice control: counters at 0 (an older core) shown=%d -> %s\n", none ? 0 : 1,
+                none ? "FAIL as it must" : "CHECK");
+    check(none, "focus textures notice: an older core's 0 counters never show one");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     notice_checks();
+    focus_textures_notice_checks();
     return test_result();
 }

@@ -19,7 +19,9 @@
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused); y, z (Options::
-//      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples
+//      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples; w (Options::
+//      arrayIndex) the focus views' array slice: 1 in the targets' slice 1, 0 in a focus texture of one slice of their
+//      own (ace_multiview_focus_textures). A focus vertex writes SV_RenderTargetArrayIndex = focus x (w != 0).
 //   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
 //      resolved this frame (z: their bits, as a float's bit pattern; w: a mask producer's bindings, by their place in
 //      producerMapped, the caller found aren't room textures at its draw: read at the eye-atlas UV, as a bit pattern)
@@ -90,7 +92,8 @@ struct Options {
     // The vertex transforms: focus from row 6.x (1 in the focus pass, the draw made twice by the caller) instead of from
     // the instance's bits; the game's instances are then left as they are (no doubled instances, no step-rate edit).
     bool focusFromFlag = false;
-    // The vertex transforms: SV_RenderTargetArrayIndex = focus too (the focus views in the targets' second slice).
+    // The vertex transforms: SV_RenderTargetArrayIndex = focus x (row 6.w != 0) too (the focus views in the targets'
+    // second slice, or slice 0 of a focus texture of their own when 6.w is 0).
     bool arrayIndex = false;
     // The vertex transforms: the view (0-3: eye + 2 x focus; per-eye: focus) also written to a plain nointerpolation
     // output SQVFR_VIEW at row max(viewRow, its first free output row), which kPixelFocusToEye then reads (its

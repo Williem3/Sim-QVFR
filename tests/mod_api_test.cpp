@@ -3599,6 +3599,14 @@ void d3d12_multiview_append() {
     check(SQVFR_MV12_PER_EYE_UAV_KEPT == SQVFR_MV12_HAND_BACKS_DROPPED + 1 && SQVFR_MV12_FOCUS_COPIES == 52 &&
               t->count(SQVFR_MV12_FOCUS_COPIES) == 0 && t->count(SQVFR_MV12_POST_HELD) == 0,
           "d3d12_multiview: counters appended after HAND_BACKS_DROPPED, 0 in a process where nothing started");
+    // Focus textures' counters (appended 2026-12-21): after FOCUS_AA_RESETS, 0 with nothing run; the old numbers and
+    // an unknown one unchanged (a mod built before them never asks; an older core answers 0 for them, no notice).
+    check(SQVFR_MV12_FOCUS_TEXTURES_MADE == 55 && SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD == 56 &&
+              SQVFR_MV12_FOCUS_TEXTURES_FAILED == 57 && t->count(SQVFR_MV12_FOCUS_TEXTURES_MADE) == 0 &&
+              t->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD) == 0 && t->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED) == 0 &&
+              t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0 && t->count(58) == 0,
+          "d3d12_multiview: the focus textures' counters appended after FOCUS_AA_RESETS (55-57), 0 with nothing run; "
+          "an unknown counter 0");
 }
 
 // The focus mask's mesh as a host service (SqvfrHost::focus_mask_mesh, appended 2026-12-12): the compositor's own shape

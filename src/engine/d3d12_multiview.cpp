@@ -526,6 +526,10 @@ struct View {
     D3D12_CPU_DESCRIPTOR_HANDLE both{}, second{};
     bool depth = false;
     bool readOnlyDepth = false;  // a depth view made read-only (bound: the texture in a read state)
+    // As the game's view asked (a focus texture's view is made the same way): its format, mip and depth flags.
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT mip = 0;
+    D3D12_DSV_FLAGS dsvFlags = D3D12_DSV_FLAG_NONE;
 };
 SRWLOCK viewLock = SRWLOCK_INIT;
 std::unordered_map<SIZE_T, View> views;  // the game's RTV / DSV handle -> ours
@@ -2055,7 +2059,14 @@ void make_views(ID3D12Device* d, ID3D12Resource* r, const Room& room, bool depth
         rtvOriginal(d, fs.resource, &f, second);
     }
 
-    views[game.ptr] = {r, both, second, depth, depth && (dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0};
+    views[game.ptr] = {r,
+                       both,
+                       second,
+                       depth,
+                       depth && (dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0,
+                       format,
+                       mip,
+                       depth ? dsvFlags : D3D12_DSV_FLAG_NONE};
     ReleaseSRWLockExclusive(&viewLock);
 }
 // F1b stage 1's final pass: the game's render target views of textures that aren't room textures, 2D, single-sample,
@@ -2663,7 +2674,8 @@ void make_flag_twin(Job& job) {
              static_cast<void*>(pso), f.fromCache ? "from the disk cache" : "rewritten");
 }
 void make_twin_now(Job& job) {
-    if (!job.perEye && (focusCullMode.load(std::memory_order_relaxed) || flagsEyesGame.load(std::memory_order_relaxed)))
+    if (!job.perEye && (focusCullMode.load(std::memory_order_relaxed) ||
+                        flagsEyesGame.load(std::memory_order_relaxed) || opts.focusTextures))
         make_flag_twin(job);
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
     // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased)
@@ -3537,6 +3549,108 @@ ID3D12PipelineState* twin_now(ID3D12PipelineState* pso) {
 
 struct Probe;  // (F1b's slice probe, below)
 struct CullSetup;  // (focus culling, below)
+// ---- focus textures (Options::focusTextures): a one-slice texture of the focus views' own size beside each room ----
+//
+// Used only when the asked focus size doesn't fit slice 1. Rooms stay two-slice as made (a live change goes either way
+// without the game remaking anything); a set holds one texture per room of the eye atlas and is all or nothing: a list
+// takes the set in use at its reset (ListState::comp) and draws every focus view of its passes into it, or none. Its
+// states are its own: each list moves a texture from kCompRest as it first needs it (a game barrier on its room
+// mirrored from the texture's state in that list, a draw, clear or copy into the state it needs) and back to kCompRest
+// at its close, so lists recorded on several threads and submitted in any order always agree on it.
+void bury(ComPtr<ID3D12Resource> r);  // (below: let go after the frames that may use it)
+constexpr D3D12_RESOURCE_STATES kCompRest = D3D12_RESOURCE_STATE_COMMON;
+constexpr uint32_t kCompViews = 16;  // render target or depth views of one texture (formats and read-only flags)
+struct Companion {
+    ComPtr<ID3D12Resource> tex;
+    ID3D12Resource* room = nullptr;  // (identity: the room it stands beside, of `roomGen`)
+    uint64_t roomGen = 0;
+    uint32_t w = 0, h = 0;  // the texture: two focus views side by side
+    bool depth = false;
+    uint64_t bytes = 0;
+    ComPtr<ID3D12DescriptorHeap> heap;  // its views (CPU only), made as the game's views of its room ask
+    UINT step = 0;
+    SRWLOCK lock = SRWLOCK_INIT;
+    struct ViewAt {
+        DXGI_FORMAT format;
+        D3D12_DSV_FLAGS flags;
+        uint32_t at;
+    };
+    std::vector<ViewAt> views;  // under lock
+    ~Companion() {
+        if (tex) bury(std::move(tex));
+    }
+};
+struct CompSet {
+    uint64_t epoch = 0;
+    uint32_t focusW = 0, focusH = 0;  // one focus view as drawn
+    uint64_t bytes = 0;
+    std::unordered_map<ID3D12Resource*, std::shared_ptr<Companion>> rooms;
+};
+SRWLOCK compLock = SRWLOCK_INIT;                // compActive, and frame()'s publication of a slot with it
+std::shared_ptr<const CompSet> compActive;      // the set in use (null: slice 1)
+std::atomic<uint64_t> slotEpoch[kFrames] = {};  // the set epoch (0: slice 1) each ring slot's constants were made for
+std::atomic<uint64_t> compBytesLive{0};
+// The per-second line's counts.
+enum CompSkip : uint8_t {
+    kCompSkipNone,
+    kCompSkipNoTexture,   // a room bound without its texture in the list's set (made after it: the next set has it)
+    kCompSkipMip,         // a view of a mip past 0 (the texture has one)
+    kCompSkipDepth,       // a depth target that isn't a room (its size isn't the texture's)
+    kCompSkipNoView,      // no view of the texture made for that format (its view slots full, or a typeless format)
+    kCompSkipSlot,        // its list's frame constants are gone from the ring (recorded across more than kFrames)
+    kCompSkipNoFlagTwin,  // its focus-flag twin not ready (a draw can't be split without it)
+    kCompSkips
+};
+constexpr const char* kCompSkipNames[kCompSkips] = {"none",
+                                                    "a room without its focus texture",
+                                                    "a view of a mip past 0",
+                                                    "a depth target that isn't a room",
+                                                    "no view of the focus texture",
+                                                    "its list's frame constants gone",
+                                                    "no focus-flag twin yet"};
+std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
+void comp_skip(uint8_t why) {
+    compSkips[why < kCompSkips ? why : kCompSkipNoTexture].fetch_add(1, std::memory_order_relaxed);
+}
+// The view of `c` for a game view's format and depth flags (made at the first ask, under the texture's lock).
+bool comp_view(Companion& c, DXGI_FORMAT format, D3D12_DSV_FLAGS flags, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
+    if (format == DXGI_FORMAT_UNKNOWN) format = c.tex->GetDesc().Format;
+    auto find = [&] {
+        for (const Companion::ViewAt& v : c.views)
+            if (v.format == format && v.flags == flags) {
+                out = c.heap->GetCPUDescriptorHandleForHeapStart();
+                out.ptr += static_cast<SIZE_T>(v.at) * c.step;
+                return true;
+            }
+        return false;
+    };
+    AcquireSRWLockShared(&c.lock);
+    bool found = find();
+    ReleaseSRWLockShared(&c.lock);
+    if (found) return true;
+    AcquireSRWLockExclusive(&c.lock);
+    found = find();
+    if (!found && c.views.size() < kCompViews && !is_typeless(format)) {
+        const uint32_t at = static_cast<uint32_t>(c.views.size());
+        out = c.heap->GetCPUDescriptorHandleForHeapStart();
+        out.ptr += static_cast<SIZE_T>(at) * c.step;
+        ComPtr<ID3D12Device> d;
+        c.tex->GetDevice(IID_PPV_ARGS(&d));
+        Own own;
+        if (c.depth) {
+            const D3D12_DEPTH_STENCIL_VIEW_DESC v = focus_dsv({0, 1, 1}, format, 1, 0, flags);
+            dsvOriginal(d.Get(), c.tex.Get(), &v, out);
+        } else {
+            const D3D12_RENDER_TARGET_VIEW_DESC v = focus_rtv({0, 1, 1}, format, 1, 0);
+            rtvOriginal(d.Get(), c.tex.Get(), &v, out);
+        }
+        c.views.push_back({format, flags, at});
+        found = true;
+    }
+    ReleaseSRWLockExclusive(&c.lock);
+    return found;
+}
+
 struct ListState {
     ID3D12PipelineState* gamePso = nullptr;  // what the game bound
     uint32_t rootIndex = UINT32_MAX;         // our CBV's parameter in the bound root signature (bound), or none
@@ -3738,6 +3852,18 @@ struct ListState {
     // Focus culling: the states this list's barriers left the game's culling buffers in (ours mirror them), by its
     // buffer index; -1: not moved in this list.
     std::vector<std::pair<ID3D12Resource*, int32_t>> cullStates;
+    // Focus textures: the set in use at the reset (null: slice 1), its epoch and the frame slot then (the constants and
+    // geometry its focus draws use when a later slot was made for another set); the bound pass's focus texture views
+    // (rtSecond / dsSecond hold them) or why it has none (CompSkip); their targets bound now in place of the rooms (the
+    // rooms' put back before the next draw); each texture's state in this list (kCompRest when not in it).
+    std::shared_ptr<const CompSet> comp;
+    uint64_t compEpoch = 0;
+    uint32_t compSlot = 0;
+    uint8_t compMiss = 0;
+    bool compBound = false;
+    Companion* compRt[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    Companion* compDs = nullptr;
+    std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> compStates;
     // Focus culling's split (latched at the reset: a doubling list while focus culling is on): every stereo draw drawn
     // by the game's pipeline for the eyes, then by its focus-flag twin for the focus views; the last draw's flag twin.
     bool split = false;
@@ -3904,6 +4030,88 @@ extern std::atomic<int> ghostPhase;  // (the ghost bisect's phase now, below)
 bool slice1_kept(const ListState& s) {
     return !prof::phase_eyes_only(s.profPhase) && !s.ghostNoSlice1;
 }
+// Focus textures: the texture of `room` in the list's set (null: slice 1, or none for it: CompSkip).
+Companion* comp_of(const ListState& s, ID3D12Resource* room) {
+    if (!s.comp || !room) return nullptr;
+    const auto it = s.comp->rooms.find(room);
+    if (it == s.comp->rooms.end()) return nullptr;
+    Room info;  // (a room made again at the same address since the set: not its texture)
+    return room_of(room, &info) && info.generation == it->second->roomGen ? it->second.get() : nullptr;
+}
+D3D12_RESOURCE_STATES& comp_state(ListState& s, ID3D12Resource* t) {
+    for (auto& e : s.compStates)
+        if (e.first == t) return e.second;
+    s.compStates.emplace_back(t, kCompRest);
+    return s.compStates.back().second;
+}
+// Moves `t` (a focus texture) in this list from the state it is in to `after` (one barrier, booked under it).
+void comp_move(List* l, ListState& s, ID3D12Resource* t, D3D12_RESOURCE_STATES after,
+               D3D12_RESOURCE_BARRIER_FLAGS flags = D3D12_RESOURCE_BARRIER_FLAG_NONE) {
+    D3D12_RESOURCE_STATES& cur = comp_state(s, t);
+    if (cur == after) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Flags = flags;
+    b.Transition = {t, 0, cur, after};
+    barrierOriginal(l, 1, &b);
+    cur = after;
+    compBarriers.fetch_add(1, std::memory_order_relaxed);
+    if (opts.stages & kStagePost) record_transition(s.states, s.splitOpen, t, 0u, after, flags);
+}
+// ... into a state our use of it needs: a read state it holds already (no write bit in it) is kept.
+void comp_need(List* l, ListState& s, Companion& c, D3D12_RESOURCE_STATES want) {
+    const D3D12_RESOURCE_STATES cur = comp_state(s, c.tex.Get());
+    if (cur == want || (!write_state(want) && !write_state(cur) && (cur & want) == want && cur != kCompRest)) return;
+    comp_move(l, s, c.tex.Get(), want);
+}
+// Every texture this list moved, back to kCompRest (at its close).
+void comp_close(List* l, ListState& s) {
+    for (auto& e : s.compStates)
+        if (e.second != kCompRest) comp_move(l, s, e.first, kCompRest);
+}
+// The frame slot a list's focus draws read: the one now, unless it was made for another set than the list's (its own
+// slot from its reset then; UINT32_MAX when that is gone from the ring). Without the key: the one now, as before.
+uint32_t list_slot(const ListState& s) {
+    const uint32_t now = frameSlot.load(std::memory_order_acquire);
+    if (!opts.focusTextures || slotEpoch[now].load(std::memory_order_relaxed) == s.compEpoch) return now;
+    return slotEpoch[s.compSlot].load(std::memory_order_relaxed) == s.compEpoch ? s.compSlot : UINT32_MAX;
+}
+bool geometry_now(Geometry& g);
+// The geometry its focus draws are made with (list_slot's; without the key the latest, as before).
+bool list_geometry(const ListState& s, Geometry& g) {
+    if (!opts.focusTextures) return geometry_now(g);
+    if (!geometryKnown.load(std::memory_order_acquire)) return false;
+    const uint32_t slot = list_slot(s);
+    if (slot == UINT32_MAX) return false;
+    AcquireSRWLockShared(&geometryLock);
+    g = slotGeometry[slot];
+    ReleaseSRWLockShared(&geometryLock);
+    return g.focusW && g.focusH;
+}
+// The focus textures' targets bound for the pass's focus draws (each moved to its draw state first); false with the
+// reason counted when the pass has none.
+bool comp_bind(List* l, ListState& s) {
+    if (s.compMiss) {
+        comp_skip(s.compMiss);
+        return false;
+    }
+    for (UINT i = 0; i < s.rtN; ++i)
+        if (s.compRt[i]) comp_need(l, s, *s.compRt[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (s.compDs)
+        comp_need(l, s, *s.compDs, s.dsReadOnly ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (!s.compBound) {
+        omOriginal(l, s.rtN, s.rtN ? s.rtSecond : nullptr, FALSE, s.dsBound ? &s.dsSecond : nullptr);
+        s.compBound = true;
+        compBinds.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+// The rooms' targets as the pass bound them, before the game's next draw (or our use of its targets).
+void comp_restore(List* l, ListState& s) {
+    if (!s.compBound) return;
+    omOriginal(l, s.rtN, s.rtN ? s.rtBoth : nullptr, FALSE, s.dsBound ? &s.dsBoth : nullptr);
+    s.compBound = false;
+    compBinds.fetch_add(1, std::memory_order_relaxed);
+}
 // A list reset (or made): slots its last recording took and never submitted go back to the ring.
 void new_list(List* l, ID3D12PipelineState* initial) {
     if (aa_auto()) {
@@ -3932,6 +4140,16 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.splitEyesTwin = s.split && mipTwins.load(std::memory_order_relaxed) &&
                       periphery_mip_clamp(mipEyes.load(std::memory_order_relaxed)) > 0;
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (opts.focusTextures) {  // (the set in use and the slot made with it, as frame() published them together)
+        AcquireSRWLockShared(&compLock);
+        s.comp = compActive;
+        s.compSlot = frameSlot.load(std::memory_order_acquire);
+        ReleaseSRWLockShared(&compLock);
+        s.compEpoch = s.comp ? s.comp->epoch : 0;
+        if (s.comp && s.doubling)  // (split as focus culling's: the eyes by the flag twin too for the texture detail)
+            s.splitEyesTwin = mipTwins.load(std::memory_order_relaxed) &&
+                              periphery_mip_clamp(mipEyes.load(std::memory_order_relaxed)) > 0;
+    }
 }
 // The list's run of batched ExecuteIndirects ends: the next doubled one opens a new run (its own dispatch, recorded
 // after whatever the game does here). `why` counted (EiCut).
@@ -4369,7 +4587,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     }
     Geometry g;
     int eye = 0;
-    if (!geometry_now(g) || !eye_of_viewport(g, s.vps[0], eye)) return false;
+    if (!list_geometry(s, g) || !eye_of_viewport(g, s.vps[0], eye)) return false;
     ID3D12PipelineState* twin = nullptr;
     bool refused = false;
     int writesUav = -1;
@@ -4405,9 +4623,11 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     if (opts.screenMasks && prof::phase_no_masks(s.profPhase))  // (the GPU profile's P6: no producer made again)
         if (const std::shared_ptr<const MaskInfo> m = per_eye_masks(s.gamePso); m && m->producer)
             return mask_phase_skip(s), false;
+    // (focus textures: its focus view drawn into its pass's texture, or not at all; list_geometry vouched its slot)
+    if (s.comp && !comp_bind(l, s)) return false;
     Passing p;
     const uint64_t timed = prof_begin(l, s);
-    const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
     // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
     // table (its indices copied first: a dispatch, before the twin is bound).
     const std::shared_ptr<const MaskInfo> masks = opts.screenMasks ? per_eye_masks(s.gamePso) : nullptr;
@@ -4457,6 +4677,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     scissorsOriginal(l, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
     s.focusSlot = slot;
     ++s.passFocusDraws;
+    if (s.comp) compDraws.fetch_add(1, std::memory_order_relaxed);
     bump(kPerEyeDoubled);
     per_eye_said(s.gamePso, eye, "made again into its eye's focus view");
     return true;
@@ -5331,6 +5552,37 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
                                : "a copy from a texture outside the room (slice 1 not written)"),
                    src && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? src->pResource : nullptr);
 }
+// Focus textures: a copy between two rooms made between their textures (mip 0 only: they have one). A whole copy (no
+// box, or the room's whole) copies the whole texture; a part of one the same rectangle within the textures, clamped.
+bool comp_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y,
+               const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box, const Room& rs) {
+    Companion *cd = comp_of(s, dst->pResource), *cs = comp_of(s, src->pResource);
+    if (!cd || !cs) return comp_skip(kCompSkipNoTexture), false;
+    if (dst->SubresourceIndex || src->SubresourceIndex) return comp_skip(kCompSkipMip), false;
+    if (!slice1_kept(s)) return false;  // (the GPU profile's P2 or the ghost bisect: the focus views not kept)
+    const bool whole =
+        !x && !y && (!box || (!box->left && !box->top && box->right >= rs.width && box->bottom >= rs.height));
+    D3D12_BOX b{0, 0, 0, std::min(cs->w, cd->w), std::min(cs->h, cd->h), 1};
+    if (!whole) {
+        const D3D12_BOX in = box ? *box : D3D12_BOX{0, 0, 0, rs.width, rs.height, 1};
+        b = {in.left, in.top, 0, std::min<UINT>(in.right, cs->w), std::min<UINT>(in.bottom, cs->h), 1};
+        if (b.right > b.left) b.right = std::min<UINT>(b.right, b.left + (cd->w > x ? cd->w - x : 0));
+        if (b.bottom > b.top) b.bottom = std::min<UINT>(b.bottom, b.top + (cd->h > y ? cd->h - y : 0));
+        if (b.right <= b.left || b.bottom <= b.top) return false;
+    }
+    comp_need(l, s, *cs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    comp_need(l, s, *cd, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION d1{cd->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        s1{cs->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    if (!safe_copy(kSiteSliceCopy, d1, whole ? 0 : x, whole ? 0 : y, 0, s1, &b)) return false;
+    {
+        Own own;
+        copyRegionOriginal(l, &d1, whole ? 0 : x, whole ? 0 : y, 0, &s1, &b);
+    }
+    compCopies.fetch_add(1, std::memory_order_relaxed);
+    bump(kSliceCopies);
+    return true;
+}
 // A copy from a room texture's slice 0 into another's (the game's own whole-target copies: scene colour into its
 // history or refraction source, depth into its float copy): slice 1 copied the same way, so the focus views follow.
 bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
@@ -5342,6 +5594,7 @@ bool copy_slice1(List* l, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y
     if (!room_of(src->pResource, &rs) || !room_of(dst->pResource, &rd) || src->SubresourceIndex >= rs.mips ||
         dst->SubresourceIndex >= rd.mips || rs.samples != rd.samples)
         return false;
+    if (ListState& s = state_of(l); s.comp) return comp_copy(l, s, dst, x, y, src, box, rs);
     const FocusStore fd = focus_store(dst->pResource, rd), fs = focus_store(src->pResource, rs);
     D3D12_TEXTURE_COPY_LOCATION d1 = *dst, s1 = *src;
     d1.pResource = fd.resource;
@@ -5664,7 +5917,7 @@ bool geometry_now(Geometry& g) {
 
 void set_four(List* l, ListState& s) {
     Geometry g;
-    if (!geometry_now(g)) return;
+    if (!list_geometry(s, g)) return;
     D3D12_VIEWPORT four[4];
     D3D12_RECT rects[4];
     four_views(g, s.eyes, four, rects, s.eyeRectsSet ? s.eyeRects : nullptr);
@@ -5987,6 +6240,10 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
     s.maskRt = {};
     s.plainRt = {};
     s.maskWriteRt = nullptr;
+    s.compBound = false;  // (the game binds its own: our focus textures' targets are gone with it)
+    s.compMiss = kCompSkipNone;
+    s.compDs = nullptr;
+    std::fill(std::begin(s.compRt), std::end(s.compRt), nullptr);
     if (mask_writers_on() && (!n || rts) && n <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
         for (UINT i = 0; i < n && !s.maskWriteRt; ++i) {
             D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
@@ -6017,6 +6274,7 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         return omOriginal(l, n, rts, single, ds);
     D3D12_CPU_DESCRIPTOR_HANDLE ours[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     D3D12_CPU_DESCRIPTOR_HANDLE seconds[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    View rtViews[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], dsView;  // (focus textures: their views made alike)
     int room = 0, other = 0;
     ID3D12Resource* first = nullptr;  // the debug compose's candidate: the bound room target most like a lit colour
     int bestRank = 0;
@@ -6028,6 +6286,7 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         if (view_of(h, v) && !v.depth) {
             ours[i] = v.both;
             seconds[i] = v.second;
+            rtViews[i] = v;
             s.targetRooms[s.targetRoomsN++] = v.resource;
             if (!anyRoom) anyRoom = v.resource;
             Room bound;
@@ -6048,6 +6307,7 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         if (view_of(*ds, v) && v.depth) {
             oursDepth = v.both;
             secondDepth = v.second;
+            dsView = v;
             s.dsRoomResource = v.resource;
             lastDepthRoom.store(v.resource, std::memory_order_relaxed);  // (the AO diagnostics name it)
             s.dsReadOnly = v.readOnlyDepth;
@@ -6085,6 +6345,24 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
     s.dsRoom = depthRoom;
     s.dsBoth = ds ? (depthRoom ? oursDepth : *ds) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     s.dsSecond = secondDepth;
+    if (s.comp) {  // (focus textures: the pass's focus views go to its rooms' textures, every one, or none)
+        auto view = [&](const View& v, Companion*& c, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
+            c = comp_of(s, v.resource);
+            if (!c) return s.compMiss = kCompSkipNoTexture, false;
+            if (v.mip) return s.compMiss = kCompSkipMip, false;
+            if (!comp_view(*c, v.format, v.dsvFlags, out)) return s.compMiss = kCompSkipNoView, false;
+            return true;
+        };
+        for (UINT i = 0; i < n && !s.compMiss; ++i) view(rtViews[i], s.compRt[i], s.rtSecond[i]);
+        if (!s.compMiss && ds && !depthRoom) s.compMiss = kCompSkipDepth;
+        if (!s.compMiss && depthRoom) view(dsView, s.compDs, s.dsSecond);
+        if (s.compMiss) {  // (none: slice 1's views kept, never a mix; its focus draws are skipped, counted)
+            std::memcpy(s.rtSecond, seconds, n * sizeof(seconds[0]));
+            s.dsSecond = secondDepth;
+            std::fill(std::begin(s.compRt), std::end(s.compRt), nullptr);
+            s.compDs = nullptr;
+        }
+    }
     s.rtFirst = first ? first : anyRoom;
     omOriginal(l, n, ours, FALSE, ds ? (depthRoom ? &oursDepth : ds) : nullptr);
     // A flags pass ends when another target is bound with the viewports kept (its next draws aren't split for it).
@@ -6145,7 +6423,19 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
             return note_write(&state_of(l), v.resource, false, nullptr,
                               "the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not cleared)");
         }
-        clearRtvOriginal(l, v.second, c, 0, nullptr);
+        if (ListState& s = state_of(l); s.comp) {  // (focus textures: the room's texture cleared whole instead)
+            Companion* t = comp_of(s, v.resource);
+            D3D12_CPU_DESCRIPTOR_HANDLE th{};
+            if (!t || v.mip || !comp_view(*t, v.format, v.dsvFlags, th)) {
+                comp_skip(!t ? kCompSkipNoTexture : v.mip ? kCompSkipMip : kCompSkipNoView);
+                flush_writes(s);
+                return note_write(&s, v.resource, false, nullptr, "a clear whose room has no focus texture view");
+            }
+            comp_need(l, s, *t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            clearRtvOriginal(l, th, c, 0, nullptr);
+        } else {
+            clearRtvOriginal(l, v.second, c, 0, nullptr);
+        }
         bump(kSliceClears);
         flush_writes(state_of(l));
         note_write(&state_of(l), v.resource, true);
@@ -6166,7 +6456,19 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
             return note_write(&state_of(l), v.resource, false, nullptr,
                               "the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not cleared)");
         }
-        clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
+        if (ListState& s = state_of(l); s.comp) {  // (as clearRtvHook)
+            Companion* t = comp_of(s, v.resource);
+            D3D12_CPU_DESCRIPTOR_HANDLE th{};
+            if (!t || v.mip || !comp_view(*t, v.format, v.dsvFlags, th)) {
+                comp_skip(!t ? kCompSkipNoTexture : v.mip ? kCompSkipMip : kCompSkipNoView);
+                flush_writes(s);
+                return note_write(&s, v.resource, false, nullptr, "a clear whose room has no focus texture view");
+            }
+            comp_need(l, s, *t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            clearDsvOriginal(l, th, f, depth, stencil, 0, nullptr);
+        } else {
+            clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
+        }
         bump(kSliceClears);
         flush_writes(state_of(l));
         note_write(&state_of(l), v.resource, true);
@@ -6330,11 +6632,16 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         not_doubled(s, kBlockInstances, "more than 2^31 instances");
         return nullptr;
     }
+    if (opts.focusTextures && list_slot(s) == UINT32_MAX) {  // (no constants made for its list's set any more)
+        comp_skip(kCompSkipSlot);
+        return nullptr;
+    }
     s.flagsSplit = false;
     // (a widened flags pass outside a split list: split when its flag twin is there, else doubled as before)
     const bool flagsOnly = !s.split && s.flagsPass && flagsEyesGame.load(std::memory_order_relaxed);
-    if (s.split ||
-        flagsOnly) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
+    // (focus textures: every stereo draw split, the focus views by the flag twin into the textures; never doubled)
+    if (s.split || flagsOnly ||
+        s.comp) {  // (focus culling's split: the focus-flag twin, or the eyes alone by the game's pipeline)
         std::shared_ptr<Twin> t;
         AcquireSRWLockShared(&twinLock);
         if (const auto it = twins.find(s.gamePso); it != twins.end()) t = it->second;
@@ -6351,7 +6658,14 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
                     "(ace_multiview_flags_eyes_game=1): "
                     "the eyes by the game's own pipeline (pipeline %p), the focus views by its focus-flag twin %p",
                     static_cast<void*>(s.gamePso), static_cast<void*>(s.splitTwin));
-        } else if (!s.splitTwin) {
+        }
+        if (s.comp && !s.splitTwin) {
+            comp_skip(kCompSkipNoFlagTwin);
+            not_doubled(s, kBlockFlagTwin, "its focus-flag twin not ready (focus textures: every stereo draw split)",
+                        indirect);
+            return nullptr;
+        }
+        if (!flagsOnly && !s.comp && !s.splitTwin) {
             if (t && t->flagRefused.load() && !splitOff.exchange(true))
                 logf(
                     "d3d12 multiview: focus cull: split OFF for the session (pipeline %p's focus-flag twin refused); "
@@ -6371,7 +6685,8 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
 // each only when not bound already: the twin stays bound for the list's next doubled draw (the game's pipeline is bound
 // again before any draw that isn't doubled: game_pipeline).
 bool focus_pass(List* l, ListState& s, ID3D12PipelineState* twin) {
-    s.focusSlot = frameSlot.load(std::memory_order_acquire);
+    s.focusSlot = list_slot(s);  // (before_draw checked it's there: else the one now, as before)
+    if (s.focusSlot == UINT32_MAX) s.focusSlot = frameSlot.load(std::memory_order_acquire);
     // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
     // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
     bool masksOff = false;
@@ -6484,6 +6799,16 @@ bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false:
     doubled(s);
     return focus;
 }
+// Focus textures: a stereo draw split, its focus views drawn into the pass's focus textures (their targets bound first,
+// the rooms' put back before the next draw: comp_restore). A pass without a whole set draws its eyes alone (counted).
+template <class Eyes, class Focus>
+void comp_split_draw(List* l, ListState& s, Eyes eyes, Focus focus) {
+    split_draw(l, s, eyes, [&] {
+        if (!comp_bind(l, s)) return;
+        focus();
+        compDraws.fetch_add(1, std::memory_order_relaxed);
+    });
+}
 // A stereo draw in a widened flags pass outside a split list: split, or why not (flags_split_why), for the per-second
 // line (flags_second).
 void flags_tally(const ListState& s, ID3D12PipelineState* twin, bool eyesOnlyPhase) {
@@ -6519,11 +6844,16 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.compBound && !ownCalls) comp_restore(l, s);  // (focus textures: the rooms' targets back for this draw)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
+        if (s.comp) {
+            const auto again = [&] { drawOriginal(l, v, i, sv, si); };
+            return comp_split_draw(l, s, again, again);
+        }
         if (s.split || s.flagsSplit) {  // (focus culling's split, or a widened flags pass's: the eyes by the game's
                                         // pipeline, the focus views by its flag twin)
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
@@ -6557,11 +6887,16 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (!ownCalls) aa_fire(l, true);  // (focus_aa armed for this list: before the game's draw)
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
     flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
-        if (s.split || s.flagsSplit) {                                      // (as drawHook)
+        if (s.comp) {
+            const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
+            return comp_split_draw(l, s, again, again);
+        }
+        if (s.split || s.flagsSplit) {  // (as drawHook)
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
             split_draw(l, s, again, again);
             (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
@@ -6606,6 +6941,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (!ownCalls) cull_indirect(s);  // (focus culling: an indirect dispatch on its buffers)
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
@@ -6620,6 +6956,20 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             twin = nullptr;  // (it draws nothing: as the game made it in either mode)
         } else {
             stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
+            if (s.comp && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+                // Focus textures: split as focus culling's (its culled commands for the focus views when it runs), the
+                // focus views into the textures; never a doubled argument copy.
+                ei_cut(s, kEiCutOtherEi);
+                comp_split_draw(
+                    l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); },
+                    [&] {
+                        if (!s.split || !cull_focus_ei(l, s, sig, max, args, argOffset, count, countOffset))
+                            indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+                    });
+                unknownWrites.fetch_add(1, std::memory_order_relaxed);
+                if (s.split) splitIndirect.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             if (s.flagsSplit && !s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
                 // (a widened flags pass: as the split below, no culled commands)
                 ei_cut(s, kEiCutOtherEi);
@@ -6692,6 +7042,11 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (a) flush_writes(state_of(l));
     if (a == b) {  // (both rooms: every subresource, slice 1's too)
         copyResourceOriginal(l, dst, src);
+        if (ListState& s = state_of(l); a && s.comp) {  // (focus textures: theirs too, whole)
+            const D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            comp_copy(l, s, &to, 0, 0, &from, nullptr, rb);
+        }
         if (a) note_write(&state_of(l), dst, true, nullptr, nullptr, src);
         if (!a) cull_copy(l, dst, 0, src, 0, 0, true);  // (focus culling: a copy into a culling buffer, into ours too)
         return;
@@ -6859,16 +7214,22 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     g = slotGeometry[slot % kFrames];  // (the pass's focus draws read this slot's constants)
     ReleaseSRWLockShared(&geometryLock);
     if (!g.focusW || !g.focusH || !device) return;
+    // Focus textures: the focus views are copied from the room's texture (its size: the copy made that size too). A
+    // list of a set without one for this room, or a slot made for focus textures read from slice 1: nothing copied.
+    ListState& ls = state_of(l);
+    Companion* comp = sub < 0 ? comp_of(ls, target) : nullptr;
+    if ((ls.comp && sub < 0 && !comp) || (g.companion && !comp)) return comp_skip(kCompSkipNoTexture);
+    const uint32_t rawW = comp ? comp->w : 2 * g.eyeW, rawH = comp ? comp->h : g.eyeH;
     ComPtr<ID3D12Resource> raw;
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
-        if (!debug.raw || debug.rawFormat != room.format || debug.rawW != 2 * g.eyeW || debug.rawH != g.eyeH) {
+        if (!debug.raw || debug.rawFormat != room.format || debug.rawW != rawW || debug.rawH != rawH) {
             if (!focus_make_due(kMakeCopy)) return;
             Own own;
             const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                         0,
-                                        2ull * g.eyeW,
-                                        g.eyeH,
+                                        rawW,
+                                        rawH,
                                         1,
                                         1,
                                         room.format,
@@ -6885,8 +7246,8 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
             bury(std::move(debug.raw));  // (a list recorded before may still copy into it)
             debug.raw = made;
             debug.rawFormat = room.format;
-            debug.rawW = 2 * g.eyeW;
-            debug.rawH = g.eyeH;
+            debug.rawW = rawW;
+            debug.rawH = rawH;
         }
         raw = debug.raw;
         debug.w = 2 * g.focusW;
@@ -6894,8 +7255,12 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
         debug.rawGeometry = g;
     }
     const FocusStore fs = focus_store(target, room);  // (sub >= 0: a texture of one slice, as given)
-    ID3D12Resource* const from = sub >= 0 ? target : fs.resource;
-    const UINT second = sub >= 0 ? static_cast<UINT>(sub) : fs.sub(0);
+    ID3D12Resource* const from = sub >= 0 ? target : comp ? comp->tex.Get() : fs.resource;
+    const UINT second = sub >= 0 ? static_cast<UINT>(sub) : comp ? 0 : fs.sub(0);
+    if (comp) {  // (its state is this list's own: moved to COPY_SOURCE, left there for the list's next barrier or close)
+        comp_need(l, ls, *comp, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
     if (room.samples >
         1) {  // MSAA: slice 1 resolved whole into our single-sample copy (the focus views at its top left)
         D3D12_RESOURCE_BARRIER rb[2] = {};
@@ -6941,8 +7306,9 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     debug.copyFrame.store(frames.load());
     if (!again) debug.copyGameFrame.store(frames.load() + 1);
     if (say(kSayDebug, 2))
-        logf("d3d12 multiview: debug: the focus views copied from %p's slice 1 (%ux%u, fmt %d) as its pass ended",
-             static_cast<void*>(target), 2 * g.focusW, g.focusH, static_cast<int>(room.format));
+        logf("d3d12 multiview: debug: the focus views copied from %p's %s (%ux%u, fmt %d) as its pass ended",
+             static_cast<void*>(target), comp ? "focus texture" : "slice 1", 2 * g.focusW, g.focusH,
+             static_cast<int>(room.format));
 }
 
 // Slice 1's freshness through the game's transitions of slice 0 (mip 0, or the whole texture): a write window opened, or
@@ -7035,6 +7401,33 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
             more.push_back(m);
         ++extra;
     }
+    // Focus textures: each transition of a room's mip 0 (or of all of it) moves its texture in this list from the state
+    // it is in here to the same state after (a split barrier's begin made whole at once, its end then nothing to do).
+    UINT compN = 0;
+    if (ListState& cs = state_of(l); cs.comp) {
+        for (UINT i = 0; i < n; ++i) {
+            const D3D12_RESOURCE_BARRIER& x = b[i];
+            if (x.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+                (x.Transition.Subresource != 0 && x.Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
+                continue;
+            Companion* c = comp_of(cs, x.Transition.pResource);
+            if (!c) continue;
+            D3D12_RESOURCE_STATES& cur = comp_state(cs, c->tex.Get());
+            if (cur == x.Transition.StateAfter) continue;
+            D3D12_RESOURCE_BARRIER m{};
+            m.Transition = {c->tex.Get(), 0, cur, x.Transition.StateAfter};
+            cur = x.Transition.StateAfter;
+            if (opts.stages & kStagePost)
+                record_transition(cs.states, cs.splitOpen, c->tex.Get(), 0u, cur, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+            if (extra < 16)
+                local[extra] = m;
+            else
+                more.push_back(m);
+            ++extra;
+            ++compN;
+        }
+        compBarriers.fetch_add(compN, std::memory_order_relaxed);
+    }
     if (!extra) {
         barrierOriginal(l, n, b);
     } else {
@@ -7042,7 +7435,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
         all.insert(all.end(), local, local + std::min<UINT>(extra, 16));
         all.insert(all.end(), more.begin(), more.end());
         barrierOriginal(l, static_cast<UINT>(all.size()), all.data());
-        bump(kBarriersMirrored, extra);
+        bump(kBarriersMirrored, extra - compN);
     }
     // The pass's debug target: its slice 1's state follows the game's barriers on it (whole, or subresource 0 mirrored).
     ListState& s = state_of(l);
@@ -11558,12 +11951,19 @@ void flags_whole_clear(List* l, ListState& s) {
                 const bool hasStencil =
                     info.format == DXGI_FORMAT_R24G8_TYPELESS || info.format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                     info.format == DXGI_FORMAT_R32G8X24_TYPELESS || info.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-                clearDsvOriginal(
-                    l, s.dsBoth,
-                    hasStencil ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH, dv,
-                    stencil, 0, nullptr);
+                const D3D12_CLEAR_FLAGS cf =
+                    hasStencil ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH;
+                clearDsvOriginal(l, s.dsBoth, cf, dv, stencil, 0, nullptr);
+                if (s.compDs) {  // (focus textures: the room's texture too)
+                    comp_need(l, s, *s.compDs, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    clearDsvOriginal(l, s.dsSecond, cf, dv, stencil, 0, nullptr);
+                }
             } else {
                 clearRtvOriginal(l, s.rtBoth[i], colour, 0, nullptr);
+                if (s.compRt[i]) {
+                    comp_need(l, s, *s.compRt[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    clearRtvOriginal(l, s.rtSecond[i], colour, 0, nullptr);
+                }
             }
         }
         if (ghostProbeOn.load(std::memory_order_relaxed)) slice0_audit(kAuditWholeClear, r, 0);
@@ -14938,6 +15338,10 @@ bool fill_node(const void* x, FillNode& n) {
 // ancestors walked, for the chain line.
 SRWLOCK fillSayLock = SRWLOCK_INIT;
 std::unordered_set<uint64_t> fillSaid;
+bool fill_slice1_now(List* l, ListState& s, ID3D12Resource* r, const Room& to, ID3D12Resource* from, const Room& fr,
+                     SliceFill how, const char*& why);
+bool fill_slice1_done(ID3D12Resource* r, ID3D12Resource* from, const SliceWrites& w, SliceFill how, uint32_t hops,
+                      bool lastResort, const std::string& route, ID3D12Resource*& used, bool comp);
 bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w, SliceFill& how, const char*& why,
                  ID3D12Resource*& used, std::string& route) {
     how = SliceFill::kNone;
@@ -14989,6 +15393,28 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     if (how == SliceFill::kNone) return why = "its source's format or samples don't resolve or copy into it", false;
     if (how == SliceFill::kResolve && l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
         return why = "a resolve on a list that isn't a direct one", false;
+    if (s.comp) {  // (focus textures: the room's texture filled from its source's, whole; their states are ours)
+        Companion *ct = comp_of(s, r), *cf = comp_of(s, from);
+        if (!ct || !cf) return comp_skip(kCompSkipNoTexture), why = "a room without its focus texture", false;
+        if (how != SliceFill::kCopy) return why = "a resolve between focus textures (not made for MSAA)", false;
+        D3D12_TEXTURE_COPY_LOCATION dl{ct->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            sl{cf->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        if (!safe_copy(kSiteSliceFill, dl, 0, 0, 0, sl, nullptr)) return why = "safe validation refused it", false;
+        comp_need(l, s, *cf, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        comp_need(l, s, *ct, D3D12_RESOURCE_STATE_COPY_DEST);
+        {
+            Own own;
+            copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
+        }
+        compCopies.fetch_add(1, std::memory_order_relaxed);
+    } else if (!fill_slice1_now(l, s, r, to, from, fr, how, why)) {
+        return false;
+    }
+    return fill_slice1_done(r, from, w, how, hops, lastResort, route, used, s.comp != nullptr);
+}
+// fill_slice1's copy or resolve into slice 1 (its states read from the list or the closed lists, put back after).
+bool fill_slice1_now(List* l, ListState& s, ID3D12Resource* r, const Room& to, ID3D12Resource* from, const Room& fr,
+                     SliceFill how, const char*& why) {
     D3D12_RESOURCE_STATES ts{}, fs{};
     if (!state_in_list(s, r, 0, ts) && !closed_state(r, 0, ts)) return why = "its state isn't known", false;
     if (!state_in_list(s, from, 0, fs) && !closed_state(from, 0, fs))
@@ -15027,6 +15453,11 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
             copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
         if (nb) barrierOriginal(l, nb, back);
     }
+    return true;
+}
+// ... and what follows a fill: slice 1 (or the focus texture) fresh, the pass graph, the line said once a pair.
+bool fill_slice1_done(ID3D12Resource* r, ID3D12Resource* from, const SliceWrites& w, SliceFill how, uint32_t hops,
+                      bool lastResort, const std::string& route, ID3D12Resource*& used, bool comp) {
     const uint64_t seq = writeSeq.fetch_add(1) + 1;
     AcquireSRWLockExclusive(&freshLock);
     freshness[r].slice1 = seq;
@@ -15039,9 +15470,9 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     ReleaseSRWLockExclusive(&fillSayLock);
     if (first)
         logf(
-            "d3d12 multiview: post: room %p slice 1 filled from %p (%s, %s): its writer %s can't be made on slice 1: "
+            "d3d12 multiview: post: room %p %s filled from %p (%s, %s): its writer %s can't be made on slice 1: "
             "%s; walked: %s",
-            static_cast<void*>(r), static_cast<void*>(from), slice_fill_name(how),
+            static_cast<void*>(r), comp ? "focus texture" : "slice 1", static_cast<void*>(from), slice_fill_name(how),
             lastResort ? "the last resort: this frame's stereo-drawn room of its format, the steps between skipped"
                        : (hops > 1 ? "its nearest fresh ancestor, the stale steps between skipped" : "its lineage"),
             w.writer ? ("pipeline " + pipeline_text(w.writer)).c_str()
@@ -16801,10 +17232,13 @@ void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
         for (uint32_t i = 0; i < plan.nSwaps; ++i) computeTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
         return;
     }
-    if (plan.tailOurs)
+    if (plan.tailOurs) {
         omOriginal(l, 1, &plan.tailOursRtv, FALSE, nullptr);
-    else
+    } else {
+        for (UINT i = 0; i < s.rtN; ++i)  // (focus textures: rtSecond names them, each moved to RENDER_TARGET first)
+            if (s.compRt[i]) comp_need(l, s, *s.compRt[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
         omOriginal(l, s.rtN, s.rtSecond, FALSE, nullptr);
+    }
     viewportsOriginal(l, 1, &plan.vp);
     scissorsOriginal(l, 1, &plan.sc);
     for (uint32_t i = 0; i < plan.nSwaps; ++i) gfxTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
@@ -16822,6 +17256,7 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
             omOriginal(l, 1, &s.plainRtv, FALSE, nullptr);  // (the game's own target back: it bound no depth)
         else
             omOriginal(l, s.rtN, s.rtBoth, FALSE, s.dsBound ? &s.dsBoth : nullptr);
+        s.compBound = false;
         if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
         if (s.scN) {
             scissorsOriginal(l, s.scN, s.scs);
@@ -17756,6 +18191,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
         ListState& s = state_of(l);
         finish_pass(l, s);
         flush_writes(s);
+        comp_close(l, s);  // (focus textures: each one this list moved back to kCompRest)
         if (opts.stages & (kStageDlss | kStagePost)) note_closed(l, s);  // (stage 1: a slice fill's source state)
         s.eiBatch.open = false;
         arg_ring_close(l, s);
@@ -19305,6 +19741,11 @@ bool early(const Options& o) {
         "rooms for UAV and plain textures %s, slice-1 copies %s",
         o.heapTail ? "on" : "OFF", o.heapGetDesc ? "on" : "OFF", o.executeHook ? "on" : "OFF",
         opts.roomsExtra ? "on" : "OFF (render targets and depth only)", o.sliceCopies ? "on" : "OFF");
+    logf("d3d12 multiview: focus textures %s (ace_multiview_focus_textures=%d)%s", o.focusTextures ? "ON" : "off",
+         o.focusTextures ? 1 : 0,
+         o.focusTextures ? ": a focus size past what the eye holds is drawn at its size in a texture of its own per "
+                           "room (every stereo draw split; MSAA rooms stay in slice 1); one that fits stays in slice 1"
+                         : ": the focus views in slice 1, a size past the eye scaled down to fit it");
     if (o.vramGuardPercent)
         logf(
             "d3d12 multiview: memory guard %u%% of the process's video memory budget "
@@ -20080,6 +20521,7 @@ std::string vram_footprint() {
         if (w == kVramRoom || !vramMade[w].load()) continue;
         t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }
+    if (const uint64_t c = compBytesLive.load()) t += ", focus textures " + mb(c) + " MB";
     return t + "; not counted: the mod's DLSS features, FSR's contexts";
 }
 
@@ -20165,10 +20607,13 @@ void focus_home_say(const Geometry& g, const FocusHomePlan& p, uint32_t aW, uint
     if (why) std::snprintf(whyText, sizeof(whyText), "(%s) ", why);
     const double now = std::min(static_cast<double>(g.focusW) / aW, static_cast<double>(g.focusH) / aH) * 100;
     logf(
-        "d3d12 multiview: focus home: report: %s%s: asked %ux%u per view, eye %ux%u; slice 1 draws %ux%u now (%.0f%% "
-        "of asked); %s; %s; %s; limit: %s; report only: nothing drawn differently",
-        whyText, focus_home_name(p.home), aW, aH, eyeW, eyeH, g.focusW, g.focusH, now, home, roomText, freeText,
-        limitText);
+        "d3d12 multiview: focus home: report: %s%s: asked %ux%u per view, eye %ux%u; %s draws %ux%u now (%.0f%% "
+        "of asked); %s; %s; %s; limit: %s; in use: %s",
+        whyText, focus_home_name(p.home), aW, aH, eyeW, eyeH, g.companion ? "the focus textures" : "slice 1", g.focusW,
+        g.focusH, now, home, roomText, freeText, limitText,
+        g.companion          ? "focus textures (ace_multiview_focus_textures=1; the plan above is the report's)"
+        : opts.focusTextures ? "slice 1 (focus textures on: not needed, not settled or not made)"
+                             : "slice 1 (report only: ace_multiview_focus_textures=0)");
 }
 
 // Where the focus views would live if slice 1 didn't limit them (focus_home_logic.h): reported once the eye size, the
@@ -20278,7 +20723,211 @@ void focus_home_frame(const Geometry& g) {
     }
 }
 
-void frame(const Geometry& g) {
+// ---- focus textures: made, kept or let go at a frame's start (frame()'s thread alone) ----
+
+std::atomic<uint32_t> compFailNext{0};    // (the tests) the next creations fail as a full heap answers
+std::atomic<uint64_t> compSettleMs{500};  // a new size held this long before a set is made for it
+uint64_t compEpochNext = 0;
+FocusTexturesPlan compPlan;
+std::shared_ptr<const CompSet> compNow;  // what frame() last published (compActive's value)
+uint64_t compRoomsGen = 0;
+uint32_t compRoomsLive = 0;
+bool compMsaaSaid = false;
+// The decision line: on (a set made: its size, rooms, bytes, the guard) or off, and why.
+void comp_say(bool on, const char* why, const Geometry& g, uint32_t aW, uint32_t aH, const CompSet* set, bool past,
+              uint32_t atlasRooms) {
+    auto mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
+    logf(
+        "d3d12 multiview: focus textures: %s: %s (asked %ux%u per view, eye %ux%u, %u rooms, %.0f MB, past the guard "
+        "%s)",
+        on ? "on" : "off", why, aW, aH, g.eyeW, g.eyeH, set ? static_cast<uint32_t>(set->rooms.size()) : atlasRooms,
+        set ? mb(set->bytes) : 0.0, past ? "yes" : "no");
+}
+void comp_drop() {
+    compNow.reset();
+    compPlan.dropped();
+    compBytesLive.store(0, std::memory_order_relaxed);
+}
+// A set for every room of the atlas, w x h a focus view (the textures a live set has at that size kept): all made or
+// none (`why` then). past: made past the memory guard.
+std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bool& past, const char*& why,
+                                   HRESULT& hr) {
+    past = false;
+    hr = S_OK;
+    auto set = std::make_shared<CompSet>();
+    set->focusW = w;
+    set->focusH = h;
+    std::vector<std::pair<ID3D12Resource*, Room>> atlas;
+    AcquireSRWLockShared(&roomLock);
+    for (const auto& [r, room] : rooms)
+        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) atlas.emplace_back(r, room);
+    ReleaseSRWLockShared(&roomLock);
+    uint64_t fresh = 0;
+    std::vector<std::pair<std::shared_ptr<Companion>, D3D12_RESOURCE_DESC>> toMake;
+    for (const auto& [r, room] : atlas) {
+        if (compNow)
+            if (const auto it = compNow->rooms.find(r); it != compNow->rooms.end() &&
+                                                        it->second->roomGen == room.generation &&
+                                                        it->second->w == 2 * w && it->second->h == h) {
+                set->rooms[r] = it->second;
+                set->bytes += it->second->bytes;
+                continue;
+            }
+        D3D12_RESOURCE_DESC d = real_desc(r);
+        d.Width = 2ull * w;
+        d.Height = h;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.SampleDesc = {1, 0};
+        d.Alignment = 0;
+        auto c = std::make_shared<Companion>();
+        c->room = r;
+        c->roomGen = room.generation;
+        c->w = 2 * w;
+        c->h = h;
+        c->depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        c->bytes = alloc_bytes(device.Get(), d);
+        fresh += c->bytes;
+        set->bytes += c->bytes;
+        toMake.emplace_back(std::move(c), d);
+    }
+    if (set->rooms.empty() && toMake.empty()) return why = "no room of the eye atlas yet", nullptr;
+    if (const uint32_t pct = opts.vramGuardPercent) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (memory_info(device.Get(), m) && m.Budget && m.CurrentUsage + fresh > vram_guard_bytes(m.Budget, pct))
+            past = true;
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    Own own;
+    for (auto& [c, d] : toMake) {
+        uint32_t fail = compFailNext.load();
+        while (fail && !compFailNext.compare_exchange_weak(fail, fail - 1)) {
+        }
+        hr = fail ? E_OUTOFMEMORY
+                  : device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kCompRest, nullptr,
+                                                    IID_PPV_ARGS(&c->tex));
+        D3D12_DESCRIPTOR_HEAP_DESC hd{c->depth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                                      kCompViews};
+        if (SUCCEEDED(hr)) hr = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c->heap));
+        if (FAILED(hr)) return why = "a texture or its views not made", nullptr;  // (the made ones go with `set`)
+        c->step = device->GetDescriptorHandleIncrementSize(hd.Type);
+        set->rooms[c->room] = c;
+    }
+    set->epoch = ++compEpochNext;
+    return set;
+}
+// Each frame, before its constants: whether the focus views go to focus textures this frame, and at which size. `g`
+// is changed to the size drawn there (not capped) while a set is in use.
+void comp_frame(Geometry& g) {
+    if (!opts.focusTextures) {
+        if (compNow) {
+            comp_say(false, "ace_multiview_focus_textures off", g, g.askedW, g.askedH, compNow.get(), false, 0);
+            comp_drop();
+        }
+        return;
+    }
+    if (!device) return;
+    const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;
+    bool need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH);
+    uint32_t w = 0, h = 0;
+    bool limited = false;
+    if (need) focus_texture_size(aW, aH, w, h, limited);
+    uint32_t atlasRooms = 0;
+    bool msaa = false;
+    AcquireSRWLockShared(&roomLock);
+    for (const auto& [r, room] : rooms)
+        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) ++atlasRooms, msaa = msaa || room.samples > 1;
+    ReleaseSRWLockShared(&roomLock);
+    if (need && msaa) {  // (MSAA rooms: their resolves and depth copies aren't made for focus textures yet)
+        if (!compMsaaSaid || compNow) {
+            compMsaaSaid = true;
+            comp_say(false,
+                     "multisampled rooms: the focus views stay in slice 1 at its capped size (focus textures for MSAA "
+                     "are a later step)",
+                     g, aW, aH, compNow.get(), false, atlasRooms);
+        }
+        if (compNow) comp_drop();
+        need = false;
+    } else if (!msaa) {
+        compMsaaSaid = false;
+    }
+    const uint64_t gen = roomGeneration.load(std::memory_order_relaxed);
+    const uint32_t nLive = roomsLive.load(std::memory_order_relaxed);
+    const bool roomsChanged = compNow && (gen != compRoomsGen || nLive != compRoomsLive);
+    compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
+    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged);
+    if (a == TexAction::kDrop) {
+        comp_say(false, "the asked size fits slice 1 again: drawn there, the focus textures let go", g, aW, aH,
+                 compNow.get(), false, atlasRooms);
+        comp_drop();
+    } else if (a == TexAction::kMake) {
+        bool past = false;
+        const char* why = nullptr;
+        HRESULT hr = S_OK;
+        std::shared_ptr<CompSet> set = comp_make(g, w, h, past, why, hr);
+        compRoomsGen = gen;
+        compRoomsLive = nLive;
+        if (!set) {
+            const bool hadSet = compNow != nullptr;
+            compPlan.failed_at(w, h, frames.load());
+            compNow.reset();
+            compBytesLive.store(0, std::memory_order_relaxed);
+            if (hr != S_OK) bump(kFocusTexturesFailed);
+            logf(
+                "d3d12 multiview: focus textures: NOT made (%s, hr 0x%08lx) for %ux%u per view on %u rooms: the focus "
+                "views drawn in slice 1 at its capped size%s; asked again in %llu frames or at the next size change",
+                why, static_cast<unsigned long>(hr), w, h, atlasRooms,
+                hadSet ? " (the set in use let go: all or nothing)" : "",
+                static_cast<unsigned long long>(compPlan.retryFrames));
+        } else {
+            const bool sizeChange = !compNow || compNow->focusW != w || compNow->focusH != h;
+            compNow = set;
+            compPlan.made(w, h);
+            compBytesLive.store(set->bytes, std::memory_order_relaxed);
+            bump(kFocusTexturesMade);
+            if (past) bump(kFocusTexturesPastGuard);
+            char text[256];
+            std::snprintf(text, sizeof(text), "%s: the focus views drawn %ux%u each in textures of their own%s",
+                          sizeChange ? "the asked size doesn't fit slice 1" : "rooms came or went: the set made again",
+                          w, h,
+                          limited ? " (scaled down whole to 8192 px a view, D3D12's 16384 for two side by side)" : "");
+            comp_say(true, text, g, aW, aH, set.get(), past, atlasRooms);
+        }
+    }
+    if (compNow) {
+        g.focusW = compNow->focusW;
+        g.focusH = compNow->focusH;
+        g.capped = false;
+        g.companion = true;
+    }
+}
+// While a set is in use: the last second's focus draws into the textures, binds, skips by reason, copies, barriers.
+void comp_second() {
+    static uint64_t last[5] = {}, lastSkip[kCompSkips] = {};
+    const uint64_t now[5] = {compDraws.load(), compBinds.load(), compCopies.load(), compBarriers.load(), 0};
+    uint64_t d[5];
+    for (int i = 0; i < 4; ++i) d[i] = now[i] - last[i], last[i] = now[i];
+    std::string skips;
+    uint64_t skipped = 0;
+    for (int i = 1; i < kCompSkips; ++i) {
+        const uint64_t v = compSkips[i].load(), dv = v - lastSkip[i];
+        lastSkip[i] = v;
+        if (dv) skips += (skips.empty() ? "" : ", ") + std::to_string(dv) + " " + kCompSkipNames[i], skipped += dv;
+    }
+    if (!compNow && !d[0] && !skipped) return;
+    auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    logf(
+        "d3d12 multiview: focus textures: last second: %llu focus draws into them, %llu target binds, %llu skipped "
+        "(%s), %llu copies, %llu barriers mirrored; %s",
+        u(d[0]), u(d[1]), u(skipped), skips.empty() ? "none" : skips.c_str(), u(d[2]), u(d[3]),
+        compNow ? (std::to_string(compNow->rooms.size()) + " textures of " + std::to_string(2 * compNow->focusW) + "x" +
+                   std::to_string(compNow->focusH) + " in use")
+                      .c_str()
+                : "none in use");
+}
+
+void frame(const Geometry& given) {
+    Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
@@ -20376,6 +21025,7 @@ void frame(const Geometry& g) {
         return;
     }
     if (!constantsMapped) return;
+    comp_frame(g);
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     uint32_t maskValues[32];
     const uint64_t maskBits = masks_frame(next, maskValues);  // (focus screen masks: the slots resolved, their tables)
@@ -20402,16 +21052,23 @@ void frame(const Geometry& g) {
         mask_bits(rows, maskBits, maskValues);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
+    // (focus textures: the set and the slot made for it published as one: a list reset takes both, new_list)
+    const bool compPublish = opts.focusTextures || compActive;
+    if (compPublish) AcquireSRWLockExclusive(&compLock);
     AcquireSRWLockExclusive(&geometryLock);
-    const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped;
+    const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped ||
+                         geometry.companion != g.companion;
     geometry = g;
     slotGeometry[next] = g;
     ReleaseSRWLockExclusive(&geometryLock);
+    slotEpoch[next].store(compNow ? compNow->epoch : 0, std::memory_order_relaxed);
+    if (compPublish) compActive = compNow;
     frameSlot.store(next, std::memory_order_release);
+    if (compPublish) ReleaseSRWLockExclusive(&compLock);
     geometryKnown.store(true, std::memory_order_release);
     if (changed)
-        logf("d3d12 multiview: focus views %ux%u each in slice 1 (box %.0f%% x %.0f%% of the eye%s)", g.focusW,
-             g.focusH, g.box * 100, (g.boxY > 0 ? g.boxY : g.box) * 100,
+        logf("d3d12 multiview: focus views %ux%u each in %s (box %.0f%% x %.0f%% of the eye%s)", g.focusW, g.focusH,
+             g.companion ? "focus textures of their own" : "slice 1", g.box * 100, (g.boxY > 0 ? g.boxY : g.box) * 100,
              g.capped ? "; the asked density didn't fit the room: scaled down to fit" : "");
     focus_home_frame(g);  // (report only: where the focus views would live beyond slice 1)
     if (n == 300 && is_active() && !count(kRoomTextures))
@@ -20429,6 +21086,7 @@ void frame(const Geometry& g) {
         log_rects();
         cull_second();
         flags_second();
+        if (opts.focusTextures || compNow) comp_second();
         ghost_second();
         uint64_t c[kCounts];
         for (uint32_t i = 0; i < kCounts; ++i) {
@@ -20962,6 +21620,29 @@ uint64_t vram_refused() {
 }
 void set_vram_guard_rooms(bool asBefore) {
     opts.vramGuardRooms = asBefore;
+}
+void set_focus_textures(bool on) {
+    opts.focusTextures = on;
+}
+void focus_textures_settle_ms(uint32_t ms) {
+    compSettleMs.store(ms);
+}
+void focus_textures_fail_next(uint32_t n) {
+    compFailNext.store(n);
+}
+ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
+    AcquireSRWLockShared(&compLock);
+    const std::shared_ptr<const CompSet> set = compActive;
+    ReleaseSRWLockShared(&compLock);
+    if (!set) return nullptr;
+    const auto it = set->rooms.find(room);
+    return it == set->rooms.end() ? nullptr : it->second->tex.Get();
+}
+void focus_textures_size(uint32_t& w, uint32_t& h) {
+    AcquireSRWLockShared(&compLock);
+    w = compActive ? compActive->focusW : 0;
+    h = compActive ? compActive->focusH : 0;
+    ReleaseSRWLockShared(&compLock);
 }
 uint64_t vram_past() {
     return vramPast.load();

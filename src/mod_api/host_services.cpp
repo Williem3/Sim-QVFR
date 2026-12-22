@@ -919,6 +919,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
         o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
+        // Focus textures (0 unless 1): the focus views at the asked size in textures of their own past what the eye holds.
+        o.focusTextures = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures", 0, ini) != 0;
         // The focus views' temporal AA (focus_aa): on unless 0; on, the upscaler inputs' tracing (stage 3's) runs.
         o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 1, ini) != 0;
         o.focusAaJumpPercent =
@@ -1196,7 +1198,7 @@ static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_FOCUS_AA_RESETS} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} + 1 == int{mv12::kCounts} &&
                   int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
                   int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
@@ -1207,7 +1209,11 @@ static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_STAGE_DLSS} == int{mv12::kStageDlss} &&
                   int{SQVFR_MV12_FRAMES_HELD} == int{mv12::kFramesHeld} &&
                   int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
-                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
+                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_MADE} == int{mv12::kFocusTexturesMade} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD} == int{mv12::kFocusTexturesPastGuard} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} == int{mv12::kFocusTexturesFailed},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));

@@ -33,6 +33,7 @@
 #endif
 #include "../game_notice.h"
 #include "dlaa_notice.h"
+#include "focus_textures_notice.h"
 #include "fingerprint_gate.h"
 #include "live_focus_size.h"
 #include "replay_mirror.h"
@@ -670,6 +671,39 @@ void dlaa_notice_check() {
     }
 }
 
+// Focus textures (focus_textures_notice.h): the core's counters read a few times a second; a set made past the memory
+// guard or a creation that failed shown in the headset, at most once a minute. A core without them answers 0.
+void focus_textures_notice_check() {
+    static ace::FocusTexturesNoticeState state;
+    static ULONGLONG checkedAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - checkedAt < 250 || !mv.table || !reaches(mv.table, &SqvfrD3D12MultiView::count)) return;
+    checkedAt = now;
+    const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD),
+                   failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
+    switch (ace::focus_textures_notice_step(state, past, failed, now)) {
+        case ace::FocusTexturesNotice::kMemory:
+            simqvfr::logf(
+                "ace multiview: focus textures notice: made past the memory guard (%llu time(s) so far): the headset "
+                "notice says the focus size needs more video memory than is free",
+                static_cast<unsigned long long>(past));
+            simqvfr::games::game_notice(utf8_of(ace::kNoticeFocusMemoryTitle).c_str(),
+                                        utf8_of(ace::kNoticeFocusMemoryLine).c_str(), 8000);
+            break;
+        case ace::FocusTexturesNotice::kFailed:
+            simqvfr::logf(
+                "ace multiview: focus textures notice: not made (%llu failure(s) so far): the focus view drawn at "
+                "slice "
+                "1's smaller size; the headset notice says so",
+                static_cast<unsigned long long>(failed));
+            simqvfr::games::game_notice(utf8_of(ace::kNoticeFocusFailedTitle).c_str(),
+                                        utf8_of(ace::kNoticeFocusFailedLine).c_str(), 8000);
+            break;
+        default:
+            break;
+    }
+}
+
 // The replay's own switches, as the layer's config read them before they moved here (layer/config.cpp).
 simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     const wchar_t* ini = s.ini ? s.ini : L"";
@@ -1066,6 +1100,7 @@ public:
     void frame_end() override {
         if (!mv.table) return simqvfr::replay_probe_frame_end();
         dlaa_notice_check();
+        focus_textures_notice_check();
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
         if (ace::live_focus_said_differs(mv.said, mv.size)) {  // (once per live change, after set_size and set_box)
             const double boxY = ace::box_y_of(mv.size), scaleY = ace::scale_y_of(mv.size);

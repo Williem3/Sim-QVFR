@@ -952,6 +952,7 @@ ViOutcome vi_checks(Gpu& g, const wchar_t* sm, bool first) {
                                         kRight.scale, kRight.scale, kRight.offset, kRight.offset};
     pixel_rows(rows + 8, kLeft, 0, 0);            // the left focus view at the left eye's place in slice 1
     pixel_rows(rows + 16, kRight, kView, kView);  // the right one at the right eye's
+    rows[27] = 1;                                 // row 6.w: the focus views in slice 1 (the service's)
     rows[14] = kView;                             // row 3.z: where the right focus view starts in slice 1
     const std::vector<Copy> eyes = {{4, 8, 8, 12, 0, 0, 0, 0, 1}, {kView + 4, kView + 8, 8, 12, 0, 0, 0, 0, 1}};
     const std::vector<Copy> focus = {
@@ -1232,6 +1233,7 @@ DoublingOutcome doubling_checks(Gpu& g, const wchar_t* sm) {
                                         kRight.scale, kRight.scale, kRight.offset, kRight.offset};
     pixel_rows(rows + 8, kLeft, 0, 0);            // the left focus view at the left eye's place in slice 1
     pixel_rows(rows + 16, kRight, kView, kView);  // the right one at the right eye's
+    rows[27] = 1;                                 // row 6.w: the focus views in slice 1 (the service's)
     const std::vector<Copy> eyes = {{4, 8, 8, 12, 0, 0, 0, 0, 1}, {kView + 4, kView + 8, 8, 12, 0, 0, 0, 0, 1}};
     const std::vector<Copy> focus = {
         {4, 12, 4, 12, rows[8], rows[9], rows[10], rows[11], 0.5f},
@@ -1288,6 +1290,23 @@ VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
     run(twin.Get(), 4, 2, 2, c0, c1);       // StartInstanceLocation doubled too: the wrong elements
     run(twinStep1.Get(), 4, 1, 2, d0, d1);  // the step rate not doubled: the wrong elements
     out.debugErrors += debug_errors(g.device.Get(), "doubling controls");
+    {  // Row 6.w (the focus views' array slice): 0, as in a focus texture of one slice, writes no focus pixel into slice
+        // 1; 1 (above) writes them all there. The slice comes from the constants, not from the instance alone.
+        rows[27] = 0;
+        const Atlas z = draw_atlas(g, root.Get(), twin.Get(), Submit::kDirect, -1, rows, 2, false, 4, 1, ivb.Get());
+        rows[27] = 1;
+        int excused = 0;  // (this device's defect: an eye's copy in slice 1 at its own place, excused as above)
+        const int inSlice1 = count_wrong_slice(z.colour[1], z.depth[1], {}, leak ? &eyes : nullptr, &excused);
+        const int zErrs = debug_errors(g.device.Get(), "row 6.w 0");
+        const bool ok = !inSlice1 && !zErrs && out.direct;
+        std::printf(
+            "dxil gate row-6w sm %ls: 6.w=0 focus pixels in slice 1=%d (6.w=1: all of them, %s) errors=%d -> %s\n", sm,
+            inSlice1, out.direct ? "as the gate above" : "NOT as the gate above", zErrs,
+            ok ? "PASS" : "CHECK (a focus pixel in slice 1 with 6.w 0)");
+        std::printf("dxil gate row-6w sm %ls control: 6.w=1 slice 1 wrong=%d -> %s\n", sm, w1,
+                    w1 == 0 ? "FAIL as it must (the focus views there)" : "CHECK (the control drew none)");
+        check(ok, "doubling: row 6.w 0 keeps the focus views out of slice 1 (the slice from the constants)");
+    }
     out.noDoubling = a0 == 0 && a1 > 0;
     out.oneSlice = b0 > 0;
     out.startDoubled = c0 + c1 > 0;
@@ -1531,6 +1550,7 @@ MipOutcome mip_bias_checks(Gpu& g, const wchar_t* sm) {
         pixel_rows(full + 16, kRight, kView, kView);
         mv::periphery_mip_rows(full, eyes, focus);
         full[24] = flag;
+        full[27] = 1;  // (the focus views in slice 1)
         std::memcpy(r, full, sizeof(r));
     };
     // The eye squares in slice 0 and the focus squares in slice 1 (doubling_checks' copies); each pixel's four
@@ -1695,6 +1715,7 @@ DepthMix depth_mix_checks(Gpu& g) {
                                         kRight.scale, kRight.scale, kRight.offset, kRight.offset};
     pixel_rows(rows + 8, kLeft, 0, 0);
     pixel_rows(rows + 16, kRight, kEyeW, kEyeW);
+    rows[27] = 1;  // row 6.w: the focus views in slice 1 (the service's)
     // Draws the prepass (pso a, instances na) then the EQUAL pass (pso b, nb) into a fresh 2-slice atlas; slice 0's
     // colour and depth read back.
     auto run = [&](ID3D12PipelineState* a, UINT na, ID3D12PipelineState* b, UINT nb, std::vector<float>& colour,

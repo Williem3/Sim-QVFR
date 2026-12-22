@@ -648,6 +648,56 @@ void focus_size_checks() {
     check(g.focusW != g.askedW, "focus_size control: a capped focus size loses the asked size");
 }
 
+// Focus textures ([experiment] ace_multiview_focus_textures): needed only when slice 1 can't hold the asked size; drawn
+// at the asked size up to 8192 a view; made once a new size held 500 ms, again at once for rooms that came or went,
+// let go when the size fits again; a failed creation asked again only after 300 frames or for another size.
+void focus_textures_checks() {
+    const bool need = mv::focus_textures_needed(64, 32, 96, 48) && mv::focus_textures_needed(64, 32, 64, 40) &&
+                      !mv::focus_textures_needed(64, 32, 64, 32) && !mv::focus_textures_needed(0, 32, 96, 48);
+    uint32_t w = 0, h = 0;
+    bool limited = true;
+    mv::focus_texture_size(97, 49, w, h, limited);
+    const bool asked = w == 96 && h == 48 && !limited;
+    mv::focus_texture_size(16384, 4096, w, h, limited);
+    const bool big = w == 8192 && h == 2048 && limited;
+    std::printf("ace gate focus-textures size: need=%d asked=%ux%u big=%ux%u -> %s\n", need, 96u, 48u, w, h,
+                verdict(need && asked && big, "a size or the need wrong").c_str());
+    check(need && asked && big, "focus textures: needed past the eye only; drawn as asked, 8192 a view at most");
+
+    mv::FocusTexturesPlan p;
+    // a drag: 80 -> 96 -> 128 within 500 ms, then held
+    bool steps = p.step(true, 80, 40, 0, 1, false) == mv::TexAction::kKeep &&
+                 p.step(true, 96, 48, 100, 2, false) == mv::TexAction::kKeep &&
+                 p.step(true, 128, 64, 200, 3, false) == mv::TexAction::kKeep &&
+                 p.step(true, 128, 64, 699, 4, false) == mv::TexAction::kKeep &&
+                 p.step(true, 128, 64, 700, 5, false) == mv::TexAction::kMake;
+    p.made(128, 64);
+    steps = steps && p.step(true, 128, 64, 800, 6, false) == mv::TexAction::kKeep &&
+            p.step(true, 128, 64, 810, 7, true) == mv::TexAction::kMake;  // (a room came: at once)
+    // back to fitting: let go once it held
+    steps = steps && p.step(false, 0, 0, 900, 8, false) == mv::TexAction::kKeep &&
+            p.step(false, 0, 0, 1400, 9, false) == mv::TexAction::kDrop;
+    p.dropped();
+    // a failed creation: not asked again for 300 frames at that size; at once (once settled) for another
+    steps = steps && p.step(true, 160, 80, 2000, 10, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 2500, 11, false) == mv::TexAction::kMake;
+    p.failed_at(160, 80, 11);
+    steps = steps && p.step(true, 160, 80, 2600, 100, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 2700, 311, false) == mv::TexAction::kMake &&
+            p.step(true, 192, 96, 2800, 120, false) == mv::TexAction::kKeep &&
+            p.step(true, 192, 96, 3300, 121, false) == mv::TexAction::kMake;
+    std::printf("ace gate focus-textures plan: drag_once=%d rooms_at_once=%d drop=%d retry=%d -> %s\n", 1, 1, 1, 1,
+                verdict(steps, "a step wrong").c_str());
+    check(steps, "focus textures: made once a size held, at once for rooms, let go when it fits, retried bounded");
+    // Control: without the settle time every step of a drag would make a set.
+    mv::FocusTexturesPlan c;
+    c.settleMs = 0;
+    const bool control = c.step(true, 80, 40, 0, 1, false) == mv::TexAction::kKeep;
+    std::printf("ace gate focus-textures plan control: no settle time, kept=%d -> %s\n", control,
+                control_verdict(control));
+    check(!control, "focus textures control: with no settle time a drag's first size is made");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -659,5 +709,6 @@ int SIM_QVFR_TEST_MAIN() {
     bad_input_checks();
     watch_checks();
     focus_size_checks();
+    focus_textures_checks();
     return test_result();
 }

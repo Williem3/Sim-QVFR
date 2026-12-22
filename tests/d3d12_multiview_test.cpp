@@ -79,6 +79,14 @@ std::string log_last(const char* needle) {
     const size_t start = from == std::string::npos ? 0 : from + 1;
     return text.substr(start, (to == std::string::npos ? text.size() : to) - start);
 }
+// The log's lines holding `needle` from the `skip`th on, printed under a gate (what the service decided, and why).
+int log_print(const char* needle, int skip = 0) {
+    std::ifstream f(simqvfr::log_file(), std::ios::binary);
+    int n = 0;
+    for (std::string line; std::getline(f, line);)
+        if (line.find(needle) != std::string::npos && n++ >= skip) std::printf("     log: %s\n", line.c_str());
+    return n;
+}
 
 // ---- pure parts ----
 
@@ -3325,12 +3333,13 @@ ComPtr<ID3D12Resource> make_filled(Run& r, DXGI_FORMAT f, UINT w, UINT h, UINT b
 }
 
 // Slice 1 against the projection: each focus view's pixels covered where the eye's square (clip -0.5..0 both ways)
-// falls in its box, the colour its eye's pixel (as the eye pass would see it), cleared elsewhere.
-int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
+// falls in its box, the colour its eye's pixel (as the eye pass would see it), cleared elsewhere. `w` x `h`: the texture
+// read (the atlas's slice 1, or a focus texture of the focus views' own size).
+int wrong_focus_in(const std::vector<float>& px, UINT w, UINT h, const mv::Geometry& g) {
     int wrong = 0;
-    for (UINT y = 0; y < kEye; ++y)
-        for (UINT x = 0; x < kAtlasW; ++x) {
-            const float* c = &px[(y * kAtlasW + x) * 4];
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x) {
+            const float* c = &px[(size_t(y) * w + x) * 4];
             const int e = x < g.focusW ? 0 : x < 2 * g.focusW ? 1 : -1;
             bool in = false;
             double ex = 0, ey = 0;
@@ -3346,6 +3355,9 @@ int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
             wrong += ok ? 0 : 1;
         }
     return wrong;
+}
+int wrong_focus_pixels(const std::vector<float>& px, const mv::Geometry& g) {
+    return wrong_focus_in(px, kAtlasW, kEye, g);
 }
 
 // Safe validation's checks (d3d12_multiview_logic.h): run 7's hand-back into a room texture of ACE's size, with the
@@ -6325,6 +6337,307 @@ RWTexture2D<float4> dst : register(u0);
                 wrongCtrl > 0 ? "FAIL as it must" : "CHECK (the control passed)");
     check(wrongCtrl > 0 && mv::count(mv::kDoubledDraws) == 1,
           "service: control, a one-viewport pass draws no focus views");
+
+    {  // Focus textures ([experiment] ace_multiview_focus_textures): the asked size past the eye (64) drawn at its size
+        // into a one-slice texture per room, every stereo draw split; a size that fits stays in slice 1.
+        mv::set_focus_textures(true);
+        mv::focus_textures_settle_ms(0);
+        ComPtr<ID3D12CommandAllocator> a2;
+        ComPtr<ID3D12GraphicsCommandList> l2;
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a2));
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a2.Get(), nullptr, IID_PPV_ARGS(&l2));
+        l2->Close();
+        const uint16_t idx[4] = {0, 1, 2, 3};
+        D3D12_RESOURCE_DESC ibd = vb->GetDesc();
+        ibd.Width = 256;
+        ComPtr<ID3D12Resource> ibuf, eiArgs;
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ibd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&ibuf));
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ibd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&eiArgs));
+        void* m = nullptr;
+        ibuf->Map(0, nullptr, &m);
+        std::memcpy(m, idx, sizeof(idx));
+        ibuf->Unmap(0, nullptr);
+        const D3D12_DRAW_ARGUMENTS da{4, 2, 0, 0};
+        eiArgs->Map(0, nullptr, &m);
+        std::memcpy(m, &da, sizeof(da));
+        eiArgs->Unmap(0, nullptr);
+        D3D12_INDIRECT_ARGUMENT_DESC ead{};
+        ead.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const D3D12_COMMAND_SIGNATURE_DESC esd{sizeof(D3D12_DRAW_ARGUMENTS), 1, &ead, 0};
+        ComPtr<ID3D12CommandSignature> eiSig;
+        r.device->CreateCommandSignature(&esd, nullptr, IID_PPV_ARGS(&eiSig));
+        // A stereo pass into the colour and depth rooms (kind 0 DrawInstanced, 1 DrawIndexedInstanced, 2
+        // ExecuteIndirect), recorded into `l` and closed, not submitted; the scene colour's whole-texture barrier
+        // round trip after it (ALL_SUBRESOURCES).
+        auto rec = [&](ID3D12GraphicsCommandList* l, ID3D12CommandAllocator* a, int kind) {
+            a->Reset();
+            l->Reset(a, pso.Get());
+            const float clear[4] = {-1, -1, -1, -1};
+            l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            l->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            l->SetGraphicsRootSignature(root.Get());
+            const float shift[4] = {};
+            l->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+            l->RSSetScissorRects(2, sc);
+            l->RSSetViewports(2, v);
+            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+            l->IASetVertexBuffers(0, 1, &vbv);
+            if (kind == 1) {
+                const D3D12_INDEX_BUFFER_VIEW ibv{ibuf->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
+                l->IASetIndexBuffer(&ibv);
+                l->DrawIndexedInstanced(4, 2, 0, 0, 0);
+            } else if (kind == 2) {
+                l->ExecuteIndirect(eiSig.Get(), 1, eiArgs.Get(), 0, nullptr, 0);
+            } else {
+                l->DrawInstanced(4, 2, 0, 0);
+            }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            l->ResourceBarrier(1, &b);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            l->ResourceBarrier(1, &b);
+            l->Close();
+        };
+        auto submit = [&](ID3D12GraphicsCommandList* l) {
+            ID3D12CommandList* lists[] = {l};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        auto tex_px = [&](ID3D12Resource* t, UINT& w, UINT& h) {  // (a focus texture, at rest in COMMON)
+            const std::vector<uint8_t> b = read_sub0(r, t, D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+            std::vector<float> f(b.size() / 4);
+            std::memcpy(f.data(), b.data(), b.size());
+            return f;
+        };
+        auto focus_geometry = [&](double density, uint32_t w, uint32_t h) {
+            mv::Geometry x = g;
+            x.eyeW = x.eyeH = kEye;
+            mv::focus_size(x, density, 0);
+            if (w) x.focusW = w, x.focusH = h, x.capped = false;
+            return x;
+        };
+        char line[320];
+        const uint64_t doubled0 = mv::count(mv::kDoubledDraws);
+
+        // On, the size fits (density 1: 32 a view): nothing made, slice 1 as before.
+        mv::frame_from(g, 1.0, 0);
+        record(true);
+        const int fitWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const bool fitNone = !mv::focus_texture_of(colour.Get()) && !mv::focus_texture_of(depth.Get());
+        const int fitErr = errors("focus textures: on, the size fits");
+        const bool fitOk = fitNone && fitWrong == 0 && fitErr == 0;
+        std::printf("d3d12 multiview gate focus-textures fits: made=%d slice1_wrong=%d errors=%d -> %s\n",
+                    fitNone ? 0 : 1, fitWrong, fitErr, fitOk ? "PASS" : "CHECK (see the numbers)");
+        check(fitOk, "focus textures: a size slice 1 holds makes nothing and draws as before");
+
+        // On, the size doesn't fit (density 3: 96 a view, the eye 64): textures of 192x96 per room, every stereo
+        // draw split; each kind of draw compared with the focus views computed directly at 96x96.
+        mv::frame_from(g, 3.0, 0);
+        uint32_t fw = 0, fh = 0;
+        mv::focus_textures_size(fw, fh);
+        ComPtr<ID3D12Resource> ct = mv::focus_texture_of(colour.Get()), dt = mv::focus_texture_of(depth.Get());
+        const mv::Geometry big = focus_geometry(3.0, fw, fh), capped = focus_geometry(3.0, 0, 0);
+        const bool made = ct && dt && fw == 96 && fh == 96 && ct->GetDesc().Width == 192 &&
+                          ct->GetDesc().DepthOrArraySize == 1 && mv::count(mv::kFocusTexturesMade) >= 1;
+        const char* kinds[3] = {"DrawInstanced", "DrawIndexedInstanced", "ExecuteIndirect"};
+        int kindWrong[3] = {-1, -1, -1}, kindEyes[3] = {-1, -1, -1}, kindErr[3] = {0, 0, 0}, controlWrong = 0;
+        int depthWrong = -1;
+        for (int k = 0; k < 3 && made; ++k) {
+            rec(r.list.Get(), r.allocator.Get(), k);
+            submit(r.list.Get());
+            UINT w = 0, h = 0;
+            const std::vector<float> px = tex_px(ct.Get(), w, h);
+            kindWrong[k] = w == 2 * fw && h == fh ? wrong_focus_in(px, w, h, big) : -1;
+            kindEyes[k] = wrong_eyes();
+            kindErr[k] = errors(kinds[k]);
+            if (k == 0) {
+                controlWrong = wrong_focus_in(px, w, h, capped);  // (the capped size's reference: must not match)
+                // The depth texture: 0.5 where a focus view's square was drawn (the colour says where), 1 elsewhere.
+                UINT dw = 0, dh = 0;
+                const std::vector<uint8_t> db = read_sub0(r, dt.Get(), D3D12_RESOURCE_STATE_COMMON, 4, dw, dh);
+                depthWrong = 0;
+                for (UINT i = 0; i < dw * dh && dw == w && dh == h; ++i) {
+                    float z;
+                    std::memcpy(&z, &db[size_t(i) * 4], 4);
+                    depthWrong += z == (px[size_t(i) * 4] != -1.0f ? 0.5f : 1.0f) ? 0 : 1;
+                }
+            }
+        }
+        const bool kindsOk = made && kindWrong[0] == 0 && kindWrong[1] == 0 && kindWrong[2] == 0 && !kindEyes[0] &&
+                             !kindEyes[1] && !kindEyes[2] && !kindErr[0] && !kindErr[1] && !kindErr[2] &&
+                             depthWrong == 0 && mv::count(mv::kDoubledDraws) == doubled0 + 1;
+        std::snprintf(line, sizeof(line),
+                      "made=%d size=%ux%u draw=%d/%d indexed=%d/%d indirect=%d/%d (focus/eyes wrong) depth_wrong=%d "
+                      "errors=%d,%d,%d doubled_since=%llu",
+                      made, fw, fh, kindWrong[0], kindEyes[0], kindWrong[1], kindEyes[1], kindWrong[2], kindEyes[2],
+                      depthWrong, kindErr[0], kindErr[1], kindErr[2],
+                      static_cast<unsigned long long>(mv::count(mv::kDoubledDraws) - doubled0));
+        std::printf("d3d12 multiview gate focus-textures draws: %s -> %s\n", line,
+                    kindsOk ? "PASS" : "CHECK (see the numbers)");
+        std::printf("d3d12 multiview gate focus-textures draws control: the capped size's reference, %d wrong -> %s\n",
+                    controlWrong, controlWrong > 0 ? "FAIL as it must" : "CHECK (it matched)");
+        check(kindsOk && controlWrong > 0,
+              "focus textures: draws, indexed draws and ExecuteIndirect split into 96x96 focus views, exact; the "
+              "eyes as drawn; depth written; no doubled draw; no debug layer error");
+        {  // The focus image the compositor shows: both focus views at their full size, from the focus texture.
+            ID3D12Resource* img = nullptr;
+            D3D12_RESOURCE_STATES ist{};
+            const bool got = mv::debug_image(img, ist) && img;
+            const bool full = got && img->GetDesc().Width == 2 * fw && img->GetDesc().Height == fh;
+            const int imgErr = errors("focus textures: the focus image");
+            std::printf("d3d12 multiview gate focus-textures image: %llux%u (focus views %ux%u) errors=%d -> %s\n",
+                        got ? static_cast<unsigned long long>(img->GetDesc().Width) : 0ull,
+                        got ? img->GetDesc().Height : 0u, 2 * fw, fh, imgErr, full && !imgErr ? "PASS" : "CHECK");
+            check(full && !imgErr, "focus textures: the focus image at the focus views' full size");
+        }
+
+        // A room-to-room copy (the scene colour into another room, whole): its focus texture copied too.
+        D3D12_RESOURCE_DESC cd2 = colour->GetDesc();
+        ComPtr<ID3D12Resource> colour2;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &cd2, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&colour2));
+        mv::frame_from(g, 3.0, 0);  // (a room came: the set made again at once, the others kept)
+        ComPtr<ID3D12Resource> ct2 = mv::focus_texture_of(colour2.Get());
+        const bool kept = mv::focus_texture_of(colour.Get()) == ct.Get();
+        int copyWrong = -1, copyErr = -1;
+        if (ct2) {
+            rec(r.list.Get(), r.allocator.Get(), 0);
+            submit(r.list.Get());
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {colour.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION to{colour2.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                from{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+            r.list->Close();
+            submit(r.list.Get());
+            UINT w = 0, h = 0;
+            copyWrong = wrong_focus_in(tex_px(ct2.Get(), w, h), w, h, big);
+            copyErr = errors("focus textures: a room-to-room copy");
+        }
+        const bool copyOk = ct2 && kept && copyWrong == 0 && copyErr == 0;
+        std::printf(
+            "d3d12 multiview gate focus-textures copy: new_room_texture=%d others_kept=%d copy_wrong=%d "
+            "errors=%d -> %s\n",
+            ct2 ? 1 : 0, kept ? 1 : 0, copyWrong, copyErr, copyOk ? "PASS" : "CHECK (see the numbers)");
+        check(copyOk, "focus textures: a room made later gets its texture at once; a room-to-room copy copies them");
+        colour2.Reset();
+        mv::frame_from(g, 3.0, 0);  // (the room gone: the set made again without it)
+
+        // Live size changes with a list recorded before each and submitted after: it draws where its own set (or
+        // slice 1) is, at its own size. 96 -> fits (32) -> 112 -> fits.
+        rec(l2.Get(), a2.Get(), 0);  // recorded with the 96 set
+        mv::frame_from(g, 1.0, 0);   // fits: the set let go (the list keeps its own alive)
+        const bool dropped = !mv::focus_texture_of(colour.Get());
+        submit(l2.Get());
+        UINT w = 0, h = 0;
+        const int oldListWrong = wrong_focus_in(tex_px(ct.Get(), w, h), w, h, big);
+        record(true);  // (slice 1 at 32, as before)
+        const int sliceWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        rec(l2.Get(), a2.Get(), 0);  // recorded in slice 1 at 32
+        mv::frame_from(g, 3.5, 0);   // 112: a new set
+        submit(l2.Get());
+        const int beforeWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        ComPtr<ID3D12Resource> ct3 = mv::focus_texture_of(colour.Get());
+        uint32_t fw3 = 0, fh3 = 0;
+        mv::focus_textures_size(fw3, fh3);
+        int newWrong = -1;
+        if (ct3) {
+            rec(r.list.Get(), r.allocator.Get(), 0);
+            submit(r.list.Get());
+            const std::vector<float> px3 = tex_px(ct3.Get(), w, h);
+            newWrong = wrong_focus_in(px3, w, h, focus_geometry(3.5, fw3, fh3));
+        }
+        mv::frame_from(g, 1.0, 0);
+        record(true);
+        const int backWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), used);
+        const int liveErr = errors("focus textures: live size changes");
+        const bool liveOk = dropped && oldListWrong == 0 && sliceWrong == 0 && beforeWrong == 0 && ct3 && fw3 == 112 &&
+                            newWrong == 0 && backWrong == 0 && liveErr == 0;
+        std::printf(
+            "d3d12 multiview gate focus-textures live: 96 list after drop wrong=%d, slice 1 at 32 wrong=%d, a slice-1 "
+            "list submitted after the 112 set wrong=%d, 112 wrong=%d (made %ux%u), back to 32 wrong=%d, errors=%d -> "
+            "%s\n",
+            oldListWrong, sliceWrong, beforeWrong, newWrong, fw3, fh3, backWrong, liveErr,
+            liveOk ? "PASS" : "CHECK (see the numbers)");
+        check(liveOk,
+              "focus textures: fits -> larger -> fits, each list drawn where and at the size its own reset took");
+        if (!liveOk) log_print("focus textures:");  // (what the service decided at each change)
+
+        // Past the guard (85% of 1000 MB with 900 used): made all the same, counted for the mod's notice.
+        const uint64_t past0 = mv::count(mv::kFocusTexturesPastGuard);
+        mv::vram_test(900ull << 20, 1000ull << 20);
+        mv::frame_from(g, 3.0, 0);
+        const bool pastMade = mv::focus_texture_of(colour.Get()) != nullptr;
+        const uint64_t pastN = mv::count(mv::kFocusTexturesPastGuard) - past0;
+        mv::vram_test(0, 0);
+        mv::frame_from(g, 1.0, 0);
+        std::printf("d3d12 multiview gate focus-textures guard: made=%d counted_past=%llu -> %s\n", pastMade ? 1 : 0,
+                    static_cast<unsigned long long>(pastN), pastMade && pastN == 1 ? "PASS" : "CHECK");
+        check(pastMade && pastN == 1, "focus textures: made past the memory guard, never smaller, counted");
+
+        // A creation that fails: slice 1's capped size, said; the next size made.
+        const uint64_t failed0 = mv::count(mv::kFocusTexturesFailed);
+        mv::focus_textures_fail_next(1);
+        mv::frame_from(g, 3.0, 0);
+        const bool none = !mv::focus_texture_of(colour.Get());
+        record(true);
+        const int cappedWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), capped);
+        mv::frame_from(g, 2.5, 0);  // (another size: asked again at once)
+        ComPtr<ID3D12Resource> ct4 = mv::focus_texture_of(colour.Get());
+        int recoverWrong = -1;
+        uint32_t fw4 = 0, fh4 = 0;
+        mv::focus_textures_size(fw4, fh4);
+        if (ct4) {
+            rec(r.list.Get(), r.allocator.Get(), 0);
+            submit(r.list.Get());
+            const std::vector<float> px4 = tex_px(ct4.Get(), w, h);
+            recoverWrong = wrong_focus_in(px4, w, h, focus_geometry(2.5, fw4, fh4));
+        }
+        const int failErr = errors("focus textures: a failed creation");
+        const bool failOk = none && mv::count(mv::kFocusTexturesFailed) == failed0 + 1 && cappedWrong == 0 && ct4 &&
+                            recoverWrong == 0 && failErr == 0;
+        std::printf(
+            "d3d12 multiview gate focus-textures failure: none_made=%d counted=%llu capped_slice1_wrong=%d "
+            "recovered=%d "
+            "(%ux%u, wrong %d) errors=%d -> %s\n",
+            none ? 1 : 0, static_cast<unsigned long long>(mv::count(mv::kFocusTexturesFailed) - failed0), cappedWrong,
+            ct4 ? 1 : 0, fw4, fh4, recoverWrong, failErr, failOk ? "PASS" : "CHECK (see the numbers)");
+        check(failOk, "focus textures: a failed creation draws slice 1 at its capped size, then recovers");
+
+        // Off again: the set let go; slice 1 at the capped size, as before the key.
+        mv::set_focus_textures(false);
+        mv::frame_from(g, 3.0, 0);
+        record(true);
+        const bool offNone = !mv::focus_texture_of(colour.Get());
+        const int offWrong = wrong_focus_pixels(read_slice(r, colour.Get(), 1), capped);
+        const int offErr = errors("focus textures: off");
+        std::printf("d3d12 multiview gate focus-textures off: set=%d capped_slice1_wrong=%d errors=%d -> %s\n",
+                    offNone ? 0 : 1, offWrong, offErr, offNone && !offWrong && !offErr ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus-textures off control: slice 1 against the asked 96x96, %d wrong -> %s\n",
+            wrong_focus_pixels(read_slice(r, colour.Get(), 1), big),
+            wrong_focus_pixels(read_slice(r, colour.Get(), 1), big) > 0 ? "FAIL as it must" : "CHECK");
+        check(offNone && !offWrong && !offErr, "focus textures: off lets the set go, slice 1 as before");
+        mv::focus_textures_settle_ms(500);
+        mv::frame_from(g, 1.0, 0);
+        record(true);
+        ID3D12Resource* img = nullptr;  // (the image composed from these passes: the serial checks below start here)
+        D3D12_RESOURCE_STATES ist{};
+        mv::debug_image(img, ist);
+    }
 
     // The disk cache: the same shaders again come from it.
     const mv::TwinShaders t = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache);

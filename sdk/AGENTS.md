@@ -469,6 +469,21 @@ pass and switches them in. What each side does:
   made again from its next culling`); a third shed within a minute holds the next restore 30 s more (`FLAPPING`). A
   frame or two past it (the OS's budget dipping as other processes take video memory) changes nothing. The rooms
   stay (they can't be shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
+  **Focus textures** (`[experiment] ace_multiview_focus_textures`, 0 by default; appended 2026-12-21, nothing for a mod
+  to set): with 1, a focus size the eye can't hold (`focus_size`'s cap, "the asked density didn't fit the room") is
+  drawn at its size (8192 px a view at most) into one texture of the focus views' own size per room of the eye atlas
+  (2 x focusW x focusH, one slice), and every stereo draw is split: the eyes into the room as bound, the focus views by
+  the focus-flag twin into those textures (row 6.w of the twins' constants: the focus views' array slice, 1 in slice
+  1, 0 in a texture of their own). A size that fits stays in slice 1 (nothing made). A new size is acted on once it
+  held 0.5 s; rooms made or released make the set again at once (every room has its texture, or none is used). They
+  are made past the memory guard, never smaller: `focus textures: on|off: <why> (asked WxH per view, eye WxH, N
+  rooms, M MB, past the guard yes|no)`, counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
+  the player the focus size needs more video memory than is free: the ACE mod's headset notice). A creation that
+  fails lets the whole set go and draws slice 1 at its capped size (`focus textures: NOT made (<why>, hr 0x...) ...`,
+  `SQVFR_MV12_FOCUS_TEXTURES_FAILED`), asked again after 300 frames or at the next size change. While a set is in use:
+  `focus textures: last second: N focus draws into them, B target binds, S skipped (<reasons>), C copies, R barriers
+  mirrored; ...`. Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
+  before them answers 0 for the three counters.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

@@ -801,7 +801,14 @@ enum {
     SQVFR_MV12_FOCUS_COPIES = 52,
     /* Appended to ABI 1 (2026-12-17): focus views anti-aliased by the core (focus_aa), and their histories reset. */
     SQVFR_MV12_FOCUS_AA = 53,
-    SQVFR_MV12_FOCUS_AA_RESETS = 54
+    SQVFR_MV12_FOCUS_AA_RESETS = 54,
+    /* Appended to ABI 1 (2026-12-21): focus textures ([experiment] ace_multiview_focus_textures): sets made (the focus
+     * views in textures of their own size, past what the eye holds), sets made past the memory guard (a mod may tell
+     * the player the focus size needs more video memory than is free), creations that failed (slice 1's capped size
+     * used instead). 0 from a core before them. */
+    SQVFR_MV12_FOCUS_TEXTURES_MADE = 55,
+    SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD = 56,
+    SQVFR_MV12_FOCUS_TEXTURES_FAILED = 57
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
