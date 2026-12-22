@@ -404,6 +404,7 @@ struct StrictDlss {
     std::atomic<float> sessionHeldShare{0.0f};
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
+    bool probe = false;               // [experiment] ace_focus_dlss_probe (off by default): optimal_probe asked
     bool memoryShort = false;         // ... over 90% of the OS's budget then: no spares, the old let go first
     // The mode sent whose feature waits for the one NGX budget at its creation (0: none): the menu says "(waits)".
     std::atomic<float> makeWaitShare{0.0f};
@@ -556,7 +557,7 @@ bool core_shifted(const SqvfrFocusUpscale* in) {
            (in->shift[0] != 0.0f || in->shift[1] != 0.0f);
 }
 
-// The probe: NGX's optimal-settings answer (the render size it advises and the dynamic range) for each focus mode at
+// The probe ([experiment] ace_focus_dlss_probe=1 only): NGX's optimal-settings answer (the render size it advises and the dynamic range) for each focus mode at
 // the focus output in use, once a session, and again at a second output size: what one feature could serve if several
 // modes shared it. A query through the callback NGX gave the game, on our feature's own parameters (put back after):
 // no creation, no budget. A failed query is logged and nothing else. (Under sd.lock, before our evaluation: the
@@ -590,8 +591,8 @@ void optimal_probe(simqvfr::focus_ngx::Feature* f, unsigned ow, unsigned oh) {
         said += (said.empty() ? "" : "; ") + std::string(t);
     }
     simqvfr::logf(
-        "ace multiview: focus dlss: probe %d: NGX's optimal settings for a %ux%u output (a query on our feature's "
-        "parameters, put back after: no creation, no budget)%s: %s",
+        "ace multiview: focus dlss: probe %d (ace_focus_dlss_probe=1 asked for it): NGX's optimal settings for a %ux%u "
+        "output (a query on our feature's parameters, put back after: no creation, no budget)%s: %s",
         count, ow, oh, asked ? "" : ", NGX's optimal-settings callback not seen", said.c_str());
 }
 
@@ -875,7 +876,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     inputs.motionScale[0] = inputs.motionScale[1] = 1.0f;  // (the core's vectors are focus pixels)
     inputs.game = &e;  // pre-exposure, exposure scale, sharpness, frame time: this frame's evaluation's
     inputs.reset = me.reset || in->reset != 0 || e.reset != 0;
-    optimal_probe(me.feature, ow, oh);  // (once a session per output size, at most two: a query only)
+    if (sd.probe) optimal_probe(me.feature, ow, oh);  // (ace_focus_dlss_probe=1: once per output size, two at most)
     if (!simqvfr::focus_ngx::evaluate(l, me.feature, inputs))
         return strict_decline("our evaluation refused (the focus dlss line above says why)", in->eye), 0;
     me.reset = false;
@@ -1465,6 +1466,11 @@ public:
                     sd.on = true;
                     sd.drawnX =
                         std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                    sd.probe = read_uint(ini, L"ace_focus_dlss_probe", 0) != 0;  // (a diagnostic: off by default)
+                    if (sd.probe)
+                        simqvfr::log_line(
+                            "ace multiview: focus dlss: probe on (ace_focus_dlss_probe=1): NGX's optimal settings for "
+                            "each focus mode queried on our feature's parameters, once per output size (two at most)");
                     simqvfr::focus_ngx::set_after_evaluation(&strict_after_eval);
                     simqvfr::focus_ngx::preload();  // NGX's exports detoured before ACE makes its DLSS (as the replay)
                     simqvfr::log_line(
