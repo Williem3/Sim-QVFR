@@ -5978,8 +5978,8 @@ bool service_checks() {
     // The f1d30 run's MSAA x4, made live (07:57:24): ACE makes its scene targets again at 4 samples while the process
     // uses 12207 of a 12686 MB budget (98%), past the kit's 95% guard (12052 MB). Each must get its room (the guard
     // rooms setting 0, the default): a room left out keeps its passes off the focus views for that texture's life (no
-    // post: msaa line, no focus area). Its optional buffers stay the guard's (the debug image left out). Control: the
-    // guard as before (ace_multiview_vram_guard_rooms=1) leaves every one out, as the run did.
+    // post: msaa line, no focus area). Its optional buffers stay the guard's (the focus image is not one: below).
+    // Control: the guard as before (ace_multiview_vram_guard_rooms=1) leaves every one out, as the run did.
     {
         constexpr uint64_t kMB = 1ull << 20;
         D3D12_RESOURCE_DESC ms = td;
@@ -6441,6 +6441,114 @@ RWTexture2D<float4> dst : register(u0);
         check(notYet && kept && restored && ctlLines == 0,
               "vram guard: in the service, 99% of the budget stays on; over the budget sheds with the focus views "
               "kept (slice 1 right, the eyes right); restored under the lower mark; the guard 0 sheds nothing");
+    }
+    // The focus image past the guard (session-20261221-160023: a live focus size change at 12185 of 13001 MB, the guard
+    // 85%: the new image refused each frame, the area frozen at the old box, still so back at the old size). The image
+    // and its copy are the focus views' own: at 95% the first image, a size change live, the size back, and the same
+    // while shedding and with ace_multiview_vram_guard_rooms=1 are all composed at their box; the optional kinds stay
+    // refused. A creation that fails keeps the old image (the size back shows at once), is asked again every 30 frames
+    // (not each frame), said once. Control: the old rule (the image optional) has no image after the size change.
+    {
+        constexpr uint64_t kMB = 1ull << 20;
+        mv::Geometry g2 = g;
+        g2.box = 0.25;
+        mv::Geometry used2 = g2;
+        used2.eyeW = used2.eyeH = kEye;
+        mv::focus_size(used2, 1.0, 0);
+        // Frames of `gg` until the image answers at its size and box: the frames it took (0: not within `tries`).
+        auto shown = [&](const mv::Geometry& gg, const mv::Geometry& size, int tries) {
+            for (int i = 0; i < tries; ++i) {
+                mv::frame_from(gg, 1.0, 0);
+                record(true);
+                ID3D12Resource* img = nullptr;
+                D3D12_RESOURCE_STATES st{};
+                mv::Geometry drawn;
+                if (mv::debug_image(img, st) && img && img->GetDesc().Width == 2 * size.focusW &&
+                    img->GetDesc().Height == size.focusH && mv::debug_geometry(drawn) && drawn.box == gg.box)
+                    return i + 1;
+            }
+            return 0;
+        };
+        auto overFor = [&](double seconds) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(int(seconds * 1000));
+            while (std::chrono::steady_clock::now() < until) {
+                mv::frame_from(g, 1.0, 0);
+                record(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        };
+        mv::vram_guard_reset();
+        mv::vram_test(9500 * kMB, 10000 * kMB);  // 95%: past the 85% guard, under the budget
+        const uint64_t past0 = mv::vram_past(), refused0 = mv::vram_refused();
+        const int remade0 = log_count("made for the new focus size");
+        mv::focus_image_release();
+        const int first = shown(g, used, 3), bigger = shown(g2, used2, 3), back = shown(g, used, 3);
+        const int remadeLines = log_count("made for the new focus size") - remade0;
+        const bool remadePast =
+            log_last("made for the new focus size").find("past the guard: yes") != std::string::npos;
+        int optRefused = 0, imageMade = 0;
+        mv::vram_kinds(optRefused, imageMade);
+        const uint64_t refusedPast = mv::vram_refused() - refused0;
+        const bool pastOk = first && bigger && back && mv::vram_past() > past0 && refusedPast == 0 &&
+                            remadeLines == 2 && remadePast && optRefused == 3 && imageMade == 2;
+        // Over the OS's budget a while (shedding): the same.
+        mv::vram_restore_ms(60000);
+        mv::vram_test(10100 * kMB, 10000 * kMB);
+        overFor(0.8);
+        const bool shedding = mv::vram_shedding();
+        const int shedBigger = shown(g2, used2, 3), shedBack = shown(g, used, 3);
+        int shedOptRefused = 0, shedImageMade = 0;
+        mv::vram_kinds(shedOptRefused, shedImageMade);
+        mv::vram_test(9500 * kMB, 10000 * kMB);
+        mv::vram_guard_reset();
+        mv::vram_restore_ms(0);
+        const bool shedOk = shedding && shedBigger && shedBack && shedOptRefused == 3 && shedImageMade == 2;
+        // ace_multiview_vram_guard_rooms=1: rooms as before, the focus image made past it all the same.
+        mv::set_vram_guard_rooms(true);
+        const int roomsBigger = shown(g2, used2, 3), roomsBack = shown(g, used, 3);
+        mv::set_vram_guard_rooms(false);
+        const bool roomsOk = roomsBigger && roomsBack;
+        // A creation that fails (a full heap): the eyes alone, asked again every 30 frames (2 failures in 40 frames,
+        // not 40), said once; the size back shows the old image at once; the failure over, the new size made.
+        const uint32_t failed0 = mv::focus_image_failures();
+        const int failLines0 = log_count("not made (out of video memory"),
+                  backLines0 = log_count("failure(s): the focus");
+        mv::focus_image_fail_next(1000);
+        const int failedShown = shown(g2, used2, 40);
+        const uint32_t failedTimes = mv::focus_image_failures() - failed0;
+        const int failBack = shown(g, used, 1);
+        mv::focus_image_fail_next(0);
+        const int afterFail = shown(g2, used2, 40), afterBack = shown(g, used, 3);
+        const int failLines = log_count("not made (out of video memory") - failLines0;
+        const int recoverLines = log_count("failure(s): the focus") - backLines0;
+        const bool failOk = !failedShown && failedTimes >= 1 && failedTimes <= 2 && failBack == 1 && afterFail &&
+                            afterBack && failLines == 1 && recoverLines == 1;
+        // The control: the old rule, the image optional to the guard.
+        mv::focus_image_old_rule(true);
+        const int ctlBigger = shown(g2, used2, 40);
+        mv::focus_image_old_rule(false);
+        mv::vram_test(0, 0);
+        const int restored = shown(g, used, 3);
+        const bool ok = pastOk && shedOk && roomsOk && failOk && restored && errors("focus image past the guard") == 0;
+        std::printf(
+            "d3d12 multiview gate focus image guard: usage=9500MB budget=10000MB guard=85%% first=%d size_change=%d "
+            "(%ux%u box %.2f) back=%d (%ux%u) remade_lines=%d past=%d refused=%llu optional_refused=%d of 3 "
+            "image_kinds_made=%d of 2; shedding=%d change=%d back=%d optional_refused=%d; guard_rooms=1 change=%d "
+            "back=%d; create fails: shown=%d failures=%u in 40 frames back_at_once=%d after=%d lines=%d+%d -> %s\n",
+            first, bigger, 2 * used2.focusW, used2.focusH, g2.box, back, 2 * used.focusW, used.focusH, remadeLines,
+            remadePast ? 1 : 0, static_cast<unsigned long long>(refusedPast), optRefused, imageMade, shedding ? 1 : 0,
+            shedBigger, shedBack, shedOptRefused, roomsBigger, roomsBack, failedShown, failedTimes, failBack, afterFail,
+            failLines, recoverLines, ok ? "PASS" : "CHECK (see the FAIL lines)");
+        std::printf("     log: %s\n", log_last("made for the new focus size").c_str());
+        std::printf("     log: %s\n", log_last("not made (out of video memory").c_str());
+        std::printf(
+            "d3d12 multiview gate focus image guard control: the old rule (the focus image optional), size change at "
+            "95%%: shown=%d -> %s\n",
+            ctlBigger, !ctlBigger ? "FAIL as it must (no image of the new size)" : "CHECK (shown)");
+        check(ok && !ctlBigger,
+              "vram guard: the focus image is the focus views' own: made past the guard on a live size change, the "
+              "size back, while shedding and with guard_rooms=1; a failed creation retried at a bounded rate, the old "
+              "size shown at once; the old rule leaves the area without its new image");
     }
 
     // F1 stage 2, instance doubling through the service: a stereo pipeline with a per-instance element (step rate 1)
