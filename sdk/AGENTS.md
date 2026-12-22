@@ -1008,6 +1008,15 @@ pass and switches them in. What each side does:
   upscaler (`ace multiview: focus dlss: ...` lines). ACE's mod defaults both to 1 when its multi-view path can start,
   and drops those defaults (not a key the player set) when it then doesn't, so the replay runs as before
   (`ace multiview: defaults: ...`, `ace multiview: focus aa: its default ... dropped ...`).
+  **Saying your upscaler waits** (`focus_upscale_wait(eye, why)`, appended to ABI 1 2026-12-22): a focus-texture set
+  waits 30 frames and 1 s for its first hand-back, then is refused (the focus views back in slice 1 at their capped
+  size until the size changes). If you decline while your own feature is knowingly on the way, call
+  `focus_upscale_wait(eye, SQVFR_FOCUS_WAIT_*)` from your upscaler on each such call (`_SIZE_RESTS` a new size you let
+  rest first, `_OLD_RELEASED` old features you release first, `_BUDGET` your own cap on creations, `_MAKING` its
+  creation not completed yet): those frames don't count and the clock starts again after them, up to 10 s from the
+  set's first use. Lines: `focus textures: set WxH handed back N ms after its first use; M ms of it allowed for the
+  mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
+  entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a

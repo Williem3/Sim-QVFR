@@ -19,6 +19,7 @@ extern DropFirst compDropFirst;
 extern std::atomic<bool> compDropHold;
 extern std::atomic<int> compDropShortForTests;     // (the tests) 0 measured, 1 short, 2 room
 extern std::atomic<bool> compDropHoldOffForTests;  // (the tests' control: the image not held while it waits)
+extern std::atomic<bool> compModWaitOffForTests;   // (the tests' control: the mod's waits not allowed for)
 // A set replaced (frame()'s publication): said once when lists closed and not submitted still hold it kCompHeldFrames
 // later (a list that used a set keeps it until it is submitted or reset: it may still be executed).
 struct CompRetired {

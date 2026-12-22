@@ -421,6 +421,12 @@ void strict_decline(const char* why, int eye) {  // (FSR does this focus view; t
     if (logged.fetch_add(1) < 12)
         simqvfr::logf("ace multiview: focus dlss: eye %d declined (FSR this frame): %s", eye, why);
 }
+// A decline while our feature is knowingly on the way: the core's focus-texture set doesn't count it against its first
+// hand-back (a core before focus_upscale_wait: its 1 s rule as it was).
+void strict_waits(int eye, int why) {
+    if (reaches(mv.table, &SqvfrD3D12MultiView::focus_upscale_wait) && mv.table->focus_upscale_wait)
+        mv.table->focus_upscale_wait(eye, why);
+}
 void strict_retire(simqvfr::focus_ngx::Feature* f, int eye, const ace::FeatureKey& key, uint64_t readyAt = 0) {
     // (video memory short: no spare kept, released after its lists' window as any retired feature)
     if (f && sd.memoryShort) {
@@ -677,7 +683,8 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                 me.feature = me.pending = nullptr;
             }
             if (!ace::key_rested(me.rest, want, have, GetTickCount64()))
-                return strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
+                return strict_waits(in->eye, SQVFR_FOCUS_WAIT_SIZE_RESTS),
+                       strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
             if (const size_t retiring = sd.old.retiring(simqvfr::focus_ngx::alive);
                 ace::make_waits_for_release(sd.memoryShort, retiring)) {
                 static uint64_t saidAt = 0;
@@ -688,7 +695,8 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                         "replaced feature(s) released first (their lists' window), the last image held meanwhile",
                         in->eye, in->width, in->height, ow, oh, retiring);
                 }
-                return strict_decline("video memory short: the replaced features released first", in->eye), 0;
+                return strict_waits(in->eye, SQVFR_FOCUS_WAIT_OLD_RELEASED),
+                       strict_decline("video memory short: the replaced features released first", in->eye), 0;
             }
             if (now < me.retryAfter && me.retryLife == life)
                 return strict_decline("our feature was refused: tried again later (or after an NGX shutdown)", in->eye),
@@ -741,6 +749,8 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                             in->eye, in->width, in->height, ow, oh, share * 100.0);
                     }
                 }
+                if (how == StrictMade::kBusy) strict_waits(in->eye, SQVFR_FOCUS_WAIT_MAKING);
+                if (how == StrictMade::kBudget) strict_waits(in->eye, SQVFR_FOCUS_WAIT_BUDGET);  // (not the session's)
                 return strict_decline(how == StrictMade::kBusy       ? "our creation list is still running"
                                       : how == StrictMade::kNoQueue  ? "no queue of ACE's for our creation list yet"
                                       : how == StrictMade::kOurList  ? "our creation list not made, reset or closed"
@@ -779,7 +789,8 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
         }
     }
     if (!simqvfr::focus_ngx::alive(me.feature))
-        return strict_decline("our feature's creation hasn't completed yet", in->eye), 0;
+        return strict_waits(in->eye, SQVFR_FOCUS_WAIT_MAKING),
+               strict_decline("our feature's creation hasn't completed yet", in->eye), 0;
     const char* why = "";
     ID3D12Resource* exposure = nullptr;
     if (e.exposure) {

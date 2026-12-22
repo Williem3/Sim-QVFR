@@ -827,6 +827,12 @@ typedef struct SqvfrD3D12MultiView {
      * one region (latched at its first live use: the frame its draws take), so inputs drawn on it and the call agree.
      * 1 answered, 0 not known (no geometry yet, live eyes off). A core before it: no entry; hold the launch size. */
     int32_t (*list_eye_region)(void* list, uint32_t* out);
+    /* Appended to ABI 1 (2026-12-22): your upscaler (set_focus_upscaler) declined `eye` now while its own feature is
+     * knowingly on the way (why: SQVFR_FOCUS_WAIT_*). A focus-texture set waits for its first hand-back 30 frames and
+     * 1 s, then is refused (the focus views back in slice 1 at their capped size); frames you report don't count, the
+     * clock starts again after them, up to 10 s from the set's first use. Call it from your upscaler, each declined
+     * call. 1 taken, 0 a bad eye or why. A core before it: no entry (the 1 s rule as it was). */
+    int32_t (*focus_upscale_wait)(int32_t eye, int32_t why);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -996,6 +1002,11 @@ typedef struct SqvfrFocusDlssState {
  * them as the mod holding it. */
 #define SQVFR_LIVE_HOLD_DLSS_MODE 5
 #define SQVFR_LIVE_HOLD_NO_DLSS 6
+/* Appended to ABI 1 (2026-12-22): why SqvfrD3D12MultiView::focus_upscale_wait's feature is on the way. */
+#define SQVFR_FOCUS_WAIT_SIZE_RESTS 1   /* a new size rests before its feature is made */
+#define SQVFR_FOCUS_WAIT_OLD_RELEASED 2 /* video memory short: the old features released first */
+#define SQVFR_FOCUS_WAIT_BUDGET 3       /* the mod's own cap on feature creations */
+#define SQVFR_FOCUS_WAIT_MAKING 4       /* its creation submitted, not completed yet */
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye
  * its half), the mod draws both focus views into an image of its own, and the core composes the two. The core takes
