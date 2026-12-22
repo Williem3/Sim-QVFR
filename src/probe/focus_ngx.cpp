@@ -644,7 +644,8 @@ const NVSDK_NGX_Handle* eye_feature(ID3D12GraphicsCommandList* l, const NVSDK_NG
     if (g.preset == want)
         return g.ours ? g.ours : h;
     NVSDK_NGX_Handle* created = nullptr;
-    if (want != g.basePreset && !creation_budget(1, "the eyes' preset", true))
+    const bool eyeDlaa = feature_is_dlaa(g.info.width, g.info.height, g.info.outWidth, g.info.outHeight);
+    if (want != g.basePreset && !creation_budget(1, "the eyes' preset", true, nullptr, eyeDlaa))
         return g.ours ? g.ours : h;  // (the one budget: tried again at a later evaluation, what runs stays)
     if (want != g.basePreset) {
         const LifeShared life;  // a shutdown on another thread must not free NGX under the create

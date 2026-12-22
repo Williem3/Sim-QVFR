@@ -429,5 +429,24 @@ int SIM_QVFR_TEST_MAIN() {
     shelf_ready();
     preset_key();
     dlaa_reachable();
+    {  // The eyes' own DLAA preset feature charged as DLAA: past the session's limit it is still made. Control: charged
+        // as below DLAA (the rule before), held for the session.
+        namespace fn = simqvfr::focus_ngx;
+        fn::CreationBudget b;
+        for (int i = 0; i < 64; ++i)
+            b.charge(1, static_cast<uint64_t>(i) * 61000);  // (the session's 64, a minute apart)
+        const uint64_t now = 64ull * 61000 + 61000;
+        const bool dlaa = fn::feature_is_dlaa(2076, 1667, 2076, 1667),
+                   below = fn::feature_is_dlaa(1384, 1111, 2076, 1667);
+        const fn::BudgetWait w = b.room(1, now, {}, nullptr, dlaa), ctl = b.room(1, now, {}, nullptr, false);
+        const bool ok = dlaa && !below && w == fn::BudgetWait::kNone;
+        std::printf(
+            "focus quality gate eye preset dlaa: 2076x1667 -> 2076x1667 dlaa=%d, 1384x1111 dlaa=%d, past the "
+            "session's 64: wait=%d -> %s\n",
+            dlaa ? 1 : 0, below ? 1 : 0, static_cast<int>(w), ok ? "PASS" : "CHECK");
+        std::printf("focus quality gate eye preset dlaa control: charged as below DLAA, wait=%d -> %s\n",
+                    static_cast<int>(ctl), ctl == fn::BudgetWait::kSession ? "FAIL as it must" : "CHECK");
+        check(ok && ctl == fn::BudgetWait::kSession, "focus quality: the eyes' DLAA preset feature charged as DLAA");
+    }
     return test_result();
 }

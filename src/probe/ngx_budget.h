@@ -48,4 +48,10 @@ struct CreationBudget {
     }
 };
 
+// A feature that renders at its output size is DLAA to the budget (the eyes' own preset feature too: ACE's eyes run
+// at DLAA, so their preset change is never held by the session's limit).
+inline bool feature_is_dlaa(uint32_t w, uint32_t h, uint32_t outW, uint32_t outH) {
+    return w && h && w == outW && h == outH;
+}
+
 }  // namespace simqvfr::focus_ngx
