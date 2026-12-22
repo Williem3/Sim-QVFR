@@ -793,7 +793,10 @@ pass and switches them in. What each side does:
   DLAA only once both eyes' focus AA has run for a second (a session starts at DLAA), and back to DLAA once an eye has
   not run for over a second and 30 frames (no trigger, e.g. the game's own FSR, or your upscaler declining an eye):
   `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`, and once a second `focus upscale: last
-  second N focus view(s) upscaled, N image(s) published ...; held: ...`. Once your upscaler has done a focus view, FSR
+  second N focus view(s) upscaled, N image(s) published ...; held: ...`. Your upscaler keys its feature on all four
+  sizes (`width`, `height`, `outWidth`, `outHeight`): DLAA at one output and a lower mode at a larger one can draw the
+  same input size. Send the player's mode once their slider rests (the ACE mod waits 500 ms, the core's focus-texture
+  settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size). Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a

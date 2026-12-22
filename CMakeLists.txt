@@ -954,6 +954,12 @@ sim_qvfr_test(ace_live_focus_size_test tests/ace_live_focus_size_test.cpp)
 target_include_directories(ace_live_focus_size_test PRIVATE src)
 target_compile_definitions(ace_live_focus_size_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_live_focus_size_test PRIVATE /W4 /permissive- /utf-8)
+# ACE's focus quality: the focus views' DLSS mode debounced, our feature made again per settled change
+# (tests/ace_focus_quality_test.cpp).
+sim_qvfr_test(ace_focus_quality_test tests/ace_focus_quality_test.cpp)
+target_include_directories(ace_focus_quality_test PRIVATE src)
+target_compile_definitions(ace_focus_quality_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_focus_quality_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
 target_include_directories(ace_framegen_copy_test PRIVATE src)
 target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
