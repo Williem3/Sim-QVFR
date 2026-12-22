@@ -128,6 +128,16 @@ std::string log_last(const char* needle) {
     const size_t start = from == std::string::npos ? 0 : from + 1;
     return text.substr(start, (to == std::string::npos ? text.size() : to) - start);
 }
+// ... the last such line written on this thread (copies of the test run at once may share a log file).
+std::string log_last_here(const char* needle) {
+    std::ifstream f(simqvfr::log_file(), std::ios::binary);
+    char tag[32];
+    std::snprintf(tag, sizeof(tag), "[%lu]", static_cast<unsigned long>(GetCurrentThreadId()));
+    std::string last;
+    for (std::string line; std::getline(f, line);)
+        if (line.find(needle) != std::string::npos && line.find(tag) != std::string::npos) last = line;
+    return last;
+}
 // The log's lines holding `needle` from the `skip`th on, printed under a gate (what the service decided, and why).
 int log_print(const char* needle, int skip = 0) {
     std::ifstream f(simqvfr::log_file(), std::ios::binary);
@@ -7245,7 +7255,7 @@ POut main(float4 pos : SV_Position) {
             mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
             mv::frame_from(g, 3.0, 0);
             const bool keptBefore = mv::focus_texture_of(colour.Get()) != nullptr;
-            const int said0 = log_count("focus textures: off: a reader can't take them");
+            const int said0 = log_count_here("focus textures: off: a reader can't take them");
             ComPtr<ID3D12Resource> bad;
             const D3D12_HEAP_PROPERTIES bh{D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -7271,7 +7281,7 @@ POut main(float4 pos : SV_Position) {
             uint32_t rw = 0, rh2 = 0;
             mv::focus_textures_size(rw, rh2);
             const bool dropped = !mv::focus_texture_of(colour.Get()) && rw == 0;
-            const int said = log_count("focus textures: off: a reader can't take them") - said0;
+            const int said = log_count_here("focus textures: off: a reader can't take them") - said0;
             mv::Geometry now{};
             mv::geometry_latest(now);
             const bool cappedWhole = now.capped && !now.companion && now.focusW == capped.focusW;
@@ -7310,18 +7320,18 @@ POut main(float4 pos : SV_Position) {
                 kept = src && c == 0 && newW && newW != ow && kw == newW && mv::focus_texture_of(colour.Get());
                 mv::focus_textures_refuse_any_epoch(false);
             };
-            const int ign0 = log_count("focus textures: a refusal by a list of set");
+            const int ign0 = log_count_here("focus textures: a refusal by a list of set");
             uint32_t lw = 0, cw = 0;
             bool lateKept = false, ctlKept = true;
             late_refusal(3.0, 2.8, false, lw, lateKept);
-            const int ignored = log_count("focus textures: a refusal by a list of set") - ign0;
+            const int ignored = log_count_here("focus textures: a refusal by a list of set") - ign0;
             late_refusal(3.0, 2.7, true, cw, ctlKept);
             mv::frame_from(g, 2.6, 0);  // (the control's refusal let go)
             const bool lateOk = lateKept && ignored >= 1;
             std::printf(
                 "d3d12 multiview gate focus-textures late refusal: new set %u wide kept=%d ignored lines=%d -> %s\n",
                 lw, lateKept, ignored, lateOk ? "PASS" : "CHECK (see the numbers)");
-            std::printf("     log: %s\n", log_last("focus textures: a refusal by a list of set").c_str());
+            std::printf("     log: %s\n", log_last_here("focus textures: a refusal by a list of set").c_str());
             std::printf(
                 "d3d12 multiview gate focus-textures late refusal control: epoch check off, new set %u wide kept=%d -> "
                 "%s\n",
@@ -12848,12 +12858,12 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                         mv::frame_from(g, 1.0, 0);
                     };
                     // Control first: no tail (the old way). (D5: the final pass's pipeline changes here: one line.)
-                    const int path0 = log_count("the game's AA or post path changed");
+                    const int path0 = log_count_here("the game's AA or post path changed");
                     mv::display_tail_off(true);
                     tailFrame(true);
-                    const int path1 = log_count("the game's AA or post path changed");
+                    const int path1 = log_count_here("the game's AA or post path changed");
                     for (int i = 0; i < 2; ++i) tailFrame(true);
-                    const int path2 = log_count("the game's AA or post path changed");
+                    const int path2 = log_count_here("the game's AA or post path changed");
                     std::printf("d3d12 multiview gate F1 post path line: the final pipeline changed, lines %d -> %s\n",
                                 path1 - path0, path1 > path0 ? "PASS" : "CHECK");
                     std::printf(
@@ -14291,7 +14301,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         return w;
                     };
                     const uint64_t acePasses0 = mv::final_passes();
-                    const int finalLines0 = log_count("focus textures: the final pass's pipeline");
+                    const int finalLines0 = log_count_here("focus textures: the final pass's pipeline");
                     int wrongAt[2] = {-9, -9}, ctlWrong = -9;
                     UINT sizeAt[2] = {};
                     const double densities[2] = {3.0, 4.0};  // (96 and 128 a view: 1.5x and 2x the eye's 64)
@@ -14309,7 +14319,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             mv::focus_textures_final_atlas_vp(false);
                         }
                     }
-                    const int finalLines = log_count("focus textures: the final pass's pipeline") - finalLines0;
+                    const int finalLines = log_count_here("focus textures: the final pass's pipeline") - finalLines0;
                     const int ftErr = errors("focus textures: the final pass");
                     const bool ftOk = wrongAt[0] == 0 && wrongAt[1] == 0 && sizeAt[0] == 192 && sizeAt[1] == 256 &&
                                       mv::final_passes() > acePasses0 && finalLines >= 1 && ftErr == 0;
@@ -14319,8 +14329,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         sizeAt[0], wrongAt[0], sizeAt[1], wrongAt[1],
                         static_cast<unsigned long long>(mv::final_passes() - acePasses0), finalLines, ftErr,
                         ftOk ? "PASS" : "CHECK (see the numbers)");
-                    std::printf("     log: %s\n", log_last("focus textures: the final pass's pipeline").c_str());
-                    std::printf("     log: %s\n", log_last("focus textures: guard read pipeline").c_str());
+                    std::printf("     log: %s\n", log_last_here("focus textures: the final pass's pipeline").c_str());
+                    std::printf("     log: %s\n", log_last_here("focus textures: guard read pipeline").c_str());
                     {
                         size_t kn = 0, ka = 0;
                         uint64_t kb = 0;
@@ -14336,16 +14346,16 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                           "focus textures: the final pass drawn over the whole focus texture at 1.5x and 2x matches "
                           "the pass computed at that size (scene copy, a room's focus texture, the veil resampled)");
                     // A pixel shader reading SV_Position: refused, every focus view in slice 1 capped, one line.
-                    const int refusedLines0 = log_count("focus textures: refused by pipeline"),
-                              offLines0 = log_count("focus textures: off: a reader can't take them");
+                    const int refusedLines0 = log_count_here("focus textures: refused by pipeline"),
+                              offLines0 = log_count_here("focus textures: off: a reader can't take them");
                     for (int i = 0; i < 3; ++i) frame(3.0, posPso.Get(), false);
                     uint32_t pw = 0, ph = 0;
                     mv::focus_textures_size(pw, ph);
                     mv::Geometry pg{};
                     mv::geometry_latest(pg);
-                    const int refusedLines = log_count("focus textures: refused by pipeline") - refusedLines0,
-                              offLines = log_count("focus textures: off: a reader can't take them") - offLines0;
-                    const std::string refusedLast = log_last("focus textures: refused by pipeline");
+                    const int refusedLines = log_count_here("focus textures: refused by pipeline") - refusedLines0,
+                              offLines = log_count_here("focus textures: off: a reader can't take them") - offLines0;
+                    const std::string refusedLast = log_last_here("focus textures: refused by pipeline");
                     const bool posOk = pw == 0 && pg.capped && !pg.companion && refusedLines == 1 && offLines == 1 &&
                                        refusedLast.find("SV_Position") != std::string::npos &&
                                        errors("focus textures: SV_Position refused") == 0;
@@ -14562,7 +14572,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         };
                         int compWrongAt[2] = {-9, -9}, imgWrongAt[2] = {-9, -9};
                         UINT compWAt[2] = {};
-                        const int compLines0 = log_count("focus textures: the composite's pipeline");
+                        const int compLines0 = log_count_here("focus textures: the composite's pipeline");
                         for (int k = 0; k < 2; ++k) {
                             Want fw;
                             for (int i = 0; i < 5; ++i)
@@ -14570,7 +14580,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             bool black = false;
                             imgWrongAt[k] = !fw.rgb.empty() ? image_wrong(fw, black) : -3;
                         }
-                        const int compLines = log_count("focus textures: the composite's pipeline") - compLines0;
+                        const int compLines = log_count_here("focus textures: the composite's pipeline") - compLines0;
                         const int oitErr = errors("focus textures: the composite");
                         const bool oitOk = compWrongAt[0] == 0 && compWrongAt[1] == 0 && compWAt[0] == 192 &&
                                            compWAt[1] == 256 && imgWrongAt[0] == 0 && imgWrongAt[1] == 0 &&
@@ -14581,14 +14591,15 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             "wide wrong=%d image_wrong=%d, its line=%d, errors=%d -> %s\n",
                             compWAt[0], compWrongAt[0], imgWrongAt[0], compWAt[1], compWrongAt[1], imgWrongAt[1],
                             compLines, oitErr, oitOk ? "PASS" : "CHECK (see the numbers)");
-                        std::printf("     log: %s\n", log_last("focus textures: the composite's pipeline").c_str());
-                        std::printf("     log: %s\n", log_last("focus textures: guard read pipeline").c_str());
+                        std::printf("     log: %s\n",
+                                    log_last_here("focus textures: the composite's pipeline").c_str());
+                        std::printf("     log: %s\n", log_last_here("focus textures: guard read pipeline").c_str());
                         check(oitOk,
                               "focus textures: the composite loaded at the pixel drawn over the focus texture at 1.5x "
                               "and 2x matches the sum computed there; the scene copy taken after it");
                         // Controls: each refused (its line names it), the set let go until another size.
                         auto refusedBy = [&](ID3D12PipelineState* p, double density, bool isFinal, const char* needle) {
-                            const int n0 = log_count("focus textures: refused by pipeline");
+                            const int n0 = log_count_here("focus textures: refused by pipeline");
                             int cw = 0;
                             UINT cwW = 0;
                             for (int i = 0; i < 3; ++i) {
@@ -14602,12 +14613,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             }
                             uint32_t sw2 = 0, sh2 = 0;
                             mv::focus_textures_size(sw2, sh2);
-                            const std::string last = log_last("focus textures: refused by pipeline");
+                            const std::string last = log_last_here("focus textures: refused by pipeline");
                             char ptr[32];
                             std::snprintf(ptr, sizeof(ptr), "%p", static_cast<void*>(p));
                             std::printf("     control %s: refusal lines=%d set=%ux%u log: %s\n", needle,
-                                        log_count("focus textures: refused by pipeline") - n0, sw2, sh2, last.c_str());
-                            return log_count("focus textures: refused by pipeline") - n0 == 1 && sw2 == 0 &&
+                                        log_count_here("focus textures: refused by pipeline") - n0, sw2, sh2,
+                                        last.c_str());
+                            return log_count_here("focus textures: refused by pipeline") - n0 == 1 && sw2 == 0 &&
                                    last.find(ptr) != std::string::npos && last.find(needle) != std::string::npos;
                         };
                         const bool plusOneRefused = refusedBy(plusOnePso.Get(), 3.5, false, "SV_Position");
@@ -14725,10 +14737,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                 unprocessed += other ? 1 : 0;
                             }
                         };
-                        const int holdLines0 = log_count("focus textures: focus image held: no hand-back");
+                        const int holdLines0 = log_count_here("focus textures: focus image held: no hand-back");
                         int shownA = 0, unprocA = 0, skipA = 0, shownB = 0, unprocB = 0, skipB = 0;
                         sweepUp(shownA, unprocA, skipA);
-                        const int holdLines = log_count("focus textures: focus image held: no hand-back") - holdLines0;
+                        const int holdLines =
+                            log_count_here("focus textures: focus image held: no hand-back") - holdLines0;
                         mv::focus_textures_hand_hold_off(true);
                         sweepUp(shownB, unprocB, skipB);
                         mv::focus_textures_hand_hold_off(false);
@@ -14742,7 +14755,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             sizeof(sizes) / sizeof(sizes[0]), skipA, shownA, unprocA, holdLines, upErr,
                             upOk ? "PASS" : "CHECK (see the numbers)");
                         std::printf("     log: %s\n",
-                                    log_last("focus textures: focus image held: no hand-back").c_str());
+                                    log_last_here("focus textures: focus image held: no hand-back").c_str());
                         std::printf(
                             "d3d12 multiview gate focus-textures first hand-back control: the hold off, shown=%d "
                             "unprocessed=%d -> %s\n",
