@@ -1314,6 +1314,11 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             log_line("views4 d3d11: focus_layer: the helmet is on: composed as without focus_layer while it is");
             v4d3d11.helmetComposedLogged = true;
         }
+        if (sceneAtlas && pad && !v4d3d11.padComposedLogged) {
+            log_line("views4 d3d11: focus_layer: the FOV crop is padded to the runtime's fixed FOV: composed as without "
+                     "focus_layer while it is");
+            v4d3d11.padComposedLogged = true;
+        }
     }
     if (!useLayered && !v4d3d11_resources(session, it->second.format))
         return false;

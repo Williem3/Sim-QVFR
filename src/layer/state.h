@@ -788,6 +788,7 @@ struct V4D3D11 {
     double regionShareSum = 0, regionShareMin = 1;
     bool regionLogged = false;  // the first region frame's geometry logged
     bool helmetComposedLogged = false;
+    bool padComposedLogged = false;  // focus_layer composed for pad_stereo_crop: said once
     uint64_t composed = 0, fallbacks = 0;
     const char* lastFallback = nullptr;
     // copy_at_release: copies taken, reads that had no fresh copy (the image read after its release, as before),

@@ -1933,7 +1933,10 @@ typedef struct SqvfrMod {
 
     /* (query) With qvfr_live_resolution 1: the periphery's size (its resolution and the eye scale) applies only when the
      * game next starts (a game that makes its eye targets once, at its start), while the focus sizes stay live: the
-     * headset menu says so on its resolution rows. Default 0: the periphery as live as qvfr_live_resolution says. */
+     * headset menu says so on its resolution rows. Default 0: the periphery as live as qvfr_live_resolution says.
+     * With qvfr_live_resolution 0 and the fovCrop feature, in a D3D11 game the core composes (since 2026-12-22; ignored
+     * before): 1 says the game takes its projection once per start. The core then holds the FOV crop it launched with: a
+     * tighter crop shows at once as a mask, a looser one waits for the game's next start. */
     int32_t (*qvfr_periphery_next_start)(void* self);
 } SqvfrMod;
 
