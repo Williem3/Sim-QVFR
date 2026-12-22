@@ -4,11 +4,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "../../engine/d3d12_multiview_logic.h"
+#include "live_focus_size.h"
 
 namespace ace {
 
@@ -65,36 +67,124 @@ inline float refused_share(unsigned w, unsigned h, unsigned ow, unsigned oh, flo
     return dw == w && dh == h ? sent : 0.0f;
 }
 
-// Our replaced DLSS features, kept until ACE's lists that may still evaluate them have run (kFeatureRetire of ACE's
-// evaluations); the newest one replaced per eye kept longer (kFeatureSpare, ~20 s at 90 Hz, both eyes), so a mode that
-// drops to DLAA and comes back (the core's gate: focus AA lost a while) takes it again instead of making one: every
-// NGX creation avoided (our own once took the PC down in NVIDIA's driver).
-constexpr uint64_t kFeatureRetire = 64, kFeatureSpare = 3600;
+// What a feature of ours bakes in at its creation (focus_ngx::make): both sizes, the focus preset override (0: the
+// game's own presets, `gamePresets` a hash of them) and ACE's create flags (-1: not seen, our defaults). A feature
+// serves a call only when all of it matches: a live preset change, or ACE's flags changing, makes one again.
+struct FeatureKey {
+    unsigned w = 0, h = 0, ow = 0, oh = 0;
+    int preset = 0, flags = -1;
+    uint32_t gamePresets = 0;
+    bool operator==(const FeatureKey&) const = default;
+};
+// What a creation would bake in now besides the sizes, held kFocusModeSettleMs after a change (as the mode is) so a
+// preset stepped through makes one feature, not one a step.
+struct BakeDebounce {
+    FeatureKey asked, rested;  // (sizes unused)
+    uint64_t since = 0;
+    bool seen = false;
+};
+// Each call: the preset, flags and presets' hash now; true while `rested` (what keys ask for) differs from what a
+// creation would bake in now (a change not rested yet: keys keep what they had).
+inline bool bake_step(BakeDebounce& d, int preset, int flags, uint32_t gamePresets, uint64_t nowMs,
+                      uint64_t settleMs = kFocusModeSettleMs) {
+    const FeatureKey now{0, 0, 0, 0, preset, flags, gamePresets};
+    if (!d.seen) d.seen = true, d.asked = d.rested = now, d.since = nowMs;
+    if (!(now == d.asked)) d.asked = now, d.since = nowMs;
+    if (!(d.rested == d.asked) && nowMs >= d.since + settleMs) d.rested = d.asked;
+    return !(d.rested == d.asked);
+}
+// The key a call asks for: its sizes, with what is baked in rested; while a change rests, what `have` was baked with
+// (no feature made again for it yet).
+inline FeatureKey wanted_key(unsigned w, unsigned h, unsigned ow, unsigned oh, const BakeDebounce& d, bool settling,
+                             const FeatureKey& have) {
+    const FeatureKey& bake = settling && have.ow ? have : d.rested;
+    return {w, h, ow, oh, bake.preset, bake.flags, bake.gamePresets};
+}
+
+// Our replaced DLSS features, kept to be taken again: one spare per key and eye (a mode the player goes back to, or the
+// core's gate dropping to DLAA and back, takes its feature again: no NGX creation), at most kSparesPerEye an eye (the
+// four modes), the least recently used released first, also when video memory runs short. A spare made on our list
+// whose creation hadn't completed keeps the fence value that completes it (readyAt): taken, it waits for it. Released
+// only kFeatureRetire of ACE's evaluations after they last served (a list may still evaluate them). Worst alive: in use
+// and pending 2 an eye, 4 spares an eye, and those in their retire window (each pushed out by a creation or a take,
+// the budget's 8 a minute): 12 kept + a few retiring.
+constexpr uint64_t kFeatureRetire = 64;
+constexpr size_t kSparesPerEye = 4;
 template <typename F>
 struct FeatureShelf {
     struct Old {
         F f{};
-        uint64_t due = 0;
+        uint64_t due = UINT64_MAX;  // released at this evaluation count (UINT64_MAX: a spare, kept)
         int eye = 0;
-        FeatureSize size;
+        FeatureKey key;
+        uint64_t readyAt = 0;  // the fence value its creation completes at (0: completed)
+        uint64_t used = 0;     // when it last served (the shelf's clock): the least recently used goes first
     };
     std::vector<Old> old;
-    void retire(F f, int eye, const FeatureSize& size, uint64_t now) {
+    uint64_t clock = 0;
+    bool spare(const Old& o) const { return o.due == UINT64_MAX; }
+    void retire(F f, int eye, const FeatureKey& key, uint64_t now, uint64_t readyAt = 0) {
         if (!f) return;
-        for (Old& o : old)  // (the eye's earlier spare: only its lists' window now)
-            if (o.eye == eye) o.due = std::min(o.due, now + kFeatureRetire);
-        old.push_back({f, now + kFeatureSpare, eye, size});
+        for (Old& o : old)  // (one spare per key and eye: the older one only its lists' window now)
+            if (spare(o) && o.eye == eye && o.key == key) o.due = now + kFeatureRetire;
+        old.push_back({f, UINT64_MAX, eye, key, readyAt, ++clock});
+        trim(eye, now, kSparesPerEye);
     }
-    // A kept feature made for these sizes, taken off the shelf (any eye: the caller resets its history); null: none.
+    // The spares of `eye` beyond `keep`, the least recently used first, set to go kFeatureRetire on; how many.
+    size_t trim(int eye, uint64_t now, size_t keep) {
+        size_t n = 0;
+        for (;;) {
+            size_t count = 0, lru = old.size();
+            for (size_t i = 0; i < old.size(); ++i)
+                if (spare(old[i]) && old[i].eye == eye) {
+                    ++count;
+                    if (lru == old.size() || old[i].used < old[lru].used) lru = i;
+                }
+            if (count <= keep || lru == old.size()) return n;
+            old[lru].due = now + kFeatureRetire, ++n;
+        }
+    }
+    // Video memory short: the least recently used spare of either eye set to go, DLAA's last (DLAA stays a take
+    // away); false when none is left.
+    bool shed_one(uint64_t now) {
+        size_t lru = old.size();
+        const auto dlaa = [](const Old& o) { return o.key.w == o.key.ow && o.key.h == o.key.oh; };
+        for (size_t i = 0; i < old.size(); ++i)
+            if (spare(old[i]) && (lru == old.size() || dlaa(old[lru]) > dlaa(old[i]) ||
+                                  (dlaa(old[lru]) == dlaa(old[i]) && old[i].used < old[lru].used)))
+                lru = i;
+        if (lru == old.size()) return false;
+        old[lru].due = now + kFeatureRetire;
+        return true;
+    }
+    // A kept feature made for this key (any eye: the caller resets its history), off the shelf; null: none. readyAt:
+    // the fence value its creation completes at (0: completed).
     template <typename Alive>
-    F take(const FeatureSize& s, Alive alive) {
-        for (size_t i = old.size(); i-- > 0;)
-            if (feature_sized(old[i].size, s.w, s.h, s.ow, s.oh) && alive(old[i].f)) {
-                F f = old[i].f;
-                old.erase(old.begin() + static_cast<std::ptrdiff_t>(i));
-                return f;
-            }
-        return F{};
+    F take(const FeatureKey& k, Alive alive, uint64_t& readyAt) {
+        readyAt = 0;
+        size_t best = old.size();
+        for (size_t i = 0; i < old.size(); ++i)  // (a spare first, the newest)
+            if (old[i].key == k && alive(old[i].f) &&
+                (best == old.size() || spare(old[i]) > spare(old[best]) ||
+                 (spare(old[i]) == spare(old[best]) && old[i].used > old[best].used)))
+                best = i;
+        if (best == old.size()) return F{};
+        F f = old[best].f;
+        readyAt = old[best].readyAt;
+        old.erase(old.begin() + static_cast<std::ptrdiff_t>(best));
+        return f;
+    }
+    // How many kept features this key has (any eye).
+    template <typename Alive>
+    size_t count(const FeatureKey& k, Alive alive) const {
+        size_t n = 0;
+        for (const Old& o : old) n += o.key == k && alive(o.f) ? 1 : 0;
+        return n;
+    }
+    size_t spares() const {
+        size_t n = 0;
+        for (const Old& o : old) n += spare(o) ? 1 : 0;
+        return n;
     }
     // Those past their due (or dead) handed to `release`; how many.
     template <typename Alive, typename Release>
@@ -111,5 +201,36 @@ struct FeatureShelf {
         return n;
     }
 };
+
+// A live focus size the player asked changes the focus views' output (box x density, either way): it needs new
+// features for both eyes. (Taken as 2: the core's output size, rounded and capped, isn't known before it draws.)
+inline bool size_moves_output(const LiveFocusSize& sent, const LiveFocusSize& asked) {
+    const auto apart = [](double a, double b) { return std::fabs(a - b) > 1e-9 * std::max(1.0, std::fabs(a)); };
+    return apart(sent.box * sent.scale, asked.box * asked.scale) ||
+           apart(box_y_of(sent) * scale_y_of(sent), box_y_of(asked) * scale_y_of(asked));
+}
+constexpr unsigned kSizeCost = 2;
+
+// A mode the player asked, before it is sent: how many features it needs that neither eye has in use or pending
+// (`have`, each eye's) nor the shelf holds (`kept(key)`: how many of that key); `want` each eye's key at that share.
+// An output size not known yet (have.ow 0) counts nothing. The mode waits while the one budget hasn't room for them.
+template <typename Kept>
+inline unsigned mode_cost(float share, const FeatureKey (&have)[2], Kept kept, FeatureKey (&want)[2]) {
+    unsigned need = 0, fromShelf = 0;
+    for (int e = 0; e < 2; ++e) {
+        want[e] = have[e];
+        if (!have[e].ow || !have[e].oh) continue;
+        uint32_t w = 0, h = 0;
+        simqvfr::mv12::focus_drawn_size(have[e].ow, have[e].oh, share, w, h);
+        want[e].w = w, want[e].h = h;
+        if (want[e] == have[e]) continue;
+        const unsigned taken = e == 1 && want[1] == want[0] ? fromShelf : 0;  // (eye 0 took one of that key)
+        if (kept(want[e]) > taken)
+            ++fromShelf;
+        else
+            ++need;
+    }
+    return need;
+}
 
 }  // namespace ace

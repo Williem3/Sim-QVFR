@@ -11,6 +11,8 @@
 #include <functional>
 #include <string>
 
+#include "ngx_budget.h"
+
 namespace simqvfr::focus_ngx {
 
 // One of the game's DLSS evaluations, as its parameter bag held it.
@@ -94,9 +96,26 @@ struct Feature;
 // Our SuperSampling feature at the focus size (render = output: DLAA), with the game's flags, quality and presets.
 // Recorded into `list`; nullptr (result logged) when NGX refuses.
 // outWidth / outHeight (0: as the render size): the output size of a feature that upscales, its mode by the ratio.
-Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags = 0, unsigned outWidth = 0,
-              unsigned outHeight = 0);
+// overBudget: set when creation_budget held it back (nullptr returned, NGX not asked: wait, it isn't a refusal).
+Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags = 0,
+              unsigned outWidth = 0, unsigned outHeight = 0, bool* overBudget = nullptr);
 void release(Feature* f);
+// Every NGX feature creation of ours in this process asks here first, whoever makes it (one owner, one budget:
+// BudgetRules, ngx_budget.h). charge: `n` counted when there is room (true); false: nothing counted, the caller waits
+// (`wait`: which limit), what it runs stays. charge false: the room looked at only. One line when a wait starts.
+// dlaa: DLAA features (render = output), never held by the session's limit (DLAA always reachable).
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait = nullptr, bool dlaa = false);
+struct BudgetState {
+    uint32_t made = 0, thisMinute = 0;
+    BudgetRules rules;
+};
+BudgetState budget_state();
+void budget_reset_for_tests(const BudgetRules& rules);  // (the tests) emptied, with these rules
+// The device's adapter's video memory: this process's usage and the OS's budget for it (false: not known).
+bool video_memory(ID3D12Device* device, uint64_t& usage, uint64_t& budget);
+// About what a feature of ours took at its creation (the adapter's usage before and after it; 0: not known; NGX may
+// take more at its first evaluation).
+uint64_t feature_bytes(const Feature* f);
 // The live periphery: the game's own DLSS evaluations run on the region of its eye targets in use (lw | lh << 16 |
 // ew << 32 | eh << 48: each eye drawn lw x lh of its ew x eh, eye 1 right beside eye 0; 0: off), by a feature of ours
 // of that size in place of the game's.

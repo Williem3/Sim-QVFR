@@ -1135,7 +1135,11 @@ std::wstring target(const MenuLaunch& l, double outer, double focusWidth, double
 bool focus_mode_held(const SettingsMenu& menu) {
     const FocusModeOff off = menu.focusMode.off;
     return menu.launch.apiMultiView && menu.launch.apiDlss && menu.values.dlss.focusScale < 100 &&
-           off != FocusModeOff::None && off != FocusModeOff::Unknown;
+           off != FocusModeOff::None && off != FocusModeOff::Unknown && off != FocusModeOff::Waiting;
+}
+// ACE's Four views: the mode asked (any, DLAA too) waits for the mod's budget on its DLSS creations.
+bool focus_mode_waits(const SettingsMenu& menu) {
+    return menu.launch.apiMultiView && menu.launch.apiDlss && menu.focusMode.off == FocusModeOff::Waiting;
 }
 
 // ACE's Four views: what the Focus views mode does now; below DLAA when it can't run, why in plain words and what the
@@ -1144,6 +1148,29 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
     const MenuFocusMode& f = menu.focusMode;
     const auto size = [](int w, int h) { return std::to_wstring(w) + L"x" + std::to_wstring(h); };
     const bool sized = f.outW > 0 && f.outH > 0;
+    if (f.off == FocusModeOff::Waiting) {  // (any mode asked, DLAA too: the one before still runs)
+        const bool session = (f.waitWhy & 3) == 2, focusSize = (f.waitWhy & 4) != 0;
+        const wchar_t* why =
+            focusSize ? (session ? I18N(L"Waiting: DLSS for the focus views was made many times this session (to "
+                                        L"spare NVIDIA's driver); your focus size follows at the next launch, or at "
+                                        L"DLAA")
+                                 : I18N(L"Waiting: DLSS for the focus views was made often this minute (to spare "
+                                        L"NVIDIA's driver); your focus size follows within a minute"))
+            : session ? I18N(
+                            L"Waiting: DLSS for the focus views was made many times this session (to spare "
+                            L"NVIDIA's driver); your mode follows at the next launch")
+                      : I18N(
+                            L"Waiting: DLSS for the focus views was made often this minute (to spare NVIDIA's "
+                            L"driver); your mode follows within a minute");
+        notes.push_back(lang::tr(why));
+        if (sized && f.drawnW > 0 && f.drawnH > 0)
+            notes.push_back(lang::trf(focusSize ? I18N(L"The focus size before still runs: each focus view drawn at "
+                                                       L"{drawn}, output {size}")
+                                                : I18N(L"The mode before still runs: each focus view drawn at {drawn}, "
+                                                       L"output {size}"),
+                                      {{L"drawn", size(f.drawnW, f.drawnH)}, {L"size", size(f.outW, f.outH)}}));
+        return;
+    }
     if (menu.values.dlss.focusScale >= 100) {
         if (sized)
             notes.push_back(
@@ -1365,7 +1392,7 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss && menu.launch.apiMultiView) {
         focus_mode_notes(menu, notes);  // what the Focus views mode does now, and why not when it can't
         notes.push_back(
-            lang::tr(L"A preset applies when DLSS is next made: a mode or focus size change, or the next launch"));
+            lang::tr(L"A preset applies a moment after you pick it: DLSS for the focus views is made again"));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
@@ -1577,6 +1604,9 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             if (focus_mode_held(menu)) {  // ACE's Four views: a lower mode that can't run now (the note says why)
                 line.capped = true;
                 line.value += L"  " + std::wstring(w.t(I18N(L"(DLAA now)")));
+            } else if (focus_mode_waits(menu)) {  // (the mod's budget: the mode before still runs)
+                line.capped = true;
+                line.value += L"  " + std::wstring(w.t(I18N(L"(waits)")));
             }
         } else if (items[i] == MenuItem::DlssFocusPreset)
             line.value = v.dlss.focusPreset ? w.t(dlss_choice_name(kDlssFocusPresets, v.dlss.focusPreset))

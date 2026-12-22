@@ -780,7 +780,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 mode = has(m, MenuItem::DlssFocusMode);
                 presets = has(m, MenuItem::DlssFocusPreset) && has(m, MenuItem::DlssEyePreset);
                 pick(m, MenuItem::DlssFocusPreset);
-                dlaaNote = noted(m, L"a mode or focus size change, or the next launch");
+                dlaaNote = noted(m, L"A preset applies a moment after you pick it");
                 stutterNote = noted(m, L"restarts DLSS for a moment");
             };
             bool fMode, fPresets, fDlaa, fStutter, rMode, rPresets, rDlaa, rStutter, aMode, aPresets, aDlaa, aStutter;
@@ -849,12 +849,23 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                  L"Drawn at DLAA for now"},
                 {FocusModeOff::TooSmall, 50, L"Performance (50%)  (DLAA now)", true, L"too small to draw smaller",
                  L"Drawn at DLAA for now"},
+                // (the mod's budget on its DLSS creations: the mode before still runs, DLAA asked too)
+                {FocusModeOff::Waiting, 50, L"Performance (50%)  (waits)", true, L"your mode follows within a minute",
+                 L"The mode before still runs: each focus view drawn at 1640x1640, output 1640x1640"},
+                {FocusModeOff::Waiting, 100, L"DLAA  (waits)", true, L"your mode follows at the next launch",
+                 L"The mode before still runs"},
+                {FocusModeOff::Waiting, 58, L"Balanced (58%)  (waits)", true,
+                 L"your focus size follows within a minute", L"The focus size before still runs"},
             };
             int rowsWrong = 0;
             for (const Want& want : wants) {
                 SettingsMenu m = four;
                 m.values.dlss.focusScale = want.scale;
                 m.focusMode.off = want.off;
+                m.focusMode.waitWhy = want.off == FocusModeOff::Waiting ? (want.scale == 100  ? 2
+                                                                           : want.scale == 58 ? 5
+                                                                                              : 1)
+                                                                        : 0;
                 if (want.off != FocusModeOff::Unknown) {
                     const bool below = want.off == FocusModeOff::None && want.scale < 100;
                     m.focusMode.outW = m.focusMode.outH = 1640;
@@ -865,7 +876,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 const MenuLine row = line_of(m, MenuItem::DlssFocusMode);
                 const bool ok = row.value == want.value && row.capped == want.capped &&
                                 (!want.why || noted(m, want.why)) && (!want.size || noted(m, want.size)) &&
-                                noted(m, L"a mode or focus size change, or the next launch") &&
+                                noted(m, L"A preset applies a moment after you pick it") &&
                                 (want.why || !noted(m, L"Drawn at DLAA for now"));
                 rowsWrong += ok ? 0 : 1;
                 std::printf("     focus views row: off %d at %d%%: '%ls' capped %d notes:", static_cast<int>(want.off),

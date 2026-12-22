@@ -367,6 +367,8 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     if (!focus.ngx[0] || !focus.ngx[1] || focus.ngxW != fw || focus.ngxH != fh || focus.ngxOutW != ow2 / 2 || focus.ngxOutH != oh ||
         focus.ngxPreset != focus_ngx::focus_preset() ||  // or the preset changed (the headset menu)
         !focus_ngx::alive(focus.ngx[0]) || !focus_ngx::alive(focus.ngx[1])) {  // or the game shut NGX down since
+        if (!focus_ngx::creation_budget(focus.settings.dlss == 3 ? 4 : 2, "the replay's focus features", false))
+            return miss("our NGX features wait for the one budget (focus dlss: budget: line)");  // (what ran stays)
         focus.ngxPreset = focus_ngx::focus_preset();
         for (int e = 0; e < 2; ++e) {  // the ones before (another size or preset) are released once the GPU is done
             retire_feature(focus.ngx[e]);

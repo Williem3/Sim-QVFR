@@ -152,6 +152,8 @@ struct FocusDlssState {
     int eyePreset = 0, focusPreset = 0;  // as used (the game's own preset when not overridden)
     bool focusRunning = false;
     float focusRefusedScale = 0;  // a focus mode the mod could not make (0: none): DLAA until another is asked
+    float focusWaitScale = 0;     // a focus mode asked that waits for the mod's budget on its DLSS creations (0: none)
+    int focusWaitWhy = 0;         // ... held by: 1 this minute's limit, 2 this session's; +4: the focus size waits
 };
 
 class FocusImages {

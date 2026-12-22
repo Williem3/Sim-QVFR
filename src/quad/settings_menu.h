@@ -296,7 +296,7 @@ struct MenuLaunch {
     double outputCap = 0;
     bool apiDlss = false;  // the API path with DLSS: the two presets on the settings page ([dlss] eye_preset, focus_preset)
     // The API path on the core's multi-view service (ACE's Four views): its Focus views mode live (MenuFocusMode says
-    // what runs), a preset applies when their DLSS is next made, its periphery at the launch size until the next launch.
+    // what runs), a preset applies a moment after it is picked, its periphery at the launch size until the next launch.
     bool apiMultiView = false;
     // The game's adapter makes QVFR at the D3D11 level (GameAdapter::adapter_qvfr: RF2) and the menu steers it: periphery,
     // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
@@ -329,10 +329,12 @@ enum class FocusModeOff : uint8_t {
     Backoff,          // the focus views' DLSS stopped and came back: a wait before the lower mode again
     Capped,           // the lower mode left too often this minute or session: DLAA (protects NVIDIA's driver)
     TooSmall,         // the focus views too small to draw smaller
+    Waiting,          // the mode asked waits for the mod's budget on its DLSS creations: the mode before still runs
 };
 struct MenuFocusMode {
     FocusModeOff off = FocusModeOff::Unknown;
     int drawnW = 0, drawnH = 0, outW = 0, outH = 0;  // a focus view as drawn and as output (0: not known)
+    int waitWhy = 0;  // Waiting: 1 this minute's limit, 2 this session's (until the next launch); +4 the focus size
 };
 
 // Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
