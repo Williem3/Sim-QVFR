@@ -42,7 +42,7 @@ HRESULT focus_make(VramWhat what, const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_S
     const HRESULT hr =
         fail ? E_OUTOFMEMORY
              : device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&made));
-    if (FAILED(hr)) vram_unmade(what, bytes);
+    vram_alive(SUCCEEDED(hr) ? made.Get() : nullptr, what, bytes);  // (counted while it lives)
     return hr;
 }
 

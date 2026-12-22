@@ -612,6 +612,13 @@ void collect12(unsigned long long frame) {
     }
 }
 
+unsigned due12(unsigned long long frame) {
+    std::lock_guard<std::mutex> lock(d12.lock);
+    unsigned n = 0;
+    for (const View12* v : d12.retired) n += v->retireAt <= frame ? 1u : 0u;
+    return n;
+}
+
 }  // namespace simqvfr::fsr
 
 #else  // no FSR SDK headers in this build
@@ -662,6 +669,9 @@ bool evaluate12(ID3D12GraphicsCommandList*, View12*, const Resources12&, const E
 }
 void release12(View12*, unsigned long long) {}
 void collect12(unsigned long long) {}
+unsigned due12(unsigned long long) {
+    return 0;
+}
 
 }  // namespace simqvfr::fsr
 

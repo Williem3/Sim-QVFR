@@ -29,6 +29,7 @@ struct FocusAa {
         bool modWorked = false;  // the mod's upscaler did one: no FSR after it this session (no switching pops)
         uint64_t lastFrame = 0;  // frames when it last ran (a gap: the history reset)
         uint32_t ow = 0, oh = 0;  // focus quality: the output's size as made (w x h at DLAA)
+        int64_t fsrBytes = 0;     // its FSR context's size as measured when made (approximate)
     } eyes[2];
     uint64_t slot = 0;  // the ring's next pair
     // The last second's tally (one line a second while it runs).
@@ -37,6 +38,10 @@ struct FocusAa {
 };
 extern FocusAa aa;
 extern FocusUpscaleFn upscaler;
+// FSR's contexts of focus_aa alive (given up ones out), and their bytes as measured when made (approximate).
+extern std::atomic<int64_t> aaFsrLive, aaFsrBytes;
+// The FSR context of `me` given up (destroyed kRetireFrames12 later) and said why. Under aa.lock.
+void aa_fsr_let_go(FocusAa::Eye& me, int eye, const char* why);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

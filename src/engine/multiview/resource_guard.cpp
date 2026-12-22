@@ -3,6 +3,8 @@
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 
+#include <new>
+
 namespace simqvfr::mv12 {
 namespace impl {
 
@@ -340,6 +342,50 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past) {
             static_cast<unsigned long long>(vram_guard_bytes(m.Budget, pct) >> 20),
             vramOver.load() ? " (shedding: over the OS's budget a while)" : "", kVramThen[what]);
     return false;
+}
+
+namespace {
+// {7b0f3c52-6e4a-4d3e-9a71-2f5c8d1e0b94}: the object vram_alive puts in a texture's private data
+constexpr GUID kVramAliveGuid = {0x7b0f3c52, 0x6e4a, 0x4d3e, {0x9a, 0x71, 0x2f, 0x5c, 0x8d, 0x1e, 0x0b, 0x94}};
+class VramAlive final : public IUnknown {
+  public:
+    VramAlive(uint32_t what, uint64_t bytes) : what_(what), bytes_(bytes) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (riid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = refs_.fetch_sub(1) - 1;
+        if (!n) {
+            if (bytes_) vram_unmade(what_, bytes_);  // (the texture is gone: out of the count)
+            delete this;
+        }
+        return n;
+    }
+    void keep() { bytes_ = 0; }  // (not held by the texture: its bytes stay counted, as before)
+
+  private:
+    std::atomic<ULONG> refs_{1};
+    uint32_t what_;
+    uint64_t bytes_;
+};
+}  // namespace
+
+void vram_alive(ID3D12Resource* r, VramWhat what, uint64_t bytes) {
+    if (!bytes || !opts.vramGuardPercent) return;  // (the guard off: nothing was booked)
+    if (!r) return vram_unmade(what, bytes);
+    auto* alive = new (std::nothrow) VramAlive(what, bytes);
+    if (!alive) return;
+    if (FAILED(r->SetPrivateDataInterface(kVramAliveGuid, alive))) alive->keep();
+    alive->Release();  // (the texture holds it now)
+}
+uint64_t vram_counted(VramWhat what) {
+    return vramMade[what].load();
 }
 
 }  // namespace impl

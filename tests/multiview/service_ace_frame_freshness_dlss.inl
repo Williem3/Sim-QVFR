@@ -108,6 +108,69 @@
                         arm = false;  // (control: no AA queued: the deferred list's redraw alone, the scene's image)
                         for (int i = 0; i < 2; ++i) frame(densities[1], acePso.Get(), true);
                         const int ctlNotAa = notAa();
+                        // ---- FSR, the mod's upscaler's fallback, as ACE starts: its DLSS still being made (each eye's
+                        // first call declined: FSR that frame, its context made), then it works: the context let go
+                        // and never made again while it works; no history reset told after that; the upscaler removed:
+                        // FSR made again. Its contexts only where FSR started (AMD's DLLs: SIM_QVFR_FFX_DLL_DIR).
+                        {
+                            struct Late {
+                                ID3D12Resource* pattern = nullptr;
+                                bool first[2] = {true, true}, worked[2] = {};
+                                int calls = 0, declined = 0, resetsAfter = 0;
+                            } late{patTex.Get()};
+                            const auto lateUp = [](void* context, const mv::FocusUpscale& u) -> bool {
+                                auto* f = static_cast<Late*>(context);
+                                if (!u.list || !u.output || u.width > 256 || u.height > 256) return false;
+                                if (f->first[u.eye & 1]) return f->first[u.eye & 1] = false, ++f->declined, false;
+                                // (after its first frame: the one the context is let go in)
+                                f->resetsAfter += f->worked[u.eye & 1] && u.reset ? 1 : 0;
+                                f->worked[u.eye & 1] = true;
+                                D3D12_RESOURCE_BARRIER b{};
+                                b.Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                D3D12_RESOURCE_STATE_COPY_DEST};
+                                u.list->ResourceBarrier(1, &b);
+                                D3D12_TEXTURE_COPY_LOCATION to{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                    from{f->pattern, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                                const D3D12_BOX box{0, 0, 0, u.width, u.height, 1};
+                                u.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                                u.list->ResourceBarrier(1, &b);
+                                ++f->calls;
+                                return true;
+                            };
+                            mv::focus_aa_forget_for_tests();
+                            mv::set_focus_upscaler(lateUp, &late);
+                            arm = true;
+                            bool fsrOn = false;
+                            frame(densities[1], acePso.Get(), true);  // (declined: FSR, where it started)
+                            const int liveFirst =
+                                mv::focus_aa_fsr_for_tests(0, fsrOn) + mv::focus_aa_fsr_for_tests(1, fsrOn);
+                            int liveWorking = 0;
+                            for (int i = 0; i < 6; ++i) {
+                                frame(densities[1], acePso.Get(), true);
+                                liveWorking += mv::focus_aa_fsr_for_tests(0, fsrOn) + mv::focus_aa_fsr_for_tests(1, fsrOn);
+                            }
+                            const int lateWrong = notAa();
+                            mv::set_focus_upscaler(nullptr, nullptr);  // (FSR wanted again: made again)
+                            frame(densities[1], acePso.Get(), true);
+                            const int liveRemoved =
+                                mv::focus_aa_fsr_for_tests(0, fsrOn) + mv::focus_aa_fsr_for_tests(1, fsrOn);
+                            arm = false;
+                            mv::set_focus_upscaler(stubUpscale, &stub);
+                            const bool letGo = late.declined == 2 && late.calls >= 6 && liveWorking == 0 &&
+                                               late.resetsAfter == 0 && lateWrong == 0 &&
+                                               (fsrOn ? liveFirst == 2 && liveRemoved == 2 : liveFirst + liveRemoved == 0);
+                            std::printf(
+                                "d3d12 multiview gate focus aa fsr let go (service): FSR %s; declined=%d first_frame_"
+                                "contexts=%d upscaler_calls=%d contexts_while_it_works=%d resets_told_after=%d "
+                                "not_aa=%d contexts_once_removed=%d -> %s\n",
+                                fsrOn ? "started" : "not started here (no AMD DLLs: the contexts' part not run)",
+                                late.declined, liveFirst, late.calls, liveWorking, late.resetsAfter, lateWrong,
+                                liveRemoved, letGo ? "PASS" : "CHECK (see the numbers)");
+                            check(letGo,
+                                  "focus aa fsr: the context let go once the mod's upscaler works, no history reset "
+                                  "after, made again when the upscaler is removed");
+                        }
                         between = nullptr;
                         mv::set_focus_upscaler(nullptr, nullptr);
                         mv::set_focus_aa_for_tests(false, 0);

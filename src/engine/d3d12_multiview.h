@@ -535,6 +535,14 @@ uint32_t focus_image_failures();
 // its copy (how many made), the counts put back.
 void focus_image_release();
 void vram_kinds(int& optionalRefused, int& focusImageMade);
+// (the tests) the bytes the memory guard counts for kind `what` (resource_guard.h's VramWhat) now; `bytes` of that kind
+// booked for `r` as vram_room_for books them, then counted while `r` lives (tracked: vram_alive) or as made (not).
+uint64_t vram_counted_for_tests(uint32_t what);
+void vram_book_for_tests(ID3D12Resource* r, uint32_t what, uint64_t bytes, bool tracked);
+// (the tests) focus aa's FSR context for `eye`: 1 alive, 0 none (`fsrOn`: FSR started); forget: each eye as a new
+// device's (its context let go, the mod's upscaler not worked there yet; its textures and history kept).
+int focus_aa_fsr_for_tests(int eye, bool& fsrOn);
+void focus_aa_forget_for_tests();
 // (the tests) focus textures: on or off live (Options::focusTextures), the time a new size must hold before they are
 // made (0: at once), the next `n` creations failing as a full heap answers; the focus texture of `room` in the set in
 // use (no reference; null: none), and the set's size per view (0: none in use).

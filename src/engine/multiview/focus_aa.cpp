@@ -39,7 +39,7 @@ void aa_reset_for(ID3D12Device* d) {
     std::lock_guard<std::mutex> lock(aa.lock);
     if (aa.device == d) return;
     for (FocusAa::Eye& e : aa.eyes) {
-        if (e.view) fsr::release12(e.view, frames.load());
+        aa_fsr_let_go(e, static_cast<int>(&e - aa.eyes), "a new device");
         ComPtr<ID3D12Resource>* const owned[] = {&e.colour, &e.depth, &e.vectorsIn, &e.vectors, &e.output};
         for (ComPtr<ID3D12Resource>* t : owned)
             if (*t) bury(std::move(*t));
@@ -175,6 +175,61 @@ int aa_refuse(const char* why, int eye) {  // (under aa.lock)
         logf("d3d12 multiview: focus aa: focus view %d not anti-aliased: %s (the game's own output stays)", eye, why);
     aa_tally_log();
     return 0;
+}
+
+// ---- FSR's contexts: each one's size as measured when made and when let go (the process's usage before and after:
+// approximate, other threads allocate too) ----
+std::atomic<int64_t> aaFsrLive{0}, aaFsrBytes{0};
+uint64_t aa_usage(ID3D12Device* d) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    return memory_info(d, m) ? m.CurrentUsage : 0;
+}
+long long aa_mb(int64_t b) {
+    return static_cast<long long>((b < 0 ? b - (1 << 19) : b + (1 << 19)) / (1 << 20));
+}
+void aa_fsr_made(FocusAa::Eye& me, int eye, uint64_t before, ID3D12Device* d) {  // (under aa.lock)
+    const uint64_t after = aa_usage(d);
+    me.fsrBytes = before && after ? static_cast<int64_t>(after) - static_cast<int64_t>(before) : 0;
+    aaFsrLive.fetch_add(1);
+    aaFsrBytes.fetch_add(me.fsrBytes);
+    static std::atomic<uint32_t> lines{0};
+    if (lines.fetch_add(1) < 64)
+        logf(
+            "d3d12 multiview: focus aa: focus view %d: FSR context made (%ux%u -> %ux%u): about %lld MB (the process's "
+            "video memory %llu -> %llu MB, approximate); FSR contexts of focus aa alive %lld, about %lld MB",
+            eye, me.w, me.h, me.ow, me.oh, aa_mb(me.fsrBytes), static_cast<unsigned long long>(before >> 20),
+            static_cast<unsigned long long>(after >> 20), static_cast<long long>(aaFsrLive.load()),
+            aa_mb(aaFsrBytes.load()));
+}
+void aa_fsr_let_go(FocusAa::Eye& me, int eye, const char* why) {
+    if (!me.view) return;
+    fsr::release12(me.view, frames.load());
+    me.view = nullptr;
+    aaFsrLive.fetch_sub(1);
+    aaFsrBytes.fetch_sub(me.fsrBytes);
+    static std::atomic<uint32_t> lines{0};
+    if (lines.fetch_add(1) < 64)
+        logf(
+            "d3d12 multiview: focus aa: focus view %d: FSR context released (%s): about %lld MB when made, destroyed "
+            "%llu frames on (lists recorded with it may still run); FSR contexts of focus aa alive %lld",
+            eye, why, aa_mb(me.fsrBytes), static_cast<unsigned long long>(fsr::kRetireFrames12),
+            static_cast<long long>(aaFsrLive.load()));
+    me.fsrBytes = 0;
+}
+void aa_fsr_collect(ID3D12Device* d) {  // (the given-up ones whose frames are through destroyed, what they freed said)
+    const unsigned long long now = frames.load();
+    const unsigned due = fsr::due12(now);
+    const uint64_t before = due ? aa_usage(d) : 0;
+    fsr::collect12(now);
+    if (!due) return;
+    const uint64_t after = aa_usage(d);
+    static std::atomic<uint32_t> lines{0};
+    if (lines.fetch_add(1) < 64)
+        logf(
+            "d3d12 multiview: focus aa: %u FSR context(s) destroyed: the process's video memory %llu -> %llu MB (about "
+            "%lld MB freed, approximate)",
+            due, static_cast<unsigned long long>(before >> 20), static_cast<unsigned long long>(after >> 20),
+            aa_mb(static_cast<int64_t>(before) - static_cast<int64_t>(after)));
 }
 
 }  // namespace impl
@@ -331,7 +386,7 @@ int focus_aa(const FocusAaInputs& in) {
     std::lock_guard<std::mutex> lock(aa.lock);
     // The mod's upscaler asked for (its start flag): exact states only, whether or not it has set one yet.
     const bool strict = (opts.focusAaFlags & kFocusAaModUpscaler) != 0;
-    fsr::collect12(frames.load());
+    aa_fsr_collect(d.Get());
     if (!aa_setup(d.Get())) {
         if (say(kSayFocusAaSetup, 1))
             logf("d3d12 multiview: focus aa: off for the session: %s (the focus views keep the game's own output)",
@@ -402,9 +457,8 @@ int focus_aa(const FocusAaInputs& in) {
         comp_refuse("focus AA: a texture of ours at the focus textures' size not made", state_of(in.list).comp.get());
         return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
     }
-    if (remade || (!me.view && !strict)) {
-        if (me.view) fsr::release12(me.view, frames.load());
-        me.view = nullptr;
+    if (focus_aa_start_over(remade, me.view != nullptr, strict)) {
+        aa_fsr_let_go(me, in.eye, "its size or formats changed");
         me.w = w, me.h = h;
         me.ow = ow, me.oh = oh;
         std::memcpy(me.formats, formats, sizeof(formats));
@@ -416,9 +470,11 @@ int focus_aa(const FocusAaInputs& in) {
     const auto fsr_view = [&]() {
         if (!aa.fsrOk) return false;
         if (!me.view) {
+            const uint64_t before = aa_usage(d.Get());
             Own own;
             me.view = fsr::create12(d.Get(), w, h, ow, oh, (in.flags & kFocusAaDepthInverted) != 0,
                                     (in.flags & kFocusAaHdr) != 0, fsrResult);
+            if (me.view) aa_fsr_made(me, in.eye, before, d.Get());
         }
         return me.view != nullptr;
     };
@@ -552,11 +608,14 @@ int focus_aa(const FocusAaInputs& in) {
             asked = true;
             upscaled = upscaler(upscalerContext, u);
             if (upscaled) me.modWorked = true;
+            // (FSR won't run here while the upscaler is asked: its context let go, made again if FSR is wanted)
+            if (focus_fsr_let_go(strict, upscaled, me.view != nullptr))
+                aa_fsr_let_go(me, in.eye, "the mod's upscaler works here");
         }
         bool evaluated = upscaled, fsrRan = false;
         unsigned result = 0;
         // (once the mod's upscaler worked, never FSR in its place: switching between them pops)
-        if (!upscaled && !(asked && me.modWorked) && fsr_view()) {
+        if (focus_fsr_wanted(upscaled, asked, me.modWorked) && fsr_view()) {
             fsrRan = true;
             fsr::Resources12 r;
             r.colour = me.colour.Get();
