@@ -3964,7 +3964,8 @@ enum GroupKeep : uint8_t {
     kKeepUav,           // its pipeline writes UAVs, or its shaders don't say
     kKeepStreamOut,     // stream output bound
     kKeepBroken,        // a bundle or ClearState earlier in the list (its state not followed since)
-    kKeepIndirect,      // an ExecuteIndirect whose signature sets state
+    kKeepIndirect,      // an ExecuteIndirect whose signature sets more than we follow (IndirectLayout::setsCut)
+    kKeepIndirectRoot,  // an ExecuteIndirect whose signature was made for another root signature than the bound one
     kKeeps
 };
 constexpr const char* kGroupKeepNames[kKeeps] = {"grouping off",
@@ -3973,7 +3974,8 @@ constexpr const char* kGroupKeepNames[kKeeps] = {"grouping off",
                                                  "a UAV writer (or not known)",
                                                  "stream output",
                                                  "a bundle or ClearState before",
-                                                 "an ExecuteIndirect setting state"};
+                                                 "an ExecuteIndirect setting state not followed",
+                                                 "an ExecuteIndirect of another root signature"};
 enum GroupOpKind : uint8_t {
     kGopRoot,
     kGopParam,
@@ -4558,6 +4560,7 @@ std::atomic<uint64_t> grpRecordTicks{0}, grpRecordsTimed{0}, grpReplayTicks{0};
 // (the tests' controls) the low bits: reasons that don't replay the group; the state left out, the order reversed
 std::atomic<uint32_t> grpTest{0};
 constexpr uint32_t kGrpTestNoConsts = 1u << 30, kGrpTestReversed = 1u << 31;
+constexpr uint32_t kGrpTestPassStays = 1u << 28, kGrpTestNoAfterEi = 1u << 29;
 constexpr uint32_t kGroupMostDraws = 2048;
 void group_flush(List* l, ListState& s, uint8_t why);
 void group_said(bool change);
@@ -4631,6 +4634,57 @@ void grp_stencil(ListState& s, UINT ref) {
     if (!s.grp.on) return;
     s.grp.stencilSet = true;
     if (s.grp.draws) s.grp.ops.push_back({kGopStencil, 0, 0, ref, 0});
+}
+// After a game's ExecuteIndirect: the graphics bindings its signature sets, as D3D12 leaves them (a null vertex or
+// index buffer, root constants 0, a null root view: DirectX-Specs, Indirect Drawing, "State leakage"), in the list's
+// shadow and, while a group is open, in its log. A replayed ExecuteIndirect leaves them so too.
+void ei_after(ListState& s, const IndirectLayout& lay) {
+    if (lay.compute || !lay.setN || (grpTest.load(std::memory_order_relaxed) & kGrpTestNoAfterEi)) return;
+    static const uint32_t zeros[64] = {};
+    for (uint8_t k = 0; k < lay.setN; ++k) {
+        const IndirectSet& x = lay.sets[k];
+        const uint64_t bit = x.index < 64 ? 1ull << x.index : 0;
+        switch (x.what) {
+            case kSetVb:
+                if (x.index >= 16) break;
+                s.vbs[x.index] = {};
+                s.vbMask &= ~(1u << x.index);
+                grp_vbs(s, x.index, 1, nullptr);
+                break;
+            case kSetIb:
+                s.hasIb = false;
+                s.ib = {};
+                grp_ib(s, nullptr);
+                break;
+            case kSetConsts: {
+                if (!bit || x.first >= 64) break;
+                const UINT n = std::min<UINT>(x.n, 64 - x.first);
+                if (!s.gfxConsts) s.gfxConsts.reset(new uint32_t[64 * 64]());
+                std::memset(&s.gfxConsts[x.index * 64 + x.first], 0, size_t{n} * 4);
+                for (UINT i = 0; i < n; ++i) s.gfxConstSet[x.index] |= 1ull << (x.first + i);
+                grp_consts(s, x.index, n, zeros, x.first);
+                break;
+            }
+            case kSetCbv:
+                if (!bit) break;
+                s.gfxCbv[x.index] = 0;
+                grp_param(s, x.index, kParamCbv, 0);
+                break;
+            case kSetSrv:
+                if (!bit) break;
+                s.gfxSrv[x.index] = 0;
+                grp_param(s, x.index, kParamSrv, 0);
+                break;
+            case kSetUav:
+                if (!bit) break;
+                s.gfxUav[x.index] = 0;
+                s.gfxUavSet &= ~bit;
+                grp_param(s, x.index, kParamUav, 0);
+                break;
+            default:
+                break;
+        }
+    }
 }
 // The state at the group's first draw, as ops (the list's own values, as its hooks followed them).
 void group_snapshot(ListState& s) {
@@ -7678,6 +7732,7 @@ void group_flush(List* l, ListState& s, uint8_t why) {
         uint32_t vbs = 0;
         ID3D12PipelineState* pso = nullptr;
         const bool reversed = (test & kGrpTestReversed) != 0, noConsts = (test & kGrpTestNoConsts) != 0;
+        // (a null root view is what an ExecuteIndirect left: not set, nothing reads it before the game sets it again)
         const auto param = [&](UINT i, uint8_t k, UINT64 v, bool our) {
             if (i >= 64) return;
             const uint64_t bit = 1ull << i;
@@ -7687,13 +7742,13 @@ void group_flush(List* l, ListState& s, uint8_t why) {
                     l->SetGraphicsRootDescriptorTable(i, {v});
                     break;
                 case kParamCbv:
-                    l->SetGraphicsRootConstantBufferView(i, v);
+                    if (v) l->SetGraphicsRootConstantBufferView(i, v);
                     break;
                 case kParamSrv:
-                    l->SetGraphicsRootShaderResourceView(i, v);
+                    if (v) l->SetGraphicsRootShaderResourceView(i, v);
                     break;
                 case kParamUav:
-                    l->SetGraphicsRootUnorderedAccessView(i, v);
+                    if (v) l->SetGraphicsRootUnorderedAccessView(i, v);
                     break;
                 default:
                     return;
@@ -7791,13 +7846,13 @@ void group_flush(List* l, ListState& s, uint8_t why) {
                     l->SetGraphicsRootDescriptorTable(i, {g.val[i]});
                     break;
                 case kParamCbv:
-                    l->SetGraphicsRootConstantBufferView(i, g.val[i]);
+                    if (g.val[i]) l->SetGraphicsRootConstantBufferView(i, g.val[i]);
                     break;
                 case kParamSrv:
-                    l->SetGraphicsRootShaderResourceView(i, g.val[i]);
+                    if (g.val[i]) l->SetGraphicsRootShaderResourceView(i, g.val[i]);
                     break;
                 case kParamUav:
-                    l->SetGraphicsRootUnorderedAccessView(i, g.val[i]);
+                    if (g.val[i]) l->SetGraphicsRootUnorderedAccessView(i, g.val[i]);
                     break;
                 case kParamConsts:
                     for (uint64_t c = s.gfxConsts ? s.gfxConstSet[i] : 0; c;) {
@@ -7997,6 +8052,16 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                                     UINT64 argOffset, ID3D12Resource* count, UINT64 countOffset) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
+    // (whichever way it is drawn: after it, the bindings its signature sets as D3D12 leaves them, in the shadow)
+    struct AfterEi {
+        ListState& s;
+        IndirectLayout lay;
+        bool on;
+        ~AfterEi() {
+            if (on) ei_after(s, lay);
+        }
+    } after{s, {}, false};
+    after.on = !ownCalls && signature_layout(sig, after.lay) && after.lay.setN;
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (!ownCalls) cull_indirect(s);  // (focus culling: an indirect dispatch on its buffers)
@@ -8016,8 +8081,11 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 // Focus textures: split as focus culling's (its culled commands for the focus views when it runs), the
                 // focus views into the textures; never a doubled argument copy.
                 ei_cut(s, kEiCutOtherEi);
+                // (what its commands set is followed and reset after it, ei_after; the replay binds the root
+                // signature the game had bound at it, so the signature's own must be that one)
                 uint8_t keep = group_keep(s);
-                if (keep == kKeeps && plan.lay.before) keep = kKeepIndirect;  // (its commands set state as they run)
+                if (keep == kKeeps && plan.lay.setsCut) keep = kKeepIndirect;
+                if (keep == kKeeps && plan.lay.root && plan.lay.root != s.gfxRoot) keep = kKeepIndirectRoot;
                 if (keep == kKeeps) {
                     GroupDraw d;
                     d.kind = 2;
@@ -10007,9 +10075,9 @@ bool cull_focus_ei(List* l, ListState& s, ID3D12CommandSignature* sig, UINT max,
     const uint8_t slot = static_cast<uint8_t>(at - kCullCommands0);
     if (!commands || !instancesReady || !from || !to || s.cullEvents.size() >= kCullMostEvents)
         return left(kLeftMissing);
+    IndirectLayout lay;
+    signature_layout(sig, lay);
     {  // (our commands are the game's size: a call reading past them is not one of this culling's)
-        IndirectLayout lay;
-        signature_layout(sig, lay);
         if (!cull::args_fit(argOffset, max, lay.stride, lay.commandBytes, commandsBytes)) {
             fc.argsRefused.fetch_add(1, std::memory_order_relaxed);
             static std::atomic<int> argsSaid{0};
@@ -10029,9 +10097,12 @@ bool cull_focus_ei(List* l, ListState& s, ID3D12CommandSignature* sig, UINT max,
     if (const int whole = set->submittedWhole[slot].load(std::memory_order_acquire);
         !fc.test.recordedOnly && whole != 1)
         return left(whole < 0 ? kLeftNotSubmitted : kLeftSubmittedNotWhole);
-    uint32_t moved = 0;
+    uint32_t moved = 0, sigVbs = 0;  // (a slot its commands set: theirs per command, reset after it, never moved)
+    for (uint8_t k = 0; k < lay.setN; ++k)
+        if (lay.sets[k].what == kSetVb && lay.sets[k].index < 16) sigVbs |= 1u << lay.sets[k].index;
     for (uint32_t i = 0; i < 16; ++i)
-        if ((s.vbMask >> i & 1) && s.vbs[i].BufferLocation >= from && s.vbs[i].BufferLocation < from + bytes)
+        if ((s.vbMask >> i & 1) && !(sigVbs >> i & 1) && s.vbs[i].BufferLocation >= from &&
+            s.vbs[i].BufferLocation < from + bytes)
             moved |= 1u << i;
     if (!moved) return left(kLeftNoVb);
     if (plan) {  // (focus groups: drawn at the group's flush from what this says)
@@ -13620,7 +13691,8 @@ HRESULT STDMETHODCALLTYPE signatureHook(ID3D12Device* d, const D3D12_COMMAND_SIG
                                         ID3D12RootSignature* root, REFIID riid, void** out) {
     const HRESULT hr = signatureOriginal(d, desc, root, riid, out);
     if (FAILED(hr) || !desc || !out || !*out || ownCalls) return hr;
-    const IndirectLayout l = indirect_layout(*desc);
+    IndirectLayout l = indirect_layout(*desc);
+    l.root = root;
     AcquireSRWLockExclusive(&signatureLock);
     signatures[static_cast<ID3D12CommandSignature*>(*out)] = l;
     ReleaseSRWLockExclusive(&signatureLock);
@@ -21172,11 +21244,20 @@ void STDMETHODCALLTYPE renderPassHook(ID3D12GraphicsCommandList4* l, UINT n,
     renderPassOriginal(l, n, rts, ds, flags);
 }
 
-// focus_aa: a render pass ends (no dispatch or copy of ours is recorded inside one).
+// A render pass ends: our work may be recorded again, and focus groups record again (always hooked: a list's stereo
+// passes after one are otherwise kept per draw for the rest of it).
 using EndPassFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList4*);
 EndPassFn endPassOriginal;
 void STDMETHODCALLTYPE endPassHook(ID3D12GraphicsCommandList4* l) {
-    if (!ownCalls) state_of(l).renderPass = false;
+    if (!ownCalls && !(grpTest.load(std::memory_order_relaxed) & kGrpTestPassStays)) {
+        static std::atomic<bool> passSaid{false};
+        ListState& s = state_of(l);
+        if (s.renderPass && s.grp.on && !passSaid.exchange(true))
+            logf(
+                "d3d12 multiview: focus groups: a render pass ended in a list that records groups: its stereo draws "
+                "after it are grouped again (inside one they stay per draw)");
+        s.renderPass = false;
+    }
     endPassOriginal(l);
 }
 
@@ -21755,8 +21836,8 @@ bool early(const Options& o) {
     if (ok && SUCCEEDED(l.As(&l4)))
         ok = vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_BeginRenderPass(), &renderPassHook,
                          &renderPassOriginal) &&
-             (!aa_auto() || vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_EndRenderPass(),
-                                        &endPassHook, &endPassOriginal));
+             vtable_hook(*reinterpret_cast<void***>(l4.Get()), simqvfr_slot_EndRenderPass(), &endPassHook,
+                         &endPassOriginal);
     if (ok && SUCCEEDED(l.As(&l7)))
         ok = vtable_hook(*reinterpret_cast<void***>(l7.Get()), simqvfr_slot_EnhancedBarrier(), &enhancedBarrierHook,
                          &enhancedBarrierOriginal);
@@ -22969,12 +23050,33 @@ void group_second() {
     }
     std::string kept;
     uint64_t keptN = 0;
+    std::pair<uint64_t, int> keptBy[kKeeps];
     for (int i = 0; i < kKeeps; ++i) {
         const uint64_t v = grpKept[i].load(), dv = v - lastKept[i];
         lastKept[i] = v;
+        keptBy[i] = {dv, i};
         if (dv) kept += (kept.empty() ? "" : ", ") + std::to_string(dv) + " " + kGroupKeepNames[i], keptN += dv;
     }
     if (!d[0] && !keptN) return;
+    // Once a session, the second second with split draws (the first may be partial): the share of them grouped, the
+    // most common reasons for the rest; a warning under 90% while the key is on (each kept draw switches targets twice).
+    static int shareSeconds = 0;
+    if (shareSeconds < 2 && ++shareSeconds == 2) {
+        std::sort(std::begin(keptBy), std::end(keptBy), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string top;
+        for (int i = 0; i < 3 && keptBy[i].first; ++i)
+            top +=
+                (top.empty() ? "" : ", ") + std::to_string(keptBy[i].first) + " " + kGroupKeepNames[keptBy[i].second];
+        const uint64_t all = d[1] + keptN;
+        const double pct = all ? 100.0 * static_cast<double>(d[1]) / static_cast<double>(all) : 0.0;
+        const bool low = pct < 90.0 && groupKey.load(std::memory_order_relaxed);
+        logf(
+            "d3d12 multiview: focus groups: %s%.1f%% of the split draws grouped (%llu of %llu in the last second); per "
+            "draw: %s%s",
+            low ? "WARNING: only " : "", pct, static_cast<unsigned long long>(d[1]),
+            static_cast<unsigned long long>(all), top.empty() ? "none" : top.c_str(),
+            low ? " (each one binds and restores the focus targets: ~5 us of GPU each)" : "");
+    }
     std::sort(std::begin(why), std::end(why), [](const auto& a, const auto& b) { return a.first > b.first; });
     std::string by;
     for (int i = 0; i < 4 && why[i].first; ++i)

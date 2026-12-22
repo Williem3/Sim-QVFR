@@ -2704,15 +2704,39 @@ inline bool double_instance_steps(StreamCopy& c, uint32_t& doubled, std::string&
 // A command signature's layout, as an ExecuteIndirect under a twin needs it: where each command's draw arguments are
 // (DRAW and DRAW_INDEXED both keep InstanceCount at +4; StartInstanceLocation stays the game's), the bytes the command's
 // arguments take and the stride between commands. kind 0: no draw argument (a dispatch, or a signature not seen).
+// One binding a command signature's commands set before their draw (or dispatch): D3D12 leaves it reset after the
+// ExecuteIndirect (a null view or buffer, constants 0), whatever the commands set.
+enum IndirectSetWhat : uint8_t { kSetVb = 1, kSetIb, kSetConsts, kSetCbv, kSetSrv, kSetUav };
+struct IndirectSet {
+    uint8_t what = 0;   // IndirectSetWhat
+    uint8_t index = 0;  // the root parameter, or the vertex buffer slot
+    uint8_t first = 0;  // (constants) the first 32-bit value set, and how many
+    uint8_t n = 0;
+};
+constexpr uint32_t kIndirectMostSets = 16;
 struct IndirectLayout {
     int kind = 0;  // 0 none, 1 DRAW, 2 DRAW_INDEXED, 3 something else (a dispatch, mesh, rays): left alone
     uint32_t stride = 0, commandBytes = 0, instanceOffset = 0;
     uint32_t before = 0;  // root constants, views and buffer views set before the draw argument (logged)
+    // What its commands set (graphics bindings unless `compute`); `setsCut`: more than kIndirectMostSets, or one not
+    // known (an incrementing constant past what we follow), so what it leaves isn't all known.
+    uint8_t setN = 0;
+    bool setsCut = false, compute = false;
+    IndirectSet sets[kIndirectMostSets];
+    const void* root = nullptr;  // the root signature it was made with (null: it changes no root argument)
 };
 inline IndirectLayout indirect_layout(const D3D12_COMMAND_SIGNATURE_DESC& d) {
     IndirectLayout out;
     out.stride = d.ByteStride;
     uint32_t at = 0;
+    const auto note = [&](uint8_t what, UINT index, UINT first, UINT n) {
+        if (out.setN >= kIndirectMostSets || index > 255 || first > 255 || n > 255) {
+            out.setsCut = true;
+            return;
+        }
+        out.sets[out.setN++] = {what, static_cast<uint8_t>(index), static_cast<uint8_t>(first),
+                                static_cast<uint8_t>(n)};
+    };
     for (UINT i = 0; i < d.NumArgumentDescs && d.pArgumentDescs; ++i) {
         const D3D12_INDIRECT_ARGUMENT_DESC& a = d.pArgumentDescs[i];
         uint32_t size = 0;
@@ -2729,28 +2753,43 @@ inline IndirectLayout indirect_layout(const D3D12_COMMAND_SIGNATURE_DESC& d) {
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
                 out.kind = 3;
+                out.compute = true;
                 size = sizeof(D3D12_DISPATCH_ARGUMENTS);
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
                 size = sizeof(D3D12_VERTEX_BUFFER_VIEW);
                 ++out.before;
+                note(kSetVb, a.VertexBuffer.Slot, 0, 1);
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
                 size = sizeof(D3D12_INDEX_BUFFER_VIEW);
                 ++out.before;
+                note(kSetIb, 0, 0, 0);
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
                 size = a.Constant.Num32BitValuesToSet * 4;
                 ++out.before;
+                note(kSetConsts, a.Constant.RootParameterIndex, a.Constant.DestOffsetIn32BitValues,
+                     a.Constant.Num32BitValuesToSet);
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
             case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
             case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
                 size = sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
                 ++out.before;
+                // (the three share the one RootParameterIndex at the union's start)
+                note(a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW   ? kSetCbv
+                     : a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW ? kSetSrv
+                                                                                   : kSetUav,
+                     a.ConstantBufferView.RootParameterIndex, 0, 0);
                 break;
             default:  // (rays, mesh, incremental constants: nothing the stereo twins draw)
                 out.kind = 3;
+                if (a.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) out.compute = true;
+                // (an incrementing constant sets a root constant too, and more may follow: not all known)
+                if (a.Type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS &&
+                    a.Type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+                    out.setsCut = true;
                 return out;
         }
         at += size;
