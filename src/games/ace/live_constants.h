@@ -134,7 +134,11 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     // Held: local exposure (never seen running): tonemap's 16 literal taps then average the whole fusion texture.
     {kRuleCs, 0x2540aab86be2a1abull, 0, 2, 0, 0, kRuleHold, kRuleF, "exposureFusion: tonemap's literal taps"},
     // Reviewed, no size in their constants: the group count is all (hiZ, blurs, sharpening, veil, depth resolves), or
-    // integer loads at SV_Position (oitComposite), or a target that isn't a room (tonemap).
+    // integer loads at SV_Position (oitComposite), or a target that isn't a room (tonemap). The pixel shaders with rules
+    // of their own (deferredShadows x3, oitComposite, tonemap) bind cb0 only: the wildcard's renderPassData (b1) rows
+    // aren't theirs. renderPassData rows 106-126 hold the right eye's view and projection matrices (view, projection,
+    // prevView, projectionUnjittered, prevProjectionUnjittered, relativeCameraPosition): NDC and camera space, no eye
+    // size, so not patched; 127.z (eyeHalfWidthPixels) is.
     {kRuleCs, 0xb2c420b3fbf33593ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "hiZGeneration"},
     {kRuleCs, 0x52449d4c91dd7bd1ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "gaussianBlur3x3Float4"},
     {kRuleCs, 0x6b0aff9ba72a2c99ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "gaussianBlur3x3Float3"},

@@ -699,7 +699,7 @@ typedef struct SqvfrLiveConstantRule {
     uint32_t size;  /* sizeof as the mod was built */
     uint32_t stage; /* SQVFR_LIVE_STAGE_*: VS and PS may be or'ed; CS alone */
     /* The shader: FNV-1a 64 of its bytecode, as the core's logs print it (%016llx). 0: every shader of `stage` that
-     * binds the cbuffer (a shader with rules of its own takes only those). */
+     * binds the cbuffer (a shader with rules of its own for that cbuffer takes only those for it). */
     uint64_t shader;
     uint32_t space, reg; /* the cbuffer: register(b<reg>, space<space>); root constants at that register count too */
     uint32_t rows;       /* the cbuffer's size in 16-byte rows (its reflection's): what is copied */

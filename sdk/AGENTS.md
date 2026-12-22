@@ -564,7 +564,8 @@ pass and switches them in. What each side does:
   each side down to whole 16-pixel blocks (at least a quarter of the launch size), and from that frame on scales the
   viewports and scissors of every pass into room textures by the share (eye e lands at x = e x the region's width, from
   the top left: the compositor's `eye_region` layout), clears what lies outside the region (colour 0, depth 0) once per
-  room per region at the pass's first draw, and leaves the focus views at the launch size's constants (their image is
+  room per region at the pass's first draw (each room in its own pixels, half and quarter resolution ones too; again
+  after frames at the launch size), and leaves the focus views at the launch size's constants (their image is
   the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
   `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
   resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
@@ -584,14 +585,23 @@ pass and switches them in. What each side does:
   **Live eyes' constants** (`SqvfrD3D12MultiView::set_live_constants`, appended to ABI 1 2026-12-22): the game's
   shaders that read the launch eye size from a constant buffer, as rules (`SqvfrLiveConstantRule`, sized; the first
   rule's `size` is the stride): a shader by the FNV-1a 64 hash of its bytecode (the `%016llx` the core's logs print;
-  0: every shader of that stage that binds the cbuffer, unless it has rules of its own), its stage, the cbuffer's
+  0: every shader of that stage that binds the cbuffer, unless it has rules of its own for that same cbuffer), its
+  stage, the cbuffer's
   `register(b<reg>, space<space>)` and size in rows, a row, components (bits 0-3) and an operation: `KEEP` (reviewed,
   nothing changes), `SCALE_X/Y` (x the region's share: a width, an x offset of eye x the launch width), `INV_X/Y` (a
   reciprocal size), `SCALE_AREA` (a pixel count), `HOLD` (the launch size while that shader runs). Value types: float,
   int, uint, and float of whole pixels (rounded after). The core finds each cbuffer in the bound root signature: a
   root CBV is copied into a buffer of ours and patched on the GPU in the game's list right before the eyes' call that
   first reads it (so it sees what that call sees, however and whenever the game wrote it), then the game's address put
-  back; root constants are patched as set and put back. The focus views always read the game's values. A cbuffer
+  back; root constants are patched as set and put back. A copy is read only as far as the game's buffer goes (a
+  buffer made while live eyes are on: one made before them, or one the core didn't see made, holds the launch size,
+  named), is reused for the list's later eye calls until a copy in that list writes the buffer again (then made
+  again; a compute shader's write into a constant buffer between two eye calls of one list isn't seen), and lives in
+  a ring of ours freed as the core's other rings are (our fence on the queue, or 8 frames with
+  `ace_multiview_ring_by_frames=1`). Nothing of ours is recorded inside a render pass, in a bundle or on a copy list
+  (the launch size holds, named); a compute list takes patches and compute rooms' clears. The core does no per-list or
+  per-call work for live eyes until the first `set_eye_region` below 1 without `hold` (log `... live eyes: armed by
+  the first live request (x% x y%, not held by the mod) ...`). The focus views always read the game's values. A cbuffer
   behind a descriptor table, an ExecuteIndirect whose commands set a patched argument, or a stereo draw drawn as one
   call for the eyes and the focus views (the focus views fit the targets' second slice: no focus textures) can't be
   patched: the launch size holds from the next frame on until the share is asked again. Rules only apply to graphics
@@ -613,7 +623,8 @@ pass and switches them in. What each side does:
   patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on
   (<reason>)`, `... pipeline P: root parameter N (a CBV its rules patch) not bound as one at an eye call`, and each
   second `... constants last second: copies N (K KB), eye calls patched N, root constant words N, copies refused for
-  room N`. A core before the entry: hold the launch size (`set_eye_region`'s `hold` 1).
+  room N; dispatches cut N, rect clears scaled N, twin dispatches N; copies made again after a copy wrote their buffer
+  N, released pipelines forgotten N`. A core before the entry: hold the launch size (`set_eye_region`'s `hold` 1).
   With rules given, the rest of the eyes' frame: a dispatch of a shader with rules is cut to the region (its grid,
   one pixel a thread, matched to a texture of one eye or both at the launch size or 1/2, 1/4, 1/8 of it, then as few
   groups as cover the region's part; a grid that matches none: each axis by the region's share, rounded up); rect
