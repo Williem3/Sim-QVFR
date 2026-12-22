@@ -966,6 +966,10 @@ typedef struct SqvfrFocusImage {
      * serial didn't change since the last composed frame is held a few frames, then faded out (the eyes alone), never
      * a stale focus for long (sdk/AGENTS.md). */
     uint64_t serial;
+    /* Appended to ABI 1 (2026-12-22): the box `image` was drawn with, when it is larger than `box` (the size asked
+     * waits): the core composes only `box`'s part of it, the part around the same centre (`offset`), so a smaller
+     * focus size shows at once. 0 (and a mod built before it): `image` covers `box` exactly, as before. */
+    double drawnBox, drawnBoxY;
 } SqvfrFocusImage;
 
 /* What DLSS runs for the eyes and the focus views (the headset menu's note). */

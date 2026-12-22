@@ -382,7 +382,13 @@ pass and switches them in. What each side does:
   eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
   where the compositor places a focus image (an asymmetric, canted eye's axis is not NDC 0). With the debug image, fill
   `SqvfrFocusImage`'s box, boxY and offset from `debug_frame` (appended 2026-12-15): the frame that image was drawn
-  with, not the latest. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
+  with, not the latest. **A smaller size at once:** while a smaller focus box you asked isn't drawn yet (your own
+  upscaler's feature still on the way), put the asked box in `box`, `boxY` and the box the image was drawn with in
+  `drawnBox`, `drawnBoxY` (appended to ABI 1 2026-12-22; 0, and a mod built before them: the image covers `box`, as
+  before): the core composes only the asked box's part of it, around the same centre (`offset`), the outline, feather
+  and shape on the asked box. Larger than drawn is cut to the drawn box that way. The focus layer path places the whole
+  image (no cut there: a line says so). Lines: `replay compose: crop: the focus image drawn for a box of ... shown at
+  the ... asked ...` and `replay compose: crop ended ...`. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
   and how far apart they are; the first frame logs `d3d12 multiview: hooks before the first frame` (our hooks' own time on
   the game's threads at launch, and what took the time instead). Its log lines start `d3d12 multiview:` (each decision,
   and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only

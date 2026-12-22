@@ -48,7 +48,34 @@ struct FocusImage {
     double box = 0, boxY = 0;             // the focus box's half extent in each eye's NDC
     float offset[2][2] = {};              // each eye's box centre off its forward axis (the gaze this frame used)
     uint64_t serial = 0;                  // changes with each new image (0: not given): an unchanged one isn't composed
+    double drawnBox = 0, drawnBoxY = 0;   // the box the image was drawn with when larger than `box` (0: `box` itself);
+                                          // only `box`'s part of it composed, around the same centre
 };
+// The part of a focus image composed when it was drawn for a larger box (FocusImage::drawnBox): the composed box (no
+// larger than the drawn one each way) and each way's share of the drawn image it takes, around its centre. False:
+// none (the image covers the box, as before).
+struct FocusCrop {
+    double box = 0, boxY = 0;  // composed (boxY never 0 here)
+    double fx = 1, fy = 1;     // its share of the drawn image each way
+};
+inline bool focus_crop(const FocusImage& f, FocusCrop& out) {
+    const double bx = f.box, by = f.boxY > 0 ? f.boxY : f.box;
+    const double dx = f.drawnBox > 0 ? f.drawnBox : bx, dy = f.drawnBoxY > 0 ? f.drawnBoxY : f.drawnBox > 0 ? dx : by;
+    out = {bx, by, 1, 1};
+    if (!(f.drawnBox > 0) || !(bx > 0) || !(by > 0) || (bx >= dx - 1e-6 && by >= dy - 1e-6)) return false;
+    out.box = bx < dx ? bx : dx;
+    out.boxY = by < dy ? by : dy;
+    out.fx = out.box / dx;
+    out.fy = out.boxY / dy;
+    return true;
+}
+// Eye e's region of the side-by-side image (u0, v0, du, dv) for a crop's shares, centred in that eye's half.
+inline void focus_crop_source(int e, double fx, double fy, float (&uv)[4]) {
+    uv[0] = static_cast<float>(0.5 * e + 0.25 * (1.0 - fx));
+    uv[1] = static_cast<float>(0.5 * (1.0 - fy));
+    uv[2] = static_cast<float>(0.5 * fx);
+    uv[3] = static_cast<float>(fy);
+}
 
 // The core's rule against a stale focus image: an image whose serial didn't change since the last composed frame is no
 // image this frame (the eyes go out alone). Serial 0 (a provider that doesn't give one): always composed, as before.

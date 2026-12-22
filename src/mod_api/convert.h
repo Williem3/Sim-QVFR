@@ -351,6 +351,8 @@ inline SqvfrFocusImage to_c(const FocusImage& f) {
     c.boxY = f.boxY;
     std::memcpy(c.offset, f.offset, sizeof(c.offset));
     c.serial = f.serial;
+    c.drawnBox = f.drawnBox;
+    c.drawnBoxY = f.drawnBoxY;
     return c;
 }
 
@@ -362,6 +364,9 @@ inline FocusImage from_c(const SqvfrFocusImage& c) {
     f.boxY = c.boxY;
     std::memcpy(f.offset, c.offset, sizeof(f.offset));
     f.serial = c.serial;  // (0 from a mod built before it: not checked)
+    // (read only within the size the struct says: a mod built before them leaves them 0, the image as it is)
+    if (c.size >= offsetof(SqvfrFocusImage, drawnBoxY) + sizeof(c.drawnBoxY))
+        f.drawnBox = c.drawnBox, f.drawnBoxY = c.drawnBoxY;
     return f;
 }
 

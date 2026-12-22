@@ -1747,6 +1747,28 @@ public:
             }
             // A new image only when ACE's passes copied new focus views (the compositor never shows a stale one).
             if (reaches(mv.table, &SqvfrD3D12MultiView::debug_serial)) out.serial = mv.table->debug_serial();
+            // A smaller box asked that isn't drawn yet (its size rests or waits for its DLSS features): only its part
+            // of this image composed, so the box shows at the size asked at once (FocusImage::drawnBox).
+            const ace::LiveFocusSize asked = mv.size;
+            const double dx = out.box, dy = out.boxY > 0 ? out.boxY : out.box;
+            const double ax = asked.box, ay = ace::box_y_of(asked);
+            const bool smaller = mv.sentSeen && ax > 0 && ay > 0 && (ax < dx - 1e-6 || ay < dy - 1e-6);
+            static bool cropping = false;
+            if (smaller) {
+                out.drawnBox = dx, out.drawnBoxY = dy;
+                out.box = std::min(ax, dx), out.boxY = std::min(ay, dy);
+            }
+            if (smaller != cropping) {
+                cropping = smaller;
+                if (smaller)
+                    simqvfr::logf(
+                        "ace multiview: live focus size: the box %.1f%% x %.1f%% shown at once, cut from the image "
+                        "drawn "
+                        "at %.1f%% x %.1f%% until the size asked is drawn",
+                        out.box * 100, out.boxY * 100, dx * 100, dy * 100);
+                else
+                    simqvfr::log_line("ace multiview: live focus size: the box drawn at the size asked: no cut");
+            }
             return true;
         }
         ID3D12Resource* image = nullptr;
