@@ -3,6 +3,7 @@
 // that a round trip keeps every field).
 #pragma once
 
+#include <cmath>
 #include <cstring>
 
 #include "../xr.h"
@@ -376,6 +377,7 @@ inline SqvfrFocusDlssState to_c(const FocusDlssState& d) {
     c.eyePreset = d.eyePreset;
     c.focusPreset = d.focusPreset;
     c.focusRunning = to_c(d.focusRunning);
+    c.focusRefusedScale = d.focusRefusedScale;
     return c;
 }
 
@@ -391,6 +393,8 @@ inline FocusDlssState from_c(const SqvfrFocusDlssState& c) {
     d.eyePreset = c.eyePreset;
     d.focusPreset = c.focusPreset;
     d.focusRunning = c.focusRunning != 0;
+    // (0 from a mod built before it: the core's struct starts zeroed and the mod writes only its own size)
+    d.focusRefusedScale = std::isfinite(c.focusRefusedScale) && c.focusRefusedScale > 0 ? c.focusRefusedScale : 0;
     return d;
 }
 

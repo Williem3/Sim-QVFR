@@ -47,7 +47,6 @@ constexpr MenuKey kMenuKeyOf[] = {MenuKey::Up, MenuKey::Down, MenuKey::Left, Men
 // asked (percent). The mod's render scale is the core's `asked`: one that isn't the player's hasn't been taken yet (its
 // slider settle time, or a mod without it).
 MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
-    (void)d;
     const mv12::UpscaleState u = mv12::focus_upscale_state();
     MenuFocusMode m;
     if (!u.seen) return m;
@@ -55,6 +54,12 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
     const double asked = askedPercent / 100.0;
     using O = mv12::UpscaleOff;
+    // The mod couldn't make this mode's upscaler (SqvfrFocusDlssState::focusRefusedScale; 0 from a mod without it):
+    // DLAA until another mode is asked, no timed retry.
+    if (asked < 1.0 && d.focusRefusedScale > 0 && std::fabs(d.focusRefusedScale - asked) < 0.006) {
+        m.off = FocusModeOff::Refused;
+        return m;
+    }
     if (asked < 1.0 && std::fabs(u.asked - asked) > 0.006) {
         m.off = FocusModeOff::ModNotAsked;
         return m;

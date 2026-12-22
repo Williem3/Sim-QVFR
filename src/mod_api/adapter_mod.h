@@ -48,7 +48,7 @@ public:
         simqvfr::FocusDlssState d;
         if (!i_.dlss_state(d))
             return false;
-        out = to_c(d);
+        sqvfr::write_sized(&out, to_c(d));  // (no further than the core's struct: an older core's is smaller)
         return true;
     }
     bool allowed(const wchar_t* ini, char* why, uint32_t whyBytes) override {

@@ -796,7 +796,7 @@ pass and switches them in. What each side does:
   second N focus view(s) upscaled, N image(s) published ...; held: ...`. Your upscaler keys its feature on all four
   sizes (`width`, `height`, `outWidth`, `outHeight`): DLAA at one output and a lower mode at a larger one can draw the
   same input size. Send the player's mode once their slider rests (the ACE mod waits 500 ms, the core's focus-texture
-  settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size). Once your upscaler has done a focus view, FSR
+  settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size); say which mode in `SqvfrFocusDlssState.focusRefusedScale` (appended 2026-12-22; 0 none) from your focus-image table's `dlss_state`, and keep it refused until the player asks another mode (no timed retry): the headset menu's Focus views row says so. The menu reads the rest from the core: `(DLAA now)` on the row and a note naming why (your mod hasn't sent the mode, the key off, focus textures off or refused, the game's MSAA, no focus AA, starting). Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
@@ -1243,7 +1243,7 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 | `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
 | `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
 | `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
-| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu. |
+| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu (`focusRefusedScale`, appended 2026-12-22: a focus mode your upscaler couldn't make). |
 | `set_stock` | optional | The showcase's Stock: no focus views. |
 | `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
 

@@ -883,6 +883,10 @@ typedef struct SqvfrFocusDlssState {
     uint32_t width, height, outWidth, outHeight;  /* the eyes' feature as made */
     int32_t eyePreset, focusPreset;
     int32_t focusRunning;
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale (SqvfrD3D12MultiViewFrame::renderScale) whose
+     * upscaler the mod couldn't make (e.g. NVIDIA's NGX refused it): the mod draws at 1 (DLAA) until the player asks
+     * another mode, never retrying it on a timer; the headset menu says so. 0, and a mod built before it: none. */
+    float focusRefusedScale;
 } SqvfrFocusDlssState;
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye

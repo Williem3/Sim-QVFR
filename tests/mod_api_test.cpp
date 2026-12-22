@@ -1796,8 +1796,10 @@ public:
         out.eyePreset = 6;
         out.focusPreset = 11;
         out.focusRunning = true;
+        out.focusRefusedScale = refusedScale;
         return true;
     }
+    float refusedScale = 0.67f;
 };
 
 class ImagesAdapter final : public GameAdapter {
@@ -1895,6 +1897,42 @@ void focus_images_through_the_tables() {
     check(images->dlss_state(d) && d.seen && !d.forcedDlaa && d.gameQuality == 5 && d.width == 2000 &&
               d.outHeight == 1900 && d.eyePreset == 6 && d.focusPreset == 11 && d.focusRunning,
           "what DLSS runs comes back");
+    // The mode the mod's upscaler couldn't make (appended 2026-12-22): through both tables; a mod built before it
+    // (its struct cut before the field) reads 0 (none); a core built before it gets no byte past its own size.
+    // Control: the cut struct read past its size.
+    {
+        const bool through = d.focusRefusedScale == 0.67f;
+        SqvfrFocusDlssState modSide = sqvfr::sized<SqvfrFocusDlssState>();
+        modSide.seen = 1;
+        modSide.focusRefusedScale = 0.5f;  // (in memory past an older mod's struct: never written by it)
+        const uint32_t cut = static_cast<uint32_t>(offsetof(SqvfrFocusDlssState, focusRefusedScale));
+        SqvfrFocusDlssState coreSide = sqvfr::sized<SqvfrFocusDlssState>();
+        std::memcpy(&coreSide, &modSide, cut);  // (an older mod's write_sized: its own size)
+        const float older = simqvfr::mod_api::from_c(coreSide).focusRefusedScale;
+        SqvfrFocusDlssState naive = sqvfr::sized<SqvfrFocusDlssState>();
+        std::memcpy(&naive, &modSide, sizeof(naive));  // (the control: past the older mod's size)
+        const float naiveRead = simqvfr::mod_api::from_c(naive).focusRefusedScale;
+        struct OldCore {
+            SqvfrFocusDlssState s;
+        } oldCore{};
+        unsigned char* const raw = reinterpret_cast<unsigned char*>(&oldCore.s);
+        std::memset(raw, 0xAB, sizeof(oldCore.s));
+        oldCore.s.size = cut;  // (an older core's struct: as far as focusRunning)
+        sqvfr::write_sized(&oldCore.s, simqvfr::mod_api::to_c(d));
+        const bool untouched = raw[cut] == 0xAB && raw[sizeof(oldCore.s) - 1] == 0xAB && oldCore.s.size == cut &&
+                               oldCore.s.focusRunning == 1;
+        const bool layout = offsetof(SqvfrFocusDlssState, focusRefusedScale) ==
+                            offsetof(SqvfrFocusDlssState, focusRunning) + sizeof(int32_t);
+        const bool ok = through && older == 0 && untouched && layout;
+        std::printf(
+            "mod_api gate focus refused mode: through the tables %.2f, an older mod's struct reads %.2f, an older "
+            "core's struct untouched past its size %d, layout %d -> %s\n",
+            d.focusRefusedScale, older, untouched ? 1 : 0, layout ? 1 : 0, ok ? "PASS" : "CHECK (see the numbers)");
+        std::printf("mod_api gate focus refused mode control: the older mod's struct read past its size %.2f -> %s\n",
+                    naiveRead, naiveRead != 0 ? "FAIL as it must" : "CHECK (it read 0)");
+        check(ok && naiveRead != 0,
+              "focusRefusedScale: forwarded, 0 from an older mod, nothing written past an older core's struct");
+    }
 
     simqvfr::FocusImage f;
     check(images->focus_image(f) && reinterpret_cast<uintptr_t>(f.image) == 0x1230 && f.state == 0x800 &&

@@ -1284,6 +1284,7 @@ public:
         out.eyePreset = d.eyePreset;
         out.focusPreset = d.focusPreset;
         out.focusRunning = d.focusRunning;
+        out.focusRefusedScale = sd.refusedShare.load();  // (the mode NGX refused: DLAA until another is asked)
         return true;
     }
     bool allowed(const wchar_t* ini, std::string& why) override { return simqvfr::ace_fingerprints_start(ini, &why); }

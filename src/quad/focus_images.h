@@ -151,6 +151,7 @@ struct FocusDlssState {
     unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;  // the eyes' feature as made
     int eyePreset = 0, focusPreset = 0;  // as used (the game's own preset when not overridden)
     bool focusRunning = false;
+    float focusRefusedScale = 0;  // a focus mode the mod could not make (0: none): DLAA until another is asked
 };
 
 class FocusImages {
