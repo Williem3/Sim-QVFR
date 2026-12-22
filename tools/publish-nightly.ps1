@@ -187,7 +187,7 @@ $log = @(Invoke-Git log --no-merges --format='- %s (%h)' $logRange)
 $modSources = @{
     scs    = @('src/games/scssoftware/')
     xplane = @('src/games/xplane/')
-    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h')
+    ace    = @('src/games/ace/', 'src/probe/focus_ngx/', 'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h')
     lmu    = @('src/games/lmu/')
     rf2    = @('src/games/rf2/')
     acc    = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',

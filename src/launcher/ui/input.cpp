@@ -28,7 +28,7 @@ void activate(Ctl id, int option) {
         return;
     if (game_picker_press(id, option))  // the game picker and More games (game_picker_ui.cpp)
         return;
-    if (mods_press(id, option))  // the Mods card (pane_mods.cpp)
+    if (mods_press(id, option))  // the Mods card (pane_mods/mod_settings.cpp)
         return;
     switch (id) {
     case kPage:

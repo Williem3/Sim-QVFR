@@ -1,4 +1,4 @@
-// The clean mirror's D3D12 -> D3D11 sharing (layer/mirror.cpp): the game's D3D12 device makes the shared slots
+// The clean mirror's D3D12 -> D3D11 sharing (layer/mirror/): the game's D3D12 device makes the shared slots
 // (CreateCommittedResource, D3D12_HEAP_FLAG_SHARED, ALLOW_RENDER_TARGET, CreateSharedHandle), the mirror's own D3D11
 // device opens them (OpenSharedResource1) and reads them through a typed view. A typeless slot can be refused:
 // E_INVALIDARG opening a TYPELESS slot (format 27) on an RTX 5070 Ti (recon: ace/clean-mirror). This prints, per

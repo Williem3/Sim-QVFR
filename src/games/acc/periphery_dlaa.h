@@ -1,7 +1,7 @@
 // ACC's periphery at DLAA in every in-game DLSS mode, on the API path (api_focus.h), at NVIDIA's NGX API only: ACC's own
 // DLSS (NVIDIA's UE4 plugin, linked into the exe) asks NGX's optimal-settings query for its render size in the chosen
 // mode, and that answer is made render = output, so ACC draws its eyes at the full size it was offered and its DLSS
-// only antialiases them (ACC has no DLAA mode of its own). As ACE's API path does (probe/focus_ngx.cpp, D3D12), here
+// only antialiases them (ACC has no DLAA mode of its own). As ACE's API path does (probe/focus_ngx/, D3D12), here
 // through the driver's _nvngx.dll D3D11 exports: the parameter bags it hands out carry the query's callback (in the
 // nvngx_dlss.dll ACC loaded), which is detoured; ACC's SuperSampling features are made with DLAA's quality value when
 // their render size is their output size. Nothing of ACC's code or memory is touched.

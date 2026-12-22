@@ -227,7 +227,9 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
-  src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
+  src/games/ace/mod_entry.cpp src/probe/focus_ngx/eye_features.cpp
+  src/probe/focus_ngx/framegen_inputs.cpp src/probe/focus_ngx/hooks.cpp src/probe/focus_ngx/own_feature.cpp
+  src/probe/focus_ngx/state.cpp)
 
 # Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
 # The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
@@ -273,7 +275,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -363,16 +365,25 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen/state.cpp
+  src/layer/framegen/gpu_cost.cpp src/layer/framegen/keep.cpp src/layer/framegen/warp_d3d11.cpp
+  src/layer/framegen/captures.cpp src/layer/framegen/probes.cpp src/layer/framegen/native_d3d12.cpp
+  src/layer/framegen/interp_d3d11.cpp src/layer/framegen/slot.cpp src/layer/framegen/stats.cpp
+  src/layer/framegen/framegen.cpp src/layer/framegen/live.cpp src/layer/framegen/sweep.cpp
+  src/layer/framegen/selftest.cpp src/layer/framegen_d3d12/state.cpp
+  src/layer/framegen_d3d12/native_device.cpp src/layer/framegen_d3d12/native_interp.cpp
+  src/layer/framegen_d3d12/native_warp.cpp src/layer/framegen_d3d12/selftests.cpp src/layer/framegen_d3d12/bridge.cpp
   src/layer/framegen_paced/hooks.cpp src/layer/framegen_paced/engine.cpp src/layer/framegen_paced/chains.cpp
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
+  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/mirror/mirror_thread.cpp
+  src/layer/fixed_output.cpp
   src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core d3d11)  # d3d11: the mirror's own device (layer/mirror.cpp)
+target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core d3d11)  # d3d11: the mirror's own device (layer/mirror/mirror_thread.cpp)
 target_precompile_headers(sim_qvfr_layer PRIVATE ${SIM_QVFR_PCH})
 
 add_library(sim_qvfr SHARED src/early_load.cpp src/vk_early_layer.cpp)
@@ -410,7 +421,7 @@ if(SIM_QVFR_SCS_AS_MOD)
   # bridge FSR runs on, as LMU's mod has them; NVIDIA's and AMD's DLLs stay beside the layer (found from the core's folder).
   add_library(sim_qvfr_scs SHARED ${SIM_QVFR_SCS_SOURCES} src/games/scssoftware/mod_export.cpp
     src/mod_api/core_shim.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/probe/d3d11_capture.cpp
-    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp)
   target_include_directories(sim_qvfr_scs PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_scs PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
@@ -499,7 +510,7 @@ if(SIM_QVFR_LMU_AS_MOD)
   # FSR runs on, the DXBC twins it makes), the core's services through the host table (mod_api/core_shim.cpp: logs, code
   # patches, the one MinHook, the D3D11 context hooks, the multi-view shader service, frame parts, the capture hotkey).
   add_library(sim_qvfr_lmu SHARED ${SIM_QVFR_LMU_SOURCES} src/games/lmu/mod_export.cpp src/mod_api/core_shim.cpp
-    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp
     src/engine/d3d11_vtables.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp
     src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
@@ -607,9 +618,12 @@ endif()
 # core and package.ps1 look in <build>/<config>/mods/<id>, and its "sdk"/"abi" stamp in mod.json is package.ps1's job
 # for a first-party mod (the package stamps "sdk" itself).
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
-  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
+  src/games/ac/mod_w0_draws.cpp src/games/ac/mod_w0_copies.cpp src/games/ac/mod_w0_checks.cpp
+  src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w2_atlas.cpp
+  src/games/ac/mod_w2_results.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
-  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
+  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp src/games/ac/mod_fence.cpp
+  src/games/ac/mod_resolve_watch.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
   src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp
   src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp src/games/ac/mod_player.cpp)
@@ -1032,7 +1046,11 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/sdk/cmake/SqvfrMod.cmake)
 sqvfr_add_mod(hello ID hello VERSION 0.1.0 SOURCES sdk/examples/hello/hello.cpp
   MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/mod.json
   SETTINGS ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/settings.json)
-sim_qvfr_test(mod_api_test tests/mod_api_test.cpp)
+sim_qvfr_test(mod_api_test
+  tests/mod_api_test/main.cpp tests/mod_api_test/common.cpp tests/mod_api_test/structs.cpp
+  tests/mod_api_test/trust.cpp tests/mod_api_test/loader.cpp tests/mod_api_test/host_table.cpp
+  tests/mod_api_test/adapter.cpp tests/mod_api_test/framegen.cpp tests/mod_api_test/d3d12_multiview_append.cpp
+  tests/mod_api_test/older_mods.cpp)
 target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
 add_dependencies(mod_api_test sqvfr_mod_hello)
 # Assetto Corsa's mod (built with the SDK alone, above): mod_api_test loads it as the loader does.
@@ -1205,8 +1223,8 @@ target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompi
 
 # The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make) on a WARP device: vectors against the analytic
 # answer for a camera that moves, turns and both, the head's box and removal, refusals, two purposes, the state put back
-# (tests/vectors_service_test.cpp).
-sim_qvfr_test(vectors_service_test tests/vectors_service_test.cpp)
+# (tests/vectors_service_test/).
+sim_qvfr_test(vectors_service_test tests/vectors_service_test/main.cpp)
 target_include_directories(vectors_service_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(vectors_service_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(vectors_service_test PRIVATE /W4 /permissive- /utf-8)
@@ -1803,8 +1821,10 @@ sim_qvfr_test(look_to_show_test tests/look_to_show_test.cpp)
 target_include_directories(look_to_show_test PRIVATE src)
 target_compile_definitions(look_to_show_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
-# Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
-sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)
+# Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test/).
+sim_qvfr_test(settings_menu_test
+  tests/settings_menu_test/main.cpp tests/settings_menu_test/common.cpp tests/settings_menu_test/menu_basics.cpp
+  tests/settings_menu_test/pages.cpp tests/settings_menu_test/focus_shape.cpp tests/settings_menu_test/ini_and_dlss.cpp)
 target_include_directories(settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 # The documented ini, for timing a menu step on a file of its size (each ini write rewrites it).
@@ -1928,7 +1948,9 @@ add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
   src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/pane_streaming.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods/actions.cpp
+  src/launcher/ui/pane_mods/list.cpp src/launcher/ui/pane_mods/details.cpp src/launcher/ui/pane_mods/mod_settings.cpp
+  src/launcher/ui/pane_mods/game_cards.cpp src/launcher/ui/pane_streaming.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
   src/launcher/ui/input.cpp src/launcher/ui/tray.cpp)
@@ -1984,7 +2006,10 @@ target_include_directories(launcher_test PRIVATE src)
 target_compile_definitions(launcher_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(launcher_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(launcher_test PRIVATE sim_qvfr_launcher_shared)
-sim_qvfr_test(launcher_state_test tests/launcher_state_test.cpp)
+sim_qvfr_test(launcher_state_test
+  tests/launcher_state_test/main.cpp tests/launcher_state_test/crash_launch.cpp tests/launcher_state_test/logs_sessions.cpp
+  tests/launcher_state_test/game_settings.cpp tests/launcher_state_test/mods.cpp tests/launcher_state_test/layer_registration.cpp
+  tests/launcher_state_test/upscaler.cpp)
 target_include_directories(launcher_state_test PRIVATE src)
 target_compile_definitions(launcher_state_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(launcher_state_test PRIVATE /W4 /permissive- /utf-8)

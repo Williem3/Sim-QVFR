@@ -1,4 +1,4 @@
-// Small Direct3D 11 pieces the views' upscalers share (dlss_views.cpp, nr_views.cpp): the tagged log line, the
+// Small Direct3D 11 pieces the views' upscalers share (dlss_views/, nr_views.cpp): the tagged log line, the
 // once-a-session give-up, and the plain resources both make the same way.
 #pragma once
 

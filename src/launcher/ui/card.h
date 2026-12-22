@@ -154,7 +154,7 @@ Card layers_card();
 bool picture_core_card(const std::string& id, Card& out);
 bool headset_core_card(const std::string& id, Card& out);
 bool game_core_card(const std::string& id, Card& out);
-// A tab's cards for the shown game (pane_mods.cpp): Sim-QVFR's in today's order, or for a game a mod adds with a
+// A tab's cards for the shown game (pane_mods/): Sim-QVFR's in today's order, or for a game a mod adds with a
 // layout.json, that layout's (Picture's and Headset's places; the Game tab is always Sim-QVFR's); then the mods'
 // sections that name that tab, each a card "From <mod>".
 std::vector<Card> tab_cards(Tab tab);
