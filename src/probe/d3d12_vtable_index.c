@@ -129,18 +129,42 @@ size_t simqvfr_slot_RSSetShadingRateImage(void) {
     return SLOT(ID3D12GraphicsCommandList5Vtbl, RSSetShadingRateImage);
 }
 /* Focus groups (multi-view core): the list's other calls a recorded focus draw can't be moved across. */
-size_t simqvfr_slot_ClearState(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ClearState); }
-size_t simqvfr_slot_DiscardResource(void) { return SLOT(ID3D12GraphicsCommandListVtbl, DiscardResource); }
-size_t simqvfr_slot_CopyTiles(void) { return SLOT(ID3D12GraphicsCommandListVtbl, CopyTiles); }
-size_t simqvfr_slot_SOSetTargets(void) { return SLOT(ID3D12GraphicsCommandListVtbl, SOSetTargets); }
-size_t simqvfr_slot_AtomicCopyBufferUINT(void) { return SLOT(ID3D12GraphicsCommandList1Vtbl, AtomicCopyBufferUINT); }
-size_t simqvfr_slot_AtomicCopyBufferUINT64(void) { return SLOT(ID3D12GraphicsCommandList1Vtbl, AtomicCopyBufferUINT64); }
-size_t simqvfr_slot_OMSetDepthBounds(void) { return SLOT(ID3D12GraphicsCommandList1Vtbl, OMSetDepthBounds); }
-size_t simqvfr_slot_SetSamplePositions(void) { return SLOT(ID3D12GraphicsCommandList1Vtbl, SetSamplePositions); }
-size_t simqvfr_slot_ResolveSubresourceRegion(void) { return SLOT(ID3D12GraphicsCommandList1Vtbl, ResolveSubresourceRegion); }
-size_t simqvfr_slot_SetProtectedResourceSession(void) { return SLOT(ID3D12GraphicsCommandList3Vtbl, SetProtectedResourceSession); }
-size_t simqvfr_slot_InitializeMetaCommand(void) { return SLOT(ID3D12GraphicsCommandList4Vtbl, InitializeMetaCommand); }
-size_t simqvfr_slot_ExecuteMetaCommand(void) { return SLOT(ID3D12GraphicsCommandList4Vtbl, ExecuteMetaCommand); }
+size_t simqvfr_slot_ClearState(void) {
+    return SLOT(ID3D12GraphicsCommandListVtbl, ClearState);
+}
+size_t simqvfr_slot_DiscardResource(void) {
+    return SLOT(ID3D12GraphicsCommandListVtbl, DiscardResource);
+}
+size_t simqvfr_slot_CopyTiles(void) {
+    return SLOT(ID3D12GraphicsCommandListVtbl, CopyTiles);
+}
+size_t simqvfr_slot_SOSetTargets(void) {
+    return SLOT(ID3D12GraphicsCommandListVtbl, SOSetTargets);
+}
+size_t simqvfr_slot_AtomicCopyBufferUINT(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, AtomicCopyBufferUINT);
+}
+size_t simqvfr_slot_AtomicCopyBufferUINT64(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, AtomicCopyBufferUINT64);
+}
+size_t simqvfr_slot_OMSetDepthBounds(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, OMSetDepthBounds);
+}
+size_t simqvfr_slot_SetSamplePositions(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, SetSamplePositions);
+}
+size_t simqvfr_slot_ResolveSubresourceRegion(void) {
+    return SLOT(ID3D12GraphicsCommandList1Vtbl, ResolveSubresourceRegion);
+}
+size_t simqvfr_slot_SetProtectedResourceSession(void) {
+    return SLOT(ID3D12GraphicsCommandList3Vtbl, SetProtectedResourceSession);
+}
+size_t simqvfr_slot_InitializeMetaCommand(void) {
+    return SLOT(ID3D12GraphicsCommandList4Vtbl, InitializeMetaCommand);
+}
+size_t simqvfr_slot_ExecuteMetaCommand(void) {
+    return SLOT(ID3D12GraphicsCommandList4Vtbl, ExecuteMetaCommand);
+}
 size_t simqvfr_slot_BuildRaytracingAccelerationStructure(void) {
     return SLOT(ID3D12GraphicsCommandList4Vtbl, BuildRaytracingAccelerationStructure);
 }
@@ -150,12 +174,24 @@ size_t simqvfr_slot_EmitRaytracingAccelerationStructurePostbuildInfo(void) {
 size_t simqvfr_slot_CopyRaytracingAccelerationStructure(void) {
     return SLOT(ID3D12GraphicsCommandList4Vtbl, CopyRaytracingAccelerationStructure);
 }
-size_t simqvfr_slot_SetPipelineState1(void) { return SLOT(ID3D12GraphicsCommandList4Vtbl, SetPipelineState1); }
-size_t simqvfr_slot_DispatchRays(void) { return SLOT(ID3D12GraphicsCommandList4Vtbl, DispatchRays); }
-size_t simqvfr_slot_OMSetFrontAndBackStencilRef(void) { return SLOT(ID3D12GraphicsCommandList8Vtbl, OMSetFrontAndBackStencilRef); }
-size_t simqvfr_slot_RSSetDepthBias(void) { return SLOT(ID3D12GraphicsCommandList9Vtbl, RSSetDepthBias); }
+size_t simqvfr_slot_SetPipelineState1(void) {
+    return SLOT(ID3D12GraphicsCommandList4Vtbl, SetPipelineState1);
+}
+size_t simqvfr_slot_DispatchRays(void) {
+    return SLOT(ID3D12GraphicsCommandList4Vtbl, DispatchRays);
+}
+size_t simqvfr_slot_OMSetFrontAndBackStencilRef(void) {
+    return SLOT(ID3D12GraphicsCommandList8Vtbl, OMSetFrontAndBackStencilRef);
+}
+size_t simqvfr_slot_RSSetDepthBias(void) {
+    return SLOT(ID3D12GraphicsCommandList9Vtbl, RSSetDepthBias);
+}
 size_t simqvfr_slot_IASetIndexBufferStripCutValue(void) {
     return SLOT(ID3D12GraphicsCommandList9Vtbl, IASetIndexBufferStripCutValue);
 }
-size_t simqvfr_slot_SetProgram(void) { return SLOT(ID3D12GraphicsCommandList10Vtbl, SetProgram); }
-size_t simqvfr_slot_DispatchGraph(void) { return SLOT(ID3D12GraphicsCommandList10Vtbl, DispatchGraph); }
+size_t simqvfr_slot_SetProgram(void) {
+    return SLOT(ID3D12GraphicsCommandList10Vtbl, SetProgram);
+}
+size_t simqvfr_slot_DispatchGraph(void) {
+    return SLOT(ID3D12GraphicsCommandList10Vtbl, DispatchGraph);
+}
