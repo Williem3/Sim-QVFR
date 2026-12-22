@@ -365,7 +365,9 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp src/layer/offered_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12/state.cpp
+  src/layer/framegen_d3d12/native_device.cpp src/layer/framegen_d3d12/native_interp.cpp
+  src/layer/framegen_d3d12/native_warp.cpp src/layer/framegen_d3d12/selftests.cpp src/layer/framegen_d3d12/bridge.cpp
   src/layer/framegen_paced/hooks.cpp src/layer/framegen_paced/engine.cpp src/layer/framegen_paced/chains.cpp
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
