@@ -2725,7 +2725,8 @@ void make_flag_twin(Job& job) {
                  static_cast<void*>(job.game), f.why.empty() ? "D3D12 refused its pipeline" : f.why.c_str());
         return;
     }
-    // (focus groups: a focus draw that writes a UAV is never moved past the eyes' draws)
+    // (focus groups: a focus draw that writes a UAV is never moved past the eyes' draws; VS and PS are all a twinned
+    // pipeline runs: one with a GS, HS or DS gets no twin, copy_stream refuses it)
     const int vsUav = psv_declares_uav(job.vs.data(), job.vs.size());
     const int psUav = job.ps.empty() ? 0 : psv_declares_uav(job.ps.data(), job.ps.size());
     bool published = false;
@@ -3939,6 +3940,7 @@ enum GroupWhy : uint8_t {
     kGrpOurs,       // our own work on the list (focus AA, a mask index copy, the projections' copy, a whole clear)
     kGrpClose,      // the list closed
     kGrpFull,       // the group's storage full
+    kGrpVbHigh,     // vertex buffer slots 16-31 set (the shadow follows 0-15)
     kGrpWhys
 };
 constexpr const char* kGroupWhyNames[kGrpWhys] = {"targets",
@@ -3955,7 +3957,8 @@ constexpr const char* kGroupWhyNames[kGrpWhys] = {"targets",
                                                   "raster state not followed",
                                                   "our own work",
                                                   "the list's close",
-                                                  "the group full"};
+                                                  "the group full",
+                                                  "vertex buffer slots past 15"};
 // Stereo draws of a list with a whole set drawn per draw as before, and why.
 enum GroupKeep : uint8_t {
     kKeepOff,           // grouping off (the key, or the state hooks not in at the list's reset)
@@ -4555,12 +4558,14 @@ void comp_restore(List* l, ListState& s) {
 std::atomic<bool> groupKey{true};       // [experiment] ace_multiview_focus_group (each list takes it at its reset)
 std::atomic<uint64_t> stateHookGen{0};  // the state hooks went in or out (a list reset before: nothing recorded)
 extern bool aaStateHooked;
+extern bool groupHooksIn;
 std::atomic<uint64_t> grpGroups{0}, grpDraws{0}, grpFlushes[kGrpWhys] = {}, grpKept[kKeeps] = {};
 std::atomic<uint64_t> grpRecordTicks{0}, grpRecordsTimed{0}, grpReplayTicks{0};
 // (the tests' controls) the low bits: reasons that don't replay the group; the state left out, the order reversed
 std::atomic<uint32_t> grpTest{0};
 constexpr uint32_t kGrpTestNoConsts = 1u << 30, kGrpTestReversed = 1u << 31;
 constexpr uint32_t kGrpTestPassStays = 1u << 28, kGrpTestNoAfterEi = 1u << 29;
+constexpr uint32_t kGrpTestHooksRefused = 1u << 27, kGrpTestNoPutBack = 1u << 26;
 constexpr uint32_t kGroupMostDraws = 2048;
 void group_flush(List* l, ListState& s, uint8_t why);
 void group_said(bool change);
@@ -4796,7 +4801,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
             s.splitEyesTwin = mipTwins.load(std::memory_order_relaxed) &&
                               periphery_mip_clamp(mipEyes.load(std::memory_order_relaxed)) > 0;
         // Focus groups: with a set, the key on, and the hooks that follow the graphics state in before this recording.
-        s.grp.on = s.comp && groupKey.load(std::memory_order_relaxed) && aaStateHooked &&
+        s.grp.on = s.comp && groupKey.load(std::memory_order_relaxed) && aaStateHooked && groupHooksIn &&
                    recording.load(std::memory_order_relaxed) && l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
         s.grp.hookGen = stateHookGen.load(std::memory_order_relaxed);
     }
@@ -5954,6 +5959,7 @@ void STDMETHODCALLTYPE topologyHook(List* l, D3D12_PRIMITIVE_TOPOLOGY t) {
     topologyOriginal(l, t);
 }
 void STDMETHODCALLTYPE vbHook(List* l, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
+    if (n && start + n > 16) grp_flush(l, kGrpVbHigh);  // (a recorded draw drawn with the slots it was recorded with)
     if (!ownCalls) {
         const AaStateClock clock;
         ListState& s = state_of(l);
@@ -6089,6 +6095,7 @@ void** grpList8Vtable = nullptr;
 void** grpList9Vtable = nullptr;
 void** grpList10Vtable = nullptr;
 bool aaStateHooked = false;
+bool groupHooksIn = false;  // focus groups' own flush hooks in (a refusal turns groups off, nothing else)
 // (focus culling) an immediate write into a followed buffer: ours can't follow it
 using WriteImmediateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList2*, UINT,
                                                   const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER*,
@@ -6175,15 +6182,36 @@ void STDMETHODCALLTYPE soHook(List* l, UINT start, UINT n, const D3D12_STREAM_OU
     }
     soOriginal(l, start, n, v);
 }
+// Slots another hook took after ours (found so when ours go out): ours stays in under it as a pass-through, since
+// writing our original back would remove the other's hook; going in again then leaves the slot as it is (patching over
+// the other's would make it call itself).
+std::vector<std::pair<void**, size_t>> slotsLeftIn;
+bool state_patch(void** vt, size_t slot, void* hook, void** original, bool on) {
+    if (!vt) return true;
+    const std::pair<void**, size_t> key{vt, slot};
+    const auto left = std::find(slotsLeftIn.begin(), slotsLeftIn.end(), key);
+    if (on) {
+        if (left == slotsLeftIn.end()) return vtable_patch(vt, slot, hook, original);
+        slotsLeftIn.erase(left);
+        return true;
+    }
+    if (left != slotsLeftIn.end() || vt[slot] == *original) return true;
+    if (vt[slot] == hook) {
+        void* dummy = nullptr;
+        return vtable_patch(vt, slot, *original, &dummy);
+    }
+    slotsLeftIn.push_back(key);
+    logf(
+        "d3d12 multiview: state hooks: slot %zu left in as a pass-through: another hook took it after ours (putting "
+        "ours back would remove that one)",
+        slot);
+    return true;
+}
 template <class H>
 bool group_patch(void** vt, size_t slot, bool on) {
-    if (!vt) return true;
-    void* dummy = nullptr;
-    return on ? vtable_patch(vt, slot, reinterpret_cast<void*>(&H::hook), reinterpret_cast<void**>(&H::original))
-              : vtable_patch(vt, slot, reinterpret_cast<void*>(H::original), &dummy);
+    return state_patch(vt, slot, reinterpret_cast<void*>(&H::hook), reinterpret_cast<void**>(&H::original), on);
 }
 bool group_hooks(bool on) {
-    void* dummy = nullptr;
     return group_patch<GhClearState>(aaListVtable, simqvfr_slot_ClearState(), on) &&
            group_patch<GhDiscard>(aaListVtable, simqvfr_slot_DiscardResource(), on) &&
            group_patch<GhCopyTiles>(aaListVtable, simqvfr_slot_CopyTiles(), on) &&
@@ -6191,10 +6219,8 @@ bool group_hooks(bool on) {
            group_patch<GhEndQuery>(aaListVtable, simqvfr_slot_EndQuery(), on) &&
            group_patch<GhResolveQuery>(aaListVtable, simqvfr_slot_ResolveQueryData(), on) &&
            group_patch<GhBundle>(aaListVtable, simqvfr_slot_ExecuteBundle(), on) &&
-           (on ? vtable_patch(aaListVtable, simqvfr_slot_SOSetTargets(), reinterpret_cast<void*>(&soHook),
-                              reinterpret_cast<void**>(&soOriginal))
-               : vtable_patch(aaListVtable, simqvfr_slot_SOSetTargets(), reinterpret_cast<void*>(soOriginal),
-                              &dummy)) &&
+           state_patch(aaListVtable, simqvfr_slot_SOSetTargets(), reinterpret_cast<void*>(&soHook),
+                       reinterpret_cast<void**>(&soOriginal), on) &&
            group_patch<GhAtomic>(aaList1Vtable, simqvfr_slot_AtomicCopyBufferUINT(), on) &&
            group_patch<GhAtomic64>(aaList1Vtable, simqvfr_slot_AtomicCopyBufferUINT64(), on) &&
            group_patch<GhDepthBounds>(aaList1Vtable, simqvfr_slot_OMSetDepthBounds(), on) &&
@@ -6217,10 +6243,8 @@ bool group_hooks(bool on) {
 }
 bool aa_state_hooks(bool on) {
     if (on == aaStateHooked || !aaListVtable) return on == aaStateHooked;
-    void* dummy = nullptr;
     const auto set = [&](void** vt, size_t slot, void* hook, void** original) {
-        if (!vt) return true;
-        return on ? vtable_patch(vt, slot, hook, original) : vtable_patch(vt, slot, *original, &dummy);
+        return state_patch(vt, slot, hook, original, on);
     };
     bool ok = set(aaListVtable, simqvfr_slot_SetGraphicsRootConstantBufferView(), reinterpret_cast<void*>(&gfxCbvHook),
                   reinterpret_cast<void**>(&gfxCbvOriginal)) &&
@@ -6255,9 +6279,16 @@ bool aa_state_hooks(bool on) {
               set(aaList5Vtable, simqvfr_slot_RSSetShadingRate(), reinterpret_cast<void*>(&shadingRateHook),
                   reinterpret_cast<void**>(&shadingRateOriginal)) &&
               set(aaList5Vtable, simqvfr_slot_RSSetShadingRateImage(), reinterpret_cast<void*>(&shadingImageHook),
-                  reinterpret_cast<void**>(&shadingImageOriginal)) &&
-              group_hooks(on);
+                  reinterpret_cast<void**>(&shadingImageOriginal));
     if (ok) aaStateHooked = on;
+    // (focus groups' flush hooks apart: one refused turns groups off, never the state hooks or the stages using them)
+    const bool grpOk =
+        (ok || !on) && (grpTest.load(std::memory_order_relaxed) & kGrpTestHooksRefused) == 0 ? group_hooks(on) : false;
+    groupHooksIn = on && ok && grpOk;
+    if (on && ok && !grpOk)
+        logf(
+            "d3d12 multiview: focus groups: a flush hook refused: focus groups off (each focus draw bound and drawn "
+            "as before); the state hooks and every stage stay in");
     stateHookGen.fetch_add(1, std::memory_order_relaxed);  // (lists reset before follow no group: latched off)
     logf("d3d12 multiview: focus aa: the deferred redraw's state hooks %s%s", on ? "in" : "out",
          ok ? "" : " (a slot refused)");
@@ -7825,8 +7856,11 @@ void group_flush(List* l, ListState& s, uint8_t why) {
                 l->IASetVertexBuffers(static_cast<UINT>(std::countr_zero(m)), 1, &g.vbViews[d.vbAt + moved + k]);
             vbs |= d.vbMoved;
         };
-        if (!reversed) {
-            for (const GroupOp& op : g.ops) op.kind == kGopDraw ? draw(g.recs[op.v]) : apply(op);
+        if (!reversed) {  // (up to the last draw: what the game set after it is in the list already, the put-back)
+            size_t end = 0;
+            for (size_t k = 0; k < g.ops.size(); ++k)
+                if (g.ops[k].kind == kGopDraw) end = k + 1;
+            for (size_t k = 0; k < end; ++k) g.ops[k].kind == kGopDraw ? draw(g.recs[g.ops[k].v]) : apply(g.ops[k]);
         } else {  // (the tests' control: each draw with its own state, the last first)
             for (size_t k = g.ops.size(); k-- > 0;) {
                 if (g.ops[k].kind != kGopDraw) continue;
@@ -7836,51 +7870,55 @@ void group_flush(List* l, ListState& s, uint8_t why) {
             }
         }
         // Put back: the list's pipeline, root signature and arguments as its hooks and our bookkeeping have them.
-        if (ID3D12PipelineState* now = s.boundTwin ? s.boundTwin : s.gamePso; now && now != pso) psoOriginal(l, now);
-        if (rootMoved && root != s.gfxRoot && s.gfxRoot) l->SetGraphicsRootSignature(s.gfxRoot);
-        const uint64_t back = rootMoved ? g.set : touched & g.set;
-        for (uint64_t m = back; m; m &= m - 1) {
-            const UINT i = static_cast<UINT>(std::countr_zero(m));
-            switch (g.kind[i]) {
-                case kParamTable:
-                    l->SetGraphicsRootDescriptorTable(i, {g.val[i]});
-                    break;
-                case kParamCbv:
-                    if (g.val[i]) l->SetGraphicsRootConstantBufferView(i, g.val[i]);
-                    break;
-                case kParamSrv:
-                    if (g.val[i]) l->SetGraphicsRootShaderResourceView(i, g.val[i]);
-                    break;
-                case kParamUav:
-                    if (g.val[i]) l->SetGraphicsRootUnorderedAccessView(i, g.val[i]);
-                    break;
-                case kParamConsts:
-                    for (uint64_t c = s.gfxConsts ? s.gfxConstSet[i] : 0; c;) {
-                        const UINT first = static_cast<UINT>(std::countr_zero(c));
-                        UINT n = 0;
-                        while (first + n < 64 && (c >> (first + n) & 1)) ++n;
-                        l->SetGraphicsRoot32BitConstants(i, n, &s.gfxConsts[i * 64 + first], first);
-                        c &= n >= 64 ? 0 : ~(((1ull << n) - 1) << first);
-                    }
-                    break;
-                default:
-                    break;
+        // (put back whatever the replay changed: the tests' control leaves it out)
+        if (!(test & kGrpTestNoPutBack)) {
+            if (ID3D12PipelineState* now = s.boundTwin ? s.boundTwin : s.gamePso; now && now != pso)
+                psoOriginal(l, now);
+            if (rootMoved && root != s.gfxRoot && s.gfxRoot) l->SetGraphicsRootSignature(s.gfxRoot);
+            const uint64_t back = rootMoved ? g.set : touched & g.set;
+            for (uint64_t m = back; m; m &= m - 1) {
+                const UINT i = static_cast<UINT>(std::countr_zero(m));
+                switch (g.kind[i]) {
+                    case kParamTable:
+                        l->SetGraphicsRootDescriptorTable(i, {g.val[i]});
+                        break;
+                    case kParamCbv:
+                        if (g.val[i]) l->SetGraphicsRootConstantBufferView(i, g.val[i]);
+                        break;
+                    case kParamSrv:
+                        if (g.val[i]) l->SetGraphicsRootShaderResourceView(i, g.val[i]);
+                        break;
+                    case kParamUav:
+                        if (g.val[i]) l->SetGraphicsRootUnorderedAccessView(i, g.val[i]);
+                        break;
+                    case kParamConsts:
+                        for (uint64_t c = s.gfxConsts ? s.gfxConstSet[i] : 0; c;) {
+                            const UINT first = static_cast<UINT>(std::countr_zero(c));
+                            UINT n = 0;
+                            while (first + n < 64 && (c >> (first + n) & 1)) ++n;
+                            l->SetGraphicsRoot32BitConstants(i, n, &s.gfxConsts[i * 64 + first], first);
+                            c &= n >= 64 ? 0 : ~(((1ull << n) - 1) << first);
+                        }
+                        break;
+                    default:
+                        break;
+                }
             }
+            // (our mask table: the list's own back where the replay set one or the root signature moved; our constants'
+            // slot not known any more: bound again at the next focus pass)
+            if (s.maskIndex < 64 && ((touched >> s.maskIndex & 1) || rootMoved) && !(g.set >> s.maskIndex & 1)) {
+                if (s.maskTable) l->SetGraphicsRootDescriptorTable(s.maskIndex, {s.maskTable});
+            }
+            s.cbvSlot = UINT32_MAX;
+            if (topology && s.topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) l->IASetPrimitiveTopology(s.topology);
+            for (uint32_t m = vbs; m; m &= m - 1) {
+                const UINT i = static_cast<UINT>(std::countr_zero(m));
+                l->IASetVertexBuffers(i, 1, (s.vbMask >> i & 1) ? &s.vbs[i] : nullptr);
+            }
+            if (ib) l->IASetIndexBuffer(s.hasIb ? &s.ib : nullptr);
+            if (blend) l->OMSetBlendFactor(s.blend);
+            if (stencil) l->OMSetStencilRef(s.stencilRef);
         }
-        // (our mask table: the list's own back where the replay set one or the root signature moved; our constants'
-        // slot not known any more: bound again at the next focus pass)
-        if (s.maskIndex < 64 && ((touched >> s.maskIndex & 1) || rootMoved) && !(g.set >> s.maskIndex & 1)) {
-            if (s.maskTable) l->SetGraphicsRootDescriptorTable(s.maskIndex, {s.maskTable});
-        }
-        s.cbvSlot = UINT32_MAX;
-        if (topology && s.topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) l->IASetPrimitiveTopology(s.topology);
-        for (uint32_t m = vbs; m; m &= m - 1) {
-            const UINT i = static_cast<UINT>(std::countr_zero(m));
-            l->IASetVertexBuffers(i, 1, (s.vbMask >> i & 1) ? &s.vbs[i] : nullptr);
-        }
-        if (ib) l->IASetIndexBuffer(s.hasIb ? &s.ib : nullptr);
-        if (blend) l->OMSetBlendFactor(s.blend);
-        if (stencil) l->OMSetStencilRef(s.stencilRef);
     }
     if (why == kGrpTargets || why == kGrpClose)
         s.compBound = false;  // (the game binds targets of its own next, or closes the list: no restore needed)
@@ -15139,6 +15177,8 @@ const char* ao_copy(List* l, ListState& s, const AoPipe& pipe) {
 // seven compute shaders of ACE's FSR seen in no dump: each one's DXIL saved once beside the session log
 // (logs\mv12-aa-trace, named by the hash the trace prints), its root arguments at its first dispatch said once, the
 // first four rows of its root CBVs copied on the GPU and said a few frames later. Nothing kept or done with the key off.
+// (ACE game data in the core: FNV-1a hashes of its shader containers, fingerprints, not addresses. A diagnostic list
+// only; the ACE mod has no way to hand the core such a list without a new ABI entry, so it stays here.)
 constexpr uint64_t kAaTraceAsked[] = {0x7a518201dd323b23ull, 0x075d22ec93d20373ull, 0x8ee3f39502c6d024ull,
                                       0xb893ea3b130b6e1cull, 0x65bd724cfa701e12ull, 0xd19595528ef736cfull,
                                       0x3f69e18b981b7efdull};
@@ -15158,8 +15198,7 @@ void aa_trace_save(uint64_t h, const char* why) {
     if (it == aaTraceBytes.end()) {
         logf(
             "d3d12 multiview: focus aa: trace shader: cs %016llx (%s) not saved: its bytes weren't kept (made before "
-            "the key "
-            "was read, or past %zu MB of compute shaders)",
+            "the key was read, or past %zu MB of compute shaders)",
             static_cast<unsigned long long>(h), why, kAaTraceMostBytes >> 20);
         return;
     }
@@ -23020,7 +23059,7 @@ void comp_frame(Geometry& g) {
 namespace {
 // Focus groups: the one line saying whether they are on and why (at instance creation and when the key changes).
 void group_said(bool change) {
-    const bool key = groupKey.load(), hooks = aaStateHooked && recording.load();
+    const bool key = groupKey.load(), hooks = aaStateHooked && groupHooksIn && recording.load();
     if (!opts.focusTextures) {
         if (change)
             logf("d3d12 multiview: focus groups %s (ace_multiview_focus_group=%d): no effect, focus textures are off",
@@ -23058,10 +23097,10 @@ void group_second() {
         if (dv) kept += (kept.empty() ? "" : ", ") + std::to_string(dv) + " " + kGroupKeepNames[i], keptN += dv;
     }
     if (!d[0] && !keptN) return;
-    // Once a session, the second second with split draws (the first may be partial): the share of them grouped, the
-    // most common reasons for the rest; a warning under 90% while the key is on (each kept draw switches targets twice).
-    static int shareSeconds = 0;
-    if (shareSeconds < 2 && ++shareSeconds == 2) {
+    // Once a session, the first second with split draws: the share of them grouped, the most common reasons for the
+    // rest; a warning under 90% while the key is on (each kept draw switches targets twice).
+    static bool shareSaid = false;
+    if (!std::exchange(shareSaid, true)) {
         std::sort(std::begin(keptBy), std::end(keptBy), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::string top;
         for (int i = 0; i < 3 && keptBy[i].first; ++i)
@@ -24530,6 +24569,14 @@ FocusGroupCounts focus_group_counts() {
 }
 void focus_group_test(uint32_t bits) {
     grpTest.store(bits);
+}
+bool focus_group_rehook(bool refuse) {
+    aa_state_hooks(false);
+    const uint32_t was = grpTest.load();
+    grpTest.store(refuse ? was | kGrpTestHooksRefused : was & ~kGrpTestHooksRefused);
+    const bool ok = aa_state_hooks(true);
+    grpTest.store(was);
+    return ok;
 }
 void set_ghost_phase_test(int phase) {
     ghostPhase.store(phase);

@@ -508,11 +508,19 @@ pass and switches them in. What each side does:
   render pass, any barrier, copies, resolves, clears and discards, dispatches, queries and predication, heaps set, a
   bundle, an immediate write, raster state the core doesn't follow (viewports, scissors, depth bounds, ...), another
   draw, the core's own work on the list (`focus_source`, `focus_copy`, `focus_hand_back` included) and the list's
-  close. A stereo draw whose pipeline declares a UAV (or whose shaders don't say), under stream output, inside a
-  render pass, or after a bundle or ClearState in that list stays per draw. Lines: `focus groups ON|off
-  (ace_multiview_focus_group=N): <why>` once and on a change; while groups are drawn: `focus groups: last second N
-  groups of M focus draws (X a group; drawn at: <the most common reasons>), B target binds; K stereo draws kept per
-  draw (<why>); CPU: replays T ms, records U us a draw`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
+  close, and a vertex buffer set at slot 16 or past. An ExecuteIndirect whose command signature sets root constants,
+  root views, vertex or index buffers before its draw is grouped too: after the call the core takes those bindings as
+  D3D12 leaves them (constants 0, null views and buffers: DirectX-Specs, Indirect Drawing, "State leakage"), so a draw
+  after it gets what it would have got per draw; set them again after an ExecuteIndirect before a draw that reads them,
+  as D3D12 requires anyway. A stereo draw whose pipeline declares a UAV (or whose shaders don't say), under stream
+  output, inside a render pass, after a bundle or ClearState in that list, or an ExecuteIndirect whose signature sets
+  more than the core follows or was made for another root signature than the bound one stays per draw. Lines: `focus
+  groups ON|off (ace_multiview_focus_group=N): <why>` once and on a change; while groups are drawn: `focus groups:
+  last second N groups of M focus draws (X a group; drawn at: <the most common reasons>), B target binds; K stereo
+  draws kept per draw (<why>); CPU: replays T ms, records U us a draw`; once a session, at the first second with split
+  draws: `focus groups: [WARNING: only ]P% of the split draws grouped (G of S in the last second); per draw: <the most
+  common reasons>` (the warning under 90%); `focus groups: a flush hook refused: focus groups off ...` when a hook
+  they need can't go in (nothing else is turned off). Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
   that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
   that store by rows 3.w and 5.w (exactly 1 in slice 1); a slot whose mask was written for another set reads the eye
   mask that frame (`a mask written for another set` among the skip reasons). With the post chain off, the final pass

@@ -510,19 +510,23 @@ uint64_t focus_textures_skipped(const char* name);
 void set_focus_group(bool on);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
-// ours, close, full), stereo draws kept per draw by why (GroupKeep: off, render pass, two viewports, UAV, stream
-// output, broken, indirect not followed, indirect of another root signature); target binds (each bind or restore of
-// the focus textures' targets).
+// ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
+// two viewports, UAV, stream output, broken, indirect not followed, indirect of another root signature); target binds
+// (each bind or restore of the focus textures' targets).
 struct FocusGroupCounts {
     uint64_t groups = 0, draws = 0, binds = 0;
-    uint64_t flushes[15] = {};
+    uint64_t flushes[16] = {};
     uint64_t kept[8] = {};
 };
 FocusGroupCounts focus_group_counts();
-// (the tests' controls) bits 0-14: those reasons don't replay the group (close and full always do); 1 << 28: a render
-// pass's end not followed (the list stays "in a render pass"); 1 << 29: the bindings an ExecuteIndirect leaves reset
-// not followed; 1 << 30: the root constants not replayed; 1 << 31: the draws replayed in reverse order.
+// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 26: the
+// replay's put-back left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
+// the bindings an ExecuteIndirect leaves reset not followed; 1 << 30: the root constants not replayed; 1 << 31: the
+// draws replayed in reverse order.
 void focus_group_test(uint32_t bits);
+// (the tests) the state hooks out and in again, the groups' flush hooks refused when `refuse` (groups off, the state
+// hooks in); true when the state hooks are in.
+bool focus_group_rehook(bool refuse);
 // (the tests) [experiment] mv12_aa_trace on or off ("focus aa: trace:" lines).
 void focus_aa_trace_for_tests(bool on);
 // (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it
