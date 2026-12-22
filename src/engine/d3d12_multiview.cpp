@@ -612,27 +612,20 @@ std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
 Geometry slotGeometry[kFrames];  // under geometryLock: what each ring slot's constants were written from (kFrames)
-// Focus quality's jitter (ace_multiview_focus_jitter): the slots whose focus draws ran since the last upscaler trigger
-// (bits) and the last one, followed while a slot may carry the core's shift; the watch over images drawn with two.
+// Focus quality's jitter (ace_multiview_focus_jitter): each list keeps the slots its focus draws used (ListState), the
+// lists submitted up to an upscaler trigger's own submission give its image's (shiftSubmitted), followed while a slot
+// may carry the core's shift; the watch over images drawn with two.
 static_assert(kFrames <= 32, "the slots' bits fit a word");
 std::atomic<bool> shiftWatchOn{false}, shiftFallback{false};
-std::atomic<uint32_t> shiftSlotsUsed{0}, shiftSlotLast{UINT32_MAX};
 std::mutex shiftWatchLock;
 FocusShiftWatch shiftWatch;              // under shiftWatchLock
+ShiftSlotsSubmitted shiftSubmitted;      // under shiftWatchLock
 thread_local float camShift[2][2] = {};  // (camera_motion: the shift its frame's focus depth was drawn with)
 thread_local bool camShiftOn = false;
-void shift_slot_used(uint32_t slot) {
-    if (!shiftWatchOn.load(std::memory_order_relaxed) || slot >= kFrames) return;
-    const uint32_t bit = 1u << slot;
-    if (!(shiftSlotsUsed.load(std::memory_order_relaxed) & bit))
-        shiftSlotsUsed.fetch_or(bit, std::memory_order_relaxed);
-    shiftSlotLast.store(slot, std::memory_order_relaxed);
-}
-// At an upscaler trigger: the slot the image was drawn with (UINT32_MAX: none followed), an image of two counted.
-uint32_t shift_slot_take() {
-    if (!shiftWatchOn.load(std::memory_order_relaxed)) return UINT32_MAX;
-    const uint32_t used = shiftSlotsUsed.exchange(0, std::memory_order_relaxed),
-                   latest = shiftSlotLast.load(std::memory_order_relaxed);
+void shift_slot_used(ListState& s, uint32_t slot);
+// At an upscaler trigger's submission: the slot its image was drawn with (UINT32_MAX: none followed), an image of two
+// counted. `used`/`latest`: the slots of the lists submitted up to it (under shiftWatchLock).
+uint32_t shift_slot_resolve(uint32_t used, uint32_t latest) {
     bool differ = false;
     if (used & (used - 1)) {
         AcquireSRWLockShared(&geometryLock);
@@ -647,7 +640,6 @@ uint32_t shift_slot_take() {
         }
         ReleaseSRWLockShared(&geometryLock);
     }
-    std::lock_guard<std::mutex> lock(shiftWatchLock);
     const bool was = shiftWatch.fallback;
     bool mixedNow = false;
     const uint32_t slot = shiftWatch.take(used, latest, differ, mixedNow);
@@ -661,7 +653,7 @@ uint32_t shift_slot_take() {
         shiftFallback.store(true, std::memory_order_relaxed);
         logf(
             "d3d12 multiview: focus upscale: jitter: ACE's kept for the session: %llu images drawn with two constant "
-            "slots (the game records across our frame call: one image would mix two shifts)",
+            "slots (the lists submitted for one image drew with two shifts)",
             static_cast<unsigned long long>(shiftWatch.mixed));
     }
     return slot;
@@ -4105,6 +4097,8 @@ struct ListState {
     D3D12_RESOURCE_STATES debugState = D3D12_RESOURCE_STATE_RENDER_TARGET;  // its slice 1's state now (bound: RT)
     uint32_t passFocusDraws = 0;                                            // focus passes drawn in the pass so far
     uint32_t focusSlot = 0;  // the constants' ring slot the pass's focus draws read (its geometry: slotGeometry)
+    // Focus quality's jitter: the slots its focus draws used since its reset or its last trigger (bits), the last one
+    uint32_t shiftSlots = 0, shiftLast = UINT32_MAX;
     // The room census (opts.census): the last viewports and the room targets bound.
     uint32_t vpCount = 0;
     D3D12_VIEWPORT vp0{};
@@ -4353,6 +4347,12 @@ struct ListState {
     FocusGroup grp;
     int splitTwinUav = -1;
 };
+// A focus draw's slot, kept by its list (counted for an image once the list is submitted: note_submitted).
+void shift_slot_used(ListState& s, uint32_t slot) {
+    if (!shiftWatchOn.load(std::memory_order_relaxed) || slot >= kFrames) return;
+    s.shiftSlots |= 1u << slot;
+    s.shiftLast = slot;
+}
 enum CullEventKind : uint8_t { kEvWhole, kEvNotWhole, kEvUse };
 SRWLOCK listLock = SRWLOCK_INIT;
 std::unordered_map<List*, std::unique_ptr<ListState>> lists;
@@ -5356,7 +5356,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     Passing p;
     const uint64_t timed = prof_begin(l, s);
     const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
-    shift_slot_used(slot);
+    shift_slot_used(s, slot);
     // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
     // table (its indices copied first: a dispatch, before the twin is bound).
     const std::shared_ptr<const MaskInfo> masks = opts.screenMasks ? per_eye_masks(s.gamePso) : nullptr;
@@ -7606,7 +7606,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
 bool focus_pass(List* l, ListState& s, ID3D12PipelineState* twin, GroupDraw* rec = nullptr) {
     s.focusSlot = list_slot(s);  // (before_draw checked it's there: else the one now, as before)
     if (s.focusSlot == UINT32_MAX) s.focusSlot = frameSlot.load(std::memory_order_acquire);
-    shift_slot_used(s.focusSlot);
+    shift_slot_used(s, s.focusSlot);
     // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
     // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
     bool masksOff = false;
@@ -12135,7 +12135,9 @@ struct AaJob {
     std::shared_ptr<const CompSet> comp;
     uint64_t compEpoch = 0;
     uint32_t compSlot = 0;
-    uint32_t shiftSlot = UINT32_MAX;  // focus quality: the slot whose shift drew its image (shift_slot_take)
+    uint32_t shiftSlot = UINT32_MAX;  // focus quality: the slot whose shift drew its image (at its submission)
+    bool shiftFollowed = false;       // ... followed: its list's slots before the trigger below
+    uint32_t shiftListSlots = 0, shiftListLast = UINT32_MAX;
 };
 // The core's shift a job's image was drawn with (its slot's, when the core's: focus quality's jitter), into `a`.
 void job_shift(const AaJob& j, FocusAaInputs& a) {
@@ -12324,7 +12326,10 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     j.gen = s.recordGen;
     j.exposure = arm ? arm->exposure : nullptr;
     j.comp = s.comp, j.compEpoch = s.compEpoch, j.compSlot = s.compSlot;
-    j.shiftSlot = shift_slot_take();
+    // (its list's slots so far go with the trigger; the list's later draws count for the next image)
+    j.shiftFollowed = shiftWatchOn.load(std::memory_order_relaxed);
+    j.shiftListSlots = s.shiftSlots, j.shiftListLast = s.shiftLast;
+    s.shiftSlots = 0;
     for (int k = 0; k < 3; ++k) aaRoleRoom[k].store(j.in[k], std::memory_order_relaxed);
     if (s.roomWritesFull) {
         aa_not_run(eye, "its list's room writes overflowed (not followed exactly)");
@@ -16315,7 +16320,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
             static_cast<unsigned long long>(s.maskRt.w), s.maskRt.h, scale[0], scale[1], eye ? "right" : "left",
             eye ? "right" : "left", static_cast<void*>(ours.Get()));
     const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
-    shift_slot_used(slot);
+    shift_slot_used(s, slot);
     const uint64_t timed = prof_begin(l, s);
     D3D12_RESOURCE_BARRIER b{};
     b.Transition = {ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest,
@@ -20136,6 +20141,20 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
         for (FinalCapture& f : aaFinals)
             for (UINT i = 0; i < n; ++i)
                 if (f.gameList == cmds[i] && gens[i] == f.gen) f.submitted = true;
+        // Focus quality's jitter: the slots each list drew with, in submission order; a trigger's image takes the
+        // lists submitted before it and its own list's slots before the trigger.
+        std::lock_guard<std::mutex> watch(shiftWatchLock);
+        for (UINT i = 0; i < n; ++i) {
+            if (!st[i]) continue;
+            for (AaJob& j : aaJobs)
+                if (j.shiftFollowed && j.submitted && j.submitSeq == seqs[i]) {
+                    uint32_t used = 0, latest = UINT32_MAX;
+                    shiftSubmitted.take(j.shiftListSlots, j.shiftListLast, used, latest);
+                    j.shiftSlot = shift_slot_resolve(used, latest);
+                    j.shiftFollowed = false;
+                }
+            shiftSubmitted.add(st[i]->shiftSlots, st[i]->shiftLast);
+        }
     }
     AcquireSRWLockExclusive(&closedLock);
     StateBook& book = queueBooks[q];
@@ -24856,7 +24875,7 @@ void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset) {
     if (reset) {
         shiftWatch = FocusShiftWatch{};
         shiftFallback.store(false);
-        shiftSlotsUsed.store(0);
+        shiftSubmitted = ShiftSlotsSubmitted{};
     }
     mixed = shiftWatch.mixed;
     fallback = shiftWatch.fallback;

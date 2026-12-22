@@ -3076,6 +3076,54 @@ void focus_quality_jitter_checks() {
                     eight.fallback, !eight.fallback ? "FAIL as it must" : "CHECK");
         check(ok && !eight.fallback, "focus quality: two slots in one image counted, the game's jitter past 8");
     }
+    // (e) The slots by submission: frame f's lists draw with slot f % 8 (each slot its own shift). Each frame the next
+    // frame's list is recorded before this frame's trigger but submitted after it: not mixed, 12 frames. One image
+    // really drawn from two slots (a list of the next slot submitted before the trigger): mixed. Control: one global
+    // mask at record time, as before: every early-recorded frame counted mixed, the game's jitter past 8.
+    {
+        const auto bit = [](uint32_t f) { return 1u << (f % 8); };
+        mv::ShiftSlotsSubmitted sub;
+        mv::FocusShiftWatch early, control;
+        uint32_t global = 0, drawnOk = 0;
+        bool mixedNow = false;
+        global |= bit(0);  // (frame 0's first list, recorded)
+        sub.add(bit(0), 0);
+        for (uint32_t f = 0; f < 12; ++f) {
+            global |= bit(f + 1);  // the next frame's list recorded early (not submitted yet)
+            global |= bit(f);      // this frame's trigger list, its focus draws before the trigger
+            control.take(global, f % 8, (global & (global - 1)) != 0, mixedNow);
+            global = 0;
+            uint32_t used = 0, latest = UINT32_MAX;
+            sub.take(bit(f), f % 8, used, latest);  // the trigger list submitted
+            drawnOk += early.take(used, latest, (used & (used - 1)) != 0, mixedNow) == f % 8 ? 1 : 0;
+            sub.add(bit(f + 1), (f + 1) % 8);  // the early list submitted after it
+        }
+        mv::ShiftSlotsSubmitted two;
+        mv::FocusShiftWatch real;
+        two.add(bit(1), 1);
+        two.add(bit(2), 2);  // (submitted before the trigger: part of its image)
+        uint32_t used = 0, latest = UINT32_MAX;
+        two.take(bit(2), 2, used, latest);
+        const uint32_t toldSlot = real.take(used, latest, (used & (used - 1)) != 0, mixedNow);
+        const bool realMixed = mixedNow;
+        const bool ok = early.mixed == 0 && !early.fallback && drawnOk == 12 && realMixed && real.mixed == 1 &&
+                        toldSlot == 2 && used == (bit(1) | bit(2));
+        std::printf(
+            "d3d12 multiview gate focus-quality slots by submission: next frame recorded early, 12 frames: mixed=%llu "
+            "slot_right=%u fallback=%d; one image of two submitted slots: mixed=%d (slots %02x, told slot %u) -> "
+            "%s\n",
+            static_cast<unsigned long long>(early.mixed), drawnOk, early.fallback, realMixed, used, toldSlot,
+            ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus-quality slots by submission control: one global mask at record time, "
+            "mixed=%llu "
+            "fallback=%d -> %s\n",
+            static_cast<unsigned long long>(control.mixed), control.fallback,
+            control.fallback ? "FAIL as it must" : "CHECK (the control can't tell)");
+        check(ok && control.fallback,
+              "focus quality: an image's slots are those of the lists submitted for it; the next frame recorded early "
+              "never mixes, one image of two slots does");
+    }
     // Texture detail's levels: -0.58, -0.79, -1 at 67, 58, 50%, the focus clamp -2..0; the eyes' 0..4 (the control).
     {
         const float q = mv::focus_mip_levels(64, 64, 96, 96), b = mv::focus_mip_levels(56, 56, 96, 96),

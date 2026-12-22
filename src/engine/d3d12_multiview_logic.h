@@ -2517,10 +2517,10 @@ inline void shift_per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows *
     rows[10] -= g.shift[eye][0] * rows[12];
     rows[11] -= g.shift[eye][1] * rows[13];
 }
-// Which slot drew the focus image an upscaler call takes: the slots whose focus draws ran since the last call (bits,
-// `latest` the last one), one image drawn with two slots that carry different shifts counted as mixed; past
-// kMixedLimit of them the core's jitter is off for the session (ACE's kept). (list_slot gives the slot now: a game
-// that records across our frame call can draw one image with two.)
+// Which slot drew the focus image an upscaler call takes: the slots of the focus draws submitted since the last call
+// (bits, `latest` the last one; ShiftSlotsSubmitted), one image drawn with two slots that carry different shifts
+// counted as mixed; past kMixedLimit of them the core's jitter is off for the session (ACE's kept). (list_slot gives
+// the slot now: a game that records across our frame call can draw one image with two.)
 struct FocusShiftWatch {
     static constexpr uint64_t kMixedLimit = 8;
     uint32_t drawn = UINT32_MAX;  // the slot the last image was drawn with
@@ -2532,6 +2532,23 @@ struct FocusShiftWatch {
         if (mixedNow && ++mixed > kMixedLimit) fallback = true;
         if (used) drawn = latest;
         return drawn;
+    }
+};
+// The slots an upscaler trigger's image was drawn with, in submission order: each list keeps its focus draws' slots,
+// added here as it is submitted; the trigger's own submission takes them with its list's slots before the trigger.
+// A list recorded early for the next frame counts only once submitted, so it never mixes into this frame's image.
+struct ShiftSlotsSubmitted {
+    uint32_t pending = 0, last = UINT32_MAX;
+    void add(uint32_t slots, uint32_t lastSlot) {
+        if (!slots) return;
+        pending |= slots;
+        last = lastSlot;
+    }
+    void take(uint32_t listSlots, uint32_t listLast, uint32_t& used, uint32_t& latest) {
+        add(listSlots, listLast);
+        used = pending;
+        latest = last;
+        pending = 0;
     }
 };
 

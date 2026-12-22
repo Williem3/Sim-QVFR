@@ -561,11 +561,14 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     (void)why;
     {  // The core's jitter (measured from ACE's projections) against what ACE told NGX for this frame: ACE draws
         // drawnX of its x jitter (its single-pass stereo), all of y. A disagreement is logged, never corrected here.
-        const float ours[2] = {in->density[0] > 0 ? in->jitter[0] / in->density[0] : 0.0f,
-                               in->density[1] > 0 ? in->jitter[1] / in->density[1] : 0.0f};
+        // (the core's own shift taken out first: told = density x the eye's + shift)
+        const bool shifted = core_shifted(in);
+        const float ours[2] = {
+            in->density[0] > 0 ? (in->jitter[0] - (shifted ? in->shift[0] : 0.0f)) / in->density[0] : 0.0f,
+            in->density[1] > 0 ? (in->jitter[1] - (shifted ? in->shift[1] : 0.0f)) / in->density[1] : 0.0f};
         const float aces[2] = {e.jitter[0] * sd.drawnX, e.jitter[1]};
         static std::atomic<int> disagreeLogged{0};
-        if (!core_shifted(in) && (std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
+        if ((std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
             disagreeLogged.fetch_add(1) < 12)
             simqvfr::logf(
                 "ace multiview: focus dlss: eye %d jitter disagrees: the core's %.4f,%.4f eye px against "
