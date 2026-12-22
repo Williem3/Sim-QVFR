@@ -280,20 +280,25 @@ struct MsaaResolveShape {
 // mip0Only (always, but for the tests' control): its depth and history read at mip 0 only, as our one-mip copies are.
 MsaaResolveShape msaa_resolve_shape(const std::string& csIr, bool mip0Only = true);
 
-// A full-screen pass's pixel shader read for a focus texture of another size than the atlas (ACE's tonemap): whether it
-// reads SV_Position, and per fixed SRV binding whether every read of it is a sample at a TEXCOORD's x and y exactly as
-// interpolated (no arithmetic, no texel offset: a UV over the viewport whatever the target's size) or anything else (a
-// Load, a gather, another coordinate). `unknown`: texture reads whose binding can't be named (bindless, SM 6.6 handles).
+// A full-screen pass's pixel shader read for a focus texture of another size than the atlas (ACE's tonemap, its
+// transparency composite): per fixed SRV binding, whether every read of it is
+//   direct: a sample at a TEXCOORD's x and y exactly as interpolated (no arithmetic, no texel offset: a UV over the
+//           viewport whatever the target's size), or
+//   pixel:  a TextureLoad at exactly (fptosi|fptoui)(SV_Position.x), (same)(.y), a floor before allowed, mip (or sample)
+//           0, no offsets (the target's own pixel: right when the texture bound there has the target's size),
+// or anything else (a Load elsewhere, a gather, its size). readsPosition: SV_Position used otherwise (its z or w,
+// arithmetic, a sample coordinate, a comparison, an output). `unknown`: texture reads whose binding can't be named.
 struct FinalPassReads {
     std::string why;  // empty: read
     bool readsPosition = false;
-    std::vector<uint32_t> direct, other;  // space << 16 | register
+    std::vector<uint32_t> direct, pixel, other;  // space << 16 | register
     int unknown = 0;
-    // Whether binding `b` is read at TEXCOORD only (direct, never otherwise): drawn at any size it reads the same UV.
-    bool at_uv_only(uint32_t b) const {
-        return std::find(direct.begin(), direct.end(), b) != direct.end() &&
-               std::find(other.begin(), other.end(), b) == other.end();
-    }
+    int pixelLoads = 0;
+    bool in(const std::vector<uint32_t>& v, uint32_t b) const { return std::find(v.begin(), v.end(), b) != v.end(); }
+    // Every read of `b` at TEXCOORD (drawn at any size it reads the same UV).
+    bool at_uv_only(uint32_t b) const { return in(direct, b) && !in(pixel, b) && !in(other, b); }
+    // Every read of `b` at the target's own pixel.
+    bool at_pixel_only(uint32_t b) const { return in(pixel, b) && !in(direct, b) && !in(other, b); }
 };
 FinalPassReads final_pass_reads(const std::string& psIr);
 

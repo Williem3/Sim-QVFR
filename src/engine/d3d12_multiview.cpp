@@ -375,6 +375,7 @@ enum Said {
     kSayFocusHomeWatch,  // (... reported again as the memory moved or settled: its own cap)
     kSayCompRefuse,      // (focus textures: a refusal by a list of a set no longer in use, ignored)
     kSayCompFinal,       // (focus textures: the final pass or the composite drawn over the list's set)
+    kSayCompComposite,   // (... the composite)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3260,11 +3261,13 @@ std::shared_ptr<const CompGuard> comp_guard(const void* pso) {
         g->reads = dxil::final_pass_reads(ir);
     const auto& r = g->reads;
     logf(
-        "d3d12 multiview: focus textures: guard read pipeline %p (vs %016llx ps %016llx): %s; SV_Position %s, %zu "
-        "binding(s) sampled at TEXCOORD only, %zu read otherwise, %d read through an unknown binding",
+        "d3d12 multiview: focus textures: guard read pipeline %p (vs %016llx ps %016llx): %s; SV_Position %s, "
+        "binding(s): %zu sampled at TEXCOORD, %zu loaded at the pixel (%d load(s)), %zu read otherwise; %d read "
+        "through an unknown binding",
         pso, static_cast<unsigned long long>(g->hash.first), static_cast<unsigned long long>(g->hash.second),
-        r.why.empty() ? "read" : r.why.c_str(), r.readsPosition ? "READ" : "not read", r.direct.size(), r.other.size(),
-        r.unknown);
+        r.why.empty() ? "read" : r.why.c_str(),
+        r.readsPosition ? "USED OTHERWISE" : (r.pixelLoads ? "only as loads' pixel" : "not read"), r.direct.size(),
+        r.pixel.size(), r.pixelLoads, r.other.size(), r.unknown);
     std::shared_ptr<const CompGuard> done = g;
     AcquireSRWLockExclusive(&compPsLock);
     compGuards[pso] = done;
@@ -17045,20 +17048,33 @@ void comp_refuse_pass(const ListState& s, const char* why) {
          static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(h.first),
          static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(s.compEpoch), why);
 }
-// The guard: a pass made again over a focus texture only if its pixel shader doesn't read SV_Position and every binding
-// whose view we replace (a room's focus texture, the scene copy) is sampled at TEXCOORD as interpolated. Null: proven;
-// else why not (static text).
-const char* comp_guard_why(const ListState& s, const std::vector<uint32_t>& replaced) {
+// The guard: a pass made again over a focus texture only if every binding whose view we replace (a room's focus
+// texture, the scene copy) is either sampled at TEXCOORD as interpolated, or loaded at the target's own pixel
+// (SV_Position's x and y, converted, nothing else) from a texture of the target's size (`tw` x `th`); SV_Position used
+// for nothing else, and no same-pixel load of a texture we don't replace (laid out for the atlas). Null: proven; else
+// why not (static text).
+struct CompReplaced {
+    uint32_t binding = 0, w = 0, h = 0;  // space << 16 | register, the size of the texture we bind there
+};
+const char* comp_guard_why(const ListState& s, const std::vector<CompReplaced>& replaced, uint32_t tw, uint32_t th) {
     const std::shared_ptr<const CompGuard> guard = comp_guard(s.gamePso);
     if (!guard) return "the guard: its pixel shader wasn't kept (made before the key, or it has vertex input)";
     const dxil::FinalPassReads& r = guard->reads;
     if (!r.why.empty()) return "the guard: its pixel shader couldn't be read";
-    if (r.readsPosition) return "the guard: its pixel shader reads SV_Position";
+    if (r.readsPosition) return "the guard: its pixel shader uses SV_Position other than as a load's own pixel";
     if (r.unknown) return "the guard: its pixel shader reads a texture whose binding can't be named";
-    for (const uint32_t b : replaced)
-        if (!r.at_uv_only(b))
-            return "the guard: a binding we replace is read other than at TEXCOORD as interpolated (arithmetic, an "
-                   "offset, a Load, its size)";
+    for (const CompReplaced& x : replaced) {
+        if (r.at_uv_only(x.binding)) continue;
+        if (!r.at_pixel_only(x.binding))
+            return "the guard: a binding we replace is read other than at TEXCOORD as interpolated or at the pixel "
+                   "(arithmetic, an offset, another coordinate, its size)";
+        if (x.w != tw || x.h != th)
+            return "the guard: a binding we replace is loaded at the pixel from a texture of another size than the "
+                   "target";
+    }
+    for (const uint32_t b : r.pixel)
+        if (std::none_of(replaced.begin(), replaced.end(), [&](const CompReplaced& x) { return x.binding == b; }))
+            return "the guard: a texture we don't replace is loaded at the pixel (its content laid out for the atlas)";
     return nullptr;
 }
 
@@ -17503,7 +17519,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         return sceneTex && colour_rank(room.format) > 0 && topMip2d(rec);
     };
     if (!why && plan.comp) {
-        std::vector<uint32_t> replaced;
+        std::vector<CompReplaced> replaced;
         const char* compWhy = nullptr;
         for (uint32_t u = 0; u < nUses && !compWhy && !why; ++u) {
             const TableShape& ts = shape->params[uses[u].param];
@@ -17516,6 +17532,11 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 const bool isRoom = room_of(rec.resource, &room);
                 if (rec.kind == 2 && isRoom) compWhy = "a pass made again that writes a room through a UAV";
                 if (rec.kind != 1 || (!isRoom && rec.resource != sceneInput)) continue;
+                CompReplaced rep;
+                if (Companion* c = isRoom && !sceneTakes(rec, room) ? comp_of(s, rec.resource) : nullptr)
+                    rep.w = c->w, rep.h = c->h;
+                else if (sceneTex && (!isRoom || sceneTakes(rec, room)))
+                    rep.w = static_cast<uint32_t>(sceneTex->GetDesc().Width), rep.h = sceneTex->GetDesc().Height;
                 if (isRoom && !sceneTakes(rec, room)) {
                     if (!comp_of(s, rec.resource)) {  // (made after the set: the next set has it)
                         comp_skip(kCompSkipNoTexture);
@@ -17528,19 +17549,20 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 bool named = false;
                 for (const TableShape::SrvRange& r : ts.srvRanges)
                     if (k >= r.offset && (r.count == UINT_MAX || k - r.offset < r.count)) {
-                        replaced.push_back(r.space << 16 | (r.base + (k - r.offset)));
+                        rep.binding = r.space << 16 | (r.base + (k - r.offset));
+                        replaced.push_back(rep);
                         named = true;
                         break;
                     }
                 if (!named) compWhy = "a replaced read whose shader register isn't in its table's ranges";
             }
         }
-        if (!why && !compWhy) compWhy = comp_guard_why(s, replaced);
+        if (!why && !compWhy) compWhy = comp_guard_why(s, replaced, 2 * g.focusW, g.focusH);
         if (!why && compWhy) {
             comp_refuse_pass(s, compWhy);
             why = "focus textures: the guard refused this pass (the set refused)";
         }
-        if (!why && say(kSayCompFinal, 8))
+        if (!why && say(finalPass ? kSayCompFinal : kSayCompComposite, 8))
             logf(
                 "d3d12 multiview: focus textures: %s pipeline %p drawn %ux%u over its list's set %llu (%zu read(s) of "
                 "focus textures or the scene copy, each at TEXCOORD as the guard proved)",

@@ -14361,6 +14361,272 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         sizeof(sweep) / sizeof(sweep[0]), shown, compShown, heldN, blackN, staleN, wrongN,
                         sweepOk ? "PASS" : "CHECK (see the numbers)");
                     check(sweepOk, "focus textures: live size changes both ways: no frame black, stale or unprocessed");
+                    // ---- The scene colour's composite as ACE's (oitComposite): three rooms loaded at the pixel
+                    // (int(SV_Position.xy), mip 0), a discard on a flag bit, added into the scene colour. With a set at
+                    // 1.5x and 2x: drawn over the focus texture, equal to the same sum computed from the focus textures;
+                    // the scene copy taken after it (the final pass's image is the composited scene). Controls: x + 1,
+                    // SV_Position scaled, refused; a final pass loading a texture we don't replace at the pixel, refused.
+                    {
+                        constexpr char kCompositePs[] = R"(
+Texture2D<float4> Acc : register(t0);
+Texture2D<float4> Rev : register(t1);
+Texture2D<float4> Flg : register(t2);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy) DELTA;
+    float4 a = Acc.Load(int3(p, 0));
+    float r = Rev.Load(int3(p, 0)).y;
+    if (asuint(Flg.Load(int3(p, 0)).x) & 1) discard;
+    return float4(a.xyz * (1 - r), 0);
+})";
+                        auto compositePs = [&](const char* delta, const char* posExpr) {
+                            std::string src = kCompositePs;
+                            src.replace(src.find("DELTA"), 5, delta);
+                            src.replace(src.find("pos.xy"), 6, posExpr);
+                            return dxil::compile_hlsl(src, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                        };
+                        auto makePso = [&](const std::vector<uint8_t>& ps, bool add) {
+                            D3D12_GRAPHICS_PIPELINE_STATE_DESC d = apd;
+                            d.PS = {ps.data(), ps.size()};
+                            d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                            if (add) {
+                                auto& b = d.BlendState.RenderTarget[0];
+                                b.BlendEnable = TRUE;
+                                b.SrcBlend = b.DestBlend = D3D12_BLEND_ONE;
+                                b.BlendOp = D3D12_BLEND_OP_ADD;
+                                b.SrcBlendAlpha = D3D12_BLEND_ZERO;
+                                b.DestBlendAlpha = D3D12_BLEND_ONE;
+                                b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                            }
+                            ComPtr<ID3D12PipelineState> p;
+                            r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
+                            return p;
+                        };
+                        const ComPtr<ID3D12PipelineState> compPso = makePso(compositePs("", "pos.xy"), true),
+                                                          plusOnePso =
+                                                              makePso(compositePs("+ int2(1, 0)", "pos.xy"), true),
+                                                          scaledPso = makePso(compositePs("", "pos.xy * 0.5"), true);
+                        // Three rooms (the scene colour's format, stereo-drawn): accumulation, reveal, flags.
+                        D3D12_RESOURCE_DESC od = colour->GetDesc();
+                        od.DepthOrArraySize = 1;
+                        ComPtr<ID3D12Resource> oit[3];
+                        ComPtr<ID3D12DescriptorHeap> oitRtvHeap;
+                        const D3D12_DESCRIPTOR_HEAP_DESC ohd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+                        r.device->CreateDescriptorHeap(&ohd, IID_PPV_ARGS(&oitRtvHeap));
+                        const UINT rtvStep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                        D3D12_CPU_DESCRIPTOR_HANDLE oitRtv[3];
+                        for (int i = 0; i < 3; ++i) {
+                            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od,
+                                                              D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                              IID_PPV_ARGS(&oit[i]));
+                            oitRtv[i] = oitRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                            oitRtv[i].ptr += SIZE_T(i) * rtvStep;
+                            r.device->CreateRenderTargetView(oit[i].Get(), nullptr, oitRtv[i]);
+                            r.device->CreateShaderResourceView(oit[i].Get(), &sv2, cpuAt(big.Get(), 710 + UINT(i)));
+                        }
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 713), cpuAt(stage.Get(), 2),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        // (outside the stereo squares: the flag's bit 0 set there, so those pixels are discarded)
+                        uint32_t flagBits = 0x3f800001u;
+                        float flagClear;
+                        std::memcpy(&flagClear, &flagBits, 4);
+                        const float oitClear[3][4] = {{0.25f, 0.5f, 0.125f, 1}, {0, 0.75f, 0, 0}, {flagClear, 0, 0, 0}};
+                        auto stereoInto = [&](int i) {  // (the game's stereo pipeline into room i: drawn in slice 1)
+                            r.allocator->Reset();
+                            r.list->Reset(r.allocator.Get(), pso.Get());
+                            r.list->OMSetRenderTargets(1, &oitRtv[i], FALSE, &dsv);
+                            r.list->ClearRenderTargetView(oitRtv[i], oitClear[i], 0, nullptr);
+                            r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                            r.list->SetGraphicsRootSignature(root.Get());
+                            const float shift[4] = {};
+                            r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+                            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)},
+                                                {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                            r.list->RSSetScissorRects(2, sc);
+                            r.list->RSSetViewports(2, v);
+                            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                            const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+                            r.list->IASetVertexBuffers(0, 1, &vbv);
+                            r.list->DrawInstanced(4, 2, 0, 0);
+                            r.list->Close();
+                            ID3D12CommandList* lists[] = {r.list.Get()};
+                            r.queue->ExecuteCommandLists(1, lists);
+                            r.wait();
+                        };
+                        auto composite = [&](ID3D12PipelineState* p) {
+                            r.allocator->Reset();
+                            r.list->Reset(r.allocator.Get(), p);
+                            ID3D12DescriptorHeap* hs[] = {big.Get()};
+                            r.list->SetDescriptorHeaps(1, hs);
+                            D3D12_RESOURCE_BARRIER b4[4] = {};
+                            for (int i = 0; i < 3; ++i)
+                                b4[i].Transition = {oit[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            b4[3].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(4, b4);
+                            r.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                            const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                            r.list->RSSetViewports(1, &whole);
+                            r.list->RSSetScissorRects(1, &sc);
+                            r.list->SetGraphicsRootSignature(aRoot.Get());
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(710));
+                            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            r.list->DrawInstanced(3, 1, 0, 0);
+                            for (auto& x : b4) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            r.list->ResourceBarrier(4, b4);
+                            r.list->Close();
+                            ID3D12CommandList* lists[] = {r.list.Get()};
+                            r.queue->ExecuteCommandLists(1, lists);
+                            r.wait();
+                        };
+                        auto floats_of = [&](ID3D12Resource* t, UINT& w, UINT& h) {
+                            const std::vector<uint8_t> b = read_sub0(r, t, D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+                            std::vector<float> f(b.size() / 4);
+                            std::memcpy(f.data(), b.data(), b.size());
+                            return f;
+                        };
+                        // One frame: the scene, the OIT rooms, the composite, the final pass. `compWrong`: the scene
+                        // colour's focus texture after the composite against before + the composite computed from
+                        // the OIT rooms' focus textures (-1: no set).
+                        auto oitFrame = [&](double density, ID3D12PipelineState* p, int& compWrong, UINT& compW) {
+                            record(true);
+                            for (int i = 0; i < 3; ++i) stereoInto(i);
+                            compWrong = -1;
+                            compW = 0;
+                            ID3D12Resource* ct = mv::focus_texture_of(colour.Get());
+                            ID3D12Resource* ot[3] = {mv::focus_texture_of(oit[0].Get()),
+                                                     mv::focus_texture_of(oit[1].Get()),
+                                                     mv::focus_texture_of(oit[2].Get())};
+                            UINT w = 0, h = 0;
+                            std::vector<float> before, src[3];
+                            if (ct && ot[0] && ot[1] && ot[2]) {
+                                before = floats_of(ct, w, h);
+                                for (int i = 0; i < 3; ++i) {
+                                    UINT w2 = 0, h2 = 0;
+                                    src[i] = floats_of(ot[i], w2, h2);
+                                    if (w2 != w || h2 != h) src[i].clear();
+                                }
+                            }
+                            composite(p);
+                            if (!before.empty() && !src[0].empty() && !src[1].empty() && !src[2].empty()) {
+                                UINT w3 = 0, h3 = 0;
+                                const std::vector<float> after = floats_of(ct, w3, h3);
+                                compWrong = 0;
+                                compW = w;
+                                for (UINT i = 0; i < w * h && w3 == w && h3 == h; ++i) {
+                                    uint32_t bits;
+                                    std::memcpy(&bits, &src[2][i * 4], 4);
+                                    for (int c = 0; c < 3; ++c) {
+                                        const float want = (bits & 1) ? before[i * 4 + c]
+                                                                      : before[i * 4 + c] +
+                                                                            src[0][i * 4 + c] * (1 - src[1][i * 4 + 1]);
+                                        compWrong += close_to(after[i * 4 + c], want, 1e-4) ? 0 : 1;
+                                    }
+                                }
+                            }
+                            aceFinal(acePso.Get(), true);
+                            const Want fw = want_now();
+                            mv::frame_from(g, density, 0);
+                            return fw;
+                        };
+                        int compWrongAt[2] = {-9, -9}, imgWrongAt[2] = {-9, -9};
+                        UINT compWAt[2] = {};
+                        const int compLines0 = log_count("focus textures: the composite's pipeline");
+                        for (int k = 0; k < 2; ++k) {
+                            Want fw;
+                            for (int i = 0; i < 5; ++i)
+                                fw = oitFrame(densities[k], compPso.Get(), compWrongAt[k], compWAt[k]);
+                            bool black = false;
+                            imgWrongAt[k] = !fw.rgb.empty() ? image_wrong(fw, black) : -3;
+                        }
+                        const int compLines = log_count("focus textures: the composite's pipeline") - compLines0;
+                        const int oitErr = errors("focus textures: the composite");
+                        const bool oitOk = compWrongAt[0] == 0 && compWrongAt[1] == 0 && compWAt[0] == 192 &&
+                                           compWAt[1] == 256 && imgWrongAt[0] == 0 && imgWrongAt[1] == 0 &&
+                                           compLines >= 1 && oitErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus-textures composite: 1.5x %u wide wrong=%d image_wrong=%d, 2x "
+                            "%u "
+                            "wide wrong=%d image_wrong=%d, its line=%d, errors=%d -> %s\n",
+                            compWAt[0], compWrongAt[0], imgWrongAt[0], compWAt[1], compWrongAt[1], imgWrongAt[1],
+                            compLines, oitErr, oitOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n", log_last("focus textures: the composite's pipeline").c_str());
+                        std::printf("     log: %s\n", log_last("focus textures: guard read pipeline").c_str());
+                        check(oitOk,
+                              "focus textures: the composite loaded at the pixel drawn over the focus texture at 1.5x "
+                              "and 2x matches the sum computed there; the scene copy taken after it");
+                        // Controls: each refused (its line names it), the set let go until another size.
+                        auto refusedBy = [&](ID3D12PipelineState* p, double density, bool isFinal, const char* needle) {
+                            const int n0 = log_count("focus textures: refused by pipeline");
+                            int cw = 0;
+                            UINT cwW = 0;
+                            for (int i = 0; i < 3; ++i) {
+                                if (isFinal) {
+                                    record(true);
+                                    aceFinal(p, true);
+                                    mv::frame_from(g, density, 0);
+                                } else {
+                                    oitFrame(density, p, cw, cwW);
+                                }
+                            }
+                            uint32_t sw2 = 0, sh2 = 0;
+                            mv::focus_textures_size(sw2, sh2);
+                            const std::string last = log_last("focus textures: refused by pipeline");
+                            char ptr[32];
+                            std::snprintf(ptr, sizeof(ptr), "%p", static_cast<void*>(p));
+                            std::printf("     control %s: refusal lines=%d set=%ux%u log: %s\n", needle,
+                                        log_count("focus textures: refused by pipeline") - n0, sw2, sh2, last.c_str());
+                            return log_count("focus textures: refused by pipeline") - n0 == 1 && sw2 == 0 &&
+                                   last.find(ptr) != std::string::npos && last.find(needle) != std::string::npos;
+                        };
+                        const bool plusOneRefused = refusedBy(plusOnePso.Get(), 3.5, false, "SV_Position");
+                        const bool scaledRefused = refusedBy(scaledPso.Get(), 3.0, false, "SV_Position");
+                        // A final pass loading a texture we don't replace (atlas-size, not a room) at the pixel.
+                        constexpr char kOtherPs[] = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> V : register(t1);
+Texture2D<float4> M : register(t2);
+Texture2D<float4> N : register(t3);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return float4(A.SampleLevel(lin, uv, 0).x, M.SampleLevel(lin, uv, 0).x, V.SampleLevel(lin, uv, 0).x,
+                  N.Load(int3(pos.xy, 0)).x);
+})";
+                        const auto ops = dxil::compile_hlsl(kOtherPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC od2 = apd;
+                        od2.PS = {ops.data(), ops.size()};
+                        ComPtr<ID3D12PipelineState> otherPso;
+                        r.device->CreateGraphicsPipelineState(&od2, IID_PPV_ARGS(&otherPso));
+                        D3D12_RESOURCE_DESC nd = colour->GetDesc();  // (atlas-size, no render target: not a room)
+                        nd.DepthOrArraySize = 1;
+                        nd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        ComPtr<ID3D12Resource> nTex;
+                        {
+                            const mv::OwnScope own;  // (made where the core doesn't see it: never a room)
+                            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &nd,
+                                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                              IID_PPV_ARGS(&nTex));
+                        }
+                        r.device->CreateShaderResourceView(nTex.Get(), &sv2, cpuAt(big.Get(), 703));
+                        const bool otherRefused = refusedBy(otherPso.Get(), 3.5, true, "we don't replace");
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 703), cpuAt(stage.Get(), 2),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        std::printf(
+                            "d3d12 multiview gate focus-textures composite controls: x + 1 refused=%d, SV_Position "
+                            "scaled refused=%d, a texture we don't replace loaded at the pixel refused=%d -> %s\n",
+                            plusOneRefused, scaledRefused, otherRefused,
+                            plusOneRefused && scaledRefused && otherRefused ? "FAIL as they must (refused)"
+                                                                            : "CHECK (one was taken)");
+                        check(plusOneRefused && scaledRefused && otherRefused &&
+                                  errors("focus textures: composite controls") == 0,
+                              "focus textures: a load beside the pixel, a scaled SV_Position and a same-pixel load of "
+                              "a texture we don't replace each refuse the set");
+                        mv::frame_from(g, 1.0, 0);
+                    }
                     mv::set_focus_textures(false);
                     mv::focus_textures_settle_ms(500);
                     mv::frame_from(g, 1.0, 0);

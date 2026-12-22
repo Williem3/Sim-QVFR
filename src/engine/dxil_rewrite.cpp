@@ -2297,15 +2297,84 @@ FinalPassReads final_pass_reads(const std::string& ir) {
     };
     const Element* pos = find_kind(e.in, kKindPosition);
     std::map<std::string, std::pair<int, int>> tc;  // a TEXCOORD's loads (row 0): value -> (element, column)
+    std::map<std::string, int> posAt;               // SV_Position's x and y loads: value -> column
     for (size_t i = body.begin; i < body.end; ++i) {
         const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
         if (!c || c->args.size() != 5) continue;
         const int id = static_cast<int>(int_of(c->args[1]).value_or(-1));
-        if (pos && id == pos->id) out.readsPosition = true;
+        if (pos && id == pos->id) {
+            const long long col = int_of(c->args[3]).value_or(-1);
+            if (c->lhs.empty() || (col != 0 && col != 1))
+                out.readsPosition = true;  // (z, w, or a load whose value isn't named: refused)
+            else
+                posAt[c->lhs] = static_cast<int>(col);
+            continue;
+        }
         if (c->lhs.empty() || c->fn != "dx.op.loadInput.f32" || int_of(c->args[2]).value_or(-1) != 0) continue;
         for (const Element& el : e.in)
             if (el.id == id && el.kind == 0 && texcoord(el.name))
                 tc[c->lhs] = {id, static_cast<int>(int_of(c->args[3]).value_or(-1))};
+    }
+    // SV_Position's x and y may only become a TextureLoad's pixel: (fptosi|fptoui)(x) at the x coordinate, (same)(y)
+    // at y, a floor (Round_ni) before the conversion allowed. Any other use of either: read (refused as before).
+    auto usesOf = [&](const std::string& v, size_t defLine) {
+        std::vector<size_t> at;
+        for (size_t i = body.begin; i < body.end; ++i) {
+            if (i == defLine) continue;
+            const std::string& t = m.lines[i];
+            for (size_t k = t.find(v); k != std::string::npos; k = t.find(v, k + 1)) {
+                const size_t end = k + v.size();
+                const bool word = end >= t.size() ||
+                                  !(std::isalnum(static_cast<unsigned char>(t[end])) || t[end] == '_' || t[end] == '.');
+                if (word && (k == 0 || t[k - 1] != '%')) {
+                    at.push_back(i);
+                    break;
+                }
+            }
+        }
+        return at;
+    };
+    auto defOf = [&](const std::string& v) {
+        const auto it = fn.def.find(v);
+        return it == fn.def.end() ? size_t(-1) : it->second;
+    };
+    auto lhsOf = [&](size_t line) {
+        const std::string t = trim(m.lines[line]);
+        const size_t eq = t.find(" = ");
+        return eq == std::string::npos || t.empty() || t[0] != '%' ? std::string() : t.substr(0, eq);
+    };
+    std::map<std::string, int> pixelAt;  // the converted x and y: value -> column
+    for (const auto& [pv, col] : posAt) {
+        std::vector<std::pair<std::string, size_t>> work{{pv, defOf(pv)}};  // (the load, then a floor of it)
+        for (size_t w = 0; w < work.size() && !out.readsPosition; ++w)
+            for (const size_t line : usesOf(work[w].first, work[w].second)) {
+                const std::string t = trim(m.lines[line]), lhs = lhsOf(line);
+                const auto cv = parse_call(m.lines[line], "dx.op.unary.f32");
+                const bool conv =
+                    !lhs.empty() && (t.find(" = fptosi float " + work[w].first + " to i32") != std::string::npos ||
+                                     t.find(" = fptoui float " + work[w].first + " to i32") != std::string::npos);
+                if (conv) {
+                    pixelAt[lhs] = col;
+                } else if (w == 0 && cv && cv->args.size() == 2 && int_of(cv->args[0]).value_or(-1) == 27 &&
+                           last_word_of(cv->args[1]) == work[w].first && !cv->lhs.empty()) {
+                    work.push_back({cv->lhs, line});  // (floor: its conversion follows)
+                } else {
+                    out.readsPosition = true;
+                    break;
+                }
+            }
+    }
+    for (const auto& [xv, col] : pixelAt) {  // (each converted value: a TextureLoad's own coordinate, nothing else)
+        for (const size_t line : usesOf(xv, defOf(xv))) {
+            const auto c = parse_call(m.lines[line], "dx.op.textureLoad.");
+            int hits = 0;
+            if (c)
+                for (size_t k = 0; k < c->args.size(); ++k) hits += last_word_of(c->args[k]) == xv ? 1 : 0;
+            if (!c || c->args.size() < 9 || hits != 1 || last_word_of(c->args[3 + static_cast<size_t>(col)]) != xv) {
+                out.readsPosition = true;
+                break;
+            }
+        }
     }
     auto add = [](std::vector<uint32_t>& v, uint32_t b) {
         if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
@@ -2333,7 +2402,13 @@ FinalPassReads final_pass_reads(const std::string& ir) {
         const auto y = sample && c->args.size() > 9 ? tc.find(last_word_of(c->args[4])) : tc.end();
         const bool atUv = x != tc.end() && y != tc.end() && x->second.first == y->second.first &&
                           x->second.second == 0 && y->second.second == 1 && noOffset(7) && noOffset(8);
-        add(atUv ? out.direct : out.other, b);
+        const auto px = op == 66 && c->args.size() >= 9 ? pixelAt.find(last_word_of(c->args[3])) : pixelAt.end();
+        const auto py = op == 66 && c->args.size() >= 9 ? pixelAt.find(last_word_of(c->args[4])) : pixelAt.end();
+        const std::string mip = op == 66 && c->args.size() >= 9 ? last_word_of(c->args[2]) : "";
+        const bool atPixel = px != pixelAt.end() && py != pixelAt.end() && px->second == 0 && py->second == 1 &&
+                             (mip == "0" || mip == "undef") && noOffset(5) && noOffset(6) && noOffset(7) && noOffset(8);
+        if (atPixel) ++out.pixelLoads;
+        add(atUv ? out.direct : atPixel ? out.pixel : out.other, b);
     }
     return out;
 }
