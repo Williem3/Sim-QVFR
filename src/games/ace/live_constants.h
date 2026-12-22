@@ -17,14 +17,20 @@ struct LiveConstRule {
     uint32_t rows;    // the cbuffer's size in rows
     uint32_t row;
     uint32_t components;  // bit 0 x .. bit 3 w
-    uint32_t op;          // 0 keep, 1 x fx, 2 x fy, 3 / fx, 4 / fy, 5 x fx x fy, 6 hold
-    uint32_t type;        // 0 float, 1 int, 2 uint, 3 float of whole pixels
+    uint32_t op;    // 0 keep, 1 x fx, 2 x fy, 3 / fx, 4 / fy, 5 x fx x fy, 6 hold, 7/8 += c x a source (x, y share),
+                    // 9 copy a source, 10 divisor from a source (a shader edit), 11 groups as given
+    uint32_t type;  // 0 float, 1 int, 2 uint, 3 float of whole pixels
     const char* pass;
+    uint32_t srcRow = 0;
+    uint32_t srcComp = 4;  // 0-3, 4 the same component
+    uint32_t coef = 0;     // 0 f - 1, 1 1 - f, 2 1 - 1/f, 3 1/f - 1
 };
 
 inline constexpr uint32_t kRulePs = 2, kRuleCs = 4;
 inline constexpr uint32_t kRuleKeep = 0, kRuleX = 1, kRuleY = 2, kRuleInvX = 3, kRuleInvY = 4, kRuleArea = 5,
-                          kRuleHold = 6;
+                          kRuleHold = 6, kRuleAddX = 7, kRuleAddY = 8, kRuleCopy = 9, kRuleDivisor = 10,
+                          kRuleWholeGroups = 11;
+inline constexpr uint32_t kCoefFm1 = 0, kCoef1mF = 1, kCoef1mInv = 2, kCoefInvM1 = 3, kSame = 4;
 inline constexpr uint32_t kRuleF = 0, kRuleI = 1, kRuleU = 2, kRulePx = 3;
 
 inline constexpr LiveConstRule kLiveConstRules[] = {
@@ -72,9 +78,54 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     {kRuleCs, 0x771c93bcadb689eaull, 0, 17, 16, 2 | 8, kRuleY, kRulePx, "vrAntialiasing x2: viewport y, height"},
     {kRuleCs, 0x9f3f4a9e33d30073ull, 0, 17, 16, 1 | 4, kRuleX, kRulePx, "vrAntialiasing x8: viewport x, width"},
     {kRuleCs, 0x9f3f4a9e33d30073ull, 0, 17, 16, 2 | 8, kRuleY, kRulePx, "vrAntialiasing x8: viewport y, height"},
-    // Held: their rows need a matrix remap (a row plus a multiple of another), not a value scaled.
-    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 0, 0, kRuleHold, kRuleF, "normalReconstruction: inverse projections 16-23"},
-    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 0, 0, kRuleHold, kRuleF, "GPU particles: view projection rows 13-20"},
+    // normalReconstruction (both eyes in one dispatch, by pixel): viewStartX 33 and rcpViewWidth 34 give the x NDC
+    // in the region directly; y comes from (y + 0.5) x bufferSize.w (32.w, the atlas's 1 / height, also its depth
+    // uv: kept), so its inverseProjection (column_major: register 16 + 4 view + k holds input k's coefficients) takes
+    // y' / fy + (1 - 1 / fy): row 17 (21) / fy, row 19 (23) += (1 - 1/fy) x row 17 (21) as written.
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 33, 15, kRuleX, kRuleF, "normalReconstruction: viewStartX"},
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 34, 15, kRuleInvX, kRuleF, "normalReconstruction: rcpViewWidth"},
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 17, 15, kRuleInvY, kRuleF, "normalReconstruction: inverseProj[0] y"},
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 21, 15, kRuleInvY, kRuleF, "normalReconstruction: inverseProj[1] y"},
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 19, 15, kRuleAddY, kRuleF, "normalReconstruction: inverseProj[0] w", 17,
+     kSame, kCoef1mInv},
+    {kRuleCs, 0xcc30e33a14b49075ull, 0, 36, 23, 15, kRuleAddY, kRuleF, "normalReconstruction: inverseProj[1] w", 21,
+     kSame, kCoef1mInv},
+    // GPU particles, update (by particle: groups as given). cameraViewProjection 13-16 (register = an output row):
+    // uv = (0.5 x/w + 0.5, 0.5 - 0.5 y/w) lands at f x uv with row 13 x fx + (fx - 1) x row 16, row 14 x fy +
+    // (1 - fy) x row 16. cameraInverseViewProjection 17-20 takes the region's NDC (from a random uv, or from the
+    // patched forward projection): x / fx, y / fy, w += (1/fx - 1) x + (1 - 1/fy) y of its own row. Spawn uvs past
+    // the region read depth 0 there (cleared): no spawn, as a uv past the screen gives none.
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 0, 0, kRuleWholeGroups, kRuleF, "GPU particles: by particle"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 13, 15, kRuleX, kRuleF, "GPU particles: viewProjection x"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 13, 15, kRuleAddX, kRuleF, "GPU particles: viewProjection x", 16, kSame,
+     kCoefFm1},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 14, 15, kRuleY, kRuleF, "GPU particles: viewProjection y"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 14, 15, kRuleAddY, kRuleF, "GPU particles: viewProjection y", 16, kSame,
+     kCoef1mF},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 17, 1, kRuleInvX, kRuleF, "GPU particles: inverseViewProjection 17.x"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 17, 2, kRuleInvY, kRuleF, "GPU particles: inverseViewProjection 17.y"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 17, 8, kRuleAddX, kRuleF, "GPU particles: inverseViewProjection 17.w", 17,
+     0, kCoefInvM1},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 17, 8, kRuleAddY, kRuleF, "GPU particles: inverseViewProjection 17.w", 17,
+     1, kCoef1mInv},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 18, 1, kRuleInvX, kRuleF, "GPU particles: inverseViewProjection 18.x"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 18, 2, kRuleInvY, kRuleF, "GPU particles: inverseViewProjection 18.y"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 18, 8, kRuleAddX, kRuleF, "GPU particles: inverseViewProjection 18.w", 18,
+     0, kCoefInvM1},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 18, 8, kRuleAddY, kRuleF, "GPU particles: inverseViewProjection 18.w", 18,
+     1, kCoef1mInv},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 19, 1, kRuleInvX, kRuleF, "GPU particles: inverseViewProjection 19.x"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 19, 2, kRuleInvY, kRuleF, "GPU particles: inverseViewProjection 19.y"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 19, 8, kRuleAddX, kRuleF, "GPU particles: inverseViewProjection 19.w", 19,
+     0, kCoefInvM1},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 19, 8, kRuleAddY, kRuleF, "GPU particles: inverseViewProjection 19.w", 19,
+     1, kCoef1mInv},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 20, 1, kRuleInvX, kRuleF, "GPU particles: inverseViewProjection 20.x"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 20, 2, kRuleInvY, kRuleF, "GPU particles: inverseViewProjection 20.y"},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 20, 8, kRuleAddX, kRuleF, "GPU particles: inverseViewProjection 20.w", 20,
+     0, kCoefInvM1},
+    {kRuleCs, 0x55a619037f34f765ull, 0, 31, 20, 8, kRuleAddY, kRuleF, "GPU particles: inverseViewProjection 20.w", 20,
+     1, kCoef1mInv},
     // Held: local exposure (never seen running): tonemap's 16 literal taps then average the whole fusion texture.
     {kRuleCs, 0x2540aab86be2a1abull, 0, 2, 0, 0, kRuleHold, kRuleF, "exposureFusion: tonemap's literal taps"},
     // Reviewed, no size in their constants: the group count is all (hiZ, blurs, sharpening, veil, depth resolves), or

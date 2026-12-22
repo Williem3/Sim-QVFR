@@ -1156,8 +1156,19 @@ public:
         SqvfrLiveConstantRule rules[ace::kLiveConstRuleCount] = {};
         for (size_t i = 0; i < ace::kLiveConstRuleCount; ++i) {
             const ace::LiveConstRule& r = ace::kLiveConstRules[i];
-            rules[i] = {
-                sizeof(SqvfrLiveConstantRule), r.stage, r.shader, 0, r.reg, r.rows, r.row, r.components, r.op, r.type};
+            rules[i] = {sizeof(SqvfrLiveConstantRule),
+                        r.stage,
+                        r.shader,
+                        0,
+                        r.reg,
+                        r.rows,
+                        r.row,
+                        r.components,
+                        r.op,
+                        r.type,
+                        r.srcRow,
+                        r.srcComp,
+                        r.coef};
         }
         const int32_t taken = t->set_live_constants(rules, static_cast<uint32_t>(ace::kLiveConstRuleCount));
         simqvfr::logf("ace multiview: live eyes: %d of %zu constant rule(s) taken by the core", taken,

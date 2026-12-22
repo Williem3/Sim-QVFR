@@ -4,6 +4,7 @@
 // prints its verdict line; each control shows the rule it replaces failing.
 #include <cstdio>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -157,6 +158,7 @@ mv::LiveRule ace_rule(const ace::LiveConstRule& r) {
     mv::LiveRule m;
     m.stage = r.stage, m.shader = r.shader, m.reg = r.reg, m.rows = r.rows, m.row = r.row;
     m.components = r.components, m.op = static_cast<uint8_t>(r.op), m.type = static_cast<uint8_t>(r.type);
+    m.srcRow = r.srcRow, m.srcComp = static_cast<uint8_t>(r.srcComp), m.coef = static_cast<uint8_t>(r.coef);
     return m;
 }
 void const_checks() {
@@ -267,6 +269,144 @@ void const_checks() {
     check(opsOk, "live constants: the operations give the region's values");
 }
 
+// A shader's cbuffer as its eyes' dispatch reads it at the region: ACE's rules for `shader` planned against a root CBV
+// b0, applied to `words` (rows of four floats). `withAdds` false: the add rules left out (the control).
+std::vector<float> ace_patched(uint64_t shader, std::vector<float> words, const mv::LiveFactors& f, bool withAdds,
+                               bool* whole = nullptr) {
+    std::vector<mv::LiveRule> rules;
+    for (const ace::LiveConstRule& r : ace::kLiveConstRules)
+        if (r.shader == shader && (withAdds || (r.op != ace::kRuleAddX && r.op != ace::kRuleAddY)))
+            rules.push_back(ace_rule(r));
+    mv::RootShape root;
+    root.params.resize(1);
+    root.params[0].type = D3D12_ROOT_PARAMETER_TYPE_CBV, root.params[0].rootCbv = true, root.params[0].cbvReg = 0;
+    mv::LiveShader sh;
+    sh.hash = shader, sh.stage = mv::kLiveStageCs;
+    const mv::LivePlan plan = mv::live_plan(rules, &sh, 1, &root);
+    if (whole) *whole = plan.wholeGroups;
+    if (plan.hold || plan.params.size() != 1) return {};
+    mv::live_apply(plan.params[0].ops, reinterpret_cast<uint32_t*>(words.data()), static_cast<uint32_t>(words.size()),
+                   f);
+    return words;
+}
+
+// Matrix rows remapped for the region, against the math of each shader's disassembly (build 27449094):
+// normalReconstruction (cc30e33a): a pixel of the region (x' + 0.5 = fx (x + 0.5) in its eye, y' + 0.5 = fy (y + 0.5))
+// rebuilds the view position the launch pixel rebuilds (rows 16-19 / 20-23: register 16 + 4 view + k = input k's
+// coefficients); GPU particles (55a61903): a world point projected by the patched rows 13-16 (register = an output
+// row) lands at f x its launch uv, and a region uv taken back by the patched 17-20 gives the point the launch inverse
+// gives at uv / f. At 75% and 50% of 2076x1667. Controls: the add rules left out (the scales alone) miss.
+float rel(float a, float b) {
+    return std::fabs(a - b) / std::max(1.0f, std::fabs(b));
+}
+void matrix_checks() {
+    const float m[16] = {0.83f, 0.02f, -0.11f, 0.4f,  -0.05f, 1.21f, 0.07f, -0.3f,
+                         0.13f, -0.2f, 0.01f,  -1.0f, 0.31f,  0.09f, 1.0f,  0.6f};
+    bool allOk = true, controlMiss = true, whole = false;
+    for (const double share : {0.75, 0.5}) {
+        const mv::LiveEyes le = mv::live_eye_size(2076, 1667, share, share);
+        const mv::LiveFactors f = mv::live_factors(2076, 1667, le.w, le.h);
+        // normalReconstruction: rows 16-31 inverse projections (view 0, 1), 32 bufferSize, 33 viewStartX, 34 rcp.
+        std::vector<float> nr(36 * 4, 0.0f);
+        for (int v = 0; v < 2; ++v)
+            for (int k = 0; k < 16; ++k) nr[(16 + 4 * v) * 4 + k] = m[k] * (v ? 0.9f : 1.0f) + (v ? 0.01f : 0.0f);
+        nr[32 * 4 + 0] = 4152, nr[32 * 4 + 1] = 1667, nr[32 * 4 + 2] = 1.0f / 4152, nr[32 * 4 + 3] = 1.0f / 1667;
+        nr[33 * 4 + 1] = 2076, nr[34 * 4 + 0] = 1.0f / 2076, nr[34 * 4 + 1] = 1.0f / 2076;
+        auto rebuild = [](const std::vector<float>& c, float px, float py, float depth, float (&out)[3]) {
+            const int view = px >= c[33 * 4 + 1] ? 1 : 0;  // (viewStartX.y: the right eye's)
+            const float ndcX = 2.0f * (px - c[33 * 4 + view]) * c[34 * 4 + view] - 1.0f;
+            const float ndcY = (1.0f - py * c[32 * 4 + 3]) * 2.0f - 1.0f;
+            float r[4];
+            for (int k = 0; k < 4; ++k) {
+                const float* row = &c[(16 + 4 * view) * 4];
+                r[k] = ndcX * row[k] + ndcY * row[4 + k] + depth * row[8 + k] + row[12 + k];
+            }
+            for (int k = 0; k < 3; ++k) out[k] = r[k] / r[3];
+        };
+        const std::vector<float> nrLive = ace_patched(0xcc30e33a14b49075ull, nr, f, true);
+        const std::vector<float> nrScales = ace_patched(0xcc30e33a14b49075ull, nr, f, false);
+        float worst = 0, worstControl = 0;
+        for (const float x : {100.5f, 1500.5f, 2300.5f, 4000.5f})
+            for (const float y : {10.5f, 900.5f, 1660.5f}) {
+                const int eye = x >= 2076 ? 1 : 0;
+                const float xr = eye * le.w + static_cast<float>(f.fx) * (x - eye * 2076.0f);
+                const float yr = static_cast<float>(f.fy) * y;
+                float a[3], b[3], c[3];
+                rebuild(nr, x, y, 0.37f, a);
+                rebuild(nrLive, xr, yr, 0.37f, b);
+                rebuild(nrScales, xr, yr, 0.37f, c);
+                for (int k = 0; k < 3; ++k) {
+                    worst = std::max(worst, rel(b[k], a[k]));
+                    worstControl = std::max(worstControl, rel(c[k], a[k]));
+                }
+            }
+        // GPU particles: rows 13-16 view projection, 17-20 its inverse (output rows), 21 screenSize.
+        std::vector<float> gp(31 * 4, 0.0f);
+        for (int k = 0; k < 16; ++k) gp[13 * 4 + k] = m[k], gp[17 * 4 + k] = m[15 - k] + 0.05f * k;
+        const std::vector<float> gpLive = ace_patched(0x55a619037f34f765ull, gp, f, true, &whole);
+        const std::vector<float> gpScales = ace_patched(0x55a619037f34f765ull, gp, f, false);
+        auto project = [](const std::vector<float>& c, const float (&p)[3], float (&uv)[2]) {
+            float r[4];
+            for (int o = 0; o < 4; ++o) {
+                const float* row = &c[(13 + o) * 4];
+                r[o] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+            }
+            uv[0] = r[0] / r[3] * 0.5f + 0.5f;
+            uv[1] = 0.5f - r[1] / r[3] * 0.5f;
+        };
+        auto unproject = [](const std::vector<float>& c, float u, float v, float d, float (&out)[3]) {
+            const float nx = u * 2.0f - 1.0f, ny = 1.0f - v * 2.0f;
+            float r[4];
+            for (int o = 0; o < 4; ++o) {
+                const float* row = &c[(17 + o) * 4];
+                r[o] = row[0] * nx + row[1] * ny + row[2] * d + row[3];
+            }
+            for (int k = 0; k < 3; ++k) out[k] = r[k] / r[3];
+        };
+        float worstUv = 0, worstUvControl = 0, worstInv = 0, worstInvControl = 0;
+        for (const float px : {-1.3f, 0.2f, 2.7f})
+            for (const float pz : {-0.4f, 3.0f}) {
+                const float p[3] = {px, 0.7f * px - 0.1f, pz};
+                float uv[2], uvLive[2], uvScales[2];
+                project(gp, p, uv);
+                project(gpLive, p, uvLive);
+                project(gpScales, p, uvScales);
+                worstUv = std::max({worstUv, rel(uvLive[0], static_cast<float>(f.fx) * uv[0]),
+                                    rel(uvLive[1], static_cast<float>(f.fy) * uv[1])});
+                worstUvControl = std::max({worstUvControl, rel(uvScales[0], static_cast<float>(f.fx) * uv[0]),
+                                           rel(uvScales[1], static_cast<float>(f.fy) * uv[1])});
+            }
+        for (const float u : {0.05f, 0.4f, 0.73f})
+            for (const float v : {0.1f, 0.66f}) {
+                const float ur = static_cast<float>(f.fx) * u, vr = static_cast<float>(f.fy) * v;
+                float a[3], b[3], c[3];
+                unproject(gp, u, v, 0.21f, a);
+                unproject(gpLive, ur, vr, 0.21f, b);
+                unproject(gpScales, ur, vr, 0.21f, c);
+                for (int k = 0; k < 3; ++k) {
+                    worstInv = std::max(worstInv, rel(b[k], a[k]));
+                    worstInvControl = std::max(worstInvControl, rel(c[k], a[k]));
+                }
+            }
+        const bool ok = !nrLive.empty() && !gpLive.empty() && worst < 1e-4f && worstUv < 1e-5f && worstInv < 1e-4f;
+        allOk = allOk && ok;
+        controlMiss = controlMiss && worstControl > 1e-2f && worstUvControl > 1e-2f && worstInvControl > 1e-2f;
+        std::printf(
+            "live-eyes gate rowadd %.0f%%: normalReconstruction view position worst rel=%.2g; particles uv' vs f x uv "
+            "worst rel=%.2g, inverse at uv'/f worst rel=%.2g -> %s\n",
+            share * 100, worst, worstUv, worstInv, ok ? "PASS" : "CHECK");
+        std::printf(
+            "live-eyes gate rowadd %.0f%% control: the scales alone (no adds): %.2g, %.2g, %.2g -> %s\n", share * 100,
+            worstControl, worstUvControl, worstInvControl,
+            worstControl > 1e-2f && worstUvControl > 1e-2f && worstInvControl > 1e-2f ? "FAIL as it must" : "CHECK");
+    }
+    check(allOk, "live constants: the matrix rows remapped as each shader's math needs (normals, particles)");
+    check(controlMiss, "live constants: the control: without the adds the matrices miss");
+    std::printf("live-eyes gate rowadd groups: GPU particles' dispatch kept whole=%d -> %s\n", whole ? 1 : 0,
+                whole ? "PASS" : "CHECK");
+    check(whole, "live constants: the particles' dispatch (by particle) isn't cut");
+}
+
 // The dispatch cut (live_groups): ACE's 8x8 pass over the 4152x1667 atlas (519x209 groups) at 50% (1024x832 an eye:
 // 2048 wide) covers 256x104 groups = 2048x832 exactly; a 16x16 pass over a half-size atlas (130x53 groups) its half
 // of the region (1024x416: 64x26); a per-eye 8x8 pass (260x209) 128x104; threads not known: by the share, rounded up;
@@ -296,6 +436,7 @@ int SIM_QVFR_TEST_MAIN() {
     settle_checks();
     hold_checks();
     const_checks();
+    matrix_checks();
     groups_checks();
     return test_result();
 }

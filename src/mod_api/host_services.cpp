@@ -1304,6 +1304,10 @@ int32_t mv12_set_live_constants(const SqvfrLiveConstantRule* rules, uint32_t cou
                 m.components = r.components;
                 m.op = static_cast<uint8_t>(r.op > 255 ? 255 : r.op);
                 m.type = static_cast<uint8_t>(r.type > 255 ? 255 : r.type);
+                m.srcRow = r.srcRow;
+                const bool sourced = sqvfr::sized_at(rules, i)->size >= offsetof(SqvfrLiveConstantRule, coef) + 4;
+                m.srcComp = static_cast<uint8_t>(!sourced ? mv12::kLiveSameComp : r.srcComp > 255 ? 255 : r.srcComp);
+                m.coef = static_cast<uint8_t>(r.coef > 255 ? 255 : r.coef);
                 taken.push_back(m);
             }
         }

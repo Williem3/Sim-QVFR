@@ -37,6 +37,7 @@
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_live_eyes.h"
+#include "games/ace/live_constants.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
@@ -6305,6 +6306,140 @@ void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     mv::live_eyes_for_tests(false);
 }
 
+// Live eyes' row adds through the real hooks: a compute pass that copies its constants (b0, 31 rows, a root CBV) out
+// as its dispatch reads them, given ACE's GPU-particle rules (games/ace/live_constants.h, keyed to this shader): scales,
+// adds of another row and of a component of the same row, with each coefficient kind. At 75% and 50% the GPU patch's
+// copy bit-identical to the CPU reference (live_apply), the dispatch's one group kept. Control: the reference without
+// the adds differs from what the GPU wrote.
+constexpr char kLiveRows[] = R"(
+cbuffer Pass : register(b0) { uint4 rows[31]; };
+RWByteAddressBuffer dst : register(u0);
+[numthreads(31, 1, 1)] void main(uint i : SV_DispatchThreadID) { dst.Store4(i * 16, rows[i]); })";
+void live_rowadd_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[0].Descriptor = {0, 0};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rp[1].Descriptor = {0, 0};
+    const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    mv::live_eyes_for_tests(true);
+    std::string err;
+    const auto cs = dxil::compile_hlsl(kLiveRows, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = root.Get();
+    cd.CS = {cs.data(), cs.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+    constexpr UINT kBytes = 31 * 16;
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 512, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> cb, out, back;
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    r.device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      IID_PPV_ARGS(&back));
+    bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      IID_PPV_ARGS(&out));
+    std::vector<float> game(31 * 4);
+    for (size_t i = 0; i < game.size(); ++i) game[i] = 0.37f * static_cast<float>(i % 13) - 1.1f + 0.01f * i;
+    auto pass = [&]() {
+        void* mapped = nullptr;
+        cb->Map(0, nullptr, &mapped);
+        std::memcpy(mapped, game.data(), kBytes);
+        cb->Unmap(0, nullptr);
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), pso.Get());
+        r.list->SetComputeRootSignature(root.Get());
+        r.list->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+        r.list->SetComputeRootUnorderedAccessView(1, out->GetGPUVirtualAddress());
+        r.list->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {out.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        r.list->ResourceBarrier(1, &b);
+        r.list->CopyBufferRegion(back.Get(), 0, out.Get(), 0, kBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+        std::vector<uint32_t> words(31 * 4);
+        const D3D12_RANGE range{0, kBytes};
+        back->Map(0, &range, &mapped);
+        std::memcpy(words.data(), mapped, kBytes);
+        back->Unmap(0, nullptr);
+        return words;
+    };
+    const uint64_t hash = mv::live_hash(cs.data(), cs.size());
+    std::vector<mv::LiveRule> rules, scalesOnly;
+    for (const ace::LiveConstRule& a : ace::kLiveConstRules) {
+        if (a.shader != 0x55a619037f34f765ull) continue;
+        mv::LiveRule m;
+        m.stage = a.stage, m.shader = hash, m.reg = a.reg, m.rows = a.rows, m.row = a.row, m.components = a.components;
+        m.op = static_cast<uint8_t>(a.op), m.type = static_cast<uint8_t>(a.type), m.srcRow = a.srcRow;
+        m.srcComp = static_cast<uint8_t>(a.srcComp), m.coef = static_cast<uint8_t>(a.coef);
+        rules.push_back(m);
+        if (m.op != mv::kLiveAddX && m.op != mv::kLiveAddY) scalesOnly.push_back(m);
+    }
+    auto reference = [&](const std::vector<mv::LiveRule>& rs, const mv::LiveFactors& f) {
+        std::vector<mv::LiveOp> ops;
+        for (const mv::LiveRule& m : rs)
+            if (m.op != mv::kLiveWholeGroups)
+                ops.push_back({m.row, m.components, m.op, m.type, m.srcRow, m.srcComp, m.coef});
+        std::vector<uint32_t> w(31 * 4);
+        std::memcpy(w.data(), game.data(), kBytes);
+        mv::live_apply(ops, w.data(), 31 * 4, f);
+        return w;
+    };
+    const int taken = mv::set_live_constants(rules);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::live_eyes_settle(1);
+    bool allOk = true;
+    std::vector<uint32_t> lastGpu;
+    mv::LiveFactors lastF;
+    for (const double share : {0.75, 0.5}) {
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
+        const mv::LiveFactors f = mv::live_factors(kEye, kEye, le.w, le.h);
+        mv::set_eye_region(share, share);
+        mv::frame_from(g, 3.0, 0);
+        const std::vector<uint32_t> gpu = pass();
+        const std::vector<uint32_t> cpu = reference(rules, f);
+        int differ = 0;
+        for (size_t i = 0; i < gpu.size(); ++i) differ += gpu[i] != cpu[i] ? 1 : 0;
+        const int errs = errors("live row adds");
+        const bool ok = taken == static_cast<int>(rules.size()) && differ == 0 && gpu != reference({}, f) && errs == 0;
+        allOk = allOk && ok;
+        lastGpu = gpu;
+        lastF = f;
+        std::printf(
+            "d3d12 multiview gate live-rowadd %.0f%%: %d rule(s) (scales, adds of a row and of a component), GPU copy "
+            "vs CPU reference words differing=%d of %zu, debug errors=%d -> %s\n",
+            share * 100, taken, differ, gpu.size(), errs, ok ? "PASS" : "CHECK");
+        check(ok, "live constants: the GPU patch's row adds bit-identical to the CPU reference");
+    }
+    const std::vector<uint32_t> noAdds = reference(scalesOnly, lastF);
+    int differ = 0;
+    for (size_t i = 0; i < lastGpu.size(); ++i) differ += lastGpu[i] != noAdds[i] ? 1 : 0;
+    std::printf("d3d12 multiview gate live-rowadd control: the reference without the adds, words differing=%d -> %s\n",
+                differ, differ > 0 ? "FAIL as it must" : "CHECK");
+    check(differ > 0, "live constants: the control: the adds change what the eyes' dispatch reads");
+    mv::set_live_constants({});
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+    (void)allOk;
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -8869,6 +9004,7 @@ RWTexture2D<float4> dst : register(u0);
             mv::twin_queue(h0, m0);
             live_consts_gate(r, colour.Get(), rtv, dsv, vb.Get(), g, errors);
             live_dispatch_gate(r, g, errors);
+            live_rowadd_gate(r, g, errors);
             mv::twin_queue(h1, m1);
             grpTwins += mv::count(mv::kTwinsMade) - made0;
             grpHits += h1 - h0;

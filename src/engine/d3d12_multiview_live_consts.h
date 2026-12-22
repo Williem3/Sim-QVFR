@@ -30,8 +30,20 @@ enum LiveOpKind : uint8_t {
     kLiveInvY = 4,       // v / fy
     kLiveScaleArea = 5,  // v x fx x fy (a pixel count)
     kLiveHold = 6,       // the launch size holds while this shader runs (a known blocker)
-    kLiveOps = 7,
+    // A matrix remapped for the region: v += c x (a source row's value as the game wrote it), c from the x share
+    // (AddX) or the y share (AddY); the source a component of its own (srcComp 0-3) or the same one (kLiveSameComp).
+    kLiveAddX = 7,
+    kLiveAddY = 8,
+    kLiveCopy = 9,  // v = the source row's value as the game wrote it (bits)
+    // A shader edit, not a value: the eyes' dispatch runs our twin in which the float divisors the shader makes from
+    // (row, components) read (srcRow, the same components) instead (the twin made once, used only while live).
+    kLiveDivisor = 10,
+    kLiveWholeGroups = 11,  // a dispatch that isn't by pixel (by particle, by item): its groups as the game gave them
+    kLiveOps = 12,
 };
+// The coefficient of an add: f - 1, 1 - f, 1 - 1/f, 1/f - 1 (f the axis's share).
+enum LiveCoef : uint8_t { kLiveCoefFm1 = 0, kLiveCoef1mF = 1, kLiveCoef1mInv = 2, kLiveCoefInvM1 = 3, kLiveCoefs = 4 };
+inline constexpr uint8_t kLiveSameComp = 4;
 // A float, an int, a uint (rounded to the nearest), a float holding whole pixels (rounded to the nearest whole).
 inline constexpr uint8_t kLiveFloat = 0, kLiveInt = 1, kLiveUint = 2, kLiveFloatPixels = 3;
 // A cbuffer's rows at most (64 KB, D3D12's limit for a CBV), and the operations one patch carries (the GPU patch's
@@ -46,7 +58,13 @@ struct LiveRule {
     uint32_t rows = 0;
     uint32_t row = 0, components = 0;
     uint8_t op = kLiveKeep, type = kLiveFloat;
+    // (kLiveAddX/Y, kLiveCopy, kLiveDivisor) the source row, its component (0-3, kLiveSameComp), the add's coefficient
+    uint32_t srcRow = 0;
+    uint8_t srcComp = kLiveSameComp, coef = kLiveCoefFm1;
 };
+inline bool live_op_reads_row(uint8_t op) {
+    return op == kLiveAddX || op == kLiveAddY || op == kLiveCopy;
+}
 // Why a rule can't be taken (null: it can).
 inline const char* live_rule_bad(const LiveRule& r) {
     if (!(r.stage & (kLiveStageVs | kLiveStagePs | kLiveStageCs)) || (r.stage & ~7u))
@@ -55,8 +73,14 @@ inline const char* live_rule_bad(const LiveRule& r) {
     if (r.op >= kLiveOps) return "an unknown operation";
     if (r.type > kLiveFloatPixels) return "an unknown value type";
     if (!r.rows || r.rows > kLiveMaxRows) return "rows 0 or past 4096";
-    if (r.op != kLiveKeep && r.op != kLiveHold && (r.row >= r.rows || !(r.components & 15) || (r.components & ~15u)))
+    if (r.op != kLiveKeep && r.op != kLiveHold && r.op != kLiveWholeGroups &&
+        (r.row >= r.rows || !(r.components & 15) || (r.components & ~15u)))
         return "a row past the cbuffer, or no components (bits 0-3)";
+    if ((live_op_reads_row(r.op) || r.op == kLiveDivisor) && (r.srcRow >= r.rows || r.srcComp > kLiveSameComp))
+        return "a source row past the cbuffer, or a source component past 4";
+    if ((r.op == kLiveAddX || r.op == kLiveAddY) && (r.coef >= kLiveCoefs || r.type != kLiveFloat))
+        return "an add's coefficient past 3, or its value not a float";
+    if (r.op == kLiveDivisor && r.srcComp != kLiveSameComp) return "a divisor's source is its own components";
     return nullptr;
 }
 
@@ -114,12 +138,18 @@ struct LiveShader {
     bool cbvsKnown = false;
 };
 
-// One patched operation, packed for the GPU: row (bits 0-11), components (12-15), operation (16-23), type (24-31).
+// One patched operation, packed for the GPU in two words: row (bits 0-11), components (12-15), operation (16-23), type
+// (24-31); the source row (0-11), the coefficient (12-13), the source component (14-16).
 struct LiveOp {
     uint32_t row = 0, components = 0;
     uint8_t op = kLiveKeep, type = kLiveFloat;
+    uint32_t srcRow = 0;
+    uint8_t srcComp = kLiveSameComp, coef = kLiveCoefFm1;
     uint32_t packed() const {
         return (row & 0xfff) | (components & 15) << 12 | uint32_t{op} << 16 | uint32_t{type} << 24;
+    }
+    uint32_t packedSource() const {
+        return (srcRow & 0xfff) | uint32_t{coef & 3u} << 12 | uint32_t{srcComp & 7u} << 14;
     }
 };
 // A root parameter the plan patches: a root CBV (its copy patched on the GPU) or root constants (patched as set).
@@ -138,6 +168,9 @@ struct LivePlan {
     bool hold = false;
     std::string why;      // the hold's reason
     uint64_t shader = 0;  // the shader the hold or the match names
+    // (kLiveDivisor) the edits the eyes' twin of the shader carries: each (row, components) divisor read from srcRow
+    std::vector<LiveOp> edits;
+    bool wholeGroups = false;  // (kLiveWholeGroups) its dispatches aren't cut to the region
 };
 
 // The plan: each shader's own rules (its hash and stage), else the wildcard rules (hash 0) of its stage whose cbuffer it
@@ -176,6 +209,14 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
             continue;
         }
         if (r->op == kLiveKeep) continue;
+        if (r->op == kLiveWholeGroups) {
+            plan.wholeGroups = true;
+            continue;
+        }
+        if (r->op == kLiveDivisor) {
+            plan.edits.push_back({r->row, r->components, r->op, r->type, r->srcRow, r->srcComp, r->coef});
+            continue;
+        }
         int found = -1, matches = 0;
         for (size_t i = 0; root && i < root->params.size(); ++i) {
             const TableShape& t = root->params[i];
@@ -196,7 +237,7 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
         }
         const TableShape& t = root->params[static_cast<size_t>(found)];
         const bool consts = !t.rootCbv;
-        if (consts && r->row * 4 >= t.constants) {
+        if (consts && (r->row * 4 >= t.constants || (live_op_reads_row(r->op) && r->srcRow * 4 >= t.constants))) {
             plan.hold = true;
             plan.why = "a rule's row is past its root constants";
             continue;
@@ -218,7 +259,7 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
             plan.why = "more than 24 patched rows in one cbuffer";
             continue;
         }
-        p->ops.push_back({r->row, r->components, r->op, r->type});
+        p->ops.push_back({r->row, r->components, r->op, r->type, r->srcRow, r->srcComp, r->coef});
     }
     return plan;
 }
@@ -275,12 +316,47 @@ inline uint32_t live_apply_value(uint32_t bits, uint8_t op, uint8_t type, const 
     }
     return static_cast<uint32_t>(std::floor(static_cast<float>(bits) * k + 0.5f));
 }
-// The ops over a block of 32-bit values (rows of four), as the GPU patch writes its copy.
+// An add's coefficient (as the GPU patch makes it: one subtraction of the floats both sides share).
+inline float live_coef(uint8_t coef, float f, float r) {
+    switch (coef) {
+        case kLiveCoefFm1:
+            return f - 1.0f;
+        case kLiveCoef1mF:
+            return 1.0f - f;
+        case kLiveCoef1mInv:
+            return 1.0f - r;
+        default:
+            return r - 1.0f;
+    }
+}
+// One value under an add or a copy: `src` the source's bits as the game wrote them.
+inline uint32_t live_apply_source(uint32_t bits, uint32_t src, const LiveOp& o, const LiveFactors& f) {
+    if (o.op == kLiveCopy) return src;
+    const bool x = o.op == kLiveAddX;
+    const float c = live_coef(o.coef, x ? f.fx : f.fy, x ? f.rx : f.ry);
+    float v, s;
+    std::memcpy(&v, &bits, 4);
+    std::memcpy(&s, &src, 4);
+    const float p = c * s;  // (no fused multiply-add: the GPU patch's `precise` keeps the same two roundings)
+    v = v + p;
+    std::memcpy(&bits, &v, 4);
+    return bits;
+}
+// The ops over a block of 32-bit values (rows of four), as the GPU patch writes its copy: in their order, a source read
+// as the game wrote it (never as an op before changed it).
 inline void live_apply(const std::vector<LiveOp>& ops, uint32_t* words, uint32_t count, const LiveFactors& f) {
+    const std::vector<uint32_t> game(words, words + count);
     for (const LiveOp& o : ops)
-        for (uint32_t c = 0; c < 4; ++c)
-            if ((o.components >> c & 1) && o.row * 4 + c < count)
-                words[o.row * 4 + c] = live_apply_value(words[o.row * 4 + c], o.op, o.type, f);
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(o.components >> c & 1) || o.row * 4 + c >= count) continue;
+            uint32_t& w = words[o.row * 4 + c];
+            if (!live_op_reads_row(o.op)) {
+                w = live_apply_value(w, o.op, o.type, f);
+                continue;
+            }
+            const uint32_t at = o.srcRow * 4 + (o.srcComp == kLiveSameComp ? c : o.srcComp);
+            if (at < count) w = live_apply_source(w, game[at], o, f);
+        }
 }
 
 // A by-pixel dispatch of the eyes cut to the region. Its grid (groups x threads, one pixel a thread) is matched to a

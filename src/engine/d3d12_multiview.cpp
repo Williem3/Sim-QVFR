@@ -4651,6 +4651,7 @@ std::unordered_map<const void*, LivePipe> livePipes;
 // The copies of ours: one buffer a list type (direct, compute), kLiveRingFrames slices of kLiveSliceBytes, a slice a
 // frame (frames ago it was given out: done on the GPU, as the core's other frame rings).
 constexpr uint64_t kLiveRingFrames = 8, kLiveSliceBytes = 512 * 1024;
+constexpr UINT kLivePatchConsts = 8 + 2 * kLiveMaxOps;  // (the factors, rows, count; two words an op)
 std::mutex liveGpuLock;
 ComPtr<ID3D12Resource> livePatchBuf[2];
 ComPtr<ID3D12RootSignature> livePatchRoot;
@@ -4666,7 +4667,7 @@ std::atomic<bool> liveControl{false};
 
 constexpr char kLivePatchShader[] = R"(
 cbuffer Src : register(b0) { uint4 src[4096]; };
-cbuffer P : register(b1) { float fx; float fy; float rx; float ry; uint rows; uint nOps; uint2 pad; uint4 ops[6]; };
+cbuffer P : register(b1) { float fx; float fy; float rx; float ry; uint rows; uint nOps; uint2 pad; uint4 ops[12]; };
 RWByteAddressBuffer dst : register(u0);
 uint value(uint b, float f, uint type) {
     if (type == 0) return asuint(asfloat(b) * f);
@@ -4674,13 +4675,37 @@ uint value(uint b, float f, uint type) {
     if (type == 1) return asuint(int(floor(float(asint(b)) * f + 0.5)));
     return uint(floor(float(b) * f + 0.5));
 }
+uint pick(uint4 v, uint c) { return c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w; }
+uint add(uint b, float c, uint s) {
+    precise float p = c * asfloat(s);
+    precise float r = asfloat(b) + p;
+    return asuint(r);
+}
+uint source(uint b, uint op, uint2 o, uint j) {
+    const uint4 s = src[o.y & 0xfff];
+    const uint sc = (o.y >> 14) & 7;
+    const uint v = pick(s, sc == 4 ? j : sc);
+    if (op == 9) return v;
+    const float f = op == 7 ? fx : fy, r = op == 7 ? rx : ry;
+    const uint k = (o.y >> 12) & 3;
+    const float c = k == 0 ? f - 1.0 : k == 1 ? 1.0 - f : k == 2 ? 1.0 - r : r - 1.0;
+    return add(b, c, v);
+}
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
     if (i >= rows) return;
     uint4 v = src[i];
     for (uint k = 0; k < nOps; ++k) {
-        const uint o = ops[k >> 2][k & 3];
-        const uint op = (o >> 16) & 255, type = o >> 24, comps = (o >> 12) & 15;
-        if ((o & 0xfff) != i || op == 0 || op > 5) continue;
+        const uint4 q = ops[k >> 1];
+        const uint2 o = (k & 1) ? q.zw : q.xy;
+        const uint op = (o.x >> 16) & 255, type = o.x >> 24, comps = (o.x >> 12) & 15;
+        if ((o.x & 0xfff) != i || op == 0 || op == 6 || op > 9) continue;
+        if (op >= 7) {
+            if (comps & 1) v.x = source(v.x, op, o, 0);
+            if (comps & 2) v.y = source(v.y, op, o, 1);
+            if (comps & 4) v.z = source(v.z, op, o, 2);
+            if (comps & 8) v.w = source(v.w, op, o, 3);
+            continue;
+        }
         const float f = op == 1 ? fx : op == 2 ? fy : op == 3 ? rx : op == 4 ? ry : fx * fy;
         if (comps & 1) v.x = value(v.x, f, type);
         if (comps & 2) v.y = value(v.y, f, type);
@@ -4710,7 +4735,7 @@ bool live_gpu_ready(List* l) {
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         p[0].Descriptor = {0, 0};
         p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[1].Constants = {1, 0, 32};
+        p[1].Constants = {1, 0, kLivePatchConsts};
         p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         p[2].Descriptor = {0, 0};
         const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
@@ -4850,14 +4875,17 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
     ID3D12Resource* buf = livePatchBuf[k.type].Get();
     const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + (f % kLiveRingFrames) * kLiveSliceBytes + at;
     const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
-    uint32_t c[32] = {};
+    uint32_t c[kLivePatchConsts] = {};
     std::memcpy(c + 0, &fa.fx, 4);
     std::memcpy(c + 1, &fa.fy, 4);
     std::memcpy(c + 2, &fa.rx, 4);
     std::memcpy(c + 3, &fa.ry, 4);
     c[4] = p.rows;
     c[5] = static_cast<uint32_t>(std::min<size_t>(p.ops.size(), kLiveMaxOps));
-    for (uint32_t i = 0; i < c[5]; ++i) c[8 + i] = p.ops[i].packed();
+    for (uint32_t i = 0; i < c[5]; ++i) {
+        c[8 + 2 * i] = p.ops[i].packed();
+        c[9 + 2 * i] = p.ops[i].packedSource();
+    }
     {
         Own own;
         D3D12_RESOURCE_BARRIER b{};
@@ -4868,7 +4896,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         l->SetPipelineState(livePatchPso.Get());
         l->SetComputeRootSignature(livePatchRoot.Get());
         l->SetComputeRootConstantBufferView(0, src);
-        l->SetComputeRoot32BitConstants(1, 32, c, 0);
+        l->SetComputeRoot32BitConstants(1, kLivePatchConsts, c, 0);
         l->SetComputeRootUnorderedAccessView(2, dst);
         l->Dispatch((p.rows + 63) / 64, 1, 1);
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -4959,6 +4987,11 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         for (uint32_t w = lo; w < hi; ++w)
             if (!(setBits >> w & 1))
                 return live_hold_pass(LiveHold::kPass, plan->shader, "a root constant it patches was never set");
+        for (const LiveOp& op : p.ops)  // (an add's or a copy's source words, as the game set them)
+            for (uint32_t c = 0; c < 4 && live_op_reads_row(op.op); ++c)
+                if ((op.components >> c & 1) &&
+                    !(setBits >> std::min(63u, op.srcRow * 4 + (op.srcComp == kLiveSameComp ? c : op.srcComp)) & 1))
+                    return live_hold_pass(LiveHold::kPass, plan->shader, "a root constant it reads was never set");
         std::memcpy(o.words, &words[lo], (hi - lo) * 4);
         live_apply(p.ops, words, 64, fa);
         if (compute)
@@ -5043,7 +5076,7 @@ void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
     LiveEyes le;
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
     const LivePlan* plan = live_plan_of(s, true);
-    if (!plan || !plan->known || plan->hold) return;
+    if (!plan || !plan->known || plan->hold || plan->wholeGroups) return;
     uint32_t n[3] = {};
     if (!threads_of(s.gamePso, n)) n[0] = n[1] = 0;  // (not known: by the share)
     const UINT cx = live_groups(x, n[0], le.launchW, le.w, true), cy = live_groups(y, n[1], le.launchH, le.h, false);

@@ -695,6 +695,11 @@ typedef struct SqvfrLiveConstantRule {
     uint32_t components; /* bit 0 x, 1 y, 2 z, 3 w */
     uint32_t op;         /* SQVFR_LIVE_OP_* */
     uint32_t type;       /* SQVFR_LIVE_TYPE_*: how the value is read */
+    /* ADD_X/Y, COPY, DIVISOR: the source row (as the game wrote it), its component (0-3, or 4: the same component as
+     * the one patched), an add's coefficient (SQVFR_LIVE_COEF_*). */
+    uint32_t srcRow;
+    uint32_t srcComp;
+    uint32_t coef;
 } SqvfrLiveConstantRule;
 enum { SQVFR_LIVE_STAGE_VS = 1, SQVFR_LIVE_STAGE_PS = 2, SQVFR_LIVE_STAGE_CS = 4 };
 /* KEEP: reviewed, nothing changes; SCALE_X/Y: x the region's share of the launch eye (a width, an x offset of eye x
@@ -707,7 +712,22 @@ enum {
     SQVFR_LIVE_OP_INV_X = 3,
     SQVFR_LIVE_OP_INV_Y = 4,
     SQVFR_LIVE_OP_SCALE_AREA = 5,
-    SQVFR_LIVE_OP_HOLD = 6
+    SQVFR_LIVE_OP_HOLD = 6,
+    /* A matrix remapped: v += c x the source (c from the x or the y share); COPY: v = the source. */
+    SQVFR_LIVE_OP_ADD_X = 7,
+    SQVFR_LIVE_OP_ADD_Y = 8,
+    SQVFR_LIVE_OP_COPY = 9,
+    /* A compute shader's float divisors made from (row, components) read srcRow's same components instead, in a twin
+     * of the shader the core makes and runs for the eyes only while live (row/components: what the shader divides by). */
+    SQVFR_LIVE_OP_DIVISOR = 10,
+    /* A dispatch that isn't by pixel (by particle, by item): its groups as the game gave them. */
+    SQVFR_LIVE_OP_WHOLE_GROUPS = 11
+};
+enum {
+    SQVFR_LIVE_COEF_F_MINUS_1 = 0,
+    SQVFR_LIVE_COEF_1_MINUS_F = 1,
+    SQVFR_LIVE_COEF_1_MINUS_INV = 2,
+    SQVFR_LIVE_COEF_INV_MINUS_1 = 3
 };
 /* FLOAT_PIXELS: a float holding whole pixels (rounded to the nearest whole after the operation). */
 enum { SQVFR_LIVE_TYPE_FLOAT = 0, SQVFR_LIVE_TYPE_INT = 1, SQVFR_LIVE_TYPE_UINT = 2, SQVFR_LIVE_TYPE_FLOAT_PIXELS = 3 };

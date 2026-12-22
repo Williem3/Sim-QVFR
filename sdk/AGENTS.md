@@ -589,7 +589,13 @@ pass and switches them in. What each side does:
   call for the eyes and the focus views (the focus views fit the targets' second slice: no focus textures) can't be
   patched: the launch size holds from the next frame on until the share is asked again. Rules only apply to graphics
   passes into room textures and to dispatches; at the launch size nothing runs. Read your shaders' reflection for
-  rows and fields; a field that needs another row's value (a projection's remap) isn't an operation yet: `HOLD` it.
+  rows and fields. A matrix remapped for the region (a projection whose uv must land at the share x its launch uv,
+  or an inverse fed the region's NDC) takes `ADD_X/Y`: the value += c x a source (`srcRow`, `srcComp` 0-3 or 4 for
+  the same component) as the game wrote it, c one of `SQVFR_LIVE_COEF_*` (f - 1, 1 - f, 1 - 1/f, 1/f - 1, f the
+  axis's share); a forward projection's x row takes `SCALE_X` plus `ADD_X` (f - 1) of its w row, y (NDC y up) `SCALE_Y`
+  plus `ADD_Y` (1 - f). `COPY` sets the value to a source's bits. A dispatch that isn't by pixel (by particle) takes
+  `WHOLE_GROUPS`: its groups as given (otherwise they are cut by the share). Ops apply in the rules' order; a source
+  is always read as the game wrote it.
   Log: `d3d12 multiview: live eyes: constants: N rule(s) taken (...), R refused`, `... rule I (shader H) refused:
   <why>`, `... pipeline P (shader|cs H): N parameter(s) patched for the eyes`, `... our patch ready ...` or `... our
   patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on
