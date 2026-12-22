@@ -4835,8 +4835,11 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
         FramegenPacer::Waited w;
         result = fg.pacer.split_wait(fg.armed, rt, *state, w);
         waitMs = (qpc_now() - t0) * cpu.msPerTick + static_cast<double>(heldNs) / 1e6;
-        if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
-            frame_latency_waited(state->predictedDisplayTime, fg.armed);
+        if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough) {
+            const int64_t period = fg.runtimePeriodNs > 0 ? fg.runtimePeriodNs : state->predictedDisplayPeriod;
+            const int64_t interpExtra = fg.armed && warpSettings.mode == FramegenMode::Interpolate && period > 0 ? period : 0;
+            frame_latency_waited(state->predictedDisplayTime, fg.armed, interpExtra);
+        }
         if (fg.splitGeneratedTime > 0 && w.kind == FramegenPacer::Kind::Real && XR_SUCCEEDED(result) &&
             fg.ringCount > 0 && state->predictedDisplayPeriod > 0) {
             // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
@@ -4866,8 +4869,11 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     waitMs = (qpc_now() - t0) * cpu.msPerTick;
     // Frame latency: every frame the game renders for the runtime's display time it got (2x's real frames too: the
     // generated slot's wait hands the game the runtime's next state), recorded at its xrBeginFrame.
-    if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
-        frame_latency_waited(state->predictedDisplayTime, fg.armed);
+    if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough) {
+        const int64_t period = fg.runtimePeriodNs > 0 ? fg.runtimePeriodNs : state->predictedDisplayPeriod;
+        const int64_t interpExtra = fg.armed && warpSettings.mode == FramegenMode::Interpolate && period > 0 ? period : 0;
+        frame_latency_waited(state->predictedDisplayTime, fg.armed, interpExtra);
+    }
     if (w.kind == FramegenPacer::Kind::Generated && fg.ringCount > 0 && w.generatedTime > 0 && state->predictedDisplayPeriod > 0) {
         // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
         Framegen::SlotRecord& r = fg.ring[(fg.ringCount - 1) % Framegen::kRing];
@@ -5276,6 +5282,7 @@ bool framegen_d3d11_interp_warp_selftest() {
         {"spin_opposing_car_lr", 130, 32, 60, 64, -24, 0, 48, 0, false},
         {"diag_pass_moving_road", 50, 20, 60, 56, 40, 16, -10, 4, false},
         {"ui_mask_hud_over_car", 60, 32, 60, 64, 40, 0, 0, 0, true},
+        {"thin_splitter_4px", 70, 50, 60, 4, 16, 4, -4, 0, false},
     };
 
     std::vector<uint8_t> bufC(static_cast<size_t>(kW) * kH * 4), bufUi(static_cast<size_t>(kW) * kH);
@@ -5403,6 +5410,7 @@ bool framegen_d3d11_interp_warp_selftest() {
 
         int badCar = 0, totalCar = 0, badRoad = 0, totalRoad = 0, badHud = 0, totalHud = 0;
         const int margin = 2;
+        const int marginY = sc.carH <= 6 ? 1 : margin;
         for (int y = 0; y < static_cast<int>(kH); ++y) {
             const uint8_t* row = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
             for (int x = 0; x < static_cast<int>(kW); ++x) {
@@ -5412,7 +5420,7 @@ bool framegen_d3d11_interp_warp_selftest() {
                 const bool nearHud = sc.withHud && x >= kHudX0 - margin && x < kHudX1 + margin &&
                                      y >= kHudY0 - margin && y < kHudY1 + margin;
                 const bool insideMidCar = x >= midX0 + margin && x < midX0 + sc.carW - margin &&
-                                          y >= midY0 + margin && y < midY0 + sc.carH - margin;
+                                          y >= midY0 + marginY && y < midY0 + sc.carH - marginY;
                 const bool outsideMidCar = x < midX0 - margin || x >= midX0 + sc.carW + margin ||
                                            y < midY0 - margin || y >= midY0 + sc.carH + margin;
                 if (insideHud) {

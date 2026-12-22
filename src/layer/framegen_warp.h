@@ -2138,7 +2138,13 @@ bool counted(float2 qd) {
     return ((iq.x | iq.y) & m) == 0;
 }
 float dist_ps(float4 pos : SV_Position) : SV_Target0 {
-    return clamp(distance_at(pos.xy * size.xy / max(hist.yz, float2(1, 1))), 0.01, 65000.0);
+    float2 scale = size.xy / max(hist.yz, float2(1, 1));
+    float2 p = pos.xy * scale;
+    float2 d = scale * 0.25;
+    // 4-tap min across the 4x4 cell so thin foreground features (2-4 px front splitters, wing edges) are never missed.
+    float z = min(min(distance_at(p + float2(-d.x, -d.y)), distance_at(p + float2(d.x, -d.y))),
+                  min(distance_at(p + float2(-d.x, d.y)), distance_at(p + float2(d.x, d.y))));
+    return clamp(z, 0.01, 65000.0);
 }
 )"
 R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
@@ -2218,14 +2224,16 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
         dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv - float2(0, duv.y))));
     }
     if (thr.w > 0 && prevOk && dNow > dPrevNear * thr.z) {
-        const float2 dirs[8] = {
+        const float2 dirs[16] = {
             float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
-            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071)
+            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
+            float2(0.9239, 0.3827), float2(-0.9239, 0.3827), float2(0.9239, -0.3827), float2(-0.9239, -0.3827),
+            float2(0.3827, 0.9239), float2(-0.3827, 0.9239), float2(0.3827, -0.9239), float2(-0.3827, -0.9239)
         };
-        const float steps[4] = {6.0, 14.0, 28.0, 52.0};
+        const float steps[4] = {3.0, 10.0, 24.0, 48.0};
         bool found = false;
         [loop] for (int si = 0; si < 4 && !found; ++si) {
-            [loop] for (int d = 0; d < 8 && !found; ++d) {
+            [loop] for (int d = 0; d < 16 && !found; ++d) {
                 float2 seed = q + dirs[d] * steps[si];
                 float2 fs = push(seed);
                 if (length(fs) > 1.0) {
