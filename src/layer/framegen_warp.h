@@ -2110,6 +2110,18 @@ float glass_at(float2 x) {
     }
     return g;
 }
+float ui_at(float2 x) {
+    if (ui.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float u = inside(uv) ? 1 - uiIn.SampleLevel(linearClamp, uiOuter.xy + uv * uiOuter.zw, 0) : 0;
+    float2 fuv;
+    float fw = focus_weight(t, fuv);
+    if (fw > 0)
+        u = lerp(u, 1 - uiIn.SampleLevel(linearClamp, uiFocus.xy + fuv * uiFocus.zw, 0), fw);
+    return smoothstep(0.02, 0.25, u);
+}
 float interp_hold_at(float2 x) { return max(reactive_at(x), glass_at(x)); }
 float interp_weight(float dNow, float dPrev) {
     if (thr.z <= 1 || dNow <= 0 || dPrev <= 0)
@@ -2132,7 +2144,8 @@ float dist_ps(float4 pos : SV_Position) : SV_Target0 {
 R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;
     float2 q = qd * size.xy / dsz.xy;
-    float rq = interp_hold_at(q);
+    float uq = ui_at(q);
+    float rq = max(interp_hold_at(q), uq);
     if (rq >= 0.999)
         return read_tex(colorIn, q);
 
@@ -2239,20 +2252,32 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
 
     float4 cNow = read_tex(colorIn, pNow);
     float4 c = cNow;
+    float uiNow = ui_at(pNow);
     if (prevOk) {
         float wNow = interp_weight(dNow, dPrev);
         float4 cPrev = read_tex(prevColorIn, prevUv * size.xy);
-        // On matching-depth pixels (wNow near 0.5), if N-1 and N disagree in colour (1-2 px misalignment, specular
-        // shift, or fast-car edge), bias smoothly to single-source cNow so a 50/50 blend never creates a double edge,
-        // while keeping 100% cPrev on leading occlusions (wNow near 0) and 100% cNow on trailing disocclusions (1).
-        float interior = 1.0 - abs(wNow * 2.0 - 1.0);
-        float3 dc = abs(cNow.rgb - cPrev.rgb);
-        float diff = max(dc.r, max(dc.g, dc.b));
-        float disagree = smoothstep(0.05, 0.16, diff);
-        wNow = lerp(wNow, 1.0, interior * disagree);
+        float uiPrev = ui_at(pPrevInN);
+        if (uiNow > 0.5 && uiPrev < 0.5) {
+            // Frame N's sample is covered by stationary UI (e.g. LMU HUD): take the unoccluded N-1 sample instead.
+            wNow = 0.0;
+        } else if (uiPrev > 0.5 && uiNow < 0.5) {
+            wNow = 1.0;
+        } else {
+            // On matching-depth pixels (wNow near 0.5), if N-1 and N disagree in colour (1-2 px misalignment, specular
+            // shift, or fast-car edge), bias smoothly to single-source cNow so a 50/50 blend never creates a double
+            // edge, while keeping 100% cPrev on leading occlusions (wNow near 0) and 100% cNow on trailing
+            // disocclusions (1).
+            float interior = 1.0 - abs(wNow * 2.0 - 1.0);
+            float3 dc = abs(cNow.rgb - cPrev.rgb);
+            float diff = max(dc.r, max(dc.g, dc.b));
+            float disagree = smoothstep(0.05, 0.16, diff);
+            wNow = lerp(wNow, 1.0, interior * disagree);
+        }
         c = lerp(cPrev, cNow, wNow);
     }
     float reactiveHere = max(rq, interp_hold_at(pNow));
+    if (uiNow > 0.5 && (!prevOk || ui_at(pPrevInN) > 0.5))
+        reactiveHere = max(reactiveHere, uiNow);
     if (reactiveHere > 0)
         c = lerp(c, read_tex(colorIn, q), reactiveHere);
     if (counted(qd)) {

@@ -24,6 +24,7 @@
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include "engine/context_hooks.h"
@@ -382,7 +383,7 @@ const char* glass_mode_text(int mode) {
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs, diagPs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs, diagPs, distPs, interpPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
     // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
@@ -501,6 +502,26 @@ struct WarpPass {
     static constexpr size_t kCachedViews = 8;
     std::vector<CachedView> views;
     uint64_t viewClock = 0;
+    // D3D11 Picture Perfect (bidirectional interpolation) history: single in-place colour texture + quarter-res linear
+    // distance per eye, guarded by an 82% DXGI VRAM headroom check (same design as framegen_d3d12.cpp).
+    struct InterpHist {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> color;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colorSrv;
+        unsigned colorW = 0, colorH = 0;
+        DXGI_FORMAT colorFmt = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT colorViewFmt = DXGI_FORMAT_UNKNOWN;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dist[2];
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> distRtv[2];
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> distSrv[2];
+        unsigned distW[2] = {}, distH[2] = {};
+        XrTime realTime = 0;
+        float orientation[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+        bool valid = false;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+        bool adapter3Checked = false;
+        int vramCooldown = 0;
+        bool vramTripped = false;
+    } interp;
 };
 
 // WarpConstants is defined in layer/framegen_warp.h (shared by D3D11 and native D3D12).
@@ -1140,6 +1161,27 @@ bool warp_ready(ID3D11Device* device) {
     if (!ok) {
         log_line("framegen: the warp's resources couldn't be made: the slots between are copies");
         return false;
+    }
+    // Bidirectional interpolation shaders (Picture Perfect): optional — if compilation fails, Lowest Latency still runs.
+    {
+        Microsoft::WRL::ComPtr<ID3DBlob> distPs, interpPs;
+        const auto compile_interp = [&](const char* entry, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
+            errors.Reset();
+            if (SUCCEEDED(D3DCompile(kInterpShader, sizeof(kInterpShader) - 1, "framegen-interp", nullptr, nullptr, entry,
+                                     "ps_5_0", 0, 0, &code, &errors)))
+                return true;
+            logf("framegen: D3D11 interp shader %s didn't compile: %s", entry,
+                 errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+            return false;
+        };
+        if (compile_interp("dist_ps", distPs) && compile_interp("interp_ps", interpPs)) {
+            if (FAILED(device->CreatePixelShader(distPs->GetBufferPointer(), distPs->GetBufferSize(), nullptr, &w.distPs)) ||
+                FAILED(device->CreatePixelShader(interpPs->GetBufferPointer(), interpPs->GetBufferSize(), nullptr,
+                                                 &w.interpPs))) {
+                w.distPs.Reset();
+                w.interpPs.Reset();
+            }
+        }
     }
     w.ready = true;
     const WarpThresholds t = warp_thresholds(warpSettings.suppression);
@@ -2512,6 +2554,434 @@ void copy_kept_native_d3d12() {
     ++fg.copySlots;
 }
 
+void d3d11_interp_reset() { fg.warp.interp.valid = false; }
+
+// 82% DXGI VRAM headroom guard for D3D11 Picture Perfect history allocation (same policy as framegen_d3d12.cpp).
+bool d3d11_interp_vram_ok(ID3D11Device* device, uint64_t extraBytes) {
+    WarpPass::InterpHist& h = fg.warp.interp;
+    if (h.vramCooldown > 0) {
+        --h.vramCooldown;
+        return false;
+    }
+    if (!h.adapter3Checked) {
+        h.adapter3Checked = true;
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDev))) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)))
+            adapter.As(&h.adapter3);
+    }
+    if (!h.adapter3)
+        return true;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(h.adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || info.Budget == 0)
+        return true;
+    const uint64_t limit = info.Budget * 82 / 100;
+    if (info.CurrentUsage + extraBytes > limit) {
+        h.vramCooldown = 120;
+        if (!h.vramTripped) {
+            h.vramTripped = true;
+            logf("framegen: D3D11 interp: VRAM headroom guard tripped (usage %llu MB + %llu MB > 82%% of %llu MB "
+                 "budget): falling back to Lowest Latency",
+                 static_cast<unsigned long long>(info.CurrentUsage >> 20),
+                 static_cast<unsigned long long>(extraBytes >> 20),
+                 static_cast<unsigned long long>(info.Budget >> 20));
+        }
+        return false;
+    }
+    h.vramTripped = false;
+    return true;
+}
+
+bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXGI_FORMAT viewFmt,
+                              const unsigned (&distW)[2], const unsigned (&distH)[2], size_t eyeCount) {
+    WarpPass::InterpHist& h = fg.warp.interp;
+    D3D11_TEXTURE2D_DESC fd{};
+    frameN->GetDesc(&fd);
+    const bool needColor = !h.color || h.colorW != fd.Width || h.colorH != fd.Height || h.colorFmt != fd.Format ||
+                           h.colorViewFmt != viewFmt;
+    bool needDist[2] = {false, false};
+    for (size_t i = 0; i < eyeCount; ++i)
+        needDist[i] = !h.dist[i] || h.distW[i] != distW[i] || h.distH[i] != distH[i];
+    if (!needColor && !needDist[0] && !needDist[1])
+        return true;
+    uint64_t extra = 0;
+    const uint64_t bpp = (viewFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || viewFmt == DXGI_FORMAT_R16G16B16A16_UNORM ||
+                          fd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+                             ? 8
+                             : 4;
+    if (needColor)
+        extra += static_cast<uint64_t>(fd.Width) * fd.Height * bpp;
+    for (size_t i = 0; i < eyeCount; ++i)
+        if (needDist[i])
+            extra += static_cast<uint64_t>(distW[i]) * distH[i] * 2;
+    if (!d3d11_interp_vram_ok(device, extra))
+        return false;
+    if (needColor) {
+        h.color.Reset();
+        h.colorSrv.Reset();
+        h.valid = false;
+        D3D11_TEXTURE2D_DESC cd{};
+        cd.Width = fd.Width, cd.Height = fd.Height, cd.MipLevels = 1, cd.ArraySize = 1;
+        cd.Format = fd.Format;
+        cd.SampleDesc.Count = 1;
+        cd.Usage = D3D11_USAGE_DEFAULT;
+        cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = viewFmt;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateTexture2D(&cd, nullptr, &h.color)) ||
+            FAILED(device->CreateShaderResourceView(h.color.Get(), &sv, &h.colorSrv))) {
+            h.color.Reset();
+            h.colorSrv.Reset();
+            return false;
+        }
+        h.colorW = fd.Width, h.colorH = fd.Height, h.colorFmt = fd.Format, h.colorViewFmt = viewFmt;
+    }
+    for (size_t i = 0; i < eyeCount; ++i) {
+        if (!needDist[i])
+            continue;
+        h.dist[i].Reset();
+        h.distRtv[i].Reset();
+        h.distSrv[i].Reset();
+        h.valid = false;
+        D3D11_TEXTURE2D_DESC dd{};
+        dd.Width = distW[i], dd.Height = distH[i], dd.MipLevels = 1, dd.ArraySize = 1;
+        dd.Format = DXGI_FORMAT_R16_FLOAT;
+        dd.SampleDesc.Count = 1;
+        dd.Usage = D3D11_USAGE_DEFAULT;
+        dd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&dd, nullptr, &h.dist[i])) ||
+            FAILED(device->CreateRenderTargetView(h.dist[i].Get(), nullptr, &h.distRtv[i])) ||
+            FAILED(device->CreateShaderResourceView(h.dist[i].Get(), nullptr, &h.distSrv[i]))) {
+            h.dist[i].Reset();
+            h.distRtv[i].Reset();
+            h.distSrv[i].Reset();
+            return false;
+        }
+        h.distW[i] = distW[i], h.distH[i] = distH[i];
+    }
+    return true;
+}
+
+// D3D11 Picture Perfect (Interpolate) on the real slot: when N-1 is in history, renders midpoint N-0.5 into the next
+// output chain image and releases it so next.EndFrame presents N-0.5; always updates history in-place with real frame N.
+bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
+    ID3D11Device* device = session_device();
+    if (!device || framegen_d3d12_active())
+        return false;
+    std::vector<KeptFrame::Source*> inPlace;
+    for (KeptFrame::Source& s : k.sources)
+        if (s.warp && s.original.imageArrayIndex == 0 && s.image)
+            inPlace.push_back(&s);
+    if (inPlace.empty() || inPlace.size() > 2)
+        return false;
+    const XrSwapchain out = inPlace[0]->original.swapchain;
+    ID3D11Texture2D* frameN = inPlace[0]->image.Get();
+    for (const KeptFrame::Source* s : inPlace)
+        if (s->original.swapchain != out || s->image.Get() != frameN)
+            return false;
+    if (!warp_ready(device) || !fg.warp.distPs || !fg.warp.interpPs)
+        return false;
+    unsigned distW[2] = {1, 1}, distH[2] = {1, 1};
+    for (size_t i = 0; i < inPlace.size(); ++i) {
+        const int ei = inPlace[i]->view & 1;
+        distW[ei] = std::max(1u, (static_cast<unsigned>(inPlace[i]->geometry.outW) + 3u) / 4u);
+        distH[ei] = std::max(1u, (static_cast<unsigned>(inPlace[i]->geometry.outH) + 3u) / 4u);
+    }
+    const DXGI_FORMAT viewFmt = static_cast<DXGI_FORMAT>(inPlace[0]->format);
+    if (!d3d11_interp_ensure_hist(device, frameN, viewFmt, distW, distH, inPlace.size()))
+        return false;
+
+    WarpPass& w = fg.warp;
+    WarpPass::InterpHist& h = w.interp;
+    const bool prevValid = h.valid && h.color && h.colorSrv && h.realTime > 0 && h.realTime != displayTime;
+
+    ID3D11Texture2D* target = nullptr;
+    if (prevValid) {
+        target = v4d3d11_framegen_acquire(out);
+        if (!target)
+            return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;
+    const int timing = prevValid ? gpu_timing_start(fg.gpu, device, context.Get()) : -1;
+
+    d3d11_state::Spec spec;
+    spec.parts = d3d11_state::kAll;
+    spec.vsCb = spec.psCb = spec.csCb = {0, D3D11StateGuard::kCbs};
+    spec.vsSrv = spec.psSrv = spec.csSrv = {0, D3D11StateGuard::kSrvs};
+    spec.vsSamplers = spec.psSamplers = spec.csSamplers = {0, D3D11StateGuard::kSamplers};
+    spec.csUavs = {0, D3D11StateGuard::kUavs};
+    spec.instances = true;
+    spec.emptyRects = true;
+    spec.unbindFirst = true;
+    D3D11StateGuard guard(context.Get(), spec);
+    context->GSSetShader(nullptr, nullptr, 0);
+    context->HSSetShader(nullptr, nullptr, 0);
+    context->DSSetShader(nullptr, nullptr, 0);
+    context->RSSetState(nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
+    context->VSSetShader(w.vs.Get(), nullptr, 0);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const auto make_eye_constants = [&](const KeptFrame::Source& s, int ei, bool focus, WarpConstants& c) {
+        c = {};
+        D3D11_TEXTURE2D_DESC sd{};
+        s.image->GetDesc(&sd);
+        const WarpGeometry& g = s.geometry;
+        const auto scale = warp_vector_scale(g);
+        const WarpThresholds thr = warp_thresholds(warpSettings.suppression);
+        std::memcpy(c.outTan, g.outTan, sizeof(c.outTan));
+        std::memcpy(c.outerTan, g.outerTan, sizeof(c.outerTan));
+        c.size[0] = g.outW, c.size[1] = g.outH;
+        c.size[2] = static_cast<float>(s.texW), c.size[3] = static_cast<float>(s.texH);
+        c.src[0] = static_cast<float>(s.original.imageRect.offset.x);
+        c.src[1] = static_cast<float>(s.original.imageRect.offset.y);
+        c.src[2] = static_cast<float>(sd.Width), c.src[3] = static_cast<float>(sd.Height);
+        c.dst[0] = static_cast<float>(s.original.imageRect.offset.x);
+        c.dst[1] = static_cast<float>(s.original.imageRect.offset.y);
+        c.dst[2] = g.outW * static_cast<float>(warpSettings.motionLimitPercent) / 100.0f;
+        c.dst[3] = 0.5f;
+        c.dsz[0] = static_cast<float>(s.dstW), c.dsz[1] = static_cast<float>(s.dstH);
+        c.thr[0] = thr.residualPx, c.thr[1] = thr.motionPx, c.thr[2] = thr.depthRatio;
+        c.thr[3] = warpSettings.softBlend ? 1.0f : 0.0f;
+        c.misc[0] = scale.x, c.misc[1] = scale.y;
+        c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
+        c.misc2[0] = s.depthTerms[1], c.misc2[1] = kWarpStill, c.misc2[2] = s.depthReversed ? 1.0f : 0.0f;
+        c.jit[0] = s.jitter[0], c.jit[1] = s.jitter[1];
+        const auto headConstants = [](WarpConstants& k, const WarpHead& hd, const float (&tan)[4], float vecW,
+                                      float vecH, unsigned texW, unsigned texH, float jx, float jy) {
+            k.hmMisc[0] = hd.on && texW && texH && vecW > 0 && vecH > 0 ? 1.0f : 0.0f;
+            if (k.hmMisc[0] <= 0)
+                return;
+            for (int r = 0; r < 3; ++r) {
+                float* row = r == 0 ? k.hm0 : r == 1 ? k.hm1 : k.hm2;
+                row[0] = hd.turn[r * 3], row[1] = hd.turn[r * 3 + 1], row[2] = hd.turn[r * 3 + 2], row[3] = hd.move[r];
+            }
+            std::memcpy(k.hmTan, tan, sizeof(k.hmTan));
+            std::memcpy(k.hmPrev, hd.prevTan, sizeof(k.hmPrev));
+            k.hmSize[0] = vecW / static_cast<float>(texW), k.hmSize[1] = vecH / static_cast<float>(texH);
+            k.hmSize[2] = vecW, k.hmSize[3] = vecH;
+            k.hmMisc[1] = jx, k.hmMisc[2] = jy;
+        };
+        const int headMode = warpSettings.headRemoval;
+        const WarpHead& outerHead = headMode == 6 ? s.headSwapped : s.head;
+        headConstants(c, outerHead, g.outerTan, g.vecW, g.vecH, s.texW, s.texH, s.jitter[0], s.jitter[1]);
+        warp_head_removal_scale(headMode, c.hmVar[0], c.hmVar[1]);
+        c.hmVar[2] = headMode != 0 ? 1.0f : 0.0f;
+        if (headMode == 6)
+            c.hmVar[0] = c.hmVar[1] = 1;
+        if (focus) {
+            std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
+            for (int r = 0; r < 3; ++r) {
+                float* row = r == 0 ? c.rot0 : r == 1 ? c.rot1 : c.rot2;
+                row[0] = s.focusRotation[r * 3], row[1] = s.focusRotation[r * 3 + 1],
+                row[2] = s.focusRotation[r * 3 + 2];
+            }
+            c.focus[0] = 1, c.focus[1] = s.focusFeather;
+            c.focus[2] = static_cast<float>(s.focusTexW), c.focus[3] = static_cast<float>(s.focusTexH);
+            c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
+        }
+        c.cnt[0] = trim_on(warpSettings.trimCounts) ? static_cast<float>(kWarpCountMaskTrimmed) : 0.0f;
+        c.cnt[1] = warpSettings.disocclusionBg ? 1.0f : 0.0f;
+        w.countEvery = warp_count_every(c.cnt[0] > 0 ? kWarpCountMaskTrimmed : kWarpCountMaskDefault);
+        float turn[9];
+        warp_turn(h.orientation[ei], s.orientation, turn);
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.hrot0 : r == 1 ? c.hrot1 : c.hrot2;
+            row[0] = turn[r * 3], row[1] = turn[r * 3 + 1], row[2] = turn[r * 3 + 2];
+        }
+        c.hist[0] = prevValid ? 1.0f : 0.0f;
+        c.hist[1] = static_cast<float>(distW[ei]), c.hist[2] = static_cast<float>(distH[ei]);
+        c.hist[3] = kWarpColourMismatch;
+    };
+
+    WarpConstants eyeC[2]{};
+    bool eyeFocus[2] = {false, false};
+    if (prevValid) {
+        warp_counts_read(context.Get());
+        static const uint32_t zero[kWarpCountsTotal] = {};
+        context->UpdateSubresource(w.counts.Get(), 0, nullptr, zero, 0, 0);
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colorNSrv = cached_srv(device, frameN, inPlace[0]->format);
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> outRtv = cached_rtv(device, target, inPlace[0]->format);
+        bool drewAll = colorNSrv && outRtv;
+        for (size_t i = 0; i < inPlace.size() && drewAll; ++i) {
+            const KeptFrame::Source& s = *inPlace[i];
+            const int ei = s.view & 1;
+            const bool focus = s.focusMotion && s.focusDepth && push_map(device, 2 + ei, s.focusTexW, s.focusTexH);
+            if (!push_map(device, ei, s.texW, s.texH)) {
+                drewAll = false;
+                break;
+            }
+            eyeFocus[i] = focus;
+            make_eye_constants(s, ei, focus, eyeC[i]);
+            WarpConstants& c = eyeC[i];
+            draw_push(context.Get(), ei, c, s.motion.Get(), s.depth.Get());
+            if (focus) {
+                WarpConstants fc = c;
+                fc.size[2] = static_cast<float>(s.focusTexW), fc.size[3] = static_cast<float>(s.focusTexH);
+                fc.misc[0] = s.focusScale[0], fc.misc[1] = s.focusScale[1];
+                const int headMode = warpSettings.headRemoval;
+                const WarpHead& fh = headMode == 6 ? s.focusHeadSwapped : s.focusHead;
+                fc.hmMisc[0] = fh.on && s.focusTexW && s.focusTexH && s.focusVecW > 0 && s.focusVecH > 0 ? 1.0f : 0.0f;
+                if (fc.hmMisc[0] > 0) {
+                    for (int r = 0; r < 3; ++r) {
+                        float* row = r == 0 ? fc.hm0 : r == 1 ? fc.hm1 : fc.hm2;
+                        row[0] = fh.turn[r * 3], row[1] = fh.turn[r * 3 + 1], row[2] = fh.turn[r * 3 + 2],
+                        row[3] = fh.move[r];
+                    }
+                    std::memcpy(fc.hmTan, s.focusTan, sizeof(fc.hmTan));
+                    std::memcpy(fc.hmPrev, fh.prevTan, sizeof(fc.hmPrev));
+                    fc.hmSize[0] = s.focusVecW / static_cast<float>(s.focusTexW);
+                    fc.hmSize[1] = s.focusVecH / static_cast<float>(s.focusTexH);
+                    fc.hmSize[2] = s.focusVecW, fc.hmSize[3] = s.focusVecH;
+                    fc.hmMisc[1] = s.jitter[2], fc.hmMisc[2] = s.jitter[3];
+                }
+                draw_push(context.Get(), 2 + ei, fc, s.focusMotion.Get(), s.focusDepth.Get());
+                ++w.focusWarped;
+            }
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiSrv;
+            if (s.uiMask)
+                uiSrv = cached_srv(device, s.uiMask.Get(), DXGI_FORMAT_R8_UNORM);
+            if (uiSrv) {
+                c.ui[0] = 1;
+                std::memcpy(c.uiOuter, s.uiOuter, sizeof(c.uiOuter));
+                std::memcpy(c.uiFocus, s.uiFocus, sizeof(c.uiFocus));
+                ++w.uiMasked;
+            }
+            const bool focusReactive = focus && s.focusReactive;
+            if (s.reactive || focusReactive) {
+                c.react[0] = s.reactive ? 1.0f : 0.0f;
+                c.react[1] = focusReactive ? 1.0f : 0.0f;
+                c.react[2] = warpSettings.reactiveThreshold;
+                c.react[3] = static_cast<float>(reactive_bits());
+                c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
+                ++w.reactiveEyes;
+                w.focusReactiveEyes += focusReactive ? 1 : 0;
+            }
+            const bool outerGlass = s.glassOpaque && s.glassComposed;
+            const bool focusGlass = focus && s.focusGlassOpaque && s.focusGlassComposed;
+            if (outerGlass || focusGlass) {
+                c.glass[0] = outerGlass ? 1.0f : 0.0f;
+                c.glass[1] = focusGlass ? 1.0f : 0.0f;
+                c.glass[2] = warpSettings.glassThreshold;
+                c.glass[3] = static_cast<float>(warp_glass_mode_run(warpSettings.glassMode));
+                ++w.glassEyes;
+                w.focusGlassEyes += focusGlass ? 1 : 0;
+            }
+            context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+            const D3D11_VIEWPORT vp{static_cast<float>(s.original.imageRect.offset.x),
+                                    static_cast<float>(s.original.imageRect.offset.y), static_cast<float>(s.dstW),
+                                    static_cast<float>(s.dstH), 0, 1};
+            context->RSSetViewports(1, &vp);
+            ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
+            context->OMSetRenderTargetsAndUnorderedAccessViews(1, outRtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
+            ID3D11ShaderResourceView* in[15] = {
+                colorNSrv.Get(), w.pushSrv[ei].Get(), s.depth.Get(), focus ? w.pushSrv[2 + ei].Get() : nullptr,
+                focus ? s.focusDepth.Get() : nullptr, nullptr, uiSrv.Get(), s.reactive.Get(),
+                focusReactive ? s.focusReactive.Get() : nullptr, outerGlass ? s.glassOpaque.Get() : nullptr,
+                outerGlass ? s.glassComposed.Get() : nullptr, focusGlass ? s.focusGlassOpaque.Get() : nullptr,
+                focusGlass ? s.focusGlassComposed.Get() : nullptr, h.colorSrv.Get(), h.distSrv[ei].Get()};
+            context->PSSetShaderResources(0, 15, in);
+            context->PSSetShader(w.interpPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* none[15] = {};
+            context->PSSetShaderResources(0, 15, none);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        if (drewAll && !w.pending[w.next]) {
+            context->CopyResource(w.read[w.next].Get(), w.counts.Get());
+            w.readSeq[w.next] = fg.ringCount;
+            w.pending[w.next] = true;
+            w.next = (w.next + 1) % WarpPass::kReads;
+        }
+        if (drewAll) {
+            w.warped += inPlace.size();
+            w.inPlace += inPlace.size();
+        }
+    }
+
+    // Update history in-place with real frame N (colour + quarter-res linear distance per eye).
+    context->CopyResource(h.color.Get(), frameN);
+    for (size_t i = 0; i < inPlace.size(); ++i) {
+        const KeptFrame::Source& s = *inPlace[i];
+        const int ei = s.view & 1;
+        if (!prevValid) {
+            eyeFocus[i] = s.focusMotion && s.focusDepth != nullptr;
+            make_eye_constants(s, ei, eyeFocus[i], eyeC[i]);
+        }
+        WarpConstants dc = eyeC[i];
+        dc.hist[1] = static_cast<float>(distW[ei]), dc.hist[2] = static_cast<float>(distH[ei]);
+        context->UpdateSubresource(w.constants.Get(), 0, nullptr, &dc, 0, 0);
+        const D3D11_VIEWPORT dvp{0, 0, static_cast<float>(distW[ei]), static_cast<float>(distH[ei]), 0, 1};
+        context->RSSetViewports(1, &dvp);
+        context->OMSetRenderTargets(1, h.distRtv[ei].GetAddressOf(), nullptr);
+        ID3D11ShaderResourceView* din[5] = {nullptr, nullptr, s.depth.Get(), nullptr,
+                                            eyeFocus[i] ? s.focusDepth.Get() : nullptr};
+        context->PSSetShaderResources(0, 5, din);
+        context->PSSetShader(w.distPs.Get(), nullptr, 0);
+        context->Draw(3, 0);
+        ID3D11ShaderResourceView* dnone[5] = {};
+        context->PSSetShaderResources(0, 5, dnone);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        std::memcpy(h.orientation[ei], s.orientation, sizeof(s.orientation));
+    }
+    h.realTime = displayTime;
+    h.valid = true;
+
+    if (prevValid) {
+        gpu_timing_end(fg.gpu, context.Get(), timing);
+        v4d3d11_framegen_release(out);
+        return true;
+    }
+    return false;
+}
+
+// D3D11 Picture Perfect (Interpolate) on the intermediate slot: copies held real frame N into the output chain.
+bool d3d11_present_held(KeptFrame& k) {
+    WarpPass::InterpHist& h = fg.warp.interp;
+    if (!h.valid || !h.color)
+        return false;
+    ID3D11Device* device = session_device();
+    if (!device)
+        return false;
+    XrSwapchain out = XR_NULL_HANDLE;
+    size_t count = 0;
+    for (const KeptFrame::Source& s : k.sources) {
+        if (s.warp && s.original.imageArrayIndex == 0 && s.image) {
+            if (out == XR_NULL_HANDLE)
+                out = s.original.swapchain;
+            else if (s.original.swapchain != out)
+                return false;
+            ++count;
+        }
+    }
+    if (out == XR_NULL_HANDLE)
+        return false;
+    ID3D11Texture2D* target = v4d3d11_framegen_acquire(out);
+    if (!target)
+        return false;
+    const int64_t t0 = fg_qpc_ns();
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;
+    const int timing = gpu_timing_start(fg.gpu, device, context.Get());
+    context->CopyResource(target, h.color.Get());
+    gpu_timing_end(fg.gpu, context.Get(), timing);
+    v4d3d11_framegen_release(out);
+    fg.copied += count;
+    fg.copyNs += fg_qpc_ns() - t0;
+    ++fg.copySlots;
+    return true;
+}
+
 // The kept frame's projection views copied into the layer's own chains, pointed at them (a view that can't be:
 // left on its own chain's last image). Under fg.mutex, on the game's thread.
 void copy_kept(XrSession session) {
@@ -2522,6 +2992,12 @@ void copy_kept(XrSession session) {
     KeptFrame& k = fg.kept;
     if (k.sources.empty())
         return;
+    // D3D11 Picture Perfect (Interpolate): present held real frame N on the intermediate slot (falls back to
+    // extrapolation on a late-frame cover or if history was reset).
+    if (!framegen_d3d12_active() && warpSettings.mode == FramegenMode::Interpolate && k.interpHeld && !fg.cover) {
+        if (d3d11_present_held(k))
+            return;
+    }
     ID3D11Device* device = session_device();
     if (!device) {
         fg.copyFallbacks += k.sources.size();
@@ -3270,51 +3746,59 @@ bool framegen_keep(const XrFrameEndInfo* submitted) {
         // Picture Perfect (Interpolate): copy real frame N into the 2-slot native D3D12 history ring and, when armed
         // with N-1 in history, render midpoint N-0.5 into the next output image so next.EndFrame presents N-0.5 while
         // real N is held for the intermediate slot.
-        if (warpSettings.mode == FramegenMode::Interpolate && framegen_d3d12_native_active() && submitted) {
-            if (!fg.armed) {
-                framegen_d3d12_native_interp_reset();
-            } else {
-                std::vector<KeptFrame::Source*> inPlace;
-                XrSwapchain outChain = XR_NULL_HANDLE;
-                std::vector<NativeD3D12WarpEye> eyes;
-                if (build_native_d3d12_eyes(fg.candidate, submitted->displayTime, fg.realTime, 0.5f, true, inPlace,
-                                            outChain, eyes)) {
-                    std::vector<uint32_t> counts(kWarpCountsTotal, 0);
-                    bool countsReady = false;
-                    uint64_t countsSeqOut = 0;
-                    double slotGpuMs = -1.0;
-                    int outIndex = -1, frameIndex = -1;
-                    if (framegen_d3d12_native_interp_present(outChain, eyes.data(), eyes.size(), true, counts.data(),
-                                                             fg.ringCount, countsReady, countsSeqOut, slotGpuMs,
-                                                             outIndex, frameIndex)) {
-                        fg.candidate.interpHeld = true;
-                        WarpPass& w = fg.warp;
-                        w.warped += inPlace.size();
-                        w.inPlace += inPlace.size();
-                        for (const NativeD3D12WarpEye& ne : eyes) {
-                            if (ne.focus)
-                                ++w.focusWarped;
-                            if (ne.reactive || ne.focusReactive) {
-                                ++w.reactiveEyes;
-                                w.focusReactiveEyes += ne.focusReactive ? 1 : 0;
+        if (warpSettings.mode == FramegenMode::Interpolate && submitted) {
+            if (framegen_d3d12_native_active()) {
+                if (!fg.armed) {
+                    framegen_d3d12_native_interp_reset();
+                } else {
+                    std::vector<KeptFrame::Source*> inPlace;
+                    XrSwapchain outChain = XR_NULL_HANDLE;
+                    std::vector<NativeD3D12WarpEye> eyes;
+                    if (build_native_d3d12_eyes(fg.candidate, submitted->displayTime, fg.realTime, 0.5f, true, inPlace,
+                                                outChain, eyes)) {
+                        std::vector<uint32_t> counts(kWarpCountsTotal, 0);
+                        bool countsReady = false;
+                        uint64_t countsSeqOut = 0;
+                        double slotGpuMs = -1.0;
+                        int outIndex = -1, frameIndex = -1;
+                        if (framegen_d3d12_native_interp_present(outChain, eyes.data(), eyes.size(), true, counts.data(),
+                                                                 fg.ringCount, countsReady, countsSeqOut, slotGpuMs,
+                                                                 outIndex, frameIndex)) {
+                            fg.candidate.interpHeld = true;
+                            WarpPass& w = fg.warp;
+                            w.warped += inPlace.size();
+                            w.inPlace += inPlace.size();
+                            for (const NativeD3D12WarpEye& ne : eyes) {
+                                if (ne.focus)
+                                    ++w.focusWarped;
+                                if (ne.reactive || ne.focusReactive) {
+                                    ++w.reactiveEyes;
+                                    w.focusReactiveEyes += ne.focusReactive ? 1 : 0;
+                                }
+                                if ((ne.glassOpaque && ne.glassComposed) || (ne.focusGlassOpaque && ne.focusGlassComposed)) {
+                                    ++w.glassEyes;
+                                    w.focusGlassEyes += (ne.focusGlassOpaque && ne.focusGlassComposed) ? 1 : 0;
+                                }
                             }
-                            if ((ne.glassOpaque && ne.glassComposed) || (ne.focusGlassOpaque && ne.focusGlassComposed)) {
-                                ++w.glassEyes;
-                                w.focusGlassEyes += (ne.focusGlassOpaque && ne.focusGlassComposed) ? 1 : 0;
+                            if (countsReady) {
+                                w.sampled += counts[0];
+                                w.suppressed += counts[1];
+                                w.moved += counts[2];
+                                w.edges += counts[3];
                             }
-                        }
-                        if (countsReady) {
-                            w.sampled += counts[0];
-                            w.suppressed += counts[1];
-                            w.moved += counts[2];
-                            w.edges += counts[3];
-                        }
-                        if (slotGpuMs >= 0.0) {
-                            fg.gpu.lastMs = slotGpuMs;
-                            fg.gpu.sumMs += slotGpuMs;
-                            ++fg.gpu.count;
+                            if (slotGpuMs >= 0.0) {
+                                fg.gpu.lastMs = slotGpuMs;
+                                fg.gpu.sumMs += slotGpuMs;
+                                ++fg.gpu.count;
+                            }
                         }
                     }
+                }
+            } else if (!framegen_d3d12_active()) {
+                if (!fg.armed) {
+                    d3d11_interp_reset();
+                } else if (d3d11_interp_present(fg.candidate, submitted->displayTime)) {
+                    fg.candidate.interpHeld = true;
                 }
             }
         }
@@ -3774,10 +4258,14 @@ void framegen_live_mode(int mode) {
     fg.kept.interpHeld = false;
     if (framegen_d3d12_native_active())
         framegen_d3d12_native_interp_reset();
+    else
+        d3d11_interp_reset();
     logf("live: framegen_mode %s (was %s)", warp_mode_name(nextMode), warp_mode_name(was));
 }
 
-bool framegen_supports_interpolate() { return framegen_d3d12_native_active(); }
+bool framegen_supports_interpolate() {
+    return framegen_d3d12_native_active() || (!framegen_d3d12_active() && session_device() != nullptr);
+}
 
 // framegen_sweep's step k's settings applied (no ini write), its line, its headset label. Frame generation off: the
 // guards' SweepOff block at the game's next xrWaitFrame (framegen_wait), the same live disarm as Automatic's full rate
@@ -4611,6 +5099,276 @@ void framegen_configure(const wchar_t* ini) {
     if (w.automatic)
         logf("framegen: Automatic: %s (the return rule: framegen.h FramegenAutomatic)",
              auto_thresholds_text(0).c_str());
+}
+
+bool framegen_d3d11_interp_warp_selftest() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL fl{};
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, &fl,
+                                 &context)))
+        return false;
+
+    ComPtr<ID3DBlob> vsBlob, pushBlob, distBlob, interpBlob, err;
+    if (FAILED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "fg11-warp", nullptr, nullptr, "vs", "vs_5_0", 0, 0,
+                          &vsBlob, &err)) ||
+        FAILED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "fg11-warp", nullptr, nullptr, "push_ps", "ps_5_0", 0, 0,
+                          &pushBlob, &err)) ||
+        FAILED(D3DCompile(kInterpShader, sizeof(kInterpShader) - 1, "fg11-interp", nullptr, nullptr, "dist_ps", "ps_5_0",
+                          0, 0, &distBlob, &err)) ||
+        FAILED(D3DCompile(kInterpShader, sizeof(kInterpShader) - 1, "fg11-interp", nullptr, nullptr, "interp_ps",
+                          "ps_5_0", 0, 0, &interpBlob, &err)))
+        return false;
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> pushPs, distPs, interpPs;
+    ComPtr<ID3D11Buffer> cb, countsBuf;
+    ComPtr<ID3D11UnorderedAccessView> countsUav;
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(WarpConstants), cbd.Usage = D3D11_USAGE_DEFAULT, cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC cntd{};
+    cntd.ByteWidth = kWarpCountsTotal * 4, cntd.Usage = D3D11_USAGE_DEFAULT, cntd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    cntd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+    uavd.Format = DXGI_FORMAT_R32_TYPELESS, uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uavd.Buffer.NumElements = kWarpCountsTotal, uavd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)) ||
+        FAILED(device->CreatePixelShader(pushBlob->GetBufferPointer(), pushBlob->GetBufferSize(), nullptr, &pushPs)) ||
+        FAILED(device->CreatePixelShader(distBlob->GetBufferPointer(), distBlob->GetBufferSize(), nullptr, &distPs)) ||
+        FAILED(device->CreatePixelShader(interpBlob->GetBufferPointer(), interpBlob->GetBufferSize(), nullptr, &interpPs)) ||
+        FAILED(device->CreateBuffer(&cbd, nullptr, &cb)) ||
+        FAILED(device->CreateBuffer(&cntd, nullptr, &countsBuf)) ||
+        FAILED(device->CreateUnorderedAccessView(countsBuf.Get(), &uavd, &countsUav)) ||
+        FAILED(device->CreateSamplerState(&sd, &sampler)))
+        return false;
+
+    constexpr unsigned kW = 256, kH = 128, kDistW = kW / 4, kDistH = kH / 4;
+    const auto make_tex = [&](unsigned w, unsigned h, DXGI_FORMAT fmt, UINT bind, D3D11_USAGE usage, UINT cpuAccess,
+                              ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>* srv,
+                              ComPtr<ID3D11RenderTargetView>* rtv) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w, td.Height = h, td.MipLevels = 1, td.ArraySize = 1, td.Format = fmt, td.SampleDesc.Count = 1;
+        td.Usage = usage, td.BindFlags = bind, td.CPUAccessFlags = cpuAccess;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &tex)))
+            return false;
+        if (srv && FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, &(*srv))))
+            return false;
+        if (rtv && FAILED(device->CreateRenderTargetView(tex.Get(), nullptr, &(*rtv))))
+            return false;
+        return true;
+    };
+
+    ComPtr<ID3D11Texture2D> colorPrev, colorNow, depthPrev, depthNow, motionNow, uiTex, pushTex, prevDistTex, outTex,
+        stagingOut;
+    ComPtr<ID3D11ShaderResourceView> colorPrevSrv, colorNowSrv, depthPrevSrv, depthNowSrv, motionNowSrv, uiSrv, pushSrv,
+        prevDistSrv;
+    ComPtr<ID3D11RenderTargetView> pushRtv, prevDistRtv, outRtv;
+    if (!make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, colorPrev,
+                  &colorPrevSrv, nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, colorNow,
+                  &colorNowSrv, nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, depthPrev,
+                  &depthPrevSrv, nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, depthNow,
+                  &depthNowSrv, nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, motionNow,
+                  &motionNowSrv, nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, uiTex, &uiSrv,
+                  nullptr) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                  D3D11_USAGE_DEFAULT, 0, pushTex, &pushSrv, &pushRtv) ||
+        !make_tex(kDistW, kDistH, DXGI_FORMAT_R16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                  D3D11_USAGE_DEFAULT, 0, prevDistTex, &prevDistSrv, &prevDistRtv) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, outTex, nullptr,
+                  &outRtv) ||
+        !make_tex(kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, stagingOut,
+                  nullptr, nullptr))
+        return false;
+
+    struct Scene {
+        const char* name;
+        int prevX0, prevY0, carW, carH;
+        int dx, dy;
+        int roadDx, roadDy;
+        bool withHud;
+    };
+    const Scene scenes[] = {
+        {"slow_4px", 80, 32, 60, 64, 4, 0, 0, 0, false},
+        {"fast_60px_left_to_right", 40, 32, 60, 64, 60, 0, 0, 0, false},
+        {"fast_60px_right_to_left", 150, 32, 60, 64, -60, 0, 0, 0, false},
+        {"oversteer_left_slide", 60, 32, 60, 64, 30, 0, 36, 0, false},
+        {"oversteer_right_slide", 136, 32, 60, 64, -30, 0, -36, 0, false},
+        {"spin_opposing_car_lr", 130, 32, 60, 64, -24, 0, 48, 0, false},
+        {"diag_pass_moving_road", 50, 20, 60, 56, 40, 16, -10, 4, false},
+        {"ui_mask_hud_over_car", 60, 32, 60, 64, 40, 0, 0, 0, true},
+    };
+
+    std::vector<uint8_t> bufC(static_cast<size_t>(kW) * kH * 4), bufUi(static_cast<size_t>(kW) * kH);
+    std::vector<float> bufD(static_cast<size_t>(kW) * kH), bufM(static_cast<size_t>(kW) * kH * 2);
+
+    bool allPassed = true;
+    for (const Scene& sc : scenes) {
+        const int nowX0 = sc.prevX0 + sc.dx, nowY0 = sc.prevY0 + sc.dy;
+        const int midX0 = sc.prevX0 + sc.dx / 2, midY0 = sc.prevY0 + sc.dy / 2;
+        constexpr int kHudX0 = 90, kHudX1 = 150, kHudY0 = 44, kHudY1 = 64;
+        const auto in_hud = [&](int x, int y) {
+            return sc.withHud && x >= kHudX0 && x < kHudX1 && y >= kHudY0 && y < kHudY1;
+        };
+
+        const auto upload_frame = [&](ID3D11Texture2D* texC, ID3D11Texture2D* texD, ID3D11Texture2D* texM, int cx0,
+                                      int cy0) {
+            for (unsigned y = 0; y < kH; ++y) {
+                for (unsigned x = 0; x < kW; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * kW + x;
+                    const bool hud = in_hud(static_cast<int>(x), static_cast<int>(y));
+                    const bool inCar = static_cast<int>(x) >= cx0 && static_cast<int>(x) < cx0 + sc.carW &&
+                                       static_cast<int>(y) >= cy0 && static_cast<int>(y) < cy0 + sc.carH;
+                    if (hud) {
+                        bufC[idx * 4 + 0] = 40, bufC[idx * 4 + 1] = 230, bufC[idx * 4 + 2] = 40, bufC[idx * 4 + 3] = 255;
+                    } else if (inCar) {
+                        bufC[idx * 4 + 0] = 230, bufC[idx * 4 + 1] = 30, bufC[idx * 4 + 2] = 20, bufC[idx * 4 + 3] = 255;
+                    } else {
+                        bufC[idx * 4 + 0] = 20, bufC[idx * 4 + 1] = 40, bufC[idx * 4 + 2] = 200, bufC[idx * 4 + 3] = 255;
+                    }
+                    bufD[idx] = inCar ? (0.1f / 10.0f) : (0.1f / 100.0f);
+                    if (texM) {
+                        bufM[idx * 2 + 0] = inCar ? -static_cast<float>(sc.dx) : -static_cast<float>(sc.roadDx);
+                        bufM[idx * 2 + 1] = inCar ? -static_cast<float>(sc.dy) : -static_cast<float>(sc.roadDy);
+                    }
+                    bufUi[idx] = hud ? 0 : 255;  // uiIn = 1 - coverage (0 where HUD is drawn)
+                }
+            }
+            context->UpdateSubresource(texC, 0, nullptr, bufC.data(), kW * 4, 0);
+            context->UpdateSubresource(texD, 0, nullptr, bufD.data(), kW * 4, 0);
+            if (texM)
+                context->UpdateSubresource(texM, 0, nullptr, bufM.data(), kW * 8, 0);
+            if (sc.withHud)
+                context->UpdateSubresource(uiTex.Get(), 0, nullptr, bufUi.data(), kW, 0);
+        };
+
+        upload_frame(colorPrev.Get(), depthPrev.Get(), nullptr, sc.prevX0, sc.prevY0);
+        upload_frame(colorNow.Get(), depthNow.Get(), motionNow.Get(), nowX0, nowY0);
+
+        const WarpThresholds thr = warp_thresholds(90);
+        WarpConstants c{};
+        c.outTan[0] = -1, c.outTan[1] = 1, c.outTan[2] = 1, c.outTan[3] = -1;
+        c.outerTan[0] = -1, c.outerTan[1] = 1, c.outerTan[2] = 1, c.outerTan[3] = -1;
+        c.size[0] = kW, c.size[1] = kH, c.size[2] = kW, c.size[3] = kH;
+        c.src[0] = 0, c.src[1] = 0, c.src[2] = kW, c.src[3] = kH;
+        c.dst[0] = 0, c.dst[1] = 0, c.dst[2] = kW * 0.4f, c.dst[3] = 0.5f;
+        c.dsz[0] = kW, c.dsz[1] = kH;
+        c.thr[0] = thr.residualPx, c.thr[1] = thr.motionPx, c.thr[2] = thr.depthRatio, c.thr[3] = 1.0f;
+        c.misc[0] = 1.0f, c.misc[1] = 1.0f, c.misc[3] = 0.0f;
+        c.misc2[0] = 0.1f, c.misc2[1] = kWarpStill, c.misc2[2] = 1.0f;
+        c.hist[0] = 1.0f, c.hist[1] = static_cast<float>(kDistW), c.hist[2] = static_cast<float>(kDistH);
+        c.hrot0[0] = 1.0f, c.hrot1[1] = 1.0f, c.hrot2[2] = 1.0f;
+        if (sc.withHud) {
+            c.ui[0] = 1.0f;
+            c.uiOuter[0] = 0.0f, c.uiOuter[1] = 0.0f, c.uiOuter[2] = 1.0f, c.uiOuter[3] = 1.0f;
+        }
+
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+        context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        context->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
+
+        // Pass 1: dist_ps on depthPrev -> prevDistTex
+        {
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kDistW), static_cast<float>(kDistH), 0, 1};
+            context->RSSetViewports(1, &vp);
+            context->OMSetRenderTargets(1, prevDistRtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* srvs[5] = {nullptr, nullptr, depthPrevSrv.Get(), nullptr, nullptr};
+            context->PSSetShaderResources(0, 5, srvs);
+            context->PSSetShader(distPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* none[5] = {};
+            context->PSSetShaderResources(0, 5, none);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        // Pass 2: push_ps on motionNow + depthNow -> pushTex
+        {
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kW), static_cast<float>(kH), 0, 1};
+            context->RSSetViewports(1, &vp);
+            context->OMSetRenderTargets(1, pushRtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* srvs[3] = {nullptr, motionNowSrv.Get(), depthNowSrv.Get()};
+            context->PSSetShaderResources(0, 3, srvs);
+            context->PSSetShader(pushPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* none[3] = {};
+            context->PSSetShaderResources(0, 3, none);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        // Pass 3: interp_ps -> outTex
+        {
+            const D3D11_VIEWPORT vp{0, 0, static_cast<float>(kW), static_cast<float>(kH), 0, 1};
+            context->RSSetViewports(1, &vp);
+            ID3D11UnorderedAccessView* uavs[1] = {countsUav.Get()};
+            context->OMSetRenderTargetsAndUnorderedAccessViews(1, outRtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
+            ID3D11ShaderResourceView* srvs[15] = {};
+            srvs[0] = colorNowSrv.Get();
+            srvs[1] = pushSrv.Get();
+            srvs[2] = depthNowSrv.Get();
+            srvs[6] = sc.withHud ? uiSrv.Get() : nullptr;
+            srvs[13] = colorPrevSrv.Get();
+            srvs[14] = prevDistSrv.Get();
+            context->PSSetShaderResources(0, 15, srvs);
+            context->PSSetShader(interpPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* none[15] = {};
+            context->PSSetShaderResources(0, 15, none);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+
+        context->CopyResource(stagingOut.Get(), outTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(stagingOut.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return false;
+
+        int badCar = 0, totalCar = 0, badRoad = 0, totalRoad = 0, badHud = 0, totalHud = 0;
+        const int margin = 2;
+        for (int y = 0; y < static_cast<int>(kH); ++y) {
+            const uint8_t* row = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
+            for (int x = 0; x < static_cast<int>(kW); ++x) {
+                const int r = row[x * 4 + 0], g = row[x * 4 + 1], b = row[x * 4 + 2];
+                const bool insideHud = sc.withHud && x >= kHudX0 + margin && x < kHudX1 - margin &&
+                                       y >= kHudY0 + margin && y < kHudY1 - margin;
+                const bool nearHud = sc.withHud && x >= kHudX0 - margin && x < kHudX1 + margin &&
+                                     y >= kHudY0 - margin && y < kHudY1 + margin;
+                const bool insideMidCar = x >= midX0 + margin && x < midX0 + sc.carW - margin &&
+                                          y >= midY0 + margin && y < midY0 + sc.carH - margin;
+                const bool outsideMidCar = x < midX0 - margin || x >= midX0 + sc.carW + margin ||
+                                           y < midY0 - margin || y >= midY0 + sc.carH + margin;
+                if (insideHud) {
+                    ++totalHud;
+                    if (g < 180 || r > 100 || b > 100)
+                        ++badHud;
+                } else if (!nearHud && insideMidCar) {
+                    ++totalCar;
+                    if (r < 180 || b > 80)
+                        ++badCar;
+                } else if (!nearHud && outsideMidCar) {
+                    ++totalRoad;
+                    if (b < 150 || r > 80)
+                        ++badRoad;
+                }
+            }
+        }
+        context->Unmap(stagingOut.Get(), 0);
+        const bool pass = badCar == 0 && badRoad == 0 && badHud == 0;
+        std::printf("     d3d11 interp WARP [%s]: badCar=%d/%d badRoad=%d/%d badHud=%d/%d -> %s\n", sc.name, badCar,
+                    totalCar, badRoad, totalRoad, badHud, totalHud, pass ? "PASS" : "FAIL");
+        if (!pass)
+            allPassed = false;
+    }
+    return allPassed;
 }
 
 }  // namespace simqvfr::layer

@@ -339,6 +339,8 @@ int framegen_mode_ini(const wchar_t* ini);
 void framegen_live_mode(int mode);
 // Whether the active frame generation backend supports Picture Perfect (bidirectional interpolation).
 bool framegen_supports_interpolate();
+// Offline D3D11 WARP pixel-level test for Picture Perfect bidirectional interpolation (dist_ps + push_ps + interp_ps).
+bool framegen_d3d11_interp_warp_selftest();
 // The ini worker applied a re-read now (the framegen stall lines name it).
 void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).

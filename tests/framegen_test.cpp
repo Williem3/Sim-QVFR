@@ -1761,6 +1761,9 @@ int SIM_QVFR_TEST_MAIN() {
         check(framegen_d3d12_native_extrap_warp_selftest(),
               "framegen_d3d12_native_extrap_warp_selftest: pixel-level WARP gate (extrapolation VR driving scenarios)");
         std::fflush(stdout);
+        check(framegen_d3d11_interp_warp_selftest(),
+              "framegen_d3d11_interp_warp_selftest: D3D11 pixel-level WARP gate (8 VR driving + LMU HUD mask scenarios)");
+        std::fflush(stdout);
     }
     return test_result();
 }
