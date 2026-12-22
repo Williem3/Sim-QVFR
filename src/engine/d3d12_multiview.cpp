@@ -3627,7 +3627,13 @@ enum CompSkip : uint8_t {
     kCompSkipNoFlagTwin,  // its focus-flag twin not ready (a draw can't be split without it)
     kCompSkipMaskSet,     // a mask's focus views written for another set than its table's (the eye mask that frame)
     kCompSkipMaskMsaa,    // a mask producer's depth fill under MSAA (never with a set: MSAA rooms keep slice 1)
-    kCompSkipNoReader,    // a reader of the focus views not made for focus textures (skipped: its eye or nothing)
+    // Readers of the focus views not made for focus textures: skipped with a set in use (never slice 1's stale views)
+    kCompSkipPost,      // a post pass made again: same coordinates, UVs from the atlas size in the game's constants
+    kCompSkipFinal,     // the final pass made again (as a post pass), and the display tail captured for focus AA
+    kCompSkipScene,     // the chain-off scene copy for the final pass
+    kCompSkipFocusAa,   // focus AA's input copies (depth, vectors)
+    kCompSkipUpscaler,  // the upscaler's focus input (focus_source) or hand-back (focus_hand_back, write_focus)
+    kCompSkipDiag,      // the slice probe, the box-edge check
     kCompSkips
 };
 constexpr const char* kCompSkipNames[kCompSkips] = {"none",
@@ -3639,10 +3645,21 @@ constexpr const char* kCompSkipNames[kCompSkips] = {"none",
                                                     "no focus-flag twin yet",
                                                     "a mask written for another set",
                                                     "a mask depth fill under MSAA",
-                                                    "a reader not made for focus textures"};
+                                                    "a post pass made again (UVs from the game's atlas-size constants)",
+                                                    "the final pass made again or its display tail (UVs as a post "
+                                                    "pass's)",
+                                                    "the scene copy for the final pass",
+                                                    "focus AA's input copies",
+                                                    "the upscaler's focus input or hand-back",
+                                                    "the slice probe or the box-edge check"};
 std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
 void comp_skip(uint8_t why) {
-    compSkips[why < kCompSkips ? why : kCompSkipNoTexture].fetch_add(1, std::memory_order_relaxed);
+    if (why >= kCompSkips) why = kCompSkipNoTexture;
+    compSkips[why].fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint32_t> skipSaid{0};  // (each reason's first time, once a session)
+    if (!(skipSaid.fetch_or(1u << why, std::memory_order_relaxed) & (1u << why)))
+        logf("d3d12 multiview: focus textures: skipped: %s (first time; counted in the per-second line)",
+             kCompSkipNames[why]);
 }
 // The view of `c` for a game view's format and depth flags (made at the first ask, under the texture's lock).
 bool comp_view(Companion& c, DXGI_FORMAT format, D3D12_DSV_FLAGS flags, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
@@ -9461,6 +9478,7 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
     if (!(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() || !device ||
         target != post.sceneRoom.load(std::memory_order_relaxed))
         return;
+    if (s.comp) return comp_skip(kCompSkipScene);  // (its reader, the final pass made again, is skipped too)
     Room room;
     Geometry g;
     if (!room_of(target, &room) || !geometry_now(g)) return;
@@ -9642,6 +9660,7 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
     Room info;
     Geometry g;
     if (!room_of(room, &info) || !geometry_now(g) || !device) return;
+    if (s.comp) return comp_skip(kCompSkipFocusAa);  // (slice 1's copy never taken for the focus textures' views)
     const D3D12_RESOURCE_DESC rd = real_desc(room);
     const bool depth = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
     const auto refuse = [&](const char* why) {
@@ -15834,6 +15853,7 @@ void hand_consumed(ID3D12Resource* output, int eye) {
 // Our focus output into slice 1 of `room` at focus view `eye`: the room's slice 1 from `roomState` to a copy's and back.
 bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState) {
+    if (state_of(l).comp) return comp_skip(kCompSkipUpscaler), false;  // (slice 1 isn't where its focus views are)
     Room r{};
     Geometry g;
     if (!room_of(room, &r) || r.samples != 1 || !geometry_now(g)) return false;
@@ -16001,6 +16021,7 @@ bool probe_wanted(const PostPlan& plan) {
 
 void probe_before(List* l, ListState& s, const PostPlan& plan, std::shared_ptr<Probe>& probe) {
     probe.reset();
+    if (s.comp) return comp_skip(kCompSkipDiag);
     Room room{};
     Geometry g;
     if (!probe_wanted(plan) || !room_of(plan.output, &room) || room.samples != 1 || !geometry_now(g) || !probe_setup())
@@ -16439,6 +16460,7 @@ void msaa_again(List* l, ListState& s) {
     if (opts.msaaFocus < 2 || !(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() ||
         !device || !s.gamePso || !s.computeRoot)
         return;
+    if (s.comp) return comp_skip(kCompSkipMaskMsaa);  // (never: MSAA rooms keep slice 1 for the whole frame)
     const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
     if (!pipe || !pipe->shape.found) return;  // (its msaa line said why at its recognition)
     const dxil::MsaaResolveShape& r = pipe->shape;
@@ -17068,6 +17090,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
+    // (focus textures: a pass made again runs at the atlas's coordinates and works its UVs out from the atlas size in
+    // the game's own constants (ACE's tonemap, its FXAA's rcpFrame), which our rows can't scale: skipped, counted)
+    if (s.comp && verdict == PostVerdict::kDouble) {
+        comp_skip(finalPass ? kCompSkipFinal : kCompSkipPost);
+        s.postWhy = "focus textures in use: a pass made again reads by the game's atlas-size constants";
+        return false;
+    }
     // The chain off: a pass that would be doubled stays single (its reads and writes are in the pass graph above: the
     // scene colour's lineage); only the final pass is made again.
     const bool chainOff = !opts.postChain;
@@ -17567,6 +17596,7 @@ bool check_copies(List* l, const Geometry& g, const SubmittedLayout& lay, CheckI
 // On the final pass's list, after it (its texture of ours and the submitted image as render targets).
 void check_record(List* l, ListState& s, const PostPlan& plan) {
     if (!post.checkDue.load(std::memory_order_relaxed)) return;
+    if (s.comp) return comp_skip(kCompSkipDiag);
     const char* why = nullptr;
     Geometry g;
     AcquireSRWLockShared(&geometryLock);
@@ -17602,6 +17632,7 @@ void note_final_target(const PlainRtv& target) {
 // list, before it closes; stamped with our fence on our queue.
 void check_on_image(List* l, ID3D12Resource* image, const Geometry& g, std::shared_ptr<Probe>& out) {
     out.reset();
+    if (g.companion) return comp_skip(kCompSkipDiag);  // (its tonemap band read from slice 1)
     if (!opts.check || !post.checkDue.load(std::memory_order_relaxed)) return;
     PlainRtv eye;
     {
@@ -18007,6 +18038,7 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
 std::atomic<bool> deferredTailOff{false};  // (the tests' control: no display tail in the deferred list)
 void aa_capture_tail(List* l, ListState& s, const PostPlan& plan) {
     if (deferredTailOff.load(std::memory_order_relaxed)) return;
+    if (s.comp) return comp_skip(kCompSkipFinal);
     const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
     FinalCapture c;
     if (prof::phase_no_deferred(s.profPhase))
@@ -21856,6 +21888,8 @@ void set_touch(bool roomsOn, bool rootOn) {
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out) {
     out = {};
     Geometry g;
+    // (focus textures: the upscaler's input sized from the room, its hand-back into slice 1: neither made for them)
+    if (list && state_of(list).comp) return comp_skip(kCompSkipUpscaler), false;
     if (!resource || !list || !(opts.stages & kStageDlss) || !is_active() || post_blocked() || !geometry_now(g))
         return false;
     ID3D12Resource* room = nullptr;
@@ -21956,6 +21990,7 @@ void forget_stage(ID3D12Resource* room) {  // (the room texture dropped)
 }  // namespace
 int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID3D12Resource* ours,
                D3D12_RESOURCE_STATES oursState) {
+    if (l && state_of(l).comp) return comp_skip(kCompSkipUpscaler), 0;
     Room r{};
     if (!l || !ours || !src.room || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active() ||
         post_blocked() || !room_of(static_cast<ID3D12Resource*>(src.room), &r) || r.samples != 1)
@@ -22065,6 +22100,7 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
     if (!list || !gameOutput || !ours || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active() ||
         post_blocked())
         return 0;
+    if (state_of(list).comp) return comp_skip(kCompSkipUpscaler), 0;
     return hand_back_as(list, gameOutput, eye, ours, oursState, -1);
 }
 // (`known`: the state the caller knows the room texture is in now, -1: as this list's barriers left it; neither known:

@@ -7042,6 +7042,25 @@ POut main(float4 pos : SV_Position) {
         check(depthOk && roOk && ctlCapped > 0 && ctlNoTest > 0 && ctlReadOnlyIgnored > 0,
               "focus textures: two render targets, overlapping draws' depth test and a read-only depth pass drawn "
               "into the focus textures at their size, exact; the eyes as drawn");
+        {  // A reader not made for focus textures (the upscaler's focus input): skipped and counted with a set in use,
+            // never handed slice 1; control: the key off, the same call reads slice 1 (a source, or another refusal).
+            auto ask = [&]() {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), nullptr);
+                mv::FocusSource src{};
+                const bool got = mv::focus_source(r.list.Get(), colour.Get(), src);
+                r.list->Close();
+                return got;
+            };
+            const bool withSet = ask();
+            const std::string line = log_last("focus textures: skipped: the upscaler's focus input");
+            const bool said = line.find("first time") != std::string::npos;
+            std::printf(
+                "d3d12 multiview gate focus-textures readers: the upscaler's focus input with a set=%d, its line=%d "
+                "-> %s\n",
+                withSet, said, !withSet && said ? "PASS" : "CHECK");
+            check(!withSet && said, "focus textures: a reader not made for them is skipped and said, never slice 1");
+        }
         {  // Per-eye draws (stage 2): each eye's draw made again into its focus view, in the focus texture.
             mv::set_stages(mv::kStagePost | mv::kStagePerEye, true);
             const auto vs1 =
