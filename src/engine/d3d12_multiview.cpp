@@ -5385,6 +5385,22 @@ void live_uav_clear(List* l, ListState& s) {
     }
 }
 
+// The final pass (ACE's tonemap: a full-screen draw by TEXCOORD into the submitted image, not a room): left unscaled,
+// its uv is 1:1 with the scene colour's, so the region lands packed in the output image (eye e from e x the live
+// width) and the compositor reads it by the frame's shares (drawn_eye_region). Said once per region.
+void live_final_note(ListState& s) {
+    LiveEyes le;
+    static std::atomic<uint64_t> finalSaid{0};
+    if (!opts.liveEyes || ownCalls || !live_list(s, le) || !s.finalTarget.resource) return;
+    const uint64_t key = le.w | static_cast<uint64_t>(le.h) << 32;
+    if (finalSaid.exchange(key) == key) return;
+    const D3D12_RESOURCE_DESC d = real_desc(s.finalTarget.resource);
+    logf(
+        "d3d12 multiview: live eyes: the final pass into %llux%u (not a room) drawn unscaled: its uv 1:1 with its "
+        "inputs, the region %ux%u an eye carried into the output image packed; composed by the shares %.3f x %.3f",
+        static_cast<unsigned long long>(d.Width), d.Height, le.w, le.h, le.fx(), le.fy());
+}
+
 // A pass whose targets are rooms and textures that aren't: the scaled viewports would shrink the others too.
 void live_mixed_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single) {
     LiveEyes le;
@@ -6108,6 +6124,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     if (!post_prepare(l, s, dispatch, vertices, instances, groups, plan, finalPass))
         return (plan.perEyeMay && !finalPass) || plainTarget ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;
     if (finalPass) {
+        live_final_note(s);  // (live eyes: the final pass unscaled, the region carried through)
         // (FSR mode: the focus views anti-aliased into slice 1 before it is read; not into a display tail's room)
         if (!plan.tailLive) aa_final_site(l, s, plan.input);
         // The final pass drawn again here as before (the focus image always exists); with focus_aa's triggers also
