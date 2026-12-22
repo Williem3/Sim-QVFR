@@ -880,6 +880,9 @@ public:
             // ACE's flags pass draws a half-resolution stereo pair into its full-width flags target, which its
             // transparency composite reads at the pixel (the car's mask for the spray): widened by the core.
             start.widenQuarterStereo = 1;
+            // Focus textures (the player's [experiment] ace_multiview_focus_textures decides): this mod takes the
+            // focus sources as focus textures (sized from rect, never barriered by us; SDK "Focus textures").
+            start.focusTextures = 1;
             // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, which needs
             // focus_aa_dlss: the focus views' from focus_aa).
             start.framegen = fgWanted && !providerWhy && focusDlss ? 1 : 0;

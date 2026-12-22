@@ -3509,6 +3509,49 @@ void d3d12_multiview_append() {
               "framegen provider: asked but no session: no vectors, nothing handed (a mod without vectors keeps "
               "frame generation off as before)");
     }
+    {  // focusTextures (appended 2026-12-21) after framegen: with the player's key on, a start cut before it (every mod
+        // built before it) and a new one that leaves it 0 get no focus textures (the key ignored, said); one that sets
+        // it gets them; the key off, none.
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-ft-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyOff = (dir / L"off.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"0", keyOff.c_str());
+        SqvfrD3D12MultiViewStart ft{sizeof(SqvfrD3D12MultiViewStart)};
+        ft.focusTextures = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&ft, keyOn.c_str()).focusTextures;
+        const bool optedOff = simqvfr::mod_api::mv12_start_options(&ft, keyOff.c_str()).focusTextures;
+        SqvfrD3D12MultiViewStart ftZero{sizeof(SqvfrD3D12MultiViewStart)};
+        const bool zeroOn = simqvfr::mod_api::mv12_start_options(&ftZero, keyOn.c_str()).focusTextures;
+        SqvfrD3D12MultiViewStart ftOld = ft;  // (an older mod: cut where the opt-in starts, its byte past the size)
+        ftOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusTextures));
+        const bool oldOn = simqvfr::mod_api::mv12_start_options(&ftOld, keyOn.c_str()).focusTextures;
+        const bool appended = offsetof(SqvfrD3D12MultiViewStart, focusTextures) ==
+                                  offsetof(SqvfrD3D12MultiViewStart, framegen) + sizeof(ft.framegen) &&
+                              offsetof(SqvfrD3D12MultiViewStart, focusTextures) + sizeof(ft.focusTextures) ==
+                                  sizeof(SqvfrD3D12MultiViewStart);
+        const bool ok = optedOn && !optedOff && !zeroOn && !oldOn && appended;
+        std::printf(
+            "mod_api gate focus-textures opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; "
+            "appended=%d -> %s\n",
+            optedOn ? 1 : 0, zeroOn ? 1 : 0, oldOn ? 1 : 0, optedOff ? 1 : 0, appended ? 1 : 0,
+            ok ? "PASS" : "CHECK (an older or unopted mod got them, or the field moved)");
+        check(ok,
+              "d3d12_multiview: focusTextures appended after framegen; with the key on only a mod that set it gets "
+              "focus textures (an older mod, cut at its size, and a 0 get slice 1 as before)");
+        // Control: the older start's bytes read whole (its size ignored): the byte past it would opt in.
+        SqvfrD3D12MultiViewStart ftWhole = ftOld;
+        ftWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&ftWhole, keyOn.c_str()).focusTextures;
+        std::printf("mod_api gate focus-textures opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in");
+        fs::remove_all(dir, ec);
+    }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
     // before; SQVFR_FOCUS_AA_MOD_UPSCALER kept by this core, dropped from a start cut before focusAa. Set and removed

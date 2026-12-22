@@ -551,6 +551,14 @@ typedef struct SqvfrD3D12MultiViewStart {
      * vectors, depth and reactive mask, copied there), the focus views' from focus_aa. Needs stage POST and focusAa
      * SQVFR_FOCUS_AA_AUTO (the log says when it stays off). 0 (and a mod built before it): none. */
     int32_t framegen;
+    /* Appended to ABI 1 (2026-12-21): 1, the mod takes focus textures (used only with the player's [experiment]
+     * ace_multiview_focus_textures=1): a focus size past what the eye holds is drawn into one texture of the focus
+     * views' own size per room, and SqvfrD3D12MultiViewSource then means: `room` that focus texture (one slice, not the
+     * room texture), `subresource` 0, `rect` past the eye's size (size the upscaler's buffers from `rect`), `state` its
+     * state in the list and `stateFrom` 1. The core moves a focus texture itself: the mod never barriers one, and hands
+     * the source back to focus_copy / focus_hand_back as it got it. 0 (and a mod built before it): the key is ignored
+     * for it (logged), the focus views stay in slice 1 at its capped size, as before. */
+    int32_t focusTextures;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
@@ -574,8 +582,9 @@ typedef struct SqvfrD3D12MultiViewFrame {
  * focus views (SqvfrD3D12MultiView::focus_source). */
 typedef struct SqvfrD3D12MultiViewSource {
     uint32_t size;
-    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them */
-    uint32_t subresource; /* that slice's mip 0 */
+    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them (a mod that set
+                             SqvfrD3D12MultiViewStart::focusTextures: their focus texture while one is in use) */
+    uint32_t subresource; /* that slice's mip 0 (a focus texture: 0) */
     int32_t state;        /* its D3D12_RESOURCE_STATES in the list as the game's barriers left it (0: not seen) */
     int32_t how;          /* 1 the texture itself, 2 copied from the room texture, 3 made by a pass that read it,
                              4 the only single-sample room texture of its format */

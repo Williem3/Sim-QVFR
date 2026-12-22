@@ -882,7 +882,7 @@ int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
 
 // The D3D12 multi-view service's sized structs as far as their `size`: a field beyond it takes its default (the eye
 // size offered, no debug image; a density of 1, the box's height as its width).
-mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
+mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wchar_t* iniOverride) {
     const SqvfrD3D12MultiViewStart st = sqvfr::read_sized(start);
     mv12::Options o;
     o.eyeW = st.eyeWidth;
@@ -904,7 +904,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusAaMotionScale[c] =
             std::isfinite(st.focusAaMotionScale[c]) && st.focusAaMotionScale[c] != 0 ? st.focusAaMotionScale[c] : 1.0f;
     // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
-    if (const wchar_t* ini = host_ini_path(); *ini) {
+    if (const wchar_t* ini = iniOverride ? iniOverride : host_ini_path(); *ini) {
         o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
         o.ringByFrames = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ring_by_frames", 0, ini) != 0;
         o.heapTail = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_tail", 1, ini) != 0;
@@ -919,8 +919,15 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
         o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
-        // Focus textures (0 unless 1): the focus views at the asked size in textures of their own past what the eye holds.
-        o.focusTextures = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures", 0, ini) != 0;
+        // Focus textures (0 unless 1): the focus views at the asked size in textures of their own past what the eye
+        // holds; only for a mod that opted in (focus_source's fields then name a focus texture: SDK section on them).
+        const bool ftKey = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures", 0, ini) != 0;
+        o.focusTextures = ftKey && st.focusTextures != 0;
+        if (ftKey && !o.focusTextures)
+            log_line(
+                "d3d12 multiview: focus textures asked for by the key (ace_multiview_focus_textures=1) but the mod "
+                "hasn't opted in (SqvfrD3D12MultiViewStart::focusTextures 0, or a mod built before it): ignored, the "
+                "focus views stay in slice 1 as before");
         // The focus views' temporal AA (focus_aa): on unless 0; on, the upscaler inputs' tracing (stage 3's) runs.
         o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 1, ini) != 0;
         o.focusAaJumpPercent =
