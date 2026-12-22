@@ -1624,18 +1624,6 @@ struct LiveBag {
     void set_f(live_dlss::Key k, float v) { b->Set(name(k), v); }
     void set_i(live_dlss::Key k, int v) { b->Set(name(k), v); }
 };
-// The fix applied at construction, the game's values back at destruction (the detour's return to the game).
-struct LiveRestore {
-    LiveBag bag;
-    live_dlss::Told told;
-    live_dlss::Fix fix;
-    LiveRestore(LiveBag b, const live_dlss::Told& t, const live_dlss::Fix& f) : bag(b), told(t), fix(f) {
-        live_dlss::apply(bag, fix);
-    }
-    ~LiveRestore() { live_dlss::restore(bag, told, fix); }
-    LiveRestore(const LiveRestore&) = delete;
-    LiveRestore& operator=(const LiveRestore&) = delete;
-};
 // Each of the game's evaluations with a region known: counted; one line per eye when its region starts or changes
 // (the sizes, the jitter told before and after, the vectors' unit, the reset, the boxes the core copies).
 void live_note(int eye, const live_dlss::Region& r, const live_dlss::Told& t, const live_dlss::Fix& f) {
@@ -1805,7 +1793,8 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             if (const float sx = jitterX.load(); sx != 1.0f && !liveFix.setJitter)
                 const_cast<Bag*>(bag)->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, e.jitter[0] * sx);
             // (applied now; the game's own values put back when this detour returns to the game, after its call)
-            const LiveRestore liveRestore(LiveBag{const_cast<Bag*>(bag)}, gameTold, liveFix);
+            LiveBag liveBag{const_cast<Bag*>(bag)};
+            const live_dlss::Restore<LiveBag> liveRestore(liveBag, gameTold, liveFix);  // (tests/ace_live_eyes_test)
             bool fresh = false;
             // The live periphery: the eye is drawn smaller, into the top left of its targets: the regions NGX is given,
             // and a feature of ours of that size. (The kept evaluation `e` holds the game's own values.)

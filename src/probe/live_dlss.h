@@ -108,5 +108,20 @@ void restore(Bag& b, const Told& t, const Fix& f, const Controls& c = {}) {
     if (f.setMv) b.set_f(kMvScaleX, t.mvScale[0]), b.set_f(kMvScaleY, t.mvScale[1]);
     if (f.setReset) b.set_i(kReset, t.reset);
 }
+// The fix applied at construction, the game's values back at destruction: the detour's return to the game, however
+// it returns (its evaluation done or failed, an early return). A default Fix (no region, no regionOf) sets nothing.
+template <class Bag>
+struct Restore {
+    Bag& bag;
+    Told told;
+    Fix fix;
+    Controls controls;
+    Restore(Bag& b, const Told& t, const Fix& f, const Controls& c = {}) : bag(b), told(t), fix(f), controls(c) {
+        apply(bag, fix);
+    }
+    ~Restore() { restore(bag, told, fix, controls); }
+    Restore(const Restore&) = delete;
+    Restore& operator=(const Restore&) = delete;
+};
 
 }  // namespace simqvfr::live_dlss

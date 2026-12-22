@@ -726,6 +726,57 @@ struct FakeBag {
     void set_f(simqvfr::live_dlss::Key k, float v) { f[k] = v, ++sets; }
     void set_i(simqvfr::live_dlss::Key, int v) { reset = v, ++sets; }
 };
+// The detour's scope (live_dlss::Restore): the game's values back after a normal call, a failed evaluation and an early
+// return; no region (a default Fix): nothing set. Control: a restore that doesn't run (Controls::restore off).
+void restore_checks() {
+    namespace ld = simqvfr::live_dlss;
+    ld::Told told;
+    told.jitter[0] = 0.25f, told.jitter[1] = -0.3889f;
+    const ld::Region half{2076, 1667, 1038, 834};
+    const auto bag_of = [&]() {
+        FakeBag b;
+        b.f[ld::kJitterX] = told.jitter[0], b.f[ld::kJitterY] = told.jitter[1];
+        b.f[ld::kMvScaleX] = 1, b.f[ld::kMvScaleY] = 1;
+        return b;
+    };
+    const auto back = [&](const FakeBag& b) {
+        return b.f[ld::kJitterX] == told.jitter[0] && b.f[ld::kJitterY] == told.jitter[1] && b.reset == told.reset;
+    };
+    const auto detour = [&](FakeBag& b, const ld::Fix& f, int how, const ld::Controls& c, bool& seenInside) -> int {
+        const ld::Restore<FakeBag> scope(b, told, f, c);
+        seenInside = b.f[ld::kJitterX] != told.jitter[0];
+        if (how == 1) return -1;  // (the evaluation failed: its result handed back)
+        if (how == 2) return 2;   // (an early return)
+        return 0;
+    };
+    int ok = 0, inside = 0;
+    for (int how = 0; how < 3; ++how) {
+        ld::EyeSeen seen;
+        FakeBag b = bag_of();
+        bool in = false;
+        (void)detour(b, ld::plan(half, told, seen), how, {}, in);
+        ok += back(b) ? 1 : 0;
+        inside += in ? 1 : 0;
+    }
+    FakeBag none = bag_of();
+    bool noneIn = false;
+    (void)detour(none, ld::Fix{}, 0, {}, noneIn);  // (no regionOf, or it found no region: the detour's default Fix)
+    const bool nothing = none.sets == 0;
+    ld::Controls noRestore;
+    noRestore.restore = false;
+    ld::EyeSeen seen;
+    FakeBag ctl = bag_of();
+    bool ctlIn = false;
+    (void)detour(ctl, ld::plan(half, told, seen), 0, noRestore, ctlIn);
+    const bool pass = ok == 3 && inside == 3 && nothing;
+    std::printf(
+        "live-eyes gate dlss restore: the game's values back after a normal call, a failed evaluation, an early return "
+        "%d of 3 (told the region's inside %d of 3); no region: %d set(s) -> %s\n",
+        ok, inside, none.sets, pass ? "PASS" : "CHECK");
+    std::printf("live-eyes gate dlss restore control: the restore not run, the game's jitter back=%d -> %s\n",
+                back(ctl) ? 1 : 0, !back(ctl) ? "FAIL as it must" : "CHECK");
+    check(pass && !back(ctl), "live eyes: the detour's scope puts ACE's values back however it returns");
+}
 void dlss_checks() {
     namespace ld = simqvfr::live_dlss;
     ld::Told told;
@@ -911,6 +962,7 @@ int SIM_QVFR_TEST_MAIN() {
     groups_checks();
     jitter_bias_checks();
     dlss_checks();
+    restore_checks();
     eye_copy_checks();
     declared_checks();
     return test_result();
