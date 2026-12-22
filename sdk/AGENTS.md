@@ -670,7 +670,19 @@ pass and switches them in. What each side does:
   textures is judged as live periphery would judge it, at any size and with live periphery never asked, nothing drawn
   changed and nothing held, and each shader that would hold is named once a session: `... live eyes: census: would
   hold: cs H (pipeline P) dispatch XxYxZ, threads AxBxC: <why>; writes a room=0|1: ...` and `... live eyes: census:
-  would hold: ps H (vs V, pipeline P): <why>; draws into <rooms> ...`. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
+  would hold: ps H (vs V, pipeline P): <why>; draws into <rooms> ...`. The census also judges copies, binds and
+  clears (appended 2026-12-22): `... live eyes: census: would hold: a copy: <why>; from P WxH fmt F sub S (a room |
+  a swapchain image | not a room), box l,t-r,b at x,y into P WxH fmt F sub S (...)` and `... census: would hold: cs|ps
+  H (pipeline P): <why>; <objects>` for a draw doubled in one call, constants set by an ExecuteIndirect's commands, an
+  indirect dispatch, targets mixing rooms and other textures, and our patch or clear refused where the call is
+  recorded (a render pass, a bundle). Every hold line names its objects on the line itself. A part of a swapchain
+  image copied out (after the eyes' frame: a mirror or the desktop) never holds: `... live eyes: a part of a swapchain
+  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. To see every
+  hold of a drive at once, set `[experiment] ace_multiview_live_holds_off=1` (live, 0 by default, a diagnostic): a
+  pass's hold is logged once a kind and not applied, the eyes stay live and the picture may be wrong: `... live eyes:
+  holds not applied (...)` when set, then `... live eyes: hold not applied (ace_multiview_live_holds_off=1: the
+  picture may be wrong): shader H: <why and objects> (...)`. Frame generation, MSAA rooms, the mod's hold, the key, the
+  opt-in and our constants' ring running out still hold. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
   its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
   eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
   clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N (compute rooms N), copies moved

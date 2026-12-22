@@ -39,6 +39,20 @@ bool live_unruled_first(uint64_t key) {
     std::lock_guard<std::mutex> lock(liveUnruledLock);
     return liveUnruledSaid.insert(key).second;
 }
+void live_describe(std::string& out, ID3D12Resource* r);
+// A hold with no shader of its own (a clear or a patch of ours refused): the pass's pipeline and the rooms it draws
+// into or writes named after `detail`.
+void live_hold_at(ListState& s, LiveHold why, const char* detail) {
+    std::string named = detail;
+    char one[64];
+    std::snprintf(one, sizeof(one), ": pipeline %p", static_cast<void*>(s.gamePso));
+    named += one;
+    std::string touched;
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i) live_describe(touched, s.targetRooms[i]);
+    for (uint32_t i = 0; i < s.liveUavN && i < 8; ++i) live_describe(touched, s.liveUav[i]);
+    if (!touched.empty()) named += ", rooms " + touched;
+    live_hold_pass(why, 0, named.c_str());
+}
 // One texture or buffer of the call, as the line names it: its size, format, and whether it is a room.
 void live_describe(std::string& out, ID3D12Resource* r) {
     char one[112];
@@ -186,6 +200,26 @@ void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
 // shader that would hold named once a session (one drive gives the whole list).
 std::atomic<bool> liveCensusOn{false};
 std::atomic<uint64_t> liveCensusNamed{0};
+void live_census_say(uint64_t shader, const char* stage, const void* pipeline, const char* why, const char* objects) {
+    if (!live_unruled_first(shader ^ reinterpret_cast<uintptr_t>(why) ^ (7ull << 56))) return;
+    liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
+    logf("d3d12 multiview: live eyes: census: would hold: %s %016llx (pipeline %p): %s; %s (each named once a session)",
+         stage, static_cast<unsigned long long>(shader), pipeline, why, objects ? objects : "");
+}
+std::atomic<bool> liveHoldsOff{false};
+void live_hold_not_applied(LiveHold why, uint64_t shader, const char* detail) {
+    static std::mutex seenLock;
+    static std::unordered_set<std::string> seen;
+    std::string key = std::to_string(shader) + detail;
+    {
+        std::lock_guard<std::mutex> lock(seenLock);
+        if (!seen.insert(key).second) return;
+    }
+    logf(
+        "d3d12 multiview: live eyes: hold not applied (ace_multiview_live_holds_off=1: the picture may be wrong): "
+        "shader %016llx: %s (%s)",
+        static_cast<unsigned long long>(shader), detail, live_hold_name(why));
+}
 void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     if (!post || ownCalls || !liveRulesGen.load(std::memory_order_relaxed)) return;
     bool room = false;
@@ -222,6 +256,30 @@ void live_census_draw(ListState& s) {
 }
 // A draw into room targets whose pixel shader has no rule while rules are given (a draw without a pixel shader writes
 // depth only, by NDC: the scaled viewport serves it).
+// What binding a pass's live constants and clearing its rooms would meet, judged at the launch size: our patch or
+// clear refused where the call is recorded (a render pass, a bundle, a list type).
+void live_census_bind(List* l, ListState& s, bool compute) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || live_list(s, le)) return;
+    if (!compute && !s.roomTargets) return;
+    const LivePlan* plan = live_plan_of(s, compute);
+    const D3D12_COMMAND_LIST_TYPE type = l->GetType();
+    if (plan && plan->known && !plan->hold && !plan->params.empty())
+        if (const char* why = live_record_refused(s.renderPass, type, LiveRecord::kPatch))
+            return live_census_say(plan->shader, compute ? "cs" : "ps", s.gamePso,
+                                   (std::string("its constants can't be patched: ") + why).c_str(), "");
+    bool writesRoom = !compute;
+    for (uint32_t i = 0; compute && i < s.liveWroteN && i < 6; ++i)
+        writesRoom |= room_of(static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    if (!writesRoom) return;
+    if (const char* why =
+            live_record_refused(s.renderPass, type, compute ? LiveRecord::kUavClear : LiveRecord::kTargetClear)) {
+        std::string named;
+        for (uint32_t i = 0; i < s.targetRoomsN; ++i) live_describe(named, s.targetRooms[i]);
+        live_census_say(plan ? plan->shader : 0, compute ? "cs" : "ps", s.gamePso,
+                        (std::string("its rooms can't be cleared outside the region: ") + why).c_str(), named.c_str());
+    }
+}
 void live_unknown_draw(ListState& s) {
     LiveEyes le;
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !s.roomTargets ||
@@ -278,93 +336,184 @@ void live_eye_tex_due(ListState& s, ID3D12Resource* tex, const LiveEyes& le) {
         return;
     s.liveEyeTex = tex;
 }
+// A texture or buffer of a copy, as the hold and census lines name it.
+void live_name_location(std::string& out, const char* side, const D3D12_TEXTURE_COPY_LOCATION* at) {
+    char one[200];
+    ID3D12Resource* const r = at ? at->pResource : nullptr;
+    const D3D12_RESOURCE_DESC d = r ? real_desc(r) : D3D12_RESOURCE_DESC{};
+    Room room{};
+    const bool isRoom = r && room_of(r, &room);
+    bool chain = false;
+    if (r) {
+        AcquireSRWLockShared(&chainLock);
+        chain = chainOf.count(r) != 0;
+        ReleaseSRWLockShared(&chainLock);
+    }
+    if (at && at->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        std::snprintf(one, sizeof(one), "%s buffer %p (a footprint %ux%u fmt %d)", side, static_cast<void*>(r),
+                      at->PlacedFootprint.Footprint.Width, at->PlacedFootprint.Footprint.Height,
+                      static_cast<int>(at->PlacedFootprint.Footprint.Format));
+    else
+        std::snprintf(one, sizeof(one), "%s %p %llux%u fmt %d sub %u (%s)", side, static_cast<void*>(r),
+                      static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
+                      at ? at->SubresourceIndex : 0,
+                      isRoom  ? "a room"
+                      : chain ? "a swapchain image"
+                              : "not a room");
+    out += one;
+}
+std::string live_name_copy(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y,
+                           const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    std::string s;
+    live_name_location(s, "from", src);
+    char part[96];
+    if (box)
+        std::snprintf(part, sizeof(part), ", box %u,%u-%u,%u", box->left, box->top, box->right, box->bottom);
+    else
+        std::snprintf(part, sizeof(part), ", whole");
+    s += part;
+    std::snprintf(part, sizeof(part), " at %u,%u ", x, y);
+    s += part;
+    live_name_location(s, "into", dst);
+    return s;
+}
+// A copy's verdict under a live region `le` (nothing changed): why it holds (null: served), and what serving it does:
+// the copy moved into the region (`move`: ox, oy, box), nothing of it in the region (`empty`), an eye texture to clear
+// after it (`eyeTex`), or left as the game gave it.
+struct LiveCopyVerdict {
+    const char* why = nullptr;
+    const char* clearWhy = nullptr;  // (the eye texture's clear after it would hold: live_eye_tex_clear, later)
+    bool move = false, eyeCopy = false, fromRoom = false, empty = false;
+    bool atlasMirror = false;  // (a part of an atlas-size texture that isn't a room, into what isn't an eye's input)
+    bool chainSource = false;  // (... of a swapchain image: after the eyes' frame, a mirror or the desktop)
+    UINT ox = 0, oy = 0;
+    D3D12_BOX box{};
+    ID3D12Resource* eyeTex = nullptr;
+};
+LiveCopyVerdict live_copy_verdict(const LiveEyes& le, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y,
+                                  const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    LiveCopyVerdict v;
+    Room rs, rd;
+    const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
+    const bool part = box || x || y;
+    if (!(fromRoom || intoRoom)) {
+        // (an eye's part of an atlas-size texture that isn't a room: drawn live, but its copy can't be moved; held only
+        // into an eye-size texture, an eye's input: live_atlas_copy_holds; a swapchain image's copy is after the eyes'
+        // frame: a mirror or the desktop, never an eye's input)
+        if (part && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            const D3D12_RESOURCE_DESC sd = real_desc(src->pResource);
+            const bool dstTex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_RESOURCE_DESC dd = dstTex ? real_desc(dst->pResource) : D3D12_RESOURCE_DESC{};
+            AcquireSRWLockShared(&chainLock);
+            v.chainSource = chainOf.count(src->pResource) != 0;
+            ReleaseSRWLockShared(&chainLock);
+            if (!v.chainSource &&
+                live_atlas_copy_holds(sd.Width, sd.Height, dstTex, dd.Width, dd.Height, le.launchW, le.launchH))
+                v.why =
+                    "a part of an eye-atlas texture that isn't a room copied out into an eye-size texture (an eye's "
+                    "input: its copy can't be moved)";
+            else if (sd.Width == 2ull * le.launchW && sd.Height == le.launchH)
+                v.atlasMirror = true;
+        }
+        return v;
+    }
+    if (fromRoom != intoRoom) {  // (a room and a texture of one of its eyes: the upscaler's inputs and output)
+        const Room& room = fromRoom ? rs : rd;
+        const D3D12_TEXTURE_COPY_LOCATION* eye = fromRoom ? dst : src;
+        if (src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+            dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            if (part) v.why = "a part of a room copied to or from a texture that isn't one (it keeps the launch size)";
+            return v;
+        }
+        const D3D12_RESOURCE_DESC ed = real_desc(eye->pResource);
+        if (2ull * ed.Width != room.width || ed.Height != room.height) {  // (not one eye of it: as before)
+            if (part) v.why = "a part of a room copied to or from a texture that isn't one (it keeps the launch size)";
+            return v;
+        }
+        if (eye->SubresourceIndex || (fromRoom ? src : dst)->SubresourceIndex % std::max(1u, room.mips)) {
+            v.why = "a mip past 0 of a room or an eye texture copied by part";
+            return v;
+        }
+        v.eyeCopy = true;
+        v.fromRoom = fromRoom;
+        if (fromRoom) {
+            if (ed.SampleDesc.Count > 1 || (ed.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+                planar_format(ed.Format))
+                v.clearWhy = "an eye texture the region is copied into can't be cleared by a copy";
+            v.eyeTex = eye->pResource;
+        }
+        if (v.why || liveEyeCopyOld.load(std::memory_order_relaxed)) return v;  // (the tests' control: as given)
+        v.move = live_move_eye_copy(le, fromRoom, room.width, room.height, static_cast<uint32_t>(ed.Width), ed.Height,
+                                    x, y, box, v.ox, v.oy, v.box, v.empty, v.why);
+        if (!v.move && !v.why) v.why = "an eye texture copy that can't be moved";
+        return v;
+    }
+    if (!part) return v;
+    if (src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+        dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src->SubresourceIndex % std::max(1u, rs.mips) ||
+        dst->SubresourceIndex % std::max(1u, rd.mips)) {
+        v.why = "a part of a room's mip past 0 copied (not moved yet)";
+        return v;
+    }
+    v.move = live_move_copy(le, rs.width, rs.height, rd.width, rd.height, x, y, box, v.ox, v.oy, v.box, v.empty, v.why);
+    if (!v.move && !v.why) v.why = "a copy between rooms that can't be moved";
+    return v;
+}
 // A copy that names a part of a room (a box, or a place in it): between two rooms, its box and place moved into the
 // region (the focus views' copy, made apart, keeps the launch size's); a part copied to or from a texture that isn't
-// a room, a mip past 0, or a box that doesn't move to whole pixels holds the launch size from the next frame on. A
-// whole copy carries the region with it. `skip`: nothing of it lies in the region.
+// a room, a mip past 0, or a box that doesn't move to whole pixels holds the launch size from the next frame on, the
+// line naming both sides. A whole copy carries the region with it. `skip`: nothing of it lies in the region. The census
+// judges each copy at the launch size as a 50% region would (live periphery never asked): each kind that would hold
+// named once a session.
 std::atomic<uint64_t> liveMovedCopies{0};
 void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& x, UINT& y,
                     const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX*& box, D3D12_BOX& moved, bool& skip) {
     LiveEyes le;
     skip = false;
-    if (!opts.liveEyes || ownCalls || !live_list(s, le)) return;
-    Room rs, rd;
-    const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
-    if (!(fromRoom || intoRoom)) {
-        // (an eye's part of an atlas-size texture that isn't a room: drawn live, but its copy can't be moved; held only
-        // into an eye-size texture, an eye's input: live_atlas_copy_holds)
-        if ((box || x || y) && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
-            const D3D12_RESOURCE_DESC sd = real_desc(src->pResource);
-            const bool dstTex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            const D3D12_RESOURCE_DESC dd = dstTex ? real_desc(dst->pResource) : D3D12_RESOURCE_DESC{};
-            if (live_atlas_copy_holds(sd.Width, sd.Height, dstTex, dd.Width, dd.Height, le.launchW, le.launchH))
-                live_hold_pass(LiveHold::kPass, 0,
-                               "a part of an eye-atlas texture that isn't a room copied out into an eye-size texture "
-                               "(an eye's input: its copy can't be moved)");
-            else if (sd.Width == 2ull * le.launchW && sd.Height == le.launchH) {
-                static std::atomic<bool> atlasSaid{false};
-                if (!atlasSaid.exchange(true))
-                    logf(
-                        "d3d12 multiview: live eyes: a part of an eye-atlas texture that isn't a room copied out into "
-                        "%s %llux%u (not an eye's input: a mirror, the desktop, a readback): left as it is, the region "
-                        "not held (said once)",
-                        dstTex ? "a texture" : "a buffer", static_cast<unsigned long long>(dd.Width), dd.Height);
-            }
-        }
+    if (!opts.liveEyes || ownCalls) return;
+    if (!live_list(s, le)) {
+        Geometry g;
+        if (!liveCensusOn.load(std::memory_order_relaxed) || !list_geometry(s, g) || !g.eyeW) return;
+        LiveCopyVerdict v = live_copy_verdict(live_eye_size(g.eyeW, g.eyeH, 0.5, 0.5), dst, x, y, src, box);
+        if (!v.why) v.why = v.clearWhy;
+        if (!v.why) return;
+        const D3D12_RESOURCE_DESC sd = real_desc(src->pResource);
+        if (!live_unruled_first(reinterpret_cast<uintptr_t>(v.why) ^ (static_cast<uint64_t>(sd.Format) << 48) ^
+                                sd.Width ^ (uint64_t{sd.Height} << 24) ^ (5ull << 56)))
+            return;
+        liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
+        logf("d3d12 multiview: live eyes: census: would hold: a copy: %s; %s (each kind named once a session)", v.why,
+             live_name_copy(dst, x, y, src, box).c_str());
         return;
     }
-    if (fromRoom != intoRoom) {  // (a room and a texture of one of its eyes: the upscaler's inputs and output)
-        const Room& room = fromRoom ? rs : rd;
-        const D3D12_TEXTURE_COPY_LOCATION* eye = fromRoom ? dst : src;
-        const bool part = box || x || y;
-        if (src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-            dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
-            if (part)  // (a footprint copy by part: as before)
-                live_hold_pass(
-                    LiveHold::kPass, 0,
-                    "a part of a room copied to or from a texture that isn't one (it keeps the launch size)");
-            return;
-        }
-        const D3D12_RESOURCE_DESC ed = real_desc(eye->pResource);
-        if (2ull * ed.Width != room.width || ed.Height != room.height) {  // (not one eye of it: as before)
-            if (part)
-                live_hold_pass(
-                    LiveHold::kPass, 0,
-                    "a part of a room copied to or from a texture that isn't one (it keeps the launch size)");
-            return;
-        }
-        if (eye->SubresourceIndex || (fromRoom ? src : dst)->SubresourceIndex % std::max(1u, room.mips))
-            return live_hold_pass(LiveHold::kPass, 0, "a mip past 0 of a room or an eye texture copied by part");
-        UINT ox = 0, oy = 0;
-        bool empty = false;
-        const char* why = nullptr;
-        // (the tests' control: the copy left as the game gave it)
-        if (liveEyeCopyOld.load(std::memory_order_relaxed)) {
-            why = nullptr;
-        } else if (!live_move_eye_copy(le, fromRoom, room.width, room.height, static_cast<uint32_t>(ed.Width),
-                                       ed.Height, x, y, box, ox, oy, moved, empty, why)) {
-            return live_hold_pass(LiveHold::kPass, 0, why);
-        } else {
-            skip = empty;
-            x = ox, y = oy, box = &moved;
+    const LiveCopyVerdict v = live_copy_verdict(le, dst, x, y, src, box);
+    if (v.why) {
+        const std::string named = std::string(v.why) + ": " + live_name_copy(dst, x, y, src, box);
+        return live_hold_pass(LiveHold::kPass, 0, named.c_str());
+    }
+    if (v.atlasMirror || v.chainSource) {
+        static std::atomic<bool> atlasSaid{false}, chainSaid{false};
+        if (!(v.chainSource ? chainSaid : atlasSaid).exchange(true))
+            logf(
+                "d3d12 multiview: live eyes: a part of %s copied out (not an eye's input: a mirror, the desktop, a "
+                "readback): left as it is, the region not held; %s (said once)",
+                v.chainSource ? "a swapchain image" : "an eye-atlas texture that isn't a room",
+                live_name_copy(dst, x, y, src, box).c_str());
+        return;
+    }
+    if (v.eyeCopy) {
+        if (v.move) {
+            skip = v.empty;
+            x = v.ox, y = v.oy, moved = v.box, box = &moved;
             liveEyeCopies.fetch_add(1, std::memory_order_relaxed);
-            live_eye_copy_said(le, fromRoom, moved, ox, oy);
+            live_eye_copy_said(le, v.fromRoom, moved, v.ox, v.oy);
         }
-        if (fromRoom) live_eye_tex_due(s, eye->pResource, le);  // (its outside cleared after the game's copy)
+        if (v.eyeTex) live_eye_tex_due(s, v.eyeTex, le);  // (its outside cleared after the game's copy)
         return;
     }
-    if (!(box || x || y)) return;
-    if (src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-        dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src->SubresourceIndex % std::max(1u, rs.mips) ||
-        dst->SubresourceIndex % std::max(1u, rd.mips))
-        return live_hold_pass(LiveHold::kPass, 0, "a part of a room's mip past 0 copied (not moved yet)");
-    UINT ox = 0, oy = 0;
-    bool empty = false;
-    const char* why = nullptr;
-    if (!live_move_copy(le, rs.width, rs.height, rd.width, rd.height, x, y, box, ox, oy, moved, empty, why))
-        return live_hold_pass(LiveHold::kPass, 0, why);
-    skip = empty;
-    x = ox, y = oy, box = &moved;
+    if (!v.move) return;
+    skip = v.empty;
+    x = v.ox, y = v.oy, moved = v.box, box = &moved;
     liveMovedCopies.fetch_add(1, std::memory_order_relaxed);
 }
 // ---- live eyes: rooms written by compute, cleared outside the region ----
@@ -416,7 +565,7 @@ void live_uav_clear(List* l, ListState& s) {
     LiveEyes le;
     if (!n || ownCalls || !live_list(s, le)) return;
     if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kUavClear))
-        return live_hold_pass(LiveHold::kPass, 0, why);
+        return live_hold_at(s, LiveHold::kPass, why);
     const uint64_t region = le.w | static_cast<uint64_t>(le.h) << 32;
     const uint64_t epoch = liveClearEpoch.load(std::memory_order_relaxed);
     for (uint32_t i = 0; i < n; ++i) {
@@ -429,7 +578,7 @@ void live_uav_clear(List* l, ListState& s) {
         const bool due = live_clear_due(liveUavCleared[{s.liveUav[i], mip}], rm.generation, region, epoch);
         ReleaseSRWLockExclusive(&liveClearLock);
         if (!due) continue;
-        if (!live_zero_ready(l)) return live_hold_pass(LiveHold::kPass, 0, "our buffer of zeros couldn't be made");
+        if (!live_zero_ready(l)) return live_hold_at(s, LiveHold::kPass, "our buffer of zeros couldn't be made");
         const D3D12_RESOURCE_DESC rd = real_desc(s.liveUav[i]);
         ComPtr<ID3D12Device> d;
         if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
@@ -472,15 +621,21 @@ void live_eye_tex_clear(List* l, ListState& s) {
     LiveEyes le;
     if (!tex || ownCalls || !live_list(s, le)) return;
     if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kUavClear))
-        return live_hold_pass(LiveHold::kPass, 0, why);
+        return live_hold_at(s, LiveHold::kPass, why);
     const D3D12_RESOURCE_DESC rd = real_desc(tex);
     if (rd.SampleDesc.Count > 1 || (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || planar_format(rd.Format))
-        return live_hold_pass(LiveHold::kPass, 0,
-                              "an eye texture the region is copied into can't be cleared by a copy");
+        return live_hold_at(s, LiveHold::kPass,
+                            ("an eye texture the region is copied into can't be cleared by a copy: " +
+                             [&] {
+                                 std::string t;
+                                 live_describe(t, tex);
+                                 return t;
+                             }())
+                                .c_str());
     D3D12_RECT out[2] = {};
     const uint32_t n = live_outside_eye(le, static_cast<uint32_t>(rd.Width), rd.Height, out);
     if (!n) return;
-    if (!live_zero_ready(l)) return live_hold_pass(LiveHold::kPass, 0, "our buffer of zeros couldn't be made");
+    if (!live_zero_ready(l)) return live_hold_at(s, LiveHold::kPass, "our buffer of zeros couldn't be made");
     ComPtr<ID3D12Device> d;
     if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
     Own own;
@@ -531,13 +686,26 @@ void live_final_note(ListState& s) {
 // A pass whose targets are rooms and textures that aren't: the scaled viewports would shrink the others too.
 void live_mixed_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single) {
     LiveEyes le;
-    if (!opts.liveEyes || ownCalls || !s.roomTargets || n < 2 || !rts || !live_list(s, le)) return;
+    if (!opts.liveEyes || ownCalls || !s.roomTargets || n < 2 || !rts) return;
+    const bool census = !live_list(s, le);
+    if (census && (!liveCensusOn.load(std::memory_order_relaxed) || !liveRulesGen.load(std::memory_order_relaxed)))
+        return;
     for (UINT i = 0; i < n; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
         if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
         View v;
-        if (!view_of(h, v))
-            return live_hold_pass(LiveHold::kPass, 0, "a pass draws into room textures and others at once");
+        if (view_of(h, v)) continue;
+        PlainRtv p;
+        std::string objects = "targets:";
+        for (uint32_t k = 0; k < s.targetRoomsN; ++k) live_describe(objects, s.targetRooms[k]);
+        char other[96];
+        std::snprintf(other, sizeof(other), "; target %u not a room view%s", i,
+                      plain_rtv(h, p) && p.resource ? "" : " (not recorded)");
+        objects += other;
+        if (plain_rtv(h, p) && p.resource) live_describe(objects, p.resource);
+        const char* why = "a pass draws into room textures and others at once";
+        if (census) return live_census_say(0, "draw", s.gamePso, why, objects.c_str());
+        return live_hold_pass(LiveHold::kPass, 0, (std::string(why) + ": " + objects).c_str());
     }
 }
 bool focus_at(const ListState& s, ID3D12Resource* room, const Room& info, FocusAt& out) {

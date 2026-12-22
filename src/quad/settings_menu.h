@@ -355,6 +355,7 @@ enum class PeripheryHold : uint8_t {
     NoSet,             // the focus textures the region needs couldn't be made
     ModDlssMode,       // the mod: the game's DLSS in a mode below DLAA
     ModNoDlss,         // the mod: no DLSS evaluation of the game's seen yet
+    PassStill,         // a pass with no rule ran (the log names it): held until the game's graphics settings change
 };
 
 // Whether a mod gets a page: it has a toggle, choice, slider, number or preset.

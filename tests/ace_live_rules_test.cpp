@@ -21,6 +21,7 @@
 #include "engine/d3d12_multiview_live_consts.h"
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "games/ace/live_constants.h"
+#include "games/ace/live_eyes.h"
 #include "test_util.h"
 
 namespace {
@@ -609,13 +610,13 @@ void log_replay_checks() {
         uint32_t eyeW = 0, eyeH = 0;
         for (std::string line; std::getline(in, line);) {
             if (const size_t at = line.find("offered view 0 "); at != std::string::npos)
-                std::sscanf(line.c_str() + at + 15, "%ux%u", &eyeW, &eyeH);
+                sscanf_s(line.c_str() + at + 15, "%ux%u", &eyeW, &eyeH);
             const size_t p = line.find("multiview: post: pipeline ");
             if (p == std::string::npos || line.find(" 0000000000000000 dispatch ") == std::string::npos || !eyeW)
                 continue;
             ++lines;
             char a[24] = {}, b[24] = {}, c[24] = {};
-            if (std::sscanf(line.c_str() + p + 26, "%23s %23s %23s", a, b, c) != 3) continue;
+            if (sscanf_s(line.c_str() + p + 26, "%23s %23s %23s", a, 24u, b, 24u, c, 24u) != 3) continue;
             const uint64_t h = std::strtoull(b, nullptr, 16);
             if (ruled.count(h)) continue;
             mv::LiveDispatchFacts f;
@@ -634,7 +635,7 @@ void log_replay_checks() {
                 const size_t sp = line.find(' ', o + 12);
                 unsigned long long w = 0;
                 unsigned hh = 0;
-                if (sp != std::string::npos && std::sscanf(line.c_str() + sp + 1, "%llux%u", &w, &hh) == 2) {
+                if (sp != std::string::npos && sscanf_s(line.c_str() + sp + 1, "%llux%u", &w, &hh) == 2) {
                     f.outs[0] = {hh <= 1, w, hh};  // (a buffer prints its bytes x 1)
                     f.n = 1;
                 }
@@ -659,6 +660,57 @@ void log_replay_checks() {
     std::printf("ace gate live-compute pass logs: read -> %s\n", lines > 0 ? "PASS" : "CHECK");
     check(lines > 0, "live compute pass: the logs' dispatch lines read");
 }
+
+// The switch window (ACE's own inputs, games/ace/live_eyes.h, polled every 250 ms as focus_images.cpp's
+// live_inputs_now does): how long after the player turns on ACE's FSR or its MSAA the mod still lets the eyes be drawn
+// live (90 Hz frames). FSR: DLSS counts as running for 2 s after its last evaluation (live_running's window), so FSR
+// is taken only after it. MSAA: its resolves count from their first rise, at the next poll. Printed, not judged: the
+// size of the window a fix would close (the core's own holds, a pass of FSR's with no rule or MSAA rooms, come a frame
+// after the switch on their own and aren't modelled here). Control: a window of 0 ms (hold at the first sign) gives 0
+// frames.
+struct SwitchRun {
+    int framesLive = 0;
+    double ms = 0;
+};
+SwitchRun switch_window(bool fsr, uint64_t windowMs) {
+    ace::LiveSeen evals, resolves;
+    uint64_t evalCount = 0, resolveCount = 0;
+    ace::LiveEyesInputs in;
+    uint64_t polledAt = 0;
+    bool polled = false;
+    SwitchRun r;
+    constexpr uint64_t kSwitchMs = 1000;
+    for (uint64_t f = 0; f < 90 * 6; ++f) {
+        const uint64_t now = f * 1000 / 90;
+        const bool after = now >= kSwitchMs;
+        if (!after || !fsr) ++evalCount;    // (ACE's DLAA evaluates every frame until FSR takes over)
+        if (after && !fsr) ++resolveCount;  // (MSAA: its resolves from the switch on)
+        if (!polled || now - polledAt >= 250) {
+            polled = true;
+            polledAt = now;
+            in = ace::LiveEyesInputs{};
+            in.dlssSeen = ace::live_running(evals, evalCount, now, windowMs);
+            in.msaa = ace::live_running(resolves, resolveCount, now, windowMs ? windowMs : 1);
+            in.fsr = !in.dlssSeen;  // (FSR's DLL loaded with the game)
+        }
+        const bool held = ace::live_eyes_hold_code(in) != 0;
+        if (after && !held) ++r.framesLive;
+    }
+    r.ms = r.framesLive * 1000.0 / 90;
+    return r;
+}
+void switch_checks() {
+    const SwitchRun f = switch_window(true, 2000), m = switch_window(false, 2000);
+    std::printf(
+        "ace gate live-switch window: after the switch the mod still drew live: FSR %d frames (%.0f ms), MSAA %d "
+        "frames (%.0f ms) -> %s\n",
+        f.framesLive, f.ms, m.framesLive, m.ms, f.framesLive > 0 ? "PASS (measured)" : "CHECK");
+    check(f.framesLive > 0, "live switch: the window measured");
+    const SwitchRun f0 = switch_window(true, 1);
+    std::printf("ace gate live-switch window control: DLSS taken as stopped at once, FSR %d frames live -> %s\n",
+                f0.framesLive, f0.framesLive < f.framesLive ? "FAIL as it must (the window is the 2 s)" : "CHECK");
+    check(f0.framesLive < f.framesLive, "live switch: the control: the window comes from the 2 s");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -670,5 +722,6 @@ int SIM_QVFR_TEST_MAIN() {
     capture_checks();
     compute_checks();
     log_replay_checks();
+    switch_checks();
     return test_result();
 }

@@ -129,6 +129,7 @@ void live_frame(Geometry& g) {
         st.hold = static_cast<int>(hold);
         st.askedX = static_cast<float>(settle.takenX), st.askedY = static_cast<float>(settle.takenY);
         st.launchW = g.eyeW, st.launchH = g.eyeH, st.liveW = le.w, st.liveH = le.h;
+        st.still = hold == LiveHold::kPass && liveStillAt.load(std::memory_order_relaxed) != 0;
         AcquireSRWLockExclusive(&liveStateLock);
         liveState = st;
         ReleaseSRWLockExclusive(&liveStateLock);
@@ -279,6 +280,7 @@ void frame(const Geometry& given) {
     if (opts.focusAa) proj_read(g);
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
+    twin_boost_frame();
     if (n == 1) {
         size_t queued;
         {

@@ -227,6 +227,9 @@ struct LiveEyesState {
     int hold = 0;
     float askedX = 1, askedY = 1;
     uint32_t launchW = 0, launchH = 0, liveW = 0, liveH = 0;
+    // (hold kPass) the pass's cause holds still: not tried again at the next share, only once the eye atlas's rooms,
+    // the game's AA or post path or the rules change (a graphics setting); false: tried again at the next share
+    bool still = false;
 };
 LiveEyesState live_eyes_state();
 // The tests': the settle in frames (30 by default), and the counters (passes scaled, outside clears made).
@@ -812,6 +815,12 @@ void set_live_census(bool on);
 // periphery when its recorded tables prove it touches no eye's image (d3d12_multiview_live_eyes.h live_unruled_verdict);
 // 0: every one holds, as before. Only where live eyes are opted in. Logged on a change.
 void set_live_compute_pass(bool on);
+// [experiment] ace_multiview_live_holds_off (live, 0 by default): a diagnostic. A pass's hold (kPass) is logged once a
+// kind and not applied: the eyes stay live, the picture may be wrong. A hold never changes the frame it is found in,
+// so going on draws what the game gave, within its own targets. Not skipped: frame generation, MSAA rooms, the mod's
+// hold, the key and the opt-in (frame and composition state, not a pass's), and our ring of constants running out
+// (kConstRoom: an eye call would read a constant not written).
+void set_live_holds_off(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

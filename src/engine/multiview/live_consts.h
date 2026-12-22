@@ -48,7 +48,16 @@ extern std::atomic<uint64_t> liveStillAt, livePathChanges;
 uint64_t live_context_now();
 extern std::atomic<bool> liveSlice1Key, liveSlice1Now, liveStickyOneCall;
 extern std::atomic<uint64_t> liveSlice1OneCallAt;
+// ([experiment] ace_multiview_live_holds_off, 0 unless 1) a pass's hold logged in full, once a kind, and not applied:
+// the eyes stay live (a hold never changes the frame it is found in: what follows draws as the game gave it, within
+// its own targets), the picture possibly wrong.
+extern std::atomic<bool> liveHoldsOff;
+void live_hold_not_applied(LiveHold why, uint64_t shader, const char* detail);
+// The census's line for a hold it found at the launch size (judged as a live region would): once a reason and shader.
+void live_census_say(uint64_t shader, const char* stage, const void* pipeline, const char* why, const char* objects);
 inline void live_hold_pass(LiveHold why, uint64_t shader, const char* detail, bool still) {
+    if (why == LiveHold::kPass && liveHoldsOff.load(std::memory_order_relaxed))
+        return live_hold_not_applied(why, shader, detail);
     int none = 0;
     if (!liveSticky.compare_exchange_strong(none, static_cast<int>(why))) return;
     liveStickyShader.store(shader, std::memory_order_relaxed);
@@ -112,9 +121,13 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
 void live_unbind(List* l, bool compute, const LiveBound& b);
 // An eye call: drawn or dispatched with the live constants (graphics: only into room targets, the passes the region
 // draws; compute: every dispatch a rule names). At the launch size, or with no rules, nothing more than the call.
+void live_census_bind(List* l, ListState& s, bool compute);  // (live_consts.cpp)
 template <class F>
 void live_call(List* l, ListState& s, bool compute, F&& f) {
-    if (!compute && liveCensusOn.load(std::memory_order_relaxed)) live_census_draw(s);
+    if (liveCensusOn.load(std::memory_order_relaxed)) {
+        if (!compute) live_census_draw(s);
+        live_census_bind(l, s, compute);  // (what binding the eyes' constants would meet: render passes, buffers)
+    }
     LiveEyes le;
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
         !live_list(s, le)) {
@@ -136,12 +149,16 @@ void live_call(List* l, ListState& s, bool compute, F&& f) {
     live_unbind(l, compute, b);
 }
 // Live and a plan that patches: why its eyes can't get their own constants here (the launch size from the next frame).
-inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
+// `census`: not live, the census on: the caller names what would hold instead of holding.
+inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan, bool& census) {
     LiveEyes le;
     plan = nullptr;
-    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
-        !live_list(s, le))
-        return false;
+    census = false;
+    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets)) return false;
+    if (!live_list(s, le)) {
+        if (!liveCensusOn.load(std::memory_order_relaxed)) return false;
+        census = true;
+    }
     plan = live_plan_of(s, compute);
     return plan && plan->known && !plan->params.empty();
 }
@@ -152,7 +169,13 @@ inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
 inline void live_shared(ListState& s) {
     if (liveCensusOn.load(std::memory_order_relaxed)) live_census_draw(s);  // (the census: one call isn't live_call)
     const LivePlan* plan = nullptr;
-    if (!live_patching(s, false, plan)) return;
+    bool census = false;
+    if (!live_patching(s, false, plan, census)) return;
+    if (census)
+        return live_census_say(plan->shader, "ps", s.gamePso,
+                               "its eyes and focus views are drawn in one call (one constant buffer for both: in "
+                               "slice-1 mode the focus textures instead)",
+                               "a stereo draw doubled in one call");
     const bool slice1 = !s.comp && liveSlice1Now.load(std::memory_order_relaxed);
     if (slice1 && !liveSlice1OneCallAt.exchange(live_context_now(), std::memory_order_relaxed))
         logf(
@@ -169,12 +192,20 @@ inline void live_shared(ListState& s) {
 // An ExecuteIndirect whose commands set a root argument the plan patches (each command's own value: not ours).
 inline void live_signature_sets(ListState& s, bool compute, const IndirectLayout& lay) {
     const LivePlan* plan = nullptr;
-    if (!live_patching(s, compute, plan)) return;
+    bool census = false;
+    if (!live_patching(s, compute, plan, census)) return;
     for (uint8_t i = 0; i < lay.setN && i < kIndirectMostSets; ++i)
         for (const LiveParam& p : plan->params)
-            if ((lay.sets[i].what == kSetConsts || lay.sets[i].what == kSetCbv) && lay.sets[i].index == p.index)
+            if ((lay.sets[i].what == kSetConsts || lay.sets[i].what == kSetCbv) && lay.sets[i].index == p.index) {
+                char objects[96];
+                std::snprintf(objects, sizeof(objects), "root parameter %u set by its commands", p.index);
+                if (census)
+                    return live_census_say(plan->shader, compute ? "cs" : "ps", s.gamePso,
+                                           "an ExecuteIndirect's commands set a root argument its rules patch",
+                                           objects);
                 return live_hold_pass(LiveHold::kPass, plan->shader,
                                       "an ExecuteIndirect's commands set a root argument its rules patch");
+            }
 }
 
 }  // namespace impl

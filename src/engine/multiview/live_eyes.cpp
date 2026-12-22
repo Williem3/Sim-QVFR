@@ -62,7 +62,7 @@ void live_clear(List* l, ListState& s) {
     LiveEyes le;
     if (!live_pass(s, le)) return;
     if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kTargetClear))
-        return live_hold_pass(LiveHold::kPass, 0, why);
+        return live_hold_at(s, LiveHold::kPass, why);
     const uint64_t key = le.w | static_cast<uint64_t>(le.h) << 32;
     const uint64_t epoch = liveClearEpoch.load(std::memory_order_relaxed);
     D3D12_RECT out[2];

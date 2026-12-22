@@ -22,11 +22,15 @@ extern std::atomic<bool> liveComputePassOn;  // ([experiment] ace_multiview_live
 inline void live_indirect_dispatch(ListState& s) {
     const LivePlan* plan = nullptr;
     LiveEyes le;
-    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
+    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed)) return;
+    const bool census = !live_list(s, le);
+    if (census && !liveCensusOn.load(std::memory_order_relaxed)) return;
     plan = live_plan_of(s, true);
     // (groups as given by its rules: the GPU's count is what they want)
-    if (plan && plan->known && !plan->hold && !plan->wholeGroups)
-        live_hold_pass(LiveHold::kPass, plan->shader, "an indirect dispatch's group count is the GPU's (not cut)");
+    if (!plan || !plan->known || plan->hold || plan->wholeGroups) return;
+    const char* why = "an indirect dispatch's group count is the GPU's (not cut)";
+    if (census) return live_census_say(plan->shader, "cs", s.gamePso, why, "an ExecuteIndirect dispatch");
+    live_hold_pass(LiveHold::kPass, plan->shader, why);
 }
 const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, UINT n, const D3D12_RECT* r,
                                    D3D12_RECT (&buf)[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]);
