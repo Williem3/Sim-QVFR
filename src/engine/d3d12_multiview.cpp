@@ -1180,8 +1180,8 @@ constexpr const char* kVramNames[] = {"a room texture's second slice",
                                       "a veil texture",
                                       "a hand-back texture",
                                       "the slice probe's buffers",
-                                      "the debug copy texture",
-                                      "the debug image",
+                                      "the focus image's copy",
+                                      "the focus image",
                                       "a depth stage (DLSS copy)",
                                       "the heap tail",
                                       "the final pass's texture",
@@ -1195,8 +1195,8 @@ constexpr const char* kVramThen[] = {"the texture made as the game asked (no roo
                                      "its pass kept single",
                                      "the focus view not handed back",
                                      "no probe",
-                                     "no debug copy",
-                                     "no debug image",
+                                     "the focus views not copied out (the eyes alone; asked again)",
+                                     "no focus image (the eyes alone; asked again)",
                                      "the focus view not copied out",
                                      "the heap made as asked, its passes stay single",
                                      "the final pass kept single",
@@ -1268,11 +1268,19 @@ std::atomic<uint64_t> vramPast{0};  // the focus views' own made past the guard 
 std::atomic<uint32_t> vramPastSaid[16] = {}, vramRefusedSaid[16] = {};  // (lines said, each kind's own caps)
 std::atomic<bool> vramShedAsked{false};  // a shed made at once (vram_room_for), for vram_frame's guard to follow
 uint64_t cull_shed(bool on);             // (below)
-// The focus views' own: a room's second slice and every texture of ours without which a focus view, or a pass of it, is
-// lost or wrong. Only the debug images, the slice probe and focus culling's buffers are optional.
+// The focus image the compositor shows (kVramDebugImage: it and its stage) and the copy it is made from
+// (kVramDebugRaw), in every mode: refused, the focus area is lost or frozen at its old size, so they are made past the
+// guard even with ace_multiview_vram_guard_rooms=1. focusImageOldRule: the tests' control, both optional as before.
+std::atomic<bool> focusImageOldRule{false};
+bool vram_focus_image(VramWhat what) {
+    return (what == kVramDebugRaw || what == kVramDebugImage) && !focusImageOldRule.load(std::memory_order_relaxed);
+}
+// The focus views' own: a room's second slice, the focus image and every texture of ours without which a focus view, or
+// a pass of it, is lost or wrong. Only the slice probe, focus culling's buffers and frame generation's inputs are
+// optional: refused, none of them removes or freezes the focus image.
 bool vram_focus_own(VramWhat what) {
-    return what != kVramDebugRaw && what != kVramDebugImage && what != kVramProbe && what != kVramCull &&
-           what != kVramFramegen;
+    if (what == kVramDebugRaw || what == kVramDebugImage) return vram_focus_image(what);
+    return what != kVramProbe && what != kVramCull && what != kVramFramegen;
 }
 bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = nullptr) {
     if (past) *past = false;
@@ -1287,7 +1295,7 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = 
     // Past the guard (or shedding): the focus views' own are made all the same unless ace_multiview_vram_guard_rooms=1
     // (a room left out keeps its passes off the focus views for its whole life: MSAA x4 made at 98% of the budget lost
     // the focus area); what the OS's budget needs back comes from shedding our optional buffers.
-    if (!opts.vramGuardRooms && vram_focus_own(what)) {
+    if ((!opts.vramGuardRooms || vram_focus_image(what)) && vram_focus_own(what)) {
         // A room past the OS's budget itself with it: our optional buffers let go first, at once (focus culling's: they
         // free the most), the guard shedding from here until the usage is back under its lower mark. Rooms only: they
         // are made on the game's creation threads, never while a list of ours is recording a culling (the other
@@ -1311,12 +1319,13 @@ bool vram_room_for(ID3D12Device* d, uint64_t extra, VramWhat what, bool* past = 
         if (what != kVramRoom && vramPastSaid[what].fetch_add(1) < 4)
             logf(
                 "d3d12 multiview: memory: %s (%llu MB) made past the guard: the process uses %llu of %llu MB "
-                "(budget), the guard %u%% allows %llu MB%s; the focus views need it "
-                "(ace_multiview_vram_guard_rooms=0), our optional buffers are what the guard sheds",
+                "(budget), the guard %u%% allows %llu MB%s; the focus views need it %s, our optional buffers are what "
+                "the guard sheds",
                 kVramNames[what], static_cast<unsigned long long>(extra >> 20),
                 static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20),
                 pct, static_cast<unsigned long long>(vram_guard_bytes(m.Budget, pct) >> 20),
-                vramOver.load() ? " (shedding: over the OS's budget a while)" : "");
+                vramOver.load() ? " (shedding: over the OS's budget a while)" : "",
+                vram_focus_image(what) ? "(the focus image: always)" : "(ace_multiview_vram_guard_rooms=0)");
         return true;
     }
     vramRefused.fetch_add(1);
@@ -6724,6 +6733,60 @@ void bury(ComPtr<ID3D12Resource> r) {
     debug.grave.emplace_back(frames.load() + kGraveFrames, std::move(r));
 }
 
+// The focus image's textures (the image, its stage, the copy) when one can't be made: the old one kept until the new
+// one is made (a size change back finds it), asked again every kFocusRetryFrames, not every frame; each kind of failure
+// said once (a cap in all), its recovery too.
+enum FocusMake : uint32_t { kMakeImage, kMakeStage, kMakeCopy };
+constexpr const char* kFocusMakeNames[] = {"the focus image", "the focus image's stage", "the focus image's copy"};
+constexpr uint64_t kFocusRetryFrames = 30;
+struct FocusMakeState {
+    std::atomic<uint64_t> next{0};                         // the frame it is asked again from
+    std::atomic<int64_t> failedHr{0};                      // the last failure said (S_OK: none since the last success)
+    std::atomic<uint32_t> said{0}, failures{0}, total{0};  // (failures: since the last one made)
+};
+FocusMakeState focusMake[3];
+std::atomic<uint32_t> focusMakeFailNext{0};  // (the tests) the next creations of the image or its stage fail
+bool focus_make_due(FocusMake k) {
+    return frames.load(std::memory_order_relaxed) >= focusMake[k].next.load(std::memory_order_relaxed);
+}
+void focus_make_failed(FocusMake k, HRESULT hr, uint64_t w, uint32_t h) {
+    FocusMakeState& f = focusMake[k];
+    f.next.store(frames.load(std::memory_order_relaxed) + kFocusRetryFrames, std::memory_order_relaxed);
+    f.failures.fetch_add(1, std::memory_order_relaxed);
+    f.total.fetch_add(1, std::memory_order_relaxed);
+    if (f.failedHr.exchange(hr) != hr && f.said.fetch_add(1) < 8)
+        logf(
+            "d3d12 multiview: focus image: %s %llux%u not made (%s, hr 0x%08lx): the eyes alone until it is (asked "
+            "again every %llu frames; the old one kept for a size change back)",
+            kFocusMakeNames[k], static_cast<unsigned long long>(w), h,
+            hr == E_OUTOFMEMORY ? "out of video memory"
+            : hr == S_FALSE     ? "refused by the memory guard"
+                                : "failed",
+            static_cast<unsigned long>(hr), static_cast<unsigned long long>(kFocusRetryFrames));
+}
+void focus_make_ok(FocusMake k, uint64_t w, uint32_t h) {
+    FocusMakeState& f = focusMake[k];
+    if (f.failedHr.exchange(S_OK) != S_OK && f.said.fetch_add(1) < 8)
+        logf("d3d12 multiview: focus image: %s %llux%u made after %u failure(s): the focus area back",
+             kFocusMakeNames[k], static_cast<unsigned long long>(w), h, f.failures.exchange(0));
+    f.next.store(0, std::memory_order_relaxed);
+}
+// A texture of the focus image's, through the guard (kind `what`): S_FALSE when the guard refused it.
+HRESULT focus_make(VramWhat what, const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_STATES state,
+                   ComPtr<ID3D12Resource>& made, bool* past) {
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    const uint64_t bytes = alloc_bytes(device.Get(), d);
+    if (!vram_room_for(device.Get(), bytes, what, past)) return S_FALSE;
+    uint32_t fail = what == kVramDebugImage ? focusMakeFailNext.load() : 0;  // (the tests': as a full heap answers)
+    while (fail && !focusMakeFailNext.compare_exchange_weak(fail, fail - 1)) {
+    }
+    const HRESULT hr =
+        fail ? E_OUTOFMEMORY
+             : device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&made));
+    if (FAILED(hr)) vram_unmade(what, bytes);
+    return hr;
+}
+
 bool is_typeless(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R32G32B32A32_TYPELESS:
@@ -6774,8 +6837,8 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
         if (!debug.raw || debug.rawFormat != room.format || debug.rawW != 2 * g.eyeW || debug.rawH != g.eyeH) {
+            if (!focus_make_due(kMakeCopy)) return;
             Own own;
-            const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                         0,
                                         2ull * g.eyeW,
@@ -6787,10 +6850,12 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                         D3D12_RESOURCE_FLAG_NONE};
             ComPtr<ID3D12Resource> made;
-            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugRaw) ||
-                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                       nullptr, IID_PPV_ARGS(&made))))
+            if (const HRESULT hr = focus_make(kVramDebugRaw, d, D3D12_RESOURCE_STATE_COPY_DEST, made, nullptr);
+                hr != S_OK) {
+                focus_make_failed(kMakeCopy, hr, d.Width, d.Height);
                 return;
+            }
+            focus_make_ok(kMakeCopy, d.Width, d.Height);
             bury(std::move(debug.raw));  // (a list recorded before may still copy into it)
             debug.raw = made;
             debug.rawFormat = room.format;
@@ -19216,10 +19281,11 @@ bool early(const Options& o) {
             "the focus views stay on",
             o.vramGuardPercent,
             o.vramGuardRooms ? "a room or a texture of ours past it is made as the game asked or left out "
-                               "(ace_multiview_vram_guard_rooms=1)"
-                             : "past it only our optional buffers (debug images, the slice probe, focus culling's) "
-                               "are left out; rooms and the focus views' textures are made past it, logged "
-                               "(ace_multiview_vram_guard_rooms=0)");
+                               "(ace_multiview_vram_guard_rooms=1); the focus image and its copy are made past it all "
+                               "the same"
+                             : "past it only our optional buffers (the slice probe, focus culling's, frame "
+                               "generation's inputs) are left out; rooms, the focus image and the focus views' "
+                               "textures are made past it, logged (ace_multiview_vram_guard_rooms=0)");
     else
         log_line("d3d12 multiview: memory guard OFF (ace_multiview_vram_guard_percent=0)");
     logf("d3d12 multiview: safe validation %s (ace_multiview_validate); heap-tail slots freed by %s",
@@ -20476,15 +20542,13 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     // (no chain known, or a debug view the adapter can't store in the chain's group: our R8G8B8A8_UNORM, typed)
     const DXGI_FORMAT imageFormat = known && (byteCopy || storable) ? chain : DXGI_FORMAT_R8G8B8A8_UNORM;
     const DXGI_FORMAT stageFormat = known && storable ? write : DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (debug.image && (debug.image->GetDesc().Width != w || debug.image->GetDesc().Height != h ||
-                        debug.image->GetDesc().Format != imageFormat)) {
-        bury(std::move(debug.image));  // (the compositor may still read it this frame)
-    }
-    if (!byteCopy && debug.stage &&
-        (debug.stage->GetDesc().Width != w || debug.stage->GetDesc().Height != h ||
-         debug.stage->GetDesc().Format != stageFormat)) {
-        bury(std::move(debug.stage));
-    }
+    // (a texture of another size or format is replaced once the new one is made: kept till then, a size change back
+    // finds it as it was)
+    const bool imageFits = debug.image && debug.image->GetDesc().Width == w && debug.image->GetDesc().Height == h &&
+                           debug.image->GetDesc().Format == imageFormat;
+    const bool stageFits =
+        byteCopy || (debug.stage && debug.stage->GetDesc().Width == w && debug.stage->GetDesc().Height == h &&
+                     debug.stage->GetDesc().Format == stageFormat);
     const int sayKey = static_cast<int>(imageFormat) * 2 + (byteCopy ? 1 : 0);
     if (post.imageSaid.exchange(sayKey) != sayKey) {
         DXGI_FORMAT finalView;
@@ -20503,8 +20567,8 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                 ? "written through a UAV of its group, then copied: read by the compositor as the eyes are"
                 : "the adapter can't store the chain's group through a UAV: typed R8G8B8A8_UNORM, read as it is");
     }
-    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    if (!debug.image) {
+    if (!imageFits) {
+        if (!focus_make_due(kMakeImage)) return false;
         const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                     0,
                                     w,
@@ -20515,23 +20579,43 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
                                     {1, 0},
                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                     D3D12_RESOURCE_FLAG_NONE};
-        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugImage) ||
-            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
-                                                   D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, nullptr,
-                                                   IID_PPV_ARGS(&debug.image))))
+        ComPtr<ID3D12Resource> made;
+        bool past = false;
+        if (const HRESULT hr = focus_make(kVramDebugImage, d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, made, &past);
+            hr != S_OK) {
+            focus_make_failed(kMakeImage, hr, w, h);
             return false;
+        }
+        focus_make_ok(kMakeImage, w, h);
+        if (debug.image) {  // (a live focus size change: the old one let go once the compositor is done with it)
+            const D3D12_RESOURCE_DESC was = debug.image->GetDesc();
+            static std::atomic<uint32_t> remadeSaid{0};
+            if ((was.Width != w || was.Height != h) && remadeSaid.fetch_add(1) < 32)
+                logf(
+                    "d3d12 multiview: focus image: %ux%u made for the new focus size (was %llux%u), past the guard: "
+                    "%s",
+                    w, h, static_cast<unsigned long long>(was.Width), was.Height, past ? "yes" : "no");
+        }
+        bury(std::move(debug.image));  // (the compositor may still read it this frame)
+        debug.image = std::move(made);
         log_line(fromFinal ? "d3d12 multiview: post: composing the focus views from the game's final output (slice 1, "
                              "after its post: as it is)"
                            : "d3d12 multiview: debug: composing the focus views from the game's scene colour (slice 1, "
                              "before its post; tonemapped by us)");
     }
-    if (!byteCopy && !debug.stage) {
+    if (!stageFits) {
+        if (!focus_make_due(kMakeStage)) return false;
         D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, stageFormat, {1, 0}};
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramDebugImage) ||
-            FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                   nullptr, IID_PPV_ARGS(&debug.stage))))
+        ComPtr<ID3D12Resource> made;
+        if (const HRESULT hr = focus_make(kVramDebugImage, d, D3D12_RESOURCE_STATE_COPY_SOURCE, made, nullptr);
+            hr != S_OK) {
+            focus_make_failed(kMakeStage, hr, w, h);
             return false;
+        }
+        focus_make_ok(kMakeStage, w, h);
+        bury(std::move(debug.stage));
+        debug.stage = std::move(made);
     }
     ID3D12CommandAllocator* a = debug.allocators[n % 3].Get();
     a->Reset();
@@ -20701,6 +20785,43 @@ void set_vram_guard_rooms(bool asBefore) {
 }
 uint64_t vram_past() {
     return vramPast.load();
+}
+void focus_image_old_rule(bool on) {
+    focusImageOldRule.store(on);
+    for (FocusMakeState& f : focusMake) f.next.store(0);  // (asked again at once)
+}
+void focus_image_fail_next(uint32_t n) {
+    focusMakeFailNext.store(n);
+}
+uint32_t focus_image_failures() {
+    uint32_t n = 0;
+    for (const FocusMakeState& f : focusMake) n += f.total.load();
+    return n;
+}
+void focus_image_release() {
+    std::lock_guard<std::mutex> compose(debug.composeLock);
+    bury(std::move(debug.image));
+    bury(std::move(debug.stage));
+}
+void vram_kinds(int& optionalRefused, int& focusImageMade) {
+    constexpr uint64_t kMB = 1ull << 20;
+    const uint64_t refused = vramRefused.load(), past = vramPast.load();
+    optionalRefused = focusImageMade = 0;
+    for (const VramWhat w : {kVramProbe, kVramCull, kVramFramegen}) {
+        if (vram_room_for(device.Get(), kMB, w)) {
+            vram_unmade(w, kMB);
+        } else {
+            ++optionalRefused;
+        }
+    }
+    for (const VramWhat w : {kVramDebugRaw, kVramDebugImage}) {
+        if (vram_room_for(device.Get(), kMB, w)) {
+            vram_unmade(w, kMB);
+            ++focusImageMade;
+        }
+    }
+    vramRefused.store(refused);
+    vramPast.store(past);
 }
 bool vram_shedding() {
     return vramOver.load();
