@@ -897,8 +897,11 @@ bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region&
     out = {v[0], v[1], v[2], v[3]};
     return true;
 }
-// Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second.
+// Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second. Called from
+// frame_end, set_eye_scale and the menu's dlss_state on their own threads: one at a time.
 ace::LiveEyesInputs live_inputs_now() {
+    static std::mutex inputsLock;
+    std::lock_guard<std::mutex> hold(inputsLock);
     static ace::LiveSeen evals, msaa;
     static ace::LiveEyesInputs last;
     static ULONGLONG at = 0;
