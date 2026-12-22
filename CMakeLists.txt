@@ -369,12 +369,14 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced/hooks.cpp src/layer/framegen_paced/engine.cpp src/layer/framegen_paced/chains.cpp
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
-  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror.cpp src/layer/fixed_output.cpp
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
+  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/mirror/mirror_thread.cpp
+  src/layer/fixed_output.cpp
   src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core d3d11)  # d3d11: the mirror's own device (layer/mirror.cpp)
+target_link_libraries(sim_qvfr_layer PUBLIC sim_qvfr_core d3d11)  # d3d11: the mirror's own device (layer/mirror/mirror_thread.cpp)
 target_precompile_headers(sim_qvfr_layer PRIVATE ${SIM_QVFR_PCH})
 
 add_library(sim_qvfr SHARED src/early_load.cpp src/vk_early_layer.cpp)
