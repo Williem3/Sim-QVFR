@@ -42,10 +42,15 @@ extern std::atomic<bool> liveControl;
 
 // A pass the region can't serve: the launch size from the next frame on, until the periphery is asked again (logged
 // once, naming the shader).
-inline void live_hold_pass(LiveHold why, uint64_t shader, const char* detail) {
+// `still`: a cause that holds while what it depends on stays (a shader with no rule): live_ask tries it again only once
+// the rooms, the post path or the rules change, not at each new share (no focus textures made for a try that holds).
+extern std::atomic<uint64_t> liveStillAt, livePathChanges;
+uint64_t live_context_now();
+inline void live_hold_pass(LiveHold why, uint64_t shader, const char* detail, bool still) {
     int none = 0;
     if (!liveSticky.compare_exchange_strong(none, static_cast<int>(why))) return;
     liveStickyShader.store(shader, std::memory_order_relaxed);
+    liveStillAt.store(still ? live_context_now() : 0, std::memory_order_relaxed);
     logf("d3d12 multiview: live eyes: shader %016llx: %s: the launch size held from the next frame on (%s)",
          static_cast<unsigned long long>(shader), detail, live_hold_name(why));
 }

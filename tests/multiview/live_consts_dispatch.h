@@ -9,5 +9,6 @@ namespace mv12test {
 void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDLE rtv, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                       ID3D12Resource* vb, const mv::Geometry& g, const std::function<int(const char*)>& errors);
 void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors);
+void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors);
 
 }  // namespace mv12test

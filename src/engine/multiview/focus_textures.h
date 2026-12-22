@@ -570,6 +570,10 @@ struct ListState {
     ID3D12Resource* liveUav[8] = {};
     UINT liveUavMip[8] = {};
     uint32_t liveUavN = 0;
+    // (live eyes) what the dispatch now running writes through its tables (post_prepare), for the line naming a
+    // pass with no rule
+    const void* liveWrote[6] = {};
+    uint32_t liveWroteN = 0;
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };

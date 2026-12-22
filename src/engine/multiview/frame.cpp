@@ -42,7 +42,27 @@ void live_ask(const Geometry& g) {
         std::memcpy(&x, &lo, sizeof(x));
         std::memcpy(&y, &hi, sizeof(y));
     }
-    if (settle.step(x, y)) liveSticky.store(0, std::memory_order_relaxed);  // (a new share: a held pass tried again)
+    // (a new share: a held pass tried again; one known to hold still only once what it depends on changed)
+    const bool newShare = settle.step(x, y);
+    const bool held = liveSticky.load(std::memory_order_relaxed) != 0;
+    const uint64_t stillAt = liveStillAt.load(std::memory_order_relaxed);
+    const uint64_t context = stillAt ? live_context_now() : 0;
+    const LiveRetry retry = live_retry(held, stillAt, context, newShare);
+    if (retry == LiveRetry::kTry) {
+        if (stillAt)
+            logf(
+                "d3d12 multiview: live eyes: shader %016llx's pass tried again: the eye atlas's rooms, the game's "
+                "AA or post path or the rules changed since it held",
+                static_cast<unsigned long long>(liveStickyShader.load(std::memory_order_relaxed)));
+        liveStillAt.store(0, std::memory_order_relaxed);
+        liveSticky.store(0, std::memory_order_relaxed);
+    } else if (retry == LiveRetry::kKeep) {
+        logf(
+            "d3d12 multiview: live eyes: a new share asked (%.0f%% x %.0f%%): held still at the launch size, no new "
+            "try (shader %016llx's pass holds and nothing it depends on changed: no focus textures made for it)",
+            settle.takenX * 100, settle.takenY * 100,
+            static_cast<unsigned long long>(liveStickyShader.load(std::memory_order_relaxed)));
+    }
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
     LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;

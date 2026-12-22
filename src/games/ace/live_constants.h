@@ -150,6 +150,55 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     {kRuleCs, 0x83596d6c41a2c1edull, 0, 1, 0, 0, kRuleKeep, kRuleF, "resolveDepthVelocityCompute"},
     {kRulePs, 0x8a58c180e8dc2687ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "oitComposite"},
     {kRulePs, 0x7d605f40359c534dull, 0, 1, 0, 0, kRuleKeep, kRuleF, "tonemap (final)"},
+    // Not eye passes (groups as given, nothing patched): each reads and writes only textures and buffers outside the
+    // eyes (environment, sky, weather, volumes by the frustum, the mirror, LUTs, the GPU's culling), its constants hold
+    // no eye size, and the post stage saw none of them write a room (sizes as seen in the 0.10 four-views run). The core
+    // still holds the launch size if one writes a room (a generic one put to another use).
+    // (recon: ace/four-views-live-periphery-passes)
+    {kRuleCs, 0x0064638ff1a7e55dull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "mip chain (1024x1024, 512x128)"},
+    {kRuleCs, 0x9970eac4b5c80525ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "clouds: paraboloid map"},
+    {kRuleCs, 0x2071ac624c7e45a4ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "clouds: shadow map"},
+    {kRuleCs, 0xea419e5bad40ebe0ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "clouds: denoise of the map"},
+    {kRuleCs, 0x979c597741e22a43ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "atmosphere: sunlight scatter LUT"},
+    {kRuleCs, 0xe5d897e985f0fa91ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "downsample (2048x2048, the mirror)"},
+    {kRuleCs, 0x6cccb69c7e45f958ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "environment cube: prefiltered mips"},
+    {kRuleCs, 0x4205f91e7e293a7full, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "environment cube: SH projection"},
+    {kRuleCs, 0x6b6a63a9c24a510eull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "environment cube: SH sum"},
+    {kRuleCs, 0x6774e6afa855bbb1ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "environment cube: world positions"},
+    {kRuleCs, 0x3bf9677ef2c34d28ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "streaming feedback: reset"},
+    {kRuleCs, 0xd8c84b69fe3e5709ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "instance culling (buffers only)"},
+    {kRuleCs, 0x59597ad29b109750ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "instance culling, shadows (buffers)"},
+    {kRuleCs, 0x4bc1c220932a4d5bull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "draw commands (buffers only)"},
+    {kRuleCs, 0x878a4564b6140681ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "particle emitter (buffers only)"},
+    {kRuleCs, 0x1369866de5d2cc19ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "colour grading LUT (32^3)"},
+    {kRuleCs, 0x035f22e02f8bba54ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "LUT (256x256)"},
+    {kRuleCs, 0xd321bac3020a8c05ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "noise volume (128^3)"},
+    {kRuleCs, 0xcdc13d05810c9f44ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "noise volume (32^3)"},
+    {kRuleCs, 0x8d95067ebe19a168ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "volume mip chain"},
+    {kRuleCs, 0x0157e3127880ffc9ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "weather map"},
+    {kRuleCs, 0x2411962e4e2588fbull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "fog: froxels (by the frustum)"},
+    {kRuleCs, 0x5698b674822de8bdull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "fog: froxels integrated"},
+    {kRuleCs, 0x97f60be571414a67ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "irradiance volume (world)"},
+    {kRuleCs, 0xb50d971b7173188bull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "mirror: FSR1 EASU (1536x384)"},
+    {kRuleCs, 0xd171047ced7f4ad8ull, 0, 1, 0, 0, kRuleWholeGroups, kRuleF, "mirror: FSR1 RCAS (1536x384)"},
+    // Pixel shaders that may draw into rooms without renderPassData: no eye size in their constants, no SV_Position
+    // or screen position read (a mesh's own values: flags, colours, alpha tests), or integer loads at SV_Position
+    // (the region's pixel reads its own pixel of a room laid out the same way).
+    {kRulePs, 0xd9f63f9710bd01f4ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "flags: object flags (into the flags room)"},
+    {kRulePs, 0x075aac9fb66cc61eull, 0, 1, 0, 0, kRuleKeep, kRuleF, "flags: object flags"},
+    {kRulePs, 0x26b426fb597f330aull, 0, 1, 0, 0, kRuleKeep, kRuleF, "flags: object flags"},
+    {kRulePs, 0x0c077c58c218c591ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "mesh: colour x intensity"},
+    {kRulePs, 0x3ce955ee611a18a9ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "mesh: colour"},
+    {kRulePs, 0xea96138d4f5cc133ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "mesh: diffuse by its uv"},
+    {kRulePs, 0x3a4402865fd0e7eaull, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth prepass: alpha test by uv"},
+    {kRulePs, 0x70d989021695dcceull, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth prepass: alpha test by uv"},
+    {kRulePs, 0x62af5630733eb56full, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth prepass: alpha test by uv"},
+    {kRulePs, 0xbece6ca5657e6fb6ull, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth prepass: alpha test by uv"},
+    {kRulePs, 0x77c0ee0832aff0caull, 0, 1, 0, 0, kRuleKeep, kRuleF, "mesh: selected colour"},
+    {kRulePs, 0x9fdb2113b0f48e3bull, 0, 1, 0, 0, kRuleKeep, kRuleF, "mesh: vertex colour"},
+    {kRulePs, 0x238e8e095a885a2cull, 0, 1, 0, 0, kRuleKeep, kRuleF, "depth resolve: loads at SV_Position"},
+    {kRulePs, 0x9ca1098f94c049faull, 0, 1, 0, 0, kRuleKeep, kRuleF, "normals resolve: loads at SV_Position"},
+    {kRulePs, 0xc42939d8217e535dull, 0, 1, 0, 0, kRuleKeep, kRuleF, "colour by mask: loads at SV_Position"},
 };
 inline constexpr size_t kLiveConstRuleCount = sizeof(kLiveConstRules) / sizeof(kLiveConstRules[0]);
 

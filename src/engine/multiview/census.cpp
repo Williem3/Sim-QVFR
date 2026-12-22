@@ -370,7 +370,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     const PostOutcome posted = post_after(l, s, true, 0, 0, groups, [&](const PostPlan& plan) {
         dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]);
     });
-    live_unknown_dispatch(s, posted != PostOutcome::kNotPost);  // (live eyes: a room written with no rule: held)
+    live_unknown_dispatch(s, posted != PostOutcome::kNotPost, groups);  // (live eyes: a pass with no rule: held)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)

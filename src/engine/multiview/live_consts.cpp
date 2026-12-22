@@ -7,6 +7,7 @@
 #include "engine/multiview/twins.h"
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_eyes.h"
+#include "engine/multiview/focus_frame.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -40,6 +41,12 @@ std::atomic<int> liveGpuState{0};  // 0 not tried, 1 ready, -1 refused (logged)
 std::atomic<uint64_t> liveCopies{0}, liveCopyBytes{0}, liveBoundCalls{0}, liveConstWords{0}, liveRoomShort{0};
 std::atomic<int> liveSticky{0};  // a LiveHold (as int), 0 none
 std::atomic<uint64_t> liveStickyShader{0};
+std::atomic<uint64_t> liveStillAt{0};      // (live_context when a hold that holds still was set; 0: another hold)
+std::atomic<uint64_t> livePathChanges{0};  // (the game's AA or post path changes: note_path)
+uint64_t live_context_now() {
+    return live_context(liveAtlasSig.load(std::memory_order_relaxed), livePathChanges.load(std::memory_order_relaxed),
+                        liveRulesGen.load(std::memory_order_relaxed));
+}
 std::atomic<bool> liveControl{false};
 
 constexpr char kLivePatchShader[] = R"(

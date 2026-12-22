@@ -14,14 +14,16 @@ namespace impl {
 extern std::atomic<uint64_t> liveCutDispatches, liveRectClears;
 void live_dispatch_groups(ListState& s, UINT& x, UINT& y);
 unsigned long long cs_hash(const void* pso);  // (below)
-void live_unknown_dispatch(ListState& s, bool writesRoom);
+void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
+extern std::atomic<uint64_t> liveUnruledNamed;
 // An indirect dispatch of a pass the rules name: its group count is on the GPU (not cut here).
 inline void live_indirect_dispatch(ListState& s) {
     const LivePlan* plan = nullptr;
     LiveEyes le;
     if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
     plan = live_plan_of(s, true);
-    if (plan && plan->known && !plan->hold)
+    // (groups as given by its rules: the GPU's count is what they want)
+    if (plan && plan->known && !plan->hold && !plan->wholeGroups)
         live_hold_pass(LiveHold::kPass, plan->shader, "an indirect dispatch's group count is the GPU's (not cut)");
 }
 const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, UINT n, const D3D12_RECT* r,

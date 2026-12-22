@@ -633,11 +633,21 @@ pass and switches them in. What each side does:
   one pixel a thread, matched to a texture of one eye or both at the launch size or 1/2, 1/4, 1/8 of it, then as few
   groups as cover the region's part; a grid that matches none: each axis by the region's share, rounded up); rect
   clears of a room are scaled as the viewports are. Held (the launch size from the next frame on, the shader or reason
-  named once): a dispatch that writes a room with no rule (found by the post stage), a draw into room textures whose
-  pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch of a pass with
-  rules (its group count is the GPU's), a part of a room copied to or from a texture that isn't a room, a room's mip
+  named once): a dispatch with no rule (every dispatch the post stage takes in the eyes' frame, whether it writes a
+  room or not: give a pass that isn't an eye pass a `WHOLE_GROUPS` rule, which also says "nothing to patch"), a
+  dispatch whose rules are `WHOLE_GROUPS` alone (nothing patched) that writes a room all the same, a draw into room
+  textures whose pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch
+  of a pass with rules that cut its groups (its group count is the GPU's; a `WHOLE_GROUPS` pass is served), a part of
+  a room copied to or from a texture that isn't a room, a room's mip
   past 0 copied by part, a box that doesn't move to whole pixels at the share, a pass with room and other targets at
-  once. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
+  once. A shader with no rule holds still (appended 2026-12-22): a new share asked isn't tried again, and no focus
+  textures are made for a try, until the eye atlas's rooms, the game's AA or post path or your rules change. Each
+  distinct shader with no rule met in the eyes' frame is named once a session with its call (the hold stops at the
+  first, the rest of that frame's lists name the others): `... live eyes: no rule: cs H (pipeline P) dispatch XxYxZ,
+  threads AxBxC: <why>; writes <texture P WxHxD fmt F (a room) | buffer P N B, ...> (each shader named once a
+  session)`, `... live eyes: no rule: ps H (vs V, pipeline P): a draw into room textures; draws into <rooms> ...`,
+  `... live eyes: a new share asked (x% x y%): held still at the launch size, no new try (...)` and `... live eyes:
+  shader H's pass tried again: ...`. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
   its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
   eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
   clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N (compute rooms N), copies moved

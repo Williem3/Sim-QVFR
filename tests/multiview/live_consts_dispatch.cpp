@@ -546,7 +546,7 @@ void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     mv::debug_image(img, ist);
     float fx = 0, fy = 0;
     const bool live = mv::drawn_eye_region(fx, fy);
-    const bool named = !log_last_here("a dispatch that writes a room texture has no rule").empty();
+    const bool named = !log_last_here("a dispatch with no rule writes a room texture").empty();
     std::printf(
         "d3d12 multiview gate live-dispatch unknown: a room written with no rule: named=%d, the composed region "
         "live=%d "
@@ -607,6 +607,210 @@ void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     mv::set_focus_textures(false);
     mv::frame_from(g, 1.0, 0);
     log_print("d3d12 multiview: live eyes: shader", 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
+// A pass that isn't an eye pass (ACE's environment mips, clouds: textures outside the eyes) under live eyes. With no
+// rule it holds the launch size though it writes no room (the run's hold, the control), named once with its call; a
+// WHOLE_GROUPS rule (groups as given, nothing patched) lets the region stay, the pass run whole with the game's
+// constants; one that writes a room all the same holds, named, and holds still: a new share asked isn't tried again
+// until the rules change. Control of the whole rule: KEEP alone cuts its groups by the share.
+constexpr char kLiveNotEye[] = R"(
+cbuffer Pass : register(b0) { float4 rcpSize; };
+RWTexture2D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) {
+    dst[id] = float4((id.x + 0.5) * rcpSize.x, (id.y + 0.5) * rcpSize.y, 0.25, 1.0);
+})";
+void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    constexpr UINT kW = 40, kH = 24;  // (no eye's or atlas's size at any scale: not a room, not eye-shaped)
+    const int logAt = log_print("d3d12 multiview: live eyes", 1 << 30);  // (its lines printed when a rung fails)
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[0].Descriptor = {0, 0};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = {1, &range};
+    const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    mv::live_eyes_for_tests(true);
+    std::string err;
+    const auto cs = dxil::compile_hlsl(kLiveNotEye, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = root.Get();
+    cd.CS = {cs.data(), cs.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+    const uint64_t hash = mv::live_hash(cs.data(), cs.size());
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    auto texture = [&](UINT w, UINT h) {
+        const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                     0,
+                                     w,
+                                     h,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        ComPtr<ID3D12Resource> t;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          nullptr, IID_PPV_ARGS(&t));
+        return t;
+    };
+    ComPtr<ID3D12Resource> env = texture(kW, kH), room = texture(kAtlasW, kEye), cb;
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    ComPtr<ID3D12DescriptorHeap> heap, cpuHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap));
+    const UINT step = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    ID3D12Resource* const target[2] = {env.Get(), room.Get()};
+    for (UINT i = 0; i < 2; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE a = heap->GetCPUDescriptorHandleForHeapStart(),
+                                    b = cpuHeap->GetCPUDescriptorHandleForHeapStart();
+        a.ptr += i * step, b.ptr += i * step;
+        r.device->CreateUnorderedAccessView(target[i], nullptr, &uv, a);
+        r.device->CreateUnorderedAccessView(target[i], nullptr, &uv, b);
+    }
+    // One dispatch over all of `which` (0 the texture outside the eyes, 1 the room), the sentinel -2 cleared first.
+    auto pass = [&](UINT which) {
+        const UINT w = which ? kAtlasW : kW, h = which ? kEye : kH;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpuHeap->GetCPUDescriptorHandleForHeapStart();
+        gpu.ptr += which * step, cpu.ptr += which * step;
+        float* mapped = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), pso.Get());
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        r.list->SetDescriptorHeaps(1, heaps);
+        const float sentinel[4] = {-2, -2, -2, -2};
+        r.list->ClearUnorderedAccessViewFloat(gpu, cpu, target[which], sentinel, 0, nullptr);
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = target[which];
+        r.list->ResourceBarrier(1, &ub);
+        r.list->SetComputeRootSignature(root.Get());
+        r.list->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+        r.list->SetComputeRootDescriptorTable(1, gpu);
+        r.list->Dispatch(w / 8, h / 8, 1);
+        r.list->ResourceBarrier(1, &ub);
+        r.list->Close();
+        const float rcp[4] = {1.0f / w, 1.0f / h, 0, 0};
+        std::memcpy(mapped, rcp, sizeof(rcp));
+        cb->Unmap(0, nullptr);
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    // The texture outside the eyes as the game makes it at the launch size: every pixel its own uv.
+    auto wrong_env = [&]() {
+        const std::vector<float> px = read_slice(r, env.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        int wrong = 0;
+        for (UINT y = 0; y < kH; ++y)
+            for (UINT x = 0; x < kW; ++x) {
+                const float* c = &px[(y * kAtlasW + x) * 4];  // (read_slice's rows: the atlas's pitch)
+                wrong += close_to(c[0], (x + 0.5) / kW, 1e-6) && close_to(c[1], (y + 0.5) / kH, 1e-6) && c[2] == 0.25f
+                             ? 0
+                             : 1;
+            }
+        return wrong;
+    };
+    // Frames at `share` running `which` (the set for the live region made on the way), then the composed frame's
+    // region: live or held.
+    auto frames = [&](double share, UINT which) {
+        mv::set_eye_region(share, share);
+        for (int i = 0; i < 6; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            pass(which);
+        }
+        mv::frame_from(g, 3.0, 0);
+        const mv::LiveEyesState st = mv::live_eyes_state();  // (no focus image here: the frame's own region)
+        return st.hold == 0 && st.liveW && st.liveW < st.launchW;
+    };
+    mv::LiveRule other;  // (rules given, none for this shader)
+    other.stage = mv::kLiveStageCs;
+    other.shader = 0x5678;
+    other.rows = 1;
+    mv::set_live_constants({other});
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::live_eyes_settle(1);
+    mv::set_stages(mv::kStagePost, true);
+    // Control: no rule, a pass that writes no room: held all the same (the run's hold), named with its call once.
+    const bool noRuleLive = frames(0.75, 0);
+    char needle[64];
+    std::snprintf(needle, sizeof(needle), "no rule: cs %016llx", static_cast<unsigned long long>(hash));
+    const std::string line = log_last_here(needle);
+    const bool namedCall = line.find("dispatch 5x3x1, threads") != std::string::npos &&
+                           line.find("40x24x1 fmt 2") != std::string::npos &&
+                           line.find("(a room)") == std::string::npos;
+    std::printf(
+        "d3d12 multiview gate live-whole control: no rule, writes no room: live=%d, named with its call=%d -> %s\n",
+        noRuleLive ? 1 : 0, namedCall ? 1 : 0, !noRuleLive && namedCall ? "FAIL as it must" : "CHECK");
+    check(!noRuleLive && namedCall, "live whole: the control: a pass with no rule holds, named with its call");
+    // The rule: groups as given, nothing patched: the region stays, the texture whole with the game's constants.
+    mv::LiveRule whole = other;
+    whole.shader = hash;
+    whole.op = mv::kLiveWholeGroups;
+    mv::set_live_constants({whole});
+    const bool wholeLive = frames(0.75, 0);
+    const int wholeWrong = wrong_env();
+    const int errs = errors("live whole");
+    const bool ok = wholeLive && wholeWrong == 0 && errs == 0;
+    std::printf(
+        "d3d12 multiview gate live-whole: a pass outside the eyes, groups as given: live=%d, wrong=%d of %u, "
+        "debug errors=%d -> %s\n",
+        wholeLive ? 1 : 0, wholeWrong, kW * kH, errs, ok ? "PASS" : "CHECK");
+    check(ok, "live whole: a pass outside the eyes runs whole and the region stays");
+    // Control: KEEP alone: the groups cut by the share (the texture's last columns never written).
+    mv::LiveRule keep = whole;
+    keep.op = mv::kLiveKeep;
+    mv::set_live_constants({keep});
+    frames(0.75, 0);
+    const int keepWrong = wrong_env();
+    std::printf("d3d12 multiview gate live-whole control: KEEP alone at 75%%, wrong=%d -> %s\n", keepWrong,
+                keepWrong > 0 ? "FAIL as it must" : "CHECK");
+    check(keepWrong > 0, "live whole: the control: KEEP alone cuts a pass outside the eyes");
+    // The guard: the same whole rule, the pass writing a room: held, named, and held still at a new share.
+    mv::set_live_constants({whole});
+    const bool roomLive = frames(0.75, 1);
+    const bool guardNamed = !log_last_here(
+                                 "its rules leave it whole (groups as given, nothing patched) and it writes a "
+                                 "room texture")
+                                 .empty();
+    const bool stillHeld = !frames(0.6, 1);
+    const bool saidStill = !log_last_here("held still at the launch size, no new try").empty();
+    mv::set_live_constants({whole, other});  // (the rules change: tried again)
+    frames(0.6, 0);
+    const bool triedAgain = !log_last_here("'s pass tried again").empty();
+    const bool guard = !roomLive && guardNamed && stillHeld && saidStill && triedAgain;
+    std::printf(
+        "d3d12 multiview gate live-whole guard: a whole pass writing a room: live=%d, named=%d; a new share: "
+        "held still=%d (said=%d); new rules: tried again=%d -> %s\n",
+        roomLive ? 1 : 0, guardNamed ? 1 : 0, stillHeld ? 1 : 0, saidStill ? 1 : 0, triedAgain ? 1 : 0,
+        guard ? "PASS" : "CHECK");
+    check(guard, "live whole: a whole pass writing a room holds, still until the rules change");
+    if (noRuleLive || !namedCall || !ok || !guard) log_print("d3d12 multiview: live eyes", logAt);
+    mv::set_stages(0, true);
+    errors("live whole controls");
+    mv::set_live_constants({});
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 3.0, 0);
+    pass(0);
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
     mv::live_eyes_settle(30);
     mv::live_eyes_for_tests(false);
 }

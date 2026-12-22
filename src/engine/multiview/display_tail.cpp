@@ -244,7 +244,9 @@ void note_path(ID3D12PipelineState* pso) {
     const int samples = scene && room_of(scene, &room) ? static_cast<int>(room.samples) : 0;
     const void* was = post.pathPso.exchange(pso);
     const int wasSamples = post.pathSamples.exchange(samples);
-    if ((was == pso && wasSamples == samples) || !say(kSayPath, 32)) return;
+    if (was == pso && wasSamples == samples) return;
+    livePathChanges.fetch_add(1, std::memory_order_relaxed);  // (live eyes: a pass held still may serve now)
+    if (!say(kSayPath, 32)) return;
     std::pair<uint64_t, uint64_t> h{};
     AcquireSRWLockShared(&vsHashLock);
     if (const auto it = vsHashes.find(pso); it != vsHashes.end()) h = it->second;

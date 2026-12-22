@@ -1,0 +1,307 @@
+// Offline check of ACE's live eyes rules for the passes that aren't eye passes (games/ace/live_constants.h) and of the
+// core's held-still decision (engine/d3d12_multiview_live_eyes.h): each new rule's plan, a pass outside the eyes run
+// as the core dispatches it under the rule (whole, the game's constants) against the launch size's output, the
+// pixel shaders that draw into rooms without renderPassData, and the captured shaders of build 27449094 (skipped when
+// the capture isn't on this PC). Each rung prints its verdict line; each control shows what it replaces failing.
+// (recon: ace/four-views-live-periphery-passes)
+#include <cstdio>
+#include <cstdlib>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "engine/d3d12_multiview_live_consts.h"
+#include "engine/d3d12_multiview_live_eyes.h"
+#include "games/ace/live_constants.h"
+#include "test_util.h"
+
+namespace {
+
+namespace mv = simqvfr::mv12;
+
+mv::LiveRule ace_rule(const ace::LiveConstRule& r) {
+    mv::LiveRule m;
+    m.stage = r.stage, m.shader = r.shader, m.reg = r.reg, m.rows = r.rows, m.row = r.row;
+    m.components = r.components, m.op = static_cast<uint8_t>(r.op), m.type = static_cast<uint8_t>(r.type);
+    m.srcRow = r.srcRow, m.srcComp = static_cast<uint8_t>(r.srcComp), m.coef = static_cast<uint8_t>(r.coef);
+    return m;
+}
+std::vector<mv::LiveRule> ace_rules(size_t first = 0, size_t count = ace::kLiveConstRuleCount) {
+    std::vector<mv::LiveRule> out;
+    for (size_t i = first; i < first + count && i < ace::kLiveConstRuleCount; ++i)
+        out.push_back(ace_rule(ace::kLiveConstRules[i]));
+    return out;
+}
+// The rules before this change (the table's first 73): the controls' rule set.
+constexpr size_t kRulesBefore = 73;
+
+// The passes outside the eyes the 2026-12-22 run met with no rule (the core's post lines), and the two left held:
+// an eye-shaped output whose input isn't known (447ee44c: 1298x1042, half an eye) and a scattering grid sized from the
+// launch eye (832bf3b4: 163x131, an eye / 16).
+constexpr uint64_t kWholeCs[] = {
+    0x0064638ff1a7e55dull, 0x9970eac4b5c80525ull, 0x2071ac624c7e45a4ull, 0xea419e5bad40ebe0ull, 0x979c597741e22a43ull,
+    0xe5d897e985f0fa91ull, 0x6cccb69c7e45f958ull, 0x4205f91e7e293a7full, 0x6b6a63a9c24a510eull, 0x6774e6afa855bbb1ull,
+    0x3bf9677ef2c34d28ull, 0xd8c84b69fe3e5709ull, 0x59597ad29b109750ull, 0x4bc1c220932a4d5bull, 0x878a4564b6140681ull,
+    0x1369866de5d2cc19ull, 0x035f22e02f8bba54ull, 0xd321bac3020a8c05ull, 0xcdc13d05810c9f44ull, 0x8d95067ebe19a168ull,
+    0x0157e3127880ffc9ull, 0x2411962e4e2588fbull, 0x5698b674822de8bdull, 0x97f60be571414a67ull, 0xb50d971b7173188bull,
+    0xd171047ced7f4ad8ull};
+constexpr uint64_t kLeftHeld[] = {0x447ee44c3309710aull, 0x832bf3b4f9e79a54ull};
+constexpr uint64_t kKeepPs[] = {
+    0xd9f63f9710bd01f4ull, 0x075aac9fb66cc61eull, 0x26b426fb597f330aull, 0x0c077c58c218c591ull, 0x3ce955ee611a18a9ull,
+    0xea96138d4f5cc133ull, 0x3a4402865fd0e7eaull, 0x70d989021695dcceull, 0x62af5630733eb56full, 0xbece6ca5657e6fb6ull,
+    0x77c0ee0832aff0caull, 0x9fdb2113b0f48e3bull, 0x238e8e095a885a2cull, 0x9ca1098f94c049faull, 0xc42939d8217e535dull};
+
+// A shader's plan with no root signature (a whole rule or a KEEP finds no cbuffer: none needed).
+mv::LivePlan plan_of(const std::vector<mv::LiveRule>& rules, uint64_t hash, uint32_t stage, uint32_t cbv = 0) {
+    mv::LiveShader sh;
+    sh.hash = hash;
+    sh.stage = stage;
+    sh.cbvsKnown = true;
+    sh.cbvs = {cbv};
+    return mv::live_plan(rules, &sh, 1, nullptr);
+}
+
+// The held-still decision: a shader with no rule held at 58%, then the slider moved four times (52, 46, 40, 34%):
+// no new try (the run made the focus textures and dropped back at each step); a try once the rules or the rooms
+// change. Control: the old rule (any new share clears the hold) tries at each step.
+void retry_checks() {
+    const uint64_t at = mv::live_context(0xA71A5, 3, 7);
+    int tries = 0, keeps = 0, oldTries = 0;
+    for (int step = 0; step < 4; ++step) {
+        const mv::LiveRetry r = mv::live_retry(true, at, mv::live_context(0xA71A5, 3, 7), true);
+        tries += r == mv::LiveRetry::kTry ? 1 : 0;
+        keeps += r == mv::LiveRetry::kKeep ? 1 : 0;
+        oldTries += mv::live_retry(true, 0, 0, true) == mv::LiveRetry::kTry ? 1 : 0;  // (not a still hold: as before)
+    }
+    const bool quiet = mv::live_retry(true, at, at, false) == mv::LiveRetry::kNone;
+    const bool rules = mv::live_retry(true, at, mv::live_context(0xA71A5, 3, 8), false) == mv::LiveRetry::kTry;
+    const bool rooms = mv::live_retry(true, at, mv::live_context(0xB0B, 3, 7), true) == mv::LiveRetry::kTry;
+    const bool path = mv::live_retry(true, at, mv::live_context(0xA71A5, 4, 7), false) == mv::LiveRetry::kTry;
+    const bool none = mv::live_retry(false, at, at, true) == mv::LiveRetry::kNone && at != 0;
+    const bool ok = tries == 0 && keeps == 4 && quiet && rules && rooms && path && none;
+    std::printf(
+        "ace gate live-retry: 4 slider steps on a still hold: tries=%d kept=%d; tried again on rules=%d rooms=%d "
+        "path=%d -> %s\n",
+        tries, keeps, rules ? 1 : 0, rooms ? 1 : 0, path ? 1 : 0, ok ? "PASS" : "CHECK");
+    check(ok, "live retry: a still hold isn't tried at each slider step, only once what it depends on changed");
+    std::printf("ace gate live-retry control: a hold that isn't still, 4 slider steps: tries=%d -> %s\n", oldTries,
+                oldTries == 4 ? "FAIL as it must" : "CHECK");
+    check(oldTries == 4, "live retry: the control: any new share tries again");
+}
+
+// Every rule passes the core's check; each pass outside the eyes plans whole with nothing patched; each pixel shader
+// with a KEEP is known with nothing patched; the two left held have no rule. Control: the rules before this change
+// leave them all unknown (held: the run's hold).
+void plan_checks() {
+    const std::vector<mv::LiveRule> rules = ace_rules();
+    int bad = 0;
+    for (const mv::LiveRule& r : rules) bad += mv::live_rule_bad(r) ? 1 : 0;
+    int whole = 0, keep = 0, held = 0;
+    for (const uint64_t h : kWholeCs) {
+        const mv::LivePlan p = plan_of(rules, h, mv::kLiveStageCs);
+        whole += p.known && p.wholeGroups && p.params.empty() && p.edits.empty() && !p.hold ? 1 : 0;
+    }
+    for (const uint64_t h : kKeepPs) {  // (b0 or b2 bound: the wildcard's b1 rows aren't theirs)
+        const mv::LivePlan p = plan_of(rules, h, mv::kLiveStagePs, 2);
+        keep += p.known && !p.wholeGroups && p.params.empty() && !p.hold ? 1 : 0;
+    }
+    for (const uint64_t h : kLeftHeld) held += plan_of(rules, h, mv::kLiveStageCs).known ? 0 : 1;
+    const bool ok = bad == 0 && whole == static_cast<int>(std::size(kWholeCs)) &&
+                    keep == static_cast<int>(std::size(kKeepPs)) && held == 2;
+    std::printf(
+        "ace gate live-rules plans: %zu rules refused=%d; whole cs=%d/%zu; keep ps=%d/%zu; left held=%d/2 -> %s\n",
+        rules.size(), bad, whole, std::size(kWholeCs), keep, std::size(kKeepPs), held, ok ? "PASS" : "CHECK");
+    check(ok, "live rules: every pass outside the eyes whole, every pixel shader KEEP, the unproven two held");
+    const std::vector<mv::LiveRule> before = ace_rules(0, kRulesBefore);
+    int unknown = 0;
+    for (const uint64_t h : kWholeCs) unknown += plan_of(before, h, mv::kLiveStageCs).known ? 0 : 1;
+    for (const uint64_t h : kKeepPs) unknown += plan_of(before, h, mv::kLiveStagePs, 2).known ? 0 : 1;
+    const int all = static_cast<int>(std::size(kWholeCs) + std::size(kKeepPs));
+    std::printf("ace gate live-rules plans control: the rules before, unknown=%d/%d -> %s\n", unknown, all,
+                unknown == all ? "FAIL as it must" : "CHECK");
+    check(unknown == all, "live rules: the control: before the rules each of them held the launch size");
+}
+
+// ACE's mip chain (0064638f, the generic GenerateMips: srcMipLevel, numMipLevels, texelSize, nonPowerOfTwo) on its
+// 1024x1024 texture, mip 1 from mip 0 by the shader's own math (uv = (id + 0.5) x texelSize, a bilinear tap at the
+// 2x2 centre), dispatched as the core issues it at 58% (ACE's launch eye 2595x2084 -> 1504x1200): under its whole
+// rule the groups as the game gave them and its constants untouched, so every texel equals the launch size's; nothing
+// of an eye is written. Control: KEEP alone cuts its groups by the share (the right part of mip 1 never written).
+struct MipRun {
+    int wrong = 0, unwritten = 0;
+};
+MipRun mip_run(const mv::LivePlan& plan) {
+    constexpr uint32_t kSrc = 1024, kDst = 512, kThreads = 8;
+    std::vector<float> src(kSrc * kSrc);
+    for (uint32_t y = 0; y < kSrc; ++y)
+        for (uint32_t x = 0; x < kSrc; ++x) src[y * kSrc + x] = static_cast<float>((x * 7 + y * 13) % 251);
+    // The game's constants (row 0: srcMipLevel 0, numMipLevels 1, texelSize 1/512; row 1: nonPowerOfTwo 0, sRGB 0).
+    uint32_t words[8] = {0, 1, 0, 0, 0, 0, 0, 0};
+    const float texel = 1.0f / kDst;
+    std::memcpy(&words[2], &texel, 4);
+    std::memcpy(&words[3], &texel, 4);
+    uint32_t live[8];
+    std::memcpy(live, words, sizeof(words));
+    const mv::LiveFactors f = mv::live_factors(2595, 2084, 1504, 1200);
+    for (const mv::LiveParam& p : plan.params) mv::live_apply(p.ops, live, 8, f);
+    uint32_t gx = kDst / kThreads, gy = kDst / kThreads;
+    if (!plan.wholeGroups) {  // (the core's live_dispatch_groups for a plan that cuts)
+        gx = mv::live_groups(gx, kThreads, 2595, 1504, true);
+        gy = mv::live_groups(gy, kThreads, 2084, 1200, false);
+    }
+    float tx = 0, ty = 0;
+    std::memcpy(&tx, &live[2], 4);
+    std::memcpy(&ty, &live[3], 4);
+    std::vector<float> dst(kDst * kDst, -1.0f);
+    for (uint32_t y = 0; y < gy * kThreads && y < kDst; ++y)
+        for (uint32_t x = 0; x < gx * kThreads && x < kDst; ++x) {
+            // (a bilinear tap at uv over the source: its four nearest texels by their weights)
+            const float sx = (x + 0.5f) * tx * kSrc - 0.5f, sy = (y + 0.5f) * ty * kSrc - 0.5f;
+            const int x0 = static_cast<int>(std::floor(sx)), y0 = static_cast<int>(std::floor(sy));
+            const float ax = sx - x0, ay = sy - y0;
+            auto at = [&](int u, int v) {
+                u = std::clamp(u, 0, static_cast<int>(kSrc) - 1), v = std::clamp(v, 0, static_cast<int>(kSrc) - 1);
+                return src[static_cast<size_t>(v) * kSrc + u];
+            };
+            dst[y * kDst + x] = (at(x0, y0) * (1 - ax) + at(x0 + 1, y0) * ax) * (1 - ay) +
+                                (at(x0, y0 + 1) * (1 - ax) + at(x0 + 1, y0 + 1) * ax) * ay;
+        }
+    MipRun out;
+    for (uint32_t y = 0; y < kDst; ++y)
+        for (uint32_t x = 0; x < kDst; ++x) {
+            const float want = (src[(2 * y) * kSrc + 2 * x] + src[(2 * y) * kSrc + 2 * x + 1] +
+                                src[(2 * y + 1) * kSrc + 2 * x] + src[(2 * y + 1) * kSrc + 2 * x + 1]) /
+                               4.0f;
+            const float got = dst[y * kDst + x];
+            if (got == -1.0f)
+                ++out.unwritten;
+            else if (std::fabs(got - want) > 1e-3f)
+                ++out.wrong;
+        }
+    return out;
+}
+void mip_checks() {
+    const std::vector<mv::LiveRule> rules = ace_rules();
+    const mv::LivePlan whole = plan_of(rules, 0x0064638ff1a7e55dull, mv::kLiveStageCs);
+    const MipRun run = mip_run(whole);
+    const bool ok = whole.wholeGroups && run.wrong == 0 && run.unwritten == 0;
+    std::printf("ace gate live-rules mip chain: 1024 -> 512 at 58%%, groups whole=%d, wrong=%d, unwritten=%d -> %s\n",
+                whole.wholeGroups ? 1 : 0, run.wrong, run.unwritten, ok ? "PASS" : "CHECK");
+    check(ok, "live rules: a pass outside the eyes makes the launch size's output under its whole rule");
+    std::vector<mv::LiveRule> keepOnly = rules;
+    for (mv::LiveRule& r : keepOnly)
+        if (r.shader == 0x0064638ff1a7e55dull) r.op = mv::kLiveKeep;
+    const MipRun cut = mip_run(plan_of(keepOnly, 0x0064638ff1a7e55dull, mv::kLiveStageCs));
+    std::printf("ace gate live-rules mip chain control: KEEP alone, unwritten=%d of 262144 -> %s\n", cut.unwritten,
+                cut.unwritten > 0 ? "FAIL as it must" : "CHECK");
+    check(cut.unwritten > 0, "live rules: the control: KEEP alone cuts the mip chain's groups by the share");
+}
+
+// The capture of build 27449094 (manifest.csv: digest, bytes, kind, stage; containers\<digest>.<kind>): every shader a
+// rule names is in it (a typo fails), every shader the run saw write a room or draw into one has a rule (its own, or
+// renderPassData's b1 for a pixel shader binding it), every pass of the run's post lines outside the eyes is ruled or
+// one of the two left held. Control: the flags shader's KEEP taken out fails the room check.
+std::vector<uint8_t> read_all(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+struct Captured {
+    uint32_t stage = 0;
+    bool bindsB1 = false;
+};
+void capture_checks() {
+    char* env = nullptr;
+    size_t envLen = 0;
+    _dupenv_s(&env, &envLen, "SQVFR_ACE_SHADERS");
+    const std::filesystem::path dir = env && *env ? env : "D:/sim-qvfr-builds/ace-shaders/27449094";
+    std::free(env);
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / "manifest.csv", ec)) {
+        std::printf("ace gate live-rules capture: %s not on this PC -> SKIP\n", dir.string().c_str());
+        return;
+    }
+    std::map<uint64_t, Captured> shaders;
+    std::ifstream m(dir / "manifest.csv");
+    std::string line;
+    std::getline(m, line);  // (the header)
+    while (std::getline(m, line)) {
+        std::vector<std::string> f;
+        for (size_t p = 0; p <= line.size();) {
+            const size_t q = std::min(line.find(',', p), line.size());
+            f.push_back(line.substr(p, q - p));
+            p = q + 1;
+        }
+        if (f.size() < 4) continue;
+        const std::vector<uint8_t> code = read_all(dir / "containers" / (f[0] + "." + f[2]));
+        if (code.empty()) continue;
+        Captured c;
+        c.stage = f[3] == "ps" ? mv::kLiveStagePs : f[3] == "cs" ? mv::kLiveStageCs : mv::kLiveStageVs;
+        std::vector<uint32_t> cbvs;
+        c.bindsB1 =
+            mv::psv_cbvs(code.data(), code.size(), cbvs) && std::find(cbvs.begin(), cbvs.end(), 1u) != cbvs.end();
+        shaders[mv::live_hash(code.data(), code.size())] = c;
+    }
+    // The shaders the run saw write rooms (post lines' room UAVs: hiZ, the depth resolves) or draw into them (its
+    // per-eye and full-screen lines, the flags pass's object flags).
+    constexpr uint64_t kRoomCs[] = {0xb2c420b3fbf33593ull, 0xaf10a15a14178d5aull, 0x83596d6c41a2c1edull};
+    constexpr uint64_t kRoomPs[] = {
+        0xd9f63f9710bd01f4ull, 0x0c302662ca335cebull, 0x8a58c180e8dc2687ull, 0x144144b747943a21ull,
+        0x22a5273b66ab9224ull, 0x23425b0f639f373full, 0x25e607c0c2c8c8c3ull, 0x430f1387e2b49d9cull,
+        0x460dd983707f74a8ull, 0x513b4eba5b19acd9ull, 0x72625e1d63352fd9ull, 0x769fb877f2503fcdull,
+        0xb24b91ead1b50df5ull, 0xba611956f8a03139ull, 0xcb5f9b27b66d16b7ull, 0xcc7e889f92e82b40ull,
+        0xd2074a1413bd7892ull, 0xdfaead1bcb404640ull, 0xe91bc744c33fc74eull, 0xfe2ac43a229e0493ull};
+    auto unruled = [&](const std::vector<mv::LiveRule>& rules, int& missing) {
+        int n = 0;
+        auto ruled = [&](uint64_t h, uint32_t stage) {
+            const auto it = shaders.find(h);
+            if (it == shaders.end()) return ++missing, false;
+            for (const mv::LiveRule& r : rules)
+                if (r.shader == h && (r.stage & stage)) return true;
+            return stage == mv::kLiveStagePs && it->second.bindsB1;  // (renderPassData's wildcard)
+        };
+        for (const uint64_t h : kRoomCs) n += ruled(h, mv::kLiveStageCs) ? 0 : 1;
+        for (const uint64_t h : kRoomPs) n += ruled(h, mv::kLiveStagePs) ? 0 : 1;
+        return n;
+    };
+    const std::vector<mv::LiveRule> rules = ace_rules();
+    int notCaptured = 0;
+    for (const mv::LiveRule& r : rules) notCaptured += r.shader && !shaders.count(r.shader) ? 1 : 0;
+    int missing = 0;
+    const int rooms = unruled(rules, missing);
+    int post = 0;
+    for (const uint64_t h : kWholeCs) post += plan_of(rules, h, mv::kLiveStageCs).known ? 0 : 1;
+    for (const uint64_t h : kLeftHeld) post += shaders.count(h) ? 0 : 1;
+    const bool ok = !shaders.empty() && notCaptured == 0 && missing == 0 && rooms == 0 && post == 0;
+    std::printf(
+        "ace gate live-rules capture: %zu shaders hashed, rules naming no captured shader=%d, room writers without a "
+        "rule=%d (not captured %d), post passes unruled=%d -> %s\n",
+        shaders.size(), notCaptured, rooms, missing, post, ok ? "PASS" : "CHECK");
+    check(ok, "live rules: every captured shader known to write rooms has a rule");
+    std::vector<mv::LiveRule> lessFlags;
+    for (const mv::LiveRule& r : rules)
+        if (r.shader != 0xd9f63f9710bd01f4ull) lessFlags.push_back(r);
+    int m2 = 0;
+    const int ctl = unruled(lessFlags, m2);
+    std::printf(
+        "ace gate live-rules capture control: the flags shader's rule out, room writers without a rule=%d -> %s\n", ctl,
+        ctl == 1 ? "FAIL as it must" : "CHECK");
+    check(ctl == 1, "live rules: the control: a room writer without a rule is caught");
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    retry_checks();
+    plan_checks();
+    mip_checks();
+    capture_checks();
+    return test_result();
+}

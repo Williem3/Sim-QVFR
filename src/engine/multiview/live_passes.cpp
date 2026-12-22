@@ -30,21 +30,72 @@ void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
     x = cx;
     y = cy;
 }
-// After an eye dispatch post_after found writes a room (made again for the focus views, or kept single): with rules
-// given and none for its shader, the launch size from the next frame on (an unknown pass never gives a broken
-// picture).
-void live_unknown_dispatch(ListState& s, bool writesRoom) {
+// Each distinct shader with no rule met in the eyes' frame, named once a session with what its call writes: the hold
+// stops at the first, so the rest of that frame's lists name the others (one run gives the whole list).
+std::mutex liveUnruledLock;
+std::unordered_set<uint64_t> liveUnruledSaid;
+std::atomic<uint64_t> liveUnruledNamed{0};
+bool live_unruled_first(uint64_t key) {
+    std::lock_guard<std::mutex> lock(liveUnruledLock);
+    return liveUnruledSaid.insert(key).second;
+}
+// One texture or buffer of the call, as the line names it: its size, format, and whether it is a room.
+void live_describe(std::string& out, ID3D12Resource* r) {
+    char one[112];
+    if (!r) return;
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    Room room{};
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        std::snprintf(one, sizeof(one), "%sbuffer %p %llu B", out.empty() ? "" : ", ", static_cast<void*>(r),
+                      static_cast<unsigned long long>(d.Width));
+    else
+        std::snprintf(one, sizeof(one), "%s%p %llux%ux%u fmt %d%s", out.empty() ? "" : ", ", static_cast<void*>(r),
+                      static_cast<unsigned long long>(d.Width), d.Height, d.DepthOrArraySize,
+                      static_cast<int>(d.Format), room_of(r, &room) ? " (a room)" : "");
+    out += one;
+}
+void live_unruled_dispatch_say(const ListState& s, uint64_t h, const UINT (&groups)[3], const char* why) {
+    if (!live_unruled_first(h ^ kLiveStageCs)) return;
+    liveUnruledNamed.fetch_add(1, std::memory_order_relaxed);
+    uint32_t n[3] = {};
+    threads_of(s.gamePso, n);
+    std::string writes;
+    for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
+        live_describe(writes, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    if (writes.empty()) writes = "none seen";
+    logf(
+        "d3d12 multiview: live eyes: no rule: cs %016llx (pipeline %p) dispatch %ux%ux%u, threads %ux%ux%u: %s; writes "
+        "%s%s (each shader named once a session)",
+        static_cast<unsigned long long>(h), static_cast<const void*>(s.gamePso), groups[0], groups[1], groups[2], n[0],
+        n[1], n[2], why, writes.c_str(), s.writesKnown ? "" : " (not all seen: tables unbounded or not recorded)");
+}
+// After an eye dispatch in post territory (post_after took it: every dispatch with a geometry): with rules given and
+// none for its shader, the launch size from the next frame on (an unknown pass never gives a broken picture), held
+// still until the rooms, the post path or the rules change. A shader its rules leave whole (groups as given, nothing
+// patched: not an eye pass) that writes a room all the same holds too.
+void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     LiveEyes le;
-    if (!writesRoom || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
+    if (!post || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
     const LivePlan* plan = live_plan_of(s, true);
-    if (plan && plan->known) return;
+    const bool room = s.liveUavN != 0;
+    if (plan && plan->known) {
+        if (!room || plan->hold || !plan->wholeGroups || !plan->params.empty() || !plan->edits.empty()) return;
+        const char* why = "its rules leave it whole (groups as given, nothing patched) and it writes a room texture";
+        live_unruled_dispatch_say(s, plan->shader, groups, why);
+        return live_hold_pass(LiveHold::kPass, plan->shader, why, true);
+    }
     uint64_t h = cs_hash(s.gamePso);
     if (!h) {
         AcquireSRWLockShared(&livePipesLock);
         if (const auto it = livePipes.find(s.gamePso); it != livePipes.end() && it->second.n) h = it->second.sh[0].hash;
         ReleaseSRWLockShared(&livePipesLock);
     }
-    live_hold_pass(LiveHold::kPass, h, "a dispatch that writes a room texture has no rule");
+    const char* why = room             ? "a dispatch with no rule writes a room texture"
+                      : !s.writesKnown ? "a dispatch with no rule may write a room texture (its writes aren't all seen)"
+                                       : "a dispatch with no rule ran in the eyes' frame (it writes no room texture: a "
+                                         "rule must say it is safe)";
+    live_unruled_dispatch_say(s, h, groups, why);
+    live_hold_pass(LiveHold::kPass, h, why, true);
 }
 // A draw into room targets whose pixel shader has no rule while rules are given (a draw without a pixel shader writes
 // depth only, by NDC: the scaled viewport serves it).
@@ -55,14 +106,27 @@ void live_unknown_draw(ListState& s) {
         return;
     const LivePlan* plan = live_plan_of(s, false);
     if (plan && plan->known) return;
-    uint64_t ps = 0;
+    uint64_t ps = 0, vs = 0;
     bool any = false;
     AcquireSRWLockShared(&livePipesLock);
     if (const auto it = livePipes.find(s.gamePso); it != livePipes.end())
-        for (uint32_t i = 0; i < it->second.n; ++i)
+        for (uint32_t i = 0; i < it->second.n; ++i) {
             if (it->second.sh[i].stage == kLiveStagePs) ps = it->second.sh[i].hash, any = true;
+            if (it->second.sh[i].stage == kLiveStageVs) vs = it->second.sh[i].hash;
+        }
     ReleaseSRWLockShared(&livePipesLock);
-    if (any) live_hold_pass(LiveHold::kPass, ps, "a draw into room textures has no rule for its pixel shader");
+    if (!any) return;
+    if (live_unruled_first(ps ^ kLiveStagePs)) {
+        liveUnruledNamed.fetch_add(1, std::memory_order_relaxed);
+        std::string targets;
+        for (uint32_t i = 0; i < s.targetRoomsN; ++i) live_describe(targets, s.targetRooms[i]);
+        logf(
+            "d3d12 multiview: live eyes: no rule: ps %016llx (vs %016llx, pipeline %p): a draw into room textures; "
+            "draws into %s (each shader named once a session)",
+            static_cast<unsigned long long>(ps), static_cast<unsigned long long>(vs),
+            static_cast<const void*>(s.gamePso), targets.empty() ? "rooms not recorded" : targets.c_str());
+    }
+    live_hold_pass(LiveHold::kPass, ps, "a draw into room textures has no rule for its pixel shader", true);
 }
 // A clear of a room's part (rects): the rects scaled into the region as the viewports are. `buf` holds them.
 const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, UINT n, const D3D12_RECT* r,

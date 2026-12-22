@@ -231,6 +231,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         }
     }
     s.writesKnown = !t.unrecorded && !t.unboundedUav && !t.directHeap && !t.rootUav;
+    if (dispatch) {  // (live eyes: what it writes, for the line naming a pass with no rule)
+        s.liveWroteN = nWrites;
+        std::copy(writes, writes + nWrites, s.liveWrote);
+    }
     if (tailMaybe && (tailUav || tailRoomUav)) tailPass = true;
     // (the chain off: a final pass whose only image is a display-referred atlas-size texture outside the room is a
     // display tail's candidate: final_tail decides, not "reads no room texture")

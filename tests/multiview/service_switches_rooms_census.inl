@@ -452,6 +452,7 @@ RWTexture2D<float4> dst : register(u0);
             mv::twin_queue(h0, m0);
             live_consts_gate(r, colour.Get(), rtv, dsv, vb.Get(), g, errors);
             live_dispatch_gate(r, g, errors);
+            live_whole_gate(r, g, errors);
             live_rowadd_gate(r, g, errors);
             live_divisor_gate(r, g, errors);
             live_queue_gate(r, g, errors);

@@ -213,6 +213,25 @@ inline LiveHold live_set_hold(bool wants, bool setInUse, const char* refused) {
     if (!wants || setInUse) return LiveHold::kNone;
     return refused ? LiveHold::kNoSet : LiveHold::kWaitSet;
 }
+
+// What a held pass depends on: the eye atlas's rooms (which ones, as made), the game's AA or post path, the mod's rules.
+// A hold known to hold still (a shader with no rule) is tried again only once one of them changed.
+inline uint64_t live_context(uint64_t atlasRooms, uint64_t postPaths, uint64_t rulesGen) {
+    uint64_t x = atlasRooms * 0x9E3779B97F4A7C15ull ^ (postPaths + 0x632BE59BD9B4E019ull) * 0xBF58476D1CE4E5B9ull ^
+                 (rulesGen + 0x85EBCA77C2B2AE63ull) * 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x | 1;  // (0 kept for "not a still hold")
+}
+// Each frame, with a pass's hold in place: kKeep (a new share asked is held still: no try, no focus textures made for
+// it), kTry (the hold dropped: tried again), kNone (nothing to do). `stillAt`: the context when a hold that holds still
+// was set (0: another hold, tried again at a new share as before).
+enum class LiveRetry : uint8_t { kNone, kKeep, kTry };
+inline LiveRetry live_retry(bool held, uint64_t stillAt, uint64_t contextNow, bool newShare) {
+    if (!held) return LiveRetry::kNone;
+    if (!stillAt) return newShare ? LiveRetry::kTry : LiveRetry::kNone;
+    if (stillAt != contextNow) return LiveRetry::kTry;  // (what it depends on changed: it may serve now)
+    return newShare ? LiveRetry::kKeep : LiveRetry::kNone;
+}
 }  // namespace simqvfr::mv12
 
 namespace simqvfr::mv12 {
