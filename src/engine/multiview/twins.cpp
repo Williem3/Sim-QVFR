@@ -5,6 +5,9 @@
 #include "engine/multiview/resource_guard.h"
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
+#include "engine/twin_boost.h"
+#include "games/game_notice.h"
+#include "lang.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -443,8 +446,12 @@ void make_twin_now(Job& job) {
 // normal priority: a twin made from the disk cache is one driver compile, and a game's stereo draws get no focus pass
 // until their twin lands (F1a run 4: twins only from the first frame, one thread: the focus views filled in over 20 s).
 // twinsEarly off: from the first frame on, one thread (run 1: the rewrites beside the game's load cost 29 s).
+// Once the game draws and its stereo draws wait for twins (twin_boost_frame): at normal priority until the queue is
+// empty, so a busy machine (a build beside the game) can't starve them for a minute while the focus views are missing.
+std::atomic<bool> twinBoostOn{false};
 void worker_loop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    bool boosted = false;
     for (;;) {
         Job job;
         {
@@ -453,6 +460,10 @@ void worker_loop() {
             job = std::move(jobs.front());
             jobs.pop_front();
             ++jobsInFlight;
+        }
+        if (const bool want = twinBoostOn.load(std::memory_order_relaxed); want != boosted) {
+            boosted = want;
+            SetThreadPriority(GetCurrentThread(), want ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
         }
         const int64_t t0 = ticks();
         make_twin(job);
@@ -673,6 +684,55 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     set_kind(pso, kPipeTwin);
     stereoPending.fetch_add(1);
     queue_job(std::move(job));
+}
+
+// Each frame, from the frame thread: the workers' priority (twin_boost.h) and the headset notice while the game's stereo
+// draws wait for twins: "preparing the focus view, N left" every 5 s, "ready" once the queue is empty.
+std::string utf8_of_wide(const std::wstring& w) {
+    std::string s;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n > 0) {
+        s.resize(static_cast<size_t>(n));
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    }
+    return s;
+}
+void twin_boost_frame() {
+    static TwinBoostState state;
+    size_t left;
+    {
+        std::lock_guard<std::mutex> lock(jobMutex);
+        left = jobs.size() + jobsInFlight;
+    }
+    const uint64_t made = count(kTwinsMade), nowMs = GetTickCount64();
+    const TwinBoostStep step =
+        twin_boost_step(state, frames.load(std::memory_order_relaxed) > 0, left, count(kNoTwinPending), made, nowMs);
+    if (step == TwinBoostStep::kNone) return;
+    if (step == TwinBoostStep::kEnd) {
+        twinBoostOn.store(false, std::memory_order_relaxed);
+        logf(
+            "d3d12 multiview: twins: the queue is empty: our thread(s) back below normal priority (at normal for %.1f "
+            "s, "
+            "%llu twin(s) made meanwhile, %llu in all)",
+            (nowMs - state.onAtMs) / 1000.0, static_cast<unsigned long long>(made - state.madeAtOn),
+            static_cast<unsigned long long>(made));
+        games::game_notice(utf8_of_wide(lang::tr(L"The focus view is ready")).c_str(), nullptr, 3000);
+        return;
+    }
+    if (step == TwinBoostStep::kStart) {
+        twinBoostOn.store(true, std::memory_order_relaxed);
+        jobWake.notify_all();
+        const ULONGLONG f0 = firstFrameTick.load();
+        logf(
+            "d3d12 multiview: twins: stereo draws wait for their twins after the first frame (%zu left, %llu made, "
+            "%.1f "
+            "s after it): our thread(s) at normal priority until the queue is empty",
+            left, static_cast<unsigned long long>(made), f0 ? (nowMs - f0) / 1000.0 : 0.0);
+    }
+    const std::wstring line = lang::trn(
+        static_cast<long long>(left), L"{n} shader left to prepare: the focus view appears when it's done",
+        L"{n} shaders left to prepare: the focus view appears when they're done", {{L"n", std::to_wstring(left)}});
+    games::game_notice(utf8_of_wide(lang::tr(L"Preparing the focus view")).c_str(), utf8_of_wide(line).c_str(), 6000);
 }
 
 // A twin job on our threads (started with the first): shaders already in the disk cache first (no rewrite, one driver

@@ -961,6 +961,10 @@ sim_qvfr_test(ace_live_rules_test tests/ace_live_rules_test.cpp)
 target_include_directories(ace_live_rules_test PRIVATE src)
 target_compile_definitions(ace_live_rules_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_live_rules_test PRIVATE /W4 /permissive- /utf-8)
+# The twin workers' priority rule and the headset notice while stereo draws wait (tests/twin_boost_test.cpp).
+sim_qvfr_test(twin_boost_test tests/twin_boost_test.cpp)
+target_include_directories(twin_boost_test PRIVATE src)
+target_compile_options(twin_boost_test PRIVATE /W4 /permissive- /utf-8)
 # ACE's multi-view live focus size: the density from the asked share and the new box (tests/ace_live_focus_size_test.cpp).
 sim_qvfr_test(ace_live_focus_size_test tests/ace_live_focus_size_test.cpp)
 target_include_directories(ace_live_focus_size_test PRIVATE src)

@@ -61,6 +61,7 @@ extern std::atomic<uint64_t> poolBusy, poolBusyAtFirstFrame;
 extern std::atomic<uint64_t> queuedHits, queuedMisses;
 extern std::atomic<uint64_t> stepRatesDoubled;
 
+void twin_boost_frame();  // (each frame: the workers' priority and the notice while stereo draws wait for twins)
 inline size_t queue_length() {
     std::lock_guard<std::mutex> lock(jobMutex);
     return jobs.size();

@@ -279,6 +279,7 @@ void frame(const Geometry& given) {
     if (opts.focusAa) proj_read(g);
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
+    twin_boost_frame();
     if (n == 1) {
         size_t queued;
         {
