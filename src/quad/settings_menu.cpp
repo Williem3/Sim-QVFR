@@ -552,9 +552,9 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         }
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
-        if (l.apiDlss && l.apiMultiView)  // ACE's Four views: the focus views at DLAA (no mode), the two presets
-            add({MenuItem::HeadDlss, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
-        else if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
+        // ACC's DLSS (four views; its API route), ACE's (its Four views say what the mode does now): the focus views'
+        // mode and the two presets, live
+        if (l.apiDlss)
             add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
@@ -1131,6 +1131,66 @@ std::wstring target(const MenuLaunch& l, double outer, double focusWidth, double
     return std::to_wstring(w) + L"x" + std::to_wstring(h) + L" (" + mpx + L" MP)";
 }
 
+// ACE's Four views: a Focus views mode below DLAA asked that can't run now (MenuFocusMode says why).
+bool focus_mode_held(const SettingsMenu& menu) {
+    const FocusModeOff off = menu.focusMode.off;
+    return menu.launch.apiMultiView && menu.launch.apiDlss && menu.values.dlss.focusScale < 100 &&
+           off != FocusModeOff::None && off != FocusModeOff::Unknown;
+}
+
+// ACE's Four views: what the Focus views mode does now; below DLAA when it can't run, why in plain words and what the
+// focus views are drawn at instead. The size asked is the output; the drawn size said where it differs.
+void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes) {
+    const MenuFocusMode& f = menu.focusMode;
+    const auto size = [](int w, int h) { return std::to_wstring(w) + L"x" + std::to_wstring(h); };
+    const bool sized = f.outW > 0 && f.outH > 0;
+    if (menu.values.dlss.focusScale >= 100) {
+        if (sized)
+            notes.push_back(
+                lang::trf(L"DLAA: each focus view drawn at the size asked, {size}", {{L"size", size(f.outW, f.outH)}}));
+        return;
+    }
+    if (f.off == FocusModeOff::None) {
+        if (sized && f.drawnW > 0 && f.drawnH > 0)
+            notes.push_back(lang::trf(L"Each focus view drawn at {drawn}, upscaled by DLSS to the size asked, {size}",
+                                      {{L"drawn", size(f.drawnW, f.drawnH)}, {L"size", size(f.outW, f.outH)}}));
+        return;
+    }
+    const wchar_t* why = nullptr;
+    switch (f.off) {
+        case FocusModeOff::ModNotAsked:
+            why = I18N(L"The game's mod hasn't taken this mode yet (a moment after a change, or a mod without it)");
+            break;
+        case FocusModeOff::Refused:
+            why = I18N(L"NVIDIA DLSS refused this mode: it stays refused until you pick another mode");
+            break;
+        case FocusModeOff::KeyOff:
+            why = I18N(L"Lower modes are off: [experiment] ace_multiview_focus_upscale=0");
+            break;
+        case FocusModeOff::TexturesOff:
+            why = I18N(L"Lower modes need focus textures, which are off: [experiment] ace_multiview_focus_textures=0");
+            break;
+        case FocusModeOff::TexturesRefused:
+            why = I18N(L"Lower modes need focus textures, which were refused or not made (the log says why)");
+            break;
+        case FocusModeOff::Msaa:
+            why = I18N(L"ACE's anti-aliasing is MSAA: lower modes need its DLSS");
+            break;
+        case FocusModeOff::NoFocusAa:
+            why = I18N(
+                L"DLSS isn't running on the focus views (ACE's anti-aliasing is FSR, or off): lower modes need it");
+            break;
+        case FocusModeOff::Settling:
+            why = I18N(L"Starting the lower mode: DLSS must run on both focus views first");
+            break;
+        default:
+            return;  // (None, Unknown: above)
+    }
+    notes.push_back(lang::tr(why));
+    notes.push_back(sized ? lang::trf(L"Drawn at DLAA for now: {size} each", {{L"size", size(f.outW, f.outH)}})
+                          : std::wstring(lang::tr(L"Drawn at DLAA for now")));
+}
+
 }  // namespace
 
 MenuResolution menu_resolution(const SettingsMenu& menu) {
@@ -1294,8 +1354,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss && menu.launch.apiMultiView) {
-        notes.push_back(lang::tr(L"Four views: the focus views run at DLAA (no Focus views mode)"));
-        notes.push_back(lang::tr(L"A preset applies when DLSS is next made: a focus size change or the next launch"));
+        focus_mode_notes(menu, notes);  // what the Focus views mode does now, and why not when it can't
+        notes.push_back(
+            lang::tr(L"A preset applies when DLSS is next made: a mode or focus size change, or the next launch"));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
@@ -1501,10 +1562,14 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = dlss_choice_name(kFsrVersions, v.dlss.fsrVersion);
         else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
             line.value = w.t(I18N(L"Native AA"));
-        else if (items[i] == MenuItem::DlssFocusMode)
+        else if (items[i] == MenuItem::DlssFocusMode) {
             line.value = std::wstring(w.t(dlss_choice_name(kDlssFocusModes, v.dlss.focusScale))) +
                          (v.dlss.focusScale < 100 ? L" (" + std::to_wstring(v.dlss.focusScale) + L"%)" : L"");
-        else if (items[i] == MenuItem::DlssFocusPreset)
+            if (focus_mode_held(menu)) {  // ACE's Four views: a lower mode that can't run now (the note says why)
+                line.capped = true;
+                line.value += L"  " + std::wstring(w.t(I18N(L"(DLAA now)")));
+            }
+        } else if (items[i] == MenuItem::DlssFocusPreset)
             line.value = v.dlss.focusPreset ? w.t(dlss_choice_name(kDlssFocusPresets, v.dlss.focusPreset))
                          : menu.launch.apiDlss ? w.t(I18N(L"The game's own"))
                          : v.dlss.focusScale == 50 ? w.t(I18N(L"Default (M)"))

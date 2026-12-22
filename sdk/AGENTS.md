@@ -841,7 +841,30 @@ pass and switches them in. What each side does:
   every 600 frames) and the game's exposure texture (`in.exposure`, appended 2026-12-17): the core copies it into a 1x1
   of its own in the deferred list from the state the queue's book holds and hands it to your upscaler as
   `in->exposure` (appended 2026-12-17); null with `exposureWanted` 1 when that state isn't exact (`focus aa: deferred:
-  the game's exposure not copied: ...`): decline rather than guess one. Once your upscaler has done a focus view, FSR
+  the game's exposure not copied: ...`): decline rather than guess one. **Focus quality** (appended to ABI 1 2026-12-22):
+  `SqvfrD3D12MultiViewFrame.renderScale` is the share of the focus size the game draws each way before your focus AA
+  upscales it to the size asked (1 DLAA, 0.67 Quality, 0.58 Balanced, 0.5 Performance; clamped to 0.5..1; 0, and a mod
+  built before it: 1, drawn at the size asked as before). Below 1 the focus views always go to focus textures (even
+  where the drawn size fits slice 1), drawn at the share of the size asked (even, at least 16, rounded to nearest by the
+  core: not NGX's own query); `SqvfrFocusUpscale.outWidth`/`outHeight` (appended the same day; a core before them:
+  `width` x `height`) is the size your upscaler writes `output` at, larger than the inputs' `width` x `height` below
+  DLAA. Upscaled views are counted in `SQVFR_MV12_FOCUS_UPSCALED` (58). `[experiment] ace_multiview_focus_upscale=0`
+  (live) keeps DLAA whatever you ask. Lines: `focus upscale: on: drawn WxH -> WxH a view (P% asked, ...)`, `focus
+  upscale: off: <why> (asked P%; drawn at the full WxH a view)` (the key off, focus textures off, the game's MSAA, the
+  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Below DLAA the core runs your
+  upscaler only in its deferred list (the chain off, "ours in, ours out"): `output` is a texture of the core's at
+  `outWidth` x `outHeight`, put into its output texture (`focus upscale: our output texture WxH fmt F made ...`) that
+  the final pass drawn again there reads (`focus upscale: deferred: the final pass drawn again at WxH ...`). Only that
+  redraw is shown below DLAA, and only with both eyes upscaled; otherwise the last image is held. The game's own list
+  then doesn't draw the final pass again (`focus upscale: the game list's final pass not drawn again below DLAA`;
+  counted in the per-second line); its capture for the redraw is still taken. The core goes below
+  DLAA only once both eyes' focus AA has run for a second (a session starts at DLAA), and back to DLAA once an eye has
+  not run for over a second and 30 frames (no trigger, e.g. the game's own FSR, or your upscaler declining an eye):
+  `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`, and once a second `focus upscale: last
+  second N focus view(s) upscaled, N image(s) published ...; held: ...`. Your upscaler keys its feature on all four
+  sizes (`width`, `height`, `outWidth`, `outHeight`): DLAA at one output and a lower mode at a larger one can draw the
+  same input size. Send the player's mode once their slider rests (the ACE mod waits 500 ms, the core's focus-texture
+  settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size); say which mode in `SqvfrFocusDlssState.focusRefusedScale` (appended 2026-12-22; 0 none) from your focus-image table's `dlss_state`, and keep it refused until the player asks another mode (no timed retry): the headset menu's Focus views row says so. The menu reads the rest from the core: `(DLAA now)` on the row and a note naming why (your mod hasn't sent the mode, the key off, focus textures off or refused, the game's MSAA, no focus AA, starting). Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
@@ -1288,7 +1311,7 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 | `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
 | `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
 | `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
-| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu. |
+| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu (`focusRefusedScale`, appended 2026-12-22: a focus mode your upscaler couldn't make). |
 | `set_stock` | optional | The showcase's Stock: no focus views. |
 | `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
 

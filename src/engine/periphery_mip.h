@@ -17,5 +17,7 @@ void set_ghost_bisect(bool on);
 void set_flags_fixes(bool wholeClear, bool twoViewports);
 // [experiment] ace_multiview_focus_group (live): d3d12_multiview.h's.
 void set_focus_group(bool on);
+// [experiment] ace_multiview_focus_upscale, _focus_jitter, _focus_mip (live): d3d12_multiview.h's.
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
 
 }  // namespace simqvfr::mv12

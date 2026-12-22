@@ -195,7 +195,71 @@ struct Geometry {
     // Live eyes (d3d12_multiview_live_eyes.h): the eyes drawn into the region liveW x liveH of each eye's launch size
     // (eyeW x eyeH stays the targets'); 0, 0: the launch size. The focus constants keep eyeW x eyeH.
     uint32_t liveW = 0, liveH = 0;
+    // Focus quality: the share of the focus size drawn each way, as the mod asked it (render_scale; 1 DLAA), and the
+    // size focus AA's output takes (the focus view as asked: focusW/H is what is drawn). outW/H 0: as focusW/H.
+    float renderScale = 1.0f;
+    uint32_t outW = 0, outH = 0;
 };
+
+// A mod's render scale (SqvfrD3D12MultiViewFrame::renderScale): 0 or not a number 1 (DLAA), else within 0.5..1.
+inline float render_scale(float asked) {
+    if (!std::isfinite(asked) || asked <= 0.0f) return 1.0f;
+    return std::clamp(asked, 0.5f, 1.0f);
+}
+// The size drawn for an output of outW x outH at `share` each way: even, at least 16, our own rounding (to nearest);
+// the output's own at a share of 1.
+inline void focus_drawn_size(uint32_t outW, uint32_t outH, float share, uint32_t& w, uint32_t& h) {
+    if (!(share < 1.0f)) {
+        w = outW, h = outH;
+        return;
+    }
+    auto drawn = [&](uint32_t out) {
+        const uint32_t v = static_cast<uint32_t>(static_cast<double>(out) * share + 0.5) & ~1u;
+        return std::min(out, std::max<uint32_t>(16, v));
+    };
+    w = drawn(outW), h = drawn(outH);
+}
+// Focus quality: the focus views drawn smaller than focus AA's output (outW/outH set and larger).
+inline bool focus_upscaled(const Geometry& g) {
+    return g.outW && g.outH && (g.outW != g.focusW || g.outH != g.focusH);
+}
+// The geometry as focus AA's output lays the focus views out (focusW/H the output's size): the final pass's target,
+// viewport and scissor, the focus image. As it is at DLAA.
+inline Geometry out_geometry(Geometry g) {
+    if (focus_upscaled(g)) g.focusW = g.outW, g.focusH = g.outH;
+    return g;
+}
+// Focus quality's gate: a share below 1 only while both eyes' focus AA runs. It steps down once both eyes ran within
+// the last kUpFreshMs (or kUpFreshFrames) without a break for kUpSettleMs since it last stepped up; it steps up (DLAA)
+// once an eye hasn't run for more than kUpFreshMs and kUpFreshFrames (the focus image held until then, never longer).
+constexpr uint64_t kUpFreshMs = 1000, kUpFreshFrames = 30, kUpSettleMs = 1000;
+struct UpscaleGate {
+    bool on = false;
+    uint64_t freshSinceMs = 0;  // both eyes fresh without a break since (0: not now)
+    uint64_t offAtMs = 0;       // when it last stepped up (0: never on)
+};
+// ranMs/ranFrame: each eye's last run (0: never). `why`: what keeps it at DLAA (null when on). True: below DLAA allowed.
+inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, const uint64_t (&ranMs)[2],
+                         const uint64_t (&ranFrame)[2], const char*& why) {
+    bool fresh = true;
+    for (int e = 0; e < 2; ++e)
+        fresh = fresh && ranMs[e] && ranFrame[e] &&
+                (nowMs <= ranMs[e] + kUpFreshMs || nowFrame <= ranFrame[e] + kUpFreshFrames);
+    why = nullptr;
+    if (!fresh) {
+        if (s.on) s.offAtMs = nowMs;
+        s.on = false;
+        s.freshSinceMs = 0;
+        why =
+            "focus AA hasn't run on both eyes for over a second (no trigger: the game's own upscaler isn't one the "
+            "mod hands over, e.g. its FSR; or an eye declined)";
+        return false;
+    }
+    if (!s.freshSinceMs) s.freshSinceMs = nowMs;
+    if (!s.on && nowMs >= s.freshSinceMs + kUpSettleMs && nowMs >= s.offAtMs + kUpSettleMs) s.on = true;
+    if (!s.on) why = "settling: both eyes' focus AA must run for a second first (a session starts at DLAA)";
+    return s.on;
+}
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
 inline void axis_ndc(const float (&t)[4], float (&out)[2]) {

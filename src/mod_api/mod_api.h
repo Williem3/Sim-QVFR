@@ -583,6 +583,11 @@ typedef struct SqvfrD3D12MultiViewFrame {
      * the focus pass, in focus pixels (x right, y down): the mod's own jitter for its focus views' upscaler in place of
      * the eye's (0, and a mod built before it: none). */
     float focusShift[2][2];
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale, the share of their size each way the game draws
+     * before the core's focus AA upscales them to the size asked (1 DLAA, 0.67 Quality, 0.58 Balanced, 0.5
+     * Performance; clamped to 0.5..1). 0, and a mod built before it: 1, drawn at the size asked as before. The core
+     * goes below 1 only while it upscales both eyes' focus views itself (the log says why not). */
+    float renderScale;
 } SqvfrD3D12MultiViewFrame;
 
 /* Stage SQVFR_MV12_STAGE_DLSS (appended to ABI 1, 2026-12-15): where a texture the game hands its upscaler has its
@@ -672,6 +677,9 @@ typedef struct SqvfrFocusUpscale {
      * where the copy was recorded (exposureWanted 1 then: decline rather than guess one). */
     void* exposure;
     int32_t exposureWanted;
+    /* Appended to ABI 1 (2026-12-22): the size `output` takes, width then height: the focus view as asked, larger
+     * than width x height below DLAA (SqvfrD3D12MultiViewFrame::renderScale). A core before it: width x height. */
+    uint32_t outWidth, outHeight;
 } SqvfrFocusUpscale;
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
@@ -890,7 +898,10 @@ enum {
      * used instead). 0 from a core before them. */
     SQVFR_MV12_FOCUS_TEXTURES_MADE = 55,
     SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD = 56,
-    SQVFR_MV12_FOCUS_TEXTURES_FAILED = 57
+    SQVFR_MV12_FOCUS_TEXTURES_FAILED = 57,
+    /* Appended to ABI 1 (2026-12-22): focus views upscaled by the core's focus AA from a smaller drawn size
+     * (SqvfrD3D12MultiViewFrame::renderScale below 1). 0 from a core before it. */
+    SQVFR_MV12_FOCUS_UPSCALED = 58
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
@@ -945,6 +956,10 @@ typedef struct SqvfrFocusDlssState {
     uint32_t width, height, outWidth, outHeight;  /* the eyes' feature as made */
     int32_t eyePreset, focusPreset;
     int32_t focusRunning;
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale (SqvfrD3D12MultiViewFrame::renderScale) whose
+     * upscaler the mod couldn't make (e.g. NVIDIA's NGX refused it): the mod draws at 1 (DLAA) until the player asks
+     * another mode, never retrying it on a timer; the headset menu says so. 0, and a mod built before it: none. */
+    float focusRefusedScale;
 } SqvfrFocusDlssState;
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye

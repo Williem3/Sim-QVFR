@@ -4433,6 +4433,9 @@ struct MaskCase {
     // (stereo) the material drawn by an ExecuteIndirect whose commands set its root CBV, two a call (ACE's scene);
     // `ungrouped`: focus groups off for the run (per draw)
     bool indirect = false, ungrouped = false;
+    // (stereo, direct) the material drawn twice, the second through another copy of its constants: a mask index
+    // copied while a group is open (drawn first, kGrpOurs); `sameBuffer` the control (the first buffer again)
+    bool twoBuffers = false, sameBuffer = false;
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
@@ -4462,6 +4465,7 @@ struct MaskRun {
     bool stopReady = false;
     std::vector<float> focusPx;              // the focus views as measured
     uint64_t grouped = 0, keptIndirect = 0;  // focus draws drawn by groups, ExecuteIndirects kept per draw
+    uint64_t oursFlushes = 0;                // groups drawn for our own work (a mask index copy)
 };
 MaskRun screen_mask_run(Run& r, const std::function<int(const char*)>& errors, const MaskCase& mc) {
     MaskRun out;
@@ -4669,7 +4673,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pd2, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                       nullptr, IID_PPV_ARGS(&plainDepth));
     const D3D12_RESOURCE_DESC bd{
-        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 2048, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         D3D12_RESOURCE_FLAG_NONE};
     r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&cb));
@@ -4710,6 +4714,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         std::memcpy(hz, f, 256);
         const uint32_t hidx[4] = {7, kHizIndex, 9, 11};
         std::memcpy(hz + 20, hidx, sizeof(hidx));
+        std::memcpy(c + 256, f, 256);  // (twoBuffers: the material's constants again, at 1024)
     }
     ComPtr<ID3D12DescriptorHeap> big, rtvs;
     D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
@@ -4896,6 +4901,10 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 512);  // (as a game must)
             } else {
                 l->DrawInstanced(12, 2, 0, 0);
+                if (mc.twoBuffers) {
+                    l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + (mc.sameBuffer ? 512 : 1024));
+                    l->DrawInstanced(12, 2, 0, 0);
+                }
             }
         } else {
             eyes([&](int) { l->DrawInstanced(12, 1, 0, 0); });
@@ -5014,6 +5023,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const mv::FocusGroupCounts grp1 = mv::focus_group_counts();
         out.grouped = grp1.draws - grp0.draws;
         out.keptIndirect = (grp1.kept[6] - grp0.kept[6]) + (grp1.kept[7] - grp0.kept[7]);
+        out.oursFlushes = grp1.flushes[12] - grp0.flushes[12];
     }
     if (mc.halfRes) {  // the hi-Z reader's focus views: its eye texture at their eye pixel (untouched)
         // (focus textures: its focus views in its own focus texture, `sw` wide; none: counted as all wrong)
@@ -5517,6 +5527,37 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
         check(eiOk && maskCtl != 0,
               "focus groups: a screen-mask twin's stereo ExecuteIndirect setting its root CBV, grouped exactly as per "
               "draw");
+        // A mask index copied while a group is open (the material again through another buffer): the group drawn
+        // first, then as per draw. Control: the same buffer again, nothing to copy, no group drawn for it.
+        MaskCase twoCase = ftc;
+        twoCase.stereo = true;
+        twoCase.twoBuffers = true;
+        const MaskRun twoGrp = screen_mask_run(r, errors, twoCase);
+        twoCase.ungrouped = true;
+        const MaskRun twoPer = screen_mask_run(r, errors, twoCase);
+        twoCase.ungrouped = false;
+        twoCase.sameBuffer = true;
+        const MaskRun twoSame = screen_mask_run(r, errors, twoCase);
+        int twoDiff = twoGrp.focusPx.size() == twoPer.focusPx.size() && !twoGrp.focusPx.empty() ? 0 : -1;
+        for (size_t i = 0; twoDiff >= 0 && i < twoGrp.focusPx.size(); ++i)
+            twoDiff += twoGrp.focusPx[i] != twoPer.focusPx[i];
+        const bool twoOk = twoDiff == 0 && twoGrp.focusWrong == twoPer.focusWrong &&
+                           twoGrp.eyesWrong == twoPer.eyesWrong && twoGrp.errors == 0 && twoPer.errors == 0 &&
+                           !twoGrp.removed && twoGrp.grouped > 0 && twoGrp.oursFlushes > 0 &&
+                           twoGrp.counts.resolvedBits != 0;
+        std::printf(
+            "d3d12 multiview gate focus-group mask copy flush: focus differs %d (grouped/per draw focus_wrong %d/%d, "
+            "eyes_wrong %d/%d), grouped draws=%llu drawn for a mask copy=%llu errors=%d/%d -> %s\n",
+            twoDiff, twoGrp.focusWrong, twoPer.focusWrong, twoGrp.eyesWrong, twoPer.eyesWrong,
+            static_cast<unsigned long long>(twoGrp.grouped), static_cast<unsigned long long>(twoGrp.oursFlushes),
+            twoGrp.errors, twoPer.errors, twoOk ? "PASS" : "CHECK (see the numbers)");
+        std::printf(
+            "d3d12 multiview gate focus-group mask copy flush control: the same buffer again, drawn for a mask "
+            "copy=%llu -> %s\n",
+            static_cast<unsigned long long>(twoSame.oursFlushes),
+            twoSame.oursFlushes == 0 ? "FAIL as it must" : "CHECK (drawn without a copy)");
+        check(twoOk && twoSame.oursFlushes == 0,
+              "focus groups: a mask index copied while a group is open draws the group first, as per draw");
     }
     const double analytic = kMaskEdgePx / kEye, halfFocusPx = 0.5 / 4.0 / kEye;  // (density 4)
     auto good = [&](const MaskRun& m) {
@@ -7339,6 +7380,55 @@ bool service_checks() {
             std::printf("d3d12 multiview gate focus-textures fits: made=%d slice1_wrong=%d errors=%d -> %s\n",
                         fitNone ? 0 : 1, fitWrong, fitErr, fitOk ? "PASS" : "CHECK (see the numbers)");
             check(fitOk, "focus textures: a size slice 1 holds makes nothing and draws as before");
+            // Focus quality (the mod's render scale): drawn at the share of the size asked, focus textures even where
+            // the drawn size fits slice 1; the output size published with the frame. Density 3 (96 a view) at 50%:
+            // drawn 48, out 96; density 1 (32, fits slice 1) at 50%: drawn 16 in focus textures, out 32; at 100%: as
+            // before (out = drawn). Control: ace_multiview_focus_upscale=0, the full size drawn.
+            {
+                auto sizes = [&](double density, float rs) {
+                    mv::Geometry x = g;
+                    x.renderScale = rs;
+                    mv::frame_from(x, density, 0);
+                    mv::Geometry now;
+                    mv::geometry_latest(now);
+                    uint32_t tw = 0, th = 0;
+                    mv::focus_textures_size(tw, th);
+                    char t[160];
+                    std::snprintf(t, sizeof(t), "drawn=%ux%u out=%ux%u textures=%ux%u companion=%d", now.focusW,
+                                  now.focusH, now.outW, now.outH, tw, th, now.companion ? 1 : 0);
+                    return std::make_pair(now, std::string(t));
+                };
+                mv::focus_upscale_gate_open_for_tests(true);  // (no focus AA here: the sizes alone)
+                const auto [half3, half3s] = sizes(3.0, 0.5f);
+                const std::string onLine = log_last_here("focus upscale: on");
+                const auto [half1, half1s] = sizes(1.0, 0.5f);
+                const auto [full3, full3s] = sizes(3.0, 1.0f);
+                mv::set_focus_quality_keys(false, true, true);
+                const auto [off3, off3s] = sizes(3.0, 0.5f);
+                const std::string offLine = log_last_here("focus upscale: off");
+                mv::set_focus_quality_keys(true, true, true);
+                sizes(1.0, 1.0f);  // (back to slice 1 for the gates below)
+                mv::focus_upscale_gate_open_for_tests(false);
+                const int qErr = errors("focus quality sizes");
+                const bool qOk = half3.focusW == 48 && half3.focusH == 48 && half3.outW == 96 && half3.outH == 96 &&
+                                 half3.companion && half1.focusW == 16 && half1.outW == 32 && half1.companion &&
+                                 full3.focusW == 96 && full3.outW == 96 && full3.renderScale == 1.0f &&
+                                 !onLine.empty() && !qErr;
+                std::printf(
+                    "d3d12 multiview gate focus quality sizes: 50%% at 96: %s; 50%% at 32: %s; 100%% at 96: %s; "
+                    "errors=%d -> %s\n",
+                    half3s.c_str(), half1s.c_str(), full3s.c_str(), qErr, qOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n     log: %s\n", onLine.c_str(), offLine.c_str());
+                const bool ctl = off3.focusW == 96 && off3.outW == 96 &&
+                                 offLine.find("ace_multiview_focus_upscale=0") != std::string::npos;
+                std::printf(
+                    "d3d12 multiview gate focus quality sizes control: ace_multiview_focus_upscale=0 at 50%%: "
+                    "%s -> %s\n",
+                    off3s.c_str(), ctl ? "FAIL as it must" : "CHECK (drawn smaller with the key off)");
+                check(qOk && ctl,
+                      "focus quality: drawn at the render scale's share in focus textures, the output size published; "
+                      "100% and the key off draw the size asked");
+            }
 
             // On, the size doesn't fit (density 3: 96 a view, the eye 64): textures of 192x96 per room, every stereo
             // draw split; each kind of draw compared with the focus views computed directly at 96x96.
@@ -8107,6 +8197,251 @@ VOut main(float2 p : POSITION, float2 o : OFFSET, uint id : SV_InstanceID) {
                       "focus groups: after a group drawn mid-pass, the draws relying on the root signature, constants, "
                       "root CBV and SRV, table, buffers, blend factor, topology and pipeline as the game set them draw "
                       "as per draw");
+                // The last ExecuteIndirect of a group: what its signature sets (root constants, a root CBV, vertex
+                // buffer slot 0, the index buffer) never set before it, then set by the game after it, then the group
+                // drawn without new targets (a scissor set) or by a draw kept per draw (one eye). D3D12 resets them
+                // after each call: the replay's call too, so the put-back must set the game's values again.
+                {
+                    D3D12_INDIRECT_ARGUMENT_DESC sp[5] = {};
+                    sp[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+                    sp[0].Constant = {0, 0, 4};
+                    sp[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+                    sp[1].ConstantBufferView.RootParameterIndex = 1;
+                    sp[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+                    sp[2].VertexBuffer.Slot = 0;
+                    sp[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
+                    sp[4].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+                    constexpr UINT kSp = 76;  // (16 constants, 8 CBV, 16 vertex buffer, 16 index buffer, 20 draw)
+                    const D3D12_COMMAND_SIGNATURE_DESC spd{kSp, 5, sp, 0};
+                    ComPtr<ID3D12CommandSignature> sigP;
+                    if (root3) r.device->CreateCommandSignature(&spd, root3.Get(), IID_PPV_ARGS(&sigP));
+                    ComPtr<ID3D12Resource> pArgs;
+                    {
+                        D3D12_RESOURCE_DESC ad = ibuf->GetDesc();
+                        ad.Width = 256;
+                        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ad,
+                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                          IID_PPV_ARGS(&pArgs));
+                        uint8_t* m8 = nullptr;
+                        pArgs->Map(0, nullptr, reinterpret_cast<void**>(&m8));
+                        std::memset(m8, 0, 256);
+                        const float k[4] = {0.02f, 0.03f, 0.6f, 0.2f};
+                        const D3D12_GPU_VIRTUAL_ADDRESS cbB = putVa + 256;
+                        const D3D12_DRAW_INDEXED_ARGUMENTS dia{4, 2, 0, 0, 0};
+                        std::memcpy(m8, k, 16);
+                        std::memcpy(m8 + 16, &cbB, 8);
+                        std::memcpy(m8 + 24, &vbv, 16);
+                        std::memcpy(m8 + 40, &ibv, 16);
+                        std::memcpy(m8 + 56, &dia, 20);
+                        pArgs->Unmap(0, nullptr);
+                    }
+                    auto eiLast = [&](bool oneEye) {
+                        return [&, oneEye](ID3D12GraphicsCommandList* l) {
+                            ID3D12CommandAllocator* al = l == glB.Get() ? gbA.Get() : ga.Get();
+                            al->Reset();
+                            l->Reset(al, psoPut.Get());
+                            const float clear[4] = {-1, -1, -1, -1};
+                            l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                            l->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                            l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                            ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
+                            l->SetDescriptorHeaps(1, heaps);
+                            l->SetGraphicsRootSignature(root3.Get());
+                            l->RSSetScissorRects(2, gs);
+                            l->RSSetViewports(2, gv);
+                            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                            l->SetGraphicsRootShaderResourceView(2, putVa + 512);
+                            l->SetGraphicsRootDescriptorTable(3, srv0);
+                            l->ExecuteIndirect(sigP.Get(), 1, pArgs.Get(), 0, nullptr, 0);  // (opens the group)
+                            consts(l, 0.1f, -0.05f, 0.3f, 0.4f);
+                            l->SetGraphicsRootConstantBufferView(1, putVa);
+                            l->IASetVertexBuffers(0, 1, &vbv2);
+                            l->IASetIndexBuffer(&ibv2);
+                            if (oneEye) {  // (a draw that isn't stereo: kept, the group drawn before it)
+                                l->RSSetViewports(1, gv);
+                                l->DrawIndexedInstanced(3, 1, 0, 0, 0);
+                                l->RSSetViewports(2, gv);
+                            } else {
+                                l->RSSetScissorRects(2, gs);
+                            }
+                            l->DrawIndexedInstanced(4, 2, 0, 0, 0);  // (relies on all four as the game set them)
+                            end(l, true);
+                        };
+                    };
+                    int lastFailed = 0;
+                    Shot lastPer;
+                    uint64_t lastViews = 0;  // (root views put back: ours each group, and the game's CBV after it)
+                    for (const bool oneEye : {false, true}) {
+                        const char* name = oneEye ? "a one-eye draw" : "a scissor set";
+                        const Shot a = run(false, eiLast(oneEye));
+                        const mv::FocusGroupCounts q0 = mv::focus_group_counts();
+                        const Shot b = run(true, eiLast(oneEye));
+                        const mv::FocusGroupCounts q1 = mv::focus_group_counts();
+                        if (!oneEye) lastPer = a;
+                        const int qErr = errors(name);
+                        const int qf = diff(a.focus, b.focus), qd = diff(a.depthTex, b.depthTex),
+                                  qe = diff(a.eyes, b.eyes);
+                        const uint64_t views = q1.viewsBack - q0.viewsBack;
+                        if (!oneEye) lastViews = views;
+                        const bool ok = sigP && pArgs && qf == 0 && qd == 0 && qe == 0 && !qErr &&
+                                        q1.groups - q0.groups == 2 && q1.draws - q0.draws == 2 && views >= 1;
+                        lastFailed += ok ? 0 : 1;
+                        std::printf(
+                            "d3d12 multiview gate focus-group last ei %s: groups=%llu draws=%llu views_back=%llu "
+                            "focus_diff=%d depth_diff=%d eyes_diff=%d errors=%d -> %s\n",
+                            name, static_cast<unsigned long long>(q1.groups - q0.groups),
+                            static_cast<unsigned long long>(q1.draws - q0.draws),
+                            static_cast<unsigned long long>(views), qf, qd, qe, qErr,
+                            ok ? "PASS" : "CHECK (see the numbers)");
+                    }
+                    // Controls: the constants and buffers not marked (drawn: the game's next draw reads the reset);
+                    // the root views not marked (recorded only, never drawn: it would read a null root CBV).
+                    mv::focus_group_test(1u << 25);
+                    const Shot noMark = run(true, eiLast(false));
+                    mv::focus_group_test(1u << 24);
+                    const mv::FocusGroupCounts v0 = mv::focus_group_counts();
+                    mv::set_focus_group(true);
+                    eiLast(false)(gl.Get());
+                    const mv::FocusGroupCounts v1 = mv::focus_group_counts();
+                    mv::focus_group_test(0);
+                    errors("focus groups: the last ei controls");
+                    const int nmd = diff(lastPer.eyes, noMark.eyes) + diff(lastPer.focus, noMark.focus);
+                    const uint64_t nmv = v1.viewsBack - v0.viewsBack;
+                    std::printf(
+                        "d3d12 multiview gate focus-group last ei control: constants and buffers not marked, diff=%d "
+                        "-> %s\n",
+                        nmd, nmd > 0 ? "FAIL as it must" : "CHECK (it matched)");
+                    std::printf(
+                        "d3d12 multiview gate focus-group last ei control: root views not marked, views_back=%llu "
+                        "(%llu marked) -> %s\n",
+                        static_cast<unsigned long long>(nmv), static_cast<unsigned long long>(lastViews),
+                        nmv + 1 == lastViews ? "FAIL as it must" : "CHECK (the game's CBV put back anyway)");
+                    check(
+                        lastFailed == 0 && nmd > 0 && nmv + 1 == lastViews,
+                        "focus groups: after a group's last ExecuteIndirect, the constants, root CBV, vertex and index "
+                        "buffers its signature sets and the game set again draw as per draw");
+                }
+                // Draws kept per draw: a pipeline writing a UAV, stream output bound, a widened flags pass keeping two
+                // viewports. Each the same bytes as per draw, every stereo draw kept for its reason; control: the
+                // plain list, none kept.
+                {
+                    constexpr char kUavPs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+RWByteAddressBuffer hits : register(u0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    uint was;
+    hits.InterlockedAdd(0, 1, was);
+    return float4(shift.z, shift.w, 0.25, 1.0);
+})";
+                    D3D12_ROOT_PARAMETER rp4[2] = {};
+                    rp4[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                    rp4[0].Constants = {0, 0, 4};
+                    rp4[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    rp4[1].Descriptor = {0, 0};
+                    const std::vector<uint8_t> root4Blob =
+                        serialize({2, rp4, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+                    ComPtr<ID3D12RootSignature> root4;
+                    r.device->CreateRootSignature(0, root4Blob.data(), root4Blob.size(), IID_PPV_ARGS(&root4));
+                    const auto uavPs = dxil::compile_hlsl(kUavPs, psArgs, &err);
+                    const uint64_t twinsU0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused),
+                                   madeU0 = mv::count(mv::kTwinsMade);
+                    uint64_t hitsU0 = 0, missesU0 = 0;
+                    mv::twin_queue(hitsU0, missesU0);
+                    const ComPtr<ID3D12PipelineState> psoUav =
+                        root4 ? gpso(root4.Get(), uavPs, 0, DXGI_FORMAT_D32_FLOAT) : nullptr;
+                    const auto twinsUBy = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+                    while (psoUav && mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) < twinsU0 + 1 &&
+                           std::chrono::steady_clock::now() < twinsUBy)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    {  // (taken out of the absolute counts checked later, as the gates' twins above)
+                        uint64_t hitsU1 = 0, missesU1 = 0;
+                        mv::twin_queue(hitsU1, missesU1);
+                        grpTwins += mv::count(mv::kTwinsMade) - madeU0;
+                        grpHits += hitsU1 - hitsU0;
+                        grpMisses += missesU1 - missesU0;
+                    }
+                    ComPtr<ID3D12Resource> uavBuf, soBuf;
+                    {
+                        D3D12_RESOURCE_DESC ud = ibuf->GetDesc();
+                        ud.Width = 256;
+                        ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ud,
+                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                          IID_PPV_ARGS(&uavBuf));
+                        ud.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ud,
+                                                          D3D12_RESOURCE_STATE_STREAM_OUT, nullptr,
+                                                          IID_PPV_ARGS(&soBuf));
+                    }
+                    constexpr int kKeptN = 3;
+                    // 0 plain (the control), 1 a UAV writer, 2 stream output bound; two viewports: the plain list in a
+                    // widened flags pass
+                    auto keptList = [&](int how) {
+                        return [&, how](ID3D12GraphicsCommandList* l) {
+                            begin(l, psoColour.Get());
+                            if (how == 1) {
+                                l->SetGraphicsRootSignature(root4.Get());
+                                l->SetPipelineState(psoUav.Get());
+                                l->SetGraphicsRootUnorderedAccessView(1, uavBuf->GetGPUVirtualAddress());
+                            }
+                            if (how == 2) {
+                                const D3D12_STREAM_OUTPUT_BUFFER_VIEW so{soBuf->GetGPUVirtualAddress(), 192,
+                                                                         soBuf->GetGPUVirtualAddress() + 192};
+                                l->SOSetTargets(0, 1, &so);
+                            }
+                            for (int k = 0; k < kKeptN; ++k) {
+                                consts(l, 0.04f * k, 0.03f * k, 0.2f + 0.1f * k, 0.5f);
+                                l->DrawInstanced(4, 2, 0, 0);
+                            }
+                            if (how == 2) l->SOSetTargets(0, 1, nullptr);
+                            end(l, true);
+                        };
+                    };
+                    constexpr int kKeepIndex[4] = {0, 3, 4, 2};  // (GroupKeep: UAV, stream output, two viewports)
+                    const char* keptNames[4] = {"plain", "a UAV writer", "stream output", "two viewports"};
+                    int keptFailed = 0;
+                    uint64_t keptCtl = 0;
+                    for (int how = 0; how < 4; ++how) {
+                        const int list = how == 3 ? 0 : how;
+                        if (how == 3) {
+                            mv::set_flags_test_all(true);
+                            mv::set_flags_fixes(false, true);
+                        }
+                        const Shot kPer = run(false, keptList(list));
+                        const mv::FocusGroupCounts k0 = mv::focus_group_counts();
+                        const Shot kGrp = run(true, keptList(list));
+                        const mv::FocusGroupCounts k1 = mv::focus_group_counts();
+                        if (how == 3) {
+                            mv::set_flags_fixes(false, false);
+                            mv::set_flags_test_all(false);
+                        }
+                        const int kErr = errors(keptNames[how]);
+                        const int kd = diff(kPer.focus, kGrp.focus) + diff(kPer.eyes, kGrp.eyes) +
+                                       diff(kPer.depthTex, kGrp.depthTex);
+                        if (how == 0) {
+                            for (int i = 1; i < 4; ++i) keptCtl += k1.kept[kKeepIndex[i]] - k0.kept[kKeepIndex[i]];
+                            continue;
+                        }
+                        const uint64_t kept = k1.kept[kKeepIndex[how]] - k0.kept[kKeepIndex[how]];
+                        const bool ok =
+                            (how != 1 || psoUav) && kd == 0 && kept == kKeptN && !kErr && k1.draws == k0.draws;
+                        keptFailed += ok ? 0 : 1;
+                        std::printf(
+                            "d3d12 multiview gate focus-group keep %s: kept_per_draw=%llu grouped=%llu diff=%d "
+                            "errors=%d -> %s\n",
+                            keptNames[how], static_cast<unsigned long long>(kept),
+                            static_cast<unsigned long long>(k1.draws - k0.draws), kd, kErr,
+                            ok ? "PASS" : "CHECK (see the numbers)");
+                    }
+                    std::printf(
+                        "d3d12 multiview gate focus-group keep (UAV, stream output, two viewports) control: the plain "
+                        "list, kept_per_draw=%llu -> %s\n",
+                        static_cast<unsigned long long>(keptCtl), keptCtl == 0 ? "FAIL as it must" : "CHECK");
+                    check(
+                        keptFailed == 0 && keptCtl == 0,
+                        "focus groups: a UAV-writing pipeline, stream output bound and a two-viewport flags pass keep "
+                        "their stereo draws per draw, the same bytes");
+                }
                 // Vertex buffer slots past 15 (D3D12 has 32): a set there draws the group first.
                 {
                     auto highMix = [&](ID3D12GraphicsCommandList* l) {
@@ -16709,6 +17044,438 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                         lastMv[1], wantMv[0], wantMv[1], jitterBad, seen.jitter[0], seen.jitter[1], told[0], told[1],
                         seen.density[0], expoBad, lastExpo, seen.withExposure,
                         fixtureOk ? "PASS" : "CHECK (see the counts)");
+                    // ---- Focus quality (step 2, the full-size output): the focus views drawn at 50% (32 of 64 a
+                    // view) in focus textures, the mod's upscaler (a stub writing a known pattern at the output's
+                    // size) in our deferred list, the final pass (as ACE's: the scene colour at TEXCOORD) drawn again
+                    // from our output texture at the full 64. Its focus image equal to the pattern laid out per eye,
+                    // and to the same frame at DLAA (64 drawn, no upscale): byte for byte within 1. Control: the
+                    // deferred redraw reading the scene copy (the drawn size): not the pattern.
+                    {
+                        constexpr char kUpVs[] = R"(
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.p = float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.uv = p;
+    return o;
+})";
+                        constexpr char kUpPs[] = R"(
+Texture2D<float4> A : register(t0);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return float4(A.SampleLevel(lin, uv, 0).xyz, 1);
+})";
+                        mv::set_focus_textures(true);  // (before the pipeline: its pixel shader kept for the guard)
+                        mv::focus_textures_settle_ms(0);
+                        const auto uvs = dxil::compile_hlsl(kUpVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &verr);
+                        const auto upPs = dxil::compile_hlsl(kUpPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &verr);
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC upd = tp;
+                        upd.VS = {uvs.data(), uvs.size()};
+                        upd.PS = {upPs.data(), upPs.size()};
+                        ComPtr<ID3D12PipelineState> upPso;
+                        r.device->CreateGraphicsPipelineState(&upd, IID_PPV_ARGS(&upPso));
+                        // table 720: t0 the scene colour, t1 and t2 the exposure (not read)
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 720), cpuAt(stage.Get(), 0),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        for (UINT k = 1; k < 3; ++k)
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 720 + k), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        // the pattern: R x%64/64, G y%64/64, B 0.25 or 0.75 by x < 32, in halves (exact)
+                        auto halfOf = [](float f) -> uint16_t {
+                            if (f == 0.0f) return 0;
+                            int e = 0;
+                            const float m = std::frexp(f, &e);
+                            return static_cast<uint16_t>((e - 1 + 15) << 10 |
+                                                         static_cast<uint16_t>(std::lround((m * 2 - 1) * 1024)));
+                        };
+                        auto patAt = [](UINT x, UINT y, int c) {
+                            return c == 0 ? float(x % 64) / 64 : c == 1 ? float(y % 64) / 64 : x < 32 ? 0.25f : 0.75f;
+                        };
+                        const bool wide = colour->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                                          colour->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_TYPELESS;
+                        ComPtr<ID3D12Resource> pattern = make_filled(  // (the scene colour's format: the output's)
+                            r, wide ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, 256, 256,
+                            wide ? 16 : 8, [&](UINT x, UINT y, uint8_t* t) {
+                                if (wide) {
+                                    const float v[4] = {patAt(x, y, 0), patAt(x, y, 1), patAt(x, y, 2), 1.0f};
+                                    std::memcpy(t, v, 16);
+                                    return;
+                                }
+                                const uint16_t v[4] = {halfOf(patAt(x, y, 0)), halfOf(patAt(x, y, 1)),
+                                                       halfOf(patAt(x, y, 2)), halfOf(1.0f)};
+                                std::memcpy(t, v, 8);
+                            });
+                        struct Pat {
+                            ID3D12Resource* pattern = nullptr;
+                            int calls = 0;
+                            uint32_t w = 0, h = 0, ow = 0, oh = 0;
+                            bool declineEye1 = false;
+                        } pat{pattern.Get()};
+                        const auto patUp = [](void* context, const mv::FocusUpscale& u) -> bool {
+                            auto* p = static_cast<Pat*>(context);
+                            const uint32_t ow = u.outWidth ? u.outWidth : u.width,
+                                           oh = u.outHeight ? u.outHeight : u.height;
+                            if (!u.list || !u.output || ow > 256 || oh > 256) return false;
+                            if (p->declineEye1 && u.eye == 1) return false;
+                            D3D12_RESOURCE_BARRIER b[2] = {};
+                            b[0].Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               D3D12_RESOURCE_STATE_COPY_DEST};
+                            b[1].Transition = {p->pattern, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE};
+                            u.list->ResourceBarrier(2, b);
+                            D3D12_TEXTURE_COPY_LOCATION to{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                from{p->pattern, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            const D3D12_BOX box{0, 0, 0, ow, oh, 1};
+                            u.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                            for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            u.list->ResourceBarrier(2, b);
+                            ++p->calls;
+                            p->w = u.width, p->h = u.height, p->ow = ow, p->oh = oh;
+                            return true;
+                        };
+                        mv::set_focus_upscaler(patUp, &pat);
+                        bool upArm = true;      // (false: no trigger, as with ACE's own FSR)
+                        auto finalUp = [&]() {  // F as ACE's tonemap: the scene colour at TEXCOORD, the trigger armed
+                            begin(upPso.Get());
+                            D3D12_RESOURCE_BARRIER b2[2] = {};
+                            b2[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            b2[1].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(2, b2);
+                            for (int e = 0; upArm && e < 2; ++e) {
+                                mv::FocusAaInputs in;
+                                in.list = r.list.Get();
+                                in.eye = e;
+                                in.colour = colour.Get();
+                                in.depth = armDepth;
+                                in.motion = velRoom.Get();
+                                in.gameOutput = colour.Get();
+#ifdef SIMQVFR_MV12_FOCUS_AA_OURS
+                                in.exposure = expoIn.Get();
+#endif
+                                mv::focus_aa_arm(in);
+                            }
+                            r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                            const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                            r.list->RSSetViewports(1, &whole);
+                            r.list->RSSetScissorRects(1, &sc);
+                            r.list->SetGraphicsRootSignature(gRoot.Get());
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(720));
+                            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            r.list->DrawInstanced(3, 1, 0, 0);
+                            for (auto& x : b2) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            r.list->ResourceBarrier(2, b2);
+                            run();
+                        };
+                        auto frameUp = [&](float share) {
+                            g.renderScale = share;
+                            record(true);
+                            velocityPass();
+                            if (afterVelocity) afterVelocity();  // (the packing pass, when the fixture runs one)
+                            finalUp();
+                            mv::frame_from(g, 2.0, 0);  // (64 a view: the eye's whole width)
+                        };
+                        // The image: its size, its pixels against the pattern per eye (out x out a view).
+                        struct Img {
+                            UINT w = 0, h = 0;
+                            std::vector<uint8_t> q;
+                        };
+                        auto imgNow = [&]() {
+                            Img out;
+                            ID3D12Resource* img = nullptr;
+                            D3D12_RESOURCE_STATES st{};
+                            if (!mv::debug_image(img, st) || !img || img->GetDesc().Width > 128) return out;
+                            out.w = UINT(img->GetDesc().Width), out.h = img->GetDesc().Height;
+                            out.q = bytes8(img, st, out.w, out.h, img->GetDesc().Format);
+                            return out;
+                        };
+                        auto patWrong = [&](const Img& im) {
+                            if (im.q.empty()) return -1;
+                            const UINT ow = im.w / 2;
+                            int n = 0;
+                            for (UINT y = 0; y < im.h; ++y)
+                                for (UINT x = 0; x < im.w; ++x)
+                                    for (int c = 0; c < 3; ++c)
+                                        n += close_to(im.q[y * 512 + x * 4 + c] / 255.0, srgb(patAt(x % ow, y, c)),
+                                                      2.5 / 255)
+                                                 ? 0
+                                                 : 1;
+                            return n;
+                        };
+                        auto apart = [](const Img& a, const Img& b) {  // (bytes more than 1 apart; -1: sizes differ)
+                            if (a.w != b.w || a.h != b.h || a.q.empty()) return -1;
+                            int n = 0;
+                            for (UINT y = 0; y < a.h; ++y)
+                                for (UINT x = 0; x < a.w * 4; ++x)
+                                    n += std::abs(int(a.q[y * 512 + x]) - int(b.q[y * 512 + x])) > 1 ? 1 : 0;
+                            return n;
+                        };
+                        (void)errors("focus quality output before");
+                        for (int i = 0; i < 6; ++i) frameUp(1.0f);
+                        const Img dlaa = imgNow();
+                        const int dlaaWrong = patWrong(dlaa);
+                        uint32_t upW0 = 0, upH0 = 0;
+                        mv::focus_upscale_texture_size(upW0, upH0);
+                        // (a session starts at DLAA: both eyes' focus AA a second first, then below it)
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        mv::Geometry settling;
+                        mv::geometry_latest(settling);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        const Img half = imgNow();
+                        const int halfWrong = patWrong(half), halfApart = apart(half, dlaa);
+                        uint32_t upW = 0, upH = 0;
+                        mv::focus_upscale_texture_size(upW, upH);
+                        const Pat seenHalf = pat;
+                        const std::string upLine = log_last("focus upscale: our output texture");
+                        const std::string redrawLine = log_last("focus upscale: deferred: the final pass drawn again");
+                        const int upErr = errors("focus quality output");
+                        mv::focus_upscale_scene_for_tests(true);  // (control: the scene copy read in its place)
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        const Img ctl = imgNow();
+                        const int ctlWrong = patWrong(ctl);
+                        mv::focus_upscale_scene_for_tests(false);
+                        for (int i = 0; i < 4; ++i) frameUp(1.0f);
+                        uint32_t upW1 = 0, upH1 = 0;
+                        mv::focus_upscale_texture_size(upW1, upH1);
+                        const bool upOk = dlaaWrong == 0 && halfWrong == 0 && halfApart == 0 && half.w == 128 &&
+                                          half.h == 64 && upW0 == 0 && upW == 128 && upH == 64 && upW1 == 0 &&
+                                          seenHalf.w == 32 && seenHalf.ow == 64 && seenHalf.oh == 64 &&
+                                          !redrawLine.empty() && upErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus quality output: DLAA image %ux%u pattern_wrong=%d output "
+                            "texture=%ux%u; 50%% image %ux%u pattern_wrong=%d apart_from_DLAA=%d output texture=%ux%u "
+                            "(upscaler given %ux%u -> %ux%u, %d calls); back at DLAA output texture=%ux%u; errors=%d "
+                            "-> %s\n",
+                            dlaa.w, dlaa.h, dlaaWrong, upW0, upH0, half.w, half.h, halfWrong, halfApart, upW, upH,
+                            seenHalf.w, seenHalf.h, seenHalf.ow, seenHalf.oh, seenHalf.calls, upW1, upH1, upErr,
+                            upOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n     log: %s\n", upLine.c_str(), redrawLine.c_str());
+                        std::printf("     log: %s\n", log_last("focus upscale: on:").c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality output control: the deferred redraw from the scene "
+                            "copy, pattern_wrong=%d -> %s\n",
+                            ctlWrong, ctlWrong > 0 ? "FAIL as it must" : "CHECK (the pattern without our texture)");
+                        check(upOk && ctlWrong > 0,
+                              "focus quality: below DLAA the upscaler's output at the full size reaches the focus "
+                              "image through our output texture, equal to DLAA's; the scene copy alone doesn't");
+                        // ---- Focus quality: below DLAA the game list's final pass isn't drawn again (its image is
+                        // never published). The same images as with it drawn, one final pass fewer a frame. Control:
+                        // the deferred redraw's capture skipped too: no new image.
+                        {
+                            mv::focus_upscale_game_final_for_tests(true);  // (as before: drawn again, held)
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();  // (debug_serial: the copies up to the image last asked for)
+                            const uint64_t drawsKept0 = mv::count(mv::kPostDraws), serialKept0 = mv::debug_serial();
+                            for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                            const Img keptImg = imgNow();
+                            const uint64_t drawsKept = mv::count(mv::kPostDraws) - drawsKept0,
+                                           serialsKept = mv::debug_serial() - serialKept0;
+                            mv::focus_upscale_game_final_for_tests(false);
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t upDraws0 = mv::count(mv::kPostDraws),
+                                           skip0 = mv::focus_upscale_final_skipped(), upSerial0 = mv::debug_serial();
+                            for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                            const Img skipped = imgNow();
+                            const uint64_t draws = mv::count(mv::kPostDraws) - upDraws0,
+                                           skips = mv::focus_upscale_final_skipped() - skip0,
+                                           serials = mv::debug_serial() - upSerial0;
+                            const int skippedWrong = patWrong(skipped), skippedApart = apart(skipped, keptImg);
+                            const std::string skipLine =
+                                log_last("focus upscale: the game list's final pass not drawn");
+                            const int skipErr = errors("focus quality final skipped");
+                            mv::focus_upscale_capture_skip_for_tests(true);  // (control)
+                            (void)imgNow();
+                            const uint64_t serialC0 = mv::debug_serial();
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t serialsCtl = mv::debug_serial() - serialC0;
+                            mv::focus_upscale_capture_skip_for_tests(false);
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            (void)errors("focus quality final skipped control");
+                            const bool skipOk = skippedWrong == 0 && skippedApart == 0 && skipped.w == 128 &&
+                                                drawsKept == draws + 4 && skips == 4 && serials == serialsKept &&
+                                                serials > 0 && !skipLine.empty() && skipErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus quality final skipped: 4 frames at 50%%: the game list's "
+                                "redraw kept: post draws %llu, images %llu; skipped: post draws %llu, skipped %llu, "
+                                "images %llu, image %ux%u pattern_wrong=%d apart_from_kept=%d; errors=%d -> %s\n",
+                                static_cast<unsigned long long>(drawsKept),
+                                static_cast<unsigned long long>(serialsKept), static_cast<unsigned long long>(draws),
+                                static_cast<unsigned long long>(skips), static_cast<unsigned long long>(serials),
+                                skipped.w, skipped.h, skippedWrong, skippedApart, skipErr,
+                                skipOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n", skipLine.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus quality final skipped control: the capture skipped too, "
+                                "images %llu in 3 frames -> %s\n",
+                                static_cast<unsigned long long>(serialsCtl),
+                                serialsCtl == 0 ? "FAIL as it must" : "CHECK (an image without the capture)");
+                            check(skipOk && serialsCtl == 0,
+                                  "focus quality: below DLAA the game list's final pass isn't drawn again, the same "
+                                  "images published; without the deferred redraw's capture none would be");
+                        }
+                        // ---- Focus quality's MSAA gate: a 4x room of the atlas's size alive at 50%: the focus views
+                        // drawn at the full size (64), the reason said, the image still coming; the room released:
+                        // below DLAA again. Control: the MSAA check left out (the share drawn with MSAA rooms).
+                        {
+                            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{colour->GetDesc().Format, 4};
+                            const bool msOffered = SUCCEEDED(r.device->CheckFeatureSupport(
+                                                       D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+                                                   q.NumQualityLevels > 0;
+                            if (!msOffered) {
+                                std::puts(
+                                    "note 4x MSAA of the scene colour's format not offered here: the focus "
+                                    "quality MSAA gate skipped");
+                            } else {
+                                (void)errors("focus quality msaa before");
+                                D3D12_RESOURCE_DESC msDesc = colour->GetDesc();
+                                msDesc.SampleDesc = {4, 0};
+                                msDesc.MipLevels = 1;
+                                msDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                                ComPtr<ID3D12Resource> msRoom;
+                                const uint64_t rooms0 = mv::count(mv::kRoomTextures);
+                                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &msDesc,
+                                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                  IID_PPV_ARGS(&msRoom));
+                                const bool isRoom = msRoom && mv::count(mv::kRoomTextures) > rooms0;
+                                mv::focus_upscale_msaa_check_off_for_tests(true);  // (control first)
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                                for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                                mv::Geometry msCtl;
+                                mv::geometry_latest(msCtl);
+                                mv::focus_upscale_msaa_check_off_for_tests(false);
+                                (void)errors("focus quality msaa control");
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                (void)imgNow();
+                                const uint64_t msSerial0 = mv::debug_serial();
+                                for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                                const Img msImg = imgNow();
+                                const uint64_t msSerials = mv::debug_serial() - msSerial0;
+                                mv::Geometry msNow;
+                                mv::geometry_latest(msNow);
+                                const mv::UpscaleState msState = mv::focus_upscale_state();
+                                const std::string msLine = log_last("focus upscale: off: multisampled rooms");
+                                const int msWrong = patWrong(msImg);
+                                const int msErr = errors("focus quality msaa");
+                                msRoom.Reset();  // (released: the room dropped)
+                                for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                                for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                                mv::Geometry single;
+                                mv::geometry_latest(single);
+                                const Img singleImg = imgNow();
+                                const int singleWrong = patWrong(singleImg);
+                                const mv::UpscaleState singleState = mv::focus_upscale_state();
+                                const int singleErr = errors("focus quality msaa released");
+                                const bool msOk = isRoom && msNow.focusW == 64 && msNow.outW == 64 &&
+                                                  msNow.renderScale == 1.0f && msState.off == mv::UpscaleOff::kMsaa &&
+                                                  msState.asked == 0.5f && !msLine.empty() && msSerials > 0 &&
+                                                  msWrong == 0 && msErr == 0 && single.focusW == 32 &&
+                                                  single.outW == 64 && singleState.off == mv::UpscaleOff::kNone &&
+                                                  singleWrong == 0 && singleErr == 0;
+                                std::printf(
+                                    "d3d12 multiview gate focus quality msaa: a 4x room alive (room=%d) at 50%%: drawn "
+                                    "%u (out %u) scale %.2f, state off=%d asked %.2f, images %llu pattern_wrong=%d; "
+                                    "released: drawn %u (out %u) state off=%d pattern_wrong=%d; errors=%d/%d -> %s\n",
+                                    isRoom ? 1 : 0, msNow.focusW, msNow.outW, msNow.renderScale,
+                                    static_cast<int>(msState.off), msState.asked,
+                                    static_cast<unsigned long long>(msSerials), msWrong, single.focusW, single.outW,
+                                    static_cast<int>(singleState.off), singleWrong, msErr, singleErr,
+                                    msOk ? "PASS" : "CHECK (see the numbers)");
+                                std::printf("     log: %s\n", msLine.c_str());
+                                std::printf(
+                                    "d3d12 multiview gate focus quality msaa control: the MSAA check left out, a 4x "
+                                    "room alive: drawn %u (out %u) -> %s\n",
+                                    msCtl.focusW, msCtl.outW,
+                                    msCtl.focusW == 32 ? "FAIL as it must" : "CHECK (the full size without the check)");
+                                check(msOk && msCtl.focusW == 32,
+                                      "focus quality: with multisampled rooms a share below 1 draws the full size, "
+                                      "the reason said and the image coming; single-sampled again, below DLAA");
+                            }
+                        }
+                        // ---- Focus quality (step 3, gating and hold): below DLAA only our deferred list publishes, with
+                        // both eyes upscaled. One eye declined: the image's serial unchanged (held), then back. The
+                        // trigger lost for over a second and 30 frames: DLAA (drawn at 64), and below it again a second
+                        // after it is back. Control: the game's list publishing below DLAA too.
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        (void)imgNow();
+                        const uint64_t serialUp0 = mv::debug_serial();
+                        pat.declineEye1 = true;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        const Img declined = imgNow();
+                        const uint64_t serialHeld = mv::debug_serial();
+                        const std::string heldLine = log_last("focus upscale: last second");
+                        mv::focus_upscale_game_publish_for_tests(true);  // (control)
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        (void)imgNow();
+                        const uint64_t serialCtl = mv::debug_serial();
+                        mv::focus_upscale_game_publish_for_tests(false);
+                        pat.declineEye1 = false;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        const Img back = imgNow();
+                        const uint64_t serialBack = mv::debug_serial();
+                        const int declinedWrong = patWrong(declined), backWrong = patWrong(back);
+                        mv::Geometry belowNow;
+                        mv::geometry_latest(belowNow);
+                        upArm = false;  // the trigger lost: 20 frames, a second, 20 more
+                        for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        mv::Geometry lost;
+                        mv::geometry_latest(lost);
+                        const std::string lostLine = log_last("focus upscale: gate: DLAA: focus AA hasn't run");
+                        upArm = true;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        mv::Geometry backSoon;
+                        mv::geometry_latest(backSoon);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        mv::Geometry backBelow;
+                        mv::geometry_latest(backBelow);
+                        const Img again = imgNow();
+                        const int againWrong = patWrong(again);
+                        const std::string onLine = log_last("focus upscale: gate: below DLAA");
+                        const int gateErr = errors("focus quality gating");
+                        const bool declineOk =
+                            serialHeld == serialUp0 && declinedWrong == 0 && serialBack > serialHeld && backWrong == 0;
+                        const bool lostOk = belowNow.focusW == 32 && lost.focusW == 64 && lost.outW == 64 &&
+                                            !lostLine.empty() && backSoon.focusW == 64 && backBelow.focusW == 32 &&
+                                            backBelow.outW == 64 && againWrong == 0 && settling.focusW == 64;
+                        std::printf(
+                            "d3d12 multiview gate focus quality hold: an eye declined: serial %llu -> %llu held, "
+                            "image pattern_wrong=%d; back: serial %llu pattern_wrong=%d -> %s\n",
+                            static_cast<unsigned long long>(serialUp0), static_cast<unsigned long long>(serialHeld),
+                            declinedWrong, static_cast<unsigned long long>(serialBack), backWrong,
+                            declineOk && gateErr == 0 ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n", heldLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality trigger: settling drawn %u; below %u (out %u); the "
+                            "trigger lost a second and 40 frames: drawn %u (out %u); back 3 frames: %u, a second on: "
+                            "%u (out %u) pattern_wrong=%d; errors=%d -> %s\n",
+                            settling.focusW, belowNow.focusW, belowNow.outW, lost.focusW, lost.outW, backSoon.focusW,
+                            backBelow.focusW, backBelow.outW, againWrong, gateErr,
+                            lostOk && gateErr == 0 ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n     log: %s\n", lostLine.c_str(), onLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality hold control: the game's list publishing below DLAA, "
+                            "an eye declined: serial %llu -> %llu -> %s\n",
+                            static_cast<unsigned long long>(serialHeld), static_cast<unsigned long long>(serialCtl),
+                            serialCtl > serialHeld ? "FAIL as it must" : "CHECK (held without the rule)");
+                        check(declineOk && lostOk && gateErr == 0 && serialCtl > serialHeld,
+                              "focus quality: below DLAA only our deferred list publishes, both eyes upscaled, else "
+                              "the image held; no trigger for over a second: DLAA, below it again a second after");
+                        g.renderScale = 1.0f;
+                        mv::set_focus_textures(false);
+                        frameAce(true);
+                        mv::focus_upscale_said_reset_for_tests();
+                    }
                     mv::set_focus_upscaler(nullptr, nullptr);
                     mv::set_focus_aa_for_tests(false, 0);
                     mv::set_stages(mv::kStagePost, false);

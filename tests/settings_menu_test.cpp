@@ -780,7 +780,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 mode = has(m, MenuItem::DlssFocusMode);
                 presets = has(m, MenuItem::DlssFocusPreset) && has(m, MenuItem::DlssEyePreset);
                 pick(m, MenuItem::DlssFocusPreset);
-                dlaaNote = noted(m, L"run at DLAA") && noted(m, L"a focus size change or the next launch");
+                dlaaNote = noted(m, L"a mode or focus size change, or the next launch");
                 stutterNote = noted(m, L"restarts DLSS for a moment");
             };
             bool fMode, fPresets, fDlaa, fStutter, rMode, rPresets, rDlaa, rStutter, aMode, aPresets, aDlaa, aStutter;
@@ -800,8 +800,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 "settings menu gate four views: mode row %d presets %d DLAA note %d stutter note %d; periphery 30%% "
                 "shows '%ls', next-launch note %d -> %s\n",
                 fMode, fPresets, fDlaa, fStutter, fourValue.c_str(), fourNotes,
-                !fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes ? "PASS"
-                                                                                                        : "CHECK");
+                fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes ? "PASS"
+                                                                                                       : "CHECK");
             std::printf(
                 "settings menu gate four views control: the replay route mode row %d stutter note %d, periphery '%ls' "
                 "live note %d; ACC mode row %d -> %s\n",
@@ -809,9 +809,71 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa
                     ? "FAIL as it must (as before)"
                     : "CHECK");
-            check(!fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes,
-                  "four views: no Focus views mode row, the presets with their note, the periphery held at its launch "
-                  "size with the next-launch note");
+            check(fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes,
+                  "four views: the Focus views mode row, the presets with their note, the periphery held at its "
+                  "launch size with the next-launch note");
+            // The Focus views row in each state the core reports: below DLAA running (the drawn and the asked size),
+            // held at DLAA with the reason and the size drawn instead ("(DLAA now)" on the row), nothing decided yet.
+            // Control: the old rule (the row hidden in four views) fails it.
+            struct Want {
+                FocusModeOff off;
+                int scale;
+                const wchar_t* value;
+                bool capped;
+                const wchar_t* why;  // a note holding this (null: none of the reasons)
+                const wchar_t* size;
+            };
+            const Want wants[] = {
+                {FocusModeOff::None, 67, L"Quality (67%)", false, nullptr, L"drawn at 1098x1098, upscaled by DLSS"},
+                {FocusModeOff::None, 100, L"DLAA", false, nullptr, L"drawn at the size asked, 1640x1640"},
+                {FocusModeOff::Unknown, 67, L"Quality (67%)", false, nullptr, nullptr},
+                {FocusModeOff::ModNotAsked, 67, L"Quality (67%)  (DLAA now)", true, L"hasn't taken this mode",
+                 L"Drawn at DLAA for now: 1640x1640 each"},
+                {FocusModeOff::Refused, 50, L"Performance (50%)  (DLAA now)", true, L"until you pick another mode",
+                 L"Drawn at DLAA for now: 1640x1640 each"},
+                {FocusModeOff::KeyOff, 67, L"Quality (67%)  (DLAA now)", true, L"ace_multiview_focus_upscale=0",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TexturesOff, 67, L"Quality (67%)  (DLAA now)", true, L"ace_multiview_focus_textures=0",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TexturesRefused, 58, L"Balanced (58%)  (DLAA now)", true, L"refused or not made",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Msaa, 67, L"Quality (67%)  (DLAA now)", true, L"anti-aliasing is MSAA",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::NoFocusAa, 67, L"Quality (67%)  (DLAA now)", true, L"is FSR, or off",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Settling, 67, L"Quality (67%)  (DLAA now)", true, L"Starting the lower mode",
+                 L"Drawn at DLAA for now"},
+            };
+            int rowsWrong = 0;
+            for (const Want& want : wants) {
+                SettingsMenu m = four;
+                m.values.dlss.focusScale = want.scale;
+                m.focusMode.off = want.off;
+                if (want.off != FocusModeOff::Unknown) {
+                    const bool below = want.off == FocusModeOff::None && want.scale < 100;
+                    m.focusMode.outW = m.focusMode.outH = 1640;
+                    m.focusMode.drawnW = m.focusMode.drawnH = below ? 1098 : 1640;
+                }
+                go(m, MenuPage::Picture);
+                pick(m, MenuItem::DlssFocusMode);
+                const MenuLine row = line_of(m, MenuItem::DlssFocusMode);
+                const bool ok = row.value == want.value && row.capped == want.capped &&
+                                (!want.why || noted(m, want.why)) && (!want.size || noted(m, want.size)) &&
+                                noted(m, L"a mode or focus size change, or the next launch") &&
+                                (want.why || !noted(m, L"Drawn at DLAA for now"));
+                rowsWrong += ok ? 0 : 1;
+                std::printf("     focus views row: off %d at %d%%: '%ls' capped %d notes:", static_cast<int>(want.off),
+                            want.scale, row.value.c_str(), row.capped ? 1 : 0);
+                for (const std::wstring& n : menu_notes(m)) std::printf(" [%ls]", n.c_str());
+                std::printf("%s\n", ok ? "" : "  <- CHECK");
+            }
+            std::printf("settings menu gate four views focus mode rows: %zu states, %d wrong -> %s\n", std::size(wants),
+                        rowsWrong, rowsWrong == 0 ? "PASS" : "CHECK");
+            std::printf(
+                "settings menu gate four views focus mode rows control: the old rule (the row hidden in four views) "
+                "row shown=%d -> %s\n",
+                fMode ? 1 : 0, !fMode ? "CHECK (the row hidden)" : "FAIL as it must");
+            check(rowsWrong == 0, "four views: the Focus views row and its note in each state the core reports");
             check(rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa,
                   "the replay route and ACC: the mode row, the stutter note and the live periphery as before");
         }

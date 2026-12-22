@@ -364,6 +364,8 @@ struct FocusUpscale {
     // wasn't exact where the copy was recorded (`exposureWanted` then says the game gave one).
     ID3D12Resource* exposure = nullptr;
     bool exposureWanted = false;
+    // Focus quality: the size `output` takes (larger than width x height below DLAA; else the same).
+    uint32_t outWidth = 0, outHeight = 0;
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
@@ -532,6 +534,49 @@ uint64_t focus_textures_skipped(const char* name);
 // textures, a pass's focus draws recorded and drawn after its eyes' draws in one bind of the focus textures' targets
 // (0: one bind and one restore per focus draw, as before). Says a line when it changes.
 void set_focus_group(bool on);
+// Focus quality ([experiment], live, on unless 0): ace_multiview_focus_upscale (0: always DLAA, whatever the mod's
+// render scale), ace_multiview_focus_jitter (0: ACE's jitter for the focus views), ace_multiview_focus_mip (0: no
+// texture detail bias for the drawn size). Says a line when one changes.
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
+// (the tests) focus quality: our output texture's size now (0: none); the control: the deferred redraw reads the scene
+// copy (the drawn size) in its place.
+void focus_upscale_texture_size(uint32_t& w, uint32_t& h);
+void focus_upscale_scene_for_tests(bool on);
+// (the tests) focus quality's control: the game's list publishes below DLAA too (no hold for it).
+void focus_upscale_game_publish_for_tests(bool on);
+// (the tests) the final pass's focus-textures line and the deferred redraw's said again (their budget spent by a gate).
+void focus_upscale_said_reset_for_tests();
+// (the tests) focus quality's gate open (below DLAA without focus AA running: sizes alone).
+void focus_upscale_gate_open_for_tests(bool on);
+// (the tests) below DLAA the game list's final pass isn't drawn again (only the deferred redraw publishes): the times
+// skipped; the comparison: drawn again as before; the control: the deferred redraw's capture skipped too.
+uint64_t focus_upscale_final_skipped();
+void focus_upscale_game_final_for_tests(bool on);
+void focus_upscale_capture_skip_for_tests(bool on);
+// (the tests) focus quality's MSAA control: multisampled rooms not looked for (focus textures, a share below 1).
+void focus_upscale_msaa_check_off_for_tests(bool on);
+// Focus quality now, as the core decided it this frame (the headset menu's Focus views line): the share the mod asked,
+// what is drawn and output a view, and what keeps a share below 1 from running (kNone: it runs).
+enum class UpscaleOff : uint8_t {
+    kNone,
+    kDlaaAsked,        // the mod asked 1 (or sends no render scale)
+    kKeyOff,           // [experiment] ace_multiview_focus_upscale=0
+    kTexturesOff,      // ace_multiview_focus_textures=0
+    kNoDevice,         // no session yet
+    kMsaa,             // the game's MSAA rooms
+    kTexturesRefused,  // a reader can't take focus textures
+    kTexturesFailed,   // focus textures not made at that size (memory)
+    kTexturesNotMade,  // focus textures for the size not made yet (their settle time)
+    kNoFocusAa,        // focus AA hasn't run on both eyes for over a second
+    kSettling,         // both eyes' focus AA runs, for less than a second
+};
+struct UpscaleState {
+    bool seen = false;  // a frame decided it
+    float asked = 1.0f;
+    UpscaleOff off = UpscaleOff::kDlaaAsked;
+    uint32_t drawnW = 0, drawnH = 0, outW = 0, outH = 0;
+};
+UpscaleState focus_upscale_state();
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
@@ -541,10 +586,12 @@ struct FocusGroupCounts {
     uint64_t groups = 0, draws = 0, binds = 0;
     uint64_t flushes[16] = {};
     uint64_t kept[8] = {};
+    uint64_t viewsBack = 0;  // root views the put-back set again
 };
 FocusGroupCounts focus_group_counts();
-// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 26: the
-// replay's put-back left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
+// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 24 / 1 << 25:
+// a replayed ExecuteIndirect's resets not marked (root views / constants and buffers); 1 << 26: the replay's put-back
+// left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
 // the bindings an ExecuteIndirect leaves reset not followed; 1 << 30: the root constants not replayed; 1 << 31: the
 // draws replayed in reverse order.
 void focus_group_test(uint32_t bits);
@@ -820,6 +867,7 @@ enum Count : uint32_t {
     kFocusTexturesMade,
     kFocusTexturesPastGuard,
     kFocusTexturesFailed,
+    kFocusUpscaled,  // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
     kCounts
 };
 uint64_t count(Count which);

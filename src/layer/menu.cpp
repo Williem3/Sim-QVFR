@@ -43,6 +43,57 @@ namespace {
 
 constexpr MenuKey kMenuKeyOf[] = {MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right};
 
+// ACE's Four views: the Focus views mode as the core runs it (mv12::focus_upscale_state), for the mode the player
+// asked (percent). The mod's render scale is the core's `asked`: one that isn't the player's hasn't been taken yet (its
+// slider settle time, or a mod without it).
+MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
+    const mv12::UpscaleState u = mv12::focus_upscale_state();
+    MenuFocusMode m;
+    if (!u.seen) return m;
+    m.drawnW = static_cast<int>(u.drawnW), m.drawnH = static_cast<int>(u.drawnH);
+    m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
+    const double asked = askedPercent / 100.0;
+    using O = mv12::UpscaleOff;
+    // The mod couldn't make this mode's upscaler (SqvfrFocusDlssState::focusRefusedScale; 0 from a mod without it):
+    // DLAA until another mode is asked, no timed retry.
+    if (asked < 1.0 && d.focusRefusedScale > 0 && std::fabs(d.focusRefusedScale - asked) < 0.006) {
+        m.off = FocusModeOff::Refused;
+        return m;
+    }
+    if (asked < 1.0 && std::fabs(u.asked - asked) > 0.006) {
+        m.off = FocusModeOff::ModNotAsked;
+        return m;
+    }
+    switch (u.off) {
+        case O::kNone:
+            m.off = FocusModeOff::None;
+            break;
+        case O::kKeyOff:
+            m.off = FocusModeOff::KeyOff;
+            break;
+        case O::kTexturesOff:
+            m.off = FocusModeOff::TexturesOff;
+            break;
+        case O::kMsaa:
+            m.off = FocusModeOff::Msaa;
+            break;
+        case O::kTexturesRefused:
+        case O::kTexturesFailed:
+            m.off = FocusModeOff::TexturesRefused;
+            break;
+        case O::kNoFocusAa:
+            m.off = FocusModeOff::NoFocusAa;
+            break;
+        case O::kDlaaAsked:
+            m.off = asked < 1.0 ? FocusModeOff::ModNotAsked : FocusModeOff::None;
+            break;
+        default:
+            m.off = FocusModeOff::Settling;
+            break;  // (no device yet, textures being made, the gate settling)
+    }
+    return m;
+}
+
 }  // namespace
 
 int64_t qpc_ms(int64_t ms) {
@@ -304,11 +355,14 @@ void menu_open(int64_t now) {
             menu.model.launch.apiFocusScale = menu.model.values.dlss.focusScale;
         }
         menu.model.dlssState.clear();
+        menu.model.focusMode = {};
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
             FocusDlssState d;
             if (FocusImages* images = focus_images())
                 images->dlss_state(d);
+            if (menu.model.launch.apiMultiView)  // the Focus views mode as the core runs it now (the row and its note)
+                menu.model.focusMode = menu_focus_mode(menu.model.values.dlss.focusScale, d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.
             const auto letter = [](int preset) {
                 return preset > 0 && preset <= 26 ? std::wstring(1, static_cast<wchar_t>(L'A' + preset - 1))
@@ -323,8 +377,9 @@ void menu_open(int64_t now) {
                 menu.model.dlssState = lang::tr(L"DLSS: off in the game: periphery and focus without DLSS");
             } else {
                 const bool dlaa = d.width == d.outWidth && d.height == d.outHeight;
+                const bool held = menu.model.launch.apiMultiView && menu.model.focusMode.off != FocusModeOff::None;
                 const std::wstring focusMode =
-                    lang::tr(dlss_choice_name(kDlssFocusModes, experiment.replayDlssFocusScale));
+                    lang::tr(dlss_choice_name(kDlssFocusModes, held ? 100 : experiment.replayDlssFocusScale));
                 if (!dlaa)  // the game renders its eyes smaller in its other modes, and the focus views with them
                     menu.model.dlssState = lang::trf(
                         L"Set the game's DLSS to DLAA (now {mode}): the focus mode is picked here", {{L"mode", mode}});

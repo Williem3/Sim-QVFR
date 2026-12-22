@@ -367,6 +367,9 @@ struct LiveSettings {
     // [experiment] ace_multiview_focus_group (live, 1 by default): focus textures' focus draws drawn in one bind per
     // pass (mv12::set_focus_group).
     bool mvFocusGroup = true;
+    // [experiment] ace_multiview_focus_upscale / _focus_jitter / _focus_mip (live, 1 by default): the focus views' DLSS
+    // mode below DLAA, our own jitter for them, their texture detail bias (mv12::set_focus_quality_keys).
+    bool mvFocusUpscale = true, mvFocusJitter = true, mvFocusMip = true;
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)
