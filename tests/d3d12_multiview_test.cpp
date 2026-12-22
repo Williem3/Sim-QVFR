@@ -6769,7 +6769,9 @@ float4 main(float4 pos : SV_Position) : SV_Target { return t.Load(int3(0, 0, 0))
                 r.device->CreateDescriptorHeap(&ghd, IID_PPV_ARGS(&gRtvHeap));
                 ghd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
                 r.device->CreateDescriptorHeap(&ghd, IID_PPV_ARGS(&srvHeap));
-                // Two 1x1 textures of their own colour (the table's two SRVs); a 2x MSAA pair to resolve.
+                // Two 1x1 textures of their own colour (the table's two SRVs); a 2x MSAA pair to resolve. Made in
+                // the state they are read in: WARP's GPU-based validation now and then loses a new texture's
+                // barrier and falls back to its creation state for the rest of its life.
                 D3D12_RESOURCE_DESC pxd = colour->GetDesc();
                 pxd.Width = pxd.Height = 1;
                 ComPtr<ID3D12Resource> px[2], msaa, single, scratch, scratch2;
@@ -6777,7 +6779,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { return t.Load(int3(0, 0, 0))
                 const UINT srvStep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 for (int k = 0; k < 2; ++k) {
                     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pxd,
-                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
                                                       IID_PPV_ARGS(&px[k]));
                     D3D12_CPU_DESCRIPTOR_HANDLE h = gRtvHeap->GetCPUDescriptorHandleForHeapStart();
                     h.ptr += k * rtvStep;
@@ -6829,15 +6831,17 @@ float4 main(float4 pos : SV_Position) : SV_Target { return t.Load(int3(0, 0, 0))
                 {  // the two textures' colours
                     ga->Reset();
                     gl->Reset(ga.Get(), nullptr);
+                    D3D12_RESOURCE_BARRIER b[2] = {};
+                    for (int k = 0; k < 2; ++k)
+                        b[k].Transition = {px[k].Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_RENDER_TARGET};
+                    gl->ResourceBarrier(2, b);
                     const float cA[4] = {0.25f, 0.5f, 0.0f, 1.0f}, cB[4] = {0.75f, 0.125f, 0.0f, 1.0f};
                     D3D12_CPU_DESCRIPTOR_HANDLE h = gRtvHeap->GetCPUDescriptorHandleForHeapStart();
                     gl->ClearRenderTargetView(h, cA, 0, nullptr);
                     h.ptr += rtvStep;
                     gl->ClearRenderTargetView(h, cB, 0, nullptr);
-                    D3D12_RESOURCE_BARRIER b[2] = {};
-                    for (int k = 0; k < 2; ++k)
-                        b[k].Transition = {px[k].Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
                     gl->ResourceBarrier(2, b);
                     gl->Close();
                     submit(gl.Get());
@@ -14333,8 +14337,10 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                 rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
                 ComPtr<ID3D12Resource> rtTex;
                 ComPtr<ID3D12DescriptorHeap> rtHeap;
+                // (made in the state it is read in: WARP's GPU-based validation can lose a new texture's barrier)
                 r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &rtDesc,
-                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rtTex));
+                                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                  IID_PPV_ARGS(&rtTex));
                 const D3D12_DESCRIPTOR_HEAP_DESC rth{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
                 r.device->CreateDescriptorHeap(&rth, IID_PPV_ARGS(&rtHeap));
                 const D3D12_CPU_DESCRIPTOR_HANDLE rtTexRtv = rtHeap->GetCPUDescriptorHandleForHeapStart();
@@ -14357,10 +14363,12 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.Store(0, 1); return float4
                     r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sa.Get(), nullptr,
                                                 IID_PPV_ARGS(&sl));
                     const float zero[4] = {};
-                    sl->ClearRenderTargetView(rtTexRtv, zero, 0, nullptr);
                     D3D12_RESOURCE_BARRIER b{};
-                    b.Transition = {rtTex.Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    b.Transition = {rtTex.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET};
+                    sl->ResourceBarrier(1, &b);
+                    sl->ClearRenderTargetView(rtTexRtv, zero, 0, nullptr);
+                    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
                     sl->ResourceBarrier(1, &b);
                     sl->Close();
                     ID3D12CommandList* lists[] = {sl.Get()};
