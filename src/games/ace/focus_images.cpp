@@ -556,6 +556,45 @@ bool core_shifted(const SqvfrFocusUpscale* in) {
            (in->shift[0] != 0.0f || in->shift[1] != 0.0f);
 }
 
+// The probe: NGX's optimal-settings answer (the render size it advises and the dynamic range) for each focus mode at
+// the focus output in use, once a session, and again at a second output size: what one feature could serve if several
+// modes shared it. A query through the callback NGX gave the game, on our feature's own parameters (put back after):
+// no creation, no budget. A failed query is logged and nothing else. (Under sd.lock, before our evaluation: the
+// feature isn't evaluated meanwhile.)
+void optimal_probe(simqvfr::focus_ngx::Feature* f, unsigned ow, unsigned oh) {
+    static unsigned done[2][2] = {};
+    static int count = 0;
+    if (count >= 2 || !ow || !oh || !simqvfr::focus_ngx::alive(f)) return;
+    for (int i = 0; i < count; ++i)
+        if (done[i][0] == ow && done[i][1] == oh) return;
+    done[count][0] = ow, done[count][1] = oh, ++count;
+    struct Mode {
+        const char* name;
+        int quality;  // NVSDK_NGX_PerfQuality_Value
+    };
+    static constexpr Mode kModes[] = {
+        {"Ultra quality (77%)", 4}, {"Quality (67%)", 2}, {"Balanced (58%)", 1}, {"Performance (50%)", 0}, {"DLAA", 5}};
+    std::string said;
+    bool asked = false;
+    for (const Mode& m : kModes) {
+        simqvfr::focus_ngx::OptimalAnswer a;
+        const bool answered = simqvfr::focus_ngx::optimal_query(f, ow, oh, m.quality, a);
+        asked = asked || answered || a.result != 0;
+        char t[160];
+        if (answered)
+            std::snprintf(t, sizeof(t), "%s: render %ux%u (dynamic %ux%u .. %ux%u)", m.name, a.w, a.h, a.minW, a.minH,
+                          a.maxW, a.maxH);
+        else
+            std::snprintf(t, sizeof(t), "%s: %s (0x%08x)", m.name, a.result ? "refused" : "not asked",
+                          static_cast<unsigned>(a.result));
+        said += (said.empty() ? "" : "; ") + std::string(t);
+    }
+    simqvfr::logf(
+        "ace multiview: focus dlss: probe %d: NGX's optimal settings for a %ux%u output (a query on our feature's "
+        "parameters, put back after: no creation, no budget)%s: %s",
+        count, ow, oh, asked ? "" : ", NGX's optimal-settings callback not seen", said.c_str());
+}
+
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     // (read as far as its size: gameList, appended later, only when the core's struct holds it)
     if (!in || in->size < offsetof(SqvfrFocusUpscale, gameList) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
@@ -836,6 +875,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     inputs.motionScale[0] = inputs.motionScale[1] = 1.0f;  // (the core's vectors are focus pixels)
     inputs.game = &e;  // pre-exposure, exposure scale, sharpness, frame time: this frame's evaluation's
     inputs.reset = me.reset || in->reset != 0 || e.reset != 0;
+    optimal_probe(me.feature, ow, oh);  // (once a session per output size, at most two: a query only)
     if (!simqvfr::focus_ngx::evaluate(l, me.feature, inputs))
         return strict_decline("our evaluation refused (the focus dlss line above says why)", in->eye), 0;
     me.reset = false;
