@@ -5240,14 +5240,34 @@ const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, 
     if (out != r) liveRectClears.fetch_add(1, std::memory_order_relaxed);
     return out;
 }
-// A copy that names a part of a room (a box, or a place in it): its coordinates are the launch size's; not moved yet,
-// so the launch size from the next frame on. A whole copy carries the region with it.
-void live_copy_part(ListState& s, ID3D12Resource* dst, UINT x, UINT y, ID3D12Resource* src, const D3D12_BOX* box) {
+// A copy that names a part of a room (a box, or a place in it): between two rooms, its box and place moved into the
+// region (the focus views' copy, made apart, keeps the launch size's); a part copied to or from a texture that isn't
+// a room, a mip past 0, or a box that doesn't move to whole pixels holds the launch size from the next frame on. A
+// whole copy carries the region with it. `skip`: nothing of it lies in the region.
+std::atomic<uint64_t> liveMovedCopies{0};
+void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& x, UINT& y,
+                    const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX*& box, D3D12_BOX& moved, bool& skip) {
     LiveEyes le;
+    skip = false;
     if (!opts.liveEyes || ownCalls || !live_list(s, le)) return;
-    const bool part = box || x || y;
-    if (part && (room_of(dst) || room_of(src)))
-        live_hold_pass(LiveHold::kPass, 0, "a copy names a part of a room texture (its box isn't moved yet)");
+    Room rs, rd;
+    const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
+    if (!(box || x || y) || !(fromRoom || intoRoom)) return;
+    if (fromRoom != intoRoom)
+        return live_hold_pass(LiveHold::kPass, 0,
+                              "a part of a room copied to or from a texture that isn't one (it keeps the launch size)");
+    if (src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+        dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || src->SubresourceIndex % std::max(1u, rs.mips) ||
+        dst->SubresourceIndex % std::max(1u, rd.mips))
+        return live_hold_pass(LiveHold::kPass, 0, "a part of a room's mip past 0 copied (not moved yet)");
+    UINT ox = 0, oy = 0;
+    bool empty = false;
+    const char* why = nullptr;
+    if (!live_move_copy(le, rs.width, rs.height, rd.width, rd.height, x, y, box, ox, oy, moved, empty, why))
+        return live_hold_pass(LiveHold::kPass, 0, why);
+    skip = empty;
+    x = ox, y = oy, box = &moved;
+    liveMovedCopies.fetch_add(1, std::memory_order_relaxed);
 }
 // A pass whose targets are rooms and textures that aren't: the scaled viewports would shrink the others too.
 void live_mixed_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single) {
@@ -7116,8 +7136,12 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     HookClock clock(kHookLists);
     grp_flush(l, kGrpCopy);
     if (!ownCalls) ei_cut(state_of(l), kEiCutWrite);
-    if (!ownCalls && dst && src && opts.liveEyes)  // (live eyes: a part of a room copied holds the launch size)
-        live_copy_part(state_of(l), dst->pResource, x, y, src->pResource, box);
+    UINT liveX = x, liveY = y;  // (live eyes: a part of a room copied moved into the region, slice 0 only)
+    const D3D12_BOX* liveBox = box;
+    D3D12_BOX liveMoved{};
+    bool liveSkip = false;
+    if (!ownCalls && dst && src && dst->pResource && src->pResource && opts.liveEyes)
+        live_copy_move(state_of(l), dst, liveX, liveY, src, liveBox, liveMoved, liveSkip);
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && dst && dst->pResource && mask_writers_on())
         mask_writer_seen(l, state_of(l), dst->pResource, "a copy (CopyTextureRegion)", nullptr, false);
@@ -7143,7 +7167,7 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
             ReleaseSRWLockExclusive(&copyCensusLock);
         }
     }
-    copyRegionOriginal(l, dst, x, y, z, src, box);
+    if (!liveSkip) copyRegionOriginal(l, dst, liveX, liveY, z, src, liveBox);
     if (!ownCalls && ghostProbeOn.load(std::memory_order_relaxed)) ghost_copy_seen(l, dst, src, box);
     if (!ownCalls && !passing && dst && src && dst->pResource && src->pResource && !box && !x && !y && !z &&
         dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
@@ -24081,11 +24105,15 @@ void live_second() {
     static uint64_t lastScaled = 0, lastCleared = 0;
     const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),
                    cl = liveOutsideClears.load(std::memory_order_relaxed);
-    if (sc == lastScaled && cl == lastCleared) return;
-    logf("d3d12 multiview: live eyes: last second: passes scaled %llu, outside clears %llu",
-         static_cast<unsigned long long>(sc - lastScaled), static_cast<unsigned long long>(cl - lastCleared));
+    static uint64_t lastMoved = 0;
+    const uint64_t mo = liveMovedCopies.load(std::memory_order_relaxed);
+    if (sc == lastScaled && cl == lastCleared && mo == lastMoved) return;
+    logf("d3d12 multiview: live eyes: last second: passes scaled %llu, outside clears %llu, copies moved %llu",
+         static_cast<unsigned long long>(sc - lastScaled), static_cast<unsigned long long>(cl - lastCleared),
+         static_cast<unsigned long long>(mo - lastMoved));
     lastScaled = sc;
     lastCleared = cl;
+    lastMoved = mo;
 }
 
 void frame(const Geometry& given) {

@@ -294,6 +294,39 @@ void set_checks() {
     check(!fg, "live eyes: the control: another hold asks for no set");
 }
 
+// Copies between rooms moved into the region (live_move_copy) at 50% of 2076x1667 (1024x832): the right eye copied
+// onto the left one lands from x 1024 (both packed); the left eye to the right, at 1024; a box within the right eye at
+// its moved place in both; a half-size room (1038 wide eyes) by its own eye width. Control: a 3-pixel box at x 1 can't
+// move to whole pixels (its size 1, its place 2): refused, so the launch size holds.
+void copy_checks() {
+    const mv::LiveEyes le = mv::live_eye_size(2076, 1667, 0.5, 0.5);
+    UINT ox = 0, oy = 0;
+    D3D12_BOX b{};
+    bool empty = false;
+    const char* why = nullptr;
+    const D3D12_BOX right{2076, 0, 0, 4152, 1667, 1};
+    const bool r2l = mv::live_move_copy(le, 4152, 1667, 4152, 1667, 0, 0, &right, ox, oy, b, empty, why) && !empty &&
+                     b.left == 1024 && b.right == 2048 && b.bottom == 832 && ox == 0 && oy == 0;
+    const D3D12_BOX left{0, 0, 0, 2076, 1667, 1};
+    const bool l2r = mv::live_move_copy(le, 4152, 1667, 4152, 1667, 2076, 0, &left, ox, oy, b, empty, why) &&
+                     b.left == 0 && b.right == 1024 && ox == 1024;
+    const D3D12_BOX part{2178, 200, 0, 2378, 400, 1};
+    const bool inEye = mv::live_move_copy(le, 4152, 1667, 4152, 1667, 2178, 200, &part, ox, oy, b, empty, why) &&
+                       ox == b.left && oy == b.top && b.left > 1024 && b.right < 2048;
+    const D3D12_BOX half{1038, 0, 0, 2076, 834, 1};
+    const bool halfOk = mv::live_move_copy(le, 2076, 834, 2076, 834, 0, 0, &half, ox, oy, b, empty, why) &&
+                        b.left == 512 && b.right == 1024 && b.bottom == 416;
+    const bool ok = r2l && l2r && inEye && halfOk;
+    std::printf("live-eyes gate copies: right->left=%d left->right=%d box in an eye=%d half-size room=%d -> %s\n",
+                r2l ? 1 : 0, l2r ? 1 : 0, inEye ? 1 : 0, halfOk ? 1 : 0, ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: copies between rooms moved into the region");
+    const D3D12_BOX tiny{0, 0, 0, 3, 1667, 1};
+    const bool refused = !mv::live_move_copy(le, 4152, 1667, 4152, 1667, 1, 0, &tiny, ox, oy, b, empty, why) && why;
+    std::printf("live-eyes gate copies control: a box that can't move to whole pixels refused=%d (%s) -> %s\n",
+                refused ? 1 : 0, why ? why : "", refused ? "FAIL as it must" : "CHECK");
+    check(refused, "live eyes: the control: a box that doesn't move to whole pixels is refused (held)");
+}
+
 // A shader's cbuffer as its eyes' dispatch reads it at the region: ACE's rules for `shader` planned against a root CBV
 // b0, applied to `words` (rows of four floats). `withAdds` false: the add rules left out (the control).
 std::vector<float> ace_patched(uint64_t shader, std::vector<float> words, const mv::LiveFactors& f, bool withAdds,
@@ -462,6 +495,7 @@ int SIM_QVFR_TEST_MAIN() {
     hold_checks();
     const_checks();
     set_checks();
+    copy_checks();
     matrix_checks();
     groups_checks();
     return test_result();

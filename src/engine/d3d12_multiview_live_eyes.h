@@ -206,3 +206,47 @@ inline LiveHold live_set_hold(bool wants, bool setInUse, const char* refused) {
     return refused ? LiveHold::kNoSet : LiveHold::kWaitSet;
 }
 }  // namespace simqvfr::mv12
+
+namespace simqvfr::mv12 {
+// A copy's place in a room moved into the region (a room `width` wide holds two eyes side by side, `height` high): x by
+// its eye (e x the room's live eye width + its x in the eye x fx), y x fy, each to the nearest pixel. The atlas's rooms
+// map exactly (the region's own sizes); a room of another size by its own eye width x the share.
+inline uint32_t live_move_x(const LiveEyes& le, uint64_t x, uint32_t width) {
+    const uint64_t eye = width / 2;
+    if (!le.on() || !eye) return static_cast<uint32_t>(x);
+    const uint64_t live = std::min<uint64_t>(eye, static_cast<uint64_t>(std::llround(eye * le.fx())));
+    const uint64_t e = x >= eye ? 1 : 0;
+    const uint64_t in = std::min<uint64_t>(x - e * eye, eye);
+    return static_cast<uint32_t>(e * live + static_cast<uint64_t>(std::llround(static_cast<double>(in) * live / eye)));
+}
+inline uint32_t live_move_y(const LiveEyes& le, uint64_t y, uint32_t height) {
+    if (!le.on() || !height) return static_cast<uint32_t>(y);
+    const uint64_t live = std::min<uint64_t>(height, static_cast<uint64_t>(std::llround(height * le.fy())));
+    return static_cast<uint32_t>(std::llround(static_cast<double>(std::min<uint64_t>(y, height)) * live / height));
+}
+// A copy between two rooms (sizes as the game made them): the source box (null: the whole source) and the destination
+// point moved into the region. False with `why`: it can't be moved to whole pixels (the box's moved size differs from
+// its moved place in the destination). `empty`: nothing of it lies in the region (skipped).
+inline bool live_move_copy(const LiveEyes& le, uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, UINT x,
+                           UINT y, const D3D12_BOX* box, UINT& ox, UINT& oy, D3D12_BOX& ob, bool& empty,
+                           const char*& why) {
+    why = nullptr;
+    empty = false;
+    const D3D12_BOX b = box ? *box : D3D12_BOX{0, 0, 0, srcW, srcH, 1};
+    ob = {live_move_x(le, b.left, srcW),  live_move_y(le, b.top, srcH),    b.front,
+          live_move_x(le, b.right, srcW), live_move_y(le, b.bottom, srcH), b.back};
+    ox = live_move_x(le, x, dstW);
+    oy = live_move_y(le, y, dstH);
+    const uint32_t ex = live_move_x(le, uint64_t{x} + (b.right - b.left), dstW);
+    const uint32_t ey = live_move_y(le, uint64_t{y} + (b.bottom - b.top), dstH);
+    if (ob.right <= ob.left || ob.bottom <= ob.top) {
+        empty = true;
+        return true;
+    }
+    if (ex - ox != ob.right - ob.left || ey - oy != ob.bottom - ob.top) {
+        why = "its box doesn't move to whole pixels at this share (its size and its place in the destination differ)";
+        return false;
+    }
+    return true;
+}
+}  // namespace simqvfr::mv12

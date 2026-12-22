@@ -613,9 +613,12 @@ pass and switches them in. What each side does:
   clears of a room are scaled as the viewports are. Held (the launch size from the next frame on, the shader or reason
   named once): a dispatch that writes a room with no rule (found by the post stage), a draw into room textures whose
   pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch of a pass with
-  rules (its group count is the GPU's), a copy that names a part of a room (box or place: not moved yet), a pass with
-  room and other targets at once. Log: `... live eyes: shader H: <why>: the launch size held from the next frame on`
-  and the second's line's `dispatches cut N, rect clears scaled N`.
+  rules (its group count is the GPU's), a part of a room copied to or from a texture that isn't a room, a room's mip
+  past 0 copied by part, a box that doesn't move to whole pixels at the share, a pass with room and other targets at
+  once. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
+  its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
+  eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
+  clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N, copies moved N`.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
