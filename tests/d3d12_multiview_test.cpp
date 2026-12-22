@@ -14129,6 +14129,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 703), cpuAt(stage.Get(), 2),
                                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     constexpr float kMask = 0.375f;
+                    // (`between`: recorded after the reads are made readable, before the draw: an upscaler's hand-back)
+                    std::function<void()> between;
                     auto aceFinal = [&](ID3D12PipelineState* pso, bool table4) {  // (the scene drawn first: record)
                         r.allocator->Reset();
                         r.list->Reset(r.allocator.Get(), pso);
@@ -14148,6 +14150,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                             D3D12_RESOURCE_STATE_RENDER_TARGET,
                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
                         r.list->ResourceBarrier(4, b4);
+                        if (between) between();
                         const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
                         r.list->ClearRenderTargetView(swRtv, grey, 0, nullptr);
                         r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
@@ -14626,6 +14629,104 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                               "focus textures: a load beside the pixel, a scaled SV_Position and a same-pixel load of "
                               "a texture we don't replace each refuse the set");
                         mv::frame_from(g, 1.0, 0);
+                    }
+                    // ---- The upscaler in use (focus_source each frame, its output handed back into M's focus views,
+                    // read by the final pass): live size changes with no hand-back in the first frame of each new set.
+                    // Every image shown carries the hand-back (M's channel = the upscaled value), never M's own content:
+                    // the last good image is held meanwhile. Control: that hold off, the unprocessed frames show.
+                    {
+                        mv::set_stages(mv::kStagePost | mv::kStageDlss, false);
+                        constexpr float kUp = 0.8f;
+                        std::map<uint64_t, ComPtr<ID3D12Resource>> upBySize;  // (the upscaled image, cleared)
+                        ComPtr<ID3D12DescriptorHeap> upHeap;
+                        const D3D12_DESCRIPTOR_HEAP_DESC uhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                        r.device->CreateDescriptorHeap(&uhd, IID_PPV_ARGS(&upHeap));
+                        bool handNow = true;
+                        int handedN = 0;
+                        between = [&]() {
+                            mv::FocusSource src{};
+                            if (!mv::focus_source(r.list.Get(), mTex.Get(), src) || !handNow) return;
+                            for (int e = 0; e < 2; ++e) {
+                                const UINT w = src.rect[e][2], h = src.rect[e][3];
+                                ComPtr<ID3D12Resource>& up = upBySize[uint64_t(w) << 32 | h];
+                                if (!up) {
+                                    D3D12_RESOURCE_DESC ud = md;
+                                    ud.Width = w, ud.Height = h;
+                                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ud,
+                                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                      IID_PPV_ARGS(&up));
+                                }
+                                r.device->CreateRenderTargetView(up.Get(), &mrv,
+                                                                 upHeap->GetCPUDescriptorHandleForHeapStart());
+                                const float uc[4] = {kUp, 0, 0, 0};
+                                r.list->ClearRenderTargetView(upHeap->GetCPUDescriptorHandleForHeapStart(), uc, 0,
+                                                              nullptr);
+                                handedN += mv::focus_hand_back(r.list.Get(), mTex.Get(), e, up.Get(),
+                                                               D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            }
+                        };
+                        // The image's G channel (M, read at TEXCOORD) over every pixel: counts of the upscaled value
+                        // and of anything else.
+                        auto upscaled = [&](int& other) {
+                            other = 0;
+                            ID3D12Resource* img = nullptr;
+                            D3D12_RESOURCE_STATES st{};
+                            if (!mv::debug_image(img, st) || !img) return -1;
+                            const UINT iw = UINT(img->GetDesc().Width), ih = img->GetDesc().Height;
+                            UINT pitch = 0;
+                            const std::vector<uint8_t> q = bytesP(img, st, iw, ih, pitch);
+                            int ok = 0;
+                            for (UINT y = 0; y < ih; ++y)
+                                for (UINT x = 0; x < iw; ++x)
+                                    (close_to(q[y * pitch + x * 4 + 1] / 255.0, srgb(kUp), 2.5 / 255) ? ok : other) +=
+                                        1;
+                            return ok;
+                        };
+                        const double sizes[] = {3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 1.0, 1.0, 3.5, 3.5, 3.5, 4.0, 4.0};
+                        auto sweepUp = [&](int& shownN, int& unprocessed, int& skipped) {
+                            shownN = unprocessed = skipped = 0;
+                            double setFor = 1.0,
+                                   setBefore = 1.0;  // (the density the list's set was made for, and before)
+                            mv::frame_from(g, 1.0, 0);
+                            for (const double d : sizes) {
+                                handNow = !(setFor >= 3.0 && setFor != setBefore);  // (a new set's first frame: none)
+                                skipped += handNow ? 0 : 1;
+                                frame(d, acePso.Get(), true);
+                                setBefore = setFor;
+                                setFor = d;
+                                int other = 0;
+                                const int ok = upscaled(other);
+                                if (ok < 0) continue;
+                                ++shownN;
+                                unprocessed += other ? 1 : 0;
+                            }
+                        };
+                        const int holdLines0 = log_count("focus textures: focus image held: no hand-back");
+                        int shownA = 0, unprocA = 0, skipA = 0, shownB = 0, unprocB = 0, skipB = 0;
+                        sweepUp(shownA, unprocA, skipA);
+                        const int holdLines = log_count("focus textures: focus image held: no hand-back") - holdLines0;
+                        mv::focus_textures_hand_hold_off(true);
+                        sweepUp(shownB, unprocB, skipB);
+                        mv::focus_textures_hand_hold_off(false);
+                        between = nullptr;
+                        const int upErr = errors("focus textures: the upscaler's first frames");
+                        const bool upOk = skipA >= 3 && shownA >= 6 && unprocA == 0 && shownA == 13 && holdLines >= 1 &&
+                                          handedN > 0 && upErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus-textures first hand-back: %zu frames, %d without a hand-back, "
+                            "shown=%d unprocessed=%d, hold lines=%d, errors=%d -> %s\n",
+                            sizeof(sizes) / sizeof(sizes[0]), skipA, shownA, unprocA, holdLines, upErr,
+                            upOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n",
+                                    log_last("focus textures: focus image held: no hand-back").c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus-textures first hand-back control: the hold off, shown=%d "
+                            "unprocessed=%d -> %s\n",
+                            shownB, unprocB, unprocB > 0 ? "FAIL as it must" : "CHECK (nothing unprocessed shown)");
+                        check(upOk && unprocB > 0,
+                              "focus textures: with the upscaler in use, no frame shows the focus views before the "
+                              "first hand-back into their set (the last good image held)");
+                        mv::set_stages(mv::kStagePost, false);
                     }
                     mv::set_focus_textures(false);
                     mv::focus_textures_settle_ms(500);

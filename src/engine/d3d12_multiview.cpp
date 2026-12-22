@@ -376,6 +376,7 @@ enum Said {
     kSayCompRefuse,      // (focus textures: a refusal by a list of a set no longer in use, ignored)
     kSayCompFinal,       // (focus textures: the final pass or the composite drawn over the list's set)
     kSayCompComposite,   // (... the composite)
+    kSayCompHold,        // (focus textures: the focus image held for a set without a hand-back)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3757,6 +3758,11 @@ void comp_refuse(const char* why, const CompSet* set) {
 // comp_frame's watch: the upscaler's focus inputs taken from focus textures, and hand-backs put into them, since the
 // last frame.
 std::atomic<bool> compSourced{false}, compHanded{false};
+std::atomic<uint64_t> compSourcedFrame{0};  // (the frame the upscaler or focus AA last took a focus input: in use)
+std::atomic<uint64_t> compHandedEpoch{0};   // the set the last hand-back into a focus texture went into
+std::atomic<uint64_t> compHeldFrame{0};     // the last frame a focus image was held for a set without a hand-back
+std::atomic<bool> compHandHoldOff{false};   // (the tests' control: that hold off)
+constexpr uint32_t kCompHoldFrames = 30;    // (as long as the refusal for no hand-back waits)
 std::atomic<uint32_t> compNoHandNow{0};  // (comp_frame's count, read by the final pass: its focus image held while > 0)
 void comp_skip(uint8_t why) {
     if (why >= kCompSkips) why = kCompSkipNoTexture;
@@ -4632,6 +4638,7 @@ struct PostPlan {
     // Focus textures: the final pass drawn over the list's set's size; the focus textures its remade tables read (each
     // moved to a shader-read state before the draw: final_begin, the deferred redraw).
     bool comp = false;
+    uint64_t compEpoch = 0;
     Companion* compReads[8] = {};
     uint32_t nCompReads = 0;
 };
@@ -16078,7 +16085,10 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
     copyRegionOriginal(l, &dst, rect[eye][0], rect[eye][1], 0, &src, &box);
     if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
     bump(kHandBacks);
-    if (at.comp) compHanded.store(true, std::memory_order_relaxed);
+    if (at.comp) {
+        compHanded.store(true, std::memory_order_relaxed);
+        compHandedEpoch.store(ls.compEpoch, std::memory_order_relaxed);
+    }
     if (say(kSayHandBack, 8))
         logf("d3d12 multiview: dlss: focus view %d's upscaled image put into room texture %p's %s (%ux%u at %u,0)", eye,
              static_cast<void*>(room), at.comp ? "focus texture" : "slice 1", box.right, box.bottom, rect[eye][0]);
@@ -17394,6 +17404,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         if (!why && s.vpN != 1) why = "it sets more than one viewport";
         if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
         plan.comp = s.comp != nullptr;
+        plan.compEpoch = s.compEpoch;
         if (!why && plan.comp && !comp_draw_area(g, atlasVp, plan.vp, plan.sc)) {
             why = "focus textures: the final pass isn't drawn over the whole atlas (per eye): the set refused";
             comp_refuse_pass(s, "a final pass not drawn over the whole atlas (a per-eye viewport)");
@@ -17423,10 +17434,6 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             transient = kTrComp;
         }
         // (... and while the upscaler hands nothing back into them: held until it does or the set is refused)
-        if (!why && plan.comp && compNoHandNow.load(std::memory_order_relaxed)) {
-            why = "focus textures: the upscaler handed nothing back into them last frame";
-            transient = kTrComp;
-        }
         if (!why && list_slot(s) == UINT32_MAX) {
             why = "focus textures: its list's frame constants are gone from the ring";
             transient = kTrComp;
@@ -18125,6 +18132,25 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
     if (post_fallback()) {        // (seen: the post source is back from the next frame on)
         post.finalThis.fetch_add(1, std::memory_order_relaxed);
         return;
+    }
+    // Focus textures, the upscaler or focus AA in use: until a hand-back went into this set (its first frames, a size
+    // change), or none this frame after a frame without one, the last good image held (never the unprocessed views).
+    // In our deferred list this is decided after its own hand-back.
+    if (plan.comp && !compHandHoldOff.load(std::memory_order_relaxed)) {
+        const uint64_t now = frames.load(std::memory_order_relaxed);
+        const bool inUse = now <= compSourcedFrame.load(std::memory_order_relaxed) + 2;
+        const bool unhanded = compHandedEpoch.load(std::memory_order_relaxed) != plan.compEpoch ||
+                              (compNoHandNow.load(std::memory_order_relaxed) && !compHanded.load());
+        if (inUse && unhanded) {  // (not a passing hold of the source: the last good image stays shown)
+            post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (a final pass was drawn: its source stays)
+            if (compHeldFrame.exchange(now, std::memory_order_relaxed) + 1 < now && say(kSayCompHold, 16))
+                logf(
+                    "d3d12 multiview: focus textures: focus image held: no hand-back into set %llu yet (%s): the last "
+                    "good image shown, up to %u frames",
+                    static_cast<unsigned long long>(plan.compEpoch), again ? "our deferred list" : "the game's list",
+                    kCompHoldFrames);
+            return;
+        }
     }
     const Room ours{copyFormat, 1, 1, 0};
     const uint64_t before = debug.copies.load();
@@ -21924,7 +21950,9 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     // (no copy for over two frames: the source stopped, e.g. a menu without the passes: the eyes alone, never an old
     // focus image)
     // (the post path: only a source shown by the gate; a passing hold within it is the gate's, the chain off)
-    const bool stale = frames.load() > debug.copyFrame.load() + 2;
+    // (focus textures waiting for their first hand-back: the last good image kept as long as that wait may last)
+    const bool compHold = frames.load() <= compHeldFrame.load(std::memory_order_relaxed) + 1;
+    const bool stale = frames.load() > debug.copyFrame.load() + (compHold ? kCompHoldFrames : 2);
     const bool notShown = msaaFocusOff.load(std::memory_order_relaxed) ||
                           (fromFinal && (post.from.load() == static_cast<int>(FocusFrom::kNone) ||
                                          (opts.postChain && post.held.load()) || post_blocked()));
@@ -22252,6 +22280,9 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
 void focus_textures_scale_off(bool off) {
     compScaleOff.store(off);
 }
+void focus_textures_hand_hold_off(bool off) {
+    compHandHoldOff.store(off);
+}
 void focus_textures_final_atlas_vp(bool on) {
     compAtlasVp.store(on);
 }
@@ -22384,6 +22415,7 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
         out.stateFrom = 1;
         compSourced.store(true, std::memory_order_relaxed);
         bump(kFocusSources);
+        compSourcedFrame.store(frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
         if (say(kSaySource, 8))
             logf(
                 "d3d12 multiview: dlss: texture %p's focus views are in room texture %p's focus texture %p (%ux%u, "
@@ -22418,6 +22450,7 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
         out.carriedWhy = why ? why : "closed last, not necessarily submitted last";
     }
     bump(kFocusSources);
+    compSourcedFrame.store(frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (say(kSaySource, 8))
         logf("d3d12 multiview: dlss: texture %p's focus views are in room texture %p (%s; fmt %d, state 0x%x %s)",
              static_cast<void*>(resource), static_cast<void*>(room),

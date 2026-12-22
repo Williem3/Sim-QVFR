@@ -483,6 +483,8 @@ void focus_textures_scale_off(bool off);
 void focus_textures_refuse_any_epoch(bool on);
 // (the tests' control) the final pass over a focus texture drawn at the atlas's viewport (its UV over the atlas).
 void focus_textures_final_atlas_vp(bool on);
+// (the tests' control) no hold of the focus image for a set the upscaler hasn't handed back into yet.
+void focus_textures_hand_hold_off(bool off);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
