@@ -609,13 +609,13 @@ void log_replay_checks() {
         uint32_t eyeW = 0, eyeH = 0;
         for (std::string line; std::getline(in, line);) {
             if (const size_t at = line.find("offered view 0 "); at != std::string::npos)
-                std::sscanf(line.c_str() + at + 15, "%ux%u", &eyeW, &eyeH);
+                sscanf_s(line.c_str() + at + 15, "%ux%u", &eyeW, &eyeH);
             const size_t p = line.find("multiview: post: pipeline ");
             if (p == std::string::npos || line.find(" 0000000000000000 dispatch ") == std::string::npos || !eyeW)
                 continue;
             ++lines;
             char a[24] = {}, b[24] = {}, c[24] = {};
-            if (std::sscanf(line.c_str() + p + 26, "%23s %23s %23s", a, b, c) != 3) continue;
+            if (sscanf_s(line.c_str() + p + 26, "%23s %23s %23s", a, 24u, b, 24u, c, 24u) != 3) continue;
             const uint64_t h = std::strtoull(b, nullptr, 16);
             if (ruled.count(h)) continue;
             mv::LiveDispatchFacts f;
@@ -634,7 +634,7 @@ void log_replay_checks() {
                 const size_t sp = line.find(' ', o + 12);
                 unsigned long long w = 0;
                 unsigned hh = 0;
-                if (sp != std::string::npos && std::sscanf(line.c_str() + sp + 1, "%llux%u", &w, &hh) == 2) {
+                if (sp != std::string::npos && sscanf_s(line.c_str() + sp + 1, "%llux%u", &w, &hh) == 2) {
                     f.outs[0] = {hh <= 1, w, hh};  // (a buffer prints its bytes x 1)
                     f.n = 1;
                 }
