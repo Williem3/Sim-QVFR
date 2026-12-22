@@ -178,6 +178,36 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
     check(taken == 3 && launchWrong == 0 && idle && !launchFocus.empty(),
           "live constants: at the launch size the eyes as before, nothing copied or bound");
     errors("live constants at 100%");
+    {  // The census of draws at the launch size: the stereo pixel shader with no rule (rules for another shader only):
+        // off, not named (the control); on, named once, the eyes as drawn, no hold.
+        mv::LiveRule other = rule;
+        other.shader = 0x5555;
+        mv::set_live_constants({other});
+        char pneedle[64];
+        std::snprintf(pneedle, sizeof(pneedle), "census: would hold: ps %016llx",
+                      static_cast<unsigned long long>(rule.shader));
+        mv::set_live_census(false);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        const bool offNamed = !log_last_here(pneedle).empty();
+        mv::set_live_census(true);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        const bool named = !log_last_here(pneedle).empty();
+        const int cwrong = wrong_eyes(kEye, kEye, false);
+        mv::frame_from(g, 3.0, 0);
+        const bool cok = named && cwrong == 0 && mv::live_eyes_state().hold == 0;
+        std::printf("d3d12 multiview gate live-census draws: at the launch size, named=%d, eyes wrong=%d -> %s\n",
+                    named ? 1 : 0, cwrong, cok ? "PASS" : "CHECK");
+        check(cok, "live census: a draw that would hold named at the launch size, nothing drawn changed");
+        std::printf("d3d12 multiview gate live-census draws control: the census off, named=%d -> %s\n",
+                    offNamed ? 1 : 0, !offNamed ? "FAIL as it must" : "CHECK");
+        check(!offNamed, "live census: the control: off, no draw is named");
+        mv::set_live_census(false);
+        mv::set_live_constants(rules);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+    }
     bool allOk = true;
     for (const double share : {0.75, 0.5}) {
         const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
@@ -748,6 +778,42 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     mv::focus_textures_settle_ms(0);
     mv::live_eyes_settle(1);
     mv::set_stages(mv::kStagePost, true);
+    // The census at the launch size (live periphery not asked): off, the room pass isn't named; on, the pass outside
+    // the eyes is, once, its output as the game's and no hold.
+    {
+        char cneedle[64];
+        std::snprintf(cneedle, sizeof(cneedle), "census: would hold: cs %016llx",
+                      static_cast<unsigned long long>(hash));
+        mv::set_eye_region(1, 1);
+        mv::set_live_census(false);
+        for (int i = 0; i < 2; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            pass(1);
+        }
+        const bool offNamed = !log_last_here(cneedle).empty();
+        mv::set_live_census(true);
+        for (int i = 0; i < 2; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            pass(0);
+        }
+        mv::frame_from(g, 3.0, 0);
+        const std::string cline = log_last_here(cneedle);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        const bool named =
+            cline.find("writes a room=0") != std::string::npos && cline.find("dispatch 5x3x1") != std::string::npos;
+        const int cwrong = wrong_env();
+        const bool cok = named && cwrong == 0 && st.hold == 0 && !offNamed;
+        std::printf(
+            "d3d12 multiview gate live-census dispatch: at the launch size, named=%d (writes a room=0), output "
+            "wrong=%d, "
+            "hold=%d -> %s\n",
+            named ? 1 : 0, cwrong, st.hold, cok ? "PASS" : "CHECK");
+        check(cok, "live census: a dispatch that would hold named at the launch size, nothing drawn changed");
+        std::printf("d3d12 multiview gate live-census dispatch control: the census off, named=%d -> %s\n",
+                    offNamed ? 1 : 0, !offNamed ? "FAIL as it must" : "CHECK");
+        check(!offNamed, "live census: the control: off, nothing is named");
+        mv::set_live_census(false);
+    }
     // Control: no rule, a pass that writes no room: held all the same (the run's hold), named with its call once.
     const bool noRuleLive = frames(0.75, 0);
     char needle[64];

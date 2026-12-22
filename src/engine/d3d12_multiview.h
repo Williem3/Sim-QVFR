@@ -787,6 +787,10 @@ void set_flags_eyes_game(bool on);
 // region; 0: the focus textures for the region as before (d3d12_multiview_live_eyes.h live_slice1_refused). Logged
 // on a change.
 void set_live_slice1(bool on);
+// [experiment] ace_multiview_live_census (live, 0 by default): every dispatch and every draw into room textures judged
+// as live periphery would judge it, at any size and with live periphery never asked, nothing drawn changed: each shader
+// that would hold the launch size named once a session ("live eyes: census: would hold: ..."). Logged on a change.
+void set_live_census(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

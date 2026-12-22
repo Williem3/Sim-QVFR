@@ -653,7 +653,12 @@ pass and switches them in. What each side does:
   threads AxBxC: <why>; writes <texture P WxHxD fmt F (a room) | buffer P N B, ...> (each shader named once a
   session)`, `... live eyes: no rule: ps H (vs V, pipeline P): a draw into room textures; draws into <rooms> ...`,
   `... live eyes: a new share asked (x% x y%): held still at the launch size, no new try (...)` and `... live eyes:
-  shader H's pass tried again: ...`. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
+  shader H's pass tried again: ...`. To find every shader your rules miss in one drive, set `[experiment]
+  ace_multiview_live_census=1` (live, 0 by default; appended 2026-12-22): each dispatch and each draw into room
+  textures is judged as live periphery would judge it, at any size and with live periphery never asked, nothing drawn
+  changed and nothing held, and each shader that would hold is named once a session: `... live eyes: census: would
+  hold: cs H (pipeline P) dispatch XxYxZ, threads AxBxC: <why>; writes a room=0|1: ...` and `... live eyes: census:
+  would hold: ps H (vs V, pipeline P): <why>; draws into <rooms> ...`. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
   its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
   eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
   clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N (compute rooms N), copies moved

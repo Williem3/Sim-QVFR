@@ -622,6 +622,12 @@ void set_live_slice1(bool on) {
                 : "off: the focus textures for a live region, as before",
              on ? 1 : 0);
 }
+void set_live_census(bool on) {
+    if (liveCensusOn.exchange(on) != on)
+        logf("d3d12 multiview: live eyes: census %s (ace_multiview_live_census=%d)",
+             on ? "on: each shader that would hold live periphery named once a session, nothing drawn changed" : "off",
+             on ? 1 : 0);
+}
 void set_rain_switches(bool flagsWidth, bool oitComposite) {
     const bool a = flagsWidthOn.exchange(flagsWidth), b = oitCompositeOn.exchange(oitComposite);
     if (a != flagsWidth || b != oitComposite)

@@ -69,6 +69,56 @@ void live_unruled_dispatch_say(const ListState& s, uint64_t h, const UINT (&grou
         static_cast<unsigned long long>(h), static_cast<const void*>(s.gamePso), groups[0], groups[1], groups[2], n[0],
         n[1], n[2], why, writes.c_str(), s.writesKnown ? "" : " (not all seen: tables unbounded or not recorded)");
 }
+// Why a live region would hold at the dispatch now running (null: it is served), the shader named. `room`: it writes
+// a room texture; `planHolds`: a plan that holds counts too (live_bind says those itself on the live path).
+struct LiveVerdict {
+    const char* why = nullptr;
+    uint64_t shader = 0, vs = 0;
+};
+LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
+    LiveVerdict v;
+    const LivePlan* plan = live_plan_of(s, true);
+    if (plan && plan->known) {
+        v.shader = plan->shader;
+        if (plan->hold)
+            v.why = planHolds ? plan->why.c_str() : nullptr;
+        else if (room && plan->wholeGroups && plan->params.empty() && plan->edits.empty())
+            v.why = "its rules leave it whole (groups as given, nothing patched) and it writes a room texture";
+        return v;
+    }
+    v.shader = cs_hash(s.gamePso);
+    if (!v.shader) {
+        AcquireSRWLockShared(&livePipesLock);
+        if (const auto it = livePipes.find(s.gamePso); it != livePipes.end() && it->second.n)
+            v.shader = it->second.sh[0].hash;
+        ReleaseSRWLockShared(&livePipesLock);
+    }
+    v.why = room             ? "a dispatch with no rule writes a room texture"
+            : !s.writesKnown ? "a dispatch with no rule may write a room texture (its writes aren't all seen)"
+                             : "a dispatch with no rule ran in the eyes' frame (it writes no room texture: a rule must "
+                               "say it is safe)";
+    return v;
+}
+// A draw into room textures: why a live region would hold at it (a pixel shader with no rule, or a plan that holds).
+// A draw without a pixel shader writes depth only, by NDC: the scaled viewport serves it.
+LiveVerdict live_draw_verdict(ListState& s, bool planHolds) {
+    LiveVerdict v;
+    bool any = false;
+    AcquireSRWLockShared(&livePipesLock);
+    if (const auto it = livePipes.find(s.gamePso); it != livePipes.end())
+        for (uint32_t i = 0; i < it->second.n; ++i) {
+            if (it->second.sh[i].stage == kLiveStagePs) v.shader = it->second.sh[i].hash, any = true;
+            if (it->second.sh[i].stage == kLiveStageVs) v.vs = it->second.sh[i].hash;
+        }
+    ReleaseSRWLockShared(&livePipesLock);
+    const LivePlan* plan = live_plan_of(s, false);
+    if (plan && plan->known) {
+        if (plan->hold && planHolds) v.why = plan->why.c_str();
+        return v;
+    }
+    if (any) v.why = "a draw into room textures has no rule for its pixel shader";
+    return v;
+}
 // After an eye dispatch in post territory (post_after took it: every dispatch with a geometry): with rules given and
 // none for its shader, the launch size from the next frame on (an unknown pass never gives a broken picture), held
 // still until the rooms, the post path or the rules change. A shader its rules leave whole (groups as given, nothing
@@ -76,26 +126,48 @@ void live_unruled_dispatch_say(const ListState& s, uint64_t h, const UINT (&grou
 void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     LiveEyes le;
     if (!post || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
-    const LivePlan* plan = live_plan_of(s, true);
-    const bool room = s.liveUavN != 0;
-    if (plan && plan->known) {
-        if (!room || plan->hold || !plan->wholeGroups || !plan->params.empty() || !plan->edits.empty()) return;
-        const char* why = "its rules leave it whole (groups as given, nothing patched) and it writes a room texture";
-        live_unruled_dispatch_say(s, plan->shader, groups, why);
-        return live_hold_pass(LiveHold::kPass, plan->shader, why, true);
-    }
-    uint64_t h = cs_hash(s.gamePso);
-    if (!h) {
-        AcquireSRWLockShared(&livePipesLock);
-        if (const auto it = livePipes.find(s.gamePso); it != livePipes.end() && it->second.n) h = it->second.sh[0].hash;
-        ReleaseSRWLockShared(&livePipesLock);
-    }
-    const char* why = room             ? "a dispatch with no rule writes a room texture"
-                      : !s.writesKnown ? "a dispatch with no rule may write a room texture (its writes aren't all seen)"
-                                       : "a dispatch with no rule ran in the eyes' frame (it writes no room texture: a "
-                                         "rule must say it is safe)";
-    live_unruled_dispatch_say(s, h, groups, why);
-    live_hold_pass(LiveHold::kPass, h, why, true);
+    const LiveVerdict v = live_dispatch_verdict(s, s.liveUavN != 0, false);
+    if (!v.why) return;
+    live_unruled_dispatch_say(s, v.shader, groups, v.why);
+    live_hold_pass(LiveHold::kPass, v.shader, v.why, true);
+}
+// The census ([experiment] ace_multiview_live_census, off unless 1): the same verdicts on every dispatch and every
+// draw into room textures, at any size, live periphery asked or not, nothing drawn changed and no hold set: each
+// shader that would hold named once a session (one drive gives the whole list).
+std::atomic<bool> liveCensusOn{false};
+std::atomic<uint64_t> liveCensusNamed{0};
+void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
+    if (!post || ownCalls || !liveRulesGen.load(std::memory_order_relaxed)) return;
+    bool room = false;
+    for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
+        room = room || room_of(static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    const LiveVerdict v = live_dispatch_verdict(s, room, true);
+    if (!v.why || !live_unruled_first(v.shader ^ kLiveStageCs ^ (1ull << 40))) return;
+    liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
+    uint32_t n[3] = {};
+    threads_of(s.gamePso, n);
+    std::string writes;
+    for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
+        live_describe(writes, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    logf(
+        "d3d12 multiview: live eyes: census: would hold: cs %016llx (pipeline %p) dispatch %ux%ux%u, threads "
+        "%ux%ux%u: %s; writes a room=%d: %s%s (each shader named once a session)",
+        static_cast<unsigned long long>(v.shader), static_cast<const void*>(s.gamePso), groups[0], groups[1], groups[2],
+        n[0], n[1], n[2], v.why, room ? 1 : 0, writes.empty() ? "none seen" : writes.c_str(),
+        s.writesKnown ? "" : " (not all seen: tables unbounded or not recorded)");
+}
+void live_census_draw(ListState& s) {
+    if (ownCalls || !s.roomTargets || !liveRulesGen.load(std::memory_order_relaxed)) return;
+    const LiveVerdict v = live_draw_verdict(s, true);
+    if (!v.why || !live_unruled_first(v.shader ^ kLiveStagePs ^ (1ull << 40))) return;
+    liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
+    std::string targets;
+    for (uint32_t i = 0; i < s.targetRoomsN; ++i) live_describe(targets, s.targetRooms[i]);
+    logf(
+        "d3d12 multiview: live eyes: census: would hold: ps %016llx (vs %016llx, pipeline %p): %s; draws into %s "
+        "(each shader named once a session)",
+        static_cast<unsigned long long>(v.shader), static_cast<unsigned long long>(v.vs),
+        static_cast<const void*>(s.gamePso), v.why, targets.empty() ? "rooms not recorded" : targets.c_str());
 }
 // A draw into room targets whose pixel shader has no rule while rules are given (a draw without a pixel shader writes
 // depth only, by NDC: the scaled viewport serves it).
@@ -104,18 +176,9 @@ void live_unknown_draw(ListState& s) {
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !s.roomTargets ||
         !live_list(s, le))
         return;
-    const LivePlan* plan = live_plan_of(s, false);
-    if (plan && plan->known) return;
-    uint64_t ps = 0, vs = 0;
-    bool any = false;
-    AcquireSRWLockShared(&livePipesLock);
-    if (const auto it = livePipes.find(s.gamePso); it != livePipes.end())
-        for (uint32_t i = 0; i < it->second.n; ++i) {
-            if (it->second.sh[i].stage == kLiveStagePs) ps = it->second.sh[i].hash, any = true;
-            if (it->second.sh[i].stage == kLiveStageVs) vs = it->second.sh[i].hash;
-        }
-    ReleaseSRWLockShared(&livePipesLock);
-    if (!any) return;
+    const LiveVerdict v = live_draw_verdict(s, false);
+    if (!v.why) return;
+    const uint64_t ps = v.shader, vs = v.vs;
     if (live_unruled_first(ps ^ kLiveStagePs)) {
         liveUnruledNamed.fetch_add(1, std::memory_order_relaxed);
         std::string targets;
@@ -126,7 +189,7 @@ void live_unknown_draw(ListState& s) {
             static_cast<unsigned long long>(ps), static_cast<unsigned long long>(vs),
             static_cast<const void*>(s.gamePso), targets.empty() ? "rooms not recorded" : targets.c_str());
     }
-    live_hold_pass(LiveHold::kPass, ps, "a draw into room textures has no rule for its pixel shader", true);
+    live_hold_pass(LiveHold::kPass, ps, v.why, true);
 }
 // A clear of a room's part (rects): the rects scaled into the region as the viewports are. `buf` holds them.
 const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, UINT n, const D3D12_RECT* r,

@@ -13,6 +13,8 @@ void set_rain_switches(bool flagsWidth, bool oitComposite);
 void set_flags_eyes_game(bool on);
 // [experiment] ace_multiview_live_slice1 (live): d3d12_multiview.h's.
 void set_live_slice1(bool on);
+// [experiment] ace_multiview_live_census (live): d3d12_multiview.h's.
+void set_live_census(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

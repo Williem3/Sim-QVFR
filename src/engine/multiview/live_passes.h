@@ -15,6 +15,7 @@ extern std::atomic<uint64_t> liveCutDispatches, liveRectClears;
 void live_dispatch_groups(ListState& s, UINT& x, UINT& y);
 unsigned long long cs_hash(const void* pso);  // (below)
 void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
+void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
 extern std::atomic<uint64_t> liveUnruledNamed;
 // An indirect dispatch of a pass the rules name: its group count is on the GPU (not cut here).
 inline void live_indirect_dispatch(ListState& s) {

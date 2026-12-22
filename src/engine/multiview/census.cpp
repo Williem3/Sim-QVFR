@@ -371,6 +371,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]);
     });
     live_unknown_dispatch(s, posted != PostOutcome::kNotPost, groups);  // (live eyes: a pass with no rule: held)
+    if (liveCensusOn.load(std::memory_order_relaxed)) live_census_dispatch(s, posted != PostOutcome::kNotPost, groups);
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)

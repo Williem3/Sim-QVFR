@@ -105,12 +105,16 @@ struct LiveBound {
 };
 void grp_param(ListState& s, UINT index, uint8_t kind, UINT64 v);  // (focus groups' record of root arguments: below)
 void live_unknown_draw(ListState& s);                              // (below)
+extern std::atomic<bool> liveCensusOn;
+extern std::atomic<uint64_t> liveCensusNamed;
+void live_census_draw(ListState& s);  // (live_passes.cpp)
 void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBound& b);
 void live_unbind(List* l, bool compute, const LiveBound& b);
 // An eye call: drawn or dispatched with the live constants (graphics: only into room targets, the passes the region
 // draws; compute: every dispatch a rule names). At the launch size, or with no rules, nothing more than the call.
 template <class F>
 void live_call(List* l, ListState& s, bool compute, F&& f) {
+    if (!compute && liveCensusOn.load(std::memory_order_relaxed)) live_census_draw(s);
     LiveEyes le;
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
         !live_list(s, le)) {
@@ -146,6 +150,7 @@ inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
 // In slice-1 mode (no focus textures for the region): the focus textures from the next frame on instead, kept until
 // the rooms, the post path or the rules change (live_ask).
 inline void live_shared(ListState& s) {
+    if (liveCensusOn.load(std::memory_order_relaxed)) live_census_draw(s);  // (the census: one call isn't live_call)
     const LivePlan* plan = nullptr;
     if (!live_patching(s, false, plan)) return;
     const bool slice1 = !s.comp && liveSlice1Now.load(std::memory_order_relaxed);

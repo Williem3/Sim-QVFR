@@ -362,6 +362,7 @@ struct LiveSettings {
     bool mvFlagsWidth = true, mvOitComposite = true;
     bool mvFlagsEyesGame = true;  // [experiment] ace_multiview_flags_eyes_game (mv12::set_flags_eyes_game)
     bool mvLiveSlice1 = true;     // [experiment] ace_multiview_live_slice1 (mv12::set_live_slice1)
+    bool mvLiveCensus = false;    // [experiment] ace_multiview_live_census (mv12::set_live_census)
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
     // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
     bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
