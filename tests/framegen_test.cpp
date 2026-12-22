@@ -29,6 +29,7 @@
 #include <wrl/client.h>
 #include "layer/layer.h"
 #include "log.h"
+#include "crash_print.h"
 #include "test_util.h"
 
 using namespace simqvfr::layer;
@@ -219,6 +220,7 @@ struct Run {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    install_crash_print();
     {  // The guards, in order.
         FramegenGuards g;
         check(framegen_block(g) == FramegenBlock::Off, "off when not asked for");
