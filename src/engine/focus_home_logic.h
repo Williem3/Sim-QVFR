@@ -204,11 +204,14 @@ inline void focus_texture_size(uint32_t askedW, uint32_t askedH, uint32_t& w, ui
 
 // When to make, keep or let go of them, fed once a frame. A new size (or need) is acted on once it held `settleMs`
 // (a slider drag makes them once, at the end); rooms made or released while they are in use make the set again at
-// once (every room in use has its texture or none is used). A failed creation is asked again after `retryFrames`
-// frames, or at once for another size.
+// once (every room in use has its texture or none is used). A failed creation is asked again for another size, when
+// rooms came or went, when the process's usage dropped by what the set needs (`freed`), else after a growing wait
+// (5 s, 15 s, then every 60 s): never a large allocation tried every few seconds. A growing set that failed while a
+// smaller one was in use is asked again once, at `retryAt`, after the old one was really let go.
 enum class TexAction : uint8_t { kKeep, kMake, kDrop };
 struct FocusTexturesPlan {
-    uint64_t settleMs = 500, retryFrames = 300;
+    static constexpr uint64_t kRetryMs[3] = {5000, 15000, 60000};
+    uint64_t settleMs = 500;
     bool on = false;  // in use (the size below)
     uint32_t w = 0, h = 0;
     bool wanted = false;
@@ -216,9 +219,13 @@ struct FocusTexturesPlan {
     uint64_t wantSince = 0;
     bool failed = false;
     uint32_t failW = 0, failH = 0;
-    uint64_t failFrame = 0;
+    uint64_t failMs = 0;
+    uint32_t failCount = 0;  // failures in a row at that size
+    uint64_t retryAt = 0;    // (a frame) the once-only retry after the old set went; 0: none
+    uint64_t retryWaitMs() const { return kRetryMs[failCount ? std::min<uint32_t>(failCount, 3) - 1 : 0]; }
 
-    TexAction step(bool needed, uint32_t sw, uint32_t sh, uint64_t nowMs, uint64_t frame, bool roomsChanged) {
+    TexAction step(bool needed, uint32_t sw, uint32_t sh, uint64_t nowMs, uint64_t frame, bool roomsChanged,
+                   bool freed = false) {
         if (!needed) sw = sh = 0;
         if (needed != wanted || sw != wantW || sh != wantH) {
             wanted = needed;
@@ -230,7 +237,14 @@ struct FocusTexturesPlan {
         if (!needed) return on && settled ? TexAction::kDrop : TexAction::kKeep;
         if (on && sw == w && sh == h) return roomsChanged ? TexAction::kMake : TexAction::kKeep;
         if (!settled) return TexAction::kKeep;
-        if (failed && sw == failW && sh == failH && frame - failFrame < retryFrames) return TexAction::kKeep;
+        if (failed && sw == failW && sh == failH) {
+            if (retryAt && frame >= retryAt) {
+                retryAt = 0;
+                return TexAction::kMake;
+            }
+            if (roomsChanged || freed || nowMs - failMs >= retryWaitMs()) return TexAction::kMake;
+            return TexAction::kKeep;
+        }
         return TexAction::kMake;
     }
     void made(uint32_t mw, uint32_t mh) {
@@ -239,13 +253,19 @@ struct FocusTexturesPlan {
         h = mh;
         failed = false;
     }
-    void failed_at(uint32_t fw, uint32_t fh, uint64_t frame) {
+    // A creation that failed; true when it is the first at this size (the mod's notice: once per failed size).
+    // retryAtFrame: a smaller set was in use and is let go now: one retry once it is really freed (0: none).
+    bool failed_at(uint32_t fw, uint32_t fh, uint64_t nowMs, uint64_t retryAtFrame = 0) {
+        const bool first = !failed || fw != failW || fh != failH;
         on = false;
         w = h = 0;
         failed = true;
         failW = fw;
         failH = fh;
-        failFrame = frame;
+        failMs = nowMs;
+        failCount = first ? 1 : failCount + 1;
+        retryAt = retryAtFrame;
+        return first;
     }
     void dropped() {
         on = false;

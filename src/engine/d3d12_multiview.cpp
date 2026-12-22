@@ -20763,6 +20763,8 @@ uint64_t compEpochNext = 0;
 FocusTexturesPlan compPlan;
 std::shared_ptr<const CompSet> compNow;  // what frame() last published (compActive's value)
 uint64_t compRoomsGen = 0;
+uint64_t compLastFresh = 0;  // (comp_make) the bytes its last attempt asked for, beside what it kept
+uint64_t compFailUsage = 0;  // the process's usage when a creation failed (a retry once it dropped by compLastFresh)
 uint32_t compRoomsLive = 0;
 bool compMsaaSaid = false;
 // The decision line: on (a set made: its size, rooms, bytes, the guard) or off, and why.
@@ -20823,6 +20825,7 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
         set->bytes += c->bytes;
         toMake.emplace_back(std::move(c), d);
     }
+    compLastFresh = fresh;
     if (set->rooms.empty() && toMake.empty()) return why = "no room of the eye atlas yet", nullptr;
     if (const uint32_t pct = opts.vramGuardPercent) {
         DXGI_QUERY_VIDEO_MEMORY_INFO m{};
@@ -20885,9 +20888,14 @@ void comp_frame(Geometry& g) {
     }
     const uint64_t gen = roomGeneration.load(std::memory_order_relaxed);
     const uint32_t nLive = roomsLive.load(std::memory_order_relaxed);
-    const bool roomsChanged = compNow && (gen != compRoomsGen || nLive != compRoomsLive);
+    const bool roomsChanged = (compNow || compPlan.failed) && (gen != compRoomsGen || nLive != compRoomsLive);
+    bool freed = false;  // (after a failure: the process's usage dropped by what the set needs)
+    if (compPlan.failed && compFailUsage && compLastFresh) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        freed = memory_info(device.Get(), m) && m.CurrentUsage + compLastFresh <= compFailUsage;
+    }
     compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
-    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged);
+    const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged, freed);
     if (a == TexAction::kDrop) {
         comp_say(false, "the asked size fits slice 1 again: drawn there, the focus textures let go", g, aW, aH,
                  compNow.get(), false, atlasRooms);
@@ -20900,17 +20908,27 @@ void comp_frame(Geometry& g) {
         compRoomsGen = gen;
         compRoomsLive = nLive;
         if (!set) {
+            // A smaller set in use is let go now (all or nothing: this frame draws slice 1 at its capped size, whole);
+            // the new size asked again once after its textures are really freed (the grave's frames), then as below.
             const bool hadSet = compNow != nullptr;
-            compPlan.failed_at(w, h, frames.load());
+            const bool first =
+                compPlan.failed_at(w, h, GetTickCount64(), hadSet ? frames.load() + kGraveFrames + 2 : 0);
             compNow.reset();
             compBytesLive.store(0, std::memory_order_relaxed);
-            if (hr != S_OK) bump(kFocusTexturesFailed);
+            DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+            compFailUsage = memory_info(device.Get(), m) ? m.CurrentUsage : 0;
+            if (hr != S_OK && first) bump(kFocusTexturesFailed);  // (the mod's notice: once per failed size)
             logf(
-                "d3d12 multiview: focus textures: NOT made (%s, hr 0x%08lx) for %ux%u per view on %u rooms: the focus "
-                "views drawn in slice 1 at its capped size%s; asked again in %llu frames or at the next size change",
+                "d3d12 multiview: focus textures: NOT made (%s, hr 0x%08lx) for %ux%u per view on %u rooms, %llu MB "
+                "asked (failure %u at this size): the focus views drawn in slice 1 at its capped size%s; asked again "
+                "%s",
                 why, static_cast<unsigned long>(hr), w, h, atlasRooms,
+                static_cast<unsigned long long>(compLastFresh >> 20), compPlan.failCount,
                 hadSet ? " (the set in use let go: all or nothing)" : "",
-                static_cast<unsigned long long>(compPlan.retryFrames));
+                hadSet ? "once the set let go is freed, then at a size or room change, when the usage drops by "
+                         "that much, or after 5 s, 15 s, then each 60 s"
+                       : "at a size or room change, when the usage drops by that much, or after 5 s, 15 s, then each "
+                         "60 s");
         } else {
             const bool sizeChange = !compNow || compNow->focusW != w || compNow->focusH != h;
             compNow = set;

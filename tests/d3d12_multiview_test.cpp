@@ -93,6 +93,12 @@ LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// A folder of this test process's own under the temp folder (its id in the name): two runs at once never empty or
+// half-write each other's caches. Removed at the end of the run.
+std::wstring proc_temp(const wchar_t* name) {
+    return temp_path(name) + L"-" + std::to_wstring(GetCurrentProcessId());
+}
+
 // The lines of this run's log that hold `needle` (the log is written at once in a test).
 int log_count(const char* needle) {
     std::ifstream f(simqvfr::log_file(), std::ios::binary);
@@ -4232,7 +4238,7 @@ float2 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
     const auto vs = dxil::compile_hlsl(kTriVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &err);
     const auto ps = dxil::compile_hlsl(kShadowPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
     const D3D12_SHADER_BYTECODE v{vs.data(), vs.size()}, p{ps.data(), ps.size()};
-    const std::wstring dir = temp_path(L"mv12-mask-cache");
+    const std::wstring dir = proc_temp(L"mv12-mask-cache");
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     const mv::TwinShaders made = mv::twin_shaders(v, p, 999, 0, dir, true, true);
@@ -5500,7 +5506,7 @@ bool service_checks() {
         std::printf("note GPU-based validation %s\n", gbv ? "on" : "not available");
     } else
         std::puts("note no D3D12 debug layer (Graphics Tools): the error checks below see nothing");
-    const std::wstring cache = temp_path(L"mv12-twin-cache");
+    const std::wstring cache = proc_temp(L"mv12-twin-cache");
     std::error_code ec;
     std::filesystem::remove_all(cache, ec);
     // The service's hooks first (as a mod's early does, before the game's device).
@@ -6160,6 +6166,36 @@ bool service_checks() {
                 none ? 1 : 0, static_cast<unsigned long long>(mv::count(mv::kFocusTexturesFailed) - failed0),
                 cappedWrong, ct4 ? 1 : 0, fw4, fh4, recoverWrong, failErr, failOk ? "PASS" : "CHECK (see the numbers)");
             check(failOk, "focus textures: a failed creation draws slice 1 at its capped size, then recovers");
+            {  // A growing set that fails while the 80 set is in use: that set let go in the same frame, slice 1 whole at
+                // its capped size from the next list on; asked again once the old set is freed (the grave's frames), made.
+                const uint64_t f0 = mv::count(mv::kFocusTexturesFailed);
+                mv::focus_textures_fail_next(1);
+                mv::frame_from(g, 3.5, 0);  // (112: fails)
+                const bool gone = !mv::focus_texture_of(colour.Get());
+                record(true);
+                const int growCapped = wrong_focus_pixels(read_slice(r, colour.Get(), 1), focus_geometry(3.5, 0, 0));
+                const int growEyes = wrong_eyes();
+                bool againMade = false;
+                for (int i = 0; i < 20 && !againMade; ++i) {  // (no size change: only the once-only retry can make it)
+                    mv::frame_from(g, 3.5, 0);
+                    againMade = mv::focus_texture_of(colour.Get()) != nullptr;
+                }
+                uint32_t gw = 0, gh = 0;
+                mv::focus_textures_size(gw, gh);
+                const int growErr = errors("focus textures: a growing set that failed");
+                const bool growOk = gone && growCapped == 0 && growEyes == 0 && againMade && gw == 112 &&
+                                    mv::count(mv::kFocusTexturesFailed) == f0 + 1 && growErr == 0;
+                std::printf(
+                    "d3d12 multiview gate focus-textures grow failure: old_set_let_go=%d capped_slice1_wrong=%d "
+                    "eyes_wrong=%d "
+                    "made_after_free=%d (%ux%u) counted=%llu errors=%d -> %s\n",
+                    gone ? 1 : 0, growCapped, growEyes, againMade ? 1 : 0, gw, gh,
+                    static_cast<unsigned long long>(mv::count(mv::kFocusTexturesFailed) - f0), growErr,
+                    growOk ? "PASS" : "CHECK (see the numbers)");
+                check(growOk,
+                      "focus textures: a failed larger set shows slice 1 whole at the capped size at once, then is "
+                      "made once the old set is freed");
+            }
 
             // Off again: the set let go; slice 1 at the capped size, as before the key.
             mv::set_focus_textures(false);
@@ -14476,6 +14512,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     ghost_logic_checks();
     ghost_depth_checks();
     service_checks();
+    std::error_code gone;  // (this process's own caches: proc_temp)
+    std::filesystem::remove_all(proc_temp(L"mv12-twin-cache"), gone);
+    std::filesystem::remove_all(proc_temp(L"mv12-mask-cache"), gone);
     const int result = test_result();
     // With GPU-based validation on, the process's static teardown faults after every check has passed (the service's
     // device and queues released after the debug layer's own teardown); skipped, the result as it is.

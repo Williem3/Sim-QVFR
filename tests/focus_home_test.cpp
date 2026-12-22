@@ -681,14 +681,34 @@ void focus_textures_checks() {
     // a failed creation: not asked again for 300 frames at that size; at once (once settled) for another
     steps = steps && p.step(true, 160, 80, 2000, 10, false) == mv::TexAction::kKeep &&
             p.step(true, 160, 80, 2500, 11, false) == mv::TexAction::kMake;
-    p.failed_at(160, 80, 11);
-    steps = steps && p.step(true, 160, 80, 2600, 100, false) == mv::TexAction::kKeep &&
-            p.step(true, 160, 80, 2700, 311, false) == mv::TexAction::kMake &&
-            p.step(true, 192, 96, 2800, 120, false) == mv::TexAction::kKeep &&
-            p.step(true, 192, 96, 3300, 121, false) == mv::TexAction::kMake;
-    std::printf("ace gate focus-textures plan: drag_once=%d rooms_at_once=%d drop=%d retry=%d -> %s\n", 1, 1, 1, 1,
-                verdict(steps, "a step wrong").c_str());
-    check(steps, "focus textures: made once a size held, at once for rooms, let go when it fits, retried bounded");
+    const bool firstNotice = p.failed_at(160, 80, 2500);
+    // (5 s, then 15 s, then 60 s apart; one notice per failed size; rooms or freed memory at once)
+    steps = steps && firstNotice && p.step(true, 160, 80, 2600, 100, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 7499, 400, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 7500, 401, false) == mv::TexAction::kMake;
+    const bool secondNotice = p.failed_at(160, 80, 7500);
+    steps = steps && !secondNotice && p.step(true, 160, 80, 22499, 900, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 22500, 901, false) == mv::TexAction::kMake;
+    p.failed_at(160, 80, 22500);
+    p.failed_at(160, 80, 22500);
+    steps = steps && p.step(true, 160, 80, 82499, 2000, false) == mv::TexAction::kKeep &&
+            p.step(true, 160, 80, 82500, 2001, false) == mv::TexAction::kMake &&
+            p.step(true, 160, 80, 82600, 2002, true) == mv::TexAction::kMake &&         // (rooms came or went)
+            p.step(true, 160, 80, 82700, 2003, false, true) == mv::TexAction::kMake &&  // (usage dropped)
+            p.step(true, 192, 96, 82800, 2004, false) == mv::TexAction::kKeep &&
+            p.step(true, 192, 96, 83300, 2005, false) == mv::TexAction::kMake;
+    // a growing set failed while a smaller one was in use: once after it is freed (frame 3000), then the waits
+    const bool grow = p.failed_at(192, 96, 83300, 3000);
+    steps = steps && grow && p.step(true, 192, 96, 83400, 2999, false) == mv::TexAction::kKeep &&
+            p.step(true, 192, 96, 83500, 3000, false) == mv::TexAction::kMake &&
+            p.step(true, 192, 96, 83600, 3001, false) == mv::TexAction::kKeep;  // (once only; then 5 s)
+    std::printf(
+        "ace gate focus-textures plan: drag_once, rooms_at_once, drop, retry 5/15/60 s, notice once a size, grow retry "
+        "after free=%d -> %s\n",
+        steps ? 1 : 0, verdict(steps, "a step wrong").c_str());
+    check(steps,
+          "focus textures: made once a size held, at once for rooms, let go when it fits, retried at growing "
+          "intervals, one notice per failed size");
     // Control: without the settle time every step of a drag would make a set.
     mv::FocusTexturesPlan c;
     c.settleMs = 0;
