@@ -17,6 +17,7 @@ unsigned long long cs_hash(const void* pso);  // (below)
 void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
 void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
 extern std::atomic<uint64_t> liveUnruledNamed;
+extern std::atomic<bool> liveComputePassOn;  // ([experiment] ace_multiview_live_compute_pass)
 // An indirect dispatch of a pass the rules name: its group count is on the GPU (not cut here).
 inline void live_indirect_dispatch(ListState& s) {
     const LivePlan* plan = nullptr;

@@ -68,13 +68,24 @@ void live_unruled_dispatch_say(const ListState& s, uint64_t h, const UINT (&grou
         "%s%s (each shader named once a session)",
         static_cast<unsigned long long>(h), static_cast<const void*>(s.gamePso), groups[0], groups[1], groups[2], n[0],
         n[1], n[2], why, writes.c_str(), s.writesKnown ? "" : " (not all seen: tables unbounded or not recorded)");
+    if (s.liveReadN || s.liveReadRoom || !s.liveReadsKnown) {
+        std::string reads;
+        for (uint32_t i = 0; i < s.liveReadN && i < 6; ++i)
+            live_describe(reads, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveRead[i])));
+        logf("d3d12 multiview: live eyes: no rule: cs %016llx reads %s%s", static_cast<unsigned long long>(h),
+             reads.empty() ? "nothing recorded" : reads.c_str(),
+             s.liveReadsKnown ? "" : " (not all seen: a table unbounded, bindless or not recorded)");
+    }
 }
 // Why a live region would hold at the dispatch now running (null: it is served), the shader named. `room`: it writes
 // a room texture; `planHolds`: a plan that holds counts too (live_bind says those itself on the live path).
 struct LiveVerdict {
     const char* why = nullptr;
     uint64_t shader = 0, vs = 0;
+    int shaped = -1;      // (an unruled dispatch held for an eye-shaped output: which one)
+    bool passed = false;  // (an unruled dispatch let through)
 };
+extern std::atomic<bool> liveComputePassOn;
 LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
     LiveVerdict v;
     const LivePlan* plan = live_plan_of(s, true);
@@ -93,11 +104,49 @@ LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
             v.shader = it->second.sh[0].hash;
         ReleaseSRWLockShared(&livePipesLock);
     }
-    v.why = room             ? "a dispatch with no rule writes a room texture"
-            : !s.writesKnown ? "a dispatch with no rule may write a room texture (its writes aren't all seen)"
-                             : "a dispatch with no rule ran in the eyes' frame (it writes no room texture: a rule must "
-                               "say it is safe)";
+    // (an unruled dispatch: let through only when its recorded tables prove it touches no eye's image)
+    LiveDispatchFacts f;
+    f.key = liveComputePassOn.load(std::memory_order_relaxed);
+    f.writesRoom = room;
+    f.writesKnown = s.writesKnown;
+    f.readsRoom = s.liveReadRoom;
+    f.readsKnown = s.liveReadsKnown;
+    for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i) {
+        const D3D12_RESOURCE_DESC d = real_desc(static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+        f.outs[f.n].buffer = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        f.outs[f.n].w = d.Width;
+        f.outs[f.n++].h = d.Height;
+    }
+    Geometry g;
+    if (list_geometry(s, g)) {
+        f.launchW = g.eyeW, f.launchH = g.eyeH;
+        f.liveW = g.liveW ? g.liveW : g.eyeW, f.liveH = g.liveH ? g.liveH : g.eyeH;
+    } else {
+        f.readsKnown = false;  // (no eye size to compare its outputs with: not let through)
+    }
+    int shaped = -1;
+    v.why = live_unruled_verdict(f, shaped);
+    v.shaped = shaped;
+    v.passed = !v.why;
     return v;
+}
+std::atomic<bool> liveComputePassOn{true};
+// A dispatch with no rule let through: named once a session with what it reads and writes, and why it passed.
+void live_passed_say(const ListState& s, uint64_t h, const UINT (&groups)[3], bool census) {
+    if (!live_unruled_first(h ^ kLiveStageCs ^ (census ? 3ull << 40 : 2ull << 40))) return;
+    std::string reads, writes;
+    for (uint32_t i = 0; i < s.liveReadN && i < 6; ++i)
+        live_describe(reads, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveRead[i])));
+    for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
+        live_describe(writes, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    logf(
+        "d3d12 multiview: live eyes: %sno rule, let through: cs %016llx (pipeline %p) dispatch %ux%ux%u: writes no "
+        "room, "
+        "all its writes seen, reads no room, no unbounded or bindless table, no eye-shaped output; reads %s; writes %s "
+        "(each shader named once a session)",
+        census ? "census: " : "", static_cast<unsigned long long>(h), static_cast<const void*>(s.gamePso), groups[0],
+        groups[1], groups[2], reads.empty() ? "nothing recorded" : reads.c_str(),
+        writes.empty() ? "nothing recorded" : writes.c_str());
 }
 // A draw into room textures: why a live region would hold at it (a pixel shader with no rule, or a plan that holds).
 // A draw without a pixel shader writes depth only, by NDC: the scaled viewport serves it.
@@ -127,6 +176,7 @@ void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     LiveEyes le;
     if (!post || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
     const LiveVerdict v = live_dispatch_verdict(s, s.liveUavN != 0, false);
+    if (v.passed) live_passed_say(s, v.shader, groups, false);
     if (!v.why) return;
     live_unruled_dispatch_say(s, v.shader, groups, v.why);
     live_hold_pass(LiveHold::kPass, v.shader, v.why, true);
@@ -142,6 +192,7 @@ void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
         room = room || room_of(static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
     const LiveVerdict v = live_dispatch_verdict(s, room, true);
+    if (v.passed) live_passed_say(s, v.shader, groups, true);
     if (!v.why || !live_unruled_first(v.shader ^ kLiveStageCs ^ (1ull << 40))) return;
     liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
     uint32_t n[3] = {};

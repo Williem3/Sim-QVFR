@@ -628,6 +628,13 @@ void set_live_census(bool on) {
              on ? "on: each shader that would hold live periphery named once a session, nothing drawn changed" : "off",
              on ? 1 : 0);
 }
+void set_live_compute_pass(bool on) {
+    if (liveComputePassOn.exchange(on) != on)
+        logf("d3d12 multiview: live eyes: compute pass %s (ace_multiview_live_compute_pass=%d)",
+             on ? "on: a dispatch with no rule that its tables prove touches no eye's image is let through"
+                : "off: every dispatch with no rule holds, as before",
+             on ? 1 : 0);
+}
 void set_rain_switches(bool flagsWidth, bool oitComposite) {
     const bool a = flagsWidthOn.exchange(flagsWidth), b = oitCompositeOn.exchange(oitComposite);
     if (a != flagsWidth || b != oitComposite)

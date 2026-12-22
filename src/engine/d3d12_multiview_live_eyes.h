@@ -229,6 +229,72 @@ inline const char* live_slice1_refused(bool key, bool doubling, bool split, bool
     return nullptr;
 }
 
+// An output shaped like an eye's image: one eye or both side by side, at `eyeW` x `eyeH` (the launch eye or the live
+// region) or a whole fraction of it (1/2 .. 1/64: half-resolution targets, tile grids), rounded either way.
+inline bool live_eye_shaped(uint64_t w, uint64_t h, uint32_t eyeW, uint32_t eyeH) {
+    if (!eyeW || !eyeH || !w || !h) return false;
+    for (uint64_t n = 1; n <= 2; ++n)
+        for (uint64_t k = 1; k <= 64; k *= 2) {
+            const uint64_t fw = eyeW * n / k, cw = (eyeW * n + k - 1) / k, fh = eyeH / k, ch = (eyeH + k - 1) / k;
+            if ((w == fw || w == cw) && (h == fh || h == ch)) return true;
+        }
+    return false;
+}
+// A buffer of one element (1-64 bytes) per pixel or tile of such an image.
+inline bool live_eye_shaped_buffer(uint64_t bytes, uint32_t eyeW, uint32_t eyeH) {
+    if (!eyeW || !eyeH || !bytes) return false;
+    constexpr uint32_t kStrides[] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64};
+    for (uint64_t n = 1; n <= 2; ++n)
+        for (uint64_t k = 1; k <= 64; k *= 2) {
+            const uint64_t ws[2] = {eyeW * n / k, (eyeW * n + k - 1) / k}, hs[2] = {eyeH / k, (eyeH + k - 1) / k};
+            for (const uint64_t w : ws)
+                for (const uint64_t h : hs)
+                    for (const uint32_t st : kStrides)
+                        if (w && h && bytes == w * h * st) return true;
+        }
+    return false;
+}
+// A dispatch with no rule, as the post stage recorded it ([experiment] ace_multiview_live_compute_pass, live, on unless
+// 0): let through (null) only when everything is known from its recorded tables: it writes no room, all its writes are
+// seen, it reads no room, no table of it is unbounded or bindless (heap indexed), and none of its outputs is
+// eye-shaped (live_eye_shaped at the launch eye or the live region; a buffer of an element a pixel or tile of either).
+// Else why it holds; `shaped` the output that was eye-shaped (-1: none). With the key off: held (the rule before).
+struct LiveDispatchFacts {
+    bool key = true;
+    bool writesRoom = false, writesKnown = false, readsRoom = false, readsKnown = false;
+    struct Out {
+        bool buffer = false;
+        uint64_t w = 0;  // (a buffer: its bytes)
+        uint32_t h = 0;
+    };
+    Out outs[6];
+    uint32_t n = 0;
+    uint32_t launchW = 0, launchH = 0, liveW = 0, liveH = 0;
+};
+inline const char* live_unruled_verdict(const LiveDispatchFacts& f, int& shaped) {
+    shaped = -1;
+    if (f.writesRoom) return "a dispatch with no rule writes a room texture";
+    if (!f.writesKnown) return "a dispatch with no rule may write a room texture (its writes aren't all seen)";
+    if (!f.key)
+        return "a dispatch with no rule ran in the eyes' frame (ace_multiview_live_compute_pass=0: every one holds)";
+    if (f.readsRoom) return "a dispatch with no rule reads a room texture";
+    if (!f.readsKnown)
+        return "a dispatch with no rule has an unbounded, bindless or unrecorded table (what it reads isn't all seen)";
+    for (uint32_t i = 0; i < f.n && i < 6; ++i) {
+        const LiveDispatchFacts::Out& o = f.outs[i];
+        const bool eye =
+            o.buffer
+                ? live_eye_shaped_buffer(o.w, f.launchW, f.launchH) || live_eye_shaped_buffer(o.w, f.liveW, f.liveH)
+                : live_eye_shaped(o.w, o.h, f.launchW, f.launchH) || live_eye_shaped(o.w, o.h, f.liveW, f.liveH);
+        if (eye) {
+            shaped = static_cast<int>(i);
+            return o.buffer ? "a dispatch with no rule writes a buffer of an element a pixel or tile of an eye"
+                            : "a dispatch with no rule writes an eye-shaped texture";
+        }
+    }
+    return nullptr;
+}
+
 // What a held pass depends on: the eye atlas's rooms (which ones, as made), the game's AA or post path, the mod's rules.
 // A hold known to hold still (a shader with no rule) is tried again only once one of them changed.
 inline uint64_t live_context(uint64_t atlasRooms, uint64_t postPaths, uint64_t rulesGen) {

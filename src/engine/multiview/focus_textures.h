@@ -574,6 +574,10 @@ struct ListState {
     // pass with no rule
     const void* liveWrote[6] = {};
     uint32_t liveWroteN = 0;
+    // (... and what it reads: a room among them, all of its tables recorded and bounded; the first few for the line)
+    const void* liveRead[6] = {};
+    uint32_t liveReadN = 0;
+    bool liveReadRoom = false, liveReadsKnown = false;
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };

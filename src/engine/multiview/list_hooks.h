@@ -286,6 +286,8 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     s.postFrom = nullptr;
     s.writesKnown = false;  // (set when its tables were read whole: every room texture it writes known)
     s.liveWroteN = 0;
+    s.liveReadN = 0;
+    s.liveReadRoom = s.liveReadsKnown = false;
     // The final pass: a full-screen draw into one plain display-format target (the swap chain image), no room bound.
     const bool finalPass =
         !dispatch && !s.stereo && !s.roomTargets && s.finalTarget.resource && full_screen_draw(vertices, instances);

@@ -510,6 +510,155 @@ void chain_checks() {
         ctlInv.wrong, ctlCut.wrong, ctlInv.wrong > 0 && ctlCut.wrong > 0 ? "FAIL as it must" : "CHECK");
     check(ctlInv.wrong > 0 && ctlCut.wrong > 0, "live rules: the controls: the old row 98 rule and a cut chain miss");
 }
+
+// The let-through rule for a dispatch with no rule (live_unruled_verdict), each condition flipped on a harmless pass
+// (a 1024x1024 texture and a 1 MB buffer, nothing read) at ACE's launch eye 2595x2084 and a 58% region 1504x1200:
+// a room written, a room read, an unbounded or bindless table, a write not seen, an eye-shaped output (the eye, half an
+// eye, a 16-pixel tile grid, the live region, half of it) and a buffer of an element a tile all hold; the harmless pass
+// is let through. Control: the key off holds it, as before.
+void compute_checks() {
+    auto harmless = []() {
+        mv::LiveDispatchFacts f;
+        f.writesKnown = f.readsKnown = true;
+        f.outs[0] = {false, 1024, 1024};
+        f.outs[1] = {true, 1u << 20, 1};
+        f.n = 2;
+        f.launchW = 2595, f.launchH = 2084, f.liveW = 1504, f.liveH = 1200;
+        return f;
+    };
+    int shaped = -1;
+    const bool passes = mv::live_unruled_verdict(harmless(), shaped) == nullptr;
+    struct Case {
+        const char* what;
+        mv::LiveDispatchFacts f;
+    };
+    std::vector<Case> cases;
+    auto add = [&](const char* what, auto change) {
+        mv::LiveDispatchFacts f = harmless();
+        change(f);
+        cases.push_back({what, f});
+    };
+    add("a room written", [](mv::LiveDispatchFacts& f) { f.writesRoom = true; });
+    add("a write not seen", [](mv::LiveDispatchFacts& f) { f.writesKnown = false; });
+    add("a room read", [](mv::LiveDispatchFacts& f) { f.readsRoom = true; });
+    add("an unbounded or bindless table", [](mv::LiveDispatchFacts& f) { f.readsKnown = false; });
+    add("the eye 2595x2084", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 2595, 2084}; });
+    add("both eyes 5190x2084", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 5190, 2084}; });
+    add("half an eye 1298x1042", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 1298, 1042}; });
+    add("a 16-pixel grid 163x131", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 163, 131}; });
+    add("the live region 1504x1200", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 1504, 1200}; });
+    add("half the live region 752x600", [](mv::LiveDispatchFacts& f) { f.outs[0] = {false, 752, 600}; });
+    add("64 B a 16-pixel tile", [](mv::LiveDispatchFacts& f) { f.outs[1] = {true, 163ull * 131 * 64, 1}; });
+    int held = 0;
+    for (const Case& c : cases) {
+        const char* why = mv::live_unruled_verdict(c.f, shaped);
+        held += why ? 1 : 0;
+        std::printf("     %s: %s\n", c.what, why ? why : "let through (CHECK)");
+    }
+    const bool ok = passes && held == static_cast<int>(cases.size());
+    std::printf("ace gate live-compute pass: the harmless pass let through=%d; each condition holds %d/%zu -> %s\n",
+                passes ? 1 : 0, held, cases.size(), ok ? "PASS" : "CHECK");
+    check(ok, "live compute pass: let through only when every condition is known to hold");
+    mv::LiveDispatchFacts off = harmless();
+    off.key = false;
+    const bool offHeld = mv::live_unruled_verdict(off, shaped) != nullptr;
+    std::printf("ace gate live-compute pass control: the key off, the harmless pass held=%d -> %s\n", offHeld ? 1 : 0,
+                offHeld ? "FAIL as it must" : "CHECK");
+    check(offHeld, "live compute pass: the control: the key off holds every dispatch with no rule");
+}
+
+// Every dispatch line of the ACE logs under D:\sim-qvfr-builds (the post stage's: room SRV/UAV counts, tables not
+// recorded or unbounded, the first other UAV's size) through the same verdict, with the session's offered eye size:
+// how many distinct shaders with no rule would be let through, how many held and why (the first output only: a line
+// names one). Skipped where the logs aren't on this PC.
+void log_replay_checks() {
+    const std::filesystem::path root = "D:/sim-qvfr-builds";
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        std::printf("ace gate live-compute pass logs: %s not on this PC -> SKIP\n", root.string().c_str());
+        return;
+    }
+    std::vector<std::filesystem::path> logs;
+    std::vector<std::filesystem::path> dirs{root};
+    for (int depth = 0; depth < 4 && !dirs.empty(); ++depth) {
+        std::vector<std::filesystem::path> next;
+        for (const auto& d : dirs)
+            for (const auto& e : std::filesystem::directory_iterator(d, ec)) {
+                if (!e.is_directory(ec)) continue;
+                const std::filesystem::path logsDir = e.path() / "games" / "ace" / "logs";
+                if (std::filesystem::exists(logsDir, ec))
+                    for (const auto& f : std::filesystem::directory_iterator(logsDir, ec)) {
+                        const std::string n = f.path().filename().string();
+                        if (n.rfind("session-", 0) == 0 && f.path().extension() == ".log") logs.push_back(f.path());
+                    }
+                if (e.path().filename() != "games" && depth < 3) next.push_back(e.path());
+            }
+        dirs.swap(next);
+    }
+    std::set<uint64_t> ruled;
+    for (const ace::LiveConstRule& r : ace::kLiveConstRules)
+        if (r.stage == ace::kRuleCs) ruled.insert(r.shader);
+    std::map<uint64_t, std::string> verdict;  // (a shader's: the first held reason seen, else "let through")
+    size_t lines = 0;
+    auto num = [](const std::string& s, const char* key) {
+        const size_t at = s.find(key);
+        return at == std::string::npos ? 0ll : std::atoll(s.c_str() + at + std::strlen(key));
+    };
+    for (const auto& L : logs) {
+        std::ifstream in(L);
+        uint32_t eyeW = 0, eyeH = 0;
+        for (std::string line; std::getline(in, line);) {
+            if (const size_t at = line.find("offered view 0 "); at != std::string::npos)
+                std::sscanf(line.c_str() + at + 15, "%ux%u", &eyeW, &eyeH);
+            const size_t p = line.find("multiview: post: pipeline ");
+            if (p == std::string::npos || line.find(" 0000000000000000 dispatch ") == std::string::npos || !eyeW)
+                continue;
+            ++lines;
+            char a[24] = {}, b[24] = {}, c[24] = {};
+            if (std::sscanf(line.c_str() + p + 26, "%23s %23s %23s", a, b, c) != 3) continue;
+            const uint64_t h = std::strtoull(b, nullptr, 16);
+            if (ruled.count(h)) continue;
+            mv::LiveDispatchFacts f;
+            f.launchW = f.liveW = eyeW, f.launchH = f.liveH = eyeH;
+            const long long roomSrv = num(line, "room SRV "), roomUav = num(line, "room UAV "),
+                            unrec = num(line, "not recorded "), unb = num(line, "unbounded ");
+            const bool heap = line.find("heap indexed yes") != std::string::npos,
+                       rootUav = line.find("root UAV yes") != std::string::npos;
+            const size_t ub = line.find("(UAV ", line.find("unbounded "));
+            const long long unbUav = ub == std::string::npos ? 0 : std::atoll(line.c_str() + ub + 5);
+            f.writesRoom = roomUav > 0;
+            f.writesKnown = !unrec && !unbUav && !heap && !rootUav;
+            f.readsRoom = roomSrv > 0;
+            f.readsKnown = !unrec && !unb && !heap;
+            if (const size_t o = line.find("; other UAV "); o != std::string::npos) {
+                const size_t sp = line.find(' ', o + 12);
+                unsigned long long w = 0;
+                unsigned hh = 0;
+                if (sp != std::string::npos && std::sscanf(line.c_str() + sp + 1, "%llux%u", &w, &hh) == 2) {
+                    f.outs[0] = {hh <= 1, w, hh};  // (a buffer prints its bytes x 1)
+                    f.n = 1;
+                }
+            }
+            int shaped = -1;
+            const char* why = mv::live_unruled_verdict(f, shaped);
+            std::string& v = verdict[h];
+            if (why && (v.empty() || v == "let through"))
+                v = why;
+            else if (v.empty())
+                v = "let through";
+        }
+    }
+    std::map<std::string, int> counts;
+    for (const auto& [h, v] : verdict) ++counts[v];
+    std::printf("ace gate live-compute pass logs: %zu logs, %zu dispatch lines, %zu shaders with no rule:\n",
+                logs.size(), lines, verdict.size());
+    for (const auto& [v, n] : counts) std::printf("     %d: %s\n", n, v.c_str());
+    for (const auto& [h, v] : verdict)
+        if (v != "let through")
+            std::printf("     held: cs %016llx: %s\n", static_cast<unsigned long long>(h), v.c_str());
+    std::printf("ace gate live-compute pass logs: read -> %s\n", lines > 0 ? "PASS" : "CHECK");
+    check(lines > 0, "live compute pass: the logs' dispatch lines read");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -519,5 +668,7 @@ int SIM_QVFR_TEST_MAIN() {
     mip_checks();
     chain_checks();
     capture_checks();
+    compute_checks();
+    log_replay_checks();
     return test_result();
 }

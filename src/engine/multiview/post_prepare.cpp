@@ -234,6 +234,10 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     if (dispatch) {  // (live eyes: what it writes, for the line naming a pass with no rule)
         s.liveWroteN = nWrites;
         std::copy(writes, writes + nWrites, s.liveWrote);
+        s.liveReadN = std::min<uint32_t>(nReads, 6);
+        std::copy(reads, reads + s.liveReadN, s.liveRead);
+        s.liveReadRoom = nRoomRead > 0 || t.roomSrv > 0;
+        s.liveReadsKnown = !t.unrecorded && !t.unbounded && !t.directHeap;
     }
     if (tailMaybe && (tailUav || tailRoomUav)) tailPass = true;
     // (the chain off: a final pass whose only image is a display-referred atlas-size texture outside the room is a

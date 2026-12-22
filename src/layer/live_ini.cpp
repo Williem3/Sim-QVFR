@@ -240,6 +240,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_flags_eyes_game(l.mvFlagsEyesGame);  // (logs a change itself: "d3d12 multiview: flags eyes")
     mv12::set_live_slice1(l.mvLiveSlice1);         // (logs a change itself: "d3d12 multiview: live eyes: slice 1")
     mv12::set_live_census(l.mvLiveCensus);         // (logs a change itself: "d3d12 multiview: live eyes: census")
+    mv12::set_live_compute_pass(l.mvLiveComputePass);  // (logs a change itself: "... live eyes: compute pass")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)
     mv12::set_focus_group(l.mvFocusGroup);  // (logs a change itself: "d3d12 multiview: focus groups")
     mv12::set_focus_quality_keys(l.mvFocusUpscale, l.mvFocusJitter, l.mvFocusMip);  // (logs a change itself)

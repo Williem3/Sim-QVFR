@@ -639,8 +639,14 @@ pass and switches them in. What each side does:
   one pixel a thread, matched to a texture of one eye or both at the launch size or 1/2, 1/4, 1/8 of it, then as few
   groups as cover the region's part; a grid that matches none: each axis by the region's share, rounded up); rect
   clears of a room are scaled as the viewports are. Held (the launch size from the next frame on, the shader or reason
-  named once): a dispatch with no rule (every dispatch the post stage takes in the eyes' frame, whether it writes a
-  room or not: give a pass that isn't an eye pass a `WHOLE_GROUPS` rule, which also says "nothing to patch"), a
+  named once): a dispatch with no rule, unless its recorded tables prove it touches no eye's image (appended
+  2026-12-22, `[experiment] ace_multiview_live_compute_pass`, live, 1 by default; 0: every dispatch with no rule holds,
+  as before): it writes no room, every write of it is seen, it reads no room, no table of it is unbounded, bindless or
+  unrecorded, and no output of it is eye-shaped (one eye or both at the launch size or the live region's, or 1/2 to
+  1/64 of either, rounded either way; a buffer of one element of 1-64 bytes a pixel or tile of those). Such a pass runs
+  whole with the game's constants: `... live eyes: no rule, let through: cs H (pipeline P) dispatch XxYxZ: ...; reads
+  ...; writes ...`; a held one's line says which condition failed (give a pass that isn't an eye pass a `WHOLE_GROUPS`
+  rule, which also says "nothing to patch"), a
   dispatch whose rules are `WHOLE_GROUPS` alone (nothing patched) that writes a room all the same, a draw into room
   textures whose pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch
   of a pass with rules that cut its groups (its group count is the GPU's; a `WHOLE_GROUPS` pass is served), a part of

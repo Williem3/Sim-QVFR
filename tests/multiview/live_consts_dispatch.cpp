@@ -690,14 +690,14 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
                                           nullptr, IID_PPV_ARGS(&t));
         return t;
     };
-    ComPtr<ID3D12Resource> env = texture(kW, kH), room = texture(kAtlasW, kEye), cb;
+    ComPtr<ID3D12Resource> env = texture(kW, kH), room = texture(kAtlasW, kEye), half = texture(kEye / 2, kEye / 2), cb;
     const D3D12_RESOURCE_DESC bd{
         D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         D3D12_RESOURCE_FLAG_NONE};
     r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&cb));
     ComPtr<ID3D12DescriptorHeap> heap, cpuHeap;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap));
@@ -705,8 +705,8 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
     uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
     uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    ID3D12Resource* const target[2] = {env.Get(), room.Get()};
-    for (UINT i = 0; i < 2; ++i) {
+    ID3D12Resource* const target[3] = {env.Get(), room.Get(), half.Get()};  // (half: half an eye, not a room)
+    for (UINT i = 0; i < 3; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE a = heap->GetCPUDescriptorHandleForHeapStart(),
                                     b = cpuHeap->GetCPUDescriptorHandleForHeapStart();
         a.ptr += i * step, b.ptr += i * step;
@@ -715,7 +715,7 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     }
     // One dispatch over all of `which` (0 the texture outside the eyes, 1 the room), the sentinel -2 cleared first.
     auto pass = [&](UINT which) {
-        const UINT w = which ? kAtlasW : kW, h = which ? kEye : kH;
+        const UINT w = which == 2 ? kEye / 2 : which ? kAtlasW : kW, h = which == 2 ? kEye / 2 : which ? kEye : kH;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpuHeap->GetCPUDescriptorHandleForHeapStart();
         gpu.ptr += which * step, cpu.ptr += which * step;
@@ -778,11 +778,13 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     mv::focus_textures_settle_ms(0);
     mv::live_eyes_settle(1);
     mv::set_stages(mv::kStagePost, true);
-    // The census at the launch size (live periphery not asked): off, the room pass isn't named; on, the pass outside
-    // the eyes is, once, its output as the game's and no hold.
+    // The census at the launch size (live periphery not asked): off, nothing named; on, the room pass named as one that
+    // would hold (writes a room=1), the pass outside the eyes as let through; its output as the game's, no hold.
     {
-        char cneedle[64];
+        char cneedle[64], pneedle[80];
         std::snprintf(cneedle, sizeof(cneedle), "census: would hold: cs %016llx",
+                      static_cast<unsigned long long>(hash));
+        std::snprintf(pneedle, sizeof(pneedle), "census: no rule, let through: cs %016llx",
                       static_cast<unsigned long long>(hash));
         mv::set_eye_region(1, 1);
         mv::set_live_census(false);
@@ -794,38 +796,58 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         mv::set_live_census(true);
         for (int i = 0; i < 2; ++i) {
             mv::frame_from(g, 3.0, 0);
+            pass(1);
             pass(0);
         }
         mv::frame_from(g, 3.0, 0);
         const std::string cline = log_last_here(cneedle);
         const mv::LiveEyesState st = mv::live_eyes_state();
         const bool named =
-            cline.find("writes a room=0") != std::string::npos && cline.find("dispatch 5x3x1") != std::string::npos;
+            cline.find("writes a room=1") != std::string::npos && cline.find("dispatch 16x8x1") != std::string::npos;
+        const bool passedNamed = !log_last_here(pneedle).empty();
         const int cwrong = wrong_env();
-        const bool cok = named && cwrong == 0 && st.hold == 0 && !offNamed;
+        const bool cok = named && passedNamed && cwrong == 0 && st.hold == 0 && !offNamed;
         std::printf(
-            "d3d12 multiview gate live-census dispatch: at the launch size, named=%d (writes a room=0), output "
-            "wrong=%d, "
-            "hold=%d -> %s\n",
-            named ? 1 : 0, cwrong, st.hold, cok ? "PASS" : "CHECK");
-        check(cok, "live census: a dispatch that would hold named at the launch size, nothing drawn changed");
+            "d3d12 multiview gate live-census dispatch: at the launch size, the room pass named=%d, the pass outside "
+            "the eyes named as let through=%d, output wrong=%d, hold=%d -> %s\n",
+            named ? 1 : 0, passedNamed ? 1 : 0, cwrong, st.hold, cok ? "PASS" : "CHECK");
+        check(cok, "live census: the verdicts named at the launch size, nothing drawn changed");
         std::printf("d3d12 multiview gate live-census dispatch control: the census off, named=%d -> %s\n",
                     offNamed ? 1 : 0, !offNamed ? "FAIL as it must" : "CHECK");
         check(!offNamed, "live census: the control: off, nothing is named");
         mv::set_live_census(false);
     }
-    // Control: no rule, a pass that writes no room: held all the same (the run's hold), named with its call once.
-    const bool noRuleLive = frames(0.75, 0);
-    char needle[64];
-    std::snprintf(needle, sizeof(needle), "no rule: cs %016llx", static_cast<unsigned long long>(hash));
+    // No rule, a pass outside the eyes (it reads nothing, writes 40x24, all of it recorded): let through, the region
+    // stays, the pass whole with the game's constants, named once with why it passed.
+    const bool passLive = frames(0.75, 0);
+    char needle[80];
+    std::snprintf(needle, sizeof(needle), "no rule, let through: cs %016llx", static_cast<unsigned long long>(hash));
     const std::string line = log_last_here(needle);
-    const bool namedCall = line.find("dispatch 5x3x1, threads") != std::string::npos &&
-                           line.find("40x24x1 fmt 2") != std::string::npos &&
-                           line.find("(a room)") == std::string::npos;
+    const bool namedCall = line.find("dispatch 5x3x1") != std::string::npos &&
+                           line.find("40x24x1 fmt 2") != std::string::npos && line.find("census") == std::string::npos;
+    const int passWrong = wrong_env();
+    const bool passOk = passLive && namedCall && passWrong == 0;
     std::printf(
-        "d3d12 multiview gate live-whole control: no rule, writes no room: live=%d, named with its call=%d -> %s\n",
-        noRuleLive ? 1 : 0, namedCall ? 1 : 0, !noRuleLive && namedCall ? "FAIL as it must" : "CHECK");
-    check(!noRuleLive && namedCall, "live whole: the control: a pass with no rule holds, named with its call");
+        "d3d12 multiview gate live-compute pass: no rule, outside the eyes: live=%d, named=%d, wrong=%d -> %s\n",
+        passLive ? 1 : 0, namedCall ? 1 : 0, passWrong, passOk ? "PASS" : "CHECK");
+    check(passOk, "live compute pass: a dispatch with no rule that touches no eye's image is let through");
+    // Control: the key off (ace_multiview_live_compute_pass=0): every dispatch with no rule holds, as before.
+    mv::set_live_compute_pass(false);
+    mv::set_live_constants({other});  // (the rules again: a hold before them tried again)
+    const bool offLive = frames(0.6, 0);
+    const bool offSaid = !log_last_here("ace_multiview_live_compute_pass=0: every one holds").empty();
+    std::printf("d3d12 multiview gate live-compute pass control: the key off, live=%d, said=%d -> %s\n",
+                offLive ? 1 : 0, offSaid ? 1 : 0, !offLive && offSaid ? "FAIL as it must" : "CHECK");
+    check(!offLive && offSaid, "live compute pass: the control: the key off holds as before");
+    mv::set_live_compute_pass(true);
+    // An output half an eye in size (32x32 at a 64-pixel eye): eye-shaped, held, named.
+    mv::set_live_constants({other});
+    const bool halfLive = frames(0.75, 2);
+    const bool halfSaid = !log_last_here("writes an eye-shaped texture").empty();
+    std::printf("d3d12 multiview gate live-compute pass eye-shaped: a 32x32 output, live=%d, said=%d -> %s\n",
+                halfLive ? 1 : 0, halfSaid ? 1 : 0, !halfLive && halfSaid ? "PASS" : "CHECK");
+    check(!halfLive && halfSaid, "live compute pass: an eye-shaped output holds");
+    const bool noRuleLive = halfLive;  // (the log below on a failed rung)
     // The rule: groups as given, nothing patched: the region stays, the texture whole with the game's constants.
     mv::LiveRule whole = other;
     whole.shader = hash;
@@ -868,7 +890,7 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         roomLive ? 1 : 0, guardNamed ? 1 : 0, stillHeld ? 1 : 0, saidStill ? 1 : 0, triedAgain ? 1 : 0,
         guard ? "PASS" : "CHECK");
     check(guard, "live whole: a whole pass writing a room holds, still until the rules change");
-    if (noRuleLive || !namedCall || !ok || !guard) log_print("d3d12 multiview: live eyes", logAt);
+    if (noRuleLive || !passOk || !ok || !guard) log_print("d3d12 multiview: live eyes", logAt);
     mv::set_stages(0, true);
     errors("live whole controls");
     mv::set_live_constants({});
