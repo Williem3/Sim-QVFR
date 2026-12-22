@@ -285,6 +285,15 @@ inline bool live_move_copy(const LiveEyes& le, uint32_t srcW, uint32_t srcH, uin
 }  // namespace simqvfr::mv12
 
 namespace simqvfr::mv12 {
+// A part copied out of an eye-atlas texture that isn't a room (2 x launchW x launchH) holds the launch size only when it
+// goes into a texture of one eye's size: an eye's input (an upscaler's, the region can't be moved into it). Into
+// anything else (the submitted output's mirror, the desktop window, a readback buffer, a room the guard left out) it is
+// left as it is. `oldRule`: the tests' control, every such part copy held.
+inline bool live_atlas_copy_holds(uint64_t srcW, uint32_t srcH, bool dstTexture, uint64_t dstW, uint32_t dstH,
+                                  uint32_t launchW, uint32_t launchH, bool oldRule = false) {
+    if (srcW != 2ull * launchW || srcH != launchH) return false;
+    return oldRule || (dstTexture && dstW == launchW && dstH == launchH);
+}
 // A part copied between a room and a texture of one of its eyes (texW x texH = the room's eye: half its width, all its
 // height; the game's upscaler inputs and output, ACE's dlss_*_viewN): the room's side moved into the region by its eye
 // (live_move_x/y), the eye texture's side to its own top left at the region's size (its one eye at the share). False

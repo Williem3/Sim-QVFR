@@ -728,6 +728,25 @@ struct FakeBag {
 };
 // The detour's scope (live_dlss::Restore): the game's values back after a normal call, a failed evaluation and an early
 // return; no region (a default Fix): nothing set. Control: a restore that doesn't run (Controls::restore off).
+// A part copied out of an eye-atlas texture that isn't a room: held only into an eye-size texture (an eye's input),
+// never into the output's mirror (atlas size), the desktop window, a readback buffer. Control: the old rule, all held.
+void atlas_copy_checks() {
+    const uint32_t lw = 2076, lh = 1667;
+    const bool eye = mv::live_atlas_copy_holds(2 * lw, lh, true, lw, lh, lw, lh);
+    const bool mirror = mv::live_atlas_copy_holds(2 * lw, lh, true, 2 * lw, lh, lw, lh);
+    const bool desktop = mv::live_atlas_copy_holds(2 * lw, lh, true, 1920, 1080, lw, lh);
+    const bool readback = mv::live_atlas_copy_holds(2 * lw, lh, false, 0, 0, lw, lh);
+    const bool other = mv::live_atlas_copy_holds(1920, 1080, true, lw, lh, lw, lh);
+    const bool oldMirror = mv::live_atlas_copy_holds(2 * lw, lh, true, 2 * lw, lh, lw, lh, true);
+    const bool ok = eye && !mirror && !desktop && !readback && !other;
+    std::printf(
+        "live-eyes gate atlas copy: into an eye-size texture held=%d, the mirror=%d, the desktop=%d, a readback=%d, "
+        "not atlas-size=%d -> %s\n",
+        eye, mirror, desktop, readback, other, ok ? "PASS" : "CHECK");
+    std::printf("live-eyes gate atlas copy control: the old rule, the mirror held=%d -> %s\n", oldMirror,
+                oldMirror ? "FAIL as it must" : "CHECK");
+    check(ok && oldMirror, "live eyes: a part copy out of an atlas texture held only into an eye's input");
+}
 void restore_checks() {
     namespace ld = simqvfr::live_dlss;
     ld::Told told;
@@ -963,6 +982,7 @@ int SIM_QVFR_TEST_MAIN() {
     jitter_bias_checks();
     dlss_checks();
     restore_checks();
+    atlas_copy_checks();
     eye_copy_checks();
     declared_checks();
     return test_result();

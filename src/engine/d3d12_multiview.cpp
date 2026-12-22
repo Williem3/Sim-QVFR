@@ -5706,12 +5706,25 @@ void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& 
     Room rs, rd;
     const bool fromRoom = room_of(src->pResource, &rs), intoRoom = room_of(dst->pResource, &rd);
     if (!(fromRoom || intoRoom)) {
-        // (an eye's part of an atlas-size texture that isn't a room: drawn live, but its copy can't be moved)
+        // (an eye's part of an atlas-size texture that isn't a room: drawn live, but its copy can't be moved; held only
+        // into an eye-size texture, an eye's input: live_atlas_copy_holds)
         if ((box || x || y) && src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
             const D3D12_RESOURCE_DESC sd = real_desc(src->pResource);
-            if (sd.Width == 2ull * le.launchW && sd.Height == le.launchH)
+            const bool dstTex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_RESOURCE_DESC dd = dstTex ? real_desc(dst->pResource) : D3D12_RESOURCE_DESC{};
+            if (live_atlas_copy_holds(sd.Width, sd.Height, dstTex, dd.Width, dd.Height, le.launchW, le.launchH))
                 live_hold_pass(LiveHold::kPass, 0,
-                               "a part of an eye-atlas texture that isn't a room copied out (its copy can't be moved)");
+                               "a part of an eye-atlas texture that isn't a room copied out into an eye-size texture "
+                               "(an eye's input: its copy can't be moved)");
+            else if (sd.Width == 2ull * le.launchW && sd.Height == le.launchH) {
+                static std::atomic<bool> atlasSaid{false};
+                if (!atlasSaid.exchange(true))
+                    logf(
+                        "d3d12 multiview: live eyes: a part of an eye-atlas texture that isn't a room copied out into "
+                        "%s %llux%u (not an eye's input: a mirror, the desktop, a readback): left as it is, the region "
+                        "not held (said once)",
+                        dstTex ? "a texture" : "a buffer", static_cast<unsigned long long>(dd.Width), dd.Height);
+            }
         }
         return;
     }
