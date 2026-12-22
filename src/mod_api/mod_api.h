@@ -559,6 +559,13 @@ typedef struct SqvfrD3D12MultiViewStart {
      * the source back to focus_copy / focus_hand_back as it got it. 0 (and a mod built before it): the key is ignored
      * for it (logged), the focus views stay in slice 1 at its capped size, as before. */
     int32_t focusTextures;
+    /* Appended to ABI 1 (2026-12-22): 1, live eyes (used only with the player's [experiment]
+     * ace_multiview_live_eyes=1): the mod may call SqvfrD3D12MultiView::set_eye_region to have the game's eyes drawn
+     * into a smaller region of its launch-size targets (each eye at x = eye x the region's width, from the top left),
+     * and reads the region a composed frame was drawn with from drawn_eye_region. The mod resizes what the core
+     * can't (the game's own constants, dispatch sizes, its upscaler) or holds the launch size. 0 (and a mod built
+     * before it): the eyes at their launch size, as before. */
+    int32_t liveEyes;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
@@ -736,6 +743,15 @@ typedef struct SqvfrD3D12MultiView {
      * copied for that view. framegen_caps: what it can answer now. */
     int32_t (*framegen_view)(int32_t view, struct SqvfrFramegenView* out);
     void (*framegen_caps)(struct SqvfrFramegenCaps* out);
+    /* Appended to ABI 1 (2026-12-22), with SqvfrD3D12MultiViewStart::liveEyes: the share of each launch eye the eyes
+     * are drawn into from the next frames on, each way (1: the launch size; 0.25 at least), taken once it has stood
+     * for 30 frames. `hold` 1: the mod's own reason to keep the launch size (it logs that). 1 taken, 0 held (the core's
+     * log says why: the key, the opt-in, frame generation). */
+    int32_t (*set_eye_region)(double shareX, double shareY, int32_t hold);
+    /* Appended to ABI 1 (2026-12-22): the share of each launch eye that the frame of the image debug_image last
+     * answered was drawn into (hand it to the compositor with that image: SqvfrFocusImages::eye_region). 1 and the
+     * share, or 0 and 1, 1: the launch size. */
+    int32_t (*drawn_eye_region)(float* fx, float* fy);
 } SqvfrD3D12MultiView;
 
 enum {

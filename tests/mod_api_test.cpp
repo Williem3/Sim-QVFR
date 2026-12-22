@@ -3460,7 +3460,8 @@ void d3d12_multiview_append() {
             t->framegen_view && t->framegen_caps &&
             offsetof(SqvfrD3D12MultiView, framegen_view) ==
                 offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(t->focus_aa_after_upscaler) &&
-            offsetof(SqvfrD3D12MultiView, framegen_caps) + sizeof(t->framegen_caps) == sizeof(SqvfrD3D12MultiView) &&
+            offsetof(SqvfrD3D12MultiView, framegen_caps) + sizeof(t->framegen_caps) ==
+                offsetof(SqvfrD3D12MultiView, set_eye_region) &&
             t->framegen_view(0, &noView) == 0 && t->framegen_view(2, nullptr) == 0;
         t->framegen_caps(&noCaps);
         const bool startOk =
@@ -3533,7 +3534,7 @@ void d3d12_multiview_append() {
         const bool appended = offsetof(SqvfrD3D12MultiViewStart, focusTextures) ==
                                   offsetof(SqvfrD3D12MultiViewStart, framegen) + sizeof(ft.framegen) &&
                               offsetof(SqvfrD3D12MultiViewStart, focusTextures) + sizeof(ft.focusTextures) ==
-                                  sizeof(SqvfrD3D12MultiViewStart);
+                                  offsetof(SqvfrD3D12MultiViewStart, liveEyes);
         const bool ok = optedOn && !optedOff && !zeroOn && !oldOn && appended;
         std::printf(
             "mod_api gate focus-textures opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; "
@@ -3550,6 +3551,65 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate focus-textures opt-in control: the older start read whole, opted=%d -> %s\n",
                     wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
         check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in");
+        fs::remove_all(dir, ec);
+    }
+    {  // Live eyes (appended 2026-12-22): SqvfrD3D12MultiViewStart::liveEyes after focusTextures, the table's
+        // set_eye_region and drawn_eye_region after framegen_caps. With the key on, a start cut before liveEyes (every
+        // mod built before it) and one that leaves it 0 keep the launch size; one that sets it gets live eyes; the key
+        // off, none. A core's table cut before the entries doesn't reach them (the mod keeps the launch size), and
+        // with nothing started set_eye_region holds and drawn_eye_region answers the launch size (1, 1).
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-live-eyes-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyOff = (dir / L"off.ini").wstring(),
+                           keyNone = (dir / L"none.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"0", keyOff.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"1", keyNone.c_str());
+        SqvfrD3D12MultiViewStart le{sizeof(SqvfrD3D12MultiViewStart)};
+        le.liveEyes = 1;
+        le.focusTextures = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&le, keyOn.c_str()).liveEyes;
+        const bool optedOff = simqvfr::mod_api::mv12_start_options(&le, keyOff.c_str()).liveEyes;
+        const bool byDefault = simqvfr::mod_api::mv12_start_options(&le, keyNone.c_str()).liveEyes;  // (textures on)
+        SqvfrD3D12MultiViewStart leZero{sizeof(SqvfrD3D12MultiViewStart)};
+        const bool zeroOn = simqvfr::mod_api::mv12_start_options(&leZero, keyOn.c_str()).liveEyes;
+        SqvfrD3D12MultiViewStart leOld = le;
+        leOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, liveEyes));
+        const bool oldOn = simqvfr::mod_api::mv12_start_options(&leOld, keyOn.c_str()).liveEyes;
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_eye_region));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) <= olderCore.size;
+        float fx = 0, fy = 0;
+        const bool idle = t->set_eye_region && t->drawn_eye_region && t->set_eye_region(0.5, 0.5, 0) == 0 &&
+                          t->drawn_eye_region(&fx, &fy) == 0 && fx == 1.0f && fy == 1.0f;
+        const bool appended =
+            offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(le.liveEyes) == sizeof(SqvfrD3D12MultiViewStart) &&
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) ==
+                offsetof(SqvfrD3D12MultiView, set_eye_region) + sizeof(t->set_eye_region) &&
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) ==
+                sizeof(SqvfrD3D12MultiView);
+        const bool ok = optedOn && !optedOff && byDefault && !zeroOn && !oldOn && !olderReaches && idle && appended;
+        std::printf(
+            "mod_api gate live-eyes opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; default with "
+            "focus textures=%d; older core reaches=%d; idle set/drawn=%d (%.1f, %.1f); appended=%d -> %s\n",
+            optedOn ? 1 : 0, zeroOn ? 1 : 0, oldOn ? 1 : 0, optedOff ? 1 : 0, byDefault ? 1 : 0, olderReaches ? 1 : 0,
+            idle ? 1 : 0, fx, fy, appended ? 1 : 0, ok ? "PASS" : "CHECK (an older or unopted mod got live eyes)");
+        check(ok,
+              "d3d12_multiview: liveEyes appended after focusTextures, set_eye_region / drawn_eye_region after "
+              "framegen_caps; only a mod that set it gets live eyes; an older mod and an older core keep the launch "
+              "size");
+        // Control: the older start's bytes read whole (its size ignored): the byte past it would opt in.
+        SqvfrD3D12MultiViewStart leWhole = leOld;
+        leWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&leWhole, keyOn.c_str()).liveEyes;
+        std::printf("mod_api gate live-eyes opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to live eyes");
         fs::remove_all(dir, ec);
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as

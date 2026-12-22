@@ -4,6 +4,7 @@
 #include "focus_images.h"
 
 #include "adapter.h"
+#include "live_eyes.h"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -78,6 +79,7 @@ struct Multiview {
     bool framegen = false;  // the core supplies frame generation's inputs (start framegen=1, its entries reached)
     bool debug = false;
     bool post = false;  // the focus image is ACE's final output (stage post)
+    bool liveEyes = false;    // the core's live eyes offered (set_eye_region, drawn_eye_region)
     ace::LiveFocusSize size;  // the box and density the frames are drawn with (set_size and set_box, live)
     ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
@@ -883,6 +885,9 @@ public:
             // Focus textures (the player's [experiment] ace_multiview_focus_textures decides): this mod takes the
             // focus sources as focus textures (sized from rect, never barriered by us; SDK "Focus textures").
             start.focusTextures = 1;
+            // Live eyes (the player's [experiment] ace_multiview_live_eyes decides): the periphery live, downward from
+            // the launch size; held by live_eyes_hold until ACE's own passes are resized.
+            start.liveEyes = reaches(t, &SqvfrD3D12MultiView::drawn_eye_region) ? 1 : 0;
             // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, which needs
             // focus_aa_dlss: the focus views' from focus_aa).
             start.framegen = fgWanted && !providerWhy && focusDlss ? 1 : 0;
@@ -907,6 +912,7 @@ public:
                 mv.framegen = start.framegen != 0;
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
+                mv.liveEyes = start.liveEyes != 0;
                 if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
                     t->set_focus_upscaler(&strict_upscale, nullptr)) {
                     sd.on = true;
@@ -1139,6 +1145,18 @@ public:
     }
     void set_eye_scale(double scale) override {
         if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);
+        if (mv.liveEyes) {
+            ace::LiveEyesInputs in;
+            in.framegen = mv.framegen;
+            const char* hold = ace::live_eyes_hold(in);
+            static const char* saidHold = nullptr;
+            if (hold && scale < 0.995 && hold != saidHold)
+                simqvfr::logf("ace multiview: live eyes: the periphery (%.0f%%) held at the launch size: %s",
+                              scale * 100, hold);
+            saidHold = hold && scale < 0.995 ? hold : nullptr;
+            mv.table->set_eye_region(scale, scale, hold ? 1 : 0);
+            return;
+        }
         static bool said = false;
         if (!said && scale != 1.0) {
             said = true;
@@ -1196,7 +1214,10 @@ public:
         std::memcpy(out.offset, offset, sizeof(offset));
         return true;
     }
-    bool eye_region(float& fx, float& fy) override { return !mv.table && simqvfr::replay_probe_eye_region(fx, fy); }
+    bool eye_region(float& fx, float& fy) override {
+        if (mv.table) return mv.liveEyes && mv.table->drawn_eye_region(&fx, &fy) == 1;  // (the composed frame's region)
+        return simqvfr::replay_probe_eye_region(fx, fy);
+    }
     void eye_allow(bool composed) override {
         if (!mv.table) simqvfr::replay_probe_eye_allow(composed);
     }

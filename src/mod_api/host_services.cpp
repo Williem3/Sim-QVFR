@@ -960,6 +960,18 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wc
         // Lower periphery texture detail: the mod's opt-in, unless the core's bisect switch takes it out (on unless 0).
         o.peripheryMip =
             st.peripheryMip != 0 && GetPrivateProfileIntW(L"experiment", L"ace_multiview_periphery_mip", 1, ini) != 0;
+        // Live eyes: the mod's opt-in and the player's key (experimental: on by default only with focus textures on).
+        const bool liveKey =
+            GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_eyes", o.focusTextures ? 1 : 0, ini) != 0;
+        o.liveEyes = liveKey && st.liveEyes != 0;
+        if (liveKey && !o.liveEyes)
+            log_line(
+                "d3d12 multiview: live eyes: asked for by the key (ace_multiview_live_eyes=1) but the mod hasn't opted "
+                "in (SqvfrD3D12MultiViewStart::liveEyes 0, or a mod built before it): the eyes stay at the launch "
+                "size");
+        else
+            logf("d3d12 multiview: live eyes: %s (ace_multiview_live_eyes=%d, the mod %s)", o.liveEyes ? "on" : "off",
+                 liveKey ? 1 : 0, st.liveEyes ? "opted in" : "didn't opt in");
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
         o.peripheryMip = st.peripheryMip != 0;
@@ -1256,6 +1268,24 @@ int32_t mv12_framegen_view(int32_t view, SqvfrFramegenView* out) {
     sqvfr::write_sized(out, o);
     return 1;
 }
+int32_t mv12_set_eye_region(double shareX, double shareY, int32_t hold) {
+    try {
+        return mv12::set_eye_region(shareX, shareY, hold != 0) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t mv12_drawn_eye_region(float* fx, float* fy) {
+    float x = 1, y = 1;
+    bool on = false;
+    try {
+        on = mv12::drawn_eye_region(x, y);
+    } catch (...) {
+    }
+    if (fx) *fx = on ? x : 1.0f;
+    if (fy) *fy = on ? y : 1.0f;
+    return on ? 1 : 0;
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1287,7 +1317,9 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_list_state,
                                               mv12_focus_aa_after_upscaler,
                                               mv12_framegen_view,
-                                              mv12_framegen_caps};
+                                              mv12_framegen_caps,
+                                              mv12_set_eye_region,
+                                              mv12_drawn_eye_region};
     return &table;
 }
 

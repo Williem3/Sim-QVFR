@@ -556,6 +556,24 @@ pass and switches them in. What each side does:
   its capped size until the asked size changes (`focus textures: off: a reader can't take them (<why>): ...`).
   Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
   before them answers 0 for the three counters.
+  **Live eyes** (`[experiment] ace_multiview_live_eyes`, on by default only with focus textures on, experimental;
+  appended to ABI 1 2026-12-22, for a mod that opts in with `SqvfrD3D12MultiViewStart.liveEyes` = 1). The periphery
+  changed live, downward from the launch size, with no relaunch: the game keeps its launch-size targets and the core
+  draws the eyes into a smaller region of them. The mod calls `set_eye_region(shareX, shareY, hold)` with the share of
+  each launch eye (1: the launch size, 0.25 at least); the core takes a new share once it has stood 30 frames, rounds
+  each side down to whole 16-pixel blocks (at least a quarter of the launch size), and from that frame on scales the
+  viewports and scissors of every pass into room textures by the share (eye e lands at x = e x the region's width, from
+  the top left: the compositor's `eye_region` layout), clears what lies outside the region (colour 0, depth 0) once per
+  room per region at the pass's first draw, and leaves the focus views at the launch size's constants (their image is
+  the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
+  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
+  resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
+  does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on.
+  A mod that leaves `liveEyes` 0 (and every mod built before it) is untouched: the eyes at the launch size, as before;
+  a core before the entries doesn't reach them. Log: `d3d12 multiview: live eyes: on (launch WxH -> live wxh, x% x
+  y%)`, `... off (the launch size WxH)`, `... held at the launch size WxH (asked ...): <why>`, each second `... last
+  second: passes scaled N, outside clears N`, and at the start `... live eyes: on|off (ace_multiview_live_eyes=K, the
+  mod opted in|didn't opt in)`.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
