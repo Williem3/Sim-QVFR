@@ -452,6 +452,12 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
                       armed ? "armed for ACE's next draw on that list" : "NOT armed (done already, or off)");
 }
 
+// The core's own shift is in the jitter it tells (focus quality below DLAA): ACE's alone no longer matches it.
+bool core_shifted(const SqvfrFocusUpscale* in) {
+    return in->size >= offsetof(SqvfrFocusUpscale, shift) + sizeof(in->shift) &&
+           (in->shift[0] != 0.0f || in->shift[1] != 0.0f);
+}
+
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     // (read as far as its size: gameList, appended later, only when the core's struct holds it)
     if (!in || in->size < offsetof(SqvfrFocusUpscale, gameList) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
@@ -559,7 +565,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                                in->density[1] > 0 ? in->jitter[1] / in->density[1] : 0.0f};
         const float aces[2] = {e.jitter[0] * sd.drawnX, e.jitter[1]};
         static std::atomic<int> disagreeLogged{0};
-        if ((std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
+        if (!core_shifted(in) && (std::fabs(ours[0] - aces[0]) > 0.02f || std::fabs(ours[1] - aces[1]) > 0.02f) &&
             disagreeLogged.fetch_add(1) < 12)
             simqvfr::logf(
                 "ace multiview: focus dlss: eye %d jitter disagrees: the core's %.4f,%.4f eye px against "

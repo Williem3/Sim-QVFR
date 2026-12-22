@@ -45,6 +45,7 @@
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview_framegen_logic.h"
+#include "engine/dlss_math.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/focus_home_logic.h"
 #include "engine/focus_store_logic.h"
@@ -177,6 +178,7 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in);
 void fg_focus_note(int eye, ID3D12Resource* vectors, ID3D12Resource* depth, uint32_t w, uint32_t h, int reset,
                    const float (&density)[2]);
 void fg_focus_after(List* l, int eye, uint64_t frame);
+void fg_focus_shift(int eye, uint64_t frame, const float (&shift)[2]);
 void fg_image(uint64_t gameFrame);
 void fg_proj_read(uint64_t f, const JitterRows (&rows)[2], const float (&off)[2][2], const uint8_t* p,
                   const bool (&zKnown)[2], uint32_t eyeW, uint32_t eyeH);
@@ -610,6 +612,60 @@ std::atomic<bool> geometryKnown{false};
 SRWLOCK geometryLock = SRWLOCK_INIT;
 Geometry geometry;  // under geometryLock
 Geometry slotGeometry[kFrames];  // under geometryLock: what each ring slot's constants were written from (kFrames)
+// Focus quality's jitter (ace_multiview_focus_jitter): the slots whose focus draws ran since the last upscaler trigger
+// (bits) and the last one, followed while a slot may carry the core's shift; the watch over images drawn with two.
+static_assert(kFrames <= 32, "the slots' bits fit a word");
+std::atomic<bool> shiftWatchOn{false}, shiftFallback{false};
+std::atomic<uint32_t> shiftSlotsUsed{0}, shiftSlotLast{UINT32_MAX};
+std::mutex shiftWatchLock;
+FocusShiftWatch shiftWatch;              // under shiftWatchLock
+thread_local float camShift[2][2] = {};  // (camera_motion: the shift its frame's focus depth was drawn with)
+thread_local bool camShiftOn = false;
+void shift_slot_used(uint32_t slot) {
+    if (!shiftWatchOn.load(std::memory_order_relaxed) || slot >= kFrames) return;
+    const uint32_t bit = 1u << slot;
+    if (!(shiftSlotsUsed.load(std::memory_order_relaxed) & bit))
+        shiftSlotsUsed.fetch_or(bit, std::memory_order_relaxed);
+    shiftSlotLast.store(slot, std::memory_order_relaxed);
+}
+// At an upscaler trigger: the slot the image was drawn with (UINT32_MAX: none followed), an image of two counted.
+uint32_t shift_slot_take() {
+    if (!shiftWatchOn.load(std::memory_order_relaxed)) return UINT32_MAX;
+    const uint32_t used = shiftSlotsUsed.exchange(0, std::memory_order_relaxed),
+                   latest = shiftSlotLast.load(std::memory_order_relaxed);
+    bool differ = false;
+    if (used & (used - 1)) {
+        AcquireSRWLockShared(&geometryLock);
+        const Geometry* first = nullptr;
+        for (uint32_t i = 0; i < kFrames && !differ; ++i) {
+            if (!(used & (1u << i))) continue;
+            const Geometry& g = slotGeometry[i];
+            if (!first)
+                first = &g;
+            else
+                differ = g.coreShift != first->coreShift || std::memcmp(g.shift, first->shift, sizeof(g.shift)) != 0;
+        }
+        ReleaseSRWLockShared(&geometryLock);
+    }
+    std::lock_guard<std::mutex> lock(shiftWatchLock);
+    const bool was = shiftWatch.fallback;
+    bool mixedNow = false;
+    const uint32_t slot = shiftWatch.take(used, latest, differ, mixedNow);
+    if (mixedNow && shiftWatch.mixed <= 2 * FocusShiftWatch::kMixedLimit)
+        logf(
+            "d3d12 multiview: focus upscale: an image drawn with two constant slots (slots %08x, %llu so far; past "
+            "%llu ACE's jitter for the session): the told shift is the last slot's",
+            used, static_cast<unsigned long long>(shiftWatch.mixed),
+            static_cast<unsigned long long>(FocusShiftWatch::kMixedLimit));
+    if (!was && shiftWatch.fallback) {
+        shiftFallback.store(true, std::memory_order_relaxed);
+        logf(
+            "d3d12 multiview: focus upscale: jitter: ACE's kept for the session: %llu images drawn with two constant "
+            "slots (the game records across our frame call: one image would mix two shifts)",
+            static_cast<unsigned long long>(shiftWatch.mixed));
+    }
+    return slot;
+}
 SRWLOCK tangentLock = SRWLOCK_INIT;
 float eyeTan[2][4] = {};  // under tangentLock (eye_tangents)
 bool eyeTanKnown = false;
@@ -5295,6 +5351,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     Passing p;
     const uint64_t timed = prof_begin(l, s);
     const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
+    shift_slot_used(slot);
     // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
     // table (its indices copied first: a dispatch, before the twin is bound).
     const std::shared_ptr<const MaskInfo> masks = opts.screenMasks ? per_eye_masks(s.gamePso) : nullptr;
@@ -7544,6 +7601,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
 bool focus_pass(List* l, ListState& s, ID3D12PipelineState* twin, GroupDraw* rec = nullptr) {
     s.focusSlot = list_slot(s);  // (before_draw checked it's there: else the one now, as before)
     if (s.focusSlot == UINT32_MAX) s.focusSlot = frameSlot.load(std::memory_order_acquire);
+    shift_slot_used(s.focusSlot);
     // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
     // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
     bool masksOff = false;
@@ -12071,7 +12129,28 @@ struct AaJob {
     std::shared_ptr<const CompSet> comp;
     uint64_t compEpoch = 0;
     uint32_t compSlot = 0;
+    uint32_t shiftSlot = UINT32_MAX;  // focus quality: the slot whose shift drew its image (shift_slot_take)
 };
+// The core's shift a job's image was drawn with (its slot's, when the core's: focus quality's jitter), into `a`.
+void job_shift(const AaJob& j, FocusAaInputs& a) {
+    a.coreShift[0] = a.coreShift[1] = 0.0f;
+    if (j.shiftSlot >= kFrames) return;
+    AcquireSRWLockShared(&geometryLock);
+    const Geometry& g = slotGeometry[j.shiftSlot];
+    if (g.coreShift) a.coreShift[0] = g.shift[j.eye & 1][0], a.coreShift[1] = g.shift[j.eye & 1][1];
+    ReleaseSRWLockShared(&geometryLock);
+}
+// camera_motion's origins: the shift the frame's focus depth was drawn with (its jobs' slot), per eye.
+void cam_shift_from(const std::vector<AaJob>& frameJobs) {
+    camShiftOn = false;
+    std::memset(camShift, 0, sizeof(camShift));
+    for (const AaJob& j : frameJobs) {
+        FocusAaInputs a;
+        job_shift(j, a);
+        camShift[j.eye & 1][0] = a.coreShift[0], camShift[j.eye & 1][1] = a.coreShift[1];
+        camShiftOn = camShiftOn || a.coreShift[0] != 0.0f || a.coreShift[1] != 0.0f;
+    }
+}
 std::mutex aaJobLock;
 std::vector<AaJob> aaJobs;  // under aaJobLock
 std::atomic<uint32_t> aaJobCount{0};
@@ -12239,6 +12318,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     j.gen = s.recordGen;
     j.exposure = arm ? arm->exposure : nullptr;
     j.comp = s.comp, j.compEpoch = s.compEpoch, j.compSlot = s.compSlot;
+    j.shiftSlot = shift_slot_take();
     for (int k = 0; k < 3; ++k) aaRoleRoom[k].store(j.in[k], std::memory_order_relaxed);
     if (s.roomWritesFull) {
         aa_not_run(eye, "its list's room writes overflowed (not followed exactly)");
@@ -16229,6 +16309,7 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
             static_cast<unsigned long long>(s.maskRt.w), s.maskRt.h, scale[0], scale[1], eye ? "right" : "left",
             eye ? "right" : "left", static_cast<void*>(ours.Get()));
     const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
+    shift_slot_used(slot);
     const uint64_t timed = prof_begin(l, s);
     D3D12_RESOURCE_BARRIER b{};
     b.Transition = {ours.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kMaskOursRest,
@@ -20542,6 +20623,10 @@ const char* camera_motion(ID3D12GraphicsCommandList* l, const FinalCapture& f,
     k[4] = rect[0][0], k[5] = rect[0][1], k[6] = rect[1][0], k[7] = rect[1][1];
     k[8] = fl(p0.origin[0]), k[9] = fl(p0.origin[1]), k[10] = fl(p1.origin[0]), k[11] = fl(p1.origin[1]);
     k[12] = fl(density[0]), k[13] = fl(density[1]);
+    if (camShiftOn && density[0] > 0 && density[1] > 0) {  // (focus quality: the depth drawn moved by the shift)
+        k[8] = fl(p0.origin[0] - camShift[0][0] / density[0]), k[9] = fl(p0.origin[1] - camShift[0][1] / density[1]);
+        k[10] = fl(p1.origin[0] - camShift[1][0] / density[0]), k[11] = fl(p1.origin[1] - camShift[1][1] / density[1]);
+    }
     k[14] = fl(e.factor[0]), k[15] = fl(e.factor[1]);
     k[16] = static_cast<uint32_t>(e.inverse), k[17] = static_cast<uint32_t>(e.current);
     k[18] = static_cast<uint32_t>(e.previous), k[19] = static_cast<uint32_t>(e.pixelOffsetRow);
@@ -20972,6 +21057,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     uint64_t done = 0;
     if (f.plan.sceneTex && !mine.empty() && packingFound.load(std::memory_order_relaxed)) {
         const uint64_t timedCam = prof::begin(l);
+        cam_shift_from(mine);
         const char* no = camera_motion(l, f, finals.back().readRefs);
         prof::end(l, timedCam, prof::kDeferredPrep);
         if (no) {  // (without it the ground would smear)
@@ -21013,6 +21099,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         a.motionScale[0] = j.motionScale[0], a.motionScale[1] = j.motionScale[1];
         a.flags = j.flags;
         a.exactOnly = true;
+        job_shift(j, a);  // (focus quality: the shift its image was drawn with, told the upscaler with the jitter)
         if (oursPath) {
             const char* no = deferred_ours(j, f, a, finals.back().readRefs);
             if (no) {
@@ -21041,6 +21128,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
                 compHandedEpoch.store(j.compEpoch, std::memory_order_relaxed);
             }
             if (opts.framegen) fg_focus_after(l, j.eye, j.frame);  // (its vectors and depth, ours, into the ring)
+            if (opts.framegen) fg_focus_shift(j.eye, j.frame, a.coreShift);
             ++done;
             shown.aa[j.eye & 1] = true;
             aaSiteDone[j.site].fetch_add(1, std::memory_order_relaxed);
@@ -23244,6 +23332,61 @@ void comp_second() {
                 : "none in use");
 }
 
+// Focus quality's jitter per frame, after comp_frame (the drawn and output sizes known): the core's own for focus views
+// drawn below their output size (g.shift with coreShift), the game's predicted jitter taken out. Nothing at a share of
+// 1: the slot's constants as before.
+bool focus_below(const Geometry& g) {
+    return g.renderScale < 1.0f && g.outW && g.outH && (g.outW != g.focusW || g.outH != g.focusH);
+}
+void focus_jitter_frame(Geometry& g, uint64_t n) {
+    static std::string jitSaid = "none";  // (frame() runs on one thread at a time)
+    std::string jit = "none";
+    if (focus_below(g)) {
+        if (!focusJitterKey.load(std::memory_order_relaxed)) {
+            jit = "the game's kept: ace_multiview_focus_jitter=0";
+        } else if (shiftFallback.load(std::memory_order_relaxed)) {
+            jit = "the game's kept for the session: images drawn with two constant slots";
+        } else if (!opts.focusAa) {
+            jit = "the game's kept: its jitter isn't measured (no focus AA)";
+        } else {
+            float pred[2][2] = {};
+            bool known = true;
+            size_t period = 0;
+            std::string why;
+            {
+                std::lock_guard<std::mutex> lock(proj.seqLock);
+                for (int e = 0; e < 2; ++e) known = proj.seq[e].at(n + 1, pred[e]) && known;
+                period = proj.seq[0].period();
+                if (!known) why = proj.seq[0].v.empty() ? proj.why : "no period in its sequence yet";
+            }
+            if (!known) {
+                jit = "the game's kept: its jitter can't be predicted (" + why + ")";
+            } else {
+                uint32_t rect[2][4];
+                float density[2];
+                focus_rects(g, rect, density);
+                const uint32_t phases = dlss::jitter_phases(g.renderScale);
+                float own[2];
+                focus_own_jitter(n, phases, own);
+                for (int e = 0; e < 2; ++e) focus_core_shift(own, pred[e], density, g.shift[e]);
+                g.coreShift = true;
+                char t[200];
+                std::snprintf(t, sizeof(t),
+                              "ours, %u phases (%.0f%% drawn; the game's %zu-frame sequence predicted and taken out, "
+                              "rows 2-5 and camera motion moved with it)",
+                              phases, g.renderScale * 100.0, period);
+                jit = t;
+            }
+        }
+    }
+    static uint64_t shiftFrame = 0;  // (followed a ring's length after: lists may still draw a shifted slot)
+    if (g.coreShift) shiftFrame = n;
+    shiftWatchOn.store(g.coreShift || (shiftFrame && n < shiftFrame + kFrames), std::memory_order_relaxed);
+    if (jit != jitSaid) {
+        jitSaid = jit;
+        logf("d3d12 multiview: focus upscale: jitter: %s", jit.c_str());
+    }
+}
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
@@ -23344,6 +23487,7 @@ void frame(const Geometry& given) {
     }
     if (!constantsMapped) return;
     comp_frame(g);
+    focus_jitter_frame(g, n);                   // (focus quality: our shift into g)
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     uint32_t maskValues[32];
     const uint64_t maskBits =
@@ -23354,6 +23498,7 @@ void frame(const Geometry& given) {
         remap_rows(g, focus != 0, rows);
         comp_scale_rows(rows);
         periphery_mip_rows(rows, eyeMips, 0.0f);  // (row 6.y, z: the twins' per-view mip bias)
+        if (focus) shift_pixel_rows(g, rows);     // (focus quality's shift: rows 2-5 with it)
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
             mask_bits(rows, maskBits, maskValues);
@@ -23362,6 +23507,7 @@ void frame(const Geometry& given) {
     }
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);  // (4, 5: as these, no slot resolved: the eye masks)
+        shift_per_eye_rows(g, e, rows);
         comp_scale_rows(rows);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
         for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
@@ -24644,6 +24790,30 @@ void set_flags_fixes(bool wholeClear, bool twoViewports) {
 void set_focus_group(bool on) {
     if (groupKey.exchange(on) != on) group_said(true);
 }
+bool slot_rows(uint32_t view, float (&rows)[kRows * 4]) {
+    if (!constantsMapped || !geometryKnown.load(std::memory_order_acquire) || view >= kViewsPerFrame) return false;
+    const uint32_t slot = frameSlot.load(std::memory_order_acquire);
+    std::memcpy(rows, constantsMapped + (slot * kViewsPerFrame + view) * kCbvBytes, sizeof(rows));
+    return true;
+}
+void jitter_sequence_for_tests(uint64_t first, const float (*xy)[2], size_t period, size_t n) {
+    std::lock_guard<std::mutex> lock(proj.seqLock);
+    for (int e = 0; e < 2; ++e) {
+        proj.seq[e].v.clear();
+        for (size_t i = 0; i < n && period; ++i) proj.seq[e].add(first + i, xy[i % period][0], xy[i % period][1]);
+    }
+    proj.nonZero = n > 0;
+}
+void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset) {
+    std::lock_guard<std::mutex> lock(shiftWatchLock);
+    if (reset) {
+        shiftWatch = FocusShiftWatch{};
+        shiftFallback.store(false);
+        shiftSlotsUsed.store(0);
+    }
+    mixed = shiftWatch.mixed;
+    fallback = shiftWatch.fallback;
+}
 void set_focus_quality_keys(bool upscale, bool jitter, bool mip) {
     const bool a = focusUpscaleKey.exchange(upscale) != upscale, b = focusJitterKey.exchange(jitter) != jitter,
                c = focusMipKey.exchange(mip) != mip;
@@ -25318,8 +25488,10 @@ int focus_aa(const FocusAaInputs& in) {
         fsr::Evaluation e;
         e.width = w;
         e.height = h;
-        e.jitterX = in.jitter[0] * density[0];
-        e.jitterY = in.jitter[1] * density[1];
+        float told[2];
+        focus_told_shifted(in.jitter, density, in.coreShift, told);  // (+ focus quality's shift; 0 without it)
+        e.jitterX = told[0];
+        e.jitterY = told[1];
         e.reset = reset != kAaKeep;
         e.frameMs = in.frameMs > 0 ? in.frameMs : 11.1f;
         e.cameraNear = in.cameraNear > 0 ? in.cameraNear : 0.1f;
@@ -25337,6 +25509,7 @@ int focus_aa(const FocusAaInputs& in) {
             u.width = w, u.height = h;
             u.density[0] = density[0], u.density[1] = density[1];
             u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
+            u.shift[0] = in.coreShift[0], u.shift[1] = in.coreShift[1];
             u.reset = e.reset;
             u.gameList = spliceGameList ? spliceGameList : static_cast<const void*>(l);
             u.exposure = in.exposure;
@@ -25460,6 +25633,7 @@ struct FgEntry {
     int formats[3] = {}, oursFormats[3] = {};
     bool depthStaged = false;
     const char* reactiveWhy = "";
+    float coreShift[2] = {};  // a focus view's: focus quality's shift its image was drawn with (focus px), told too
 };
 struct FgView {
     FgEntry ring[kFgRing];
@@ -25830,6 +26004,16 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     v.lastMade = frame;
     ++fg.focusCopies, ++fg.secFocus;
 }
+// Focus quality: the shift focus view `eye`'s image of `frame` was drawn with, on the entry fg_focus_after just made
+// (none made for that frame: nothing).
+void fg_focus_shift(int eye, uint64_t frame, const float (&shift)[2]) {
+    if (!opts.framegen || eye < 0 || eye > 1) return;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgView& v = fg.views[2 + eye];
+    FgEntry& e = v.ring[(v.next + kFgRing - 1) % kFgRing];
+    if (!e.tag.made || e.tag.frame != frame) return;
+    e.coreShift[0] = shift[0], e.coreShift[1] = shift[1];
+}
 
 void fg_image(uint64_t gameFrame) {
     std::lock_guard<std::mutex> lock(fg.lock);
@@ -25953,6 +26137,7 @@ bool framegen_view(int view, FramegenView& out) {
     out.depthTerms[1] = termsKnown ? terms[1] : 0.0;
     out.jitter[0] = shift[0] * e.density[0];  // (focus views: the eye's pixels times the density)
     out.jitter[1] = shift[1] * e.density[1];
+    if (focusView) out.jitter[0] += e.coreShift[0], out.jitter[1] += e.coreShift[1];  // (focus quality's shift)
     out.reactiveBits = e.reactiveBits;
     out.fresh = why == kFgFresh;
     out.why = why;

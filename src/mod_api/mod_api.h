@@ -673,6 +673,10 @@ typedef struct SqvfrFocusUpscale {
     /* Appended to ABI 1 (2026-12-22): the size `output` takes, width then height: the focus view as asked, larger
      * than width x height below DLAA (SqvfrD3D12MultiViewFrame::renderScale). A core before it: width x height. */
     uint32_t outWidth, outHeight;
+    /* Appended to ABI 1 (2026-12-22): the core's own sub-pixel shift of the focus pass this image was drawn with, in
+     * focus pixels (x right, y down), below DLAA ([experiment] ace_multiview_focus_jitter): already in `jitter`, which
+     * stays the jitter to tell the upscaler. 0 (and a core before it): none, `jitter` is the game's alone. */
+    float shift[2];
 } SqvfrFocusUpscale;
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);

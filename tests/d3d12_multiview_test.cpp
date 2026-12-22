@@ -36,6 +36,7 @@
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
+#include "engine/dlss_math.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
@@ -2962,6 +2963,119 @@ void focus_aa_offset_jitter_checks() {
     check(pass && gapMax > 0.02f,
           "focus aa jitter: from the drawn projections' offset terms alone, ACE's x is its NGX x x 0.5 (the eye pair) "
           "and y its NGX y (less the period's mean), to 0.002 px; no change: 0; under two periods: none");
+}
+
+// Focus quality's jitter (ace_multiview_focus_jitter): focus views drawn at 50% of a 96 output (48, density 3) shifted
+// by our 32-phase jitter less the eye's predicted one (ACE's 8 phases), over 32 frames.
+void focus_quality_jitter_checks() {
+    mv::Geometry g;
+    g.eyeW = g.eyeH = 64;
+    g.box = g.boxY = 0.25;
+    g.focusW = g.focusH = 48;
+    g.outW = g.outH = 96;
+    g.renderScale = 0.5f;
+    uint32_t rect[2][4];
+    float density[2];
+    mv::focus_rects(g, rect, density);
+    const uint32_t phases = simqvfr::dlss::jitter_phases(0.5);
+    // (a) A sub-pixel edge at eye NDC 0.013, -0.021, drawn with the eye's jitter (eye px as drawn, x right, y down)
+    // through the focus rows: its focus pixel less the jitter told is the same every frame; told without the shift
+    // (the control) it wanders. (b) The mask read at that focus pixel, through rows 2-5, lands on the eye pixel the
+    // eye pass drew it at; with rows 2-5 unshifted (the control) up to half a focus pixel off.
+    const double x0 = 0.013, y0 = -0.021;
+    double posLessTold[2][2] = {{1e9, -1e9}, {1e9, -1e9}}, unshiftedTold[2] = {1e9, -1e9};
+    double maskErr = 0, maskErrUnshifted = 0;
+    std::set<std::pair<float, float>> told;
+    for (uint64_t n = 1; n <= 32; ++n) {
+        float eye[2];
+        mv::focus_own_jitter(n, 8, eye);  // (ACE's 8 phases, as the eye's)
+        float own[2], shift[2], t[2];
+        mv::focus_own_jitter(n, phases, own);
+        mv::focus_core_shift(own, eye, density, shift);
+        mv::Geometry s = g;
+        for (int e = 0; e < 2; ++e) s.shift[e][0] = shift[0], s.shift[e][1] = shift[1];
+        s.coreShift = true;
+        mv::focus_told_shifted(eye, density, shift, t);
+        told.insert({t[0], t[1]});
+        float rows[mv::kRows * 4], plain[mv::kRows * 4];
+        mv::remap_rows(s, true, rows);
+        std::memcpy(plain, rows, sizeof(rows));
+        mv::shift_pixel_rows(s, rows);
+        const double nx = x0 + 2.0 * eye[0] / g.eyeW, ny = y0 - 2.0 * eye[1] / g.eyeH;  // (the eye's jittered NDC)
+        const double fx = nx * rows[0] + rows[2], fy = ny * rows[1] + rows[3];          // (focus NDC, w 1)
+        const double px = (fx + 1) * 0.5 * g.focusW, py = (1 - fy) * 0.5 * g.focusH;    // (focus px)
+        const double d[2] = {px - t[0], py - t[1]};
+        for (int c = 0; c < 2; ++c)
+            posLessTold[c][0] = std::min(posLessTold[c][0], d[c]),
+            posLessTold[c][1] = std::max(posLessTold[c][1], d[c]);
+        const double u = px - density[0] * eye[0];
+        unshiftedTold[0] = std::min(unshiftedTold[0], u), unshiftedTold[1] = std::max(unshiftedTold[1], u);
+        const double ex = (nx + 1) * 0.5 * g.eyeW, ey = (1 - ny) * 0.5 * g.eyeH;  // (the eye pass's pixel, left eye)
+        const double mx = rows[10] + (px - rows[8]) * rows[12], my = rows[11] + (py - rows[9]) * rows[13];
+        const double ux = plain[10] + (px - plain[8]) * plain[12], uy = plain[11] + (py - plain[9]) * plain[13];
+        maskErr = std::max(maskErr, std::max(std::fabs(mx - ex), std::fabs(my - ey)) * density[0]);
+        maskErrUnshifted = std::max(maskErrUnshifted, std::max(std::fabs(ux - ex), std::fabs(uy - ey)) * density[0]);
+    }
+    const double spread = std::max(posLessTold[0][1] - posLessTold[0][0], posLessTold[1][1] - posLessTold[1][0]);
+    const bool edgeOk = phases == 32 && told.size() == 32 && spread < 1e-3;
+    std::printf(
+        "d3d12 multiview gate focus-quality jitter: phases=%u told distinct=%zu of 32 frames; edge position less told: "
+        "spread %.2g focus px -> %s\n",
+        phases, told.size(), spread, edgeOk ? "PASS" : "CHECK (see the numbers)");
+    const double uSpread = unshiftedTold[1] - unshiftedTold[0];
+    std::printf(
+        "d3d12 multiview gate focus-quality jitter control: told without the shift, spread %.3f focus px -> %s\n",
+        uSpread, uSpread > 0.25 ? "FAIL as it must" : "CHECK (the control can't tell)");
+    check(edgeOk && uSpread > 0.25, "focus quality: the jitter told is how far the focus pass moved, 32 phases");
+    const bool maskOk = maskErr < 1e-3;
+    std::printf("d3d12 multiview gate focus-quality mask read: rows 2-5 moved, off by %.2g focus px -> %s\n", maskErr,
+                maskOk ? "PASS" : "CHECK");
+    std::printf(
+        "d3d12 multiview gate focus-quality mask read control: rows 2-5 unshifted, off by up to %.3f focus px -> %s\n",
+        maskErrUnshifted, maskErrUnshifted > 0.1 ? "FAIL as it must" : "CHECK (the control can't tell)");
+    check(maskOk && maskErrUnshifted > 0.1, "focus quality: a mask read lands on its own pixel with rows 2-5 shifted");
+    // (c) The rows without the core's shift (DLAA, the key off): shift_pixel_rows leaves every byte.
+    {
+        mv::Geometry s = g;
+        s.shift[0][0] = 0.3f;  // (the mod's own stage-3 shift: not ours)
+        float a[mv::kRows * 4], b[mv::kRows * 4];
+        mv::remap_rows(s, true, a);
+        std::memcpy(b, a, sizeof(a));
+        mv::shift_pixel_rows(s, b);
+        float pa[mv::kRows * 4], pb[mv::kRows * 4];
+        mv::per_eye_rows(s, 0, pa);
+        std::memcpy(pb, pa, sizeof(pa));
+        mv::shift_per_eye_rows(s, 0, pb);
+        const bool same = std::memcmp(a, b, sizeof(a)) == 0 && std::memcmp(pa, pb, sizeof(pa)) == 0;
+        std::printf("d3d12 multiview gate focus-quality rows unshifted: not the core's shift, bytes kept=%d -> %s\n",
+                    same, same ? "PASS" : "CHECK");
+        check(same, "focus quality: rows without the core's shift keep every byte");
+    }
+    // (d) The slot watch: an image of two slots with different shifts counted; past 8 the game's jitter for the
+    // session. Two slots with the same shift, one slot, none: never. Control: 8 such images, still ours.
+    {
+        mv::FocusShiftWatch w;
+        bool mixedNow = false;
+        const uint32_t one = w.take(0b1, 0, false, mixedNow);
+        const bool oneMixed = mixedNow;
+        w.take(0b11, 1, false, mixedNow);
+        const bool sameMixed = mixedNow;
+        const uint32_t kept = w.take(0, 1, false, mixedNow);
+        mv::FocusShiftWatch eight;
+        for (int i = 0; i < 8; ++i) eight.take(0b110, 2, true, mixedNow);
+        mv::FocusShiftWatch nine = eight;
+        nine.take(0b11, 1, true, mixedNow);
+        const bool ok = one == 0 && !oneMixed && !sameMixed && kept == 1 && w.mixed == 0 && nine.mixed == 9 &&
+                        nine.fallback && mixedNow;
+        std::printf(
+            "d3d12 multiview gate focus-quality slot watch: one slot mixed=%d, same shifts mixed=%d, none keeps slot "
+            "%u; 9 images of two slots: mixed=%llu fallback=%d -> %s\n",
+            oneMixed, sameMixed, kept, static_cast<unsigned long long>(nine.mixed), nine.fallback,
+            ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus-quality slot watch control: 8 such images, fallback=%d -> %s\n",
+                    eight.fallback, !eight.fallback ? "FAIL as it must" : "CHECK");
+        check(ok && !eight.fallback, "focus quality: two slots in one image counted, the game's jitter past 8");
+    }
 }
 
 void focus_aa_jitter_checks() {
@@ -6405,6 +6519,95 @@ bool service_checks() {
                 check(qOk && ctl,
                       "focus quality: drawn at the render scale's share in focus textures, the output size published; "
                       "100% and the key off draw the size asked");
+            }
+            // Focus quality's jitter and texture detail through the service's frames: at DLAA the constants are the
+            // same bytes with every key and the eye's jitter known or not; at 50% (48 of 96) the slot carries our
+            // shift (32 phases: 32 frames, 32 shifts), rows 2-5 moved with it, and 6.z -1 (eyes, flag 0, and
+            // per-eye rows). Control: the key off at 50%, the game's jitter (no shift), and its line.
+            {
+                const float eyeJ[1][2] = {{0.2f, -0.1f}};  // (a constant eye jitter: its prediction exact)
+                auto rows_now = [&](uint32_t view) {
+                    std::vector<float> v(mv::kRows * 4);
+                    float rr[mv::kRows * 4];
+                    if (mv::slot_rows(view, rr)) std::memcpy(v.data(), rr, sizeof(rr));
+                    return v;
+                };
+                auto dlaa = [&](bool keys, bool known) {
+                    mv::set_focus_quality_keys(true, keys, keys);
+                    mv::set_focus_aa_for_tests(known, 0);
+                    mv::jitter_sequence_for_tests(1, eyeJ, 1, known ? 16 : 0);
+                    mv::Geometry x = g;
+                    x.renderScale = 1.0f;
+                    mv::frame_from(x, 3.0, 0);
+                    std::vector<float> all;
+                    for (uint32_t v : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                        const std::vector<float> r1 = rows_now(v);
+                        all.insert(all.end(), r1.begin(), r1.end());
+                    }
+                    return all;
+                };
+                const std::vector<float> dOff = dlaa(false, false), dOn = dlaa(true, true);
+                const bool dSame =
+                    dOff.size() == dOn.size() && std::memcmp(dOff.data(), dOn.data(), dOff.size() * sizeof(float)) == 0;
+                mv::Geometry dg;
+                mv::geometry_latest(dg);
+                std::set<std::pair<float, float>> shifts;
+                int rowsOff = 0, mipOff = 0, frames = 0;
+                bool always = true;
+                for (int k = 0; k < 32; ++k) {
+                    mv::Geometry x = g;
+                    x.renderScale = 0.5f;
+                    mv::frame_from(x, 3.0, 0);
+                    mv::Geometry now;
+                    mv::geometry_latest(now);
+                    always = always && now.coreShift && now.focusW == 48 && now.outW == 96;
+                    shifts.insert({now.shift[0][0], now.shift[0][1]});
+                    const std::vector<float> f1 = rows_now(1), p4 = rows_now(4), e0 = rows_now(0);
+                    mv::Geometry plain = now;
+                    plain.coreShift = false;
+                    std::memset(plain.shift, 0, sizeof(plain.shift));
+                    float base[mv::kRows * 4];
+                    mv::remap_rows(plain, true, base);
+                    const double wantX = base[10] - now.shift[0][0] * base[12],
+                                 wantY = base[11] - now.shift[0][1] * base[13];
+                    if (std::fabs(f1[10] - wantX) > 1e-4 || std::fabs(f1[11] - wantY) > 1e-4 ||
+                        std::fabs(p4[10] - wantX) > 1e-4 || std::fabs(p4[11] - wantY) > 1e-4)
+                        ++rowsOff;
+                    ++frames;
+                }
+                const std::string jitLine = log_last_here("focus upscale: jitter: ours");
+                const std::string mipLine = log_last_here("focus upscale: texture detail: focus");
+                mv::set_focus_quality_keys(true, false, true);
+                mv::Geometry x = g;
+                x.renderScale = 0.5f;
+                mv::frame_from(x, 3.0, 0);
+                mv::Geometry keyOff;
+                mv::geometry_latest(keyOff);
+                const std::string keptLine = log_last_here("focus upscale: jitter: the game's kept");
+                mv::set_focus_quality_keys(true, true, true);
+                mv::set_focus_aa_for_tests(false, 0);
+                mv::jitter_sequence_for_tests(1, eyeJ, 1, 0);
+                mv::frame_from(g, 1.0, 0);  // (back to slice 1 for the gates below)
+                const int jErr = errors("focus quality jitter and mip");
+                const bool jOk = dSame && !dg.coreShift && always && frames == 32 && shifts.size() == 32 &&
+                                 rowsOff == 0 && mipOff == 0 && !jitLine.empty() &&
+                                 jitLine.find("32 phases") != std::string::npos && jErr == 0;
+                std::printf(
+                    "d3d12 multiview gate focus quality service: DLAA bytes same=%d (shift %d); 50%% x 32 frames: "
+                    "shifted=%d distinct shifts=%zu rows 2-5 off=%d 6.z off=%d; errors=%d -> %s\n",
+                    dSame, dg.coreShift, always, shifts.size(), rowsOff, mipOff, jErr,
+                    jOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n     log: %s\n     log: %s\n", jitLine.c_str(), mipLine.c_str(),
+                            keptLine.c_str());
+                const bool jCtl =
+                    !keyOff.coreShift && keptLine.find("ace_multiview_focus_jitter=0") != std::string::npos;
+                std::printf(
+                    "d3d12 multiview gate focus quality service control: ace_multiview_focus_jitter=0 at 50%%, "
+                    "shift=%d "
+                    "-> %s\n",
+                    keyOff.coreShift, jCtl ? "FAIL as it must" : "CHECK (shifted with the key off)");
+                check(jOk && jCtl,
+                      "focus quality: DLAA's constants unchanged; at 50% our 32-phase shift with rows 2-5 and 6.z -1");
             }
 
             // On, the size doesn't fit (density 3: 96 a view, the eye 64): textures of 192x96 per room, every stereo
@@ -18526,6 +18729,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     carried_state_checks();
     state_book_checks();
     focus_aa_jitter_checks();
+    focus_quality_jitter_checks();
     focus_aa_offset_jitter_checks();
     focus_aa_pick_checks();
     fsr_smoke_checks();

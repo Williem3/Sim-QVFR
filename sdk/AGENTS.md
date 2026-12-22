@@ -785,7 +785,14 @@ pass and switches them in. What each side does:
   DLAA. Upscaled views are counted in `SQVFR_MV12_FOCUS_UPSCALED` (58). `[experiment] ace_multiview_focus_upscale=0`
   (live) keeps DLAA whatever you ask. Lines: `focus upscale: on: drawn WxH -> WxH a view (P% asked, ...)`, `focus
   upscale: off: <why> (asked P%; drawn at the full WxH a view)` (the key off, focus textures off, the game's MSAA, the
-  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Once your upscaler has done a focus view, FSR
+  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Below DLAA the core draws the
+  focus views with a jitter of its own (`[experiment] ace_multiview_focus_jitter`, live, on unless 0): the phases your
+  upscaler wants for the share (18, 24, 32 at 67, 58, 50%), the game's predicted jitter taken out; the `jitter` you are
+  told already holds it and `SqvfrFocusUpscale.shift` (appended to ABI 1 2026-12-22; 0, and a core before it: none) says
+  how much of it is the core's, so a check of `jitter` against your game's own skips while it isn't 0. Nothing to do on
+  your side. Lines: `focus upscale: jitter: ours, N phases ...`, `focus upscale: jitter: the game's kept: <why>` (the key
+  0, the game's jitter not predicted yet, or images drawn with two constant slots: past 8 the game's for the session),
+  `focus upscale: an image drawn with two constant slots ...`. Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
