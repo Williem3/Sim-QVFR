@@ -4787,12 +4787,12 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     };
     // (focus textures: the focus views' size as made, the colour's focus texture read in place of slice 1)
     UINT sw = kAtlasW;
-    auto focus_views = [&]() {
-        if (!mc.focusTextures) return read_slice(r, colourRoom.Get(), 1);
+    auto focus_views = [&](ID3D12Resource* room) {
+        if (!mc.focusTextures) return read_slice(r, room, 1);
         std::vector<float> f;
         uint32_t fw = 0, fh = 0;
         mv::focus_textures_size(fw, fh);
-        if (ComPtr<ID3D12Resource> t = mv::focus_texture_of(colourRoom.Get()); t && fw) {
+        if (ComPtr<ID3D12Resource> t = mv::focus_texture_of(room); t && fw) {
             UINT w = 0, h = 0;
             const std::vector<uint8_t> b = read_sub0(r, t.Get(), D3D12_RESOURCE_STATE_COMMON, 16, w, h);
             f.resize(b.size() / 4);
@@ -4805,7 +4805,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     };
     // Focus pixels against the analytic mask (wrong), and against the eye's own mask at their eye pixel (magnified).
     auto measure = [&](int& wrong, int& magnified, double (&edge)[2]) {
-        const std::vector<float> s1 = focus_views(), s0 = read_slice(r, colourRoom.Get(), 0);
+        const std::vector<float> s1 = focus_views(colourRoom.Get()), s0 = read_slice(r, colourRoom.Get(), 0);
         if (s1.size() < size_t(sw) * used.focusH * 4) return wrong = magnified = -1, -1;
         wrong = magnified = 0;
         out.pixels = 0;
@@ -4844,19 +4844,20 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     out.counts = mv::screen_mask_counts();
     out.eyesWrong = measure(out.focusWrong, out.magnifiedWrong, out.edge);
     if (mc.halfRes) {  // the hi-Z reader's focus views: its eye texture at their eye pixel (untouched)
-        const std::vector<float> s1 = read_slice(r, hizOut.Get(), 1), s0 = read_slice(r, hizOut.Get(), 0);
+        // (focus textures: its focus views in its own focus texture, `sw` wide; none: counted as all wrong)
+        const std::vector<float> s1 = focus_views(hizOut.Get()), s0 = read_slice(r, hizOut.Get(), 0);
         out.hizWrong = 0;
         out.hizPixels = 0;
-        for (int e = 0; e < 2; ++e) {
+        for (int e = 0; e < 2 && s1.size() >= size_t(sw) * used.focusH * 4; ++e) {
             const float* m = rr + 8 + 8 * e;
             for (UINT y = 0; y < used.focusH; ++y)
                 for (UINT x = 0; x < used.focusW; ++x) {
                     const UINT ax = e * used.focusW + x;
                     const double eyeAx = m[2] + (ax + 0.5 - m[0]) * m[4], eyeAy = m[3] + (y + 0.5 - m[1]) * m[5];
-                    out.hizWrong += s1[(y * kAtlasW + ax) * 4] ==
-                                            s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4]
-                                        ? 0
-                                        : 1;
+                    out.hizWrong +=
+                        s1[(y * sw + ax) * 4] == s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4]
+                            ? 0
+                            : 1;
                     ++out.hizPixels;
                 }
         }
@@ -5283,6 +5284,7 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
         const double analytic6 = kMaskEdgePx / kEye, half6 = 0.5 / 6.0 / kEye;
         auto ftGood = [&](const MaskRun& m) {
             return m.focusWrong == 0 && m.eyesWrong == 0 && m.errors == 0 && !m.removed && m.pixels == 2u * 96 * 96 &&
+                   (&m != &ftHalf || (m.hizWrong == 0 && m.hizPixels == 2u * 96 * 96)) &&
                    std::fabs(m.edge[0] - analytic6) <= half6 && std::fabs(m.edge[1] - analytic6) <= half6 &&
                    m.counts.producerDraws > 0 && m.counts.resolvedBits != 0;
         };
@@ -5291,10 +5293,10 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
             std::printf(
                 "d3d12 multiview gate focus-textures masks %s: producer_draws=%llu resolved_slots=%016llx "
                 "focus_wrong=%d of %u eyes_wrong=%d edge_world=%.5f,%.5f (analytic %.5f, a focus pixel %.5f) "
-                "errors=%d -> %s\n",
+                "hiz_wrong=%d of %u errors=%d -> %s\n",
                 name, static_cast<unsigned long long>(m->counts.producerDraws),
                 static_cast<unsigned long long>(m->counts.resolvedBits), m->focusWrong, m->pixels, m->eyesWrong,
-                m->edge[0], m->edge[1], analytic6, 2 * half6, m->errors,
+                m->edge[0], m->edge[1], analytic6, 2 * half6, m->hizWrong, m->hizPixels, m->errors,
                 ftGood(*m) ? "PASS" : "CHECK (see the numbers)");
             const std::string what = std::string("focus textures: screen masks (") + name +
                                      "): the mask's focus views at the focus views' own size, read through the "
