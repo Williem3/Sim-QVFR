@@ -74,7 +74,9 @@ struct CreationBudget {
         uint32_t heldMinute = 0, heldSession = 0;
         for (int u = 0; u < kBudgetHolders; ++u)
             if (u != static_cast<int>(use)) heldMinute += holds[u].n, heldSession += holds[u].dlaa ? 0 : holds[u].n;
-        const uint32_t keep = use == BudgetUse::kMode ? 0 : r.modeRoom;
+        // (the room kept for a mode, less what a mode already holds there: never kept twice)
+        const uint32_t modeHeld = holds[static_cast<int>(BudgetUse::kMode)].n;
+        const uint32_t keep = use == BudgetUse::kMode ? 0 : r.modeRoom > modeHeld ? r.modeRoom - modeHeld : 0;
         if (!dlaa && r.perSession && made + heldSession + n + keep > r.perSession) return BudgetWait::kSession;
         const uint32_t perMinute = std::min(r.perMinute, kBudgetRing);
         if (!perMinute) return BudgetWait::kNone;

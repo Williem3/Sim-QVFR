@@ -35,7 +35,7 @@ public:
         simqvfr::FocusImage f;
         if (!i_.focus_image(f))
             return false;
-        out = to_c(f);
+        sqvfr::write_sized(&out, to_c(f));  // (no further than the core's struct: an older core's is smaller)
         return true;
     }
     bool eye_region(float& fx, float& fy) override { return i_.eye_region(fx, fy); }

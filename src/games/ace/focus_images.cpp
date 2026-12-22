@@ -93,6 +93,7 @@ struct Multiview {
     ace::LiveFocusSize sent;
     bool sentSeen = false;
     ace::SizeRest sizeRest;   // a size that moves the output, sent once it stood kSizeRestMs (frame_end's thread)
+    uint64_t sizeSentMs = 0;  // when a size that moved the output was last sent (the memory notice's cause)
     ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
     // Focus quality: the focus views' DLSS mode the player asks (set_size's render scale), sent once it rests.
@@ -397,6 +398,7 @@ struct StrictDlss {
     std::atomic<float> waitShare{0.0f};
     std::atomic<int> waitWhy{0};
     std::atomic<int> sizeWaitWhy{0};  // the same for a live focus size that waits (the size before still drawn)
+    std::atomic<bool> jointWait{false};  // ... the size and the mode wait together, for one pair (the menu: +8)
     // The share already sent whose features the session's budget can't make any more: the frames carry DLAA (always
     // reachable) until another share is asked, never the loop of a hold, plain views and the gate's backoff (0: none).
     std::atomic<float> sessionHeldShare{0.0f};
@@ -552,6 +554,45 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
 bool core_shifted(const SqvfrFocusUpscale* in) {
     return in->size >= offsetof(SqvfrFocusUpscale, shift) + sizeof(in->shift) &&
            (in->shift[0] != 0.0f || in->shift[1] != 0.0f);
+}
+
+// The probe: NGX's optimal-settings answer (the render size it advises and the dynamic range) for each focus mode at
+// the focus output in use, once a session, and again at a second output size: what one feature could serve if several
+// modes shared it. A query through the callback NGX gave the game, on our feature's own parameters (put back after):
+// no creation, no budget. A failed query is logged and nothing else. (Under sd.lock, before our evaluation: the
+// feature isn't evaluated meanwhile.)
+void optimal_probe(simqvfr::focus_ngx::Feature* f, unsigned ow, unsigned oh) {
+    static unsigned done[2][2] = {};
+    static int count = 0;
+    if (count >= 2 || !ow || !oh || !simqvfr::focus_ngx::alive(f)) return;
+    for (int i = 0; i < count; ++i)
+        if (done[i][0] == ow && done[i][1] == oh) return;
+    done[count][0] = ow, done[count][1] = oh, ++count;
+    struct Mode {
+        const char* name;
+        int quality;  // NVSDK_NGX_PerfQuality_Value
+    };
+    static constexpr Mode kModes[] = {
+        {"Ultra quality (77%)", 4}, {"Quality (67%)", 2}, {"Balanced (58%)", 1}, {"Performance (50%)", 0}, {"DLAA", 5}};
+    std::string said;
+    bool asked = false;
+    for (const Mode& m : kModes) {
+        simqvfr::focus_ngx::OptimalAnswer a;
+        const bool answered = simqvfr::focus_ngx::optimal_query(f, ow, oh, m.quality, a);
+        asked = asked || answered || a.result != 0;
+        char t[160];
+        if (answered)
+            std::snprintf(t, sizeof(t), "%s: render %ux%u (dynamic %ux%u .. %ux%u)", m.name, a.w, a.h, a.minW, a.minH,
+                          a.maxW, a.maxH);
+        else
+            std::snprintf(t, sizeof(t), "%s: %s (0x%08x)", m.name, a.result ? "refused" : "not asked",
+                          static_cast<unsigned>(a.result));
+        said += (said.empty() ? "" : "; ") + std::string(t);
+    }
+    simqvfr::logf(
+        "ace multiview: focus dlss: probe %d: NGX's optimal settings for a %ux%u output (a query on our feature's "
+        "parameters, put back after: no creation, no budget)%s: %s",
+        count, ow, oh, asked ? "" : ", NGX's optimal-settings callback not seen", said.c_str());
 }
 
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
@@ -834,6 +875,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     inputs.motionScale[0] = inputs.motionScale[1] = 1.0f;  // (the core's vectors are focus pixels)
     inputs.game = &e;  // pre-exposure, exposure scale, sharpness, frame time: this frame's evaluation's
     inputs.reset = me.reset || in->reset != 0 || e.reset != 0;
+    optimal_probe(me.feature, ow, oh);  // (once a session per output size, at most two: a query only)
     if (!simqvfr::focus_ngx::evaluate(l, me.feature, inputs))
         return strict_decline("our evaluation refused (the focus dlss line above says why)", in->eye), 0;
     me.reset = false;
@@ -891,6 +933,9 @@ float focus_mode_now() {
         std::lock_guard<std::mutex> hold(mv.modeLock);
         pending = mv.mode.pending, sent = mv.mode.sent, since = mv.mode.since;
     }
+    // (a size that moves the output asked too: focus_size_now decides both together, one pair for both)
+    if (sd.on && mv.sentSeen && pending != sent && ace::size_moves_output(mv.sent, mv.size))
+        return ace::frames_share(sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
     int why = 0;
     unsigned need = 0;
     const bool due = pending != sent && nowMs >= since + ace::kFocusModeSettleMs;
@@ -926,18 +971,59 @@ float focus_mode_now() {
 void focus_size_now() {
     const ace::LiveFocusSize asked = mv.size;
     if (!mv.sentSeen || !ace::size_moves_output(mv.sent, asked) || !sd.on) {
+        if (!mv.sentSeen || ace::size_moves_output(mv.sent, asked)) mv.sizeSentMs = GetTickCount64();
         mv.sent = asked, mv.sentSeen = true;
         sd.sizeWaitWhy.store(0);
+        sd.jointWait.store(false);
         mv.sizeRest = {};
         return;
     }
-    if (!ace::size_rested(mv.sizeRest, asked, GetTickCount64())) return;  // (the size before drawn, its features too)
-    float sent = 1.0f;
+    const uint64_t nowMs = GetTickCount64();
+    const bool sizeRested = ace::size_rested(mv.sizeRest, asked, nowMs);
+    float sent = 1.0f, pending = 1.0f;
+    uint64_t since = 0;
     {
         std::lock_guard<std::mutex> hold(mv.modeLock);
-        sent = mv.mode.sent;
+        sent = mv.mode.sent, pending = mv.mode.pending, since = mv.mode.since;
     }
+    const ace::JointDecision d =
+        ace::joint_decision(true, sizeRested, pending != sent, nowMs >= since + ace::kFocusModeSettleMs);
+    if (d == ace::JointDecision::kWait) return;  // (the size before drawn, its features too)
     simqvfr::focus_ngx::BudgetWait w = simqvfr::focus_ngx::BudgetWait::kNone;
+    if (d == ace::JointDecision::kBoth) {  // (one pair: the new size drawn at the new mode)
+        if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kMode, ace::kSizeCost,
+                                                 "a focus size and mode together", &w, pending >= 1.0f)) {
+            simqvfr::focus_ngx::creation_give_back(simqvfr::focus_ngx::BudgetUse::kSize, "the size goes with the mode");
+            mv.sent = asked;
+            mv.sizeRest = {};
+            mv.sizeSentMs = nowMs;
+            {
+                std::lock_guard<std::mutex> hold(mv.modeLock);
+                ace::focus_mode_step(mv.mode, nowMs);
+            }
+            const bool waited = sd.sizeWaitWhy.exchange(0) != 0 || sd.waitShare.load() > 0;
+            sd.jointWait.store(false);
+            if (sd.sessionHeldShare.load() <= 0) sd.waitShare.store(0.0f), sd.waitWhy.store(0);
+            simqvfr::logf(
+                "ace multiview: live focus size: %.1f%% x %.1f%% of the eye and the mode %.0f%% sent together (one "
+                "pair of DLSS features for both, kept in the one NGX budget%s)",
+                asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100, pending * 100.0,
+                waited ? "; they waited for it" : "");
+            return;
+        }
+        const int why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
+        const bool said = sd.sizeWaitWhy.exchange(why) == why && sd.waitShare.load() == pending;
+        sd.waitShare.store(pending), sd.waitWhy.store(why);
+        sd.jointWait.store(true);
+        if (!said)
+            simqvfr::logf(
+                "ace multiview: live focus size: %.1f%% x %.1f%% of the eye and the mode %.0f%% wait together: their "
+                "one pair of DLSS features doesn't fit the one NGX budget now (%s); the size and mode before still "
+                "drawn, both sent at once when one pair fits",
+                asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100, pending * 100.0,
+                why == 1 ? "made often this minute" : "made many times this session");
+        return;
+    }
     if (simqvfr::focus_ngx::creation_reserve(simqvfr::focus_ngx::BudgetUse::kSize, ace::kSizeCost, "a focus size", &w,
                                              sent >= 1.0f)) {
         if (sd.sizeWaitWhy.exchange(0))
@@ -949,8 +1035,11 @@ void focus_size_now() {
             static_cast<unsigned long long>(ace::kSizeRestMs));
         mv.sent = asked;
         mv.sizeRest = {};
+        mv.sizeSentMs = nowMs;
+        sd.jointWait.store(false);
         return;
     }
+    sd.jointWait.store(false);
     const int why = w == simqvfr::focus_ngx::BudgetWait::kMinute ? 1 : 2;
     if (sd.sizeWaitWhy.exchange(why) != why)
         simqvfr::logf(
@@ -1120,7 +1209,15 @@ void focus_textures_notice_check() {
     checkedAt = now;
     const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD),
                    failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
-    switch (ace::focus_textures_notice_step(state, past, failed, now)) {
+    // (the memory notice speaks of the focus size: shown when a size was just sent, or at DLAA where the focus textures
+    // exist only for the size; a mode below DLAA makes its own set, which isn't the focus size's doing)
+    float sentShare = 1.0f;
+    {
+        std::lock_guard<std::mutex> hold(mv.modeLock);
+        sentShare = mv.mode.sent;
+    }
+    const bool sizeCause = sentShare >= 1.0f || now - mv.sizeSentMs <= ace::kNoticeSizeCauseMs;
+    switch (ace::focus_textures_notice_step(state, past, failed, now, 60000, sizeCause)) {
         case ace::FocusTexturesNotice::kMemory:
             simqvfr::logf(
                 "ace multiview: focus textures notice: made past the memory guard (%llu time(s) so far): the headset "
@@ -1690,6 +1787,28 @@ public:
             }
             // A new image only when ACE's passes copied new focus views (the compositor never shows a stale one).
             if (reaches(mv.table, &SqvfrD3D12MultiView::debug_serial)) out.serial = mv.table->debug_serial();
+            // A smaller box asked that isn't drawn yet (its size rests or waits for its DLSS features): only its part
+            // of this image composed, so the box shows at the size asked at once (FocusImage::drawnBox).
+            const ace::LiveFocusSize asked = mv.size;
+            const double dx = out.box, dy = out.boxY > 0 ? out.boxY : out.box;
+            const double ax = asked.box, ay = ace::box_y_of(asked);
+            const bool smaller = mv.sentSeen && ax > 0 && ay > 0 && (ax < dx - 1e-6 || ay < dy - 1e-6);
+            static bool cropping = false;
+            if (smaller) {
+                out.drawnBox = dx, out.drawnBoxY = dy;
+                out.box = std::min(ax, dx), out.boxY = std::min(ay, dy);
+            }
+            if (smaller != cropping) {
+                cropping = smaller;
+                if (smaller)
+                    simqvfr::logf(
+                        "ace multiview: live focus size: the box %.1f%% x %.1f%% shown at once, cut from the image "
+                        "drawn "
+                        "at %.1f%% x %.1f%% until the size asked is drawn",
+                        out.box * 100, out.boxY * 100, dx * 100, dy * 100);
+                else
+                    simqvfr::log_line("ace multiview: live focus size: the box drawn at the size asked: no cut");
+            }
             return true;
         }
         ID3D12Resource* image = nullptr;
@@ -1739,6 +1858,8 @@ public:
         out.focusWaitWhy = sd.waitWhy.load();
         if (out.focusWaitScale <= 0 && sd.makeWaitShare.load() > 0)  // (sent, its feature waits at its creation)
             out.focusWaitScale = sd.makeWaitShare.load(), out.focusWaitWhy = 1;
+        if (out.focusWaitScale > 0 && sd.jointWait.load() && sd.sizeWaitWhy.load())  // (both together: +4 +8)
+            out.focusWaitWhy |= 4 | 8;
         if (out.focusWaitScale <= 0 && sd.sizeWaitWhy.load()) {  // (a focus size waits: +4, the mode asked now)
             std::lock_guard<std::mutex> hold(mv.modeLock);
             out.focusWaitScale = mv.mode.pending;

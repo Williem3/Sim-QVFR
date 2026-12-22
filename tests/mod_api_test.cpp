@@ -3386,6 +3386,36 @@ void d3d12_multiview_append() {
     sqvfr::write_sized(&cutImage, oldImage);
     check(cutImage.serial == 0 && simqvfr::mod_api::from_c(oldImage).serial == 77,
           "focus image: a mod's struct cut before serial leaves it 0 (no stale check); a new one carries it");
+    {  // SqvfrFocusImage::drawnBox/drawnBoxY (appended 2026-12-22): a mod's struct cut before them is never read past
+        // its size (the image as it is, no crop); a new one carries them; a new mod writing into an older core's struct
+        // stops at that core's size. Control: the fields read whatever the size says.
+        SqvfrFocusImage olderMod = sqvfr::sized<SqvfrFocusImage>();
+        olderMod.drawnBox = olderMod.drawnBoxY = 0.45;  // (bytes past an older mod's struct, never its own)
+        olderMod.size = static_cast<uint32_t>(offsetof(SqvfrFocusImage, drawnBox));
+        SqvfrFocusImage newer = sqvfr::sized<SqvfrFocusImage>();
+        newer.box = 0.25, newer.drawnBox = newer.drawnBoxY = 0.45;
+        SqvfrFocusImage olderCore = sqvfr::sized<SqvfrFocusImage>();
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrFocusImage, drawnBox));
+        olderCore.drawnBox = olderCore.drawnBoxY = -7.0;  // (past an older core's struct: not to be touched)
+        sqvfr::write_sized(&olderCore, newer);
+        const simqvfr::FocusImage fromOlder = simqvfr::mod_api::from_c(olderMod),
+                                  fromNewer = simqvfr::mod_api::from_c(newer);
+        const bool appended =
+            offsetof(SqvfrFocusImage, drawnBox) == offsetof(SqvfrFocusImage, serial) + sizeof(uint64_t) &&
+            offsetof(SqvfrFocusImage, drawnBoxY) + sizeof(double) == sizeof(SqvfrFocusImage);
+        const bool ok = appended && fromOlder.drawnBox == 0 && fromOlder.drawnBoxY == 0 && fromNewer.drawnBox == 0.45 &&
+                        fromNewer.drawnBoxY == 0.45 && olderCore.drawnBox == -7.0 && olderCore.box == 0.25;
+        std::printf(
+            "mod_api gate focus-image drawn box: appended=%d; an older mod's cut struct read %.2f x %.2f; a new one "
+            "%.2f x %.2f; written into an older core's struct: past it untouched=%d, box %.2f -> %s\n",
+            appended ? 1 : 0, fromOlder.drawnBox, fromOlder.drawnBoxY, fromNewer.drawnBox, fromNewer.drawnBoxY,
+            olderCore.drawnBox == -7.0 ? 1 : 0, olderCore.box, ok ? "PASS" : "CHECK");
+        std::printf("mod_api gate focus-image drawn box control: read past the size: %.2f -> %s\n", olderMod.drawnBox,
+                    olderMod.drawnBox != 0 ? "FAIL as it must" : "CHECK");
+        check(
+            ok && olderMod.drawnBox != 0,
+            "focus image: drawnBox appended; never read past an older mod's size; never written past an older core's");
+    }
     SqvfrD3D12MultiViewFrame none{sizeof(none)};
     check(t && t->debug_frame(&none) == 0, "d3d12_multiview: debug_frame answers 0 before any image");
     // Stage DLSS (appended 2026-12-15): focusShift after centreOffAxis (a frame cut before it: no shift); focus_source

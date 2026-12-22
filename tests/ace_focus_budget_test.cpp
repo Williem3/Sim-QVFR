@@ -583,6 +583,123 @@ void hand_back_waits() {
           "focus budget: a set on its way is never refused for the mod's own waits; one never handed back still is");
 }
 
+// The run of 12:44 (session-20261222-124128), ms after 12:44:00: four mode pairs made 12:44:11-12:44:35, DLAA asked
+// (rests by 39 052), the size 45 -> 25 % asked (rests by 49 680). Frames every 40 ms; a decision's pair made 600 ms
+// later from what it kept. New: the double keep fixed and the two decided together, one pair for both. Old (the run's):
+// the size's room kept the mode's two on top of the mode's own hold, and each decided alone.
+struct JointRun {
+    uint64_t sizeSent = 0, modeSent = 0;
+    uint32_t pairs = 0;  // pairs made after the asks
+    uint32_t maxMinute = 0;
+};
+fn::BudgetWait old_room(const fn::CreationBudget& b, uint32_t n, uint64_t t, fn::BudgetUse use) {  // (the run's rule)
+    const fn::BudgetRules r;
+    uint32_t held = 0;
+    for (int u = 0; u < fn::kBudgetHolders; ++u)
+        if (u != static_cast<int>(use)) held += b.holds[u].n;
+    const uint32_t keep = use == fn::BudgetUse::kMode ? 0 : r.modeRoom;
+    return b.this_minute(t) + held + n + keep <= r.perMinute ? fn::BudgetWait::kNone : fn::BudgetWait::kMinute;
+}
+JointRun joint_run(bool rulesNew, uint64_t sizeAskMs, uint64_t modeAskMs, uint64_t endMs,
+                   bool modeWhileMaking = false) {
+    JointRun r;
+    fn::CreationBudget b;
+    const fn::BudgetRules rules;
+    for (const uint64_t at : {12646ull, 12677ull, 25278ull, 25327ull, 29900ull, 29950ull, 35120ull, 35166ull})
+        b.charge(1, at);
+    std::vector<uint64_t> made;
+    struct Due {
+        uint64_t at;
+        uint32_t n;
+    };
+    std::vector<Due> due;
+    bool sizeAsked = false, sizeSent = false, modeAsked = false, modeSent = false, secondMode = false;
+    for (uint64_t t = 36000; t <= endMs; t += 40) {
+        b.expire(t, rules);
+        if (t >= sizeAskMs) sizeAsked = true;
+        if (t >= modeAskMs) modeAsked = true;
+        const bool sizeMoves = sizeAsked && !sizeSent, modeDiffers = modeAsked && !modeSent;
+        const bool sizeRested = sizeAsked && t >= sizeAskMs + ace::kSizeRestMs,
+                   modeRested = modeAsked && t >= modeAskMs + ace::kFocusModeSettleMs;
+        const auto send = [&](fn::BudgetUse use, bool size, bool mode) {
+            const bool ok = rulesNew ? b.reserve(use, 2, t, rules) == fn::BudgetWait::kNone
+                                     : old_room(b, 2, t, use) == fn::BudgetWait::kNone &&
+                                           b.reserve(use, 2, t, rules) == fn::BudgetWait::kNone;
+            if (!ok) return;
+            due.push_back({t + 600, 2});
+            if (size) sizeSent = true, r.sizeSent = t;
+            if (mode) modeSent = true, r.modeSent = t;
+        };
+        if (rulesNew) {
+            const ace::JointDecision d = ace::joint_decision(sizeMoves, sizeRested, modeDiffers, modeRested);
+            if (d == ace::JointDecision::kBoth) send(fn::BudgetUse::kMode, true, true);
+            if (d == ace::JointDecision::kSize) send(fn::BudgetUse::kSize, true, false);
+            if (d == ace::JointDecision::kMode) send(fn::BudgetUse::kMode, false, true);
+        } else {  // (the run: the size first in the frame, then the mode, each alone)
+            if (sizeMoves && sizeRested) send(fn::BudgetUse::kSize, true, false);
+            if (modeDiffers && modeRested) send(fn::BudgetUse::kMode, false, true);
+        }
+        // A mode changed while the size's pair is being made (its features at the old mode in flight).
+        if (modeWhileMaking && sizeSent && !secondMode && !due.empty() && t >= r.sizeSent + 200) {
+            secondMode = true, modeAsked = true, modeSent = false, modeAskMs = t;
+        }
+        for (auto it = due.begin(); it != due.end();)
+            if (t >= it->at) {
+                for (uint32_t i = 0; i < it->n; ++i)
+                    if (b.use_hold(t) || (b.room_for(1, t, fn::BudgetUse::kOther, rules) == fn::BudgetWait::kNone &&
+                                          (b.charge(1, t), true)))
+                        made.push_back(t);
+                ++r.pairs;
+                it = due.erase(it);
+            } else {
+                ++it;
+            }
+    }
+    std::vector<uint64_t> all = {12646, 12677, 25278, 25327, 29900, 29950, 35120, 35166};
+    all.insert(all.end(), made.begin(), made.end());
+    for (size_t i = 0; i < all.size(); ++i) {
+        uint32_t n = 0;
+        for (size_t j = i; j < all.size() && all[j] < all[i] + 60000; ++j) ++n;
+        r.maxMinute = std::max(r.maxMinute, n);
+    }
+    return r;
+}
+
+void joint_send() {
+    // (the first moment one pair fits: the second creation of 12:44:12 leaves the minute at 72 677)
+    const JointRun n = joint_run(true, 48680, 38552, 78000), o = joint_run(false, 48680, 38552, 78000);
+    const bool ok = n.sizeSent && n.sizeSent == n.modeSent && n.sizeSent >= 72677 && n.sizeSent < 72677 + 80 &&
+                    n.pairs == 1 && n.maxMinute <= 8;
+    std::printf(
+        "ace gate focus-budget joint send: the run's 12:44 timeline: size and DLAA sent at %llu and %llu ms (one "
+        "pair fits at 72677), %u pair(s) made, most in a minute %u -> %s\n",
+        static_cast<unsigned long long>(n.sizeSent), static_cast<unsigned long long>(n.modeSent), n.pairs, n.maxMinute,
+        ok ? "PASS" : "CHECK");
+    std::printf(
+        "ace gate focus-budget joint send control: the run's rule: DLAA sent at %llu, the size at %llu (0: not by "
+        "78000, as the run quit at 77000), %u pair(s) -> %s\n",
+        static_cast<unsigned long long>(o.modeSent), static_cast<unsigned long long>(o.sizeSent), o.pairs,
+        o.sizeSent == 0 || o.sizeSent > 78000 ? "FAIL as it must" : "CHECK");
+    // The size changed first (asked at 40 000), the mode 300 ms after: one pair, both sent once both rested.
+    const JointRun f = joint_run(true, 40000, 40300, 140000);
+    const bool firstOk = f.sizeSent && f.sizeSent == f.modeSent && f.pairs == 1 && f.maxMinute <= 8;
+    std::printf(
+        "ace gate focus-budget joint size first: size asked 40000, mode 40300: sent at %llu / %llu, %u pair(s), most "
+        "in a minute %u -> %s\n",
+        static_cast<unsigned long long>(f.sizeSent), static_cast<unsigned long long>(f.modeSent), f.pairs, f.maxMinute,
+        firstOk ? "PASS" : "CHECK");
+    // A mode asked while the size's pair is being made: its own pair after, the caps holding, both sent.
+    const JointRun m = joint_run(true, 40000, 200000, 200000, true);
+    const bool makingOk = m.sizeSent && m.modeSent > m.sizeSent && m.pairs == 2 && m.maxMinute <= 8;
+    std::printf(
+        "ace gate focus-budget joint mode while making: size sent %llu, the mode asked meanwhile sent %llu, %u pairs, "
+        "most in a minute %u -> %s\n",
+        static_cast<unsigned long long>(m.sizeSent), static_cast<unsigned long long>(m.modeSent), m.pairs, m.maxMinute,
+        makingOk ? "PASS" : "CHECK");
+    check(ok && firstOk && makingOk && (o.sizeSent == 0 || o.sizeSent > 78000),
+          "focus budget: a size and a mode that wait go out together on one pair, at the first moment it fits");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -595,5 +712,6 @@ int SIM_QVFR_TEST_MAIN() {
     peak_sizes();
     hold_bound();
     hand_back_waits();
+    joint_send();
     return test_result();
 }

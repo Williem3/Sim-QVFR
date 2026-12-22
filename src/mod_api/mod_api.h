@@ -966,6 +966,10 @@ typedef struct SqvfrFocusImage {
      * serial didn't change since the last composed frame is held a few frames, then faded out (the eyes alone), never
      * a stale focus for long (sdk/AGENTS.md). */
     uint64_t serial;
+    /* Appended to ABI 1 (2026-12-22): the box `image` was drawn with, when it is larger than `box` (the size asked
+     * waits): the core composes only `box`'s part of it, the part around the same centre (`offset`), so a smaller
+     * focus size shows at once. 0 (and a mod built before it): `image` covers `box` exactly, as before. */
+    double drawnBox, drawnBoxY;
 } SqvfrFocusImage;
 
 /* What DLSS runs for the eyes and the focus views (the headset menu's note). */
@@ -987,7 +991,8 @@ typedef struct SqvfrFocusDlssState {
     /* Appended to ABI 1 (2026-12-22): the focus views' render scale the player asked that waits for the mod's own budget
      * on its DLSS feature creations (the mode in use still drawn; the one asked sent once there is room), and which
      * limit holds it: 1 this minute's, 2 this session's (until the next launch); plus 4 when it is the focus size the
-     * player asked that waits (focusWaitScale then the mode asked now). The headset menu says so. 0, and a mod built
+     * player asked that waits (focusWaitScale then the mode asked now); plus 8 (appended 2026-12-22) with 4 when the
+     * size and the mode asked wait together, to be sent at once. The headset menu says so. 0, and a mod built
      * before them: none. */
     float focusWaitScale;
     int32_t focusWaitWhy;

@@ -101,6 +101,16 @@ struct Feature;
 Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags = 0,
               unsigned outWidth = 0, unsigned outHeight = 0, bool* overBudget = nullptr);
 void release(Feature* f);
+// NGX's optimal-settings answer for `quality` (NVSDK_NGX_PerfQuality_Value) at an output of outW x outH: the render
+// size it advises, and the dynamic range a feature of that mode takes (NGX_DLSS_GET_OPTIMAL_SETTINGS's). Asked through
+// the callback NGX gave the game, on our feature's own parameters, every key it touches put back after: no creation,
+// no budget, nothing else. Call it where that feature is never evaluated meanwhile. False: not asked (no callback seen,
+// a feature of another lifetime) or refused (`result`, NGX's).
+struct OptimalAnswer {
+    int result = 0;
+    unsigned w = 0, h = 0, maxW = 0, maxH = 0, minW = 0, minH = 0;
+};
+bool optimal_query(Feature* f, unsigned outW, unsigned outH, int quality, OptimalAnswer& a);
 // Every NGX feature creation of ours in this process asks here first, whoever makes it (one owner, one budget:
 // BudgetRules, ngx_budget.h). charge: `n` counted when there is room (true); false: nothing counted, the caller waits
 // (`wait`: which limit), what it runs stays. charge false: the room looked at only. One line when a wait starts.

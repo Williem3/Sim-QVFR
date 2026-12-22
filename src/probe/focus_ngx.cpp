@@ -185,6 +185,9 @@ uint64_t feature_bytes(const Feature*) {
     return 0;
 }
 void release(Feature*) {}
+bool optimal_query(Feature*, unsigned, unsigned, int, OptimalAnswer&) {
+    return false;
+}
 bool alive(const Feature*) { return false; }
 uint64_t lifetime() { return 0; }
 bool in_lifetime(uint64_t life, const std::function<void()>& run) {
@@ -2370,6 +2373,43 @@ LiveDlssStats live_dlss_stats() {
     return st;
 }
 
+bool optimal_query(Feature* f, unsigned outW, unsigned outH, int quality, OptimalAnswer& a) {
+    a = {};
+    const LifeShared life;  // (a shutdown would free the bag)
+    if (!f || !f->bag || f->generation != generation.load() || !optimalOriginal || !outW || !outH) return false;
+    Bag* b = f->bag;
+    const char* const uiKeys[] = {NVSDK_NGX_Parameter_Width,
+                                  NVSDK_NGX_Parameter_Height,
+                                  NVSDK_NGX_Parameter_OutWidth,
+                                  NVSDK_NGX_Parameter_OutHeight,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height};
+    unsigned saved[8] = {};
+    for (int i = 0; i < 8; ++i) saved[i] = get_ui(b, uiKeys[i]);
+    const int savedQuality = get_i(b, NVSDK_NGX_Parameter_PerfQualityValue),
+              savedRtx = get_i(b, NVSDK_NGX_Parameter_RTXValue);
+    const float savedSharp = get_f(b, NVSDK_NGX_Parameter_Sharpness);
+    b->Set(NVSDK_NGX_Parameter_Width, outW);
+    b->Set(NVSDK_NGX_Parameter_Height, outH);
+    b->Set(NVSDK_NGX_Parameter_PerfQualityValue, quality);
+    b->Set(NVSDK_NGX_Parameter_RTXValue, 0);
+    const NVSDK_NGX_Result r = optimalOriginal(b);  // (NGX's own, not our detour)
+    a.result = static_cast<int>(r);
+    if (ok(r)) {
+        a.w = get_ui(b, NVSDK_NGX_Parameter_OutWidth), a.h = get_ui(b, NVSDK_NGX_Parameter_OutHeight);
+        a.maxW = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width);
+        a.maxH = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height);
+        a.minW = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width);
+        a.minH = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height);
+    }
+    for (int i = 0; i < 8; ++i) b->Set(uiKeys[i], saved[i]);
+    b->Set(NVSDK_NGX_Parameter_PerfQualityValue, savedQuality);
+    b->Set(NVSDK_NGX_Parameter_RTXValue, savedRtx);
+    b->Set(NVSDK_NGX_Parameter_Sharpness, savedSharp);
+    return ok(r);
+}
 bool evaluate(ID3D12GraphicsCommandList* list, Feature* f, const Inputs& in) {
     // held from the generation check to the end of the evaluation: a shutdown in between would free the bag and handle
     const LifeShared life;
