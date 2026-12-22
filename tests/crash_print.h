@@ -9,7 +9,8 @@
 #include <windows.h>
 #include <dbghelp.h>
 
-#pragma comment(lib, "dbghelp.lib")
+// (dbghelp loaded only when a death is printed: never imported, so a test process that must not have it loaded, the
+// hang watch's stuck one, doesn't)
 
 namespace {
 
@@ -64,14 +65,30 @@ LONG WINAPI crash_print(EXCEPTION_POINTERS* e) {
                     reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
     std::printf("\n");
     const HANDLE p = GetCurrentProcess();
-    SymInitialize(p, nullptr, TRUE);
+    const HMODULE dh = LoadLibraryW(L"dbghelp.dll");
+    const auto symInit = dh ? reinterpret_cast<decltype(&SymInitialize)>(GetProcAddress(dh, "SymInitialize")) : nullptr;
+    const auto walk = dh ? reinterpret_cast<decltype(&StackWalk64)>(GetProcAddress(dh, "StackWalk64")) : nullptr;
+    const auto tableAccess =
+        dh ? reinterpret_cast<PFUNCTION_TABLE_ACCESS_ROUTINE64>(GetProcAddress(dh, "SymFunctionTableAccess64"))
+           : nullptr;
+    const auto moduleBase =
+        dh ? reinterpret_cast<PGET_MODULE_BASE_ROUTINE64>(GetProcAddress(dh, "SymGetModuleBase64")) : nullptr;
+    const auto fromAddr = dh ? reinterpret_cast<decltype(&SymFromAddr)>(GetProcAddress(dh, "SymFromAddr")) : nullptr;
+    const auto lineFrom =
+        dh ? reinterpret_cast<decltype(&SymGetLineFromAddr64)>(GetProcAddress(dh, "SymGetLineFromAddr64")) : nullptr;
+    if (!symInit || !walk || !tableAccess || !moduleBase || !fromAddr || !lineFrom) {
+        std::printf("CRASH   (no stack: dbghelp.dll not loaded)\n");
+        std::fflush(stdout);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    symInit(p, nullptr, TRUE);
     CONTEXT c = *e->ContextRecord;
     STACKFRAME64 f{};
     f.AddrPC = {c.Rip, 0, AddrModeFlat};
     f.AddrFrame = {c.Rbp, 0, AddrModeFlat};
     f.AddrStack = {c.Rsp, 0, AddrModeFlat};
-    for (int i = 0; i < 40 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, p, GetCurrentThread(), &f, &c, nullptr,
-                                          SymFunctionTableAccess64, SymGetModuleBase64, nullptr);
+    for (int i = 0; i < 40 && walk(IMAGE_FILE_MACHINE_AMD64, p, GetCurrentThread(), &f, &c, nullptr, tableAccess,
+                                   moduleBase, nullptr);
          ++i) {
         alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256] = {};
         auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
@@ -80,8 +97,8 @@ LONG WINAPI crash_print(EXCEPTION_POINTERS* e) {
         DWORD64 off = 0;
         IMAGEHLP_LINE64 line{sizeof(line)};
         DWORD lineOff = 0;
-        const bool named = SymFromAddr(p, f.AddrPC.Offset, &off, sym);
-        const bool lined = SymGetLineFromAddr64(p, f.AddrPC.Offset, &lineOff, &line);
+        const bool named = fromAddr(p, f.AddrPC.Offset, &off, sym);
+        const bool lined = lineFrom(p, f.AddrPC.Offset, &lineOff, &line);
         char module[MAX_PATH + 32];
         module_offset(f.AddrPC.Offset, module, sizeof(module));
         std::printf("CRASH   #%02d %p %s %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset), module,

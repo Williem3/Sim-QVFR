@@ -31,7 +31,6 @@
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
-#include <dbghelp.h>
 
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
@@ -54,7 +53,6 @@ extern "C" size_t simqvfr_slot_OMSetBlendFactor(void);  // (src/probe/d3d12_vtab
 
 using Microsoft::WRL::ComPtr;
 #pragma comment(lib, "d3dcompiler.lib")
-#pragma comment(lib, "dbghelp.lib")
 namespace mv = simqvfr::mv12;
 namespace dxil = simqvfr::dxil;
 namespace prof = simqvfr::mv12::prof;
