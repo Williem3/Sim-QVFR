@@ -6326,6 +6326,7 @@ bool service_checks() {
                                   now.focusH, now.outW, now.outH, tw, th, now.companion ? 1 : 0);
                     return std::make_pair(now, std::string(t));
                 };
+                mv::focus_upscale_gate_open_for_tests(true);  // (no focus AA here: the sizes alone)
                 const auto [half3, half3s] = sizes(3.0, 0.5f);
                 const std::string onLine = log_last_here("focus upscale: on");
                 const auto [half1, half1s] = sizes(1.0, 0.5f);
@@ -6335,6 +6336,7 @@ bool service_checks() {
                 const std::string offLine = log_last_here("focus upscale: off");
                 mv::set_focus_quality_keys(true, true, true);
                 sizes(1.0, 1.0f);  // (back to slice 1 for the gates below)
+                mv::focus_upscale_gate_open_for_tests(false);
                 const int qErr = errors("focus quality sizes");
                 const bool qOk = half3.focusW == 48 && half3.focusH == 48 && half3.outW == 96 && half3.outH == 96 &&
                                  half3.companion && half1.focusW == 16 && half1.outW == 32 && half1.companion &&
@@ -16021,12 +16023,14 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             ID3D12Resource* pattern = nullptr;
                             int calls = 0;
                             uint32_t w = 0, h = 0, ow = 0, oh = 0;
+                            bool declineEye1 = false;
                         } pat{pattern.Get()};
                         const auto patUp = [](void* context, const mv::FocusUpscale& u) -> bool {
                             auto* p = static_cast<Pat*>(context);
                             const uint32_t ow = u.outWidth ? u.outWidth : u.width,
                                            oh = u.outHeight ? u.outHeight : u.height;
                             if (!u.list || !u.output || ow > 256 || oh > 256) return false;
+                            if (p->declineEye1 && u.eye == 1) return false;
                             D3D12_RESOURCE_BARRIER b[2] = {};
                             b[0].Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                D3D12_RESOURCE_STATE_COPY_DEST};
@@ -16044,6 +16048,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             return true;
                         };
                         mv::set_focus_upscaler(patUp, &pat);
+                        bool upArm = true;      // (false: no trigger, as with ACE's own FSR)
                         auto finalUp = [&]() {  // F as ACE's tonemap: the scene colour at TEXCOORD, the trigger armed
                             begin(upPso.Get());
                             D3D12_RESOURCE_BARRIER b2[2] = {};
@@ -16054,7 +16059,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                                 D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
                             r.list->ResourceBarrier(2, b2);
-                            for (int e = 0; e < 2; ++e) {
+                            for (int e = 0; upArm && e < 2; ++e) {
                                 mv::FocusAaInputs in;
                                 in.list = r.list.Get();
                                 in.eye = e;
@@ -16128,8 +16133,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         const int dlaaWrong = patWrong(dlaa);
                         uint32_t upW0 = 0, upH0 = 0;
                         mv::focus_upscale_texture_size(upW0, upH0);
-                        // (few frames in focus textures: the final pass's focus-textures line has 8 to say in all, and
-                        // the gates after this one count theirs)
+                        // (a session starts at DLAA: both eyes' focus AA a second first, then below it)
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        mv::Geometry settling;
+                        mv::geometry_latest(settling);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
                         for (int i = 0; i < 4; ++i) frameUp(0.5f);
                         const Img half = imgNow();
                         const int halfWrong = patWrong(half), halfApart = apart(half, dlaa);
@@ -16168,9 +16176,81 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         check(upOk && ctlWrong > 0,
                               "focus quality: below DLAA the upscaler's output at the full size reaches the focus "
                               "image through our output texture, equal to DLAA's; the scene copy alone doesn't");
+                        // ---- Focus quality (step 3, gating and hold): below DLAA only our deferred list publishes, with
+                        // both eyes upscaled. One eye declined: the image's serial unchanged (held), then back. The
+                        // trigger lost for over a second and 30 frames: DLAA (drawn at 64), and below it again a second
+                        // after it is back. Control: the game's list publishing below DLAA too.
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        (void)imgNow();
+                        const uint64_t serialUp0 = mv::debug_serial();
+                        pat.declineEye1 = true;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        const Img declined = imgNow();
+                        const uint64_t serialHeld = mv::debug_serial();
+                        const std::string heldLine = log_last("focus upscale: last second");
+                        mv::focus_upscale_game_publish_for_tests(true);  // (control)
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        (void)imgNow();
+                        const uint64_t serialCtl = mv::debug_serial();
+                        mv::focus_upscale_game_publish_for_tests(false);
+                        pat.declineEye1 = false;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        const Img back = imgNow();
+                        const uint64_t serialBack = mv::debug_serial();
+                        const int declinedWrong = patWrong(declined), backWrong = patWrong(back);
+                        mv::Geometry belowNow;
+                        mv::geometry_latest(belowNow);
+                        upArm = false;  // the trigger lost: 20 frames, a second, 20 more
+                        for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        mv::Geometry lost;
+                        mv::geometry_latest(lost);
+                        const std::string lostLine = log_last("focus upscale: gate: DLAA: focus AA hasn't run");
+                        upArm = true;
+                        for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                        mv::Geometry backSoon;
+                        mv::geometry_latest(backSoon);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        mv::Geometry backBelow;
+                        mv::geometry_latest(backBelow);
+                        const Img again = imgNow();
+                        const int againWrong = patWrong(again);
+                        const std::string onLine = log_last("focus upscale: gate: below DLAA");
+                        const int gateErr = errors("focus quality gating");
+                        const bool declineOk =
+                            serialHeld == serialUp0 && declinedWrong == 0 && serialBack > serialHeld && backWrong == 0;
+                        const bool lostOk = belowNow.focusW == 32 && lost.focusW == 64 && lost.outW == 64 &&
+                                            !lostLine.empty() && backSoon.focusW == 64 && backBelow.focusW == 32 &&
+                                            backBelow.outW == 64 && againWrong == 0 && settling.focusW == 64;
+                        std::printf(
+                            "d3d12 multiview gate focus quality hold: an eye declined: serial %llu -> %llu held, "
+                            "image pattern_wrong=%d; back: serial %llu pattern_wrong=%d -> %s\n",
+                            static_cast<unsigned long long>(serialUp0), static_cast<unsigned long long>(serialHeld),
+                            declinedWrong, static_cast<unsigned long long>(serialBack), backWrong,
+                            declineOk && gateErr == 0 ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n", heldLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality trigger: settling drawn %u; below %u (out %u); the "
+                            "trigger lost a second and 40 frames: drawn %u (out %u); back 3 frames: %u, a second on: "
+                            "%u (out %u) pattern_wrong=%d; errors=%d -> %s\n",
+                            settling.focusW, belowNow.focusW, belowNow.outW, lost.focusW, lost.outW, backSoon.focusW,
+                            backBelow.focusW, backBelow.outW, againWrong, gateErr,
+                            lostOk && gateErr == 0 ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n     log: %s\n", lostLine.c_str(), onLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality hold control: the game's list publishing below DLAA, "
+                            "an eye declined: serial %llu -> %llu -> %s\n",
+                            static_cast<unsigned long long>(serialHeld), static_cast<unsigned long long>(serialCtl),
+                            serialCtl > serialHeld ? "FAIL as it must" : "CHECK (held without the rule)");
+                        check(declineOk && lostOk && gateErr == 0 && serialCtl > serialHeld,
+                              "focus quality: below DLAA only our deferred list publishes, both eyes upscaled, else "
+                              "the image held; no trigger for over a second: DLAA, below it again a second after");
                         g.renderScale = 1.0f;
                         mv::set_focus_textures(false);
                         frameAce(true);
+                        mv::focus_upscale_said_reset_for_tests();
                     }
                     mv::set_focus_upscaler(nullptr, nullptr);
                     mv::set_focus_aa_for_tests(false, 0);

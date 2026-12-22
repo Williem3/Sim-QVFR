@@ -226,6 +226,37 @@ inline Geometry out_geometry(Geometry g) {
     if (focus_upscaled(g)) g.focusW = g.outW, g.focusH = g.outH;
     return g;
 }
+// Focus quality's gate: a share below 1 only while both eyes' focus AA runs. It steps down once both eyes ran within
+// the last kUpFreshMs (or kUpFreshFrames) without a break for kUpSettleMs since it last stepped up; it steps up (DLAA)
+// once an eye hasn't run for more than kUpFreshMs and kUpFreshFrames (the focus image held until then, never longer).
+constexpr uint64_t kUpFreshMs = 1000, kUpFreshFrames = 30, kUpSettleMs = 1000;
+struct UpscaleGate {
+    bool on = false;
+    uint64_t freshSinceMs = 0;  // both eyes fresh without a break since (0: not now)
+    uint64_t offAtMs = 0;       // when it last stepped up (0: never on)
+};
+// ranMs/ranFrame: each eye's last run (0: never). `why`: what keeps it at DLAA (null when on). True: below DLAA allowed.
+inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, const uint64_t (&ranMs)[2],
+                         const uint64_t (&ranFrame)[2], const char*& why) {
+    bool fresh = true;
+    for (int e = 0; e < 2; ++e)
+        fresh = fresh && ranMs[e] && ranFrame[e] &&
+                (nowMs <= ranMs[e] + kUpFreshMs || nowFrame <= ranFrame[e] + kUpFreshFrames);
+    why = nullptr;
+    if (!fresh) {
+        if (s.on) s.offAtMs = nowMs;
+        s.on = false;
+        s.freshSinceMs = 0;
+        why =
+            "focus AA hasn't run on both eyes for over a second (no trigger: the game's own upscaler isn't one the "
+            "mod hands over, e.g. its FSR; or an eye declined)";
+        return false;
+    }
+    if (!s.freshSinceMs) s.freshSinceMs = nowMs;
+    if (!s.on && nowMs >= s.freshSinceMs + kUpSettleMs && nowMs >= s.offAtMs + kUpSettleMs) s.on = true;
+    if (!s.on) why = "settling: both eyes' focus AA must run for a second first (a session starts at DLAA)";
+    return s.on;
+}
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
 inline void axis_ndc(const float (&t)[4], float (&out)[2]) {

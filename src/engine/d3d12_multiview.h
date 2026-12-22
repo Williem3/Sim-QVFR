@@ -518,6 +518,12 @@ void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
 // copy (the drawn size) in its place.
 void focus_upscale_texture_size(uint32_t& w, uint32_t& h);
 void focus_upscale_scene_for_tests(bool on);
+// (the tests) focus quality's control: the game's list publishes below DLAA too (no hold for it).
+void focus_upscale_game_publish_for_tests(bool on);
+// (the tests) the final pass's focus-textures line and the deferred redraw's said again (their budget spent by a gate).
+void focus_upscale_said_reset_for_tests();
+// (the tests) focus quality's gate open (below DLAA without focus AA running: sizes alone).
+void focus_upscale_gate_open_for_tests(bool on);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,

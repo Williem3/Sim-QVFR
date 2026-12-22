@@ -10801,6 +10801,11 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
 // Focus quality: our texture of focus AA's output at the output's size (2 x outW by outH, `scene`'s format; a shader
 // resource at rest), made or reused. Null with why (the memory guard, refused).
 std::atomic<bool> upSceneForTests{false};  // (the tests' control: the deferred redraw reads the scene copy)
+std::atomic<bool> upGameForTests{false};   // (the tests' control: the game's list publishes below DLAA too)
+// Focus quality's publishing: our deferred list's eyes upscaled while it publishes (bit per eye; -1 elsewhere); the
+// last second's images published below DLAA, and those held by why.
+thread_local int deferredUpDone = -1;
+std::atomic<uint64_t> upPublished{0}, upHeldGame{0}, upHeldEye[2] = {};
 ID3D12Resource* up_texture(const Geometry& g, ID3D12Resource* scene, const char*& why) {
     const D3D12_RESOURCE_DESC sd = scene->GetDesc();
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -12080,6 +12085,7 @@ std::atomic<uint64_t> aaSiteSeen[kAaSites] = {}, aaSiteDone[kAaSites] = {};
 // inputs taken from the rooms themselves (aa_room_pick). Identity only; checked with room_of at each use.
 std::atomic<ID3D12Resource*> aaKindRoom[3] = {};
 std::atomic<uint64_t> aaRanFrame[2] = {};  // the frame (+1) each eye's focus view last ran in (once a frame, any list)
+std::atomic<uint64_t> aaRanMs[2] = {};     // ... and when (GetTickCount64): focus quality's gate (upscale_gate)
 bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
 bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
 bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
@@ -19638,12 +19644,33 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
             return;
         }
     }
+    // Focus quality: below DLAA only our deferred list's redraw is published, and only with both eyes upscaled; else
+    // the last image held. What ends a hold: both eyes upscaled in a deferred list, or an eye out for over a second
+    // and 30 frames (upscale_gate steps back to DLAA, the full size published from the game's list again).
+    bool upPublish = false;
+    if (plan.upTex) {
+        const int done = again ? deferredUpDone : 0;
+        const bool game = !again && !upGameForTests.load(std::memory_order_relaxed);
+        if (game || (again && done != 3)) {
+            if (game) {
+                post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (a final pass was drawn: its source stays)
+                upHeldGame.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                for (int e = 0; e < 2; ++e)
+                    if (!(done >> e & 1)) upHeldEye[e].fetch_add(1, std::memory_order_relaxed);
+            }
+            compHeldFrame.store(frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return;
+        }
+        upPublish = again;
+    }
     const Room ours{copyFormat, 1, 1, 0};
     const uint64_t before = debug.copies.load();
-    debug_copy(l, plan.ours, ours, D3D12_RESOURCE_STATE_RENDER_TARGET, plan.slot, 0, again);
-    if (debug.copies.load() == before || again) return;  // (refused: logged by the validation)
+    debug_copy(l, plan.ours, ours, D3D12_RESOURCE_STATE_RENDER_TARGET, plan.slot, 0, again && !upPublish);
+    if (debug.copies.load() == before || (again && !upPublish)) return;  // (refused: logged by the validation)
     bump(kFinalCopies);
-    post.finalThis.fetch_add(1, std::memory_order_relaxed);
+    if (upPublish) upPublished.fetch_add(1, std::memory_order_relaxed);
+    if (!upPublish) post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (below DLAA: the game list's hold did)
     post.finalImage.store(finalTarget, std::memory_order_relaxed);
 }
 
@@ -21159,6 +21186,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             shown.aa[j.eye & 1] = true;
             aaSiteDone[j.site].fetch_add(1, std::memory_order_relaxed);
             aaRanFrame[j.eye].store(j.frame, std::memory_order_relaxed);
+            aaRanMs[j.eye & 1].store(GetTickCount64(), std::memory_order_relaxed);
         } else {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
             aa_count("deferred: focus_aa refused (its line says why)");
@@ -21290,7 +21318,9 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             copyFormat = post.finalCopy;
         }
         const uint64_t timedPublish = prof::begin(l);
+        deferredUpDone = (shown.aa[0] ? 1 : 0) | (shown.aa[1] ? 2 : 0);  // (focus quality: both, or the image held)
         final_publish(l, f.plan, f.finalTarget, copyFormat, true);
+        deferredUpDone = -1;
         prof::end(l, timedPublish, prof::kFinalPublish);
         redrawn = true;
     }
@@ -23022,9 +23052,44 @@ CompWait compWait;
 // Focus quality ([experiment] ace_multiview_focus_upscale, live, on unless 0): the share of the focus size drawn, from
 // the mod's render scale; 1 (DLAA) with the key off.
 std::atomic<bool> focusUpscaleKey{true}, focusJitterKey{true}, focusMipKey{true};
+std::atomic<const char*> upGateWhy{nullptr};  // what keeps the share at 1 (upscale_gate), null when it doesn't
+// Focus quality's gate now (the frame thread): below DLAA only while both eyes' focus AA runs; one line when it changes.
+UpscaleGate upGate;
+std::atomic<bool> upGateOpenForTests{false};  // (the tests: sizes checked without focus AA)
+// Once a second while below DLAA (or anything held): views upscaled, images published, held by why.
+void up_second_log() {
+    static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastEye[2] = {};
+    const uint64_t v = count(kFocusUpscaled), p = upPublished.load(), gm = upHeldGame.load(), e0 = upHeldEye[0].load(),
+                   e1 = upHeldEye[1].load();
+    const uint64_t dv = v - lastViews, dp = p - lastPub, dg = gm - lastGame, d0 = e0 - lastEye[0], d1 = e1 - lastEye[1];
+    lastViews = v, lastPub = p, lastGame = gm, lastEye[0] = e0, lastEye[1] = e1;
+    if (!dv && !dp && !d0 && !d1) return;
+    logf(
+        "d3d12 multiview: focus upscale: last second %llu focus view(s) upscaled, %llu image(s) published from our "
+        "deferred list; held: %llu the game's list's (below DLAA only our deferred list publishes), %llu/%llu eye 0/1 "
+        "not upscaled (the last image kept until both are, or an eye is out for over a second: then DLAA)",
+        static_cast<unsigned long long>(dv), static_cast<unsigned long long>(dp), static_cast<unsigned long long>(dg),
+        static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
+}
+bool up_gate_now() {
+    if (upGateOpenForTests.load(std::memory_order_relaxed)) return true;
+    const uint64_t ranMs[2] = {aaRanMs[0].load(std::memory_order_relaxed), aaRanMs[1].load(std::memory_order_relaxed)},
+                   ranFrame[2] = {aaRanFrame[0].load(std::memory_order_relaxed),
+                                  aaRanFrame[1].load(std::memory_order_relaxed)};
+    const char* why = nullptr;
+    const bool was = upGate.on;
+    const bool on =
+        upscale_gate(upGate, GetTickCount64(), frames.load(std::memory_order_relaxed) + 1, ranMs, ranFrame, why);
+    const char* before = upGateWhy.exchange(why, std::memory_order_relaxed);
+    if (on != was || (!on && before != why))
+        logf("d3d12 multiview: focus upscale: gate: %s%s",
+             on ? "below DLAA: both eyes' focus AA runs" : "DLAA: ", on ? "" : why);
+    return on;
+}
 float comp_share(const Geometry& g) {
     if (!focusUpscaleKey.load(std::memory_order_relaxed)) return 1.0f;
-    return render_scale(g.renderScale);
+    const float asked = render_scale(g.renderScale);
+    return asked < 1.0f && !up_gate_now() ? 1.0f : asked;
 }
 // The output size published with the frame: the set's (drawn below DLAA at focusW/H, its output outW/H), else what is
 // drawn, at a share of 1. The share in force set to what is drawn.
@@ -23045,6 +23110,7 @@ void comp_out_size(Geometry& g, const CompSet* set, const char* why) {
     g.outW = below ? set->outW : g.focusW;
     g.outH = below ? set->outH : g.focusH;
     if (!below) g.renderScale = 1.0f;
+    if (!why && !below) why = upGateWhy.load(std::memory_order_relaxed);  // (the gate's, when it holds DLAA)
     if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) why = "ace_multiview_focus_upscale=0";
     if (!(asked < 1.0f)) why = "DLAA asked (a render scale of 1)";
     struct Said {
@@ -23748,6 +23814,7 @@ void frame(const Geometry& given) {
                 "the pass made again), %llu dropped",
                 u(c[kFocusSources]), u(c[kFocusCopies]), u(c[kHandBacks]), u(c[kHandsRead]), u(c[kHandBacksDropped]));
         if (aa_auto()) aa_sites_log();
+        up_second_log();
         if (opts.stages & kStagePerEye)
             logf(
                 "d3d12 multiview: per eye: last second %llu per-eye draws made again into their focus view, %llu "
@@ -24788,6 +24855,16 @@ void focus_upscale_texture_size(uint32_t& w, uint32_t& h) {
 void focus_upscale_scene_for_tests(bool on) {
     upSceneForTests.store(on);
 }
+void focus_upscale_game_publish_for_tests(bool on) {
+    upGameForTests.store(on);
+}
+void focus_upscale_gate_open_for_tests(bool on) {
+    upGateOpenForTests.store(on);
+}
+void focus_upscale_said_reset_for_tests() {
+    said[kSayCompFinal].store(0);
+    said[kSayFocusUpscale].store(0);
+}
 void set_focus_quality_keys(bool upscale, bool jitter, bool mip) {
     const bool a = focusUpscaleKey.exchange(upscale) != upscale, b = focusJitterKey.exchange(jitter) != jitter,
                c = focusMipKey.exchange(mip) != mip;
@@ -25555,6 +25632,7 @@ int focus_aa(const FocusAaInputs& in) {
     }
     if (!handed) return aa_refuse("not handed back (the core's line above says why)", in.eye);
     bump(kFocusAa);
+    if (up) bump(kFocusUpscaled);
     const FocusAaBy by = focus_aa_by(strict, asked, upscaled, !upscaled);
     ++(by == kAaByMod ? aa.byMod : aa.byFsr)[in.eye];
     if (by == kAaByMod && !me.saidMod) {  // (also after an FSR line: the first frame the mod's upscaler did)
