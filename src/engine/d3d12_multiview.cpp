@@ -23682,6 +23682,10 @@ bool comp_same(const CompSet& a, const CompSet* b) {
 // Each frame, before its constants: whether the focus views go to focus textures this frame, and at which size. `g`
 // is changed to the size drawn there (not capped) while a set is in use.
 const char* compRefused = nullptr;            // the refusal in force (comp_frame's), null: none
+// Live eyes: a live region asks for the focus textures even when the focus fits slice 1 (live_frame sets it); why
+// comp_frame couldn't give them (null: given or coming).
+bool liveWantsSet = false;
+const char* liveSetWhy = nullptr;
 uint32_t compRefusedW = 0, compRefusedH = 0;  // the refused set's focus size
 bool compRefusedSaid = false;
 uint32_t compNoHand = 0;                      // frames the upscaler took focus inputs from a set and handed none back
@@ -23754,6 +23758,9 @@ void comp_frame(Geometry& g) {
     if (!device) return;
     const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;
     bool need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH);
+    const bool forLive = !need && liveWantsSet;  // (live eyes: the eyes' own call needs the focus views' apart)
+    need = need || liveWantsSet;
+    liveSetWhy = nullptr;
     uint32_t w = 0, h = 0;
     bool limited = false;
     if (need) focus_texture_size(aW, aH, w, h, limited);
@@ -23779,6 +23786,7 @@ void comp_frame(Geometry& g) {
         }
         if (compNow) comp_drop();
         need = false;
+        if (liveWantsSet) liveSetWhy = "multisampled rooms (focus textures for MSAA are a later step)";
     } else if (!msaa) {
         compMsaaSaid = false;
     }
@@ -23799,6 +23807,17 @@ void comp_frame(Geometry& g) {
             }
             if (compNow) comp_drop();
             need = false;
+            if (liveWantsSet) liveSetWhy = refused;
+        }
+    }
+    if (forLive && need) {
+        static bool liveSaid = false;
+        if (!liveSaid) {
+            liveSaid = true;
+            logf(
+                "d3d12 multiview: live eyes: focus textures asked for the live region though the focus (%ux%u) fits "
+                "slice 1: the eyes need a call of their own for their constants",
+                aW, aH);
         }
     }
     const bool oldRooms = comp_old(kCompOldCount);
@@ -23846,6 +23865,7 @@ void comp_frame(Geometry& g) {
             DXGI_QUERY_VIDEO_MEMORY_INFO m{};
             compFailUsage = memory_info(device.Get(), m) ? m.CurrentUsage : 0;
             if (hr != S_OK && first) bump(kFocusTexturesFailed);  // (the mod's notice: once per failed size)
+            if (liveWantsSet) liveSetWhy = "their creation failed (the line below)";
             logf(
                 "d3d12 multiview: focus textures: NOT made (%s, hr 0x%08lx) for %ux%u per view on %u rooms, %llu MB "
                 "asked (failure %u at this size): the focus views drawn in slice 1 at its capped size%s; asked again "
@@ -24000,6 +24020,7 @@ void live_frame(Geometry& g) {
     static LiveSettle settle;
     static LiveEyes saidEyes{};
     static LiveHold saidHold = LiveHold::kNone;
+    static const char* saidSetWhy = nullptr;
     settle.frames = std::max<uint32_t>(1, liveSettleFrames.load(std::memory_order_relaxed));
     float x = 1, y = 1;
     if (const uint64_t a = liveAsked.load(std::memory_order_relaxed)) {
@@ -24013,6 +24034,12 @@ void live_frame(Geometry& g) {
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
     if (hold == LiveHold::kNone && liveSticky.load(std::memory_order_relaxed))
         hold = static_cast<LiveHold>(liveSticky.load(std::memory_order_relaxed));
+    // (the focus fitting slice 1: the set comp_frame makes for the region, in use before the eyes are drawn live)
+    liveWantsSet = live_wants_set(asked, hold);
+    if (hold == LiveHold::kNone) hold = live_set_hold(liveWantsSet, compNow != nullptr, liveSetWhy);
+    if (hold == LiveHold::kNoSet && liveSetWhy && liveSetWhy != saidSetWhy)
+        logf("d3d12 multiview: live eyes: the focus textures for the live region aren't made: %s", liveSetWhy);
+    saidSetWhy = hold == LiveHold::kNoSet ? liveSetWhy : nullptr;
     const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY)
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);
     g.liveW = le.w;

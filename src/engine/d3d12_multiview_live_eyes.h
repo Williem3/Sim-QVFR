@@ -135,6 +135,11 @@ enum class LiveHold : uint8_t {
     kMod,      // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
     kPass,     // a pass the region can't serve ran (named once in the log): until the periphery is asked again
     kConstRoom,  // our patched copies of the game's constants ran out of room in a frame
+    // The focus fits slice 1 (eyes and focus views one call, one constant buffer): the focus textures are made for the
+    // live region; until they are in use (kWaitSet), or for good while they are refused (kNoSet, the line above says
+    // why).
+    kWaitSet,
+    kNoSet,
 };
 inline const char* live_hold_name(LiveHold h) {
     switch (h) {
@@ -157,6 +162,12 @@ inline const char* live_hold_name(LiveHold h) {
             return "a pass the region can't serve ran (the line above names it)";
         case LiveHold::kConstRoom:
             return "our patched copies of the game's constants ran out of room in a frame";
+        case LiveHold::kWaitSet:
+            return "the focus fits slice 1: its focus textures are being made for the live region (the eyes need a "
+                   "call of their own)";
+        case LiveHold::kNoSet:
+            return "the focus fits slice 1 and the focus textures the live region needs aren't made (the line above "
+                   "says why)";
     }
     return "?";
 }
@@ -182,4 +193,16 @@ inline bool live_clear_due(LiveCleared& kept, uint64_t generation, uint64_t regi
     return due;
 }
 
+}  // namespace simqvfr::mv12
+
+namespace simqvfr::mv12 {
+// The focus textures for a live region: wanted while a share below the launch size is asked and nothing but the set
+// holds it; then in use (the eyes drawn live), still coming (kWaitSet) or refused (kNoSet).
+inline bool live_wants_set(bool asked, LiveHold hold) {
+    return asked && (hold == LiveHold::kNone || hold == LiveHold::kWaitSet || hold == LiveHold::kNoSet);
+}
+inline LiveHold live_set_hold(bool wants, bool setInUse, const char* refused) {
+    if (!wants || setInUse) return LiveHold::kNone;
+    return refused ? LiveHold::kNoSet : LiveHold::kWaitSet;
+}
 }  // namespace simqvfr::mv12

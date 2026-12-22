@@ -274,6 +274,26 @@ void const_checks() {
     check(opsOk, "live constants: the operations give the region's values");
 }
 
+// The focus textures for a live region (the focus fits slice 1): wanted while a share is asked and nothing else holds;
+// the launch size until they are in use (coming), for good with a refusal (named); live once in use. Control: frame
+// generation holds first, so no set is asked for it.
+void set_checks() {
+    const bool wants = mv::live_wants_set(true, mv::LiveHold::kNone);
+    const mv::LiveHold coming = mv::live_set_hold(wants, false, nullptr);
+    const mv::LiveHold refused = mv::live_set_hold(wants, false, "multisampled rooms");
+    const mv::LiveHold inUse = mv::live_set_hold(wants, true, nullptr);
+    const bool ok = wants && !mv::live_wants_set(false, mv::LiveHold::kNone) && coming == mv::LiveHold::kWaitSet &&
+                    refused == mv::LiveHold::kNoSet && inUse == mv::LiveHold::kNone;
+    std::printf("live-eyes gate set: wanted=%d, coming=%s, refused=%s, in use=%s -> %s\n", wants ? 1 : 0,
+                mv::live_hold_name(coming), mv::live_hold_name(refused), mv::live_hold_name(inUse),
+                ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: the focus textures for a live region: held until in use, held with a refusal");
+    const bool fg = mv::live_wants_set(true, mv::LiveHold::kFramegen);
+    std::printf("live-eyes gate set control: frame generation holding, a set asked=%d -> %s\n", fg ? 1 : 0,
+                !fg ? "FAIL as it must" : "CHECK");
+    check(!fg, "live eyes: the control: another hold asks for no set");
+}
+
 // A shader's cbuffer as its eyes' dispatch reads it at the region: ACE's rules for `shader` planned against a root CBV
 // b0, applied to `words` (rows of four floats). `withAdds` false: the add rules left out (the control).
 std::vector<float> ace_patched(uint64_t shader, std::vector<float> words, const mv::LiveFactors& f, bool withAdds,
@@ -441,6 +461,7 @@ int SIM_QVFR_TEST_MAIN() {
     settle_checks();
     hold_checks();
     const_checks();
+    set_checks();
     matrix_checks();
     groups_checks();
     return test_result();

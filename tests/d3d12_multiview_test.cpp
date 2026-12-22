@@ -5825,8 +5825,10 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     mv::set_focus_textures(true);  // (per-frame geometry slots: a list's region is its frame's)
     mv::focus_textures_settle_ms(0);
     uint64_t scaled0 = 0, cleared0 = 0, scaled1 = 0, cleared1 = 0;
-    mv::live_eyes_counts(scaled0, cleared0);
     const bool taken = mv::set_eye_region(0.5, 0.5);
+    mv::frame_from(g, 1.0, 0);  // (the focus fits slice 1: its focus textures made for the region, then live)
+    stereoPass();
+    mv::live_eyes_counts(scaled0, cleared0);
     mv::frame_from(g, 1.0, 0);
     stereoPass();
     const std::vector<float> eyes = read_slice(r, colour, 0);
@@ -6094,28 +6096,38 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
         differs ? 1 : 0, differs ? "FAIL as it must" : "CHECK");
     check(differs, "live constants: the control: the focus given the patched copy is no longer the launch size's");
     errors("live constants controls");
-    // Held: density 1 (the focus views fit slice 1: eyes and focus views drawn in one call, one constant buffer for
-    // both): the eyes can't get their own constants, so the launch size from the next frame on (named in the log).
+    // Density 1 (the focus views fit slice 1: without a set, eyes and focus views are one call, one constant buffer):
+    // the live region asks for the focus textures anyway; the frame before they are in use holds the launch size
+    // (named), the frames after draw the eyes live with their own constants. Control: that first frame's eyes miss
+    // the region's reference (held at the launch size, not drawn with the launch constants into the region).
     mv::set_live_constants(rules);
+    mv::set_focus_textures(false);  // (the set dropped first: density 1 starts without one)
+    mv::frame_from(g, 1.0, 0);
+    pass();
+    mv::set_focus_textures(true);
     mv::set_eye_region(0.75, 0.75);  // (a new share: a hold before is tried again)
     mv::frame_from(g, 1.0, 0);
     pass();
-    const int sharedWrong = wrong_eyes(48, 48, true);  // (that frame: drawn live with the launch size's constants)
-    mv::frame_from(g, 1.0, 0);
-    pass();
-    const int heldWrong = wrong_eyes(kEye, kEye, false);
-    const bool said = !log_last_here("eyes and focus views are drawn in one call").empty();
-    const bool heldOk = heldWrong == 0 && said;
+    const int waitRegion = wrong_eyes(48, 48, true), waitLaunch = wrong_eyes(kEye, kEye, false);
+    const bool waitSaid = !log_last_here("focus textures are being made for the live region").empty();
+    int liveWrong = -1;
+    for (int i = 0; i < 4 && liveWrong != 0; ++i) {
+        mv::frame_from(g, 1.0, 0);
+        pass();
+        liveWrong = wrong_eyes(48, 48, true);
+    }
+    const bool asked = !log_last_here("focus textures asked for the live region").empty();
+    const bool smallOk = waitLaunch == 0 && waitSaid && liveWrong == 0 && asked;
     std::printf(
-        "d3d12 multiview gate live-consts shared call: density 1, the next frame at the launch size wrong=%d, named=%d "
-        "-> %s\n",
-        heldWrong, said ? 1 : 0, heldOk ? "PASS" : "CHECK");
-    check(heldOk, "live constants: a stereo draw made in one call for eyes and focus views holds the launch size");
+        "d3d12 multiview gate live-consts small focus: density 1, first frame held at the launch size wrong=%d "
+        "named=%d, then the eyes live 48x48 wrong=%d, set asked for the region=%d -> %s\n",
+        waitLaunch, waitSaid ? 1 : 0, liveWrong, asked ? 1 : 0, smallOk ? "PASS" : "CHECK");
+    check(smallOk, "live constants: a focus that fits slice 1 gets focus textures for the live region, then live");
     std::printf(
-        "d3d12 multiview gate live-consts shared call control: the frame it ran, the region's reference wrong=%d -> "
-        "%s\n",
-        sharedWrong, sharedWrong > 0 ? "FAIL as it must" : "CHECK");
-    check(sharedWrong > 0, "live constants: the control: that one frame's eyes read the launch size's constants");
+        "d3d12 multiview gate live-consts small focus control: the frame before the set, the region's reference "
+        "wrong=%d -> %s\n",
+        waitRegion, waitRegion > 0 ? "FAIL as it must" : "CHECK");
+    check(waitRegion > 0, "live constants: the control: before the set is in use the eyes aren't drawn live");
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);
     mv::frame_from(g, 3.0, 0);
@@ -6407,6 +6419,8 @@ void live_rowadd_gate(Run& r, const mv::Geometry& g, const std::function<int(con
         const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
         const mv::LiveFactors f = mv::live_factors(kEye, kEye, le.w, le.h);
         mv::set_eye_region(share, share);
+        mv::frame_from(g, 3.0, 0);
+        pass();  // (the first frame of a share: the focus textures for the region come in use)
         mv::frame_from(g, 3.0, 0);
         const std::vector<uint32_t> gpu = pass();
         const std::vector<uint32_t> cpu = reference(rules, f);
