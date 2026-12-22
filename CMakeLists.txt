@@ -1046,7 +1046,11 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/sdk/cmake/SqvfrMod.cmake)
 sqvfr_add_mod(hello ID hello VERSION 0.1.0 SOURCES sdk/examples/hello/hello.cpp
   MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/mod.json
   SETTINGS ${CMAKE_CURRENT_SOURCE_DIR}/sdk/examples/hello/settings.json)
-sim_qvfr_test(mod_api_test tests/mod_api_test.cpp)
+sim_qvfr_test(mod_api_test
+  tests/mod_api_test/main.cpp tests/mod_api_test/common.cpp tests/mod_api_test/structs.cpp
+  tests/mod_api_test/trust.cpp tests/mod_api_test/loader.cpp tests/mod_api_test/host_table.cpp
+  tests/mod_api_test/adapter.cpp tests/mod_api_test/framegen.cpp tests/mod_api_test/d3d12_multiview_append.cpp
+  tests/mod_api_test/older_mods.cpp)
 target_compile_definitions(mod_api_test PRIVATE "SQVFR_HELLO_DLL=L\"$<TARGET_FILE:sqvfr_mod_hello>\"")
 add_dependencies(mod_api_test sqvfr_mod_hello)
 # Assetto Corsa's mod (built with the SDK alone, above): mod_api_test loads it as the loader does.
