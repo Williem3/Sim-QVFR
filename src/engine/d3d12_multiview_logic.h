@@ -249,6 +249,9 @@ struct UpscaleGateRules {
 enum class UpGateHold : uint8_t { kNone, kNoFocusAa, kSettling, kBackoff, kCappedMinute, kCappedSession };
 struct UpscaleGate {
     bool on = false;
+    bool idle = false;      // the game drew no focus views (a pause, a loading screen): nothing judged
+    bool askedOff = false;  // stepped off because DLAA was asked: the next step down isn't the gate's (no cap)
+    uint64_t graceUntilMs = 0, graceFrame = 0;  // back from idle: the eyes this long to run again before a drop
     uint64_t freshSinceMs = 0;  // both eyes fresh without a break since (0: not now)
     uint64_t offAtMs = 0;       // when it last stepped up (0: never on)
     uint32_t drops = 0;         // steps up since the last clean stretch (the backoff's step)
@@ -259,13 +262,40 @@ struct UpscaleGate {
 };
 // ranMs/ranFrame: each eye's last run (0: never). `why`: what keeps it at DLAA (null when on; a static string, the same
 // pointer while the reason is the same). True: below DLAA allowed.
+// asked: a share below 1 asked (DLAA asked: the gate steps off, not a drop, and keeps watching the eyes, so it is never
+// stale when a lower mode comes back; that step down isn't capped: the mod's own budget covers what it makes).
+// drawing: the game draws its focus views (false in a pause or a loading screen: as it was, nothing counted; back, the
+// eyes kUpFreshMs or kUpFreshFrames to run again before it drops).
 inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, const uint64_t (&ranMs)[2],
-                         const uint64_t (&ranFrame)[2], const char*& why, const UpscaleGateRules& rules = {}) {
+                         const uint64_t (&ranFrame)[2], const char*& why, const UpscaleGateRules& rules = {},
+                         bool asked = true, bool drawing = true) {
     bool fresh = true;
     for (int e = 0; e < 2; ++e)
         fresh = fresh && ranMs[e] && ranFrame[e] &&
                 (nowMs <= ranMs[e] + kUpFreshMs || nowFrame <= ranFrame[e] + kUpFreshFrames);
     why = nullptr;
+    if (!drawing) {
+        s.idle = true;
+        if (!s.on) why = "the game draws no focus views now (a pause or a loading screen): as it was, nothing counted";
+        return s.on;
+    }
+    if (s.idle) {
+        s.idle = false;
+        s.graceUntilMs = nowMs + kUpFreshMs;
+        s.graceFrame = nowFrame + kUpFreshFrames;
+        if (!s.on) s.freshSinceMs = 0;
+    }
+    if (!fresh && s.on && (nowMs <= s.graceUntilMs || nowFrame <= s.graceFrame)) {
+        s.hold = UpGateHold::kNone;  // (back from a pause: focus AA a moment to run again)
+        return true;
+    }
+    if (!asked) {
+        if (s.on) s.on = false, s.askedOff = true;
+        s.freshSinceMs = fresh ? (s.freshSinceMs ? s.freshSinceMs : nowMs) : 0;
+        s.hold = fresh ? UpGateHold::kNone : UpGateHold::kNoFocusAa;
+        why = "DLAA asked (the gate watches the eyes, steps nothing)";
+        return false;
+    }
     if (!fresh) {
         if (s.on) s.offAtMs = nowMs, ++s.drops;
         s.on = false;
@@ -301,6 +331,12 @@ inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, cons
             return false;
         }
     }
+    if (s.askedOff) {  // (the player's own change back below DLAA: not a step of the gate's, not capped)
+        s.askedOff = false;
+        s.on = true;
+        s.hold = UpGateHold::kNone;
+        return true;
+    }
     if (rules.perSession && s.downs >= rules.perSession) {
         s.hold = UpGateHold::kCappedSession;
         why =
@@ -326,6 +362,33 @@ inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, cons
     ++s.downs;
     s.hold = UpGateHold::kNone;
     return true;
+}
+
+// Focus quality, below DLAA: an eye not upscaled in our deferred list holds the last image at most kUpHoldFrames
+// lists; then the current frame's own focus views, stretched to the output's size by the final pass itself (it reads
+// our scene copy, the drawn size, in place of focus AA's output): no AA, but no frozen focus. That look stays until both
+// eyes were upscaled kUpBackFrames lists running (never a flicker between the two looks).
+constexpr uint32_t kUpHoldFrames = 3, kUpBackFrames = 15;
+enum class UpLook : uint8_t { kUpscaled, kHold, kCurrent };
+struct UpFallback {
+    uint32_t held = 0, clean = 0;
+    bool current = false;
+};
+// Each deferred redraw below DLAA: `both` eyes upscaled in it. holdForever: the old rule (the tests' control).
+inline UpLook up_fallback_step(UpFallback& s, bool both, bool holdForever = false) {
+    if (holdForever) return both ? UpLook::kUpscaled : UpLook::kHold;
+    if (both) {
+        s.held = 0;
+        if (!s.current) return UpLook::kUpscaled;
+        if (++s.clean < kUpBackFrames) return UpLook::kCurrent;
+        s.current = false, s.clean = 0;
+        return UpLook::kUpscaled;
+    }
+    s.clean = 0;
+    if (s.current) return UpLook::kCurrent;
+    if (++s.held <= kUpHoldFrames) return UpLook::kHold;
+    s.current = true, s.held = 0;
+    return UpLook::kCurrent;
 }
 
 // Focus quality, below DLAA: why an image wasn't published (the last one held), counted once a second
@@ -362,6 +425,7 @@ inline const char* up_hold_name(int why) {
 // images (ms, an image still held counted to now).
 struct UpSecond {
     uint64_t views = 0, published = 0, gameHeld = 0, skipped = 0, held[kUpHolds] = {}, longestMs = 0;
+    uint64_t current = 0;  // images of the current frame's own focus views (UpLook::kCurrent), of `published`
 };
 // Whether the second's line speaks: anything happened below DLAA, the game list's holds and skips alone included.
 inline bool up_second_speaks(const UpSecond& d) {

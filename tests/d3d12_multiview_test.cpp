@@ -1979,6 +1979,120 @@ void focus_quality_logic_checks() {
               "focus quality's gate: a flapping trigger stays under the cap on DLSS feature creations; the session "
               "cap holds; without the rules it doesn't");
     }
+    {  // A pause (the game draws no focus views 10 s, focus AA with it) neither drops nor backs off; control: the old
+        // rule (every frame counted as drawn) drops and backs off.
+        const auto pauseRun = [](bool idleRule, mv::UpscaleGate& g, uint64_t& onAt) {
+            uint64_t ranMs[2] = {}, ranFrame[2] = {}, frame = 0;
+            onAt = 0;
+            for (uint64_t t = 10; t <= 20000; t += 10) {
+                ++frame;
+                const bool drawing = t < 5000 || t >= 15000;
+                if (t < 5000 || t >= 15050)  // (focus AA back 5 frames after the game draws again)
+                    for (int e = 0; e < 2; ++e) ranMs[e] = t, ranFrame[e] = frame;
+                const char* why = nullptr;
+                mv::upscale_gate(g, t, frame, ranMs, ranFrame, why, {}, true, drawing || !idleRule);
+                if (t == 15500 && g.on) onAt = t;
+            }
+        };
+        mv::UpscaleGate g, c;
+        uint64_t onAt = 0, onAtCtl = 0;
+        pauseRun(true, g, onAt);
+        pauseRun(false, c, onAtCtl);
+        const bool ok = g.drops == 0 && g.downs == 1 && g.on && onAt == 15500;
+        std::printf(
+            "d3d12 multiview gate focus quality pause: 10 s without focus views: drops %u, steps below %u, below at "
+            "15.5 s=%d, below at the end=%d -> %s\n",
+            g.drops, g.downs, onAt ? 1 : 0, g.on ? 1 : 0, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus quality pause control: every frame counted as drawn: drops %u, steps below %u, "
+            "below at 15.5 s=%d -> %s\n",
+            c.drops, c.downs, onAtCtl ? 1 : 0, c.drops > 0 ? "FAIL as it must" : "CHECK (no drop without the rule)");
+        check(ok && c.drops > 0, "focus quality's gate: a pause in the game's drawing is no drop and no backoff");
+    }
+    {  // DLAA asked 3 s while focus AA stops, then a lower mode again: the gate watched the eyes, so it stays at DLAA
+        // (no focus AA), no drop counted. Control: the gate not run while DLAA is asked (stale): below at once.
+        // (the stale gate drops at its first frame back: the player's DLAA visit counted as a drop, a backoff after)
+        const auto askRun = [](bool watched, mv::UpscaleGate& g, bool& belowAt6) {
+            uint64_t ranMs[2] = {}, ranFrame[2] = {}, frame = 0;
+            belowAt6 = false;
+            for (uint64_t t = 10; t <= 6500; t += 10) {
+                ++frame;
+                if (t < 3500)
+                    for (int e = 0; e < 2; ++e) ranMs[e] = t, ranFrame[e] = frame;
+                const bool asked = t < 3000 || t >= 6000;
+                const char* why = nullptr;
+                if (asked || watched) mv::upscale_gate(g, t, frame, ranMs, ranFrame, why, {}, asked, true);
+                if (t == 6000) belowAt6 = g.on;
+            }
+        };
+        mv::UpscaleGate g, c;
+        bool below = true, belowCtl = false;
+        askRun(true, g, below);
+        askRun(false, c, belowCtl);
+        const bool ok = !below && !g.on && g.drops == 0 && g.hold == mv::UpGateHold::kNoFocusAa;
+        std::printf(
+            "d3d12 multiview gate focus quality dlaa asked: DLAA asked 3 s, focus AA stopped in it, a lower mode "
+            "again: below=%d drops %u hold %d -> %s\n",
+            below ? 1 : 0, g.drops, static_cast<int>(g.hold), ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus quality dlaa asked control: the gate not run at DLAA: drops %u -> %s\n",
+                    c.drops, c.drops > 0 ? "FAIL as it must" : "CHECK (no drop counted without the rule)");
+        // The player's own way back below DLAA isn't the gate's step: 20 DLAA <-> 50% changes in a minute, focus AA
+        // running, never capped (the mod's budget covers its features).
+        mv::UpscaleGate p;
+        uint64_t ranMs[2] = {}, ranFrame[2] = {}, frame = 0;
+        int belowAtEnd = 0;
+        for (uint64_t t = 10; t <= 60000; t += 10) {
+            ++frame;
+            for (int e = 0; e < 2; ++e) ranMs[e] = t, ranFrame[e] = frame;
+            const bool asked = t < 2000 || (t / 1500) % 2 == 0;
+            const char* why = nullptr;
+            mv::upscale_gate(p, t, frame, ranMs, ranFrame, why, {}, asked, true);
+            if (t == 60000) belowAtEnd = p.on ? 1 : 0;
+        }
+        const bool playerOk = p.downs == 1 && p.hold != mv::UpGateHold::kCappedMinute && belowAtEnd == 1;
+        std::printf(
+            "d3d12 multiview gate focus quality player steps: DLAA <-> 50%% every 1.5 s for a minute: gate steps %u, "
+            "hold %d, below at the end=%d -> %s\n",
+            p.downs, static_cast<int>(p.hold), belowAtEnd, playerOk ? "PASS" : "CHECK");
+        (void)belowCtl;
+        check(ok && c.drops > 0 && playerOk,
+              "focus quality's gate: watched at DLAA (never stale), the player's own steps not capped by it");
+    }
+    {  // The hold below DLAA: an eye not upscaled holds 3 lists, then the current frame's views until both eyes are
+        // upscaled 15 running; an eye that comes and goes never flips the look. Control: the old rule holds forever.
+        mv::UpFallback f;
+        std::string seq;
+        int flips = 0;
+        mv::UpLook last = mv::UpLook::kUpscaled;
+        // 2 good, 6 out, then alternating out/good 10, then 20 good
+        std::vector<bool> both = {true, true};
+        for (int i = 0; i < 6; ++i) both.push_back(false);
+        for (int i = 0; i < 10; ++i) both.push_back(i % 2 == 1);
+        for (int i = 0; i < 20; ++i) both.push_back(true);
+        int held = 0, current = 0, heldCtl = 0;
+        mv::UpFallback fc;
+        for (size_t i = 0; i < both.size(); ++i) {
+            const mv::UpLook l = mv::up_fallback_step(f, both[i]);
+            seq += l == mv::UpLook::kUpscaled ? 'U' : l == mv::UpLook::kHold ? 'H' : 'C';
+            if (i && l != last && (l == mv::UpLook::kUpscaled || last == mv::UpLook::kUpscaled) &&
+                l != mv::UpLook::kHold && last != mv::UpLook::kHold)
+                ++flips;
+            last = l;
+            held += l == mv::UpLook::kHold ? 1 : 0;
+            current += l == mv::UpLook::kCurrent ? 1 : 0;
+            heldCtl += mv::up_fallback_step(fc, both[i], true) == mv::UpLook::kHold ? 1 : 0;
+        }
+        // (3 held, then the current frame's views through the flapping and 14 good lists, 7 upscaled at the end; one
+        // change of look between upscaled and the current frame's)
+        const std::string want = "UUHHH" + std::string(26, 'C') + std::string(7, 'U');
+        const bool ok = seq == want && flips == 1;
+        std::printf(
+            "d3d12 multiview gate focus quality hold limit: looks %s (held %d, current %d, look changes %d) -> %s\n",
+            seq.c_str(), held, current, flips, ok ? "PASS" : "CHECK (want UUHHH, 26 C, 7 U)");
+        std::printf("d3d12 multiview gate focus quality hold limit control: the old rule held %d lists -> %s\n",
+                    heldCtl, heldCtl > 3 ? "FAIL as it must" : "CHECK");
+        check(ok && heldCtl > 3, "focus quality: a hold lasts 3 lists, then the current frame, no flicker");
+    }
     {  // The per-second line speaks when only the game list's holds or skips happened (below DLAA, each frame).
         mv::UpSecond d;
         d.gameHeld = 90, d.skipped = 90;
@@ -16591,16 +16705,77 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         const Img declined = imgNow();
                         const uint64_t serialHeld = mv::debug_serial();
                         const std::string heldLine = log_last("focus upscale: last second");
-                        mv::focus_upscale_game_publish_for_tests(true);  // (control)
+                        mv::focus_upscale_game_publish_for_tests(true);  // (control, with the old hold rule)
+                        mv::focus_upscale_hold_rules_for_tests(true, false, false);
                         for (int i = 0; i < 3; ++i) frameUp(0.5f);
                         (void)imgNow();
                         const uint64_t serialCtl = mv::debug_serial();
                         mv::focus_upscale_game_publish_for_tests(false);
+                        mv::focus_upscale_hold_rules_for_tests(false, false, false);
                         pat.declineEye1 = false;
                         for (int i = 0; i < 3; ++i) frameUp(0.5f);
                         const Img back = imgNow();
                         const uint64_t serialBack = mv::debug_serial();
                         const int declinedWrong = patWrong(declined), backWrong = patWrong(back);
+                        // ---- The hold's limit: an eye declined 6 lists: 3 held, then the current frame's own views
+                        // published (the final pass reading the scene copy in place of our output texture: the
+                        // output test's control image `ctl`), at the output's size; back once both eyes are upscaled
+                        // 15 lists running. Control: the old rule (held until both eyes): no image in 6 lists.
+                        {
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t lim0 = mv::debug_serial(), cur0 = mv::focus_upscale_current_images();
+                            pat.declineEye1 = true;
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t limHeld = mv::debug_serial();
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            const Img cur = imgNow();
+                            const uint64_t limCur = mv::debug_serial(),
+                                           curN = mv::focus_upscale_current_images() - cur0;
+                            const std::string lookLine = log_last("an eye not upscaled 4 lists running");
+                            pat.declineEye1 = false;
+                            for (int i = 0; i < 14; ++i) frameUp(0.5f);
+                            const Img still = imgNow();
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            const Img limBack = imgNow();
+                            const std::string backLine = log_last("focus AA's output published again");
+                            const int limErr = errors("focus quality hold limit");
+                            const int curApart = apart(cur, ctl), stillApart = apart(still, ctl),
+                                      limBackWrong = patWrong(limBack);
+                            mv::focus_upscale_hold_rules_for_tests(true, false, false);  // (control)
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t ctl0 = mv::debug_serial();
+                            pat.declineEye1 = true;
+                            for (int i = 0; i < 6; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t ctl6 = mv::debug_serial();
+                            pat.declineEye1 = false;
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            mv::focus_upscale_hold_rules_for_tests(false, false, false);
+                            const bool limOk = limHeld == lim0 && limCur > limHeld && curN >= 3 && curApart == 0 &&
+                                               cur.w == 128 && stillApart == 0 && limBackWrong == 0 && limErr == 0 &&
+                                               !lookLine.empty() && !backLine.empty();
+                            std::printf(
+                                "d3d12 multiview gate focus quality hold limit: an eye declined: 3 lists serial %llu "
+                                "-> %llu (held); 3 more: serial %llu, %llu current frame image(s) %ux%u apart from the "
+                                "scene copy's %d; back 14 lists: still the current frame's (apart %d), 17: "
+                                "pattern_wrong=%d; errors=%d -> %s\n",
+                                static_cast<unsigned long long>(lim0), static_cast<unsigned long long>(limHeld),
+                                static_cast<unsigned long long>(limCur), static_cast<unsigned long long>(curN), cur.w,
+                                cur.h, curApart, stillApart, limBackWrong, limErr,
+                                limOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n     log: %s\n", lookLine.c_str(), backLine.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus quality hold limit control: the old rule, an eye declined "
+                                "6 lists: serial %llu -> %llu -> %s\n",
+                                static_cast<unsigned long long>(ctl0), static_cast<unsigned long long>(ctl6),
+                                ctl6 == ctl0 ? "FAIL as it must" : "CHECK (published without the rule)");
+                            check(limOk && ctl6 == ctl0,
+                                  "focus quality: a hold lasts 3 lists, then the current frame's own views at the "
+                                  "output's size; back after 15 lists with both eyes");
+                        }
                         mv::Geometry belowNow;
                         mv::geometry_latest(belowNow);
                         upArm = false;  // the trigger lost: 31 frames, a second, the gate's drop, 20 more frames
@@ -16680,6 +16855,37 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         check(declineOk && lostOk && gateErr == 0 && serialCtl > serialHeld,
                               "focus quality: below DLAA only our deferred list publishes, both eyes upscaled, else "
                               "the image held; no trigger for over a second: DLAA, below it again a second after");
+                        // ---- Our deferred list doesn't close, every frame: its focus AA never ran, the gate drops to
+                        // DLAA after a second and 30 frames. Control: the run stored as it records (the old rule):
+                        // the gate stays below DLAA with nothing submitted.
+                        {
+                            const auto failing = [&](bool ranAtRecord) {
+                                mv::focus_aa_close_fail_for_tests(true, ranAtRecord);
+                                for (int i = 0; i < 31; ++i) frameUp(0.5f);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                const mv::UpscaleState st = mv::focus_upscale_state();
+                                mv::focus_aa_close_fail_for_tests(false, false);
+                                return st;
+                            };
+                            const mv::UpscaleState ctlSt = failing(true);
+                            const mv::UpscaleState newSt = failing(false);
+                            const std::string notClosed = log_last("our list didn't close: its focus AA not counted");
+                            const bool clOk = newSt.off == mv::UpscaleOff::kNoFocusAa && !notClosed.empty();
+                            std::printf(
+                                "d3d12 multiview gate focus quality not closed: our list failing to close 33 frames "
+                                "and a second: off=%d (%d: no focus AA) -> %s\n",
+                                static_cast<int>(newSt.off), static_cast<int>(mv::UpscaleOff::kNoFocusAa),
+                                clOk ? "PASS" : "CHECK");
+                            std::printf("     log: %s\n", notClosed.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus quality not closed control: stored as it records: off=%d "
+                                "(%d: below DLAA) -> %s\n",
+                                static_cast<int>(ctlSt.off), static_cast<int>(mv::UpscaleOff::kNone),
+                                ctlSt.off == mv::UpscaleOff::kNone ? "FAIL as it must" : "CHECK");
+                            check(clOk && ctlSt.off == mv::UpscaleOff::kNone,
+                                  "focus quality: an eye's focus AA counts as run once our list is submitted");
+                        }
                         g.renderScale = 1.0f;
                         mv::set_focus_textures(false);
                         frameAce(true);

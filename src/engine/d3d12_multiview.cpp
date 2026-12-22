@@ -412,6 +412,8 @@ enum Said {
     kSayCompFreed,       // (... the set let go after a failed larger one: freed, that size asked again)
     kSayCompView,        // (... a room read through a view other than a 2D one of its only mip: how it is remade)
     kSayFocusUpscale,    // (focus quality: the deferred redraw from focus AA's output at the output's size)
+    kSayAaNotClosed,     // (focus aa: our deferred list didn't close: its eyes not counted as run)
+    kSayUpLook,          // (focus quality: the current frame's image in place of a held one, and back)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -10849,6 +10851,34 @@ std::atomic<uint64_t> upLastPubMs{0}, upLongestMs{0};
 void up_hold(UpHold why) {
     upHeld[why].fetch_add(1, std::memory_order_relaxed);
 }
+// The look our deferred redraw publishes below DLAA (up_fallback_step): one line when it changes.
+std::mutex upLookLock;
+UpFallback upFallback;
+std::atomic<uint64_t> upCurrent{0};              // images of the current frame's own views published
+std::atomic<bool> upHoldForeverForTests{false};  // (the tests' control: the old rule, held until both eyes)
+UpLook up_look_now(bool below, bool both) {
+    std::lock_guard<std::mutex> lock(upLookLock);
+    if (!below) {  // (DLAA: the look starts over below it)
+        upFallback = {};
+        return UpLook::kUpscaled;
+    }
+    const bool was = upFallback.current;
+    const UpLook look = up_fallback_step(upFallback, both, upHoldForeverForTests.load(std::memory_order_relaxed));
+    if (upFallback.current != was && say(kSayUpLook, 16)) {
+        if (was)
+            logf(
+                "d3d12 multiview: focus upscale: both eyes upscaled %u lists running: focus AA's output published "
+                "again",
+                kUpBackFrames);
+        else
+            logf(
+                "d3d12 multiview: focus upscale: an eye not upscaled %u lists running: the current frame's own focus "
+                "views published (stretched to the output's size by the final pass, no AA) until both eyes are "
+                "upscaled %u lists running",
+                kUpHoldFrames + 1, kUpBackFrames);
+    }
+    return look;
+}
 // Below DLAA the game list's final pass isn't drawn again (its image is never published): skipped so far; the tests'
 // switches: the redraw kept (the comparison), the capture skipped with it (the control).
 std::atomic<uint64_t> upFinalSkipped{0};
@@ -12133,6 +12163,10 @@ std::atomic<uint64_t> aaSiteSeen[kAaSites] = {}, aaSiteDone[kAaSites] = {};
 std::atomic<ID3D12Resource*> aaKindRoom[3] = {};
 std::atomic<uint64_t> aaRanFrame[2] = {};  // the frame (+1) each eye's focus view last ran in (once a frame, any list)
 std::atomic<uint64_t> aaRanMs[2] = {};     // ... and when (GetTickCount64): focus quality's gate (upscale_gate)
+// Both stored as our deferred list is submitted (a list that didn't close ran nothing); recorded: the frame each eye's
+// focus AA was recorded in (once a frame). The tests: our list's close failed; the control, stored as it records.
+std::atomic<uint64_t> aaRecFrame[2] = {};
+std::atomic<bool> aaCloseFailForTests{false}, aaRanAtRecordForTests{false};
 bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
 bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
 bool state_in_list(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out);
@@ -12255,7 +12289,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     s.aaArm[eye].on = false;
     aaSiteSeen[site].fetch_add(1, std::memory_order_relaxed);
     const uint64_t frameNow = frames.load(std::memory_order_relaxed) + 1;
-    if (aaRanFrame[eye].load(std::memory_order_relaxed) == frameNow)
+    if (aaRecFrame[eye].load(std::memory_order_relaxed) == frameNow)
         return aa_count("already run this frame (another list)"), 0;
     if (aa_job_pending(eye, frameNow)) return aa_count("already queued this frame (another list)"), 0;
     FocusAaInputs a;
@@ -12350,7 +12384,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
         aa_not_run(eye, "its list's room writes overflowed (not followed exactly)");
         return 0;
     }
-    aa_queue(j);  // (aaRanFrame set when it runs: a dropped job leaves the frame to another trigger)
+    aa_queue(j);  // (aaRecFrame set when it runs: a dropped job leaves the frame to another trigger)
     return 2;
 }
 
@@ -19691,9 +19725,8 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
             return;
         }
     }
-    // Focus quality: below DLAA only our deferred list's redraw is published, and only with both eyes upscaled; else
-    // the last image held. What ends a hold: both eyes upscaled in a deferred list, or an eye out for over a second
-    // and 30 frames (upscale_gate steps back to DLAA, the full size published from the game's list again).
+    // Focus quality: below DLAA only our deferred list's redraw is published, and only with both eyes upscaled (or,
+    // an eye out over kUpHoldFrames lists, the current frame's own views: up_look_now); else the last image held.
     bool upPublish = false;
     if (plan.upTex) {
         const int done = again ? deferredUpDone : 0;
@@ -21213,6 +21246,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             mine.clear();
         }
     }
+    uint64_t ranFrame[2] = {};  // (each eye's focus AA recorded here: the gate's once this list is submitted)
     for (const AaJob& j : mine) {
         if (j.frame + 1 < f.frame) {  // (queued more than a frame before this final pass: not this frame's)
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
@@ -21276,8 +21310,12 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             ++done;
             shown.aa[j.eye & 1] = true;
             aaSiteDone[j.site].fetch_add(1, std::memory_order_relaxed);
-            aaRanFrame[j.eye].store(j.frame, std::memory_order_relaxed);
-            aaRanMs[j.eye & 1].store(GetTickCount64(), std::memory_order_relaxed);
+            aaRecFrame[j.eye & 1].store(j.frame, std::memory_order_relaxed);
+            ranFrame[j.eye & 1] = j.frame;
+            if (aaRanAtRecordForTests.load(std::memory_order_relaxed)) {
+                aaRanFrame[j.eye & 1].store(j.frame, std::memory_order_relaxed);
+                aaRanMs[j.eye & 1].store(GetTickCount64(), std::memory_order_relaxed);
+            }
         } else {
             aaSpliceDropped.fetch_add(1, std::memory_order_relaxed);
             aa_count("deferred: focus_aa refused (its line says why)");
@@ -21389,7 +21427,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             deferredState.comp = f.comp, deferredState.compEpoch = f.compEpoch;
             comp_reads_ready(l, deferredState, f.plan);
         }
-        if (f.plan.upTex && f.plan.nUpSwaps && !upSceneForTests.load(std::memory_order_relaxed)) {
+        // (focus quality: an eye not upscaled holds the last image a few lists, then the current frame's own views)
+        const bool upLook = f.plan.upTex && f.plan.nUpSwaps;
+        const UpLook look = up_look_now(upLook, shown.aa[0] && shown.aa[1]);
+        if (upLook && look != UpLook::kCurrent && !upSceneForTests.load(std::memory_order_relaxed)) {
             // (focus quality: the final pass reads focus AA's output at the output's size, not the scene copy)
             FinalCapture& up = finals.back();
             std::memcpy(up.tables, up.upTables, sizeof(up.tables));
@@ -21409,8 +21450,12 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             copyFormat = post.finalCopy;
         }
         const uint64_t timedPublish = prof::begin(l);
-        deferredUpDone = (shown.aa[0] ? 1 : 0) | (shown.aa[1] ? 2 : 0);  // (focus quality: both, or the image held)
+        // (focus quality: both, or the image held; the current frame's views published as both)
+        deferredUpDone = look == UpLook::kCurrent ? 3 : (shown.aa[0] ? 1 : 0) | (shown.aa[1] ? 2 : 0);
+        const uint64_t pub0 = upPublished.load(std::memory_order_relaxed);
         final_publish(l, f.plan, f.finalTarget, copyFormat, true);
+        if (look == UpLook::kCurrent && upPublished.load(std::memory_order_relaxed) != pub0)
+            upCurrent.fetch_add(1, std::memory_order_relaxed);
         deferredUpDone = -1;
         prof::end(l, timedPublish, prof::kFinalPublish);
         redrawn = true;
@@ -21419,15 +21464,24 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     comp_close(l, deferredState);  // (COMMON again: the next list, any thread or queue, finds them there)
     deferredState.compStates.clear();
     deferredState.comp.reset();
-    if (FAILED(l->Close())) {
+    if (FAILED(l->Close()) || aaCloseFailForTests.load(std::memory_order_relaxed)) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: our list didn't close");
+        if ((ranFrame[0] || ranFrame[1]) && say(kSayAaNotClosed, 8))
+            log_line(
+                "d3d12 multiview: focus aa: deferred: our list didn't close: its focus AA not counted as run (the "
+                "focus quality gate sees the eyes out)");
         shown.aa[0] = shown.aa[1] = false;
         if (f.plan.upTex) up_hold(kUpHoldClose);  // (its publish recorded, never submitted)
         return;
     }
     ID3D12CommandList* ours[] = {l};
     executeOriginal(q, 1, ours);
+    for (int e = 0; e < 2; ++e)  // (focus quality's gate: an eye runs once its list is submitted)
+        if (ranFrame[e]) {
+            aaRanFrame[e].store(ranFrame[e], std::memory_order_relaxed);
+            aaRanMs[e].store(GetTickCount64(), std::memory_order_relaxed);
+        }
     q->Signal(r->fence.Get(), ++r->counter);
     r->value[slot] = r->counter;
     ++r->next;
@@ -23171,10 +23225,12 @@ std::atomic<bool> upMsaaCheckOffForTests{false};  // (the tests' control: multis
 UpSecond up_second_take() {
     static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastSkip = 0, lastHeld[kUpHolds] = {};
     UpSecond d;
+    static uint64_t lastCurrent = 0;
     const uint64_t v = count(kFocusUpscaled), p = upPublished.load(), gm = upHeldGame.load(),
-                   sk = upFinalSkipped.load();
+                   sk = upFinalSkipped.load(), cur = upCurrent.load();
     d.views = v - lastViews, d.published = p - lastPub, d.gameHeld = gm - lastGame, d.skipped = sk - lastSkip;
-    lastViews = v, lastPub = p, lastGame = gm, lastSkip = sk;
+    d.current = cur - lastCurrent;
+    lastViews = v, lastPub = p, lastGame = gm, lastSkip = sk, lastCurrent = cur;
     for (int i = 0; i < kUpHolds; ++i) {
         const uint64_t h = upHeld[i].load();
         d.held[i] = h - lastHeld[i];
@@ -23193,20 +23249,38 @@ void up_second_log() {
     const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
     logf(
         "d3d12 multiview: focus upscale: last second %llu focus view(s) upscaled, %llu image(s) published from our "
-        "deferred list; the game list's final pass %llu held, %llu not drawn again (below DLAA only our deferred list "
-        "publishes); images held: %s (the last image kept until both eyes are upscaled in our deferred list, or an eye "
-        "is out for over a second: then DLAA); longest gap between published images %llu ms",
-        u(d.views), u(d.published), u(d.gameHeld), u(d.skipped), up_second_held(d).c_str(), u(d.longestMs));
+        "deferred list (%llu of them the current frame's own views, an eye not upscaled); the game list's final pass "
+        "%llu held, %llu not drawn again (below DLAA only our deferred list publishes); images held: %s (the last "
+        "image kept at most 3 lists while an eye isn't upscaled, then the current frame's own views); longest gap "
+        "between published images %llu ms",
+        u(d.views), u(d.published), u(d.current), u(d.gameHeld), u(d.skipped), up_second_held(d).c_str(),
+        u(d.longestMs));
 }
-bool up_gate_now() {
+// The game draws its focus views now: a scene copy or a focus input taken within the last few frames (none ever seen:
+// as before, drawing). In a pause or a loading screen neither comes.
+std::atomic<bool> upIdleRuleOffForTests{false};  // (the tests' control: every frame counted as drawn)
+bool game_draws_focus() {
+    if (upIdleRuleOffForTests.load(std::memory_order_relaxed)) return true;
+    const uint64_t now = frames.load(std::memory_order_relaxed),
+                   scene = post.sceneFrame.load(std::memory_order_relaxed),
+                   sourced = compSourcedFrame.load(std::memory_order_relaxed);
+    return (!scene && !sourced) || now <= scene + 3 || now <= sourced + 3;
+}
+bool up_gate_now(bool asked) {
     if (upGateOpenForTests.load(std::memory_order_relaxed)) return true;
     const uint64_t ranMs[2] = {aaRanMs[0].load(std::memory_order_relaxed), aaRanMs[1].load(std::memory_order_relaxed)},
                    ranFrame[2] = {aaRanFrame[0].load(std::memory_order_relaxed),
                                   aaRanFrame[1].load(std::memory_order_relaxed)};
     const char* why = nullptr;
     const bool was = upGate.on;
-    const bool on =
-        upscale_gate(upGate, GetTickCount64(), frames.load(std::memory_order_relaxed) + 1, ranMs, ranFrame, why);
+    const bool drawing = game_draws_focus(), wasIdle = upGate.idle;
+    const bool on = upscale_gate(upGate, GetTickCount64(), frames.load(std::memory_order_relaxed) + 1, ranMs, ranFrame,
+                                 why, UpscaleGateRules{}, asked, drawing);
+    if (upGate.idle != wasIdle)
+        logf("d3d12 multiview: focus upscale: gate: the game %s (%s): %s",
+             drawing ? "draws its focus views again" : "draws no focus views", upGate.on ? "below DLAA" : "DLAA",
+             drawing ? "focus AA has a second to run again before the gate drops"
+                     : "the gate stays as it is; no drop counted, no backoff");
     const char* before = upGateWhy.exchange(why, std::memory_order_relaxed);
     upGateHold.store(static_cast<uint8_t>(upGate.hold), std::memory_order_relaxed);
     if (on != was || (!on && before != why)) {
@@ -23221,10 +23295,13 @@ bool up_gate_now() {
     }
     return on;
 }
+std::atomic<bool> upStaleGateForTests{false};  // (the tests' control: the gate not run while DLAA is asked)
 float comp_share(const Geometry& g) {
-    if (!focusUpscaleKey.load(std::memory_order_relaxed)) return 1.0f;
     const float asked = render_scale(g.renderScale);
-    return asked < 1.0f && !up_gate_now() ? 1.0f : asked;
+    const bool key = focusUpscaleKey.load(std::memory_order_relaxed), below = key && asked < 1.0f;
+    // (each frame, DLAA too: the gate watches the eyes and is never stale when a lower mode comes back)
+    const bool open = below || !upStaleGateForTests.load(std::memory_order_relaxed) ? up_gate_now(below) : false;
+    return below && !open ? 1.0f : key ? asked : 1.0f;
 }
 // The output size published with the frame: the set's (drawn below DLAA at focusW/H, its output outW/H), else what is
 // drawn, at a share of 1. The share in force set to what is drawn.
@@ -25045,6 +25122,20 @@ void focus_upscale_texture_size(uint32_t& w, uint32_t& h) {
 }
 void focus_upscale_scene_for_tests(bool on) {
     upSceneForTests.store(on);
+}
+void focus_upscale_hold_rules_for_tests(bool holdForever, bool idleRuleOff, bool staleGate) {
+    upHoldForeverForTests.store(holdForever);
+    upIdleRuleOffForTests.store(idleRuleOff);
+    upStaleGateForTests.store(staleGate);
+    std::lock_guard<std::mutex> lock(upLookLock);
+    upFallback = {};
+}
+uint64_t focus_upscale_current_images() {
+    return upCurrent.load();
+}
+void focus_aa_close_fail_for_tests(bool fail, bool ranAtRecord) {
+    aaCloseFailForTests.store(fail);
+    aaRanAtRecordForTests.store(ranAtRecord);
 }
 void focus_upscale_game_publish_for_tests(bool on) {
     upGameForTests.store(on);

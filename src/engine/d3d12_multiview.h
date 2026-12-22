@@ -518,6 +518,14 @@ void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
 // copy (the drawn size) in its place.
 void focus_upscale_texture_size(uint32_t& w, uint32_t& h);
 void focus_upscale_scene_for_tests(bool on);
+// (the tests) focus quality's controls, the old rules: an eye not upscaled holds the image until both are (no current
+// frame's views after kUpHoldFrames); every frame counted as drawn (a pause counts as a drop); the gate not run while
+// DLAA is asked (stale when a lower mode comes back). Resets the look. And the current frame's images published.
+void focus_upscale_hold_rules_for_tests(bool holdForever, bool idleRuleOff, bool staleGate);
+uint64_t focus_upscale_current_images();
+// (the tests) our deferred list's close taken as failed (nothing submitted); ranAtRecord: the control, each eye's run
+// stored for the gate as its focus AA is recorded (the old rule) instead of at the submission.
+void focus_aa_close_fail_for_tests(bool fail, bool ranAtRecord);
 // (the tests) focus quality's control: the game's list publishes below DLAA too (no hold for it).
 void focus_upscale_game_publish_for_tests(bool on);
 // (the tests) the final pass's focus-textures line and the deferred redraw's said again (their budget spent by a gate).
