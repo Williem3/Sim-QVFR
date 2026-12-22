@@ -189,7 +189,11 @@ Card resolution_card() {
         // FocusOnly (Assetto Corsa): the focus views' sizes so, the periphery at the next race start (the headset
         // menu's note on its Resolution section says the same).
         LaunchSizes launch;
-        if (running_launch(launch)) {
+        if (running_launch(launch) && !launch.peripheryLive) {  // ACE's Four views (the headset menu says the same)
+            b.note(
+                tr(L"Four views: Periphery resolution applies at the next launch. Focus density and the focus size "
+                   L"change while you drive."));
+        } else if (running_launch(launch)) {
             const int density = std::min(launch.focusWidth * 100 / std::max(1, app.s.width),
                                           launch.focusHeight * 100 / std::max(1, app.s.height));
             if (live == ResolutionLive::FocusOnly)

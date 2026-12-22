@@ -11,6 +11,7 @@
 
 #include "probe/frame_parts.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/dlss_settings.h"
 #include "engine/fsr_upscale.h"
 #include "engine/ngx_dlss.h"
@@ -100,8 +101,12 @@ MenuLaunch menu_launch_sizes() {
     m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
     m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
     m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
-    if (experiment.replayCompose)
+    if (experiment.replayCompose && simqvfr::mv12::running()) {  // ACE's Four views: the focus sizes live
+        m.liveResolution = m.peripheryNextStart = true;          // (the periphery at its launch size: next launch)
+        m.apiMultiView = true;
+    } else if (experiment.replayCompose) {
         m.liveResolution = m.peripheryNextStart = false;  // periphery and density: the next launch
+    }
     if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
         m.liveResolution = true;
         m.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path

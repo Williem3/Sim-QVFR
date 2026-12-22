@@ -779,6 +779,7 @@ void load_experiment() {
     runtime_info(L"launch_outer", std::to_wstring(std::lround((experiment.views4 ? sizes.outer : experiment.eyeScale) * 100)));
     runtime_info(L"launch_focus_width", std::to_wstring(std::lround(sizes.focus * 100)));
     runtime_info(L"launch_focus_height", std::to_wstring(std::lround(sizes.focusHeight * 100)));
+    runtime_info(L"launch_periphery_live", L"1");  // (0 once ACE's Four views run: frame.cpp)
     {
         const FovCrop& c = launchCrop;
         const auto percent = [](double share) { return std::to_wstring(std::lround(share * 100)); };

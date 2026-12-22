@@ -552,7 +552,9 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         }
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
-        if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
+        if (l.apiDlss && l.apiMultiView)  // ACE's Four views: the focus views at DLAA (no mode), the two presets
+            add({MenuItem::HeadDlss, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
+        else if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
             add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
@@ -1291,6 +1293,11 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(lang::tr(L"Preset, working sizes, coverage and order rebuild it: a short stutter"));
         return notes;
     }
+    if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss && menu.launch.apiMultiView) {
+        notes.push_back(lang::tr(L"Four views: the focus views run at DLAA (no Focus views mode)"));
+        notes.push_back(lang::tr(L"A preset applies when DLSS is next made: a focus size change or the next launch"));
+        return notes;
+    }
     if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
         notes.push_back(lang::tr(L"A preset change restarts DLSS for a moment (a short stutter)"));
         return notes;
@@ -1350,7 +1357,7 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         notes.push_back(menu.dlssState);
     if (menu.launch.dlssHeld)
         notes.push_back(lang::tr(L"DLSS is on: resolution changes apply at the next launch"));
-    else if (menu.launch.apiPath) {
+    else if (menu.launch.apiPath && !menu.launch.apiMultiView) {  // (Four views: the next-launch note below)
         // The API path's periphery is live from its launch value down to a quarter of it (the game's eye targets are
         // made once, at launch); above, at the next launch.
         const double top = menu.launch.outer, floor = menu.launch.outer / 4;
@@ -1365,8 +1372,7 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(
                 lang::trf(L"Periphery applies now up to its launch value ({percent}); focus density and mode too",
                           {{L"percent", percent(top)}}));
-    }
-    else if (!menu.launch.liveResolution)
+    } else if (!menu.launch.liveResolution)
         notes.push_back(lang::tr(L"Resolution changes apply at the next launch in this game"));
     else if (menu.launch.peripheryNextStart)
         notes.push_back(lang::tr(L"Periphery resolution applies at the next launch in this game; focus density and size "

@@ -30,6 +30,7 @@
 #include "quad/size_sweep.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/periphery_mip.h"
 #include "engine/upscale_service.h"
 #include "layer/ini_diff.h"
@@ -373,10 +374,17 @@ void live_apply(const LiveSettings& l) {
         const double launchOuter = experiment.eyeScale > 0 ? experiment.eyeScale : 1.0;
         const double share = std::clamp(wanted.outer / launchOuter, 0.25, 1.0);
         images->set_eye_scale(share);
-        logf("live: API path: the focus box and focus density apply now; the periphery at %.0f%% of its launch size (%.0f%% of "
-             "the native eye, launched at %.0f%%)%s",
-             share * 100, wanted.outer * 100, launchOuter * 100,
-             wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
+        if (mv12::running())  // ACE's Four views: its eyes stay at their launch size (its mod ignores the share)
+            logf(
+                "live: API path (four views): the focus box and focus density apply now; the periphery stays at its "
+                "launch size (%.0f%% of the native eye) until the next launch (asked %.0f%%)",
+                launchOuter * 100, wanted.outer * 100);
+        else
+            logf(
+                "live: API path: the focus box and focus density apply now; the periphery at %.0f%% of its launch size "
+                "(%.0f%% of the native eye, launched at %.0f%%)%s",
+                share * 100, wanted.outer * 100, launchOuter * 100,
+                wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
     }
     if (experiment.views4 && game_features().liveResolution)
         live_resolution(l);

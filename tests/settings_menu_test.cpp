@@ -759,6 +759,63 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
         }
         {
+            // ACE's Four views (the API path on the core's multi-view service): its focus views at DLAA, so no Focus
+            // views mode row, the two presets kept with a note saying when they apply; the periphery at its launch
+            // size until the next launch: the next-launch note and "(N% now)". ACE's replay route (API path, no
+            // multi-view) and ACC (its DLSS on four views) keep their rows and notes as before.
+            SettingsMenu ace = c;
+            ace.launch.apiPath = ace.launch.apiDlss = true;
+            ace.launch.liveResolution = ace.launch.peripheryNextStart = false;  // the replay route (menu.cpp)
+            SettingsMenu four = ace;
+            four.launch.apiMultiView = four.launch.liveResolution = four.launch.peripheryNextStart = true;
+            SettingsMenu accDlss = c;
+            accDlss.launch.apiDlss = true;
+            const auto noted = [](const SettingsMenu& m, const wchar_t* text) {
+                bool found = false;
+                for (const std::wstring& n : menu_notes(m)) found |= n.find(text) != std::wstring::npos;
+                return found;
+            };
+            const auto dlssPage = [&](SettingsMenu m, bool& mode, bool& presets, bool& dlaaNote, bool& stutterNote) {
+                go(m, MenuPage::Picture);
+                mode = has(m, MenuItem::DlssFocusMode);
+                presets = has(m, MenuItem::DlssFocusPreset) && has(m, MenuItem::DlssEyePreset);
+                pick(m, MenuItem::DlssFocusPreset);
+                dlaaNote = noted(m, L"run at DLAA") && noted(m, L"a focus size change or the next launch");
+                stutterNote = noted(m, L"restarts DLSS for a moment");
+            };
+            bool fMode, fPresets, fDlaa, fStutter, rMode, rPresets, rDlaa, rStutter, aMode, aPresets, aDlaa, aStutter;
+            dlssPage(four, fMode, fPresets, fDlaa, fStutter);
+            dlssPage(ace, rMode, rPresets, rDlaa, rStutter);
+            dlssPage(accDlss, aMode, aPresets, aDlaa, aStutter);
+            const wchar_t* kNext = L"Periphery resolution applies at the next launch in this game";
+            SettingsMenu fourLow = four, aceLow = ace;
+            fourLow.values.periphery = aceLow.values.periphery = 30;
+            go(fourLow, MenuPage::Picture);
+            go(aceLow, MenuPage::Picture);
+            const std::wstring fourValue = line_of(fourLow, MenuItem::Periphery).value,
+                               aceValue = line_of(aceLow, MenuItem::Periphery).value;
+            const bool fourNotes = noted(fourLow, kNext) && !noted(fourLow, L"applies now up to its launch value");
+            const bool aceNotes = !noted(aceLow, kNext) && noted(aceLow, L"applies now up to its launch value");
+            std::printf(
+                "settings menu gate four views: mode row %d presets %d DLAA note %d stutter note %d; periphery 30%% "
+                "shows '%ls', next-launch note %d -> %s\n",
+                fMode, fPresets, fDlaa, fStutter, fourValue.c_str(), fourNotes,
+                !fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes ? "PASS"
+                                                                                                        : "CHECK");
+            std::printf(
+                "settings menu gate four views control: the replay route mode row %d stutter note %d, periphery '%ls' "
+                "live note %d; ACC mode row %d -> %s\n",
+                rMode, rStutter, aceValue.c_str(), aceNotes, aMode,
+                rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa
+                    ? "FAIL as it must (as before)"
+                    : "CHECK");
+            check(!fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes,
+                  "four views: no Focus views mode row, the presets with their note, the periphery held at its launch "
+                  "size with the next-launch note");
+            check(rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa,
+                  "the replay route and ACC: the mode row, the stutter note and the live periphery as before");
+        }
+        {
             // A game whose focus sizes are live but whose periphery waits for its next start (Assetto Corsa:
             // GameAdapter::qvfr_periphery_next_start): the Resolution section says so; without the flag (every other
             // game, an older mod) no such note, as before; without live resolution the old note, not this one.

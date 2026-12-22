@@ -98,6 +98,11 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     // launch (the 18:38 run: none in over two minutes); five seconds in, the layer attaches its own.
     if (experiment.replayCompose && endFrames == 450)
         gaze_attach_alone(session);
+    // For the launcher's Resolution card: ACE's Four views keep the periphery at its launch size until the next launch.
+    if (experiment.replayCompose && endFrames == 1 && mv12::running()) {
+        runtime_info(L"launch_periphery_live", L"0");
+        log_line("frame: four views: the periphery stays at its launch size until the next launch (told the launcher)");
+    }
     if (experiment.pixCaptureFrame || experiment.pixCaptureHotkey)
         pix_capture_frame(endFrames);
     if (sampled(endFrames)) {

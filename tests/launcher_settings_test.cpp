@@ -673,6 +673,21 @@ int SIM_QVFR_TEST_MAIN() {
                   fits_launch(lowerPeriphery, qvfrLaunch) && !fits_launch(sharper, qvfrLaunch, false) &&
                   !fits_launch(higher, qvfrLaunch, false),
               "live fit, periphery at the next start: a smaller focus fits, a lower periphery waits (live elsewhere)");
+        {   // ACE's Four views (launch_periphery_live=0 from the layer): the periphery waits as above; a report without
+            // the key (a layer from before it) keeps it live.
+            write_file(runtimeIni,
+                       "[runtime]\r\nlaunch_mode=views4\r\nlaunch_outer=50\r\nlaunch_focus_width=39\r\n"
+                       "launch_focus_height=39\r\nlaunch_periphery_live=0\r\n");
+            const LaunchSizes four = load_launch_sizes(runtimeIni);
+            const bool fourOk = four.known && !four.peripheryLive && qvfrLaunch.peripheryLive &&
+                                fits_launch(focusOnly, four, four.peripheryLive) &&
+                                !fits_launch(lowerPeriphery, four, four.peripheryLive);
+            std::printf("launcher gate four views: periphery live %d (no key: %d), a lower periphery fits %d -> %s\n",
+                        four.peripheryLive, qvfrLaunch.peripheryLive,
+                        fits_launch(lowerPeriphery, four, four.peripheryLive), fourOk ? "PASS" : "CHECK");
+            check(fourOk,
+                  "live fit, four views: the periphery waits for the next launch; an older report keeps it live");
+        }
         {  // ... and its FOV crop (held at the launch's by the layer): even sides swapped with the same kept shares wait
             LaunchSizes heldLaunch = qvfrLaunch;
             heldLaunch.crop = L"0,10,0,0";
