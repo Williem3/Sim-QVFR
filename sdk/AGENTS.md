@@ -517,7 +517,12 @@ pass and switches them in. What each side does:
   counts): `focus textures: focus image held: no hand-back into set N yet ...`; after it, a frame without a hand-back
   is drawn as slice 1 draws it. A set that gets none in 30 frames and 1 s (both) from its first use is refused. A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
   the chain on refuses the set (`focus textures: refused by pipeline <p> (vs <hash> ps <hash>), set N: <why>`, then the
-  `off: a reader can't take them` line); that frame's focus image is held, never slice 1's stale views. A refusal
+  `off: a reader can't take them` line; a room read through a view other than a 2D one of its top mip adds `(binding
+  t<r> space <s>: view dimension, format, first mip, mips, slices, desc; room <p> format, mips, samples: <why>)`). The
+  views taken besides a 2D one of the top mip: a multisampled view of a single-sample room, a 2D view of the game's
+  plane, and a 2D view covering lower mips only where every read of it is a same-pixel load of mip 0 (the focus
+  texture has one mip): `focus textures: pipeline <p> reads a room through <binding ...>: remade over its focus
+  texture as ...`; that frame's focus image is held, never slice 1's stale views. A refusal
   counts only for the set the refusing list drew with (`a refusal by a list of set N ... ignored` otherwise). Readers
   still not made for focus textures are skipped while a set is in use, each reason said once (`focus textures:
   skipped: <reason> (first time; ...)`) and counted: the slice probe and the box-edge check. The upscaler's path (stage DLSS) reads the focus textures: `focus_source` hands
@@ -763,7 +768,14 @@ pass and switches them in. What each side does:
   (or with a constant buffer that isn't a root CBV) gets no focus AA, and says why.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
-  list closed N[; NO trigger site seen ...]`.
+  list closed N[; NO trigger site seen ...]`. With no trigger the tail says why: `no trigger site: the game's MSAA
+  resolve made again for the focus views (N time(s)) is their anti-aliasing`, or `NO trigger site seen: the game's
+  upscaler wasn't called (...) and the final-pass site waits for the mod's upscaler (N final pass(es), input a room|not
+  a room ...)` (a mod with `SQVFR_FOCUS_AA_MOD_UPSCALER` whose game anti-aliases another way). `[experiment]
+  mv12_aa_trace=1` (off by default) names, once per pipeline, each pass kept single that reads three or more textures
+  and writes one of the eye's or the atlas's size, with every binding: `focus aa: trace: dispatch|draw <p> (vs/cs <hash>
+  ps <hash>) GxGxG kept single (<why>); reads N: [t<r> space <s>: <p> WxH fmt F view fmt V, a room|copied from a
+  room|made from a room by a pass|not a room[, the final pass's input]] ...; writes: [...]`.
   The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
   shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
   out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
