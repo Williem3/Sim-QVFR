@@ -39,6 +39,7 @@
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dlss_math.h"
 #include "games/ace/live_constants.h"
+#include "probe/live_dlss.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
@@ -6285,6 +6286,259 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     mv::live_eyes_for_tests(false);
 }
 
+// Live eyes with the game's own DLAA (ACE's frame, its evaluation stood in for): the stereo pass draws the eyes into
+// the region; the game copies each eye's launch box out of the atlas into a texture of that eye (ACE's dlss_*_viewN),
+// evaluates (the stub: told the parameters live_dlss puts right through list_eye_region, then an identity upscale of
+// the whole launch-size texture, then the game's values back), and copies the output's launch box back into the room
+// at e x the launch width. At 100/75/50%: the inputs' corner is what a render at that size draws and the rest 0 (safe:
+// black, far, no motion), the jitter told x the share and a reset once per eye on the change, the game's values back
+// after, the output only in the region, the focus byte-identical at every share; 100% byte-identical to the key off.
+// Controls: the copies not moved, the jitter not scaled, the reset not told, the values not put back.
+void live_dlaa_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const std::function<void()>& stereoPass,
+                    const std::function<int(const char*)>& errors) {
+    namespace ld = simqvfr::live_dlss;
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC ed{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 kEye,
+                                 kEye,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> in[2], out[2];
+    for (int e = 0; e < 2; ++e) {
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ed, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&in[e]));
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ed, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                          IID_PPV_ARGS(&out[e]));
+    }
+    errors("live dlaa: its eye textures made");  // (WARP's validation on a texture made right before its use: named)
+    struct Told {
+        float jitter[2] = {};
+        int reset = 0;
+        bool restored = true;
+        ld::Region region;
+    };
+    ld::EyeSeen seen[2];
+    ld::Controls controls;
+    ld::Told game;
+    game.jitter[0] = 0.25f, game.jitter[1] = -0.3889f;
+    struct Bag {
+        float f[4] = {};
+        int reset = 0;
+        void set_f(ld::Key k, float v) { f[k] = v; }
+        void set_i(ld::Key, int v) { reset = v; }
+    };
+    auto tex_of = [&](ID3D12Resource* t) {  // (one eye texture, kEye x kEye RGBA32F, in COPY_DEST)
+        UINT w = 0, h = 0;
+        const std::vector<uint8_t> b = read_sub0(r, t, D3D12_RESOURCE_STATE_COPY_DEST, 16, w, h);
+        std::vector<float> f(b.size() / 4);
+        std::memcpy(f.data(), b.data(), b.size());
+        return f;
+    };
+    // The game's part of the frame after its stereo pass: copies out, the evaluations, copies back.
+    auto frame = [&](Told(&told)[2]) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {colour, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        r.list->ResourceBarrier(1, &b);
+        for (UINT e = 0; e < 2; ++e) {
+            D3D12_TEXTURE_COPY_LOCATION dst{in[e].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            D3D12_TEXTURE_COPY_LOCATION src{colour, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            const D3D12_BOX box{e * kEye, 0, 0, (e + 1) * kEye, kEye, 1};
+            r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        for (int e = 0; e < 2; ++e) {  // the evaluation: told, upscaled (identity), the game's values back
+            uint32_t v[4] = {};
+            Bag bag;
+            bag.f[ld::kJitterX] = game.jitter[0], bag.f[ld::kJitterY] = game.jitter[1];
+            bag.f[ld::kMvScaleX] = bag.f[ld::kMvScaleY] = 1;
+            ld::Region rg;
+            if (mv::list_eye_region(r.list.Get(), v[0], v[1], v[2], v[3])) rg = {v[0], v[1], v[2], v[3]};
+            const ld::Fix fix = ld::plan(rg, game, seen[e], controls);
+            ld::apply(bag, fix);
+            told[e].jitter[0] = bag.f[ld::kJitterX], told[e].jitter[1] = bag.f[ld::kJitterY];
+            told[e].reset = bag.reset, told[e].region = rg;
+            D3D12_RESOURCE_BARRIER t{};
+            t.Transition = {in[e].Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &t);
+            r.list->CopyResource(out[e].Get(), in[e].Get());
+            std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &t);
+            ld::restore(bag, game, fix, controls);
+            told[e].restored = bag.f[ld::kJitterX] == game.jitter[0] && bag.f[ld::kJitterY] == game.jitter[1] &&
+                               bag.reset == game.reset;
+        }
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        r.list->ResourceBarrier(1, &b);
+        for (UINT e = 0; e < 2; ++e) {
+            D3D12_RESOURCE_BARRIER t{};
+            t.Transition = {out[e].Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &t);
+            D3D12_TEXTURE_COPY_LOCATION dst{colour, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            D3D12_TEXTURE_COPY_LOCATION src{out[e].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            const D3D12_BOX box{0, 0, 0, kEye, kEye, 1};
+            r.list->CopyTextureRegion(&dst, e * kEye, 0, 0, &src, &box);
+            std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &t);
+        }
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    // What a render at eye size w x h draws at pixel (x, y) of eye e's region (the stereo pass's quad, -1 elsewhere).
+    auto drawn = [](UINT e, UINT x, UINT y, UINT w, UINT h, float& c0, float& c1) {
+        const bool quad = x >= w / 4 && x < w / 2 && y >= h / 2 && y < h * 3 / 4;
+        c0 = quad ? static_cast<float>(e * w + x + 0.5) : -1.0f;
+        c1 = quad ? static_cast<float>(y + 0.5) : -1.0f;
+    };
+    struct Shot {
+        std::vector<float> in[2], out[2], room, focus;
+        Told told[2];
+    };
+    auto run = [&](double share) {
+        mv::set_eye_region(share, share);
+        mv::frame_from(g, 1.0, 0);
+        stereoPass();
+        Shot sh;
+        frame(sh.told);
+        for (int e = 0; e < 2; ++e) sh.in[e] = tex_of(in[e].Get()), sh.out[e] = tex_of(out[e].Get());
+        sh.room = read_slice(r, colour, 0);
+        sh.focus = read_slice(r, colour, 1);
+        return sh;
+    };
+    // Wrong pixels: the inputs' corner against a render at the region's size, their outside against 0; the room's
+    // region the same render, its outside 0.
+    auto wrong_of = [&](const Shot& sh, UINT w, UINT h, int& inWrong, int& roomWrong) {
+        inWrong = roomWrong = 0;
+        for (UINT e = 0; e < 2; ++e)
+            for (UINT y = 0; y < kEye; ++y)
+                for (UINT x = 0; x < kEye; ++x) {
+                    const float* c = &sh.in[e][(y * kEye + x) * 4];
+                    float c0 = 0, c1 = 0;
+                    if (x < w && y < h) drawn(e, x, y, w, h, c0, c1);
+                    inWrong += c[0] == c0 && c[1] == c1 ? 0 : 1;
+                }
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &sh.room[(y * kAtlasW + x) * 4];
+                float c0 = 0, c1 = 0;
+                if (x < 2 * w && y < h) {
+                    drawn(x / w, x % w, y, w, h, c0, c1);
+                    roomWrong += c[0] == c0 && c[1] == c1 ? 0 : 1;
+                } else {  // (outside: the pass's whole clear (-1) or our outside clear (0), never a copied pixel)
+                    roomWrong += (c[0] == 0.0f || c[0] == -1.0f) && (c[1] == 0.0f || c[1] == -1.0f) ? 0 : 1;
+                }
+            }
+    };
+    mv::live_eyes_for_tests(true);
+    mv::live_eyes_settle(1);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    const Shot launch = run(1.0);
+    bool allOk = true;
+    const double shares[] = {0.75, 0.5, 0.5, 1.0};
+    for (size_t i = 0; i < std::size(shares); ++i) {
+        const double share = shares[i];
+        uint64_t m0 = 0, c0 = 0, m1 = 0, c1 = 0;
+        mv::live_eye_counts(m0, c0);
+        const Shot sh = run(share);
+        mv::live_eye_counts(m1, c1);
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
+        const UINT w = le.on() ? le.w : kEye, h = le.on() ? le.h : kEye;
+        int inWrong = 0, roomWrong = 0;
+        wrong_of(sh, w, h, inWrong, roomWrong);
+        const bool changed = i == 0 || shares[i] != shares[i - 1];
+        bool toldOk = true;
+        for (const Told& t : sh.told) {
+            const float fx = static_cast<float>(t.region.fx()), fy = static_cast<float>(t.region.fy());
+            toldOk = toldOk && t.region.launchW == kEye && (le.on() ? t.region.w == w : !t.region.on()) &&
+                     t.jitter[0] == static_cast<float>(game.jitter[0] * static_cast<double>(fx)) &&
+                     t.jitter[1] == static_cast<float>(game.jitter[1] * static_cast<double>(fy)) &&
+                     t.reset == (changed ? 1 : 0) && t.restored;
+        }
+        const bool focusSame = sh.focus == launch.focus;
+        const bool counts = le.on() ? m1 - m0 == 4 && (changed ? c1 - c0 == 2 : c1 == c0) : m1 == m0 && c1 == c0;
+        const int errs = errors("live dlaa");
+        const bool ok = inWrong == 0 && roomWrong == 0 && toldOk && focusSame && counts && errs == 0;
+        allOk = allOk && ok;
+        std::printf(
+            "d3d12 multiview gate live-dlaa %.0f%%: region %ux%u, inputs wrong=%d (corner a render at that size, "
+            "outside 0), room wrong=%d (output only in the region), told jitter %.4f,%.4f reset %d,%d restored %d,%d, "
+            "focus byte-identical=%d, eye copies moved %llu, eye textures cleared %llu, debug errors=%d -> %s\n",
+            share * 100, w, h, inWrong, roomWrong, sh.told[0].jitter[0], sh.told[0].jitter[1], sh.told[0].reset,
+            sh.told[1].reset, sh.told[0].restored ? 1 : 0, sh.told[1].restored ? 1 : 0, focusSame ? 1 : 0,
+            static_cast<unsigned long long>(m1 - m0), static_cast<unsigned long long>(c1 - c0), errs,
+            ok ? "PASS" : "CHECK");
+        check(ok,
+              "live dlaa: the inputs' corner a render at the region's size, outside 0, the jitter and reset told, "
+              "the game's values back, the output only in the region, the focus unchanged");
+    }
+    // 100% against the key off: every byte the same (the eye textures, the room, the focus).
+    const Shot on100 = run(1.0);
+    mv::live_eyes_for_tests(false);
+    const Shot off100 = run(1.0);
+    mv::live_eyes_for_tests(true);
+    const bool same = on100.in[0] == off100.in[0] && on100.in[1] == off100.in[1] && on100.out[0] == off100.out[0] &&
+                      on100.out[1] == off100.out[1] && on100.room == off100.room && on100.focus == off100.focus;
+    std::printf("d3d12 multiview gate live-dlaa 100%% against the key off: byte-identical=%d -> %s\n", same ? 1 : 0,
+                same ? "PASS" : "CHECK");
+    check(same, "live dlaa: at the launch size the frame is the key off's, byte for byte");
+    // Controls, each at 50% after a 100% frame (a change): one part left out each time.
+    auto control = [&](const char* name, auto&& setup, auto&& undo, auto&& failed) {
+        run(1.0);
+        setup();
+        const Shot sh = run(0.5);
+        undo();
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, 0.5, 0.5);
+        int inWrong = 0, roomWrong = 0;
+        wrong_of(sh, le.w, le.h, inWrong, roomWrong);
+        const bool fails = failed(sh, inWrong, roomWrong);
+        std::printf(
+            "d3d12 multiview gate live-dlaa control %s: inputs wrong=%d room wrong=%d jitter %.4f reset %d "
+            "restored %d -> %s\n",
+            name, inWrong, roomWrong, sh.told[1].jitter[0], sh.told[1].reset, sh.told[1].restored ? 1 : 0,
+            fails ? "FAIL as it must" : "CHECK (the control didn't fail)");
+        check(fails, (std::string("live dlaa: the control fails: ") + name).c_str());
+    };
+    control(
+        "copies not moved", [] { mv::live_eye_copy_old_for_tests(true); },
+        [] { mv::live_eye_copy_old_for_tests(false); },
+        [](const Shot&, int inWrong, int roomWrong) { return inWrong > 0 && roomWrong > 0; });
+    control(
+        "jitter not scaled", [&] { controls.jitter = false; }, [&] { controls.jitter = true; },
+        [&](const Shot& sh, int, int) { return sh.told[1].jitter[0] == game.jitter[0]; });
+    control(
+        "reset not told", [&] { controls.reset = false; }, [&] { controls.reset = true; },
+        [&](const Shot& sh, int, int) { return sh.told[1].reset == 0; });
+    control(
+        "parameters not restored", [&] { controls.restore = false; }, [&] { controls.restore = true; },
+        [&](const Shot& sh, int, int) { return !sh.told[1].restored; });
+    std::printf("d3d12 multiview gate live-dlaa: all shares -> %s\n", allOk ? "PASS" : "CHECK (see the lines above)");
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 1.0, 0);
+    stereoPass();
+    ID3D12Resource* img = nullptr;
+    D3D12_RESOURCE_STATES ist{};
+    mv::debug_image(img, ist);  // (no pending image for the gates after this)
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    log_print("d3d12 multiview: live eyes: eye texture");
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
 // Live eyes with focus quality (both on at once): a render share below 1 or a live share below 1 makes the focus
 // textures; the focus views' sizes and pixels come from the launch eye, the same at every live share; the core's focus
 // jitter and the texture detail rows don't move with the region; a change of both settles with one set made, and the
@@ -10551,6 +10805,7 @@ RWTexture2D<float4> dst : register(u0);
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         focus_textures_gates();
         live_eyes_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
+        live_dlaa_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
         live_quality_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
         {  // (its pipeline's twin and queue counts, as the focus group gates' twins: the absolute checks later are without)
             const uint64_t made0 = mv::count(mv::kTwinsMade);
