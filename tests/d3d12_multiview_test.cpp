@@ -14049,6 +14049,323 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                           "size), its jitter the told one, its exposure the game's, both eyes every frame, 0 debug "
                           "errors");
                 }
+                // ---- Focus textures: the final pass as ACE's tonemap (a full-screen triangle, TEXCOORD0 0..1 over the
+                // viewport; the scene colour at TEXCOORD0, a non-colour room at TEXCOORD0, the veil at TEXCOORD0 and
+                // a 1x1 exposure by Load) drawn over the whole focus texture at 1.5x and 2x the eye. Its focus image
+                // compared with the pass computed at that size from the focus textures. Control: the atlas's viewport
+                // over the focus texture. Then a pixel shader reading SV_Position: refused, slice 1 capped, one line.
+                // Then live size changes across the "fits" boundary: no frame black, of a stale size or unprocessed.
+                {
+                    constexpr char kAceVs[] = R"(
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.p = float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.uv = p;
+    return o;
+})";
+                    constexpr char kAcePs[] = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> V : register(t1);
+Texture2D<float4> M : register(t2);
+Texture2D<float4> E : register(t3);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = A.SampleLevel(lin, uv, 0);
+    float4 v = V.SampleLevel(lin, uv, 0);
+    float m = M.SampleLevel(lin, uv, 0).x;
+    return float4(a.x, m, v.x, E.Load(int3(0, 0, 0)).x);
+})";
+                    mv::set_focus_textures(true);  // (before the pipelines: their pixel shaders kept for the guard)
+                    mv::focus_textures_settle_ms(0);
+                    mv::set_stages(mv::kStagePost, false);
+                    mv::set_post_chain(false);
+                    const auto avs = dxil::compile_hlsl(kAceVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &err);
+                    const auto aps = dxil::compile_hlsl(kAcePs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                    D3D12_DESCRIPTOR_RANGE ar{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
+                    D3D12_ROOT_PARAMETER ap{};
+                    ap.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                    ap.DescriptorTable = {1, &ar};
+                    D3D12_STATIC_SAMPLER_DESC asmp{};
+                    asmp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                    asmp.AddressU = asmp.AddressV = asmp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    asmp.MaxLOD = D3D12_FLOAT32_MAX;
+                    asmp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                    const auto aBlob = serialize({1, &ap, 1, &asmp, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                    ComPtr<ID3D12RootSignature> aRoot;
+                    r.device->CreateRootSignature(0, aBlob.data(), aBlob.size(), IID_PPV_ARGS(&aRoot));
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC apd = tp;
+                    apd.pRootSignature = aRoot.Get();
+                    apd.VS = {avs.data(), avs.size()};
+                    apd.PS = {aps.data(), aps.size()};
+                    ComPtr<ID3D12PipelineState> acePso, posPso;
+                    r.device->CreateGraphicsPipelineState(&apd, IID_PPV_ARGS(&acePso));
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC ppd = tp;  // (kPostPs: reads A at SV_Position)
+                    r.device->CreateGraphicsPipelineState(&ppd, IID_PPV_ARGS(&posPso));
+                    // The non-colour room M (R16G16_FLOAT, the atlas's size: a flags room), cleared before each pass.
+                    D3D12_RESOURCE_DESC md = colour->GetDesc();
+                    md.DepthOrArraySize = 1;
+                    md.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    md.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                    ComPtr<ID3D12Resource> mTex;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&mTex));
+                    ComPtr<ID3D12DescriptorHeap> mRtvHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC mhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                    r.device->CreateDescriptorHeap(&mhd, IID_PPV_ARGS(&mRtvHeap));
+                    const D3D12_CPU_DESCRIPTOR_HANDLE mRtv = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                    D3D12_RENDER_TARGET_VIEW_DESC mrv{};
+                    mrv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    mrv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                    r.device->CreateRenderTargetView(mTex.Get(), &mrv, mRtv);
+                    // Its table: t0 the scene colour (copied from the CPU heap), t1 the veil, t2 M, t3 the exposure.
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 700), cpuAt(stage.Get(), 0),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    r.device->CreateShaderResourceView(veilTex.Get(), &sv2, cpuAt(big.Get(), 701));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC msv = sv2;
+                    msv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                    r.device->CreateShaderResourceView(mTex.Get(), &msv, cpuAt(big.Get(), 702));
+                    r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 703), cpuAt(stage.Get(), 2),
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    constexpr float kMask = 0.375f;
+                    auto aceFinal = [&](ID3D12PipelineState* pso, bool table4) {  // (the scene drawn first: record)
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), pso);
+                        ID3D12DescriptorHeap* hs[] = {big.Get()};
+                        r.list->SetDescriptorHeaps(1, hs);
+                        const float mc[4] = {kMask, 0, 0, 0};
+                        r.list->ClearRenderTargetView(mRtv, mc, 0, nullptr);
+                        D3D12_RESOURCE_BARRIER b4[4] = {};
+                        b4[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[1].Transition = {veilTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[2].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        b4[3].Transition = {mTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(4, b4);
+                        const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+                        r.list->ClearRenderTargetView(swRtv, grey, 0, nullptr);
+                        r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                        r.list->RSSetViewports(1, &whole);
+                        r.list->RSSetScissorRects(1, &sc);
+                        r.list->SetGraphicsRootSignature(table4 ? aRoot.Get() : gRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, gpuAt(table4 ? 700 : 100));
+                        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        r.list->DrawInstanced(3, 1, 0, 0);
+                        for (auto& x : b4) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                        r.list->ResourceBarrier(4, b4);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                    };
+                    // An 8-bit image's bytes at a 256-aligned pitch.
+                    auto bytesP = [&](ID3D12Resource* t, D3D12_RESOURCE_STATES state, UINT w, UINT h, UINT& pitch) {
+                        pitch = (w * 4 + 255) & ~255u;
+                        const D3D12_HEAP_PROPERTIES rbh{D3D12_HEAP_TYPE_READBACK};
+                        D3D12_RESOURCE_DESC rbd = bd;
+                        rbd.Width = uint64_t(pitch) * h;
+                        ComPtr<ID3D12Resource> back;
+                        r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &rbd,
+                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back));
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {t, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        r.list->ResourceBarrier(1, &b);
+                        D3D12_TEXTURE_COPY_LOCATION dst{back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                        dst.PlacedFootprint.Footprint = {t->GetDesc().Format, w, h, 1, pitch};
+                        D3D12_TEXTURE_COPY_LOCATION src{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                        const D3D12_BOX box{0, 0, 0, w, h, 1};
+                        r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &b);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                        std::vector<uint8_t> out(size_t(pitch) * h);
+                        uint8_t* q = nullptr;
+                        back->Map(0, nullptr, reinterpret_cast<void**>(&q));
+                        std::memcpy(out.data(), q, out.size());
+                        back->Unmap(0, nullptr);
+                        return out;
+                    };
+                    // The pass computed at the focus texture's size: the scene colour's focus texture at the same
+                    // pixel, M's clear value, the veil as our resample leaves it (each texel the veil at the eye UV its
+                    // place in the focus texture shows) sampled bilinearly at the pixel's UV over the focus texture.
+                    struct Want {
+                        UINT w = 0, h = 0;
+                        std::vector<float> rgb;
+                    };
+                    auto want_now = [&]() {
+                        Want out;
+                        mv::Geometry geo{};
+                        mv::geometry_latest(geo);
+                        ID3D12Resource* ct = mv::focus_texture_of(colour.Get());
+                        out.w = 2 * geo.focusW, out.h = geo.focusH;  // (slice 1: its size only, no pixels)
+                        if (!ct || !geo.companion) return out;
+                        UINT cw = 0, ch = 0;
+                        const std::vector<uint8_t> cb = read_sub0(r, ct, D3D12_RESOURCE_STATE_COMMON, 16, cw, ch);
+                        if (cw != 2 * geo.focusW || ch != geo.focusH) return Want{};
+                        auto oursAt = [&](int i, int j, int c) {
+                            i = std::clamp(i, 0, int(vw) - 1);
+                            j = std::clamp(j, 0, int(vh) - 1);
+                            const double u = (i + 0.5) / vw * geo.focusW / geo.eyeW,
+                                         v = (j + 0.5) / vh * geo.focusH / geo.eyeH;
+                            double eu = 0, ev = 0;
+                            mv::veil_eye_uv(geo, u, v, eu, ev);
+                            return c == 0 ? ramp(eu * vw - 0.5, vw) : ramp(ev * vh - 0.5, vh);
+                        };
+                        out.w = cw, out.h = ch;
+                        out.rgb.resize(size_t(cw) * ch * 3);
+                        for (UINT y = 0; y < ch; ++y)
+                            for (UINT x = 0; x < cw; ++x) {
+                                float a;
+                                std::memcpy(&a, &cb[(size_t(y) * cw + x) * 16], 4);
+                                const double tx = (x + 0.5) / cw * vw - 0.5, ty = (y + 0.5) / ch * vh - 0.5;
+                                const int i0 = int(std::floor(tx)), j0 = int(std::floor(ty));
+                                const double fx = tx - i0, fy = ty - j0;
+                                const double vx =
+                                    (oursAt(i0, j0, 0) * (1 - fx) + oursAt(i0 + 1, j0, 0) * fx) * (1 - fy) +
+                                    (oursAt(i0, j0 + 1, 0) * (1 - fx) + oursAt(i0 + 1, j0 + 1, 0) * fx) * fy;
+                                float* o = &out.rgb[(size_t(y) * cw + x) * 3];
+                                o[0] = a, o[1] = kMask, o[2] = float(vx);
+                            }
+                        return out;
+                    };
+                    // The focus image shown now against `w`: -1 none shown, -2 another size, else the wrong channels;
+                    // `black`: every pixel 0.
+                    auto image_wrong = [&](const Want& w, bool& black) {
+                        black = false;
+                        ID3D12Resource* img = nullptr;
+                        D3D12_RESOURCE_STATES st{};
+                        if (!mv::debug_image(img, st) || !img) return -1;
+                        const UINT iw = UINT(img->GetDesc().Width), ih = img->GetDesc().Height;
+                        UINT pitch = 0;
+                        const std::vector<uint8_t> q = bytesP(img, st, iw, ih, pitch);
+                        black = std::all_of(q.begin(), q.end(), [](uint8_t b) { return b == 0; });
+                        if (iw != w.w || ih != w.h) return -2;
+                        if (w.rgb.empty()) return 0;
+                        int wrong = 0;
+                        for (UINT y = 0; y < ih; ++y)
+                            for (UINT x = 0; x < iw; ++x)
+                                for (int c = 0; c < 3; ++c)
+                                    wrong += close_to(q[y * pitch + x * 4 + c] / 255.0,
+                                                      srgb(w.rgb[(size_t(y) * iw + x) * 3 + c]), 2.5 / 255)
+                                                 ? 0
+                                                 : 1;
+                        return wrong;
+                    };
+                    auto frame = [&](double density, ID3D12PipelineState* pso, bool table4) {
+                        record(true);
+                        aceFinal(pso, table4);
+                        const Want w = want_now();
+                        mv::frame_from(g, density, 0);
+                        return w;
+                    };
+                    const uint64_t acePasses0 = mv::final_passes();
+                    const int finalLines0 = log_count("focus textures: the final pass's pipeline");
+                    int wrongAt[2] = {-9, -9}, ctlWrong = -9;
+                    UINT sizeAt[2] = {};
+                    const double densities[2] = {3.0, 4.0};  // (96 and 128 a view: 1.5x and 2x the eye's 64)
+                    for (int k = 0; k < 2; ++k) {
+                        Want w;
+                        for (int i = 0; i < 5; ++i) w = frame(densities[k], acePso.Get(), true);
+                        bool black = false;
+                        wrongAt[k] = !w.rgb.empty() ? image_wrong(w, black) : -3;
+                        sizeAt[k] = w.w;
+                        if (k == 0) {  // (control: the atlas's viewport over the focus texture)
+                            mv::focus_textures_final_atlas_vp(true);
+                            Want c;
+                            for (int i = 0; i < 2; ++i) c = frame(densities[k], acePso.Get(), true);
+                            ctlWrong = !c.rgb.empty() ? image_wrong(c, black) : -3;
+                            mv::focus_textures_final_atlas_vp(false);
+                        }
+                    }
+                    const int finalLines = log_count("focus textures: the final pass's pipeline") - finalLines0;
+                    const int ftErr = errors("focus textures: the final pass");
+                    const bool ftOk = wrongAt[0] == 0 && wrongAt[1] == 0 && sizeAt[0] == 192 && sizeAt[1] == 256 &&
+                                      mv::final_passes() > acePasses0 && finalLines >= 1 && ftErr == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus-textures final pass: 1.5x %u wide wrong=%d, 2x %u wide wrong=%d, "
+                        "drawn again=%llu, its line=%d, errors=%d -> %s\n",
+                        sizeAt[0], wrongAt[0], sizeAt[1], wrongAt[1],
+                        static_cast<unsigned long long>(mv::final_passes() - acePasses0), finalLines, ftErr,
+                        ftOk ? "PASS" : "CHECK (see the numbers)");
+                    std::printf("     log: %s\n", log_last("focus textures: the final pass's pipeline").c_str());
+                    std::printf("     log: %s\n", log_last("focus textures: guard read pipeline").c_str());
+                    std::printf(
+                        "d3d12 multiview gate focus-textures final pass control: the atlas's viewport, wrong=%d -> "
+                        "%s\n",
+                        ctlWrong, ctlWrong > 0 ? "FAIL as it must" : "CHECK (it matched)");
+                    check(ftOk && ctlWrong > 0,
+                          "focus textures: the final pass drawn over the whole focus texture at 1.5x and 2x matches "
+                          "the pass computed at that size (scene copy, a room's focus texture, the veil resampled)");
+                    // A pixel shader reading SV_Position: refused, every focus view in slice 1 capped, one line.
+                    const int refusedLines0 = log_count("focus textures: refused by pipeline"),
+                              offLines0 = log_count("focus textures: off: a reader can't take them");
+                    for (int i = 0; i < 3; ++i) frame(3.0, posPso.Get(), false);
+                    uint32_t pw = 0, ph = 0;
+                    mv::focus_textures_size(pw, ph);
+                    mv::Geometry pg{};
+                    mv::geometry_latest(pg);
+                    const int refusedLines = log_count("focus textures: refused by pipeline") - refusedLines0,
+                              offLines = log_count("focus textures: off: a reader can't take them") - offLines0;
+                    const std::string refusedLast = log_last("focus textures: refused by pipeline");
+                    const bool posOk = pw == 0 && pg.capped && !pg.companion && refusedLines == 1 && offLines == 1 &&
+                                       refusedLast.find("SV_Position") != std::string::npos &&
+                                       errors("focus textures: SV_Position refused") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus-textures SV_Position: set=%ux%u capped whole=%d (%ux%u) refusal "
+                        "lines=%d off lines=%d -> %s\n",
+                        pw, ph, pg.capped && !pg.companion, pg.focusW, pg.focusH, refusedLines, offLines,
+                        posOk ? "PASS" : "CHECK (see the numbers)");
+                    std::printf("     log: %s\n", refusedLast.c_str());
+                    check(posOk,
+                          "focus textures: a final pass reading SV_Position refuses them: slice 1 capped, one "
+                          "line");
+                    // Live size changes both ways across "fits" (density 1: 32 a view), every frame checked: a focus
+                    // image shown is never black, never of another size than the pass it shows, never unprocessed.
+                    const double sweep[] = {1.0, 3.0, 3.0, 1.0, 1.0, 4.0, 4.0, 3.5, 3.5, 1.0, 4.0, 4.0, 4.0};
+                    int shown = 0, blackN = 0, staleN = 0, wrongN = 0, compShown = 0, heldN = 0;
+                    Want prev;
+                    for (const double d : sweep) {
+                        const Want w = frame(d, acePso.Get(), true);
+                        bool black = false;
+                        int res = image_wrong(w, black);
+                        if (res != -1) {
+                            ++shown;
+                            blackN += black ? 1 : 0;
+                            compShown += w.rgb.empty() ? 0 : 1;
+                            if (res != 0 && prev.w) {  // (the last good image held: the one before, as it was)
+                                bool b2 = false;
+                                if (image_wrong(prev, b2) == 0) res = 0, ++heldN;
+                            }
+                            staleN += res == -2 ? 1 : 0;
+                            wrongN += res > 0 ? 1 : 0;
+                        }
+                        prev = w;
+                    }
+                    const bool sweepOk = blackN == 0 && staleN == 0 && wrongN == 0 && compShown >= 3 &&
+                                         errors("focus textures: live sizes") == 0;
+                    std::printf(
+                        "d3d12 multiview gate focus-textures live sizes: %zu frames, shown=%d (focus textures %d, "
+                        "the last good one held %d), black=%d stale size=%d wrong=%d -> %s\n",
+                        sizeof(sweep) / sizeof(sweep[0]), shown, compShown, heldN, blackN, staleN, wrongN,
+                        sweepOk ? "PASS" : "CHECK (see the numbers)");
+                    check(sweepOk, "focus textures: live size changes both ways: no frame black, stale or unprocessed");
+                    mv::set_focus_textures(false);
+                    mv::focus_textures_settle_ms(500);
+                    mv::frame_from(g, 1.0, 0);
+                    mv::frame_from(g, 1.0, 0);
+                }
                 mv::set_post_chain(true);
                 tonemap();
                 mv::frame_from(g, 1.0, 0);

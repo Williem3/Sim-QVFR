@@ -35,6 +35,7 @@
 // that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -278,6 +279,23 @@ struct MsaaResolveShape {
 };
 // mip0Only (always, but for the tests' control): its depth and history read at mip 0 only, as our one-mip copies are.
 MsaaResolveShape msaa_resolve_shape(const std::string& csIr, bool mip0Only = true);
+
+// A full-screen pass's pixel shader read for a focus texture of another size than the atlas (ACE's tonemap): whether it
+// reads SV_Position, and per fixed SRV binding whether every read of it is a sample at a TEXCOORD's x and y exactly as
+// interpolated (no arithmetic, no texel offset: a UV over the viewport whatever the target's size) or anything else (a
+// Load, a gather, another coordinate). `unknown`: texture reads whose binding can't be named (bindless, SM 6.6 handles).
+struct FinalPassReads {
+    std::string why;  // empty: read
+    bool readsPosition = false;
+    std::vector<uint32_t> direct, other;  // space << 16 | register
+    int unknown = 0;
+    // Whether binding `b` is read at TEXCOORD only (direct, never otherwise): drawn at any size it reads the same UV.
+    bool at_uv_only(uint32_t b) const {
+        return std::find(direct.begin(), direct.end(), b) != direct.end() &&
+               std::find(other.begin(), other.end(), b) == other.end();
+    }
+};
+FinalPassReads final_pass_reads(const std::string& psIr);
 
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).

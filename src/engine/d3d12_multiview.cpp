@@ -374,6 +374,7 @@ enum Said {
     kSayFocusHome,       // (where the focus views would live beyond slice 1: report only)
     kSayFocusHomeWatch,  // (... reported again as the memory moved or settled: its own cap)
     kSayCompRefuse,      // (focus textures: a refusal by a list of a set no longer in use, ignored)
+    kSayCompFinal,       // (focus textures: the final pass or the composite drawn over the list's set)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -512,6 +513,14 @@ enum PipeKind : uint8_t {
 };
 SRWLOCK vsHashLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, std::pair<uint64_t, uint64_t>> vsHashes;  // census: VS / PS containers' hashes
+std::pair<uint64_t, uint64_t> pso_hashes(const void* pso) {
+    std::pair<uint64_t, uint64_t> h{};
+    AcquireSRWLockShared(&vsHashLock);
+    const auto it = vsHashes.find(static_cast<ID3D12PipelineState*>(const_cast<void*>(pso)));
+    if (it != vsHashes.end()) h = it->second;
+    ReleaseSRWLockShared(&vsHashLock);
+    return h;
+}
 SRWLOCK pipeLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12PipelineState*, PipeKind> pipeKinds;
 void set_kind(ID3D12PipelineState* p, PipeKind k) {
@@ -2959,11 +2968,14 @@ void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what) {
 
 // A pipeline the game made or loaded: what its address held goes; if its vertex shader is a stereo one, a twin job (the
 // stream copied now: the game's desc is only valid during its call) and a sentinel that drops the twin with it.
+void comp_ps_forget(const void* pso);
+void comp_ps_keep(const void* pso, const StreamCopy& stream);
 void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_t size) {
     if (!object || ownCalls) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     erase_twin(pso, 0);
     erase_per_eye(pso, 0);
+    if (opts.focusTextures) comp_ps_forget(pso);  // (a pipeline made again at this address: its guard read again)
     Job job;
     // ([experiment] shader_dump: the game's shaders as this path sees them, every pipeline whatever becomes of it)
     const bool dump = shader_dump_on();
@@ -2999,6 +3011,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     }
     if (!is_stereo_vs(vs)) {
         set_kind(pso, kPipeNotStereo);
+        if (opts.focusTextures) comp_ps_keep(pso, job.stream);  // (a full-screen pass's: read if a set makes it again)
         if (opts.stages & kStagePerEye) keep_per_eye(device, pso, std::move(job));
         return;
     }
@@ -3193,6 +3206,70 @@ void mask_compute_check(const void* pso, uint64_t hash, const std::vector<uint8_
         "the eye's",
         pso, static_cast<unsigned long long>(hash), threads ? n[0] : 0, threads ? n[1] : 0, threads ? n[2] : 0,
         c.cbSpace, c.cbReg, rows.c_str(), c.block, c.uavReg, c.uavSpace);
+}
+// Focus textures' guard: a full-screen pipeline's pixel shader (no input layout, not stereo: a post or final pass) kept
+// with the key on, read once when a set would make its pass again (final_pass_reads), cached per pipeline.
+struct CompGuard {
+    std::pair<uint64_t, uint64_t> hash{};  // vs, ps
+    dxil::FinalPassReads reads;
+};
+SRWLOCK compPsLock = SRWLOCK_INIT;
+std::unordered_map<const void*, std::shared_ptr<const std::vector<uint8_t>>> compPs;  // under compPsLock
+std::unordered_map<const void*, std::shared_ptr<const CompGuard>> compGuards;         // under compPsLock
+void comp_ps_forget(const void* pso) {
+    AcquireSRWLockExclusive(&compPsLock);
+    compPs.erase(pso);
+    compGuards.erase(pso);
+    ReleaseSRWLockExclusive(&compPsLock);
+}
+void comp_ps_keep(const void* pso, const StreamCopy& stream) {
+    if (stream.psAt == SIZE_MAX) return;
+    if (stream.layoutAt != SIZE_MAX) {
+        D3D12_INPUT_LAYOUT_DESC il{};
+        std::memcpy(&il, stream.bytes.data() + stream.layoutAt, sizeof(il));
+        if (il.NumElements) return;  // (vertex input: not a full-screen pass)
+    }
+    const D3D12_SHADER_BYTECODE ps = stream_shader(stream, stream.psAt);
+    if (!ps.pShaderBytecode || !ps.BytecodeLength) return;
+    const auto* p = static_cast<const uint8_t*>(ps.pShaderBytecode);
+    auto bytes = std::make_shared<const std::vector<uint8_t>>(p, p + ps.BytecodeLength);
+    AcquireSRWLockExclusive(&compPsLock);
+    compPs[pso] = std::move(bytes);
+    ReleaseSRWLockExclusive(&compPsLock);
+}
+// The guard's reading of a pipeline: null when its pixel shader wasn't kept (made before the key, or not full-screen).
+std::shared_ptr<const CompGuard> comp_guard(const void* pso) {
+    std::shared_ptr<const std::vector<uint8_t>> code;
+    AcquireSRWLockShared(&compPsLock);
+    if (const auto it = compGuards.find(pso); it != compGuards.end()) {
+        auto g = it->second;
+        ReleaseSRWLockShared(&compPsLock);
+        return g;
+    }
+    if (const auto it = compPs.find(pso); it != compPs.end()) code = it->second;
+    ReleaseSRWLockShared(&compPsLock);
+    if (!code) return nullptr;
+    auto g = std::make_shared<CompGuard>();
+    g->hash = pso_hashes(pso);
+    std::string error;
+    const std::string ir = dxil::disassemble(code->data(), code->size(), &error);
+    if (ir.empty())
+        g->reads.why =
+            "its pixel shader not disassembled (" + (error.empty() ? std::string("no dxcompiler") : error) + ")";
+    else
+        g->reads = dxil::final_pass_reads(ir);
+    const auto& r = g->reads;
+    logf(
+        "d3d12 multiview: focus textures: guard read pipeline %p (vs %016llx ps %016llx): %s; SV_Position %s, %zu "
+        "binding(s) sampled at TEXCOORD only, %zu read otherwise, %d read through an unknown binding",
+        pso, static_cast<unsigned long long>(g->hash.first), static_cast<unsigned long long>(g->hash.second),
+        r.why.empty() ? "read" : r.why.c_str(), r.readsPosition ? "READ" : "not read", r.direct.size(), r.other.size(),
+        r.unknown);
+    std::shared_ptr<const CompGuard> done = g;
+    AcquireSRWLockExclusive(&compPsLock);
+    compGuards[pso] = done;
+    ReleaseSRWLockExclusive(&compPsLock);
+    return done;
 }
 // MSAA (b): a compute pipeline whose shader reads a multisampled texture, read on the worker: the game's own MSAA
 // resolve with history by structure (dxil::msaa_resolve_shape: made again for the focus views), or why not (one line
@@ -3666,6 +3743,8 @@ struct CompRefusal {
 std::mutex compRefuseLock;
 CompRefusal compRefusal;                      // under compRefuseLock: the pending refusal, taken by comp_frame
 std::atomic<bool> compRefuseAnyEpoch{false};  // (the tests' control: a refusal applied whatever its set)
+// (the tests' control: the final pass over a focus texture at the atlas's viewport)
+std::atomic<bool> compAtlasVp{false};
 void comp_refuse(const char* why, const CompSet* set) {
     if (!set) return;
     std::lock_guard<std::mutex> lock(compRefuseLock);
@@ -3675,6 +3754,7 @@ void comp_refuse(const char* why, const CompSet* set) {
 // comp_frame's watch: the upscaler's focus inputs taken from focus textures, and hand-backs put into them, since the
 // last frame.
 std::atomic<bool> compSourced{false}, compHanded{false};
+std::atomic<uint32_t> compNoHandNow{0};  // (comp_frame's count, read by the final pass: its focus image held while > 0)
 void comp_skip(uint8_t why) {
     if (why >= kCompSkips) why = kCompSkipNoTexture;
     compSkips[why].fetch_add(1, std::memory_order_relaxed);
@@ -4546,6 +4626,11 @@ struct PostPlan {
     ID3D12Resource* tailOurs = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE tailOursRtv{};
     bool tailOursUav = false;
+    // Focus textures: the final pass drawn over the list's set's size; the focus textures its remade tables read (each
+    // moved to a shader-read state before the draw: final_begin, the deferred redraw).
+    bool comp = false;
+    Companion* compReads[8] = {};
+    uint32_t nCompReads = 0;
 };
 // What became of a draw or dispatch at stage 1.
 enum class PostOutcome {
@@ -7363,8 +7448,10 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     // list of a set without one for this room, or a slot made for focus textures read from slice 1: nothing copied.
     ListState& ls = state_of(l);
     Companion* comp = sub < 0 ? comp_of(ls, target) : nullptr;
-    if ((ls.comp && sub < 0 && !comp) || (g.companion && !comp)) return comp_skip(kCompSkipNoTexture);
-    const uint32_t rawW = comp ? comp->w : 2 * g.eyeW, rawH = comp ? comp->h : g.eyeH;
+    // (sub >= 0: a texture of ours as given, e.g. the final pass's, of the focus textures' size with a set)
+    if ((ls.comp && sub < 0 && !comp) || (g.companion && !comp && sub < 0)) return comp_skip(kCompSkipNoTexture);
+    const bool compSize = comp || (g.companion && sub >= 0);
+    const uint32_t rawW = compSize ? 2 * g.focusW : 2 * g.eyeW, rawH = compSize ? g.focusH : g.eyeH;
     ComPtr<ID3D12Resource> raw;
     {
         std::lock_guard<std::mutex> lock(debug.rawLock);
@@ -9374,9 +9461,10 @@ struct PostHand {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
 };
 // Why a pass that would be doubled was kept single this frame for a passing reason (the focus image is held then).
-enum Transient { kTrRing, kTrVeilState, kTrThreads, kTrVeilMade, kTrHand, kTransients };
-constexpr const char* kTransientNames[kTransients] = {"heap tail full", "veil state unknown", "numthreads unknown",
-                                                      "veil texture refused", "hand-back texture refused"};
+enum Transient { kTrRing, kTrVeilState, kTrThreads, kTrVeilMade, kTrHand, kTrComp, kTransients };
+constexpr const char* kTransientNames[kTransients] = {
+    "heap tail full",       "veil state unknown",        "numthreads unknown",
+    "veil texture refused", "hand-back texture refused", "focus textures not ready for the final pass"};
 // The slice probe's kit (one probe in flight at a time; its buffers kept while the size is the same).
 struct ProbeKit {
     ComPtr<ID3D12Resource> before, after, slice1, result, readback, zero;
@@ -10299,7 +10387,9 @@ SamplerState lin : register(s0);
 cbuffer C : register(b0) { float4 atlas; float4 e0; float4 e1; float4 inv; float4 size; };
 [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
     if (p.x >= (uint)size.x || p.y >= (uint)size.y) return;
-    float2 u = (p + 0.5) / size.xy, uv = u, a = u * atlas.xy;
+    // (size.zw: the area a target UV spans when not the atlas: a focus texture, the focus views over all of it)
+    float2 t = size.z > 0 ? size.zw : atlas.xy;
+    float2 u = (p + 0.5) / size.xy, uv = u, a = u * t;
     if (a.y < atlas.w && a.x < 2 * atlas.z) {  // a focus view: the eye's pixel it shows (remap_rows' pixel map)
         bool r = a.x >= atlas.z;
         float4 e = r ? e1 : e0;
@@ -13160,8 +13250,8 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
                              e1[5],
                              static_cast<float>(w),
                              static_cast<float>(h),
-                             0,
-                             0};
+                             s.comp ? static_cast<float>(2 * g.focusW) : 0.0f,  // (focus textures: the area
+                             s.comp ? static_cast<float>(g.focusH) : 0.0f};     // a target UV spans)
         computeTableOriginal(l, 0, {gpu0 + static_cast<UINT64>(2 * i) * heap->step});
         computeConstsOriginal(l, 1, 20, c, 0);
         dispatchOriginal(l, (w + 7) / 8, (h + 7) / 8, 1);
@@ -16937,6 +17027,41 @@ void composite_not_said(const ListState& s, const char* why, const PassTally& t,
         others.empty() ? "" : ")", static_cast<unsigned long long>(vramRefused.load()));
 }
 
+// Focus textures: the set refused for the pass the list is at (`why`: static text): every focus view in slice 1 at its
+// capped size from the next frame, this frame's focus image held. Its pipeline's hashes said once per pipeline.
+void comp_refuse_pass(const ListState& s, const char* why) {
+    comp_refuse(why, s.comp.get());
+    post.transient[kTrComp].fetch_add(1, std::memory_order_relaxed);
+    static std::mutex refusedSaidLock;
+    static SeenOnce<const void*, 64> refusedSaid;
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> lock(refusedSaidLock);
+        first = refusedSaid.first(s.gamePso);
+    }
+    if (!first) return;
+    const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
+    logf("d3d12 multiview: focus textures: refused by pipeline %p (vs %016llx ps %016llx), set %llu: %s",
+         static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(h.first),
+         static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(s.compEpoch), why);
+}
+// The guard: a pass made again over a focus texture only if its pixel shader doesn't read SV_Position and every binding
+// whose view we replace (a room's focus texture, the scene copy) is sampled at TEXCOORD as interpolated. Null: proven;
+// else why not (static text).
+const char* comp_guard_why(const ListState& s, const std::vector<uint32_t>& replaced) {
+    const std::shared_ptr<const CompGuard> guard = comp_guard(s.gamePso);
+    if (!guard) return "the guard: its pixel shader wasn't kept (made before the key, or it has vertex input)";
+    const dxil::FinalPassReads& r = guard->reads;
+    if (!r.why.empty()) return "the guard: its pixel shader couldn't be read";
+    if (r.readsPosition) return "the guard: its pixel shader reads SV_Position";
+    if (r.unknown) return "the guard: its pixel shader reads a texture whose binding can't be named";
+    for (const uint32_t b : replaced)
+        if (!r.at_uv_only(b))
+            return "the guard: a binding we replace is read other than at TEXCOORD as interpolated (arithmetic, an "
+                   "offset, a Load, its size)";
+    return nullptr;
+}
+
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
@@ -16957,7 +17082,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     ID3D12Resource* tailUav = nullptr;  // (a dispatch's UAV write of a display tail texture outside the room)
     bool tailRoomUav = false;           // (... of a display tail room)
     Geometry g;
-    if (!geometry_now(g)) return false;
+    if (!list_geometry(s, g)) return false;  // (focus textures: the size the list's focus views are drawn at)
     ID3D12RootSignature* root = dispatch ? s.computeRoot : s.gfxRoot;
     const std::shared_ptr<const RootShape> shape = root ? shape_of(root) : nullptr;
     const UINT step = viewStep.load(std::memory_order_relaxed);
@@ -17183,16 +17308,18 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     const PostVerdict verdict = post_verdict(t, dispatch);
     const char* why = verdict == PostVerdict::kDouble ? nullptr : post_verdict_name(verdict);
     plan.perEyeMay = verdict != PostVerdict::kDouble && per_eye_may_take(verdict);
-    // (focus textures: a pass made again runs at the atlas's coordinates and works its UVs out from the atlas size in
-    // the game's own constants (ACE's tonemap, its FXAA's rcpFrame), which our rows can't scale: skipped, counted)
-    if (s.comp && verdict == PostVerdict::kDouble) {
-        comp_skip(finalPass ? kCompSkipFinal : kCompSkipPost);
-        s.postWhy = "focus textures in use: a pass made again reads by the game's atlas-size constants";
-        return false;
-    }
     // The chain off: a pass that would be doubled stays single (its reads and writes are in the pass graph above: the
     // scene colour's lineage); only the final pass is made again.
     const bool chainOff = !opts.postChain;
+    // (focus textures: the final pass and the scene colour's composite are drawn over the whole focus texture, once the
+    // guard below proves their reads take a UV over the viewport; a pass of the post chain or of a display tail isn't
+    // made for them: the set refused, all or nothing, and this one skipped)
+    if (s.comp && verdict == PostVerdict::kDouble && !finalPass && (!chainOff || tailPass)) {
+        comp_refuse_pass(s, chainOff ? "a display tail pass made again" : "a post chain pass made again (chain on)");
+        comp_skip(chainOff ? kCompSkipFinal : kCompSkipPost);
+        s.postWhy = "focus textures in use: a pass not made for them (the set refused)";
+        return false;
+    }
     // The scene colour's composite (ACE's transparency composite: it reads the transparents' rooms and the flags and
     // writes the lit scene): a full-screen draw into the stereo-drawn scene colour whose every room read was drawn by
     // the stereo passes this frame or last (their slice 1 holds the focus views), no eye-layout texture read: made again
@@ -17250,7 +17377,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             why = "its target is a swap chain image not submitted as a projection view last frame";
         if (!why && s.vpN != 1) why = "it sets more than one viewport";
         if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
-        if (!why && !post_draw_area(g, atlasVp, plan.vp, plan.sc)) why = "no focus views to draw into";
+        plan.comp = s.comp != nullptr;
+        if (!why && plan.comp && !comp_draw_area(g, atlasVp, plan.vp, plan.sc)) {
+            why = "focus textures: the final pass isn't drawn over the whole atlas (per eye): the set refused";
+            comp_refuse_pass(s, "a final pass not drawn over the whole atlas (a per-eye viewport)");
+        }
+        if (!why && plan.comp && compAtlasVp.load(std::memory_order_relaxed)) plan.vp = atlasVp;  // (the control)
+        if (!why && !plan.comp && !post_draw_area(g, atlasVp, plan.vp, plan.sc)) why = "no focus views to draw into";
         if (!why) final_texture(g, s.finalTarget, plan, why);
         if (!why) note_path(s.gamePso);
         // (a display-referred input: its display tail made again reads the scene copy; the final pass their slice 1)
@@ -17259,10 +17392,29 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             !tailOff.load(std::memory_order_relaxed))
             why = final_tail(texRead, texReadFormat, nTexRead, tailLive);
         plan.tailLive = tailLive;
+        if (!why && tailLive && plan.comp) {
+            why = "focus textures: the final pass reads a display tail (not made for them): the set refused";
+            comp_refuse_pass(s, "the final pass reads a display tail (its passes aren't made for focus textures)");
+        }
         if (!why && chainOff && !tailLive)
             why = finalRoomsOnly.load(std::memory_order_relaxed)
                       ? final_scene(roomRead, roomReadFormat, nRoomRead, sceneTex, sceneRoom, sceneInput)
                       : final_scene(texRead, texReadFormat, nTexRead, sceneTex, sceneRoom, sceneInput);
+        // (focus textures: the scene copy of the list's set only, at its size; another set's (a size change) or slice
+        // 1's: the focus image held this frame)
+        if (!why && sceneTex && opts.focusTextures && post.sceneEpoch.load(std::memory_order_relaxed) != s.compEpoch) {
+            why = "the scene copy was taken from another focus texture set than this list's (a size change)";
+            transient = kTrComp;
+        }
+        // (... and while the upscaler hands nothing back into them: held until it does or the set is refused)
+        if (!why && plan.comp && compNoHandNow.load(std::memory_order_relaxed)) {
+            why = "focus textures: the upscaler handed nothing back into them last frame";
+            transient = kTrComp;
+        }
+        if (!why && list_slot(s) == UINT32_MAX) {
+            why = "focus textures: its list's frame constants are gone from the ring";
+            transient = kTrComp;
+        }
         if (!why) plan.sceneTex = sceneTex;
         if (!why && sceneInput && !room_of(sceneInput)) {
             // (fed from the scene copy: not a veil to resample, not an atlas-size read in the eye layout)
@@ -17272,6 +17424,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             uint32_t left = 0;
             for (uint32_t i = 0; i < nAtlasOther; ++i) left += atlasOtherRes[i] != sceneInput ? 1 : 0;
             t.atlasOther = left;
+        }
+    } else if (!why && !dispatch && s.comp) {  // (focus textures: the composite, over the whole focus texture)
+        plan.comp = true;
+        if (!(s.vpN == 1 && comp_draw_area(g, s.vps[0], plan.vp, plan.sc))) {
+            why = "focus textures: a pass made again not drawn over the whole atlas: the set refused";
+            comp_refuse_pass(s, "a pass made again not drawn over the whole atlas (a per-eye viewport)");
         }
     } else if (!why && !dispatch && !(s.vpN == 1 && post_draw_area(g, s.vps[0], plan.vp, plan.sc))) {
         why = "its viewport isn't the atlas or one eye (kept single)";
@@ -17335,6 +17493,60 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         for (uint32_t i = 0; i < nRoomRead; ++i)
             if (!fresh_read(l, s, roomRead[i], pass)) post.stale.fetch_add(1, std::memory_order_relaxed);
     }
+    // Focus textures: every room read becomes its focus texture's (the colour one read as the scene copy, remade
+    // below); proven first by the guard for each binding we replace, all or nothing.
+    const auto topMip2d = [](const ViewRec& rec) {
+        return rec.hasDesc && rec.srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+               rec.srv.Texture2D.MostDetailedMip == 0;
+    };
+    const auto sceneTakes = [&](const ViewRec& rec, const Room& room) {  // (remake_descriptor's scene copy reads)
+        return sceneTex && colour_rank(room.format) > 0 && topMip2d(rec);
+    };
+    if (!why && plan.comp) {
+        std::vector<uint32_t> replaced;
+        const char* compWhy = nullptr;
+        for (uint32_t u = 0; u < nUses && !compWhy && !why; ++u) {
+            const TableShape& ts = shape->params[uses[u].param];
+            const HeapRec& heap = *uses[u].heap;
+            for (uint32_t k = 0; k < ts.count && !compWhy && !why; ++k) {
+                if (!(ts.used >> k & 1)) continue;
+                ViewRec rec;
+                if (!rec_of(heap.ids[uses[u].base + k].load(std::memory_order_relaxed), rec) || !rec.resource) continue;
+                Room room{};
+                const bool isRoom = room_of(rec.resource, &room);
+                if (rec.kind == 2 && isRoom) compWhy = "a pass made again that writes a room through a UAV";
+                if (rec.kind != 1 || (!isRoom && rec.resource != sceneInput)) continue;
+                if (isRoom && !sceneTakes(rec, room)) {
+                    if (!comp_of(s, rec.resource)) {  // (made after the set: the next set has it)
+                        comp_skip(kCompSkipNoTexture);
+                        why = "focus textures: a room it reads has no focus texture in this list's set";
+                        transient = kTrComp;
+                        break;
+                    }
+                    if (!topMip2d(rec)) compWhy = "a room read through a view other than a 2D view of its top mip";
+                }
+                bool named = false;
+                for (const TableShape::SrvRange& r : ts.srvRanges)
+                    if (k >= r.offset && (r.count == UINT_MAX || k - r.offset < r.count)) {
+                        replaced.push_back(r.space << 16 | (r.base + (k - r.offset)));
+                        named = true;
+                        break;
+                    }
+                if (!named) compWhy = "a replaced read whose shader register isn't in its table's ranges";
+            }
+        }
+        if (!why && !compWhy) compWhy = comp_guard_why(s, replaced);
+        if (!why && compWhy) {
+            comp_refuse_pass(s, compWhy);
+            why = "focus textures: the guard refused this pass (the set refused)";
+        }
+        if (!why && say(kSayCompFinal, 8))
+            logf(
+                "d3d12 multiview: focus textures: %s pipeline %p drawn %ux%u over its list's set %llu (%zu read(s) of "
+                "focus textures or the scene copy, each at TEXCOORD as the guard proved)",
+                finalPass ? "the final pass's" : "the composite's", static_cast<void*>(s.gamePso), 2 * g.focusW,
+                g.focusH, static_cast<unsigned long long>(s.compEpoch), replaced.size());
+    }
     // The veils first (our dispatch changes the compute state, put back), then the hand-backs, then the remade tables.
     for (VeilUse& v : veils) {
         if (why) break;
@@ -17378,6 +17590,26 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             for (const HandUse& h : hands)
                 if (rec.kind == 1 && h.hand.gameOutput == rec.resource) hand = h.ours;
             const char* slotWhy = nullptr;
+            Room room{};
+            if (plan.comp && rec.kind == 1 && rec.resource && room_of(rec.resource, &room) && !sceneTakes(rec, room)) {
+                Companion* c = comp_of(s, rec.resource);  // (the guard above found each one)
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                if (!c || !comp_srv(*c, rec, v) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
+                    why = "focus textures: a focus texture we can't view";
+                    break;
+                }
+                srvOriginal(device.Get(), c->tex.Get(), &v,
+                            {heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step});
+                if (std::find(plan.compReads, plan.compReads + plan.nCompReads, c) ==
+                    plan.compReads + plan.nCompReads) {
+                    if (plan.nCompReads == 8) {
+                        why = "focus textures: more than 8 focus textures read by one pass";
+                        break;
+                    }
+                    plan.compReads[plan.nCompReads++] = c;
+                }
+                continue;
+            }
             if (!remake_descriptor(rec, id, heap, index,
                                    heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step, veil, hand, slotWhy,
                                    sceneTex, sceneInput))
@@ -17435,7 +17667,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                   t, groups);
     }
     if (finalPass) {  // (no room output: the focus image is our texture, copied after the draw)
-        plan.slot = frameSlot.load(std::memory_order_acquire);
+        plan.slot = list_slot(s);  // (focus textures: the slot of the list's set, or of slice 1)
         for (uint32_t i = 0; i < nRoomRead; ++i)
             if (!plan.input || colour_rank(roomReadFormat[i]) > colour_rank(real_desc(plan.input).Format))
                 plan.input = roomRead[i];
@@ -17456,6 +17688,12 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     return true;
 }
 
+// Focus textures: the ones a pass made again reads, moved in this list to a pixel shader read (kCompRest again at its
+// close).
+void comp_reads_ready(List* l, ListState& s, const PostPlan& plan) {
+    for (uint32_t i = 0; i < plan.nCompReads; ++i)
+        comp_need(l, s, *plan.compReads[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
 // Ours for a display tail texture outside the room: to the state its doubled pass writes it in, or back.
 void tail_ours_barrier(List* l, const PostPlan& plan, bool to) {
     if (!plan.tailOurs) return;
@@ -17468,6 +17706,7 @@ void tail_ours_barrier(List* l, const PostPlan& plan, bool to) {
 }
 void post_begin(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
     tail_ours_barrier(l, plan, true);
+    comp_reads_ready(l, s, plan);
     if (dispatch) {
         for (uint32_t i = 0; i < plan.nSwaps; ++i) computeTableOriginal(l, plan.swaps[i].param, {plan.swaps[i].gpu});
         return;
@@ -17770,8 +18009,8 @@ bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, co
     std::lock_guard<std::mutex> lock(post.finalLock);
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                 0,
-                                2ull * g.eyeW,
-                                g.eyeH,
+                                plan.comp ? 2ull * g.focusW : 2ull * g.eyeW,  // (focus textures: their size)
+                                plan.comp ? g.focusH : g.eyeH,
                                 1,
                                 1,
                                 oursFormat,
@@ -17826,6 +18065,7 @@ bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, co
 }
 
 void final_begin(List* l, const PostPlan& plan) {
+    comp_reads_ready(l, state_of(l), plan);
     omOriginal(l, 1, &plan.oursRtv, FALSE, nullptr);
     viewportsOriginal(l, 1, &plan.vp);
     scissorsOriginal(l, 1, &plan.sc);
@@ -17917,6 +18157,8 @@ struct FinalCapture {
     std::vector<ComPtr<ID3D12Resource>> readRefs;  // (held, as the pipeline)
     std::vector<uint32_t> readWhere;               // each read's root parameter << 16 | slot in its table
     ComPtr<ID3D12Resource> sceneRef;               // our scene copy it reads (plan.sceneTex), held
+    std::shared_ptr<const CompSet> comp;           // (focus textures: the set its plan.compReads are of, held)
+    uint64_t compEpoch = 0;
     // A display tail's pass (the chain off, final_tail): drawn again before the final pass in our deferred list into
     // its target rooms' slice 1; the final pass's capture holds them, in recording order.
     D3D12_CPU_DESCRIPTOR_HANDLE tailRtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -18173,6 +18415,8 @@ const char* aa_fill_capture(List* l, ListState& s, const std::shared_ptr<const R
     if (s.roomWritesFull) return "its list's room writes overflowed";
     if (s.allWritesFull) return "its list's writes overflowed (later writes can't be checked)";
     c.gameList = l;
+    c.comp = plan.comp ? s.comp : nullptr;  // (its focus textures read again in our deferred list: kept alive)
+    c.compEpoch = plan.comp ? s.compEpoch : 0;
     c.gen = s.recordGen;
     c.frame = frames.load(std::memory_order_relaxed) + 1;
     c.writesMark = s.allWrites.size();
@@ -19431,6 +19675,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
                 f.tail.size());
         prof::end(l, timedTail, prof::kTailDeferred);
         const uint64_t timedFinal = prof::begin(l);
+        if (f.plan.comp) {  // (focus textures: the final pass's set, its reads moved from kCompRest)
+            deferredState.comp = f.comp, deferredState.compEpoch = f.compEpoch;
+            comp_reads_ready(l, deferredState, f.plan);
+        }
         redraw(f, &f.plan.oursRtv, 1);
         prof::end(l, timedFinal, prof::kFinalDeferred);
         if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
@@ -21094,6 +21342,7 @@ void comp_frame(Geometry& g) {
     const bool sourced = compSourced.exchange(false, std::memory_order_relaxed),
                handed = compHanded.exchange(false, std::memory_order_relaxed);
     compNoHand = compNow && sourced && !handed ? compNoHand + 1 : 0;
+    compNoHandNow.store(compNoHand, std::memory_order_relaxed);
     if (compNoHand >= kCompNoHandFrames)
         comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames",
                     compNow.get());
@@ -21980,6 +22229,9 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
 }
 void focus_textures_scale_off(bool off) {
     compScaleOff.store(off);
+}
+void focus_textures_final_atlas_vp(bool on) {
+    compAtlasVp.store(on);
 }
 void focus_textures_refuse_any_epoch(bool on) {
     compRefuseAnyEpoch.store(on);

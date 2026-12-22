@@ -1365,6 +1365,19 @@ inline bool post_draw_area(const Geometry& g, const D3D12_VIEWPORT& vp, D3D12_VI
     return false;
 }
 
+// Focus textures (a texture of the focus views' own size, 2 x focusW by focusH): a full-screen draw over the whole atlas
+// drawn over the whole focus texture instead (a UV over the viewport then spans the focus views as it spans the eyes in
+// the atlas), its depth range kept. False: another viewport (one eye, a part).
+inline bool comp_draw_area(const Geometry& g, const D3D12_VIEWPORT& vp, D3D12_VIEWPORT& outVp, D3D12_RECT& scissor) {
+    auto about = [](float a, double b) { return std::fabs(a - b) < 1.0; };
+    if (!g.focusW || !g.focusH || !about(vp.TopLeftX, 0) || !about(vp.TopLeftY, 0) || !about(vp.Width, 2.0 * g.eyeW) ||
+        !about(vp.Height, g.eyeH))
+        return false;
+    outVp = {0, 0, static_cast<float>(2 * g.focusW), static_cast<float>(g.focusH), vp.MinDepth, vp.MaxDepth};
+    scissor = {0, 0, static_cast<LONG>(2 * g.focusW), static_cast<LONG>(g.focusH)};
+    return true;
+}
+
 // A full-screen draw: a few vertices, one instance (a triangle or a quad over the viewport).
 inline bool full_screen_draw(uint32_t vertices, uint32_t instances) {
     return instances == 1 && vertices >= 3 && vertices <= 6;

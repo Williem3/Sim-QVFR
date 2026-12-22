@@ -481,6 +481,8 @@ void focus_textures_size(uint32_t& w, uint32_t& h);
 void focus_textures_scale_off(bool off);
 // (the tests' control) a refusal applied whatever set the refusing list drew with (comp_frame's epoch check off).
 void focus_textures_refuse_any_epoch(bool on);
+// (the tests' control) the final pass over a focus texture drawn at the atlas's viewport (its UV over the atlas).
+void focus_textures_final_atlas_vp(bool on);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.

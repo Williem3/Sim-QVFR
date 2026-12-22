@@ -2280,6 +2280,64 @@ ProducerShape producer_shape(const std::string& ir) {
     return shape;
 }
 
+FinalPassReads final_pass_reads(const std::string& ir) {
+    FinalPassReads out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, out.why)) return out;
+    if (e.stage != "ps") return out.why = "not a pixel shader", out;
+    Body body;
+    if (!find_body(m, e, body, out.why)) return out;
+    const Fn fn(m, body);
+    auto texcoord = [](const std::string& name) {
+        std::string u = name;
+        for (char& ch : u) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return u == "TEXCOORD";
+    };
+    const Element* pos = find_kind(e.in, kKindPosition);
+    std::map<std::string, std::pair<int, int>> tc;  // a TEXCOORD's loads (row 0): value -> (element, column)
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+        if (!c || c->args.size() != 5) continue;
+        const int id = static_cast<int>(int_of(c->args[1]).value_or(-1));
+        if (pos && id == pos->id) out.readsPosition = true;
+        if (c->lhs.empty() || c->fn != "dx.op.loadInput.f32" || int_of(c->args[2]).value_or(-1) != 0) continue;
+        for (const Element& el : e.in)
+            if (el.id == id && el.kind == 0 && texcoord(el.name))
+                tc[c->lhs] = {id, static_cast<int>(int_of(c->args[3]).value_or(-1))};
+    }
+    auto add = [](std::vector<uint32_t>& v, uint32_t b) {
+        if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
+    };
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 2) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        // Sample*, TextureLoad, GetDimensions, TextureGather(Cmp), CalculateLOD
+        const bool sample = is_sample_op(op);
+        if (!sample && op != 66 && op != 72 && op != 73 && op != 74 && op != 81) continue;
+        const auto h = handle_of(fn, last_word_of(c->args[1]));
+        uint32_t space = 0, lower = 0;
+        long long n = 0;
+        if (!h || h->cls != 0 || !is_literal(h->index) || !range_binding(m, e, 0, h->range, space, lower, n)) {
+            ++out.unknown;
+            continue;
+        }
+        const uint32_t b = space << 16 | static_cast<uint32_t>(std::atoll(h->index.c_str()));
+        auto noOffset = [&](size_t k) {
+            const std::string w = c->args.size() > k ? last_word_of(c->args[k]) : "0";
+            return w == "0" || w == "undef";
+        };
+        const auto x = sample && c->args.size() > 9 ? tc.find(last_word_of(c->args[3])) : tc.end();
+        const auto y = sample && c->args.size() > 9 ? tc.find(last_word_of(c->args[4])) : tc.end();
+        const bool atUv = x != tc.end() && y != tc.end() && x->second.first == y->second.first &&
+                          x->second.second == 0 && y->second.second == 1 && noOffset(7) && noOffset(8);
+        add(atUv ? out.direct : out.other, b);
+    }
+    return out;
+}
+
 // Where a sample's texture comes from: its register (a literal index is the register), else the constant-buffer value
 // its index is (directly, or plus the range's first register).
 static ComputeProducerShape::Read compute_read_of(const Module& m, const Entry& e, const Fn& fn, const HandleOf& h) {
