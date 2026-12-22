@@ -11340,8 +11340,15 @@ void aa_close(List* l) {
 // The final pass (found every frame; its colour input is the scene colour room): FSR mode (no upscaler of the mod's)
 // runs each eye not run yet this frame on the rooms themselves, before our redraw of the final pass reads slice 1.
 // It needs no copy of the game's: ACE's vectors are made by a pass, so the first-draw trigger never armed.
+std::atomic<uint64_t> aaFinalModWait{0};   // final passes the site passed by: the mod's upscaler does the focus AA
+std::atomic<bool> aaFinalInputRoom{true};  // the last final pass's colour input was a room texture
 void aa_final_site(List* l, ListState& s, ID3D12Resource* colour) {
-    if (!aa_auto() || (opts.focusAaFlags & kFocusAaModUpscaler)) return;
+    if (!aa_auto()) return;
+    aaFinalInputRoom.store(colour && room_of(colour), std::memory_order_relaxed);
+    if (opts.focusAaFlags & kFocusAaModUpscaler) {  // (counted: the per-second line says why nothing ran)
+        aaFinalModWait.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (!colour || !room_of(colour) || s.renderPass || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         aaSiteSeen[kAaSiteFinalPass].fetch_add(1, std::memory_order_relaxed);
         aa_count(!colour || !room_of(colour) ? "the final pass's colour input isn't a room texture"
@@ -11417,6 +11424,27 @@ void aa_sites_log() {
         lastAa[e] += shownAa[e], lastPlain[e] += shownPlain[e];
     }
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    // With no trigger, why: the game's MSAA resolve made again is the focus views' AA; or the final-pass site waits for
+    // the mod's upscaler, whose call (the game's DLSS) never came (the game anti-aliases otherwise: FSR, TAA or none).
+    static uint64_t lastMsaaRuns = 0, lastModWait = 0;
+    const uint64_t msaaRuns = msaaF.runs.load(std::memory_order_relaxed) - lastMsaaRuns,
+                   modWait = aaFinalModWait.load(std::memory_order_relaxed) - lastModWait;
+    lastMsaaRuns += msaaRuns, lastModWait += modWait;
+    char tail[400] = "";
+    if (!any && !closed && msaaRuns)
+        std::snprintf(tail, sizeof(tail),
+                      "; no trigger site: the game's MSAA resolve made again for the focus views (%llu time(s)) is "
+                      "their anti-aliasing",
+                      u(msaaRuns));
+    else if (!any && !closed && modWait)
+        std::snprintf(tail, sizeof(tail),
+                      "; NO trigger site seen: the game's upscaler wasn't called (not its DLSS: its FSR, TAA or none) "
+                      "and the final-pass site waits for the mod's upscaler (%llu final pass(es), input %s); the "
+                      "focus views keep the drawn scene (mv12_aa_trace=1 names the passes that read the scene)",
+                      u(modWait),
+                      aaFinalInputRoom.load(std::memory_order_relaxed) ? "a room" : "not a room (a pass's output)");
+    else if (!any && !closed)
+        std::snprintf(tail, sizeof(tail), "; NO trigger site seen (the focus views keep the drawn scene)");
     logf(
         "d3d12 multiview: focus aa: last second trigger sites (seen / done): %s %llu / %llu, %s %llu / %llu, %s %llu / "
         "%llu, %s %llu / %llu; armed but no draw before the list closed %llu; deferred lists %llu (focus views %llu, "
@@ -11426,8 +11454,7 @@ void aa_sites_log() {
         kAaSiteNames[0], u(seen[0]), u(done[0]), kAaSiteNames[1], u(seen[1]), u(done[1]), kAaSiteNames[2], u(seen[2]),
         u(done[2]), kAaSiteNames[3], u(seen[3]), u(done[3]), u(closed), u(deferredLists), u(spliced), u(dropped),
         u(finals), u(refused), ms(deferredTicks), ms(bookTicks), u(calls), ms(stateTicks), u(shownAa[0]),
-        u(shownPlain[0]), u(shownAa[1]), u(shownPlain[1]),
-        any || closed ? "" : "; NO trigger site seen (the focus views keep the drawn scene)");
+        u(shownPlain[0]), u(shownAa[1]), u(shownPlain[1]), tail);
     std::vector<std::pair<std::string, uint64_t>> why;
     {
         std::lock_guard<std::mutex> lock(aaWhyLock);
@@ -17219,6 +17246,97 @@ const char* comp_guard_why(const ListState& s, const std::vector<CompReplaced>& 
     return nullptr;
 }
 
+// [experiment] mv12_aa_trace (off by default): a pass kept single that reads three or more textures through its tables
+// and writes a texture of the eye's or the atlas's size (a game's own upscaler or AA run as passes: its FSR), said once
+// per pipeline with each binding: the resource, room or not, the room it was traced to, its size and format, and
+// whether it is the final pass's input. What the core would need to find the colour, depth and vectors such a pass
+// reads by structure.
+void aa_trace_pass(const ListState& s, const RootShape& shape, const UINT64* tables, bool dispatch,
+                   const UINT (&groups)[3], const Geometry& g, const char* why) {
+    static std::mutex saidLock;
+    static SeenOnce<const void*, 64> traced;
+    static std::atomic<int> lines{0};
+    if (!opts.aaTrace || lines.load(std::memory_order_relaxed) >= 48) return;
+    std::string reads, writes;
+    uint32_t nReads = 0;
+    bool eyeSizeOut = false;
+    const void* finalIn = post.finalInput.load(std::memory_order_relaxed);
+    auto sized = [&](uint64_t w, uint32_t h) { return h == g.eyeH && (w == g.eyeW || w == 2ull * g.eyeW); };
+    auto describe = [&](const ViewRec& rec, uint32_t reg, uint32_t space, bool named, uint32_t param, uint32_t k) {
+        char b[260];
+        Room room{};
+        const bool isRoom = room_of(rec.resource, &room);
+        Lineage from{};
+        if (!isRoom) {
+            AcquireSRWLockShared(&lineageLock);
+            if (const auto it = lineage.find(rec.resource); it != lineage.end()) from = it->second;
+            ReleaseSRWLockShared(&lineageLock);
+        }
+        char where[80];
+        if (named)
+            std::snprintf(where, sizeof(where), "%c%u space %u", rec.kind == 2 ? 'u' : 't', reg, space);
+        else
+            std::snprintf(where, sizeof(where), "param %u slot %u", param, k);
+        std::snprintf(b, sizeof(b), " [%s: %p %ux%u fmt %d view fmt %d, %s%s]", where, static_cast<void*>(rec.resource),
+                      rec.w, rec.h, static_cast<int>(rec.format),
+                      rec.hasDesc ? static_cast<int>(rec.kind == 2 ? rec.uav.Format : rec.srv.Format) : -1,
+                      isRoom      ? "a room"
+                      : from.room ? (from.how == 2 ? "copied from a room" : "made from a room by a pass")
+                                  : "not a room",
+                      rec.resource == finalIn ? ", the final pass's input" : "");
+        return std::string(b);
+    };
+    for (UINT i = 0; i < shape.params.size() && i < 64; ++i) {
+        const TableShape& ts = shape.params[i];
+        if (!ts.table || ts.sampler || !tables[i] || ts.unbounded) continue;
+        UINT base = 0;
+        const std::shared_ptr<HeapRec> heap = heap_at_gpu(tables[i], base);
+        if (!heap) continue;
+        for (uint32_t k = 0; k < ts.count; ++k) {
+            if (!(ts.used >> k & 1) || base + k >= heap->count) continue;
+            ViewRec rec;
+            if (!rec_of(heap->ids[base + k].load(std::memory_order_relaxed), rec) || !rec.resource ||
+                rec.dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (rec.kind != 1 && rec.kind != 2))
+                continue;
+            uint32_t reg = 0, space = 0;
+            bool named = false;
+            for (const TableShape::SrvRange& r : rec.kind == 2 ? ts.uavRanges : ts.srvRanges)
+                if (k >= r.offset && (r.count == UINT_MAX || k - r.offset < r.count)) {
+                    reg = r.base + (k - r.offset), space = r.space, named = true;
+                    break;
+                }
+            if (rec.kind == 1) {
+                ++nReads;
+                reads += describe(rec, reg, space, named, i, k);
+            } else {
+                eyeSizeOut |= sized(rec.w, rec.h);
+                writes += describe(rec, reg, space, named, i, k);
+            }
+        }
+    }
+    if (!dispatch && s.rtFirst) {
+        const D3D12_RESOURCE_DESC d = real_desc(s.rtFirst);
+        eyeSizeOut |= sized(d.Width, d.Height);
+        char b[120];
+        std::snprintf(b, sizeof(b), " [render target: %p %llux%u fmt %d]", static_cast<void*>(s.rtFirst),
+                      static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format));
+        writes += b;
+    }
+    if (nReads < 3 || !eyeSizeOut) return;
+    {
+        std::lock_guard<std::mutex> lock(saidLock);
+        if (!traced.first(s.gamePso)) return;
+    }
+    lines.fetch_add(1, std::memory_order_relaxed);
+    const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
+    logf(
+        "d3d12 multiview: focus aa: trace: %s %p (vs/cs %016llx ps %016llx) %ux%ux%u kept single (%s); reads %u:%s; "
+        "writes:%s",
+        dispatch ? "dispatch" : "draw", static_cast<void*>(s.gamePso), static_cast<unsigned long long>(h.first),
+        static_cast<unsigned long long>(h.second), groups[0], groups[1], groups[2], why, nReads, reads.c_str(),
+        writes.c_str());
+}
+
 bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances, const UINT (&groups)[3],
                   PostPlan& plan, bool finalPass) {
     // (post_after checked `passing` and holds it now; plan.perEyeMay: where it stops before its verdict, a scene draw
@@ -17824,6 +17942,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     }
     if (why) {
         bump(kPostSingle);
+        if (opts.aaTrace) aa_trace_pass(s, *shape, tables, dispatch, groups, g, why);
         // Its room outputs written on slice 0 only (a draw's: noted after it, note_draw); a single-sample output of a
         // multisampled room read is that room resolved (its lineage).
         s.postWhy = why;
@@ -22640,6 +22759,9 @@ void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& o
 }
 void focus_textures_old_rooms_rule(uint32_t bits) {
     compOldRooms.store(bits);
+}
+void focus_aa_trace_for_tests(bool on) {
+    opts.aaTrace = on;
 }
 uint64_t focus_textures_skipped(const char* name) {
     for (int i = 0; i < kCompSkips; ++i)

@@ -938,6 +938,8 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wc
         // Focus screen masks: the mod's opt-in and the player's key (on unless 0).
         o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 1, ini) != 0;
         // The GPU profile (a diagnostic, off unless 1): its A/B phases' timing and pipeline statistics on request.
+        o.aaTrace =
+            GetPrivateProfileIntW(L"experiment", L"mv12_aa_trace", 0, ini) != 0;  // (a diagnostic, off unless 1)
         o.gpuProfile = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile", 0, ini) != 0;
         o.gpuProfileStats = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_stats", 0, ini) != 0;
         o.gpuProfileSplitPhases = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_split_phases", 0, ini) != 0;

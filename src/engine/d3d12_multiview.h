@@ -139,6 +139,10 @@ struct Options {
     bool screenMasks = false;
     // The GPU profile ([experiment] mv12_gpu_profile=1, off by default; d3d12_gpu_profile.h): timestamps around our work
     // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
+    // [experiment] mv12_aa_trace=1 (a diagnostic, off by default): each pass kept single that reads three or more
+    // textures and writes a texture of the eye's or the atlas's size, said once per pipeline with its bindings (the
+    // inputs of an upscaler the core has no call of, such as a game's FSR): "focus aa: trace:".
+    bool aaTrace = false;
     bool gpuProfile = false;
     bool gpuProfileStats = false;
     bool gpuProfileSplitPhases = false;  // (mv12_gpu_profile_split_phases=1: P4, P5 in the cycle)
@@ -500,6 +504,8 @@ void focus_textures_old_rooms_rule(uint32_t bits);
 // (the tests) the per-second line's skip count named `name` (kCompSkipNames) so far. Old-rule bits continued: 16 every
 // dispatch with a set counted as a mask depth fill under MSAA, 32 a room read only through a 2D view of its top mip.
 uint64_t focus_textures_skipped(const char* name);
+// (the tests) [experiment] mv12_aa_trace on or off ("focus aa: trace:" lines).
+void focus_aa_trace_for_tests(bool on);
 // (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it
 // (frames with inputs taken and none handed back in a row, any other frame starting it over; the hold on each one).
 void focus_textures_no_hand_ms(uint32_t ms);

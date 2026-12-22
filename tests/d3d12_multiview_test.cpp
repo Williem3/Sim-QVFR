@@ -15098,6 +15098,90 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                       "focus textures: a dispatch that isn't the game's MSAA resolve isn't counted "
                                       "as an MSAA skip; the rule before counted it");
                             }
+                            // mv12_aa_trace: a dispatch kept single reading three rooms and writing an atlas-size
+                            // texture outside them is said once with its bindings; off (the default), nothing.
+                            {
+                                constexpr char kTraceCs[] = R"(
+Texture2D<float4> A : register(t0);
+Texture2D<float4> B : register(t1);
+Texture2D<float4> C : register(t2);
+RWTexture2D<float4> O : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { O[id.xy] = A[id.xy] + B[id.xy] + C[id.xy]; })";
+                                const auto tcs = dxil::compile_hlsl(kTraceCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+                                D3D12_DESCRIPTOR_RANGE tr[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
+                                                                {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
+                                D3D12_ROOT_PARAMETER tp2{};
+                                tp2.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                                tp2.DescriptorTable = {2, tr};
+                                const auto tBlob = serialize({1, &tp2, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                                ComPtr<ID3D12RootSignature> tRoot;
+                                r.device->CreateRootSignature(0, tBlob.data(), tBlob.size(), IID_PPV_ARGS(&tRoot));
+                                D3D12_COMPUTE_PIPELINE_STATE_DESC tcd{};
+                                tcd.pRootSignature = tRoot.Get();
+                                tcd.CS = {tcs.data(), tcs.size()};
+                                ComPtr<ID3D12PipelineState> tPso, tPsoOff;
+                                r.device->CreateComputePipelineState(&tcd, IID_PPV_ARGS(&tPso));
+                                r.device->CreateComputePipelineState(&tcd, IID_PPV_ARGS(&tPsoOff));
+                                D3D12_RESOURCE_DESC ud = od;
+                                ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                                ComPtr<ID3D12Resource> uTex;
+                                {
+                                    const mv::OwnScope own;  // (never a room)
+                                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ud,
+                                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                                      IID_PPV_ARGS(&uTex));
+                                }
+                                for (int i = 0; i < 3; ++i)
+                                    r.device->CreateShaderResourceView(oit[i].Get(), &sv2,
+                                                                       cpuAt(big.Get(), 1230 + UINT(i)));
+                                r.device->CreateUnorderedAccessView(uTex.Get(), nullptr, nullptr,
+                                                                    cpuAt(big.Get(), 1233));
+                                auto traced = [&](ID3D12PipelineState* p) {
+                                    r.allocator->Reset();
+                                    r.list->Reset(r.allocator.Get(), p);
+                                    ID3D12DescriptorHeap* hs[] = {big.Get()};
+                                    r.list->SetDescriptorHeaps(1, hs);
+                                    D3D12_RESOURCE_BARRIER b3[3] = {};
+                                    for (int i = 0; i < 3; ++i)
+                                        b3[i].Transition = {oit[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                                    r.list->ResourceBarrier(3, b3);
+                                    r.list->SetComputeRootSignature(tRoot.Get());
+                                    r.list->SetComputeRootDescriptorTable(0, gpuAt(1230));
+                                    r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                                    for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                                    r.list->ResourceBarrier(3, b3);
+                                    r.list->Close();
+                                    ID3D12CommandList* lists[] = {r.list.Get()};
+                                    r.queue->ExecuteCommandLists(1, lists);
+                                    r.wait();
+                                };
+                                const int t0 = log_count_here("focus aa: trace:");
+                                traced(tPsoOff.Get());
+                                const int traceOffLines = log_count_here("focus aa: trace:") - t0;
+                                mv::focus_aa_trace_for_tests(true);
+                                traced(tPso.Get());
+                                traced(tPso.Get());
+                                mv::focus_aa_trace_for_tests(false);
+                                const int onLines = log_count_here("focus aa: trace:") - t0;
+                                const std::string tLine = log_last_here("focus aa: trace:");
+                                const bool traceOk = onLines == 1 && tLine.find("reads 3:") != std::string::npos &&
+                                                     tLine.find("t2 space 0") != std::string::npos &&
+                                                     tLine.find("a room") != std::string::npos &&
+                                                     tLine.find("[u0 space 0") != std::string::npos &&
+                                                     errors("focus aa trace") == 0;
+                                std::printf(
+                                    "d3d12 multiview gate focus aa trace: on, said %d time(s) for two dispatches "
+                                    "-> %s\n",
+                                    onLines, traceOk ? "PASS" : "CHECK");
+                                std::printf("     log: %s\n", tLine.c_str());
+                                std::printf("d3d12 multiview gate focus aa trace control: off, said %d -> %s\n",
+                                            traceOffLines, traceOffLines == 0 ? "FAIL as it must (nothing)" : "CHECK");
+                                check(traceOk && traceOffLines == 0,
+                                      "focus aa trace: a pass reading three textures into an atlas-size one said once "
+                                      "with its bindings when on, never when off");
+                            }
                             // Refused forms (their lines checked for the binding, the view and the room); the control.
                             mv::frame_from(g, 1.0, 0);
                             curRooms = oit, curRtv = oitRtv, curTable = 1200;
