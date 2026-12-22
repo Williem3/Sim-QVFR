@@ -3513,8 +3513,10 @@ struct PackingCapture {
     uint32_t n = 0;
 } packingCapture;
 bool aa_auto();
+void aa_trace_keep(const D3D12_SHADER_BYTECODE& cs);  // (mv12_aa_trace's compute shaders, below)
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
+    if (object && !ownCalls && opts.aaTrace) aa_trace_keep(cs);
     // (focus culling: every compute pipeline's reflection read on the worker while it is on, ace_multiview_focus_cull=1)
     const bool cullOn = focusCullMode.load(std::memory_order_relaxed) == 1;
     // (focus screen masks: a compute mask producer recognised and logged, nothing more; a pipeline made again at an old
@@ -5694,6 +5696,7 @@ void cull_copy(List* l, ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* s
 void ao_dispatch(List* l, ListState& s, UINT x, UINT y, UINT z);  // (focus screen masks' diagnostics)
 void msaa_again(List* l, ListState& s);                           // (below)
 void ghost_dispatch(List* l, ListState& s);                       // (the spray ghost's probe, below)
+void aa_trace_dispatch(List* l, ListState& s);                    // (mv12_aa_trace, below)
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     HookClock clock(kHookLists);
     if (ownCalls || passing) return dispatchOriginal(l, x, y, z);
@@ -5731,6 +5734,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     cull_after_dispatch(l, s, x, y, z);  // (focus culling: the game's culling again into ours)
     if (opts.screenMasks) ao_dispatch(l, s, x, y, z);  // (focus screen masks: a compute producer's dispatch named)
     if (mask_writers_on()) mask_writer_dispatch(l, s);
+    if (opts.aaTrace) aa_trace_dispatch(l, s);  // (a traced or asked-for compute pass: its shader and arguments)
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
@@ -14851,6 +14855,8 @@ struct AoCopy {
         UINT base = 0;
     } index[kAoIndices];
     uint32_t indexN = 0;
+    bool trace = false;  // (mv12_aa_trace) a traced pass's root CBV, its parameter `param`: rows 0-3
+    uint32_t param = 0;
 };
 struct AoCap {
     ID3D12Device* device = nullptr;
@@ -14933,6 +14939,49 @@ bool ao_setup(AoCap& c) {  // (under aoCapLock)
     return true;
 }
 
+// The copy `k` (its rows from its root CBV address) recorded in `l` after the dispatch that read them: a dispatch of
+// ours, its readback named kMaskLag frames later (ao_frame). False: our copy isn't made.
+bool ao_record(List* l, ListState& s, int capAt, const AoCopy& k, uint64_t f) {
+    uint32_t slot = 0;
+    ID3D12PipelineState* ourPso = nullptr;
+    ID3D12RootSignature* ourRoot = nullptr;
+    ID3D12Resource *buffer = nullptr, *readback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(aoCapLock);
+        AoCap& cap = aoCaps[capAt];
+        if (!ao_setup(cap)) return false;
+        slot = cap.next++ % kAoCopySlots;
+        cap.copies[slot] = k;
+        ourPso = cap.pso.Get();
+        ourRoot = cap.root.Get();
+        buffer = cap.buffer.Get();
+        readback = cap.readback.Get();
+    }
+    uint32_t consts[kAoCodes + 4] = {};
+    for (uint32_t i = 0; i < kAoCodes; ++i) consts[i] = k.code[i < k.n ? i : 0];
+    consts[kAoCodes] = static_cast<uint32_t>(f);
+    consts[kAoCodes + 1] = static_cast<uint32_t>(f >> 32);
+    consts[kAoCodes + 2] = 0x4f415153u;
+    {
+        Own own;
+        l->SetPipelineState(ourPso);
+        l->SetComputeRootSignature(ourRoot);
+        l->SetComputeRootConstantBufferView(0, k.va);
+        l->SetComputeRoot32BitConstants(1, kAoCodes + 4, consts, 0);
+        l->SetComputeRootUnorderedAccessView(2, buffer->GetGPUVirtualAddress() + uint64_t(slot) * kAoCopyBytes);
+        l->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {buffer, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        l->ResourceBarrier(1, &b);
+        l->CopyBufferRegion(readback, uint64_t(slot) * kAoCopyBytes, buffer, uint64_t(slot) * kAoCopyBytes,
+                            kAoCopyBytes);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        l->ResourceBarrier(1, &b);
+        restore_compute(l, s);
+    }
+    s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+    return true;
+}
 // After a producer's dispatch that is named: its rows and bindless indices copied (one buffer each copy, at most two).
 // Null: copied; else why not.
 const char* ao_copy(List* l, ListState& s, const AoPipe& pipe) {
@@ -15008,47 +15057,130 @@ const char* ao_copy(List* l, ListState& s, const AoPipe& pipe) {
         k.dispatch = s.dispatchN;
         k.cbSpace = want[w].space;
         k.cbReg = want[w].reg;
-        uint32_t slot = 0;
-        ID3D12PipelineState* ourPso = nullptr;
-        ID3D12RootSignature* ourRoot = nullptr;
-        ID3D12Resource *buffer = nullptr, *readback = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(aoCapLock);
-            AoCap& cap = aoCaps[capAt];
-            if (!ao_setup(cap)) return "the copy isn't made (see its line)";
-            slot = cap.next++ % kAoCopySlots;
-            cap.copies[slot] = k;
-            ourPso = cap.pso.Get();
-            ourRoot = cap.root.Get();
-            buffer = cap.buffer.Get();
-            readback = cap.readback.Get();
-        }
-        uint32_t consts[kAoCodes + 4] = {};
-        for (uint32_t i = 0; i < kAoCodes; ++i) consts[i] = k.code[i < k.n ? i : 0];
-        consts[kAoCodes] = static_cast<uint32_t>(f);
-        consts[kAoCodes + 1] = static_cast<uint32_t>(f >> 32);
-        consts[kAoCodes + 2] = 0x4f415153u;
-        {
-            Own own;
-            l->SetPipelineState(ourPso);
-            l->SetComputeRootSignature(ourRoot);
-            l->SetComputeRootConstantBufferView(0, k.va);
-            l->SetComputeRoot32BitConstants(1, kAoCodes + 4, consts, 0);
-            l->SetComputeRootUnorderedAccessView(2, buffer->GetGPUVirtualAddress() + uint64_t(slot) * kAoCopyBytes);
-            l->Dispatch(1, 1, 1);
-            D3D12_RESOURCE_BARRIER b{};
-            b.Transition = {buffer, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            l->ResourceBarrier(1, &b);
-            l->CopyBufferRegion(readback, uint64_t(slot) * kAoCopyBytes, buffer, uint64_t(slot) * kAoCopyBytes,
-                                kAoCopyBytes);
-            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-            l->ResourceBarrier(1, &b);
-            restore_compute(l, s);
-        }
-        s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+        if (!ao_record(l, s, capAt, k, f)) return "the copy isn't made (see its line)";
         ++made;
     }
     return made ? nullptr : "its constant buffer isn't a root CBV set at the dispatch";
+}
+
+// ---- [experiment] mv12_aa_trace: the compute passes it names (a game's own upscaler or AA run as passes), and the
+// seven compute shaders of ACE's FSR seen in no dump: each one's DXIL saved once beside the session log
+// (logs\mv12-aa-trace, named by the hash the trace prints), its root arguments at its first dispatch said once, the
+// first four rows of its root CBVs copied on the GPU and said a few frames later. Nothing kept or done with the key off.
+constexpr uint64_t kAaTraceAsked[] = {0x7a518201dd323b23ull, 0x075d22ec93d20373ull, 0x8ee3f39502c6d024ull,
+                                      0xb893ea3b130b6e1cull, 0x65bd724cfa701e12ull, 0xd19595528ef736cfull,
+                                      0x3f69e18b981b7efdull};
+constexpr size_t kAaTraceMostBytes = 64u << 20;  // (compute shaders kept until named; past it only the asked ones)
+std::mutex aaTraceLock;
+std::unordered_map<uint64_t, std::string> aaTraceBytes;     // (aaTraceLock) CS containers by their FNV-1a
+size_t aaTraceKeptBytes = 0;                                // (aaTraceLock)
+std::unordered_set<uint64_t> aaTraceSaved;                  // (aaTraceLock) saved or said not kept
+std::unordered_set<const void*> aaTraceNamed, aaTraceDone;  // (aaTraceLock) named by the trace; said at a dispatch
+bool aa_trace_asked(uint64_t h) {
+    return std::find(std::begin(kAaTraceAsked), std::end(kAaTraceAsked), h) != std::end(kAaTraceAsked);
+}
+// Saves the kept CS `h` once (under aaTraceLock).
+void aa_trace_save(uint64_t h, const char* why) {
+    const auto it = aaTraceBytes.find(h);
+    if (!aaTraceSaved.insert(h).second) return;
+    if (it == aaTraceBytes.end()) {
+        logf(
+            "d3d12 multiview: focus aa: trace shader: cs %016llx (%s) not saved: its bytes weren't kept (made before "
+            "the key "
+            "was read, or past %zu MB of compute shaders)",
+            static_cast<unsigned long long>(h), why, kAaTraceMostBytes >> 20);
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"mv12-aa-trace";
+    std::filesystem::create_directories(dir, ec);
+    char name[40];
+    std::snprintf(name, sizeof(name), "cs_%016llx.dxil", static_cast<unsigned long long>(h));
+    std::ofstream(dir / name, std::ios::binary)
+        .write(it->second.data(), static_cast<std::streamsize>(it->second.size()));
+    logf("d3d12 multiview: focus aa: trace shader: cs %016llx (%s) %zu B saved to logs\\mv12-aa-trace\\%s",
+         static_cast<unsigned long long>(h), why, it->second.size(), name);
+}
+// A compute pipeline made with the key on: its CS kept (one of the asked ones saved at once).
+void aa_trace_keep(const D3D12_SHADER_BYTECODE& cs) {
+    if (!cs.pShaderBytecode || cs.BytecodeLength < 32 || cs.BytecodeLength > (16u << 20)) return;
+    uint64_t h = 14695981039346656037ull;  // (the hash the logs name a compute pipeline by: vsHashes)
+    const auto* p = static_cast<const uint8_t*>(cs.pShaderBytecode);
+    for (size_t i = 0; i < cs.BytecodeLength; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    const bool asked = aa_trace_asked(h);
+    std::lock_guard<std::mutex> lock(aaTraceLock);
+    if (aaTraceBytes.count(h) || (!asked && aaTraceKeptBytes + cs.BytecodeLength > kAaTraceMostBytes)) return;
+    aaTraceBytes.emplace(h, std::string(reinterpret_cast<const char*>(p), cs.BytecodeLength));
+    aaTraceKeptBytes += cs.BytecodeLength;
+    if (asked) aa_trace_save(h, "one of the seven asked for, at its creation");
+}
+void aa_trace_named(const void* pso) {
+    std::lock_guard<std::mutex> lock(aaTraceLock);
+    aaTraceNamed.insert(pso);
+}
+// After a compute dispatch with the key on: a pass the trace named, or one of the asked shaders, said once (its shader
+// saved, its root arguments, its root CBVs' rows 0-3 copied).
+void aa_trace_dispatch(List* l, ListState& s) {
+    if (!s.gamePso) return;
+    const uint64_t h = cs_hash(s.gamePso);
+    const bool asked = aa_trace_asked(h);
+    {
+        std::lock_guard<std::mutex> lock(aaTraceLock);
+        if ((!asked && !aaTraceNamed.count(s.gamePso)) || !aaTraceDone.insert(s.gamePso).second) return;
+        aa_trace_save(h, asked ? "one of the seven asked for, at its dispatch" : "a pass the trace named");
+    }
+    std::string args;
+    char t[160];
+    D3D12_GPU_VIRTUAL_ADDRESS cbv[2] = {};
+    uint32_t cbvAt[2] = {}, cbvN = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint8_t k = s.computeKind[i];
+        if (k == 1 && s.computeTables[i]) {
+            std::snprintf(t, sizeof(t), " [p%u table 0x%llx]", i, static_cast<unsigned long long>(s.computeTables[i]));
+            args += t;
+        } else if (k == 2 && s.consts && s.constSet[i]) {
+            std::snprintf(t, sizeof(t), " [p%u constants:", i);
+            args += t;
+            for (uint32_t j = 0; j < 64; ++j)
+                if (s.constSet[i] >> j & 1) {
+                    const uint32_t v = s.consts[i * 64 + j];
+                    float f;
+                    std::memcpy(&f, &v, 4);
+                    std::snprintf(t, sizeof(t), " %u=0x%x(%g)", j, v, f);
+                    args += t;
+                }
+            args += "]";
+        } else if (k >= 3 && k <= 5) {
+            std::snprintf(t, sizeof(t), " [p%u %s 0x%llx]", i,
+                          k == 3   ? "CBV"
+                          : k == 4 ? "SRV"
+                                   : "UAV",
+                          static_cast<unsigned long long>(s.computeVa[i]));
+            args += t;
+            if (k == 3 && s.computeVa[i] && cbvN < 2) cbv[cbvN] = s.computeVa[i], cbvAt[cbvN++] = i;
+        }
+    }
+    logf("d3d12 multiview: focus aa: trace args: cs %016llx (pipeline %p) root arguments at its dispatch #%u:%s",
+         static_cast<unsigned long long>(h), static_cast<void*>(s.gamePso), s.dispatchN,
+         args.empty() ? " none followed" : args.c_str());
+    const D3D12_COMMAND_LIST_TYPE type = l->GetType();
+    const int capAt = type == D3D12_COMMAND_LIST_TYPE_DIRECT ? 0 : type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : -1;
+    if (capAt < 0 || s.renderPass) return;
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    for (uint32_t c = 0; c < cbvN; ++c) {  // (named kMaskLag frames later: ao_frame)
+        AoCopy k;
+        k.va = cbv[c];
+        k.frame = f;
+        k.pso = s.gamePso;
+        k.hash = h;
+        k.dispatch = s.dispatchN;
+        k.trace = true;
+        k.param = cbvAt[c];
+        for (uint32_t j = 0; j < 16; ++j) k.code[k.n++] = j;
+        k.rows = 4;
+        if (s.grp.draws) group_flush(l, s, kGrpOurs);
+        ao_record(l, s, capAt, k, f);
+    }
 }
 
 // Each producer's dispatches per frame (by the frame they were recorded in), and its own log state.
@@ -15175,15 +15307,22 @@ void ao_frame() {
             }
     }
     for (const Done& d : done) {
-        if (!say(kSayAoValues, 160)) break;
+        if (!d.copy.trace && !say(kSayAoValues, 160)) continue;  // (the trace's: once per pass already)
         const AoCopy& c = d.copy;
         char t[512];
-        std::snprintf(t, sizeof(t),
-                      "d3d12 multiview: screen masks: ao cb values: pipeline %p (cs %016llx) dispatch #%u, frame %llu, "
-                      "cb space%u b%u va 0x%llx:",
-                      c.pso, static_cast<unsigned long long>(c.hash), c.dispatch,
-                      static_cast<unsigned long long>(c.frame), c.cbSpace, c.cbReg,
-                      static_cast<unsigned long long>(c.va));
+        if (c.trace)
+            std::snprintf(t, sizeof(t),
+                          "d3d12 multiview: focus aa: trace cb values: pipeline %p (cs %016llx) dispatch #%u, frame "
+                          "%llu, root CBV param %u va 0x%llx, rows 0-3:",
+                          c.pso, static_cast<unsigned long long>(c.hash), c.dispatch,
+                          static_cast<unsigned long long>(c.frame), c.param, static_cast<unsigned long long>(c.va));
+        else
+            std::snprintf(t, sizeof(t),
+                          "d3d12 multiview: screen masks: ao cb values: pipeline %p (cs %016llx) dispatch #%u, frame "
+                          "%llu, cb space%u b%u va 0x%llx:",
+                          c.pso, static_cast<unsigned long long>(c.hash), c.dispatch,
+                          static_cast<unsigned long long>(c.frame), c.cbSpace, c.cbReg,
+                          static_cast<unsigned long long>(c.va));
         std::string line = t;
         for (uint32_t r = 0; r < c.rows; ++r) {
             const uint32_t* v = d.v + r * 4;
@@ -16182,8 +16321,11 @@ void mask_depth_derived(ID3D12Resource* named, uint64_t now) {
 
 uint64_t masks_frame(uint32_t next, uint32_t (&values)[32], const CompSet* set) {
     std::memset(values, 0, sizeof(values));
-    if (!opts.screenMasks) return 0;
-    ao_frame();  // (the compute producers' diagnostics)
+    if (!opts.screenMasks) {
+        if (opts.aaTrace) ao_frame();  // (mv12_aa_trace's root CBV rows)
+        return 0;
+    }
+    ao_frame();  // (the compute producers' diagnostics; mv12_aa_trace's root CBV rows)
     const int64_t t0 = ticks();
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
     struct Back {
@@ -18133,6 +18275,7 @@ void aa_trace_pass(const ListState& s, const RootShape& shape, const UINT64* tab
         if (!traced.first(s.gamePso)) return;
     }
     lines.fetch_add(1, std::memory_order_relaxed);
+    if (dispatch) aa_trace_named(s.gamePso);  // (its shader saved and its arguments said after its dispatch)
     const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
     logf(
         "d3d12 multiview: focus aa: trace: %s %p (vs/cs %016llx ps %016llx) %ux%ux%u kept single (%s); reads %u:%s; "

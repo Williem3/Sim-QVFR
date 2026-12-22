@@ -15699,6 +15699,123 @@ RWTexture2D<float4> O : register(u0);
                                 check(traceOk && traceOffLines == 0,
                                       "focus aa trace: a pass reading three textures into an atlas-size one said once "
                                       "with its bindings when on, never when off");
+                                // Its shaders: one made before the key was on said not kept; one made with it on
+                                // saved once beside the log (named by the hash the trace prints), its root arguments
+                                // said once, its root CBV's rows 0-3 copied on the GPU and said frames later.
+                                {
+                                    constexpr char kTraceCs2[] = R"(
+cbuffer K : register(b0) { float4 k; };
+cbuffer P : register(b1) { float4 rows[4]; };
+Texture2D<float4> A : register(t0);
+Texture2D<float4> B : register(t1);
+Texture2D<float4> C : register(t2);
+RWTexture2D<float4> O : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    O[id.xy] = (A[id.xy] + B[id.xy] + C[id.xy]) * k.x + rows[3];
+})";
+                                    const auto tcs2 =
+                                        dxil::compile_hlsl(kTraceCs2, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+                                    D3D12_ROOT_PARAMETER tp3[3] = {tp2, {}, {}};
+                                    tp3[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                                    tp3[1].Constants = {0, 0, 4};
+                                    tp3[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                                    tp3[2].Descriptor = {1, 0};
+                                    const auto t3Blob = serialize({3, tp3, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                                    ComPtr<ID3D12RootSignature> t3Root;
+                                    r.device->CreateRootSignature(0, t3Blob.data(), t3Blob.size(),
+                                                                  IID_PPV_ARGS(&t3Root));
+                                    const float rowsIn[16] = {1.5f, 2.5f, 3.5f, 4.5f, 5,  6,  7,  8,
+                                                              9,    10,   11,   12,   13, 14, 15, 16.25f};
+                                    D3D12_RESOURCE_DESC cbd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                                            0,
+                                                            256,
+                                                            1,
+                                                            1,
+                                                            1,
+                                                            DXGI_FORMAT_UNKNOWN,
+                                                            {1, 0},
+                                                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                                            D3D12_RESOURCE_FLAG_NONE};
+                                    const D3D12_HEAP_PROPERTIES upH{D3D12_HEAP_TYPE_UPLOAD};
+                                    ComPtr<ID3D12Resource> cb;
+                                    r.device->CreateCommittedResource(&upH, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                                      IID_PPV_ARGS(&cb));
+                                    void* cm = nullptr;
+                                    cb->Map(0, nullptr, &cm);
+                                    std::memcpy(cm, rowsIn, sizeof(rowsIn));
+                                    cb->Unmap(0, nullptr);
+                                    const int n0 = log_count_here("focus aa: trace shader:"),
+                                              args0 = log_count_here("focus aa: trace args:");
+                                    mv::focus_aa_trace_for_tests(true);
+                                    D3D12_COMPUTE_PIPELINE_STATE_DESC tcd2{};
+                                    tcd2.pRootSignature = t3Root.Get();
+                                    tcd2.CS = {tcs2.data(), tcs2.size()};
+                                    ComPtr<ID3D12PipelineState> tPso2;
+                                    r.device->CreateComputePipelineState(&tcd2, IID_PPV_ARGS(&tPso2));
+                                    for (int k = 0; k < 2; ++k) {
+                                        r.allocator->Reset();
+                                        r.list->Reset(r.allocator.Get(), tPso2.Get());
+                                        ID3D12DescriptorHeap* hs[] = {big.Get()};
+                                        r.list->SetDescriptorHeaps(1, hs);
+                                        D3D12_RESOURCE_BARRIER b3[3] = {};
+                                        for (int i = 0; i < 3; ++i)
+                                            b3[i].Transition = {oit[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                                        r.list->ResourceBarrier(3, b3);
+                                        r.list->SetComputeRootSignature(t3Root.Get());
+                                        r.list->SetComputeRootDescriptorTable(0, gpuAt(1230));
+                                        const float kv[4] = {0.75f, 0, 0, 0};
+                                        r.list->SetComputeRoot32BitConstants(1, 4, kv, 0);
+                                        r.list->SetComputeRootConstantBufferView(2, cb->GetGPUVirtualAddress());
+                                        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+                                        for (auto& x : b3) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                                        r.list->ResourceBarrier(3, b3);
+                                        r.list->Close();
+                                        ID3D12CommandList* lists[] = {r.list.Get()};
+                                        r.queue->ExecuteCommandLists(1, lists);
+                                        r.wait();
+                                    }
+                                    for (int k = 0; k < 6; ++k) mv::frame_from(g, 1.0, 0);  // (the rows read back)
+                                    mv::focus_aa_trace_for_tests(false);
+                                    uint64_t h2 = 14695981039346656037ull;
+                                    for (const uint8_t c : tcs2) h2 = (h2 ^ c) * 1099511628211ull;
+                                    char file[40];
+                                    std::snprintf(file, sizeof(file), "cs_%016llx.dxil",
+                                                  static_cast<unsigned long long>(h2));
+                                    const std::filesystem::path saved =
+                                        std::filesystem::path(simqvfr::log_directory()) / L"mv12-aa-trace" / file;
+                                    std::error_code fec;
+                                    const uintmax_t savedBytes = std::filesystem::file_size(saved, fec);
+                                    const int shaderLines = log_count_here("focus aa: trace shader:") - n0,
+                                              argLines = log_count_here("focus aa: trace args:") - args0;
+                                    const std::string notKept = log_last_here("not saved: its bytes weren't kept");
+                                    const std::string argsLine = log_last_here("focus aa: trace args:");
+                                    const std::string cbLine = log_last_here("focus aa: trace cb values:");
+                                    const bool shaderOk =
+                                        !fec && savedBytes == tcs2.size() && shaderLines == 1 && argLines == 1 &&
+                                        !notKept.empty() &&
+                                        argsLine.find("p1 constants: 0=0x3f400000(0.75)") != std::string::npos &&
+                                        argsLine.find("p2 CBV 0x") != std::string::npos &&
+                                        cbLine.find("r0 = (1.5, 2.5, 3.5, 4.5") != std::string::npos &&
+                                        cbLine.find("r3 = (13, 14, 15, 16.25") != std::string::npos &&
+                                        errors("focus aa trace shaders") == 0;
+                                    std::printf(
+                                        "d3d12 multiview gate focus aa trace shaders: saved=%llu B of %zu, shader "
+                                        "lines=%d, args lines=%d, not-kept said=%d, cb rows said=%d -> %s\n",
+                                        static_cast<unsigned long long>(fec ? 0 : savedBytes), tcs2.size(), shaderLines,
+                                        argLines, notKept.empty() ? 0 : 1, cbLine.empty() ? 0 : 1,
+                                        shaderOk ? "PASS" : "CHECK");
+                                    std::printf("     log: %s\n     log: %s\n     log: %s\n     log: %s\n",
+                                                log_last_here("focus aa: trace shader:").c_str(), notKept.c_str(),
+                                                argsLine.c_str(), cbLine.c_str());
+                                    check(shaderOk,
+                                          "focus aa trace: a named pass's shader saved once beside the log, its root "
+                                          "arguments and root CBV rows said once; one made before the key said "
+                                          "not kept");
+                                    std::filesystem::remove(saved, fec);
+                                }
                             }
                             // Refused forms (their lines checked for the binding, the view and the room); the control.
                             mv::frame_from(g, 1.0, 0);
