@@ -46,6 +46,7 @@
 #include "log.h"
 #include "quad/focus_images.h"
 #include "quad/focus_turn.h"
+#include "crash_print.h"
 #include "test_util.h"
 
 extern "C" size_t simqvfr_slot_OMSetBlendFactor(void);  // (src/probe/d3d12_vtable_index.c)
@@ -58,98 +59,6 @@ namespace dxil = simqvfr::dxil;
 namespace prof = simqvfr::mv12::prof;
 
 namespace {
-
-// What a code is, for the CRASH line (0x87D: facility D3D12, raised by the debug layer, e.g. a pass bound with a view
-// of a released resource; the exit code is then 0x87D, 125 in a shell that keeps its low byte).
-const char* crash_name(DWORD code) {
-    switch (code) {
-        case EXCEPTION_ACCESS_VIOLATION:
-            return "access violation";
-        case EXCEPTION_STACK_OVERFLOW:
-            return "stack overflow";
-        case 0xC0000409:
-            return "fail fast (/GS, CFG or a runtime check)";
-        case 0xC0000374:
-            return "heap corruption";
-        case EXCEPTION_ILLEGAL_INSTRUCTION:
-            return "illegal instruction";
-        case 0xE06D7363:
-            return "C++ exception not caught";
-        case 0x87D:
-            return "raised by the D3D12 debug layer (see the D3D12 ERROR line above)";
-        default:
-            return "unhandled exception";
-    }
-}
-// "module+0xoffset" of an address (no PDB needed: a system module's frames named too).
-void module_offset(DWORD64 address, char* out, size_t size) {
-    HMODULE m = nullptr;
-    char path[MAX_PATH] = {};
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(address), &m) &&
-        GetModuleFileNameA(m, path, MAX_PATH)) {
-        const char* name = std::strrchr(path, '\\');
-        std::snprintf(out, size, "%s+0x%llx", name ? name + 1 : path,
-                      static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(m)));
-    } else {
-        std::snprintf(out, size, "?");
-    }
-}
-// A crash in the test process: its stack printed (symbols from the PDBs beside the binary) before the process ends,
-// so a fault seen once in a run says where it was.
-LONG WINAPI crash_print(EXCEPTION_POINTERS* e) {
-    const DWORD code = e->ExceptionRecord->ExceptionCode;
-    static LONG once = 0;
-    if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
-    char where[MAX_PATH + 32];
-    module_offset(reinterpret_cast<DWORD64>(e->ExceptionRecord->ExceptionAddress), where, sizeof(where));
-    std::printf("CRASH 0x%08lx %s at %p %s (thread %lu)", code, crash_name(code), e->ExceptionRecord->ExceptionAddress,
-                where, GetCurrentThreadId());
-    if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
-        std::printf(" %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
-                    reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
-    std::printf("\n");
-    const HANDLE p = GetCurrentProcess();
-    SymInitialize(p, nullptr, TRUE);
-    CONTEXT c = *e->ContextRecord;
-    STACKFRAME64 f{};
-    f.AddrPC = {c.Rip, 0, AddrModeFlat};
-    f.AddrFrame = {c.Rbp, 0, AddrModeFlat};
-    f.AddrStack = {c.Rsp, 0, AddrModeFlat};
-    for (int i = 0; i < 40 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, p, GetCurrentThread(), &f, &c, nullptr,
-                                          SymFunctionTableAccess64, SymGetModuleBase64, nullptr);
-         ++i) {
-        alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256] = {};
-        auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
-        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
-        sym->MaxNameLen = 255;
-        DWORD64 off = 0;
-        IMAGEHLP_LINE64 line{sizeof(line)};
-        DWORD lineOff = 0;
-        const bool named = SymFromAddr(p, f.AddrPC.Offset, &off, sym);
-        const bool lined = SymGetLineFromAddr64(p, f.AddrPC.Offset, &lineOff, &line);
-        char module[MAX_PATH + 32];
-        module_offset(f.AddrPC.Offset, module, sizeof(module));
-        std::printf("CRASH   #%02d %p %s %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset), module,
-                    named ? sym->Name : "?", static_cast<unsigned long long>(off), lined ? line.FileName : "",
-                    lined ? line.LineNumber : 0ul);
-    }
-    std::fflush(stdout);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-// First chance, for the faults something might swallow on the way.
-LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
-    const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 &&
-        code != EXCEPTION_ILLEGAL_INSTRUCTION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    return crash_print(e);
-}
-// Any exception nobody handles (the debug layer's 0x87D ended the run without a line before this).
-LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* e) {
-    crash_print(e);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
 
 // A folder of this test process's own under the temp folder (its id in the name): two runs at once never empty or
 // half-write each other's caches. Removed at the end of the run.
@@ -20303,8 +20212,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (every printed line out, also when the run ends abruptly)
-    AddVectoredExceptionHandler(1, crash_stack);
-    SetUnhandledExceptionFilter(crash_unhandled);
+    install_crash_print();
     logic_checks();
     post_logic_checks();
     dlss_logic_checks();

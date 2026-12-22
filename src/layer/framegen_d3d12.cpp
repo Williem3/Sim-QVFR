@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "engine/d3d12_multiview.h"
 #include "log.h"
@@ -144,10 +145,18 @@ bool wait_native_fence(NativeD3D12& n, UINT64 val, DWORD ms) {
         return false;
     if (done >= val)
         return true;
-    if (n.fenceEvent && SUCCEEDED(n.fence->SetEventOnCompletion(val, n.fenceEvent)))
-        WaitForSingleObject(n.fenceEvent, ms);
-    done = n.fence->GetCompletedValue();
-    return done != UINT64_MAX && done >= val;
+    if (!n.fenceEvent || FAILED(n.fence->SetEventOnCompletion(val, n.fenceEvent))) return false;
+    // To the deadline: the event is shared, and a timed-out wait's value signals it later (a wake for an older value,
+    // not this one, ended the next wait at once as a timeout).
+    const ULONGLONG deadline = GetTickCount64() + ms;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        WaitForSingleObject(n.fenceEvent, now < deadline ? static_cast<DWORD>(deadline - now) : 0);
+        done = n.fence->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (done >= val) return true;
+        if (GetTickCount64() >= deadline) return false;
+    }
 }
 
 struct Fg12 {
@@ -1808,6 +1817,68 @@ bool framegen_d3d12_native_selftest() {
     return shadersOk && barriersOk && sizeof(WarpConstants) <= kNativeCbStride;
 }
 
+// The WARP self-tests' wait: until the GPU is done with the list, in slices (never on after a timed-out wait: the
+// next scene resets the allocator and rewrites the buffers the list still reads, a fault on WARP's own thread).
+// False only for a removed device (its work is gone).
+namespace {
+std::atomic<DWORD> selftestSliceMs{5000};
+std::atomic<uint32_t> selftestPastSlice{0};
+bool selftest_wait(NativeD3D12& n, ID3D12Device* device, UINT64 val, const char* gate) {
+    const ULONGLONG start = GetTickCount64();
+    uint32_t slices = 0;
+    while (!wait_native_fence(n, val, selftestSliceMs.load())) {
+        if (device->GetDeviceRemovedReason() != S_OK) {
+            logf("framegen %s WARP gate: the device removed while waiting for fence %llu: stopped", gate,
+                 static_cast<unsigned long long>(val));
+            return false;
+        }
+        ++slices;
+    }
+    if (slices) {
+        selftestPastSlice.fetch_add(1);
+        logf(
+            "framegen %s WARP gate: fence %llu done after %llu ms, past %u wait(s) of %lu ms: waited on, nothing "
+            "reused in flight",
+            gate, static_cast<unsigned long long>(val), GetTickCount64() - start, slices, selftestSliceMs.load());
+    }
+    return true;
+}
+}  // namespace
+
+bool framegen_d3d12_fence_wait_selftest(bool& stale, bool& waited) {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warpAdapter;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter))) ||
+        FAILED(D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+        return false;
+    NativeD3D12 n{};
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&n.fence)))) return false;
+    n.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // Value 1 timed out, then reached (its late signal left on the event), then value 2 reached 150 ms into its wait.
+    const bool first = wait_native_fence(n, 1, 0);
+    n.fence->Signal(1);
+    stale = WaitForSingleObject(n.fenceEvent, 0) == WAIT_OBJECT_0;
+    if (stale) SetEvent(n.fenceEvent);  // (put back: the next wait meets it as a game's frame would)
+    ID3D12Fence* f = n.fence.Get();
+    std::thread late([f] {
+        Sleep(150);
+        f->Signal(2);
+    });
+    waited = wait_native_fence(n, 2, 2000);
+    late.join();
+    CloseHandle(n.fenceEvent);
+    return !first;
+}
+
+void framegen_d3d12_selftest_slice_ms(unsigned long ms) {
+    selftestSliceMs = ms;
+}
+uint32_t framegen_d3d12_selftest_past_slice() {
+    return selftestPastSlice.load();
+}
+
 bool framegen_d3d12_native_interp_warp_selftest() {
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
@@ -2127,7 +2198,10 @@ bool framegen_d3d12_native_interp_warp_selftest() {
         n.warpQueue->ExecuteCommandLists(1, lists);
         const UINT64 fv = ++n.fenceValue;
         n.warpQueue->Signal(n.fence.Get(), fv);
-        wait_native_fence(n, fv, 5000);
+        if (!selftest_wait(n, device.Get(), fv, "interp")) {
+            native_shutdown(n);
+            return false;
+        }
 
         uint8_t* pOut = nullptr;
         D3D12_RANGE rr{0, static_cast<SIZE_T>(szRgba)};
@@ -2432,7 +2506,10 @@ bool framegen_d3d12_native_extrap_warp_selftest() {
         n.warpQueue->ExecuteCommandLists(1, lists);
         const UINT64 fv = ++n.fenceValue;
         n.warpQueue->Signal(n.fence.Get(), fv);
-        wait_native_fence(n, fv, 5000);
+        if (!selftest_wait(n, device.Get(), fv, "extrap")) {
+            native_shutdown(n);
+            return false;
+        }
 
         uint8_t* pOut = nullptr;
         D3D12_RANGE rr{0, static_cast<SIZE_T>(szRgba)};
