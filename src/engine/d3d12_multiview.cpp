@@ -865,14 +865,19 @@ class Sentinel final : public IUnknown {
     void* key_;
     uint64_t generation_;
 };
-enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye };
+enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye, kKindCompPs };
+// {5e0a7c3d-41b2-4f86-8d19-c7a2e6f03b44}: a full-screen pipeline whose pixel shader the focus textures' guard keeps
+constexpr GUID kCompPsGuid = {0x5e0a7c3d, 0x41b2, 0x4f86, {0x8d, 0x19, 0xc7, 0xa2, 0xe6, 0xf0, 0x3b, 0x44}};
 
 // {2b8f4c1a-7d3e-4a59-b6e0-9f1c2d3e4a5b}: a resource's liveness (F1b's remade views), beside a room texture's own
 constexpr GUID kLiveGuid = {0x2b8f4c1a, 0x7d3e, 0x4a59, {0xb6, 0xe0, 0x9f, 0x1c, 0x2d, 0x3e, 0x4a, 0x5b}};
 bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation) {
     auto* s = new Sentinel(kind, object, generation);
     // (it holds the sentinel from here)
-    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive ? kLiveGuid : kSentinelGuid, s));
+    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive     ? kLiveGuid
+                                                              : kind == kKindCompPs ? kCompPsGuid
+                                                                                    : kSentinelGuid,
+                                                              s));
     s->Release();
     return ok;
 }
@@ -925,6 +930,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
 void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation);
 void forget_live(ID3D12Resource* r);
 void erase_per_eye(ID3D12PipelineState* pso, uint64_t generation);
+void comp_ps_forget(const void* pso);
 void dropped(int kind, void* key, uint64_t generation) {
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
@@ -934,6 +940,8 @@ void dropped(int kind, void* key, uint64_t generation) {
         forget_heap(static_cast<ID3D12DescriptorHeap*>(key), generation);
     else if (kind == kKindPerEye)
         erase_per_eye(static_cast<ID3D12PipelineState*>(key), generation);
+    else if (kind == kKindCompPs)
+        comp_ps_forget(key);
     else
         forget_live(static_cast<ID3D12Resource*>(key));
 }
@@ -2971,7 +2979,7 @@ void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what) {
 // A pipeline the game made or loaded: what its address held goes; if its vertex shader is a stereo one, a twin job (the
 // stream copied now: the game's desc is only valid during its call) and a sentinel that drops the twin with it.
 void comp_ps_forget(const void* pso);
-void comp_ps_keep(const void* pso, const StreamCopy& stream);
+void comp_ps_keep(ID3D12PipelineState* pso, const StreamCopy& stream);
 void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_t size) {
     if (!object || ownCalls) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
@@ -3215,16 +3223,20 @@ struct CompGuard {
     std::pair<uint64_t, uint64_t> hash{};  // vs, ps
     dxil::FinalPassReads reads;
 };
+// Bounded: the bytecode only until it is read (the answer kept, a few hundred bytes), let go with its pipeline
+// (a sentinel), at most kCompPsMost bytes waiting at once (past it a pipeline's isn't kept: refused if made again).
 SRWLOCK compPsLock = SRWLOCK_INIT;
 std::unordered_map<const void*, std::shared_ptr<const std::vector<uint8_t>>> compPs;  // under compPsLock
+uint64_t compPsBytes = 0;                                                             // under compPsLock
+constexpr uint64_t kCompPsMost = 16ull << 20;
 std::unordered_map<const void*, std::shared_ptr<const CompGuard>> compGuards;         // under compPsLock
 void comp_ps_forget(const void* pso) {
     AcquireSRWLockExclusive(&compPsLock);
-    compPs.erase(pso);
+    if (const auto it = compPs.find(pso); it != compPs.end()) compPsBytes -= it->second->size(), compPs.erase(it);
     compGuards.erase(pso);
     ReleaseSRWLockExclusive(&compPsLock);
 }
-void comp_ps_keep(const void* pso, const StreamCopy& stream) {
+void comp_ps_keep(ID3D12PipelineState* pso, const StreamCopy& stream) {
     if (stream.psAt == SIZE_MAX) return;
     if (stream.layoutAt != SIZE_MAX) {
         D3D12_INPUT_LAYOUT_DESC il{};
@@ -3236,8 +3248,25 @@ void comp_ps_keep(const void* pso, const StreamCopy& stream) {
     const auto* p = static_cast<const uint8_t*>(ps.pShaderBytecode);
     auto bytes = std::make_shared<const std::vector<uint8_t>>(p, p + ps.BytecodeLength);
     AcquireSRWLockExclusive(&compPsLock);
-    compPs[pso] = std::move(bytes);
+    const bool room = compPsBytes + bytes->size() <= kCompPsMost;
+    if (room) {
+        if (const auto it = compPs.find(pso); it != compPs.end()) compPsBytes -= it->second->size();
+        compPsBytes += bytes->size();
+        compPs[pso] = std::move(bytes);
+    }
+    const size_t n = compPs.size();
+    const uint64_t total = compPsBytes;
     ReleaseSRWLockExclusive(&compPsLock);
+    if (!room) {
+        static std::atomic<bool> fullSaid{false};
+        if (!fullSaid.exchange(true))
+            logf(
+                "d3d12 multiview: focus textures: the guard's kept pixel shaders are at their bound (%zu, %llu KB): a "
+                "full-screen pipeline made past it is refused if a set would make its pass again",
+                n, static_cast<unsigned long long>(total >> 10));
+        return;
+    }
+    attach_sentinel(pso, kKindCompPs, 0);
 }
 // The guard's reading of a pipeline: null when its pixel shader wasn't kept (made before the key, or not full-screen).
 std::shared_ptr<const CompGuard> comp_guard(const void* pso) {
@@ -3272,6 +3301,7 @@ std::shared_ptr<const CompGuard> comp_guard(const void* pso) {
     std::shared_ptr<const CompGuard> done = g;
     AcquireSRWLockExclusive(&compPsLock);
     compGuards[pso] = done;
+    if (const auto it = compPs.find(pso); it != compPs.end()) compPsBytes -= it->second->size(), compPs.erase(it);
     ReleaseSRWLockExclusive(&compPsLock);
     return done;
 }
@@ -22279,6 +22309,11 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
 }
 void focus_textures_scale_off(bool off) {
     compScaleOff.store(off);
+}
+void focus_textures_kept(size_t& shaders, uint64_t& bytes, size_t& answers) {
+    AcquireSRWLockShared(&compPsLock);
+    shaders = compPs.size(), bytes = compPsBytes, answers = compGuards.size();
+    ReleaseSRWLockShared(&compPsLock);
 }
 void focus_textures_hand_hold_off(bool off) {
     compHandHoldOff.store(off);

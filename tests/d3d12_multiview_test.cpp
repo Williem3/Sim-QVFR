@@ -14103,6 +14103,23 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     r.device->CreateGraphicsPipelineState(&apd, IID_PPV_ARGS(&acePso));
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC ppd = tp;  // (kPostPs: reads A at SV_Position)
                     r.device->CreateGraphicsPipelineState(&ppd, IID_PPV_ARGS(&posPso));
+                    {  // The guard's kept pixel shaders: let go with their pipeline; read ones keep only the answer.
+                        size_t kn0 = 0, ka0 = 0, kn1 = 0, ka1 = 0, kn2 = 0, ka2 = 0;
+                        uint64_t kb0 = 0, kb1 = 0, kb2 = 0;
+                        mv::focus_textures_kept(kn0, kb0, ka0);
+                        ComPtr<ID3D12PipelineState> brief;
+                        r.device->CreateGraphicsPipelineState(&apd, IID_PPV_ARGS(&brief));
+                        mv::focus_textures_kept(kn1, kb1, ka1);
+                        brief.Reset();
+                        mv::focus_textures_kept(kn2, kb2, ka2);
+                        const bool keptOk = kn1 == kn0 + 1 && kb1 > kb0 && kn2 == kn0 && kb2 == kb0;
+                        std::printf(
+                            "d3d12 multiview gate focus-textures kept shaders: %zu kept (%llu bytes) -> one more %zu "
+                            "(%llu) -> released %zu (%llu) -> %s\n",
+                            kn0, static_cast<unsigned long long>(kb0), kn1, static_cast<unsigned long long>(kb1), kn2,
+                            static_cast<unsigned long long>(kb2), keptOk ? "PASS" : "CHECK (see the numbers)");
+                        check(keptOk, "focus textures: a kept pixel shader goes with its pipeline");
+                    }
                     // The non-colour room M (R16G16_FLOAT, the atlas's size: a flags room), cleared before each pass.
                     D3D12_RESOURCE_DESC md = colour->GetDesc();
                     md.DepthOrArraySize = 1;
@@ -14304,6 +14321,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         ftOk ? "PASS" : "CHECK (see the numbers)");
                     std::printf("     log: %s\n", log_last("focus textures: the final pass's pipeline").c_str());
                     std::printf("     log: %s\n", log_last("focus textures: guard read pipeline").c_str());
+                    {
+                        size_t kn = 0, ka = 0;
+                        uint64_t kb = 0;
+                        mv::focus_textures_kept(kn, kb, ka);
+                        std::printf("     kept: %zu pixel shader(s) not read yet, %llu bytes; %zu answer(s)\n", kn,
+                                    static_cast<unsigned long long>(kb), ka);
+                    }
                     std::printf(
                         "d3d12 multiview gate focus-textures final pass control: the atlas's viewport, wrong=%d -> "
                         "%s\n",
