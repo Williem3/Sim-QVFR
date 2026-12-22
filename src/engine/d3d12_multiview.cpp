@@ -4566,6 +4566,10 @@ std::atomic<uint32_t> grpTest{0};
 constexpr uint32_t kGrpTestNoConsts = 1u << 30, kGrpTestReversed = 1u << 31;
 constexpr uint32_t kGrpTestPassStays = 1u << 28, kGrpTestNoAfterEi = 1u << 29;
 constexpr uint32_t kGrpTestHooksRefused = 1u << 27, kGrpTestNoPutBack = 1u << 26;
+// (a replayed ExecuteIndirect's resets not marked: constants and buffers; root views)
+constexpr uint32_t kGrpTestNoEiMark = 1u << 25, kGrpTestNoEiMarkViews = 1u << 24;
+std::atomic<uint64_t> grpViewsBack{0};                                    // root views the put-back set again
+bool signature_layout(ID3D12CommandSignature* sig, IndirectLayout& out);  // (below)
 constexpr uint32_t kGroupMostDraws = 2048;
 void group_flush(List* l, ListState& s, uint8_t why);
 void group_said(bool change);
@@ -7790,6 +7794,33 @@ void group_flush(List* l, ListState& s, uint8_t why) {
             touched |= bit;
             if (our) ours |= bit;
         };
+        // After a replayed ExecuteIndirect: what its signature sets is as D3D12 leaves it (null, 0), changed by the
+        // replay. The last one's reset is logged after its draw, past where the replay stops: without this the
+        // put-back skips what the game set after it (a root argument no other op of the replay touched).
+        const auto ei_replayed = [&](ID3D12CommandSignature* sig) {
+            IndirectLayout lay;
+            if (!signature_layout(sig, lay) || lay.compute) return;
+            for (uint8_t k = 0; k < lay.setN; ++k) {
+                const IndirectSet& x = lay.sets[k];
+                const uint64_t bit = x.index < 64 ? 1ull << x.index : 0;
+                const bool view = x.what == kSetCbv || x.what == kSetSrv || x.what == kSetUav;
+                if ((test & (view ? kGrpTestNoEiMarkViews : kGrpTestNoEiMark)) != 0) continue;
+                if (x.what == kSetVb) {
+                    if (x.index < 16) vbs |= 1u << x.index;
+                } else if (x.what == kSetIb) {
+                    ib = true;
+                } else if (bit && (x.what == kSetConsts || view)) {
+                    kind[x.index] = x.what == kSetConsts ? kParamConsts
+                                    : x.what == kSetCbv  ? kParamCbv
+                                    : x.what == kSetSrv  ? kParamSrv
+                                                         : kParamUav;
+                    val[x.index] = 0;
+                    set |= bit;
+                    touched |= bit;
+                    ours &= ~bit;
+                }
+            }
+        };
         const auto apply = [&](const GroupOp& op) {
             switch (op.kind) {
                 case kGopRoot: {
@@ -7855,6 +7886,7 @@ void group_flush(List* l, ListState& s, uint8_t why) {
             for (uint32_t m = d.vbMoved, k = 0; m; m &= m - 1, ++k)
                 l->IASetVertexBuffers(static_cast<UINT>(std::countr_zero(m)), 1, &g.vbViews[d.vbAt + moved + k]);
             vbs |= d.vbMoved;
+            if (d.kind == 2) ei_replayed(d.sig);
         };
         if (!reversed) {  // (up to the last draw: what the game set after it is in the list already, the put-back)
             size_t end = 0;
@@ -7876,6 +7908,7 @@ void group_flush(List* l, ListState& s, uint8_t why) {
                 psoOriginal(l, now);
             if (rootMoved && root != s.gfxRoot && s.gfxRoot) l->SetGraphicsRootSignature(s.gfxRoot);
             const uint64_t back = rootMoved ? g.set : touched & g.set;
+            uint64_t viewsBack = 0;
             for (uint64_t m = back; m; m &= m - 1) {
                 const UINT i = static_cast<UINT>(std::countr_zero(m));
                 switch (g.kind[i]) {
@@ -7883,13 +7916,13 @@ void group_flush(List* l, ListState& s, uint8_t why) {
                         l->SetGraphicsRootDescriptorTable(i, {g.val[i]});
                         break;
                     case kParamCbv:
-                        if (g.val[i]) l->SetGraphicsRootConstantBufferView(i, g.val[i]);
+                        if (g.val[i]) l->SetGraphicsRootConstantBufferView(i, g.val[i]), ++viewsBack;
                         break;
                     case kParamSrv:
-                        if (g.val[i]) l->SetGraphicsRootShaderResourceView(i, g.val[i]);
+                        if (g.val[i]) l->SetGraphicsRootShaderResourceView(i, g.val[i]), ++viewsBack;
                         break;
                     case kParamUav:
-                        if (g.val[i]) l->SetGraphicsRootUnorderedAccessView(i, g.val[i]);
+                        if (g.val[i]) l->SetGraphicsRootUnorderedAccessView(i, g.val[i]), ++viewsBack;
                         break;
                     case kParamConsts:
                         for (uint64_t c = s.gfxConsts ? s.gfxConstSet[i] : 0; c;) {
@@ -7918,6 +7951,7 @@ void group_flush(List* l, ListState& s, uint8_t why) {
             if (ib) l->IASetIndexBuffer(s.hasIb ? &s.ib : nullptr);
             if (blend) l->OMSetBlendFactor(s.blend);
             if (stencil) l->OMSetStencilRef(s.stencilRef);
+            grpViewsBack.fetch_add(viewsBack, std::memory_order_relaxed);
         }
     }
     if (why == kGrpTargets || why == kGrpClose)
@@ -24565,6 +24599,7 @@ FocusGroupCounts focus_group_counts() {
     c.binds = compBinds.load();
     for (int i = 0; i < kGrpWhys; ++i) c.flushes[i] = grpFlushes[i].load();
     for (int i = 0; i < kKeeps; ++i) c.kept[i] = grpKept[i].load();
+    c.viewsBack = grpViewsBack.load();
     return c;
 }
 void focus_group_test(uint32_t bits) {

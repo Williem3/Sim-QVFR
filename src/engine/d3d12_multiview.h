@@ -517,10 +517,12 @@ struct FocusGroupCounts {
     uint64_t groups = 0, draws = 0, binds = 0;
     uint64_t flushes[16] = {};
     uint64_t kept[8] = {};
+    uint64_t viewsBack = 0;  // root views the put-back set again
 };
 FocusGroupCounts focus_group_counts();
-// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 26: the
-// replay's put-back left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
+// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 24 / 1 << 25:
+// a replayed ExecuteIndirect's resets not marked (root views / constants and buffers); 1 << 26: the replay's put-back
+// left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
 // the bindings an ExecuteIndirect leaves reset not followed; 1 << 30: the root constants not replayed; 1 << 31: the
 // draws replayed in reverse order.
 void focus_group_test(uint32_t bits);
