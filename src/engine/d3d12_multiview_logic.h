@@ -216,6 +216,16 @@ inline void focus_drawn_size(uint32_t outW, uint32_t outH, float share, uint32_t
     };
     w = drawn(outW), h = drawn(outH);
 }
+// Focus quality: the focus views drawn smaller than focus AA's output (outW/outH set and larger).
+inline bool focus_upscaled(const Geometry& g) {
+    return g.outW && g.outH && (g.outW != g.focusW || g.outH != g.focusH);
+}
+// The geometry as focus AA's output lays the focus views out (focusW/H the output's size): the final pass's target,
+// viewport and scissor, the focus image. As it is at DLAA.
+inline Geometry out_geometry(Geometry g) {
+    if (focus_upscaled(g)) g.focusW = g.outW, g.focusH = g.outH;
+    return g;
+}
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).
 inline void axis_ndc(const float (&t)[4], float (&out)[2]) {

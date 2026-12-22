@@ -15955,6 +15955,223 @@ float4 main(float4 pos : SV_Position) : SV_Target { return A.Load(int3(pos.xy, 0
                         lastMv[1], wantMv[0], wantMv[1], jitterBad, seen.jitter[0], seen.jitter[1], told[0], told[1],
                         seen.density[0], expoBad, lastExpo, seen.withExposure,
                         fixtureOk ? "PASS" : "CHECK (see the counts)");
+                    // ---- Focus quality (step 2, the full-size output): the focus views drawn at 50% (32 of 64 a
+                    // view) in focus textures, the mod's upscaler (a stub writing a known pattern at the output's
+                    // size) in our deferred list, the final pass (as ACE's: the scene colour at TEXCOORD) drawn again
+                    // from our output texture at the full 64. Its focus image equal to the pattern laid out per eye,
+                    // and to the same frame at DLAA (64 drawn, no upscale): byte for byte within 1. Control: the
+                    // deferred redraw reading the scene copy (the drawn size): not the pattern.
+                    {
+                        constexpr char kUpVs[] = R"(
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.p = float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.uv = p;
+    return o;
+})";
+                        constexpr char kUpPs[] = R"(
+Texture2D<float4> A : register(t0);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return float4(A.SampleLevel(lin, uv, 0).xyz, 1);
+})";
+                        mv::set_focus_textures(true);  // (before the pipeline: its pixel shader kept for the guard)
+                        mv::focus_textures_settle_ms(0);
+                        const auto uvs = dxil::compile_hlsl(kUpVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &verr);
+                        const auto upPs = dxil::compile_hlsl(kUpPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &verr);
+                        D3D12_GRAPHICS_PIPELINE_STATE_DESC upd = tp;
+                        upd.VS = {uvs.data(), uvs.size()};
+                        upd.PS = {upPs.data(), upPs.size()};
+                        ComPtr<ID3D12PipelineState> upPso;
+                        r.device->CreateGraphicsPipelineState(&upd, IID_PPV_ARGS(&upPso));
+                        // table 720: t0 the scene colour, t1 and t2 the exposure (not read)
+                        r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 720), cpuAt(stage.Get(), 0),
+                                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        for (UINT k = 1; k < 3; ++k)
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 720 + k), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        // the pattern: R x%64/64, G y%64/64, B 0.25 or 0.75 by x < 32, in halves (exact)
+                        auto halfOf = [](float f) -> uint16_t {
+                            if (f == 0.0f) return 0;
+                            int e = 0;
+                            const float m = std::frexp(f, &e);
+                            return static_cast<uint16_t>((e - 1 + 15) << 10 |
+                                                         static_cast<uint16_t>(std::lround((m * 2 - 1) * 1024)));
+                        };
+                        auto patAt = [](UINT x, UINT y, int c) {
+                            return c == 0 ? float(x % 64) / 64 : c == 1 ? float(y % 64) / 64 : x < 32 ? 0.25f : 0.75f;
+                        };
+                        const bool wide = colour->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                                          colour->GetDesc().Format == DXGI_FORMAT_R32G32B32A32_TYPELESS;
+                        ComPtr<ID3D12Resource> pattern = make_filled(  // (the scene colour's format: the output's)
+                            r, wide ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, 256, 256,
+                            wide ? 16 : 8, [&](UINT x, UINT y, uint8_t* t) {
+                                if (wide) {
+                                    const float v[4] = {patAt(x, y, 0), patAt(x, y, 1), patAt(x, y, 2), 1.0f};
+                                    std::memcpy(t, v, 16);
+                                    return;
+                                }
+                                const uint16_t v[4] = {halfOf(patAt(x, y, 0)), halfOf(patAt(x, y, 1)),
+                                                       halfOf(patAt(x, y, 2)), halfOf(1.0f)};
+                                std::memcpy(t, v, 8);
+                            });
+                        struct Pat {
+                            ID3D12Resource* pattern = nullptr;
+                            int calls = 0;
+                            uint32_t w = 0, h = 0, ow = 0, oh = 0;
+                        } pat{pattern.Get()};
+                        const auto patUp = [](void* context, const mv::FocusUpscale& u) -> bool {
+                            auto* p = static_cast<Pat*>(context);
+                            const uint32_t ow = u.outWidth ? u.outWidth : u.width,
+                                           oh = u.outHeight ? u.outHeight : u.height;
+                            if (!u.list || !u.output || ow > 256 || oh > 256) return false;
+                            D3D12_RESOURCE_BARRIER b[2] = {};
+                            b[0].Transition = {u.output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               D3D12_RESOURCE_STATE_COPY_DEST};
+                            b[1].Transition = {p->pattern, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE};
+                            u.list->ResourceBarrier(2, b);
+                            D3D12_TEXTURE_COPY_LOCATION to{u.output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                from{p->pattern, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                            const D3D12_BOX box{0, 0, 0, ow, oh, 1};
+                            u.list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                            for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            u.list->ResourceBarrier(2, b);
+                            ++p->calls;
+                            p->w = u.width, p->h = u.height, p->ow = ow, p->oh = oh;
+                            return true;
+                        };
+                        mv::set_focus_upscaler(patUp, &pat);
+                        auto finalUp = [&]() {  // F as ACE's tonemap: the scene colour at TEXCOORD, the trigger armed
+                            begin(upPso.Get());
+                            D3D12_RESOURCE_BARRIER b2[2] = {};
+                            b2[0].Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            b2[1].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                            r.list->ResourceBarrier(2, b2);
+                            for (int e = 0; e < 2; ++e) {
+                                mv::FocusAaInputs in;
+                                in.list = r.list.Get();
+                                in.eye = e;
+                                in.colour = colour.Get();
+                                in.depth = armDepth;
+                                in.motion = velRoom.Get();
+                                in.gameOutput = colour.Get();
+#ifdef SIMQVFR_MV12_FOCUS_AA_OURS
+                                in.exposure = expoIn.Get();
+#endif
+                                mv::focus_aa_arm(in);
+                            }
+                            r.list->OMSetRenderTargets(1, &swRtv, FALSE, nullptr);
+                            const D3D12_RECT sc{0, 0, LONG(kAtlasW), LONG(kEye)};
+                            r.list->RSSetViewports(1, &whole);
+                            r.list->RSSetScissorRects(1, &sc);
+                            r.list->SetGraphicsRootSignature(gRoot.Get());
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(720));
+                            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            r.list->DrawInstanced(3, 1, 0, 0);
+                            for (auto& x : b2) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+                            r.list->ResourceBarrier(2, b2);
+                            run();
+                        };
+                        auto frameUp = [&](float share) {
+                            g.renderScale = share;
+                            record(true);
+                            velocityPass();
+                            if (afterVelocity) afterVelocity();  // (the packing pass, when the fixture runs one)
+                            finalUp();
+                            mv::frame_from(g, 2.0, 0);  // (64 a view: the eye's whole width)
+                        };
+                        // The image: its size, its pixels against the pattern per eye (out x out a view).
+                        struct Img {
+                            UINT w = 0, h = 0;
+                            std::vector<uint8_t> q;
+                        };
+                        auto imgNow = [&]() {
+                            Img out;
+                            ID3D12Resource* img = nullptr;
+                            D3D12_RESOURCE_STATES st{};
+                            if (!mv::debug_image(img, st) || !img || img->GetDesc().Width > 128) return out;
+                            out.w = UINT(img->GetDesc().Width), out.h = img->GetDesc().Height;
+                            out.q = bytes8(img, st, out.w, out.h, img->GetDesc().Format);
+                            return out;
+                        };
+                        auto patWrong = [&](const Img& im) {
+                            if (im.q.empty()) return -1;
+                            const UINT ow = im.w / 2;
+                            int n = 0;
+                            for (UINT y = 0; y < im.h; ++y)
+                                for (UINT x = 0; x < im.w; ++x)
+                                    for (int c = 0; c < 3; ++c)
+                                        n += close_to(im.q[y * 512 + x * 4 + c] / 255.0, srgb(patAt(x % ow, y, c)),
+                                                      2.5 / 255)
+                                                 ? 0
+                                                 : 1;
+                            return n;
+                        };
+                        auto apart = [](const Img& a, const Img& b) {  // (bytes more than 1 apart; -1: sizes differ)
+                            if (a.w != b.w || a.h != b.h || a.q.empty()) return -1;
+                            int n = 0;
+                            for (UINT y = 0; y < a.h; ++y)
+                                for (UINT x = 0; x < a.w * 4; ++x)
+                                    n += std::abs(int(a.q[y * 512 + x]) - int(b.q[y * 512 + x])) > 1 ? 1 : 0;
+                            return n;
+                        };
+                        (void)errors("focus quality output before");
+                        for (int i = 0; i < 6; ++i) frameUp(1.0f);
+                        const Img dlaa = imgNow();
+                        const int dlaaWrong = patWrong(dlaa);
+                        uint32_t upW0 = 0, upH0 = 0;
+                        mv::focus_upscale_texture_size(upW0, upH0);
+                        // (few frames in focus textures: the final pass's focus-textures line has 8 to say in all, and
+                        // the gates after this one count theirs)
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        const Img half = imgNow();
+                        const int halfWrong = patWrong(half), halfApart = apart(half, dlaa);
+                        uint32_t upW = 0, upH = 0;
+                        mv::focus_upscale_texture_size(upW, upH);
+                        const Pat seenHalf = pat;
+                        const std::string upLine = log_last("focus upscale: our output texture");
+                        const std::string redrawLine = log_last("focus upscale: deferred: the final pass drawn again");
+                        const int upErr = errors("focus quality output");
+                        mv::focus_upscale_scene_for_tests(true);  // (control: the scene copy read in its place)
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        const Img ctl = imgNow();
+                        const int ctlWrong = patWrong(ctl);
+                        mv::focus_upscale_scene_for_tests(false);
+                        for (int i = 0; i < 4; ++i) frameUp(1.0f);
+                        uint32_t upW1 = 0, upH1 = 0;
+                        mv::focus_upscale_texture_size(upW1, upH1);
+                        const bool upOk = dlaaWrong == 0 && halfWrong == 0 && halfApart == 0 && half.w == 128 &&
+                                          half.h == 64 && upW0 == 0 && upW == 128 && upH == 64 && upW1 == 0 &&
+                                          seenHalf.w == 32 && seenHalf.ow == 64 && seenHalf.oh == 64 &&
+                                          !redrawLine.empty() && upErr == 0;
+                        std::printf(
+                            "d3d12 multiview gate focus quality output: DLAA image %ux%u pattern_wrong=%d output "
+                            "texture=%ux%u; 50%% image %ux%u pattern_wrong=%d apart_from_DLAA=%d output texture=%ux%u "
+                            "(upscaler given %ux%u -> %ux%u, %d calls); back at DLAA output texture=%ux%u; errors=%d "
+                            "-> %s\n",
+                            dlaa.w, dlaa.h, dlaaWrong, upW0, upH0, half.w, half.h, halfWrong, halfApart, upW, upH,
+                            seenHalf.w, seenHalf.h, seenHalf.ow, seenHalf.oh, seenHalf.calls, upW1, upH1, upErr,
+                            upOk ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("     log: %s\n     log: %s\n", upLine.c_str(), redrawLine.c_str());
+                        std::printf("     log: %s\n", log_last("focus upscale: on:").c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality output control: the deferred redraw from the scene "
+                            "copy, pattern_wrong=%d -> %s\n",
+                            ctlWrong, ctlWrong > 0 ? "FAIL as it must" : "CHECK (the pattern without our texture)");
+                        check(upOk && ctlWrong > 0,
+                              "focus quality: below DLAA the upscaler's output at the full size reaches the focus "
+                              "image through our output texture, equal to DLAA's; the scene copy alone doesn't");
+                        g.renderScale = 1.0f;
+                        mv::set_focus_textures(false);
+                        frameAce(true);
+                    }
                     mv::set_focus_upscaler(nullptr, nullptr);
                     mv::set_focus_aa_for_tests(false, 0);
                     mv::set_stages(mv::kStagePost, false);

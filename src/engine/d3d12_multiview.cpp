@@ -411,6 +411,7 @@ enum Said {
     kSayCompKept,        // (... rooms checked again, every texture reused: the set and its epoch kept)
     kSayCompFreed,       // (... the set let go after a failed larger one: freed, that size asked again)
     kSayCompView,        // (... a room read through a view other than a 2D one of its only mip: how it is remade)
+    kSayFocusUpscale,    // (focus quality: the deferred redraw from focus AA's output at the output's size)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -5106,6 +5107,11 @@ struct PostPlan {
     uint64_t compEpoch = 0;
     Companion* compReads[8] = {};
     uint32_t nCompReads = 0;
+    // Focus quality (below DLAA): our texture of focus AA's output at the output's size (the scene copy stays the drawn
+    // size), and the tables remade again reading it in the scene copy's place: the deferred redraw's.
+    ID3D12Resource* upTex = nullptr;
+    Swap upSwaps[8];
+    uint32_t nUpSwaps = 0;
 };
 // What became of a draw or dispatch at stage 1.
 enum class PostOutcome {
@@ -8498,6 +8504,8 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
     // (sub >= 0: a texture of ours as given, e.g. the final pass's, of the focus textures' size with a set)
     if ((ls.comp && sub < 0 && !comp) || (g.companion && !comp && sub < 0)) return comp_skip(kCompSkipNoTexture);
     const bool compSize = comp || (g.companion && sub >= 0);
+    // (focus quality: the final pass's texture is at focus AA's output size; the focus image then that size too)
+    if (sub >= 0 && g.companion) g = out_geometry(g);
     const uint32_t rawW = compSize ? 2 * g.focusW : 2 * g.eyeW, rawH = compSize ? g.focusH : g.eyeH;
     ComPtr<ID3D12Resource> raw;
     {
@@ -10625,6 +10633,11 @@ struct Post {
     std::mutex sceneLock;
     ComPtr<ID3D12Resource> sceneTex;  // (under sceneLock)
     D3D12_RESOURCE_DESC sceneMade{};  // (under sceneLock)
+    // Focus quality: focus AA's output at the output's size (2 x outW by outH, the scene copy's format), the final pass's
+    // colour in the deferred redraw (under sceneLock); its bytes in the focus memory figure.
+    ComPtr<ID3D12Resource> upTex;
+    D3D12_RESOURCE_DESC upMade{};
+    std::atomic<uint64_t> upBytes{0};
     // The chain off with a display-referred final input (display_tail): the rooms of its display tail as the last final
     // pass found them, the frame it did, and the frame each one's slice 1 was last drawn by its pass made again; the
     // final pass's last input (B3: the pass kept single that writes it is the one named when held).
@@ -10783,6 +10796,46 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
             "pass ended",
             static_cast<void*>(target), static_cast<int>(room.format), room.samples,
             ms ? "resolved whole" : "copied (the focus views)");
+}
+
+// Focus quality: our texture of focus AA's output at the output's size (2 x outW by outH, `scene`'s format; a shader
+// resource at rest), made or reused. Null with why (the memory guard, refused).
+std::atomic<bool> upSceneForTests{false};  // (the tests' control: the deferred redraw reads the scene copy)
+ID3D12Resource* up_texture(const Geometry& g, ID3D12Resource* scene, const char*& why) {
+    const D3D12_RESOURCE_DESC sd = scene->GetDesc();
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                0,
+                                2ull * g.outW,
+                                g.outH,
+                                1,
+                                1,
+                                sd.Format,
+                                {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_NONE};
+    std::lock_guard<std::mutex> lock(post.sceneLock);
+    const D3D12_RESOURCE_DESC& m = post.upMade;
+    if (post.upTex && m.Width == d.Width && m.Height == d.Height && m.Format == d.Format) return post.upTex.Get();
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> made;
+    Own own;
+    const uint64_t bytes = alloc_bytes(device.Get(), d);
+    if (!vram_room_for(device.Get(), bytes, kVramFinal) ||
+        FAILED(
+            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr, IID_PPV_ARGS(&made)))) {
+        why = "focus upscale: our output texture not made (the memory guard, or refused)";
+        return nullptr;
+    }
+    bury(std::move(post.upTex));  // (lists recorded before may still read it)
+    post.upTex = made;
+    post.upMade = d;
+    post.upBytes.store(bytes, std::memory_order_relaxed);
+    logf(
+        "d3d12 multiview: focus upscale: our output texture %llux%u fmt %d made (%.1f MB): focus AA writes the focus "
+        "views there at %ux%u each, the final pass in our deferred list reads it (the scene copy stays %ux%u)",
+        static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format), bytes / (1024.0 * 1024.0),
+        g.outW, g.outH, static_cast<unsigned>(sd.Width), sd.Height);
+    return made.Get();
 }
 
 // focus_aa's deferred list reads its inputs from textures of ours, never from the game's rooms: the scene colour
@@ -18748,7 +18801,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
         if (!why) why = final_viewport(g, lay, s.vps[0], s.finalTarget.w, s.finalTarget.h, atlasVp);
         plan.comp = s.comp != nullptr;
         plan.compEpoch = s.compEpoch;
-        if (!why && plan.comp && !comp_draw_area(g, atlasVp, plan.vp, plan.sc)) {
+        // (focus quality: over the output's size, focus AA's; the drawn size at DLAA)
+        if (!why && plan.comp && !comp_draw_area(out_geometry(g), atlasVp, plan.vp, plan.sc)) {
             why = "focus textures: the final pass isn't drawn over the whole atlas (per eye): the set refused";
             comp_refuse_pass(s, "a final pass not drawn over the whole atlas (a per-eye viewport)");
         }
@@ -18782,6 +18836,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             transient = kTrComp;
         }
         if (!why) plan.sceneTex = sceneTex;
+        // (focus quality: focus AA's output at the output's size, read in the deferred redraw)
+        if (!why && sceneTex && plan.comp && focus_upscaled(g)) plan.upTex = up_texture(g, sceneTex, why);
         if (!why && sceneInput && !room_of(sceneInput)) {
             // (fed from the scene copy: not a veil to resample, not an atlas-size read in the eye layout)
             veils.erase(std::remove_if(veils.begin(), veils.end(),
@@ -18895,6 +18951,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                     rep.w = c->w, rep.h = c->h;
                 else if (sceneTex && (!isRoom || sceneTakes(rec, room)))
                     rep.w = static_cast<uint32_t>(sceneTex->GetDesc().Width), rep.h = sceneTex->GetDesc().Height;
+                if (plan.upTex && sceneTex && (!isRoom || sceneTakes(rec, room)))  // (the deferred redraw's read)
+                    rep.w = static_cast<uint32_t>(plan.upTex->GetDesc().Width), rep.h = plan.upTex->GetDesc().Height;
                 if (isRoom && !sceneTakes(rec, room)) {
                     if (!comp_of(s, rec.resource)) {  // (made after the set: the next set has it)
                         comp_skip(kCompSkipNoTexture);
@@ -18933,7 +18991,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 if (!named) compWhy = "a replaced read whose shader register isn't in its table's ranges";
             }
         }
-        if (!why && !compWhy) compWhy = comp_guard_why(s, replaced, 2 * g.focusW, g.focusH);
+        // (focus quality: the final pass's target at the output's size, the composite's at the drawn size)
+        const Geometry tg = finalPass ? out_geometry(g) : g;
+        if (!why && !compWhy) compWhy = comp_guard_why(s, replaced, 2 * tg.focusW, tg.focusH);
         if (!why && compWhy) {
             comp_refuse_pass(s, compWhy, compDetail.empty() ? nullptr : compDetail.c_str());
             why = "focus textures: the guard refused this pass (the set refused)";
@@ -19017,6 +19077,52 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 why = slotWhy;
         }
         plan.swaps[plan.nSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
+    }
+    // Focus quality: the same tables remade again with our output texture in the scene copy's place (the deferred
+    // redraw's; the game's list keeps the scene copy's).
+    plan.nUpSwaps = 0;
+    for (uint32_t u = 0; u < nUses && !why && plan.upTex; ++u) {
+        const TableShape& ts = shape->params[uses[u].param];
+        HeapRec& heap = *uses[u].heap;
+        uint32_t at = 0;
+        if (!ring_take(s, uses[u].heap, ts.count, at)) {
+            bump(kPostRingFull);
+            why = "our heap tail is full (slots still in flight)";
+            transient = kTrRing;
+            break;
+        }
+        Own own;
+        for (uint32_t k = 0; k < ts.count && !why; ++k) {
+            if (!(ts.used >> k & 1)) continue;
+            const UINT index = uses[u].base + k;
+            const uint32_t id = heap.ids[index].load(std::memory_order_relaxed);
+            ViewRec rec;
+            rec_of(id, rec);
+            const SIZE_T dst = heap.cpu + static_cast<SIZE_T>(heap.count + at + k) * heap.step;
+            Room room{};
+            const char* slotWhy = nullptr;
+            if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room) && !sceneTakes(rec, room)) {
+                Companion* c = comp_of(s, rec.resource);  // (as the first table: plan.comp is set with upTex)
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                const CompView cv =
+                    comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips, room.samples);
+                if (!c || !comp_srv(*c, rec, v, &cv) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
+                    why = "focus textures: a focus texture we can't view";
+                    break;
+                }
+                srvOriginal(device.Get(), c->tex.Get(), &v, {dst});
+                continue;
+            }
+            PostVeil* veil = nullptr;
+            ID3D12Resource* hand = nullptr;
+            for (const VeilUse& v : veils)
+                if (rec.kind == 1 && v.rec.resource == rec.resource && !room_of(rec.resource)) veil = v.veil;
+            for (const HandUse& h : hands)
+                if (rec.kind == 1 && h.hand.gameOutput == rec.resource) hand = h.ours;
+            if (!remake_descriptor(rec, id, heap, index, dst, veil, hand, slotWhy, plan.upTex, sceneInput))
+                why = slotWhy;
+        }
+        plan.upSwaps[plan.nUpSwaps++] = {uses[u].param, heap.gpu + static_cast<UINT64>(heap.count + at) * heap.step};
     }
     if (finalPass)
         note_final(s.gamePso, t.roomSrv, s.finalTarget, why);
@@ -19411,8 +19517,8 @@ bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, co
     std::lock_guard<std::mutex> lock(post.finalLock);
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                                 0,
-                                plan.comp ? 2ull * g.focusW : 2ull * g.eyeW,  // (focus textures: their size)
-                                plan.comp ? g.focusH : g.eyeH,
+                                plan.comp ? 2ull * out_geometry(g).focusW : 2ull * g.eyeW,  // (focus textures: AA's
+                                plan.comp ? out_geometry(g).focusH : g.eyeH,                // output's size)
                                 1,
                                 1,
                                 oursFormat,
@@ -19595,6 +19701,10 @@ struct FinalCapture {
     std::vector<ComPtr<ID3D12Resource>> tailTargetRefs;
     ComPtr<ID3D12Resource> tailOurs;  // (a tail pass into a texture outside the room: ours, drawn into at rest state)
     std::vector<FinalCapture> tail;
+    // Focus quality: the tables with our output texture in the scene copy's place (plan.upSwaps), drawn with in our
+    // deferred list; that texture held.
+    UINT64 upTables[64] = {};
+    ComPtr<ID3D12Resource> upRef;
 };
 // A texture the final pass reads, for a refusal line: where it is bound, what it is, how it was made.
 std::string describe_read(ID3D12Resource* r, uint32_t where) {
@@ -19875,6 +19985,9 @@ const char* aa_fill_capture(List* l, ListState& s, const std::shared_ptr<const R
     c.draw = s.lastDraw;
     c.plan = plan;
     c.sceneRef = plan.sceneTex;
+    std::memcpy(c.upTables, c.tables, sizeof(c.upTables));
+    for (uint32_t i = 0; i < plan.nUpSwaps; ++i) c.upTables[plan.upSwaps[i].param] = plan.upSwaps[i].gpu;
+    c.upRef = plan.upTex;
     return nullptr;
 }
 
@@ -20662,6 +20775,7 @@ const char* deferred_ours(const AaJob& j, const FinalCapture& f, FocusAaInputs& 
                "pass's (a size change)";
     a.ours[0] = f.plan.sceneTex, a.ours[1] = d.tex.Get(), a.ours[2] = v.tex.Get();
     a.oursOut = f.plan.sceneTex;
+    if (f.plan.upTex) a.oursOut = f.plan.upTex;  // (focus quality: at the output's size, the deferred redraw's read)
     a.oursState = kSceneRest;
     a.geometrySlot = static_cast<int>(f.plan.slot);
     a.motionScale[0] = enc.perNdc[0] * static_cast<float>(g.eyeW);
@@ -21155,6 +21269,16 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         if (f.plan.comp) {  // (focus textures: the final pass's set, its reads moved from kCompRest)
             deferredState.comp = f.comp, deferredState.compEpoch = f.compEpoch;
             comp_reads_ready(l, deferredState, f.plan);
+        }
+        if (f.plan.upTex && f.plan.nUpSwaps && !upSceneForTests.load(std::memory_order_relaxed)) {
+            // (focus quality: the final pass reads focus AA's output at the output's size, not the scene copy)
+            FinalCapture& up = finals.back();
+            std::memcpy(up.tables, up.upTables, sizeof(up.tables));
+            if (say(kSayFocusUpscale, 4))
+                logf(
+                    "d3d12 multiview: focus upscale: deferred: the final pass drawn again at %.0fx%.0f from our "
+                    "output texture %p (the focus views upscaled from the drawn size)",
+                    f.plan.vp.Width, f.plan.vp.Height, static_cast<void*>(f.plan.upTex));
         }
         redraw(f, &f.plan.oursRtv, 1);
         prof::end(l, timedFinal, prof::kFinalDeferred);
@@ -22539,6 +22663,7 @@ std::string vram_footprint() {
         t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }
     if (const uint64_t c = compBytesLive.load()) t += ", focus textures " + mb(c) + " MB";
+    if (const uint64_t u = post.upBytes.load()) t += " (+ " + mb(u) + " MB focus upscale output)";
     return t + "; not counted: the mod's DLSS features, FSR's contexts";
 }
 
@@ -22904,6 +23029,16 @@ float comp_share(const Geometry& g) {
 // The output size published with the frame: the set's (drawn below DLAA at focusW/H, its output outW/H), else what is
 // drawn, at a share of 1. The share in force set to what is drawn.
 // `why`: what keeps a share below 1 from running (null: nothing). One line when the outcome changes.
+// Focus quality off (DLAA): our output texture let go (lists recorded before may still read it: buried).
+void up_release() {
+    std::lock_guard<std::mutex> lock(post.sceneLock);
+    if (!post.upTex) return;
+    bury(std::move(post.upTex));
+    post.upMade = {};
+    const uint64_t was = post.upBytes.exchange(0, std::memory_order_relaxed);
+    logf("d3d12 multiview: focus upscale: our output texture let go (%.1f MB): the focus views drawn at the full size",
+         was / (1024.0 * 1024.0));
+}
 void comp_out_size(Geometry& g, const CompSet* set, const char* why) {
     const bool below = set && (set->outW != set->focusW || set->outH != set->focusH);
     const float asked = render_scale(g.renderScale);
@@ -22922,6 +23057,7 @@ void comp_out_size(Geometry& g, const CompSet* set, const char* why) {
     const Said now{below, g.focusW, g.focusH, g.outW, g.outH, below ? nullptr : why};
     if (now == last) return;
     last = now;
+    if (!below) up_release();
     if (below)
         logf("d3d12 multiview: focus upscale: on: drawn %ux%u -> %ux%u a view (%.0f%% asked, %.1f%% x %.1f%% drawn)",
              g.focusW, g.focusH, g.outW, g.outH, asked * 100.0, 100.0 * g.focusW / std::max<uint32_t>(1, g.outW),
@@ -24644,6 +24780,14 @@ void set_flags_fixes(bool wholeClear, bool twoViewports) {
 void set_focus_group(bool on) {
     if (groupKey.exchange(on) != on) group_said(true);
 }
+void focus_upscale_texture_size(uint32_t& w, uint32_t& h) {
+    std::lock_guard<std::mutex> lock(post.sceneLock);
+    w = post.upTex ? static_cast<uint32_t>(post.upMade.Width) : 0;
+    h = post.upTex ? post.upMade.Height : 0;
+}
+void focus_upscale_scene_for_tests(bool on) {
+    upSceneForTests.store(on);
+}
 void set_focus_quality_keys(bool upscale, bool jitter, bool mip) {
     const bool a = focusUpscaleKey.exchange(upscale) != upscale, b = focusJitterKey.exchange(jitter) != jitter,
                c = focusMipKey.exchange(mip) != mip;
@@ -24862,6 +25006,7 @@ struct FocusAa {
         bool saidMod = false;  // the first focus view done by the mod's upscaler logged (even after an FSR line)
         bool modWorked = false;  // the mod's upscaler did one: no FSR after it this session (no switching pops)
         uint64_t lastFrame = 0;  // frames when it last ran (a gap: the history reset)
+        uint32_t ow = 0, oh = 0;  // focus quality: the output's size as made (w x h at DLAA)
     } eyes[2];
     uint64_t slot = 0;  // the ring's next pair
     // The last second's tally (one line a second while it runs).
@@ -25188,15 +25333,22 @@ int focus_aa(const FocusAaInputs& in) {
     FocusAa::Eye& me = aa.eyes[in.eye];
     const uint32_t w = src[0].rect[in.eye][2], h = src[0].rect[in.eye][3];
     if (!w || !h) return aa_refuse("an empty focus view", in.eye);
+    // Focus quality: drawn smaller than the output below DLAA, upscaled into our texture of the output's size (the
+    // deferred list's "ours out"); never handed back into a room's focus views of the drawn size.
+    const bool up = focus_upscaled(g) && g.focusW == w && g.focusH == h;
+    if (up && !(oursPath && in.oursOut->GetDesc().Width >= 2ull * g.outW && in.oursOut->GetDesc().Height >= g.outH))
+        return aa_refuse("focus upscale: drawn below the output's size, and no output texture of that size", in.eye);
+    const uint32_t ow = up ? g.outW : w, oh = up ? g.outH : h;
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT formats[4] = {aa_typed(src[0].format), aa_typed(src[1].format), aa_typed(src[2].format),
                                     aa_typed((oursPath ? in.oursOut : in.gameOutput)->GetDesc().Format)};
-    const bool remade = me.w != w || me.h != h || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
+    const bool remade =
+        me.w != w || me.h != h || me.ow != ow || me.oh != oh || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
     if (!aa_texture(d.Get(), me.colour, w, h, formats[0], false, read) ||
         !aa_texture(d.Get(), me.depth, w, h, formats[1], false, read) ||
         !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], false, read) ||
         !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
-        !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
+        !aa_texture(d.Get(), me.output, ow, oh, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
         comp_refuse("focus AA: a texture of ours at the focus textures' size not made", state_of(in.list).comp.get());
         return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
     }
@@ -25204,6 +25356,7 @@ int focus_aa(const FocusAaInputs& in) {
         if (me.view) fsr::release12(me.view, frames.load());
         me.view = nullptr;
         me.w = w, me.h = h;
+        me.ow = ow, me.oh = oh;
         std::memcpy(me.formats, formats, sizeof(formats));
         me.history = {};
         me.said = me.saidMod = false;
@@ -25214,7 +25367,7 @@ int focus_aa(const FocusAaInputs& in) {
         if (!aa.fsrOk) return false;
         if (!me.view) {
             Own own;
-            me.view = fsr::create12(d.Get(), w, h, w, h, (in.flags & kFocusAaDepthInverted) != 0,
+            me.view = fsr::create12(d.Get(), w, h, ow, oh, (in.flags & kFocusAaDepthInverted) != 0,
                                     (in.flags & kFocusAaHdr) != 0, fsrResult);
         }
         return me.view != nullptr;
@@ -25335,6 +25488,7 @@ int focus_aa(const FocusAaInputs& in) {
             u.motion = me.vectors.Get();
             u.output = me.output.Get();
             u.width = w, u.height = h;
+            u.outWidth = ow, u.outHeight = oh;
             u.density[0] = density[0], u.density[1] = density[1];
             u.jitter[0] = e.jitterX, u.jitter[1] = e.jitterY;
             u.reset = e.reset;
@@ -25380,7 +25534,9 @@ int focus_aa(const FocusAaInputs& in) {
     int handed = 0;
     if (oursPath) {  // into our texture's eye rect (the one the final pass we draw again reads)
         const uint32_t* rc = src[0].rect[in.eye];
-        const D3D12_BOX box{0, 0, 0, rc[2], rc[3], 1};
+        const D3D12_BOX box{0, 0, 0, ow, oh, 1};
+        // (focus quality: the eye's place in the output's layout, eye x outW; as slice 1's rect at DLAA)
+        const uint32_t ox = up ? static_cast<uint32_t>(in.eye) * ow : rc[0], oy = up ? 0 : rc[1];
         D3D12_RESOURCE_BARRIER b{};
         b.Transition = {in.oursOut, 0, in.oursState, D3D12_RESOURCE_STATE_COPY_DEST};
         D3D12_TEXTURE_COPY_LOCATION to{in.oursOut, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
@@ -25388,7 +25544,7 @@ int focus_aa(const FocusAaInputs& in) {
         Own own;
         const uint64_t timedBack = timedHere ? prof::begin(in.list) : 0;
         barrierOriginal(in.list, 1, &b);
-        copyRegionOriginal(in.list, &to, rc[0], rc[1], 0, &from, &box);
+        copyRegionOriginal(in.list, &to, ox, oy, 0, &from, &box);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         barrierOriginal(in.list, 1, &b);
         prof::end(in.list, timedBack, prof::kAaHandBack);

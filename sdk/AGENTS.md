@@ -785,7 +785,10 @@ pass and switches them in. What each side does:
   DLAA. Upscaled views are counted in `SQVFR_MV12_FOCUS_UPSCALED` (58). `[experiment] ace_multiview_focus_upscale=0`
   (live) keeps DLAA whatever you ask. Lines: `focus upscale: on: drawn WxH -> WxH a view (P% asked, ...)`, `focus
   upscale: off: <why> (asked P%; drawn at the full WxH a view)` (the key off, focus textures off, the game's MSAA, the
-  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Once your upscaler has done a focus view, FSR
+  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Below DLAA the core runs your
+  upscaler only in its deferred list (the chain off, "ours in, ours out"): `output` is a texture of the core's at
+  `outWidth` x `outHeight`, put into its output texture (`focus upscale: our output texture WxH fmt F made ...`) that
+  the final pass drawn again there reads (`focus upscale: deferred: the final pass drawn again at WxH ...`). Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a

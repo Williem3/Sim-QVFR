@@ -340,6 +340,8 @@ struct FocusUpscale {
     // wasn't exact where the copy was recorded (`exposureWanted` then says the game gave one).
     ID3D12Resource* exposure = nullptr;
     bool exposureWanted = false;
+    // Focus quality: the size `output` takes (larger than width x height below DLAA; else the same).
+    uint32_t outWidth = 0, outHeight = 0;
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
@@ -512,6 +514,10 @@ void set_focus_group(bool on);
 // render scale), ace_multiview_focus_jitter (0: ACE's jitter for the focus views), ace_multiview_focus_mip (0: no
 // texture detail bias for the drawn size). Says a line when one changes.
 void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
+// (the tests) focus quality: our output texture's size now (0: none); the control: the deferred redraw reads the scene
+// copy (the drawn size) in its place.
+void focus_upscale_texture_size(uint32_t& w, uint32_t& h);
+void focus_upscale_scene_for_tests(bool on);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
