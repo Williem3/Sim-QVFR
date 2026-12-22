@@ -4,7 +4,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
+
+#include "../../engine/d3d12_multiview_logic.h"
 
 namespace ace {
 
@@ -41,5 +45,71 @@ struct FeatureSize {
 inline bool feature_sized(const FeatureSize& have, unsigned w, unsigned h, unsigned ow, unsigned oh) {
     return have.w == w && have.h == h && have.ow == ow && have.oh == oh;
 }
+
+// The output size a core's SqvfrFocusUpscale asks (read as far as its `size`): outWidth x outHeight, appended later;
+// a core before them, or 0, asks DLAA (the input's size).
+template <typename Upscale>
+inline void upscale_out_size(const Upscale& in, size_t outHeightEnd, unsigned& ow, unsigned& oh) {
+    const bool has = in.size >= outHeightEnd;
+    ow = has && in.outWidth ? in.outWidth : in.width;
+    oh = has && in.outHeight ? in.outHeight : in.height;
+}
+
+// The mode a feature NGX refused was made for: `sent` (the share the frames carry now) when the core draws that
+// share's size for this output (focus_drawn_size), else 0: a feature for another share (one asked before, whose set is
+// still in use) says nothing about the mode asked now.
+inline float refused_share(unsigned w, unsigned h, unsigned ow, unsigned oh, float sent) {
+    if (!(sent < 1.0f) || (w == ow && h == oh)) return 0.0f;
+    uint32_t dw = 0, dh = 0;
+    simqvfr::mv12::focus_drawn_size(ow, oh, sent, dw, dh);
+    return dw == w && dh == h ? sent : 0.0f;
+}
+
+// Our replaced DLSS features, kept until ACE's lists that may still evaluate them have run (kFeatureRetire of ACE's
+// evaluations); the newest one replaced per eye kept longer (kFeatureSpare, ~20 s at 90 Hz, both eyes), so a mode that
+// drops to DLAA and comes back (the core's gate: focus AA lost a while) takes it again instead of making one: every
+// NGX creation avoided (our own once took the PC down in NVIDIA's driver).
+constexpr uint64_t kFeatureRetire = 64, kFeatureSpare = 3600;
+template <typename F>
+struct FeatureShelf {
+    struct Old {
+        F f{};
+        uint64_t due = 0;
+        int eye = 0;
+        FeatureSize size;
+    };
+    std::vector<Old> old;
+    void retire(F f, int eye, const FeatureSize& size, uint64_t now) {
+        if (!f) return;
+        for (Old& o : old)  // (the eye's earlier spare: only its lists' window now)
+            if (o.eye == eye) o.due = std::min(o.due, now + kFeatureRetire);
+        old.push_back({f, now + kFeatureSpare, eye, size});
+    }
+    // A kept feature made for these sizes, taken off the shelf (any eye: the caller resets its history); null: none.
+    template <typename Alive>
+    F take(const FeatureSize& s, Alive alive) {
+        for (size_t i = old.size(); i-- > 0;)
+            if (feature_sized(old[i].size, s.w, s.h, s.ow, s.oh) && alive(old[i].f)) {
+                F f = old[i].f;
+                old.erase(old.begin() + static_cast<std::ptrdiff_t>(i));
+                return f;
+            }
+        return F{};
+    }
+    // Those past their due (or dead) handed to `release`; how many.
+    template <typename Alive, typename Release>
+    size_t release_due(uint64_t now, Alive alive, Release release) {
+        size_t n = 0;
+        for (size_t i = 0; i < old.size();)
+            if (old[i].due <= now || !alive(old[i].f)) {
+                release(old[i].f);
+                old.erase(old.begin() + static_cast<std::ptrdiff_t>(i));
+                ++n;
+            } else {
+                ++i;
+            }
+        return n;
+    }
+};
 
 }  // namespace ace

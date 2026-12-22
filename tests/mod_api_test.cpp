@@ -30,6 +30,7 @@
 #include "games/qvfr_off.h"
 #include "layer/framegen.h"
 #include "engine/d3d12_multiview.h"
+#include "games/ace/focus_quality.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
@@ -3331,8 +3332,11 @@ void d3d12_multiview_append() {
         q.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, renderScale));
         simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
         const float cutBefore = g.renderScale;
-        SqvfrD3D12MultiViewFrame naive{};
-        std::memcpy(&naive, &q, sizeof(naive));  // (the control: read past the mod's size)
+        // (the control: the same reader run on the cut frame as if its size were whole, as a core ignoring `size`)
+        SqvfrD3D12MultiViewFrame naive = q;
+        naive.size = sizeof(naive);
+        simqvfr::mod_api::mv12_frame_args(&naive, g, scale, scaleY, offAxis);
+        const float naiveRead = g.renderScale;
         uint32_t w67 = 0, h67 = 0, w58 = 0, h58 = 0, w50 = 0, h50 = 0, w100 = 0, h100 = 0, wMin = 0, hMin = 0;
         simqvfr::mv12::focus_drawn_size(3282, 2634, 0.67f, w67, h67);
         simqvfr::mv12::focus_drawn_size(3282, 2634, 0.58f, w58, h58);
@@ -3353,9 +3357,30 @@ void d3d12_multiview_append() {
             "3282x2634: 67%% %ux%u, 58%% %ux%u, 50%% %ux%u, 100%% %ux%u; 20x18 at 50%% %ux%u -> %s\n",
             asked, nanRead, low, cutBefore, layout ? 1 : 0, w67, h67, w58, h58, w50, h50, w100, h100, wMin, hMin,
             ok ? "PASS" : "CHECK (see the numbers)");
-        std::printf("mod_api gate focus quality control: the cut frame read past its size, renderScale=%.2f -> %s\n",
-                    naive.renderScale, naive.renderScale != 1.0f ? "FAIL as it must" : "CHECK (it read 1)");
-        check(ok && naive.renderScale != 1.0f,
+        std::printf(
+            "mod_api gate focus quality control: the reader run past the cut frame's size, renderScale=%.2f -> %s\n",
+            naiveRead, naiveRead != 1.0f ? "FAIL as it must" : "CHECK (it read 1)");
+        // ACE's mod reading a core's SqvfrFocusUpscale cut before outWidth (a core before focus quality): DLAA, the
+        // input's size. Control: the same struct read whole (the memory past the cut holds a larger size).
+        SqvfrFocusUpscale up = sqvfr::sized<SqvfrFocusUpscale>();
+        up.width = 1640, up.height = 1316, up.outWidth = 3282, up.outHeight = 2634;
+        const size_t outEnd = offsetof(SqvfrFocusUpscale, outHeight) + sizeof(up.outHeight);
+        unsigned ow = 0, oh = 0, fow = 0, foh = 0, cow = 0, coh = 0;
+        ace::upscale_out_size(up, outEnd, fow, foh);
+        up.size = static_cast<uint32_t>(offsetof(SqvfrFocusUpscale, outWidth));
+        ace::upscale_out_size(up, outEnd, ow, oh);
+        SqvfrFocusUpscale whole = up;
+        whole.size = sizeof(whole);
+        ace::upscale_out_size(whole, outEnd, cow, coh);
+        const bool upOk = ow == 1640 && oh == 1316 && fow == 3282 && foh == 2634;
+        std::printf(
+            "mod_api gate focus quality ace input: a core's struct cut before outWidth: output %ux%u (DLAA at "
+            "1640x1316); whole: %ux%u -> %s\n",
+            ow, oh, fow, foh, upOk ? "PASS" : "CHECK");
+        std::printf("mod_api gate focus quality ace input control: the cut struct read whole: %ux%u -> %s\n", cow, coh,
+                    cow != 1640 ? "FAIL as it must" : "CHECK (DLAA without the size check)");
+        check(upOk && cow != 1640, "ACE's mod: a core before outWidth asks DLAA (the input's size)");
+        check(ok && naiveRead != 1.0f,
               "d3d12_multiview: renderScale appended after focusShift (a frame cut before it: DLAA), SqvfrFocusUpscale "
               "outWidth/outHeight after exposureWanted, SQVFR_MV12_FOCUS_UPSCALED 58; drawn sizes even, at least 16");
     }
