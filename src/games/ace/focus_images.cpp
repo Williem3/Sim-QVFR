@@ -395,6 +395,9 @@ struct StrictDlss {
     std::atomic<float> waitShare{0.0f};
     std::atomic<int> waitWhy{0};
     std::atomic<int> sizeWaitWhy{0};  // the same for a live focus size that waits (the size before still drawn)
+    // The share already sent whose features the session's budget can't make any more: the frames carry DLAA (always
+    // reachable) until another share is asked, never the loop of a hold, plain views and the gate's backoff (0: none).
+    std::atomic<float> sessionHeldShare{0.0f};
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
 };
@@ -443,7 +446,7 @@ ace::FeatureKey strict_want(unsigned w, unsigned h, unsigned ow, unsigned oh, co
 
 // What became of a creation: made, our creation list still running, or not made: no queue or list of ours yet (not
 // NGX's doing), sizes no DLSS mode takes (NGX not asked), or NGX refused it (its line says why).
-enum class StrictMade { kMade, kBusy, kNoQueue, kOurList, kNotAMode, kNgxRefused, kBudget };
+enum class StrictMade { kMade, kBusy, kNoQueue, kOurList, kNotAMode, kNgxRefused, kBudget, kBudgetSession };
 // Our feature for one focus view, made on our own list on ACE's queue.
 simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h, unsigned ow, unsigned oh,
                                          uint64_t& readyAt, StrictMade& how) {
@@ -464,8 +467,10 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
     const char* notMode = nullptr;
     if (simqvfr::mv12::upscale_pair(w, h, ow, oh, notMode) == simqvfr::mv12::UpscalePair::kNone)
         return how = StrictMade::kNotAMode, nullptr;
-    if (!simqvfr::focus_ngx::creation_budget(1, "a focus view's feature", false, nullptr, w == ow && h == oh))
-        return how = StrictMade::kBudget, nullptr;  // (waits: not a refusal)
+    simqvfr::focus_ngx::BudgetWait bw = simqvfr::focus_ngx::BudgetWait::kNone;
+    if (!simqvfr::focus_ngx::creation_budget(1, "a focus view's feature", false, &bw, w == ow && h == oh))
+        return how = bw == simqvfr::focus_ngx::BudgetWait::kSession ? StrictMade::kBudgetSession : StrictMade::kBudget,
+               nullptr;  // (waits: not a refusal)
     if (FAILED(sd.allocator->Reset()) || FAILED(sd.list->Reset(sd.allocator.Get(), nullptr))) return nullptr;
     // (DLAA at ow x oh = w x h, else the mode by both sizes; ACE's flags, presets)
     bool overBudget = false;
@@ -667,11 +672,25 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                                   : "a size of a mode asked before (its set still in use): no mode marked refused",
                         mv.mode.sent * 100.0);
                 }
+                // (the mode sent can't be made again this session: DLAA from the next frame, the menu says why)
+                if (how == StrictMade::kBudgetSession && (ow != in->width || oh != in->height)) {
+                    std::lock_guard<std::mutex> modeHold(mv.modeLock);
+                    const float share = ace::refused_share(in->width, in->height, ow, oh, mv.mode.sent);
+                    if (share > 0 && sd.sessionHeldShare.exchange(share) != share) {
+                        sd.waitShare.store(share);
+                        sd.waitWhy.store(2);
+                        simqvfr::logf(
+                            "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u can't be made this session "
+                            "(the one NGX budget's session limit): the mode %.0f%% waits, the focus views drawn at "
+                            "DLAA until another mode is asked or the next launch",
+                            in->eye, in->width, in->height, ow, oh, share * 100.0);
+                    }
+                }
                 return strict_decline(how == StrictMade::kBusy       ? "our creation list is still running"
                                       : how == StrictMade::kNoQueue  ? "no queue of ACE's for our creation list yet"
                                       : how == StrictMade::kOurList  ? "our creation list not made, reset or closed"
                                       : how == StrictMade::kNotAMode ? "sizes no DLSS mode takes (too small)"
-                                      : how == StrictMade::kBudget
+                                      : how == StrictMade::kBudget || how == StrictMade::kBudgetSession
                                           ? "the one NGX budget has no room now (focus dlss: budget: line): waits"
                                           : "NGX refused our feature (the focus dlss line above says why)",
                                       in->eye),
@@ -770,7 +789,10 @@ void focus_mode_ask(double share) {
     std::lock_guard<std::mutex> hold(mv.modeLock);
     const float was = mv.mode.pending;
     ace::focus_mode_ask(mv.mode, share, GetTickCount64());
-    if (mv.mode.pending != was) sd.refusedShare.store(0.0f);  // (another mode asked: NGX tried again)
+    if (mv.mode.pending != was) {  // (another mode asked: NGX and the budget tried again)
+        sd.refusedShare.store(0.0f);
+        if (sd.sessionHeldShare.exchange(0.0f) > 0) sd.waitShare.store(0.0f), sd.waitWhy.store(0);
+    }
 }
 // Whether the mode `share` can be sent now: the DLSS features it needs that neither eye has in use, pending or on the
 // shelf fit the one NGX budget (`need` of them; `why` the limit that holds it: 1 the minute's, 2 the session's; 0 with
@@ -811,7 +833,8 @@ float focus_mode_now() {
                 mv.mode.sent * 100.0, mv.mode.sent < 1.0f ? "upscaled by our DLSS to the size asked" : "DLAA",
                 static_cast<unsigned long long>(ace::kFocusModeSettleMs),
                 sd.waitShare.load() > 0 ? "; it waited for the one NGX budget" : "");
-        if (!due || mv.mode.sent == pending) sd.waitShare.store(0.0f), sd.waitWhy.store(0);
+        if ((!due || mv.mode.sent == pending) && sd.sessionHeldShare.load() <= 0)  // (a session's hold says so)
+            sd.waitShare.store(0.0f), sd.waitWhy.store(0);
     } else if (why && (sd.waitShare.load() != pending || sd.waitWhy.load() != why)) {
         sd.waitShare.store(pending);
         sd.waitWhy.store(why);
@@ -822,8 +845,7 @@ float focus_mode_now() {
             pending * 100.0, need, why == 1 ? "made often this minute" : "made many times this session",
             mv.mode.sent * 100.0);
     }
-    const float refused = sd.refusedShare.load();
-    return refused > 0 && refused == mv.mode.sent ? 1.0f : mv.mode.sent;
+    return ace::frames_share(mv.mode.sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
 }
 
 // Each frame: the live focus size the frames carry. One that changes the focus views' output needs both eyes' features

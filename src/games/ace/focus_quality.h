@@ -57,6 +57,11 @@ inline void upscale_out_size(const Upscale& in, size_t outHeightEnd, unsigned& o
     oh = has && in.outHeight ? in.outHeight : in.height;
 }
 
+// The share the frames carry: the one sent, or DLAA (1) while NGX refused it or the session's budget can't make its
+// features any more (each 0: none).
+inline float frames_share(float sent, float refused, float sessionHeld) {
+    return (refused > 0 && refused == sent) || (sessionHeld > 0 && sessionHeld == sent) ? 1.0f : sent;
+}
 // The mode a feature NGX refused was made for: `sent` (the share the frames carry now) when the core draws that
 // share's size for this output (focus_drawn_size), else 0: a feature for another share (one asked before, whose set is
 // still in use) says nothing about the mode asked now.

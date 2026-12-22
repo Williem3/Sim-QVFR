@@ -429,6 +429,20 @@ int SIM_QVFR_TEST_MAIN() {
     shelf_ready();
     preset_key();
     dlaa_reachable();
+    {   // A mode sent whose features the session's budget can't make: the frames carry DLAA, not the mode (whose eyes
+        // would loop through a hold, plain views and the gate's backoff). Control: the rule before (only NGX's refusal).
+        const float held = ace::frames_share(0.5f, 0.0f, 0.5f), other = ace::frames_share(0.67f, 0.0f, 0.5f),
+                    none = ace::frames_share(0.5f, 0.0f, 0.0f), refused = ace::frames_share(0.5f, 0.5f, 0.0f);
+        const float ctl = ace::frames_share(0.5f, 0.0f, 0.0f);  // (the session's hold not looked at)
+        const bool ok = held == 1.0f && other == 0.67f && none == 0.5f && refused == 1.0f;
+        std::printf(
+            "focus quality gate session hold: 50%% held -> %.2f, 67%% sent (50%% held) -> %.2f, none -> %.2f, "
+            "NGX refused -> %.2f -> %s\n",
+            held, other, none, refused, ok ? "PASS" : "CHECK");
+        std::printf("focus quality gate session hold control: the rule before, 50%% held -> %.2f -> %s\n", ctl,
+                    ctl != 1.0f ? "FAIL as it must" : "CHECK");
+        check(ok && ctl != 1.0f, "focus quality: a mode the session's budget can't make drawn at DLAA");
+    }
     {  // The eyes' own DLAA preset feature charged as DLAA: past the session's limit it is still made. Control: charged
         // as below DLAA (the rule before), held for the session.
         namespace fn = simqvfr::focus_ngx;
