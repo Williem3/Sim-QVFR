@@ -470,6 +470,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(rt.known() && rt.width == 2584 && rt.height == 2160 && rt.maxWidth == 8192 && rt.eyeTracker == EyeTracker::Missing,
               "runtime report: recommended size, maximum and a missing eye tracker");
         check(rt.sessionFocus == -1, "runtime report: input focus not known without session_focus");
+        // The layer clears the verdict at each session's start: empty is "not known", never a missing tracker.
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\neye_tracking=\r\n");
+        check(load_runtime_info(runtimeIni).eyeTracker == EyeTracker::Unknown,
+              "runtime report: an empty eye_tracking is not known (not a missing tracker)");
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\neye_tracking=1\r\n");
+        check(load_runtime_info(runtimeIni).eyeTracker == EyeTracker::Detected, "runtime report: an eye tracker that sent samples");
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\n");
+        check(load_runtime_info(runtimeIni).eyeTracker == EyeTracker::Unknown,
+              "runtime report: no eye tracking verdict without the key");
         write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\nsession_focus=\r\n");
         check(load_runtime_info(runtimeIni).sessionFocus == -1, "runtime report: an empty session_focus is not known (not 0)");
         write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\nsession_focus=0\r\n");

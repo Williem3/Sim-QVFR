@@ -595,8 +595,12 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
             runtimeMoved = nativeQuad.gazeMoves > 0;
         }
         std::lock_guard guard(gaze.mutex);
-        if (gaze.wantedQueries > 900 && gaze.tracked == 0 && !runtimeMoved)
+        if (gaze.wantedQueries > 900 && gaze.tracked == 0 && !runtimeMoved) {
+            logf("gaze: no tracked sample in this session's %llu eye-tracked lookups: the launcher is told (runtime.ini "
+                 "eye_tracking=0) and says so until the next game start",
+                 static_cast<unsigned long long>(gaze.wantedQueries));
             runtime_info(L"eye_tracking", L"0");
+        }
     }
     {
         std::lock_guard guard(quad.mutex);

@@ -354,6 +354,9 @@ void gaze_session_created(XrInstance instance, XrSystemId system) {
         extension = gaze.extensionEnabled && gaze.set;
     }
     runtime_info(L"session_focus", L"");  // this launch's answer, not the last one's (VISIBLE: 0, FOCUSED: 1)
+    // The same for the tracker's verdict: a "0" from an earlier session is not this one's, and stood in the launcher
+    // until a session tracked (empty: not known; "1" at the first tracked sample, "0" at the session's end).
+    runtime_info(L"eye_tracking", L"");
     if (!extension)
         return;
     // The system's eye gaze support: a runtime can list the extension for a headset with no eye tracker.

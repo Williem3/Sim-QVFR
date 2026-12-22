@@ -514,6 +514,8 @@ int SIM_QVFR_TEST_MAIN() {
         const Check* eye = find(checks, "eye_tracking");
         check(eye && eye->tone == CheckTone::Warn && worst_tone(checks) == CheckTone::Warn, "preflight: no eye tracking last time");
         check(eye && eye->detail.find(L"input focus") == std::wstring::npos, "preflight: the tracker blamed while focus is unknown");
+        check(eye && eye->detail.find(L"checks again at every game start") != std::wstring::npos,
+              "preflight: no eye tracking last time says when it is checked again");
         in.sessionFocus = 0;
         checks = preflight_checks(in);
         eye = find(checks, "eye_tracking");
