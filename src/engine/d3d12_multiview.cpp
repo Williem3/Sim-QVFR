@@ -4669,6 +4669,8 @@ bool list_geometry(const ListState& s, Geometry& g) {
 
 std::atomic<uint64_t> liveAsked{0};  // the share asked: two floats (x low, y high); 0: none (1, 1)
 std::atomic<bool> liveModHold{false};
+SRWLOCK liveStateLock = SRWLOCK_INIT;
+LiveEyesState liveState;  // under liveStateLock: the last frame's (live_eyes_state)
 std::atomic<uint32_t> liveSettleFrames{30};
 std::atomic<uint64_t> liveScaledPasses{0}, liveOutsideClears{0};
 SRWLOCK liveClearLock = SRWLOCK_INIT;
@@ -24848,6 +24850,16 @@ void live_frame(Geometry& g) {
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);
     g.liveW = le.w;
     g.liveH = le.h;
+    {  // (the menu's and the launcher's: live_eyes_state)
+        LiveEyesState st;
+        st.offered = st.seen = true;
+        st.hold = static_cast<int>(hold);
+        st.askedX = static_cast<float>(settle.takenX), st.askedY = static_cast<float>(settle.takenY);
+        st.launchW = g.eyeW, st.launchH = g.eyeH, st.liveW = le.w, st.liveH = le.h;
+        AcquireSRWLockExclusive(&liveStateLock);
+        liveState = st;
+        ReleaseSRWLockExclusive(&liveStateLock);
+    }
     if (asked && hold != LiveHold::kNone && hold != saidHold)
         logf("d3d12 multiview: live eyes: held at the launch size %ux%u (asked %.0f%% x %.0f%%): %s", g.eyeW, g.eyeH,
              settle.takenX * 100, settle.takenY * 100, live_hold_name(hold));
@@ -25650,6 +25662,13 @@ bool set_eye_region(double shareX, double shareY, bool modHold) {
     liveAsked.store(lo | static_cast<uint64_t>(hi) << 32, std::memory_order_relaxed);
     liveModHold.store(modHold, std::memory_order_relaxed);
     return !modHold;
+}
+LiveEyesState live_eyes_state() {
+    AcquireSRWLockShared(&liveStateLock);
+    LiveEyesState st = liveState;
+    ReleaseSRWLockShared(&liveStateLock);
+    st.offered = opts.liveEyes;
+    return st;
 }
 bool drawn_eye_region(float& fx, float& fy) {
     fx = fy = 1.0f;

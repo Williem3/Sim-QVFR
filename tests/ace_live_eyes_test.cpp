@@ -119,6 +119,21 @@ void hold_checks() {
     in.msaa = false;
     in.fsr = true;
     const char* fsr = ace::live_eyes_hold(in);
+    // (the menu's codes, SQVFR_LIVE_HOLD_*: the same order)
+    ace::LiveEyesInputs c;
+    const int codeNow = ace::live_eyes_hold_code(c);
+    c.passesResized = true;
+    const int codeReady = ace::live_eyes_hold_code(c);
+    c.msaa = true;
+    const int codeMsaa = ace::live_eyes_hold_code(c);
+    c.msaa = false, c.fsr = true;
+    const int codeFsr = ace::live_eyes_hold_code(c);
+    c.fsr = false, c.framegen = true;
+    const int codeFg = ace::live_eyes_hold_code(c);
+    const bool codes = codeNow == 1 && codeReady == 0 && codeMsaa == 2 && codeFsr == 3 && codeFg == 4;
+    std::printf("live-eyes gate hold codes: now=%d resized=%d msaa=%d fsr=%d framegen=%d -> %s\n", codeNow, codeReady,
+                codeMsaa, codeFsr, codeFg, codes ? "PASS" : "CHECK");
+    check(codes, "live eyes: the menu's hold codes follow live_eyes_hold's reasons");
     const bool ok = core && now && !ready && msaa && fsr && msaa != fsr;
     std::printf("live-eyes gate holds: core=%d ace_now=\"%s\" resized=%s msaa=%d fsr=%d -> %s\n", core ? 1 : 0,
                 now ? now : "", ready ? ready : "(none)", msaa ? 1 : 0, fsr ? 1 : 0, ok ? "PASS" : "CHECK");

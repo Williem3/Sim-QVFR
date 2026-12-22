@@ -26,5 +26,14 @@ inline const char* live_eyes_hold(const LiveEyesInputs& in) {
     if (in.framegen) return "frame generation (its inputs are made at the launch size)";
     return nullptr;
 }
+// The same reason as the headset menu's code (SqvfrFocusDlssState::liveHold, SQVFR_LIVE_HOLD_*: 1 passes, 2 MSAA,
+// 3 FSR, 4 frame generation; 0 none).
+inline int live_eyes_hold_code(const LiveEyesInputs& in) {
+    if (!in.passesResized) return 1;
+    if (in.msaa) return 2;
+    if (in.fsr) return 3;
+    if (in.framegen) return 4;
+    return 0;
+}
 
 }  // namespace ace

@@ -219,6 +219,16 @@ bool set_eye_region(double shareX, double shareY, bool modHold = false);
 // The region the frame of the image debug_image last answered was drawn with: the share of each launch eye, from its
 // top left. False (1, 1): the launch size.
 bool drawn_eye_region(float& fx, float& fy);
+// Live eyes now (the headset menu, the launcher's note): offered (Options::liveEyes: the key and the mod's opt-in), seen
+// (a frame took it), the hold the last frame took (a LiveHold as int, 0 none: d3d12_multiview_live_eyes.h), the share
+// asked, the launch eye size and the eyes' size as drawn.
+struct LiveEyesState {
+    bool offered = false, seen = false;
+    int hold = 0;
+    float askedX = 1, askedY = 1;
+    uint32_t launchW = 0, launchH = 0, liveW = 0, liveH = 0;
+};
+LiveEyesState live_eyes_state();
 // The tests': the settle in frames (30 by default), and the counters (passes scaled, outside clears made).
 void live_eyes_settle(uint32_t frames);
 void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)

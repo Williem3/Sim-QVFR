@@ -880,6 +880,72 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 "row shown=%d -> %s\n",
                 fMode ? 1 : 0, !fMode ? "CHECK (the row hidden)" : "FAIL as it must");
             check(rowsWrong == 0, "four views: the Focus views row and its note in each state the core reports");
+            // Four views with the core's live eyes (launch.peripheryDown): the Periphery row live from the launch size
+            // (50%) down, saying the launch size and that above it needs a relaunch; held, the row stays with
+            // "(launch size now)" and the reason from the core's state. Control: the old text (no live eyes).
+            {
+                struct Hold {
+                    PeripheryHold hold;
+                    int periphery;
+                    const wchar_t* value;
+                    bool capped;
+                    const wchar_t* note;
+                };
+                const Hold holds[] = {
+                    {PeripheryHold::None, 30, L"30%", false,
+                     L"Periphery applies now up to its launch size (50%); above "
+                     L"it needs a relaunch"},
+                    {PeripheryHold::None, 50, L"50%", false, L"above it needs a relaunch"},
+                    {PeripheryHold::None, 70, L"70%  (50% now)", true, L"relaunch to use it"},
+                    {PeripheryHold::ModPasses, 70, L"70%  (50% now)", true, L"relaunch to use it"},
+                    {PeripheryHold::ModPasses, 50, L"50%", false, L"above it needs a relaunch"},
+                    {PeripheryHold::Starting, 30, L"30%  (launch size now)", true, L"being made"},
+                    {PeripheryHold::ModPasses, 30, L"30%  (launch size now)", true,
+                     L"Periphery stays at its launch size (50%) now: the game's own passes don't draw smaller yet"},
+                    {PeripheryHold::ModMsaa, 30, L"30%  (launch size now)", true, L"MSAA works at the launch size"},
+                    {PeripheryHold::ModFsr, 30, L"30%  (launch size now)", true, L"FSR works at the launch size"},
+                    {PeripheryHold::Framegen, 30, L"30%  (launch size now)", true, L"frame generation works"},
+                    {PeripheryHold::Mod, 30, L"30%  (launch size now)", true, L"the game's mod keeps it there"},
+                    {PeripheryHold::FocusTexturesOff, 30, L"30%  (launch size now)", true, L"focus textures are off"},
+                    {PeripheryHold::Pass, 30, L"30%  (launch size now)", true, L"change it again to retry"},
+                    {PeripheryHold::ConstRoom, 30, L"30%  (launch size now)", true, L"constants ran out of room"},
+                    {PeripheryHold::NoSet, 30, L"30%  (launch size now)", true, L"couldn't be made"},
+                };
+                int wrong = 0;
+                for (const Hold& h : holds) {
+                    SettingsMenu m = four;
+                    m.launch.peripheryNextStart = false;
+                    m.launch.peripheryDown = true;
+                    m.peripheryHold = h.hold;
+                    m.values.periphery = h.periphery;
+                    go(m, MenuPage::Picture);
+                    const MenuLine row = line_of(m, MenuItem::Periphery);
+                    const bool ok =
+                        row.value == h.value && row.capped == h.capped && noted(m, h.note) && !noted(m, kNext);
+                    wrong += ok ? 0 : 1;
+                    std::printf("     periphery row: hold %d at %d%%: '%ls' capped %d notes:", static_cast<int>(h.hold),
+                                h.periphery, row.value.c_str(), row.capped ? 1 : 0);
+                    for (const std::wstring& n : menu_notes(m)) std::printf(" [%ls]", n.c_str());
+                    std::printf("%s\n", ok ? "" : "  <- CHECK");
+                }
+                std::printf("settings menu gate four views live periphery rows: %zu states, %d wrong -> %s\n",
+                            std::size(holds), wrong, wrong == 0 ? "PASS" : "CHECK");
+                SettingsMenu old = four;  // (no live eyes: the next launch, as before)
+                old.peripheryHold = PeripheryHold::ModPasses;
+                old.values.periphery = 30;
+                go(old, MenuPage::Picture);
+                const std::wstring oldValue = line_of(old, MenuItem::Periphery).value;
+                const bool oldText = oldValue == L"30%  (50% now)" && noted(old, kNext) &&
+                                     !noted(old, L"needs a relaunch") && !noted(old, L"stays at its launch size");
+                std::printf(
+                    "settings menu gate four views live periphery rows control: the old text '%ls', next-launch note "
+                    "%d -> %s\n",
+                    oldValue.c_str(), noted(old, kNext) ? 1 : 0,
+                    oldText ? "FAIL as it must (no live periphery said)" : "CHECK");
+                check(wrong == 0 && oldText,
+                      "four views with live eyes: the Periphery row live down from the launch size, held with the "
+                      "reason; without them the next-launch text as before");
+            }
             check(rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa,
                   "the replay route and ACC: the mode row, the stutter note and the live periphery as before");
         }

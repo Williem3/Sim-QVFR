@@ -28,6 +28,9 @@
 #include "../../log.h"
 #include "../../mod_api/mod.hpp"
 #include "../../mod_api/mod_api.h"
+static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_LIVE_HOLD_FSR == 3 &&
+                  SQVFR_LIVE_HOLD_FRAMEGEN == 4,
+              "ace::live_eyes_hold_code's codes are the ABI's");
 #include "../../probe/focus_ngx.h"
 #include "../../probe/framegen_copy.h"
 #ifdef SIM_QVFR_MOD_BUILD
@@ -1381,6 +1384,11 @@ public:
         out.focusPreset = d.focusPreset;
         out.focusRunning = d.focusRunning;
         out.focusRefusedScale = sd.refusedShare.load();  // (the mode NGX refused: DLAA until another is asked)
+        if (mv.table && mv.liveEyes) {  // why the eyes keep their launch size (set_eye_scale's hold), the menu's words
+            ace::LiveEyesInputs in;
+            in.framegen = mv.framegen;
+            out.liveHold = ace::live_eyes_hold_code(in);
+        }
         return true;
     }
     bool allowed(const wchar_t* ini, std::string& why) override { return simqvfr::ace_fingerprints_start(ini, &why); }

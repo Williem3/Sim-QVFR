@@ -152,6 +152,7 @@ struct FocusDlssState {
     int eyePreset = 0, focusPreset = 0;  // as used (the game's own preset when not overridden)
     bool focusRunning = false;
     float focusRefusedScale = 0;  // a focus mode the mod could not make (0: none): DLAA until another is asked
+    int liveHold = 0;  // why the mod holds the eyes at their launch size (SQVFR_LIVE_HOLD_*; 0: none or not said)
 };
 
 class FocusImages {

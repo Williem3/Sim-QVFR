@@ -1089,6 +1089,13 @@ MenuFit menu_fit(const SettingsMenu& menu) {
         f.periphery = menu.launch.outer;
         f.peripheryCapped = f.peripheryHeld = true;
     }
+    // Four views with live eyes: below the launch size live, unless the core holds the launch size now (display only,
+    // as above: the asked value is still saved and handed).
+    if (menu.launch.peripheryDown && !f.peripheryCapped && menu.peripheryHold != PeripheryHold::None &&
+        std::lround(v.periphery) < std::lround(menu.launch.outer)) {
+        f.periphery = menu.launch.outer;
+        f.peripheryCapped = f.peripheryHeld = true;
+    }
     return f;
 }
 
@@ -1129,6 +1136,35 @@ std::wstring target(const MenuLaunch& l, double outer, double focusWidth, double
     wchar_t mpx[16];
     swprintf_s(mpx, L"%.1f", static_cast<double>(w) * h / 1e6);
     return std::to_wstring(w) + L"x" + std::to_wstring(h) + L" (" + mpx + L" MP)";
+}
+
+// Four views with live eyes: why the periphery keeps its launch size now, in plain words (null: it doesn't).
+const wchar_t* periphery_hold_reason(PeripheryHold h) {
+    switch (h) {
+        case PeripheryHold::None:
+            return nullptr;
+        case PeripheryHold::Starting:
+            return I18N(L"starting, its focus textures are being made");
+        case PeripheryHold::ModPasses:
+            return I18N(L"the game's own passes don't draw smaller yet");
+        case PeripheryHold::ModMsaa:
+            return I18N(L"the game's MSAA works at the launch size");
+        case PeripheryHold::ModFsr:
+            return I18N(L"the game's FSR works at the launch size");
+        case PeripheryHold::Framegen:
+            return I18N(L"frame generation works at the launch size");
+        case PeripheryHold::Mod:
+            return I18N(L"the game's mod keeps it there for now");
+        case PeripheryHold::FocusTexturesOff:
+            return I18N(L"focus textures are off");
+        case PeripheryHold::Pass:
+            return I18N(L"a pass of the game can't draw smaller (the log names it); change it again to retry");
+        case PeripheryHold::ConstRoom:
+            return I18N(L"the game's constants ran out of room (the log says when); change it again to retry");
+        case PeripheryHold::NoSet:
+            return I18N(L"the focus textures it needs couldn't be made");
+    }
+    return nullptr;
 }
 
 // ACE's Four views: a Focus views mode below DLAA asked that can't run now (MenuFocusMode says why).
@@ -1444,7 +1480,17 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
                           {{L"percent", percent(top)}}));
     } else if (!menu.launch.liveResolution)
         notes.push_back(lang::tr(L"Resolution changes apply at the next launch in this game"));
-    else if (menu.launch.peripheryNextStart)
+    else if (menu.launch.peripheryDown) {  // Four views with live eyes: from the launch size down, or held and why
+        const wchar_t* why = periphery_hold_reason(menu.peripheryHold);
+        if (why && std::lround(menu.values.periphery) < std::lround(menu.launch.outer))
+            notes.push_back(lang::trf(L"Periphery stays at its launch size ({percent}) now: {reason}",
+                                      {{L"percent", percent(menu.launch.outer)}, {L"reason", lang::tr(why)}}));
+        else if (std::lround(menu.values.periphery) <= std::lround(menu.launch.outer))
+            notes.push_back(
+                lang::trf(L"Periphery applies now up to its launch size ({percent}); above it needs a "
+                          L"relaunch",
+                          {{L"percent", percent(menu.launch.outer)}}));
+    } else if (menu.launch.peripheryNextStart)
         notes.push_back(lang::tr(L"Periphery resolution applies at the next launch in this game; focus density and size "
                                  L"apply now"));
     const MenuFit f = menu_fit(menu);
@@ -1772,7 +1818,10 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else
             line.value = std::to_wstring(*value_of(v, items[i])) + L"%";
         // What is in effect when the asked value does not fit the launch size.
-        if (items[i] == MenuItem::Periphery && fit.peripheryCapped) {
+        if (items[i] == MenuItem::Periphery && fit.peripheryCapped && fit.peripheryHeld && menu.launch.peripheryDown) {
+            line.capped = true;  // (the Resolution section's note says why)
+            line.value += L"  " + std::wstring(w.t(I18N(L"(launch size now)")));
+        } else if (items[i] == MenuItem::Periphery && fit.peripheryCapped) {
             line.capped = true;
             line.value += L"  " + w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.periphery)}});
         } else if (items[i] == MenuItem::Density && fit.focusCapped) {

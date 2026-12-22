@@ -687,6 +687,33 @@ int SIM_QVFR_TEST_MAIN() {
                         fits_launch(lowerPeriphery, four, four.peripheryLive), fourOk ? "PASS" : "CHECK");
             check(fourOk,
                   "live fit, four views: the periphery waits for the next launch; an older report keeps it live");
+            // With the core's live eyes: 1 live from the launch size down, 2 held at it now (the card's note says so;
+            // a lower periphery not counted live). Control: 2 read as the old != 0 (live).
+            const auto with = [&](const char* v) {
+                write_file(runtimeIni, std::string("[runtime]\r\nlaunch_mode=views4\r\nlaunch_outer=50\r\n"
+                                                   "launch_focus_width=39\r\nlaunch_focus_height=39\r\n"
+                                                   "launch_periphery_live=") +
+                                           v + "\r\n");
+                return load_launch_sizes(runtimeIni);
+            };
+            const LaunchSizes live = with("1"), held = with("2");
+            const bool liveOk = live.peripheryLive && !live.peripheryHeld && fits_launch(lowerPeriphery, live, true) &&
+                                !held.peripheryLive && held.peripheryHeld &&
+                                !fits_launch(lowerPeriphery, held, held.peripheryLive) && !four.peripheryHeld;
+            std::printf(
+                "launcher gate four views live eyes: 1 live=%d held=%d; 2 live=%d held=%d, a lower periphery fits %d "
+                "-> %s\n",
+                live.peripheryLive, live.peripheryHeld, held.peripheryLive, held.peripheryHeld,
+                fits_launch(lowerPeriphery, held, held.peripheryLive), liveOk ? "PASS" : "CHECK");
+            LaunchSizes oldRule = held;
+            oldRule.peripheryLive = true;  // (the old read: any value but 0 live)
+            const bool oldFits = fits_launch(lowerPeriphery, oldRule, oldRule.peripheryLive);
+            std::printf(
+                "launcher gate four views live eyes control: 2 read as the old != 0, a lower periphery fits %d "
+                "-> %s\n",
+                oldFits, oldFits ? "FAIL as it must (a held periphery counted live)" : "CHECK");
+            check(liveOk && oldFits,
+                  "live fit, four views with live eyes: 1 live down from the launch, 2 held now (not live)");
         }
         {  // ... and its FOV crop (held at the launch's by the layer): even sides swapped with the same kept shares wait
             LaunchSizes heldLaunch = qvfrLaunch;

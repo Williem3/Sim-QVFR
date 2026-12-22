@@ -376,7 +376,15 @@ void live_apply(const LiveSettings& l) {
         const double launchOuter = experiment.eyeScale > 0 ? experiment.eyeScale : 1.0;
         const double share = std::clamp(wanted.outer / launchOuter, 0.25, 1.0);
         images->set_eye_scale(share);
-        if (mv12::running())  // ACE's Four views: its eyes stay at their launch size (its mod ignores the share)
+        if (mv12::running() && mv12::live_eyes_state().offered)  // ACE's Four views with the core's live eyes
+            logf(
+                "live: API path (four views): the focus box and focus density apply now; the periphery at %.0f%% of "
+                "its "
+                "launch size (%.0f%% of the native eye, launched at %.0f%%) through the core's live eyes (their lines "
+                "say when the launch size holds)%s",
+                share * 100, wanted.outer * 100, launchOuter * 100,
+                wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
+        else if (mv12::running())  // ACE's Four views: its eyes stay at their launch size (its mod ignores the share)
             logf(
                 "live: API path (four views): the focus box and focus density apply now; the periphery stays at its "
                 "launch size (%.0f%% of the native eye) until the next launch (asked %.0f%%)",

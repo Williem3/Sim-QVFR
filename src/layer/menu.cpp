@@ -12,6 +12,7 @@
 #include "probe/frame_parts.h"
 #include "dev_build.h"
 #include "engine/d3d12_multiview.h"
+#include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dlss_settings.h"
 #include "engine/fsr_upscale.h"
 #include "engine/ngx_dlss.h"
@@ -46,6 +47,40 @@ constexpr MenuKey kMenuKeyOf[] = {MenuKey::Up, MenuKey::Down, MenuKey::Left, Men
 // ACE's Four views: the Focus views mode as the core runs it (mv12::focus_upscale_state), for the mode the player
 // asked (percent). The mod's render scale is the core's `asked`: one that isn't the player's hasn't been taken yet (its
 // slider settle time, or a mod without it).
+// ACE's Four views with live eyes: why the periphery keeps its launch size now, from the core's hold (mv12::LiveHold)
+// and, when the mod holds it, the mod's reason (FocusDlssState::liveHold, SQVFR_LIVE_HOLD_*; 0: none given).
+PeripheryHold menu_periphery_hold(const FocusDlssState& d) {
+    const mv12::LiveEyesState st = mv12::live_eyes_state();
+    if (!st.seen) return PeripheryHold::Starting;
+    using H = mv12::LiveHold;
+    switch (static_cast<H>(st.hold)) {
+        case H::kNone:
+        case H::kKeyOff:
+        case H::kNotOpted:
+            return PeripheryHold::None;
+        case H::kNoEyeSize:
+        case H::kWaitSet:
+            return PeripheryHold::Starting;
+        case H::kFramegen:
+            return PeripheryHold::Framegen;
+        case H::kNoSlots:
+            return PeripheryHold::FocusTexturesOff;
+        case H::kMod:
+            return d.liveHold == 1   ? PeripheryHold::ModPasses
+                   : d.liveHold == 2 ? PeripheryHold::ModMsaa
+                   : d.liveHold == 3 ? PeripheryHold::ModFsr
+                   : d.liveHold == 4 ? PeripheryHold::Framegen
+                                     : PeripheryHold::Mod;
+        case H::kPass:
+            return PeripheryHold::Pass;
+        case H::kConstRoom:
+            return PeripheryHold::ConstRoom;
+        case H::kNoSet:
+            return PeripheryHold::NoSet;
+    }
+    return PeripheryHold::Mod;
+}
+
 MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     const mv12::UpscaleState u = mv12::focus_upscale_state();
     MenuFocusMode m;
@@ -164,6 +199,8 @@ MenuLaunch menu_launch_sizes() {
     if (experiment.replayCompose && simqvfr::mv12::running()) {  // ACE's Four views: the focus sizes live
         m.liveResolution = m.peripheryNextStart = true;          // (the periphery at its launch size: next launch)
         m.apiMultiView = true;
+        if (mv12::live_eyes_state().offered)  // ... unless the core's live eyes are offered: from the launch size down
+            m.peripheryNextStart = false, m.peripheryDown = true;
     } else if (experiment.replayCompose) {
         m.liveResolution = m.peripheryNextStart = false;  // periphery and density: the next launch
     }
@@ -365,6 +402,7 @@ void menu_open(int64_t now) {
         }
         menu.model.dlssState.clear();
         menu.model.focusMode = {};
+        menu.model.peripheryHold = PeripheryHold::None;
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
             FocusDlssState d;
@@ -372,6 +410,8 @@ void menu_open(int64_t now) {
                 images->dlss_state(d);
             if (menu.model.launch.apiMultiView)  // the Focus views mode as the core runs it now (the row and its note)
                 menu.model.focusMode = menu_focus_mode(menu.model.values.dlss.focusScale, d);
+            if (menu.model.launch.peripheryDown)  // why the periphery keeps its launch size now (its row and note)
+                menu.model.peripheryHold = menu_periphery_hold(d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.
             const auto letter = [](int preset) {
                 return preset > 0 && preset <= 26 ? std::wstring(1, static_cast<wchar_t>(L'A' + preset - 1))

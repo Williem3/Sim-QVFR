@@ -569,6 +569,13 @@ pass and switches them in. What each side does:
   `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
   resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
   does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on.
+  Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
+  focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
+  `_FRAMEGEN`; 0 (and a mod built before it) lets the menu say only that the mod holds it. The menu's Periphery row then
+  reads `(launch size now)` with the reason in plain words; with nothing held it is live from the launch size down and
+  says that above it needs a relaunch. The launcher's Resolution card follows the layer's `launch_periphery_live` (0
+  next launch, 1 live, 2 held now); the layer logs `frame: four views: the periphery ... (told the launcher)` on each
+  change.
   A mod that leaves `liveEyes` 0 (and every mod built before it) is untouched: the eyes at the launch size, as before;
   a core before the entries doesn't reach them. Log: `d3d12 multiview: live eyes: on (launch WxH -> live wxh, x% x
   y%)`, `... off (the launch size WxH)`, `... held at the launch size WxH (asked ...): <why>`, each second `... last
@@ -1325,7 +1332,7 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 | `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
 | `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
 | `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
-| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu (`focusRefusedScale`, appended 2026-12-22: a focus mode your upscaler couldn't make). |
+| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu (`focusRefusedScale`, appended 2026-12-22: a focus mode your upscaler couldn't make; `liveHold`, appended 2026-12-22: why you hold the live periphery). |
 | `set_stock` | optional | The showcase's Stock: no focus views. |
 | `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
 

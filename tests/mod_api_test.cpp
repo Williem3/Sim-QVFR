@@ -1798,6 +1798,7 @@ public:
         out.focusPreset = 11;
         out.focusRunning = true;
         out.focusRefusedScale = refusedScale;
+        out.liveHold = 3;
         return true;
     }
     float refusedScale = 0.67f;
@@ -1933,6 +1934,41 @@ void focus_images_through_the_tables() {
                     naiveRead, naiveRead != 0 ? "FAIL as it must" : "CHECK (it read 0)");
         check(ok && naiveRead != 0,
               "focusRefusedScale: forwarded, 0 from an older mod, nothing written past an older core's struct");
+    }
+    // Why the mod holds the live periphery (appended 2026-12-22, liveHold): through both tables; a mod built before it
+    // (its struct cut before the field: the 2026-12-22 struct with focusRefusedScale, or older) reads 0 (no reason
+    // given); an older core's struct gets nothing past its size. Control: the cut struct read past its size.
+    {
+        const bool through = d.liveHold == 3;
+        SqvfrFocusDlssState modSide = sqvfr::sized<SqvfrFocusDlssState>();
+        modSide.seen = 1;
+        modSide.focusRefusedScale = 0.5f;
+        modSide.liveHold = SQVFR_LIVE_HOLD_MSAA;  // (past an older mod's struct: never written by it)
+        const uint32_t cut = static_cast<uint32_t>(offsetof(SqvfrFocusDlssState, liveHold));
+        SqvfrFocusDlssState coreSide = sqvfr::sized<SqvfrFocusDlssState>();
+        std::memcpy(&coreSide, &modSide, cut);
+        const simqvfr::FocusDlssState older = simqvfr::mod_api::from_c(coreSide);
+        SqvfrFocusDlssState naive = sqvfr::sized<SqvfrFocusDlssState>();
+        std::memcpy(&naive, &modSide, sizeof(naive));
+        const int naiveRead = simqvfr::mod_api::from_c(naive).liveHold;
+        SqvfrFocusDlssState oldCore{};
+        unsigned char* const raw = reinterpret_cast<unsigned char*>(&oldCore);
+        std::memset(raw, 0xAB, sizeof(oldCore));
+        oldCore.size = cut;  // (a core with focusRefusedScale but not liveHold)
+        sqvfr::write_sized(&oldCore, simqvfr::mod_api::to_c(d));
+        const bool untouched = raw[cut] == 0xAB && raw[sizeof(oldCore) - 1] == 0xAB && oldCore.size == cut &&
+                               oldCore.focusRefusedScale == 0.67f;
+        const bool layout =
+            offsetof(SqvfrFocusDlssState, liveHold) == offsetof(SqvfrFocusDlssState, focusRefusedScale) + sizeof(float);
+        const bool ok = through && older.liveHold == 0 && older.focusRefusedScale == 0.5f && untouched && layout;
+        std::printf(
+            "mod_api gate live hold: through the tables %d, an older mod's struct reads %d (its refused mode %.2f "
+            "kept), an older core's struct untouched past its size %d, layout %d -> %s\n",
+            d.liveHold, older.liveHold, older.focusRefusedScale, untouched ? 1 : 0, layout ? 1 : 0,
+            ok ? "PASS" : "CHECK (see the numbers)");
+        std::printf("mod_api gate live hold control: the older mod's struct read past its size %d -> %s\n", naiveRead,
+                    naiveRead != 0 ? "FAIL as it must" : "CHECK (it read 0)");
+        check(ok && naiveRead != 0, "liveHold: forwarded, 0 from an older mod, nothing written past an older core's");
     }
 
     simqvfr::FocusImage f;

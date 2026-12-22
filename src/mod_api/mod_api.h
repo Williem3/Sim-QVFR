@@ -964,7 +964,16 @@ typedef struct SqvfrFocusDlssState {
      * upscaler the mod couldn't make (e.g. NVIDIA's NGX refused it): the mod draws at 1 (DLAA) until the player asks
      * another mode, never retrying it on a timer; the headset menu says so. 0, and a mod built before it: none. */
     float focusRefusedScale;
+    /* Appended to ABI 1 (2026-12-22): why the mod keeps the game's eyes at their launch size while the player asks a
+     * smaller periphery (SqvfrD3D12MultiView::set_eye_region's modHold), for the headset menu's words: one of
+     * SQVFR_LIVE_HOLD_*. 0, and a mod built before it: no reason given (the menu says the mod holds it). */
+    int32_t liveHold;
 } SqvfrFocusDlssState;
+#define SQVFR_LIVE_HOLD_NONE 0     /* none, or not said */
+#define SQVFR_LIVE_HOLD_PASSES 1   /* the game's own passes aren't resized for a smaller region yet */
+#define SQVFR_LIVE_HOLD_MSAA 2     /* the game's MSAA (its resolves and history at the launch size) */
+#define SQVFR_LIVE_HOLD_FSR 3      /* the game's FSR (its render size isn't resized) */
+#define SQVFR_LIVE_HOLD_FRAMEGEN 4 /* frame generation (its inputs at the launch size) */
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye
  * its half), the mod draws both focus views into an image of its own, and the core composes the two. The core takes

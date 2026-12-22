@@ -378,6 +378,7 @@ inline SqvfrFocusDlssState to_c(const FocusDlssState& d) {
     c.focusPreset = d.focusPreset;
     c.focusRunning = to_c(d.focusRunning);
     c.focusRefusedScale = d.focusRefusedScale;
+    c.liveHold = d.liveHold;
     return c;
 }
 
@@ -395,6 +396,7 @@ inline FocusDlssState from_c(const SqvfrFocusDlssState& c) {
     d.focusRunning = c.focusRunning != 0;
     // (0 from a mod built before it: the core's struct starts zeroed and the mod writes only its own size)
     d.focusRefusedScale = std::isfinite(c.focusRefusedScale) && c.focusRefusedScale > 0 ? c.focusRefusedScale : 0;
+    d.liveHold = c.liveHold;  // (0 from an older mod, as above; a code the core doesn't know: the menu's general words)
     return d;
 }
 
