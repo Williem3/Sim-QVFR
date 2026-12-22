@@ -4,6 +4,7 @@
 #include "focus_images.h"
 
 #include "adapter.h"
+#include "live_constants.h"
 #include "live_eyes.h"
 
 #include <windows.h>
@@ -913,6 +914,7 @@ public:
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 mv.liveEyes = start.liveEyes != 0;
+                if (mv.liveEyes) give_live_constants(t);
                 if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
                     t->set_focus_upscaler(&strict_upscale, nullptr)) {
                     sd.on = true;
@@ -1142,6 +1144,24 @@ public:
             return;
         }
         simqvfr::replay_probe_set_box(box, boxY);
+    }
+    // Live eyes: ACE's constants the region changes (live_constants.h), handed to the core once at the start.
+    static void give_live_constants(const SqvfrD3D12MultiView* t) {
+        if (!reaches(t, &SqvfrD3D12MultiView::set_live_constants) || !t->set_live_constants) {
+            simqvfr::log_line(
+                "ace multiview: live eyes: the core has no set_live_constants: ACE's constants stay at the launch "
+                "size (the periphery is held)");
+            return;
+        }
+        SqvfrLiveConstantRule rules[ace::kLiveConstRuleCount] = {};
+        for (size_t i = 0; i < ace::kLiveConstRuleCount; ++i) {
+            const ace::LiveConstRule& r = ace::kLiveConstRules[i];
+            rules[i] = {
+                sizeof(SqvfrLiveConstantRule), r.stage, r.shader, 0, r.reg, r.rows, r.row, r.components, r.op, r.type};
+        }
+        const int32_t taken = t->set_live_constants(rules, static_cast<uint32_t>(ace::kLiveConstRuleCount));
+        simqvfr::logf("ace multiview: live eyes: %d of %zu constant rule(s) taken by the core", taken,
+                      ace::kLiveConstRuleCount);
     }
     void set_eye_scale(double scale) override {
         if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);

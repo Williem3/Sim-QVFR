@@ -678,6 +678,39 @@ typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* i
 
 struct SqvfrFramegenView; /* (below: frame generation's structs, named by the table's framegen entries) */
 struct SqvfrFramegenCaps;
+/* Appended to ABI 1 (2026-12-22), with SqvfrD3D12MultiView::set_live_constants (live eyes): a value in a game's
+ * constant buffer that holds the launch eye size, and what the live region makes of it. The eyes' draws and dispatches
+ * read a patched copy; the focus views read the values as the game wrote them. A shader with no rule that runs while
+ * the eyes are live is the mod's to name (a KEEP rule says it was reviewed). Sized: the core reads each rule up to its
+ * `size` (the array's stride is the first rule's size). */
+typedef struct SqvfrLiveConstantRule {
+    uint32_t size;  /* sizeof as the mod was built */
+    uint32_t stage; /* SQVFR_LIVE_STAGE_*: VS and PS may be or'ed; CS alone */
+    /* The shader: FNV-1a 64 of its bytecode, as the core's logs print it (%016llx). 0: every shader of `stage` that
+     * binds the cbuffer (a shader with rules of its own takes only those). */
+    uint64_t shader;
+    uint32_t space, reg; /* the cbuffer: register(b<reg>, space<space>); root constants at that register count too */
+    uint32_t rows;       /* the cbuffer's size in 16-byte rows (its reflection's): what is copied */
+    uint32_t row;        /* the row patched (root constants: 32-bit values row x 4 + component) */
+    uint32_t components; /* bit 0 x, 1 y, 2 z, 3 w */
+    uint32_t op;         /* SQVFR_LIVE_OP_* */
+    uint32_t type;       /* SQVFR_LIVE_TYPE_*: how the value is read */
+} SqvfrLiveConstantRule;
+enum { SQVFR_LIVE_STAGE_VS = 1, SQVFR_LIVE_STAGE_PS = 2, SQVFR_LIVE_STAGE_CS = 4 };
+/* KEEP: reviewed, nothing changes; SCALE_X/Y: x the region's share of the launch eye (a width, an x offset of eye x
+ * the launch width); INV_X/Y: / the share (a reciprocal size); SCALE_AREA: x both (a pixel count); HOLD: the launch
+ * size holds while this shader runs (a pass the region can't serve yet). Integers are rounded to the nearest. */
+enum {
+    SQVFR_LIVE_OP_KEEP = 0,
+    SQVFR_LIVE_OP_SCALE_X = 1,
+    SQVFR_LIVE_OP_SCALE_Y = 2,
+    SQVFR_LIVE_OP_INV_X = 3,
+    SQVFR_LIVE_OP_INV_Y = 4,
+    SQVFR_LIVE_OP_SCALE_AREA = 5,
+    SQVFR_LIVE_OP_HOLD = 6
+};
+/* FLOAT_PIXELS: a float holding whole pixels (rounded to the nearest whole after the operation). */
+enum { SQVFR_LIVE_TYPE_FLOAT = 0, SQVFR_LIVE_TYPE_INT = 1, SQVFR_LIVE_TYPE_UINT = 2, SQVFR_LIVE_TYPE_FLOAT_PIXELS = 3 };
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
     /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
@@ -752,6 +785,10 @@ typedef struct SqvfrD3D12MultiView {
      * answered was drawn into (hand it to the compositor with that image: SqvfrFocusImages::eye_region). 1 and the
      * share, or 0 and 1, 1: the launch size. */
     int32_t (*drawn_eye_region)(float* fx, float* fy);
+    /* Appended to ABI 1 (2026-12-22), with liveEyes: the rules for the game's constants under live eyes (replaces any
+     * given before; count 0 clears them). Returns the rules taken (a bad one is refused and logged). A core before it:
+     * no entry; hold the launch size (set_eye_region's hold 1). */
+    int32_t (*set_live_constants)(const SqvfrLiveConstantRule* rules, uint32_t count);
 } SqvfrD3D12MultiView;
 
 enum {

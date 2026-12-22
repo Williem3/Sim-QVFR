@@ -3592,7 +3592,7 @@ void d3d12_multiview_append() {
             offsetof(SqvfrD3D12MultiView, drawn_eye_region) ==
                 offsetof(SqvfrD3D12MultiView, set_eye_region) + sizeof(t->set_eye_region) &&
             offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) ==
-                sizeof(SqvfrD3D12MultiView);
+                offsetof(SqvfrD3D12MultiView, set_live_constants);
         const bool ok = optedOn && !optedOff && byDefault && !zeroOn && !oldOn && !olderReaches && idle && appended;
         std::printf(
             "mod_api gate live-eyes opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; default with "
@@ -3611,6 +3611,46 @@ void d3d12_multiview_append() {
                     wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
         check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to live eyes");
         fs::remove_all(dir, ec);
+    }
+    {  // Live constants (appended 2026-12-22): set_live_constants after drawn_eye_region, the table's new end. A core's
+        // table cut before it (every core up to drawn_eye_region) doesn't reach it (the mod holds the launch size). A
+        // rule is read up to its own size (the first's is the stride); a bad one is refused; count 0 clears them.
+        // (t: the core's table, above)
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_live_constants));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) ==
+                              sizeof(SqvfrD3D12MultiView);
+        SqvfrLiveConstantRule rules[3] = {};
+        for (SqvfrLiveConstantRule& r : rules) {
+            r.size = sizeof(SqvfrLiveConstantRule);
+            r.stage = SQVFR_LIVE_STAGE_PS;
+            r.reg = 1;
+            r.rows = 128;
+            r.row = 98;
+            r.components = 4;
+            r.op = SQVFR_LIVE_OP_INV_X;
+        }
+        rules[1].shader = 0x1234;
+        rules[1].op = SQVFR_LIVE_OP_KEEP;
+        rules[2].row = 500;  // (past its 128 rows: refused)
+        const int32_t taken = t->set_live_constants ? t->set_live_constants(rules, 3) : -1;
+        const int32_t cleared = t->set_live_constants ? t->set_live_constants(nullptr, 0) : -1;
+        const bool ok = !olderReaches && appended && taken == 2 && cleared == 0;
+        std::printf(
+            "mod_api gate live-constants: older core reaches=%d; appended=%d; 3 rules taken=%d (one past its rows); "
+            "cleared=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, taken, cleared, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: set_live_constants appended after drawn_eye_region; an older core doesn't reach it; "
+              "rules checked one by one");
+        // Control: the same table read whole by an older core's size would reach it.
+        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) <=
+                                  static_cast<size_t>(t->size);
+        std::printf("mod_api gate live-constants control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches set_live_constants");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

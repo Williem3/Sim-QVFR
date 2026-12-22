@@ -574,6 +574,28 @@ pass and switches them in. What each side does:
   y%)`, `... off (the launch size WxH)`, `... held at the launch size WxH (asked ...): <why>`, each second `... last
   second: passes scaled N, outside clears N`, and at the start `... live eyes: on|off (ace_multiview_live_eyes=K, the
   mod opted in|didn't opt in)`.
+  **Live eyes' constants** (`SqvfrD3D12MultiView::set_live_constants`, appended to ABI 1 2026-12-22): the game's
+  shaders that read the launch eye size from a constant buffer, as rules (`SqvfrLiveConstantRule`, sized; the first
+  rule's `size` is the stride): a shader by the FNV-1a 64 hash of its bytecode (the `%016llx` the core's logs print;
+  0: every shader of that stage that binds the cbuffer, unless it has rules of its own), its stage, the cbuffer's
+  `register(b<reg>, space<space>)` and size in rows, a row, components (bits 0-3) and an operation: `KEEP` (reviewed,
+  nothing changes), `SCALE_X/Y` (x the region's share: a width, an x offset of eye x the launch width), `INV_X/Y` (a
+  reciprocal size), `SCALE_AREA` (a pixel count), `HOLD` (the launch size while that shader runs). Value types: float,
+  int, uint, and float of whole pixels (rounded after). The core finds each cbuffer in the bound root signature: a
+  root CBV is copied into a buffer of ours and patched on the GPU in the game's list right before the eyes' call that
+  first reads it (so it sees what that call sees, however and whenever the game wrote it), then the game's address put
+  back; root constants are patched as set and put back. The focus views always read the game's values. A cbuffer
+  behind a descriptor table, an ExecuteIndirect whose commands set a patched argument, or a stereo draw drawn as one
+  call for the eyes and the focus views (the focus views fit the targets' second slice: no focus textures) can't be
+  patched: the launch size holds from the next frame on until the share is asked again. Rules only apply to graphics
+  passes into room textures and to dispatches; at the launch size nothing runs. Read your shaders' reflection for
+  rows and fields; a field that needs another row's value (a projection's remap) isn't an operation yet: `HOLD` it.
+  Log: `d3d12 multiview: live eyes: constants: N rule(s) taken (...), R refused`, `... rule I (shader H) refused:
+  <why>`, `... pipeline P (shader|cs H): N parameter(s) patched for the eyes`, `... our patch ready ...` or `... our
+  patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on
+  (<reason>)`, `... pipeline P: root parameter N (a CBV its rules patch) not bound as one at an eye call`, and each
+  second `... constants last second: copies N (K KB), eye calls patched N, root constant words N, copies refused for
+  room N`. A core before the entry: hold the launch size (`set_eye_region`'s `hold` 1).
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

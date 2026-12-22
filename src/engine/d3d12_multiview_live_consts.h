@@ -1,0 +1,286 @@
+// Live eyes' constants (SqvfrD3D12MultiView::set_live_constants): the game's shaders read launch-size values from their
+// constant buffers; drawn into a smaller region, the eyes' passes need the live ones. The mod hands rules (a shader by
+// its bytecode's FNV-1a hash, a cbuffer register, a row, components, an operation); the core gives the eyes' draws and
+// dispatches a patched copy of ours and leaves the focus views the values as the game wrote them. Pure logic (no D3D12
+// calls): the rules' check, a pipeline's plan against its root signature, the operations (the GPU patch's reference).
+// (recon: ace/four-views-live-periphery)
+#pragma once
+
+#include <d3d12.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "d3d12_multiview_logic.h"
+
+namespace simqvfr::mv12 {
+
+// (as SQVFR_LIVE_* in mod_api.h)
+inline constexpr uint32_t kLiveStageVs = 1, kLiveStagePs = 2, kLiveStageCs = 4;
+enum LiveOpKind : uint8_t {
+    kLiveKeep = 0,       // reviewed: nothing to change (the pass is known)
+    kLiveScaleX = 1,     // v x fx (a width, an x offset of e x the launch width)
+    kLiveScaleY = 2,     // v x fy
+    kLiveInvX = 3,       // v / fx (a reciprocal width)
+    kLiveInvY = 4,       // v / fy
+    kLiveScaleArea = 5,  // v x fx x fy (a pixel count)
+    kLiveHold = 6,       // the launch size holds while this shader runs (a known blocker)
+    kLiveOps = 7,
+};
+// A float, an int, a uint (rounded to the nearest), a float holding whole pixels (rounded to the nearest whole).
+inline constexpr uint8_t kLiveFloat = 0, kLiveInt = 1, kLiveUint = 2, kLiveFloatPixels = 3;
+// A cbuffer's rows at most (64 KB, D3D12's limit for a CBV), and the operations one patch carries (the GPU patch's
+// root constants).
+inline constexpr uint32_t kLiveMaxRows = 4096;
+inline constexpr uint32_t kLiveMaxOps = 24;
+
+struct LiveRule {
+    uint32_t stage = 0;
+    uint64_t shader = 0;  // 0: every shader of `stage` that binds (space, reg)
+    uint32_t space = 0, reg = 0;
+    uint32_t rows = 0;
+    uint32_t row = 0, components = 0;
+    uint8_t op = kLiveKeep, type = kLiveFloat;
+};
+// Why a rule can't be taken (null: it can).
+inline const char* live_rule_bad(const LiveRule& r) {
+    if (!(r.stage & (kLiveStageVs | kLiveStagePs | kLiveStageCs)) || (r.stage & ~7u))
+        return "no stage (VS 1, PS 2, CS 4)";
+    if ((r.stage & kLiveStageCs) && (r.stage & (kLiveStageVs | kLiveStagePs))) return "CS with VS or PS in one rule";
+    if (r.op >= kLiveOps) return "an unknown operation";
+    if (r.type > kLiveFloatPixels) return "an unknown value type";
+    if (!r.rows || r.rows > kLiveMaxRows) return "rows 0 or past 4096";
+    if (r.op != kLiveKeep && r.op != kLiveHold && (r.row >= r.rows || !(r.components & 15) || (r.components & ~15u)))
+        return "a row past the cbuffer, or no components (bits 0-3)";
+    return nullptr;
+}
+
+// FNV-1a 64 of a shader's bytecode: the hash the core's logs print for a pipeline's shaders.
+inline uint64_t live_hash(const void* code, size_t size) {
+    uint64_t h = 14695981039346656037ull;
+    const auto* p = static_cast<const uint8_t*>(code);
+    for (size_t i = 0; p && i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// The CBV bindings a shader declares (PSV0's resource bindings, PSVResourceType::CBV), each space << 16 | register.
+// False: not known (no PSV0, a DXBC container, one cut short).
+inline bool psv_cbvs(const void* code, size_t size, std::vector<uint32_t>& out) {
+    out.clear();
+    const auto* p = static_cast<const uint8_t*>(code);
+    uint32_t parts = 0, total = 0;
+    if (!p || size < 32 || std::memcmp(p, "DXBC", 4) != 0 || !read_u32(p, size, 24, total) || total > size ||
+        !read_u32(p, size, 28, parts) || parts > 64)
+        return false;
+    for (uint32_t i = 0; i < parts; ++i) {
+        uint32_t at = 0, length = 0;
+        if (!read_u32(p, size, 32 + 4 * static_cast<size_t>(i), at) ||
+            !read_u32(p, size, static_cast<size_t>(at) + 4, length))
+            return false;
+        if (std::memcmp(p + at, "PSV0", 4) != 0) continue;
+        const size_t base = static_cast<size_t>(at) + 8;
+        if (length > size - base) return false;
+        const uint8_t* part = p + base;
+        uint32_t infoSize = 0, count = 0, entry = 0;
+        if (!read_u32(part, length, 0, infoSize) || !read_u32(part, length, 4 + static_cast<size_t>(infoSize), count))
+            return false;
+        if (!count) return true;
+        const size_t first = 8 + static_cast<size_t>(infoSize) + 4;
+        if (!read_u32(part, length, first - 4, entry) || entry < 16) return false;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t type = 0, space = 0, lower = 0, upper = 0;  // (PSVResourceBindInfo0: type, space, bounds)
+            const size_t e = first + static_cast<size_t>(k) * entry;
+            if (!read_u32(part, length, e, type) || !read_u32(part, length, e + 4, space) ||
+                !read_u32(part, length, e + 8, lower) || !read_u32(part, length, e + 12, upper))
+                return false;
+            if (type != 2) continue;  // PSVResourceType::CBV
+            for (uint32_t r = lower; r <= upper && r - lower < 64; ++r) out.push_back(space << 16 | (r & 0xffff));
+        }
+        return true;
+    }
+    return false;
+}
+
+// A pipeline's shader as the plan sees it.
+struct LiveShader {
+    uint64_t hash = 0;
+    uint32_t stage = 0;  // kLiveStage*
+    std::vector<uint32_t> cbvs;
+    bool cbvsKnown = false;
+};
+
+// One patched operation, packed for the GPU: row (bits 0-11), components (12-15), operation (16-23), type (24-31).
+struct LiveOp {
+    uint32_t row = 0, components = 0;
+    uint8_t op = kLiveKeep, type = kLiveFloat;
+    uint32_t packed() const {
+        return (row & 0xfff) | (components & 15) << 12 | uint32_t{op} << 16 | uint32_t{type} << 24;
+    }
+};
+// A root parameter the plan patches: a root CBV (its copy patched on the GPU) or root constants (patched as set).
+inline constexpr uint8_t kLiveParamCbv = 1, kLiveParamConsts = 2;
+struct LiveParam {
+    uint32_t index = 0;
+    uint8_t kind = 0;
+    uint32_t space = 0, reg = 0;
+    uint32_t rows = 0;  // (root CBV) what is copied
+    std::vector<LiveOp> ops;
+};
+// A pipeline's plan: the parameters to patch for its eyes, whether any rule named it (a known pass), and a hold.
+struct LivePlan {
+    std::vector<LiveParam> params;
+    bool known = false;
+    bool hold = false;
+    std::string why;      // the hold's reason
+    uint64_t shader = 0;  // the shader the hold or the match names
+};
+
+// The plan: each shader's own rules (its hash and stage), else the wildcard rules (hash 0) of its stage whose cbuffer it
+// binds; each rule's cbuffer found among the root signature's root CBVs (rows copied: the largest a rule gives) or root
+// constants (rows: 32-bit values in fours). A cbuffer reached otherwise (a descriptor table, or not in the root
+// signature) holds the launch size: its eyes would read launch-size values.
+inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* shaders, size_t n,
+                          const RootShape* root) {
+    LivePlan plan;
+    std::vector<const LiveRule*> picked;
+    for (size_t s = 0; s < n; ++s) {
+        const LiveShader& sh = shaders[s];
+        if (!sh.stage) continue;
+        bool own = false;
+        for (const LiveRule& r : rules)
+            if (r.shader && r.shader == sh.hash && (r.stage & sh.stage)) {
+                picked.push_back(&r);
+                own = true;
+            }
+        if (own) {
+            if (!plan.shader) plan.shader = sh.hash;
+            continue;
+        }
+        for (const LiveRule& r : rules)
+            if (!r.shader && (r.stage & sh.stage) && sh.cbvsKnown &&
+                std::find(sh.cbvs.begin(), sh.cbvs.end(), r.space << 16 | (r.reg & 0xffff)) != sh.cbvs.end()) {
+                picked.push_back(&r);
+                if (!plan.shader) plan.shader = sh.hash;
+            }
+    }
+    plan.known = !picked.empty();
+    for (const LiveRule* r : picked) {
+        if (r->op == kLiveHold) {
+            plan.hold = true;
+            plan.why = "its rule holds the launch size";
+            continue;
+        }
+        if (r->op == kLiveKeep) continue;
+        int found = -1, matches = 0;
+        for (size_t i = 0; root && i < root->params.size(); ++i) {
+            const TableShape& t = root->params[i];
+            const bool cbv = t.rootCbv && t.cbvReg == r->reg && t.cbvSpace == r->space;
+            const bool consts =
+                t.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && t.reg == r->reg && t.space == r->space;
+            if (cbv || consts) found = static_cast<int>(i), ++matches;
+        }
+        if (matches != 1) {
+            plan.hold = true;
+            char line[160];
+            std::snprintf(line, sizeof(line), "its cbuffer b%u space%u is %s", r->reg, r->space,
+                          !root     ? "in a root signature not seen made"
+                          : matches ? "named by more than one root parameter"
+                                    : "reached through a descriptor table (or not in its root signature): not patched");
+            plan.why = line;
+            continue;
+        }
+        const TableShape& t = root->params[static_cast<size_t>(found)];
+        const bool consts = !t.rootCbv;
+        if (consts && r->row * 4 >= t.constants) {
+            plan.hold = true;
+            plan.why = "a rule's row is past its root constants";
+            continue;
+        }
+        LiveParam* p = nullptr;
+        for (LiveParam& q : plan.params)
+            if (q.index == static_cast<uint32_t>(found)) p = &q;
+        if (!p) {
+            plan.params.push_back({});
+            p = &plan.params.back();
+            p->index = static_cast<uint32_t>(found);
+            p->kind = consts ? kLiveParamConsts : kLiveParamCbv;
+            p->space = r->space;
+            p->reg = r->reg;
+        }
+        p->rows = std::max(p->rows, consts ? (t.constants + 3) / 4 : r->rows);
+        if (p->ops.size() >= kLiveMaxOps) {
+            plan.hold = true;
+            plan.why = "more than 24 patched rows in one cbuffer";
+            continue;
+        }
+        p->ops.push_back({r->row, r->components, r->op, r->type});
+    }
+    return plan;
+}
+
+// The share each way as floats and their reciprocals (one multiply each, on the CPU and the GPU alike: the same bits).
+struct LiveFactors {
+    float fx = 1, fy = 1, rx = 1, ry = 1;
+};
+inline LiveFactors live_factors(uint32_t launchW, uint32_t launchH, uint32_t w, uint32_t h) {
+    LiveFactors f;
+    if (!launchW || !launchH || !w || !h) return f;
+    f.fx = static_cast<float>(static_cast<double>(w) / launchW);
+    f.fy = static_cast<float>(static_cast<double>(h) / launchH);
+    f.rx = static_cast<float>(static_cast<double>(launchW) / w);
+    f.ry = static_cast<float>(static_cast<double>(launchH) / h);
+    return f;
+}
+// One 32-bit value under an operation (the GPU patch does the same: kLivePatchShader).
+inline uint32_t live_apply_value(uint32_t bits, uint8_t op, uint8_t type, const LiveFactors& f) {
+    float k = 1;
+    switch (op) {
+        case kLiveScaleX:
+            k = f.fx;
+            break;
+        case kLiveScaleY:
+            k = f.fy;
+            break;
+        case kLiveInvX:
+            k = f.rx;
+            break;
+        case kLiveInvY:
+            k = f.ry;
+            break;
+        case kLiveScaleArea:
+            k = f.fx * f.fy;
+            break;
+        default:
+            return bits;
+    }
+    if (type == kLiveFloat || type == kLiveFloatPixels) {
+        float v;
+        std::memcpy(&v, &bits, 4);
+        v = v * k;
+        if (type == kLiveFloatPixels) v = std::floor(v + 0.5f);
+        std::memcpy(&bits, &v, 4);
+        return bits;
+    }
+    if (type == kLiveInt) {
+        int32_t i;
+        std::memcpy(&i, &bits, 4);
+        i = static_cast<int32_t>(std::floor(static_cast<float>(i) * k + 0.5f));  // (the shader's floor(x + 0.5))
+        std::memcpy(&bits, &i, 4);
+        return bits;
+    }
+    return static_cast<uint32_t>(std::floor(static_cast<float>(bits) * k + 0.5f));
+}
+// The ops over a block of 32-bit values (rows of four), as the GPU patch writes its copy.
+inline void live_apply(const std::vector<LiveOp>& ops, uint32_t* words, uint32_t count, const LiveFactors& f) {
+    for (const LiveOp& o : ops)
+        for (uint32_t c = 0; c < 4; ++c)
+            if ((o.components >> c & 1) && o.row * 4 + c < count)
+                words[o.row * 4 + c] = live_apply_value(words[o.row * 4 + c], o.op, o.type, f);
+}
+
+}  // namespace simqvfr::mv12

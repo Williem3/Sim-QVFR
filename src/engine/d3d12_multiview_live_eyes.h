@@ -133,6 +133,8 @@ enum class LiveHold : uint8_t {
     kFramegen,   // frame generation's inputs are made at the launch size
     kNoSlots,  // focus textures off: a list reads the latest geometry, not its frame's (drawn and composed may differ)
     kMod,      // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
+    kPass,     // a pass the region can't serve ran (named once in the log): until the periphery is asked again
+    kConstRoom,  // our patched copies of the game's constants ran out of room in a frame
 };
 inline const char* live_hold_name(LiveHold h) {
     switch (h) {
@@ -151,6 +153,10 @@ inline const char* live_hold_name(LiveHold h) {
                    "than the one composed";
         case LiveHold::kMod:
             return "the mod holds it";
+        case LiveHold::kPass:
+            return "a pass the region can't serve ran (the line above names it)";
+        case LiveHold::kConstRoom:
+            return "our patched copies of the game's constants ran out of room in a frame";
     }
     return "?";
 }

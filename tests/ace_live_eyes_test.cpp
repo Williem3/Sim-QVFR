@@ -4,7 +4,13 @@
 // prints its verdict line; each control shows the rule it replaces failing.
 #include <cstdio>
 
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#include "engine/d3d12_multiview_live_consts.h"
 #include "engine/d3d12_multiview_live_eyes.h"
+#include "games/ace/live_constants.h"
 #include "games/ace/live_eyes.h"
 #include "test_util.h"
 
@@ -143,6 +149,124 @@ void clear_checks() {
     check(!ctlRemade, "live eyes: the control: an address-keyed record skips a re-made room");
 }
 
+// Live constants (engine/d3d12_multiview_live_consts.h, games/ace/live_constants.h): ACE's rules all taken; a pipeline's
+// plan finds each rule's cbuffer among the root signature's root CBVs and constants (a table: held); a shader's own
+// rules win over the wildcard; the operations at 50% on ACE's renderPassData values. Controls: a rule past its cbuffer,
+// the wildcard on a shader with rules of its own.
+mv::LiveRule ace_rule(const ace::LiveConstRule& r) {
+    mv::LiveRule m;
+    m.stage = r.stage, m.shader = r.shader, m.reg = r.reg, m.rows = r.rows, m.row = r.row;
+    m.components = r.components, m.op = static_cast<uint8_t>(r.op), m.type = static_cast<uint8_t>(r.type);
+    return m;
+}
+void const_checks() {
+    std::vector<mv::LiveRule> rules;
+    int bad = 0, holds = 0;
+    for (const ace::LiveConstRule& r : ace::kLiveConstRules) {
+        rules.push_back(ace_rule(r));
+        if (const char* why = mv::live_rule_bad(rules.back())) {
+            ++bad;
+            std::printf("     ACE rule '%s' refused: %s\n", r.pass, why);
+        }
+        holds += r.op == ace::kRuleHold ? 1 : 0;
+    }
+    std::printf("live-eyes gate const rules: %zu ACE rules, refused=%d, holds=%d -> %s\n", rules.size(), bad, holds,
+                bad == 0 ? "PASS" : "CHECK");
+    check(bad == 0, "live constants: every ACE rule passes the core's check");
+    mv::LiveRule wrong = rules[0];
+    wrong.row = 200;  // (past renderPassData's 128 rows)
+    const bool refused = mv::live_rule_bad(wrong) != nullptr;
+    std::printf("live-eyes gate const rules control: a row past the cbuffer refused=%d -> %s\n", refused ? 1 : 0,
+                refused ? "FAIL as it must" : "CHECK");
+    check(refused, "live constants: the control: a rule past its cbuffer is refused");
+
+    // A root signature as ACE's scene one: 0 root constants b0, 1 root CBV b1 (renderPassData), 2 a table.
+    mv::RootShape root;
+    root.params.resize(3);
+    root.params[0].type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, root.params[0].constants = 20;
+    root.params[1].type = D3D12_ROOT_PARAMETER_TYPE_CBV, root.params[1].rootCbv = true, root.params[1].cbvReg = 1;
+    root.params[2].type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, root.params[2].table = true;
+    mv::LiveShader scene[2];
+    scene[0].hash = 0x1111, scene[0].stage = mv::kLiveStageVs, scene[0].cbvsKnown = true;
+    scene[1].hash = 0x2222, scene[1].stage = mv::kLiveStagePs, scene[1].cbvsKnown = true;
+    scene[1].cbvs = {0u << 16 | 1u};
+    const mv::LivePlan sp = mv::live_plan(rules, scene, 2, &root);
+    const bool sceneOk = sp.known && !sp.hold && sp.params.size() == 1 && sp.params[0].index == 1 &&
+                         sp.params[0].kind == mv::kLiveParamCbv && sp.params[0].rows == 128 &&
+                         sp.params[0].ops.size() == 5;
+    mv::LiveShader tf;
+    tf.hash = 0x9727e7181ec4691cull, tf.stage = mv::kLiveStageCs, tf.cbvsKnown = true;
+    const mv::LivePlan tp = mv::live_plan(rules, &tf, 1, &root);  // (its b0 is root constants here)
+    const bool constsOk = tp.known && !tp.hold && tp.params.size() == 1 && tp.params[0].kind == mv::kLiveParamConsts;
+    mv::LiveShader hist;
+    hist.hash = 0x580dc55e80727863ull, hist.stage = mv::kLiveStageCs;
+    const mv::LivePlan hp = mv::live_plan(rules, &hist, 1, &root);
+    mv::LiveShader other;  // a pixel shader that binds no b1: no rule, not known
+    other.hash = 0x3333, other.stage = mv::kLiveStagePs, other.cbvsKnown = true, other.cbvs = {0u};
+    const mv::LivePlan op = mv::live_plan(rules, &other, 1, &root);
+    mv::RootShape tableRoot = root;  // renderPassData behind a table
+    tableRoot.params[1] = tableRoot.params[2];
+    const mv::LivePlan tbl = mv::live_plan(rules, scene, 2, &tableRoot);
+    const bool ok = sceneOk && constsOk && hp.known && hp.hold && !op.known && tbl.known && tbl.hold;
+    std::printf(
+        "live-eyes gate const plan: scene (wildcard) params=%zu ops=%zu root CBV=%d; tileFrustums root constants=%d; "
+        "histogram held=%d; a PS without b1 known=%d; renderPassData behind a table held=%d (%s) -> %s\n",
+        sp.params.size(), sp.params.empty() ? size_t{0} : sp.params[0].ops.size(), sceneOk ? 1 : 0, constsOk ? 1 : 0,
+        hp.hold ? 1 : 0, op.known ? 1 : 0, tbl.hold ? 1 : 0, tbl.why.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, "live constants: plans from rules and root signatures (CBV, constants, a table held, unknown, held)");
+    // Control: a shader with rules of its own (deferredShadows) that binds b1 too: had the wildcard applied, a second
+    // parameter (b1) would be patched.
+    mv::LiveShader ds;
+    ds.hash = 0x0c302662ca335cebull, ds.stage = mv::kLiveStagePs, ds.cbvsKnown = true;
+    ds.cbvs = {0u, 1u};
+    mv::RootShape dsRoot = root;
+    dsRoot.params[0].type = D3D12_ROOT_PARAMETER_TYPE_CBV, dsRoot.params[0].rootCbv = true;
+    const mv::LivePlan dp = mv::live_plan(rules, &ds, 1, &dsRoot);
+    mv::LiveShader anon = ds;
+    anon.hash = 0x4444;  // (the same bindings without rules of its own: the wildcard takes b1)
+    const mv::LivePlan ap = mv::live_plan(rules, &anon, 1, &dsRoot);
+    const bool ownOnly =
+        dp.params.size() == 1 && dp.params[0].index == 0 && ap.params.size() == 1 && ap.params[0].index == 1;
+    std::printf(
+        "live-eyes gate const plan control: deferredShadows binding b1 too: own parameter %u; the same shader "
+        "without rules of its own patched at %u -> %s\n",
+        dp.params.empty() ? 99u : dp.params[0].index, ap.params.empty() ? 99u : ap.params[0].index,
+        ownOnly ? "FAIL as it must" : "CHECK");
+    check(ownOnly, "live constants: the control: a shader's own rules keep the wildcard off it");
+
+    // The operations at 50% of 2076x1667 (1024x832): screenOffset 2076 -> 1024; screenSizeDiv 1/2076 -> 1/1024 (and
+    // 1/1667 -> 1/832); an int 2076 -> 1024; a pixel count; a float of whole pixels; a value no rule names kept.
+    const mv::LiveEyes le = mv::live_eye_size(2076, 1667, 0.5, 0.5);
+    const mv::LiveFactors f = mv::live_factors(2076, 1667, le.w, le.h);
+    auto bits = [](float v) {
+        uint32_t b;
+        std::memcpy(&b, &v, 4);
+        return b;
+    };
+    auto val = [](uint32_t b) {
+        float v;
+        std::memcpy(&v, &b, 4);
+        return v;
+    };
+    uint32_t w[8] = {bits(2076.0f), bits(0.25f),   bits(1.0f / 2076), bits(1.0f / 1667),
+                     2076,          2076u * 1667u, bits(2076.0f),     0};
+    mv::live_apply({{0, 1, mv::kLiveScaleX, mv::kLiveFloat},
+                    {0, 4, mv::kLiveInvX, mv::kLiveFloat},
+                    {0, 8, mv::kLiveInvY, mv::kLiveFloat},
+                    {1, 1, mv::kLiveScaleX, mv::kLiveInt},
+                    {1, 2, mv::kLiveScaleArea, mv::kLiveUint},
+                    {1, 4, mv::kLiveScaleX, mv::kLiveFloatPixels}},
+                   w, 8, f);
+    const bool opsOk = std::fabs(val(w[0]) - 1024.0f) < 1e-2f && std::fabs(val(w[2]) * 1024 - 1) < 1e-5f &&
+                       std::fabs(val(w[3]) * 832 - 1) < 1e-5f && w[4] == 1024 && w[5] == 1024u * 832u &&
+                       val(w[6]) == 1024.0f && val(w[1]) == 0.25f;
+    std::printf(
+        "live-eyes gate const ops: offset %.4f, 1/size x size %.6f / %.6f, int %u, count %u, pixels %.1f, kept %.2f "
+        "-> %s\n",
+        val(w[0]), val(w[2]) * 1024, val(w[3]) * 832, w[4], w[5], val(w[6]), val(w[1]), opsOk ? "PASS" : "CHECK");
+    check(opsOk, "live constants: the operations give the region's values");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -151,5 +275,6 @@ int SIM_QVFR_TEST_MAIN() {
     viewport_checks();
     settle_checks();
     hold_checks();
+    const_checks();
     return test_result();
 }

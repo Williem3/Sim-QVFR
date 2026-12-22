@@ -1286,6 +1286,32 @@ int32_t mv12_drawn_eye_region(float* fx, float* fy) {
     if (fy) *fy = on ? y : 1.0f;
     return on ? 1 : 0;
 }
+// Live eyes' constants: each rule read up to its own size (the first's size is the stride), then the core's check.
+int32_t mv12_set_live_constants(const SqvfrLiveConstantRule* rules, uint32_t count) {
+    try {
+        std::vector<mv12::LiveRule> taken;
+        if (rules && count && rules->size >= offsetof(SqvfrLiveConstantRule, type)) {
+            taken.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const SqvfrLiveConstantRule r = sqvfr::read_sized(sqvfr::sized_at(rules, i));
+                mv12::LiveRule m;
+                m.stage = r.stage;
+                m.shader = r.shader;
+                m.space = r.space;
+                m.reg = r.reg;
+                m.rows = r.rows;
+                m.row = r.row;
+                m.components = r.components;
+                m.op = static_cast<uint8_t>(r.op > 255 ? 255 : r.op);
+                m.type = static_cast<uint8_t>(r.type > 255 ? 255 : r.type);
+                taken.push_back(m);
+            }
+        }
+        return mv12::set_live_constants(taken);
+    } catch (...) {
+        return 0;
+    }
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1319,7 +1345,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_framegen_view,
                                               mv12_framegen_caps,
                                               mv12_set_eye_region,
-                                              mv12_drawn_eye_region};
+                                              mv12_drawn_eye_region,
+                                              mv12_set_live_constants};
     return &table;
 }
 

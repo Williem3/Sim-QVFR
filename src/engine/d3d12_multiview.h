@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "d3d12_multiview_live_consts.h"
 #include "d3d12_multiview_logic.h"
 #include "dxil_rewrite.h"
 
@@ -222,6 +223,13 @@ bool drawn_eye_region(float& fx, float& fy);
 void live_eyes_settle(uint32_t frames);
 void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)
 void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
+// Live eyes' constants (d3d12_multiview_live_consts.h): the mod's rules (replacing any before); the rules taken (each
+// one refused is logged with its reason).
+int32_t set_live_constants(const std::vector<LiveRule>& rules);
+// The tests': patches recorded (GPU copies), eye calls given patched arguments; the control (the focus twins given
+// the patched copy too).
+void live_consts_counts(uint64_t& copies, uint64_t& bound);
+void live_consts_control(bool focusPatched);
 // The serial of the image debug_image last answered: the debug copies recorded up to it (changes only with new ones).
 uint64_t debug_serial();
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.

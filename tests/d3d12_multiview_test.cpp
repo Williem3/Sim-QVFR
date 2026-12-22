@@ -36,6 +36,7 @@
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
+#include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
 #include "engine/fsr_upscale.h"
@@ -5873,6 +5874,261 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     mv::live_eyes_for_tests(false);
 }
 
+// Live eyes' constants (d3d12_multiview_live_consts.h) through the real hooks: a stereo pass whose pixel shader turns
+// SV_Position into the eye's uv with a game's constants (b1, a root CBV: 1 / eye size at 0.zw, the eye's half width at
+// 1.x, 2.x a value no rule names), written into an upload buffer after the list is recorded (as a game may: the copy
+// must be made on the GPU where the draw reads them). At 100%, 75% and 50%: the eyes equal to what a game of that eye
+// size draws (uv = (x + 0.5) / w); the focus image byte-identical to the launch size's; at 100% nothing copied or bound.
+// Controls: the rules cleared (the eyes read the launch size's constants: wrong), and the focus twins given the
+// patched copy (the focus image changes).
+constexpr char kLivePixel[] = R"(
+cbuffer Pass : register(b1) { float4 r0; float4 r1; float4 r2; };
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const float x = pos.x >= r1.x ? pos.x - r1.x : pos.x;
+    return float4(x * r0.z, pos.y * r0.w, r2.x, 1.0);
+})";
+void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDLE rtv, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                      ID3D12Resource* vb, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[0].Constants = {0, 0, 4};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[1].Descriptor = {1, 0};
+    const std::vector<uint8_t> rootBlob =
+        serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    std::string err;
+    const auto vs = dxil::compile_hlsl(kStereoVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    const auto ps = dxil::compile_hlsl(kLivePixel, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = root.Get();
+    pd.VS = {vs.data(), vs.size()};
+    pd.PS = {ps.data(), ps.size()};
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    pd.InputLayout = {layout, 1};
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pd.SampleDesc.Count = 1;
+    mv::live_eyes_for_tests(true);  // (before the pipeline: its shaders are noted as made)
+    const uint64_t twins0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused);
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == twins0 &&
+           std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // The game's constants: an upload buffer written after the list is recorded, before it is executed.
+    const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> cb;
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    auto pass = [&]() {
+        float* mapped = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        std::memset(mapped, 0, 256);  // (stale until after recording)
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), pso.Get());
+        const float clear[4] = {-1, -1, -1, -1};
+        r.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        r.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+        r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        r.list->SetGraphicsRootSignature(root.Get());
+        const float shift[4] = {};
+        r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+        r.list->SetGraphicsRootConstantBufferView(1, cb->GetGPUVirtualAddress());
+        D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                               {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+        D3D12_RECT s[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+        r.list->RSSetScissorRects(2, s);
+        r.list->RSSetViewports(2, v);
+        r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), 32, 8};
+        r.list->IASetVertexBuffers(0, 1, &vbv);
+        r.list->DrawInstanced(4, 2, 0, 0);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {colour, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        r.list->ResourceBarrier(1, &b);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        r.list->ResourceBarrier(1, &b);
+        r.list->Close();
+        const float rows[12] = {0, 0, 1.0f / kEye, 1.0f / kEye, float(kEye), 0, 0, 0, 0.75f, 0, 0, 0};
+        std::memcpy(mapped, rows, sizeof(rows));  // (the values the draw reads: written now)
+        cb->Unmap(0, nullptr);
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    // The eyes against a game of eye size w x h: uv in the triangle, -1 elsewhere in the region, 0 outside it.
+    auto wrong_eyes = [&](UINT w, UINT h, bool outsideZero) {
+        const std::vector<float> eyes = read_slice(r, colour, 0);
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &eyes[(y * kAtlasW + x) * 4];
+                if (x >= 2 * w || y >= h) {
+                    wrong += outsideZero && c[0] != 0.0f ? 1 : 0;
+                    continue;
+                }
+                const UINT lx = x % w;
+                const bool in = lx >= w / 4 && lx < w / 2 && y >= h / 2 && y < h * 3 / 4;
+                wrong +=
+                    (in ? close_to(c[0], (lx + 0.5) / w, 1e-5) && close_to(c[1], (y + 0.5) / h, 1e-5) && c[2] == 0.75f
+                        : c[0] == -1.0f)
+                        ? 0
+                        : 1;
+            }
+        return wrong;
+    };
+    auto focus_image = [&]() {
+        ID3D12Resource* img = nullptr;
+        D3D12_RESOURCE_STATES st{};
+        std::vector<uint8_t> px;
+        UINT w = 0, h = 0;
+        if (mv::debug_image(img, st) && img) px = read_sub0(r, img, st, 4, w, h);
+        return px;
+    };
+    mv::LiveRule rule;
+    rule.stage = mv::kLiveStagePs;
+    rule.shader = mv::live_hash(ps.data(), ps.size());
+    rule.reg = 1;
+    rule.rows = 3;
+    std::vector<mv::LiveRule> rules;
+    rule.row = 0, rule.components = 4, rule.op = mv::kLiveInvX;
+    rules.push_back(rule);
+    rule.components = 8, rule.op = mv::kLiveInvY;
+    rules.push_back(rule);
+    rule.row = 1, rule.components = 1, rule.op = mv::kLiveScaleX;
+    rules.push_back(rule);
+    const int taken = mv::set_live_constants(rules);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::live_eyes_settle(1);
+    uint64_t c0 = 0, b0 = 0, c1 = 0, b1 = 0;
+    // The launch size: the reference focus image; nothing copied, nothing bound. Density 3 (96 a focus view past the
+    // 64 eye): focus textures made, every stereo draw split into the eyes' call and the focus views' (a few frames
+    // first: the set made).
+    mv::set_eye_region(1, 1);
+    for (int i = 0; i < 4; ++i) {
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        mv::frame_from(g, 3.0, 0);
+        focus_image();
+    }
+    mv::frame_from(g, 3.0, 0);
+    mv::live_consts_counts(c0, b0);
+    pass();
+    mv::live_consts_counts(c1, b1);
+    const int launchWrong = wrong_eyes(kEye, kEye, false);
+    mv::frame_from(g, 3.0, 0);
+    const std::vector<uint8_t> launchFocus = focus_image();
+    const bool idle = c1 == c0 && b1 == b0;
+    std::printf(
+        "d3d12 multiview gate live-consts 100%%: rules taken=%d, eyes wrong=%d, copies=%llu bound=%llu, focus image "
+        "%zu bytes -> %s\n",
+        taken, launchWrong, static_cast<unsigned long long>(c1 - c0), static_cast<unsigned long long>(b1 - b0),
+        launchFocus.size(), taken == 3 && launchWrong == 0 && idle && !launchFocus.empty() ? "PASS" : "CHECK");
+    check(taken == 3 && launchWrong == 0 && idle && !launchFocus.empty(),
+          "live constants: at the launch size the eyes as before, nothing copied or bound");
+    errors("live constants at 100%");
+    bool allOk = true;
+    for (const double share : {0.75, 0.5}) {
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
+        mv::set_eye_region(share, share);
+        mv::frame_from(g, 3.0, 0);
+        mv::live_consts_counts(c0, b0);
+        pass();
+        mv::live_consts_counts(c1, b1);
+        const int wrong = wrong_eyes(le.w, le.h, true);
+        mv::frame_from(g, 3.0, 0);
+        const std::vector<uint8_t> focus = focus_image();
+        const bool same = focus == launchFocus;
+        const int errs = errors("live constants");
+        const bool ok = wrong == 0 && same && c1 - c0 == 1 && b1 > b0 && errs == 0;
+        allOk = allOk && ok;
+        std::printf(
+            "d3d12 multiview gate live-consts %.0f%%: eyes %ux%u wrong=%d against a game of that size, focus image "
+            "byte-identical=%d, copies=%llu eye calls patched=%llu, debug errors=%d -> %s\n",
+            share * 100, le.w, le.h, wrong, same ? 1 : 0, static_cast<unsigned long long>(c1 - c0),
+            static_cast<unsigned long long>(b1 - b0), errs, ok ? "PASS" : "CHECK");
+        check(ok, "live constants: the eyes drawn with the region's constants, the focus image unchanged");
+    }
+    // Control 1: no rules at 50%: the eyes read the launch size's constants (uv over twice the width: wrong).
+    mv::set_live_constants({});
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    const int noRules = wrong_eyes(kEye / 2, kEye / 2, true);
+    mv::frame_from(g, 3.0, 0);
+    focus_image();
+    std::printf("d3d12 multiview gate live-consts control: no rules at 50%%, eyes wrong=%d -> %s\n", noRules,
+                noRules > 0 ? "FAIL as it must" : "CHECK");
+    check(noRules > 0, "live constants: the control: without the rules the eyes are wrong");
+    // Control 2: the focus twins given the patched copy too: the focus image is no longer the launch size's.
+    mv::set_live_constants(rules);
+    mv::live_consts_control(true);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    mv::frame_from(g, 3.0, 0);
+    const std::vector<uint8_t> patchedFocus = focus_image();
+    mv::live_consts_control(false);
+    const bool differs = !patchedFocus.empty() && patchedFocus != launchFocus;
+    std::printf(
+        "d3d12 multiview gate live-consts control: the focus twins read the patched copy, focus image "
+        "differs=%d -> %s\n",
+        differs ? 1 : 0, differs ? "FAIL as it must" : "CHECK");
+    check(differs, "live constants: the control: the focus given the patched copy is no longer the launch size's");
+    errors("live constants controls");
+    // Held: density 1 (the focus views fit slice 1: eyes and focus views drawn in one call, one constant buffer for
+    // both): the eyes can't get their own constants, so the launch size from the next frame on (named in the log).
+    mv::set_live_constants(rules);
+    mv::set_eye_region(0.75, 0.75);  // (a new share: a hold before is tried again)
+    mv::frame_from(g, 1.0, 0);
+    pass();
+    const int sharedWrong = wrong_eyes(48, 48, true);  // (that frame: drawn live with the launch size's constants)
+    mv::frame_from(g, 1.0, 0);
+    pass();
+    const int heldWrong = wrong_eyes(kEye, kEye, false);
+    const bool said = !log_last_here("eyes and focus views are drawn in one call").empty();
+    const bool heldOk = heldWrong == 0 && said;
+    std::printf(
+        "d3d12 multiview gate live-consts shared call: density 1, the next frame at the launch size wrong=%d, named=%d "
+        "-> %s\n",
+        heldWrong, said ? 1 : 0, heldOk ? "PASS" : "CHECK");
+    check(heldOk, "live constants: a stereo draw made in one call for eyes and focus views holds the launch size");
+    std::printf(
+        "d3d12 multiview gate live-consts shared call control: the frame it ran, the region's reference wrong=%d -> "
+        "%s\n",
+        sharedWrong, sharedWrong > 0 ? "FAIL as it must" : "CHECK");
+    check(sharedWrong > 0, "live constants: the control: that one frame's eyes read the launch size's constants");
+    mv::set_live_constants({});
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    mv::frame_from(g, 3.0, 0);
+    focus_image();
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    log_print("d3d12 multiview: live eyes:", 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+    (void)allOk;
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -8431,6 +8687,16 @@ RWTexture2D<float4> dst : register(u0);
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         focus_textures_gates();
         live_eyes_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
+        {  // (its pipeline's twin and queue counts, as the focus group gates' twins: the absolute checks later are without)
+            const uint64_t made0 = mv::count(mv::kTwinsMade);
+            uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;
+            mv::twin_queue(h0, m0);
+            live_consts_gate(r, colour.Get(), rtv, dsv, vb.Get(), g, errors);
+            mv::twin_queue(h1, m1);
+            grpTwins += mv::count(mv::kTwinsMade) - made0;
+            grpHits += h1 - h0;
+            grpMisses += m1 - m0;
+        }
         ftDoubled += mv::count(mv::kDoubledDraws) - d0;
     }
     // Focus textures: two render targets, overlapping draws at different depths, then a read-only depth pass; the eyes

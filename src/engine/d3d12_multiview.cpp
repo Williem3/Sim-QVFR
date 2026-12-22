@@ -3019,6 +3019,8 @@ void per_eye_said(ID3D12PipelineState* pso, int eye, const char* what) {
 
 // A pipeline the game made or loaded: what its address held goes; if its vertex shader is a stereo one, a twin job (the
 // stream copied now: the game's desc is only valid during its call) and a sentinel that drops the twin with it.
+void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps,
+                    const D3D12_SHADER_BYTECODE& cs);  // (live eyes' constants, below)
 void comp_ps_forget(const void* pso);
 void comp_ps_keep(ID3D12PipelineState* pso, const StreamCopy& stream);
 void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_t size) {
@@ -3047,6 +3049,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
         return;
     }
     const D3D12_SHADER_BYTECODE vs = stream_shader(job.stream, job.stream.vsAt);
+    if (opts.liveEyes) live_pipe_note(pso, vs, stream_shader(job.stream, job.stream.psAt), {});  // (live constants)
     // (the censuses and F1b's lines name pipelines by their shaders: ACE's are unnamed)
     if (opts.census || opts.stages) {
         auto fnv = [](const D3D12_SHADER_BYTECODE& b) {
@@ -3518,6 +3521,7 @@ bool aa_auto();
 void aa_trace_keep(const D3D12_SHADER_BYTECODE& cs);  // (mv12_aa_trace's compute shaders, below)
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
+    if (object && !ownCalls && opts.liveEyes) live_pipe_note(object, {}, {}, cs);
     if (object && !ownCalls && opts.aaTrace) aa_trace_keep(cs);
     // (focus culling: every compute pipeline's reflection read on the worker while it is on, ace_multiview_focus_cull=1)
     const bool cullOn = focusCullMode.load(std::memory_order_relaxed) == 1;
@@ -4032,6 +4036,22 @@ struct FocusGroup {
     bool topologySet = false, ibSet = false, blendSet = false, stencilSet = false;
 };
 
+// Live eyes' constants in one list (live_call): the plan of the pipeline last looked up, the copies of ours made in it
+// (one per game address and parameter: the eyes' draws after the first bind it again), our buffer's state in it.
+struct LiveConstsList {
+    const void* pso = nullptr;
+    ID3D12RootSignature* root = nullptr;
+    uint64_t gen = 0;
+    std::shared_ptr<const LivePlan> plan;
+    struct Use {
+        D3D12_GPU_VIRTUAL_ADDRESS src = 0, dst = 0;
+        const LiveParam* param = nullptr;
+    };
+    std::vector<Use> uses;
+    std::vector<std::shared_ptr<const LivePlan>> plans;  // (the uses' parameters live in them)
+    uint8_t state = 0;                                   // our buffer: 0 untouched (common), 1 UAV, 2 constants
+    int type = -1;                                       // 0 a direct list, 1 a compute list (its own buffer)
+};
 struct ListState {
     ID3D12PipelineState* gamePso = nullptr;  // what the game bound
     uint32_t rootIndex = UINT32_MAX;         // our CBV's parameter in the bound root signature (bound), or none
@@ -4298,6 +4318,7 @@ struct ListState {
     UINT liveRtN = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE liveRt[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, liveDs{};
     bool liveDsSet = false;
+    std::unique_ptr<LiveConstsList> liveK;  // (live eyes' constants: made at the list's first patched call)
 };
 enum CullEventKind : uint8_t { kEvWhole, kEvNotWhole, kEvUse };
 SRWLOCK listLock = SRWLOCK_INIT;
@@ -4610,6 +4631,413 @@ void live_clear(List* l, ListState& s) {
         clearDsvOriginal(l, s.liveDs, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, n, out);
         liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+// ---- live eyes' constants (d3d12_multiview_live_consts.h): the eyes' calls read a patched copy, the focus the game's ----
+
+SRWLOCK liveRulesLock = SRWLOCK_INIT;
+std::shared_ptr<const std::vector<LiveRule>> liveRules;  // (under liveRulesLock)
+std::atomic<uint64_t> liveRulesGen{0};                   // 0: no rules (nothing patched, nothing looked up)
+// Each pipeline's shaders as made (hash, stage, the CBVs they bind), and its plan for the root signature last bound.
+struct LivePipe {
+    LiveShader sh[2];
+    uint32_t n = 0;
+    ID3D12RootSignature* planRoot = nullptr;
+    uint64_t planGen = 0;
+    std::shared_ptr<const LivePlan> plan;
+};
+SRWLOCK livePipesLock = SRWLOCK_INIT;
+std::unordered_map<const void*, LivePipe> livePipes;
+// The copies of ours: one buffer a list type (direct, compute), kLiveRingFrames slices of kLiveSliceBytes, a slice a
+// frame (frames ago it was given out: done on the GPU, as the core's other frame rings).
+constexpr uint64_t kLiveRingFrames = 8, kLiveSliceBytes = 512 * 1024;
+std::mutex liveGpuLock;
+ComPtr<ID3D12Resource> livePatchBuf[2];
+ComPtr<ID3D12RootSignature> livePatchRoot;
+ComPtr<ID3D12PipelineState> livePatchPso;
+std::atomic<int> liveGpuState{0};  // 0 not tried, 1 ready, -1 refused (logged)
+std::atomic<uint64_t> liveSliceFrame{UINT64_MAX}, liveSliceAt[2] = {};
+// Counters (each second's line), the sticky hold a pass the region can't serve sets (until the share is asked again),
+// the tests' control.
+std::atomic<uint64_t> liveCopies{0}, liveCopyBytes{0}, liveBoundCalls{0}, liveConstWords{0}, liveRoomShort{0};
+std::atomic<int> liveSticky{0};  // a LiveHold (as int), 0 none
+std::atomic<uint64_t> liveStickyShader{0};
+std::atomic<bool> liveControl{false};
+
+constexpr char kLivePatchShader[] = R"(
+cbuffer Src : register(b0) { uint4 src[4096]; };
+cbuffer P : register(b1) { float fx; float fy; float rx; float ry; uint rows; uint nOps; uint2 pad; uint4 ops[6]; };
+RWByteAddressBuffer dst : register(u0);
+uint value(uint b, float f, uint type) {
+    if (type == 0) return asuint(asfloat(b) * f);
+    if (type == 3) return asuint(floor(asfloat(b) * f + 0.5));
+    if (type == 1) return asuint(int(floor(float(asint(b)) * f + 0.5)));
+    return uint(floor(float(b) * f + 0.5));
+}
+[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    if (i >= rows) return;
+    uint4 v = src[i];
+    for (uint k = 0; k < nOps; ++k) {
+        const uint o = ops[k >> 2][k & 3];
+        const uint op = (o >> 16) & 255, type = o >> 24, comps = (o >> 12) & 15;
+        if ((o & 0xfff) != i || op == 0 || op > 5) continue;
+        const float f = op == 1 ? fx : op == 2 ? fy : op == 3 ? rx : op == 4 ? ry : fx * fy;
+        if (comps & 1) v.x = value(v.x, f, type);
+        if (comps & 2) v.y = value(v.y, f, type);
+        if (comps & 4) v.z = value(v.z, f, type);
+        if (comps & 8) v.w = value(v.w, f, type);
+    }
+    dst.Store4(i * 16, v);
+})";
+
+// Our patch pipeline and buffers, once (on the first patched call; a refusal is logged and the launch size held).
+bool live_gpu_ready(List* l) {
+    const int st = liveGpuState.load(std::memory_order_acquire);
+    if (st) return st > 0;
+    std::lock_guard<std::mutex> lock(liveGpuLock);
+    if (liveGpuState.load()) return liveGpuState.load() > 0;
+    Own own;
+    ComPtr<ID3D12Device> d;
+    ComPtr<ID3DBlob> code, errors, blob;
+    const char* why = nullptr;
+    if (FAILED(l->GetDevice(IID_PPV_ARGS(&d))))
+        why = "no device";
+    else if (FAILED(D3DCompile(kLivePatchShader, sizeof(kLivePatchShader) - 1, "mv12_live_patch", nullptr, nullptr,
+                               "main", "cs_5_0", 0, 0, &code, &errors)))
+        why = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "its shader didn't compile";
+    if (!why) {
+        D3D12_ROOT_PARAMETER p[3] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[0].Descriptor = {0, 0};
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[1].Constants = {1, 0, 32};
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p[2].Descriptor = {0, 0};
+        const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+            FAILED(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                          IID_PPV_ARGS(&livePatchRoot))))
+            why = "its root signature was refused";
+        pd.pRootSignature = livePatchRoot.Get();
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        if (!why && FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&livePatchPso))))
+            why = "its pipeline was refused";
+        const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     kLiveRingFrames * kLiveSliceBytes,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        for (int t = 0; t < 2 && !why; ++t)
+            if (FAILED(d->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&livePatchBuf[t]))))
+                why = "its buffers couldn't be made";
+    }
+    if (why) {
+        logf("d3d12 multiview: live eyes: constants: our patch can't be made (%s): the launch size holds", why);
+        liveGpuState.store(-1, std::memory_order_release);
+        return false;
+    }
+    logf(
+        "d3d12 multiview: live eyes: constants: our patch ready (a copy a game address and list, %llu KB a frame and "
+        "list type)",
+        static_cast<unsigned long long>(kLiveSliceBytes / 1024));
+    liveGpuState.store(1, std::memory_order_release);
+    return true;
+}
+
+// A pass the region can't serve: the launch size from the next frame on, until the periphery is asked again (logged
+// once, naming the shader).
+void live_hold_pass(LiveHold why, uint64_t shader, const char* detail) {
+    int none = 0;
+    if (!liveSticky.compare_exchange_strong(none, static_cast<int>(why))) return;
+    liveStickyShader.store(shader, std::memory_order_relaxed);
+    logf("d3d12 multiview: live eyes: shader %016llx: %s: the launch size held from the next frame on (%s)",
+         static_cast<unsigned long long>(shader), detail, live_hold_name(why));
+}
+
+// A pipeline made: its shaders' hashes and CBV bindings (live eyes on only).
+void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps,
+                    const D3D12_SHADER_BYTECODE& cs) {
+    LivePipe p;
+    const auto add = [&](const D3D12_SHADER_BYTECODE& b, uint32_t stage) {
+        if (!b.pShaderBytecode || !b.BytecodeLength) return;
+        LiveShader& sh = p.sh[p.n++];
+        sh.hash = live_hash(b.pShaderBytecode, b.BytecodeLength);
+        sh.stage = stage;
+        sh.cbvsKnown = psv_cbvs(b.pShaderBytecode, b.BytecodeLength, sh.cbvs);
+    };
+    if (cs.pShaderBytecode) {
+        add(cs, kLiveStageCs);
+    } else {
+        add(vs, kLiveStageVs);
+        add(ps, kLiveStagePs);
+    }
+    AcquireSRWLockExclusive(&livePipesLock);
+    livePipes[pso] = std::move(p);
+    ReleaseSRWLockExclusive(&livePipesLock);
+}
+std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);  // (below)
+// The plan of the pipeline bound in this list for the root signature bound (cached in the list and the pipeline).
+const LivePlan* live_plan_of(ListState& s, bool compute) {
+    const uint64_t gen = liveRulesGen.load(std::memory_order_acquire);
+    ID3D12RootSignature* root = compute ? s.computeRoot : s.gfxRoot;
+    if (!s.liveK) s.liveK = std::make_unique<LiveConstsList>();
+    LiveConstsList& k = *s.liveK;
+    if (k.pso == s.gamePso && k.root == root && k.gen == gen) return k.plan.get();
+    k.pso = s.gamePso;
+    k.root = root;
+    k.gen = gen;
+    k.plan.reset();
+    AcquireSRWLockShared(&livePipesLock);
+    const auto it = livePipes.find(s.gamePso);
+    const bool cached = it != livePipes.end() && it->second.planRoot == root && it->second.planGen == gen;
+    if (cached) k.plan = it->second.plan;
+    LivePipe pipe;
+    const bool known = it != livePipes.end();
+    if (known && !cached) pipe = it->second;
+    ReleaseSRWLockShared(&livePipesLock);
+    if (cached || !known) return k.plan.get();
+    std::shared_ptr<const std::vector<LiveRule>> rules;
+    AcquireSRWLockShared(&liveRulesLock);
+    rules = liveRules;
+    ReleaseSRWLockShared(&liveRulesLock);
+    const std::shared_ptr<const RootShape> shape = root ? shape_of(root) : nullptr;
+    auto plan = std::make_shared<LivePlan>(rules ? live_plan(*rules, pipe.sh, pipe.n, shape.get()) : LivePlan{});
+    if (plan->known && !plan->hold && !plan->params.empty())
+        logf("d3d12 multiview: live eyes: constants: pipeline %p (%s %016llx): %zu parameter(s) patched for the eyes",
+             static_cast<const void*>(s.gamePso), compute ? "cs" : "shader",
+             static_cast<unsigned long long>(plan->shader), plan->params.size());
+    k.plan = plan;
+    AcquireSRWLockExclusive(&livePipesLock);
+    if (const auto at = livePipes.find(s.gamePso); at != livePipes.end()) {
+        at->second.planRoot = root;
+        at->second.planGen = gen;
+        at->second.plan = plan;
+    }
+    ReleaseSRWLockExclusive(&livePipesLock);
+    return k.plan.get();
+}
+
+void restore_compute(List* l, const ListState& s);  // (below)
+// Our copy of `src` for this list and parameter (the patch recorded here, at the eyes' first call that reads it: on the
+// GPU at the same point the game's call reads the game's, so it sees the values the game's call sees, whenever and
+// however the game wrote them). 0: no room left in this frame's slice (counted; the launch size held next).
+D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_GPU_VIRTUAL_ADDRESS src,
+                                    const LiveParam& p, const LiveEyes& le) {
+    LiveConstsList& k = *s.liveK;
+    for (const LiveConstsList::Use& u : k.uses)
+        if (u.src == src && u.param == &p) return u.dst;
+    if (!live_gpu_ready(l)) return 0;
+    if (k.type < 0) k.type = l->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0;
+    const uint64_t f = frames.load(std::memory_order_relaxed);
+    if (uint64_t was = liveSliceFrame.load(); was != f && liveSliceFrame.compare_exchange_strong(was, f)) {
+        liveSliceAt[0].store(0);
+        liveSliceAt[1].store(0);
+    }
+    const uint64_t bytes = (uint64_t{p.rows} * 16 + 255) & ~uint64_t{255};
+    const uint64_t at = liveSliceAt[k.type].fetch_add(bytes);
+    if (at + bytes > kLiveSliceBytes) {
+        liveRoomShort.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    ID3D12Resource* buf = livePatchBuf[k.type].Get();
+    const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + (f % kLiveRingFrames) * kLiveSliceBytes + at;
+    const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
+    uint32_t c[32] = {};
+    std::memcpy(c + 0, &fa.fx, 4);
+    std::memcpy(c + 1, &fa.fy, 4);
+    std::memcpy(c + 2, &fa.rx, 4);
+    std::memcpy(c + 3, &fa.ry, 4);
+    c[4] = p.rows;
+    c[5] = static_cast<uint32_t>(std::min<size_t>(p.ops.size(), kLiveMaxOps));
+    for (uint32_t i = 0; i < c[5]; ++i) c[8 + i] = p.ops[i].packed();
+    {
+        Own own;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {buf, 0,
+                        k.state == 2 ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER : D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        l->ResourceBarrier(1, &b);
+        l->SetPipelineState(livePatchPso.Get());
+        l->SetComputeRootSignature(livePatchRoot.Get());
+        l->SetComputeRootConstantBufferView(0, src);
+        l->SetComputeRoot32BitConstants(1, 32, c, 0);
+        l->SetComputeRootUnorderedAccessView(2, dst);
+        l->Dispatch((p.rows + 63) / 64, 1, 1);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        l->ResourceBarrier(1, &b);
+        k.state = 2;
+    }
+    restore_compute(l, s);  // (the game's pipeline and compute arguments back)
+    if (!compute && s.boundTwin) psoOriginal(l, s.boundTwin);
+    if (k.plans.empty() || k.plans.back() != k.plan) k.plans.push_back(k.plan);
+    k.uses.push_back({src, dst, &p});
+    liveCopies.fetch_add(1, std::memory_order_relaxed);
+    liveCopyBytes.fetch_add(uint64_t{p.rows} * 16, std::memory_order_relaxed);
+    return dst;
+}
+
+// What live_bind changed, put back after the eyes' call.
+struct LiveBound {
+    struct Param {
+        uint32_t index = 0;
+        uint8_t kind = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+        uint32_t at = 0, n = 0;  // (root constants: the words set)
+        uint32_t words[kLiveMaxOps * 4] = {};
+    };
+    Param p[8];
+    uint32_t n = 0;
+};
+void grp_param(ListState& s, UINT index, uint8_t kind, UINT64 v);  // (focus groups' record of root arguments: below)
+// Before an eye call (a draw into room targets, or a dispatch): each parameter the bound pipeline's plan patches given
+// our copy (root CBV) or the patched words (root constants). A plan that holds (a rule says so, or its cbuffer can't be
+// reached) holds the launch size from the next frame on.
+void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBound& b) {
+    const LivePlan* plan = live_plan_of(s, compute);
+    if (!plan || !plan->known) return;
+    if (plan->hold) return live_hold_pass(LiveHold::kPass, plan->shader, plan->why.c_str());
+    const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
+    Own own;
+    for (const LiveParam& p : plan->params) {
+        if (b.n >= 8) break;
+        LiveBound::Param& o = b.p[b.n];
+        o.index = p.index;
+        o.kind = p.kind;
+        if (p.kind == kLiveParamCbv) {
+            const D3D12_GPU_VIRTUAL_ADDRESS src =
+                compute ? (s.computeKind[p.index] == 3 ? s.computeVa[p.index] : 0) : s.gfxCbv[p.index];
+            if (!src) {
+                static std::atomic<int> unboundSaid{0};
+                if (unboundSaid.fetch_add(1) < 4)
+                    logf(
+                        "d3d12 multiview: live eyes: constants: pipeline %p: root parameter %u (a CBV its rules patch) "
+                        "not bound as one at an eye call: not patched",
+                        static_cast<const void*>(s.gamePso), p.index);
+                continue;
+            }
+            const D3D12_GPU_VIRTUAL_ADDRESS dst = live_copy(l, s, compute, src, p, le);
+            if (!dst) {
+                if (liveGpuState.load(std::memory_order_relaxed) < 0)
+                    live_hold_pass(LiveHold::kPass, plan->shader, "our patch couldn't be made (the line above)");
+                else
+                    live_hold_pass(LiveHold::kConstRoom, plan->shader, "no room left for its patched copy this frame");
+                continue;
+            }
+            if (compute)
+                l->SetComputeRootConstantBufferView(p.index, dst);
+            else
+                l->SetGraphicsRootConstantBufferView(p.index, dst);
+            if (liveControl.load(std::memory_order_relaxed) && !compute) grp_param(s, p.index, kParamCbv, dst);
+            o.va = src;
+            ++b.n;
+            continue;
+        }
+        // Root constants: the words the ops name, as the game set them, patched.
+        const uint32_t* set = compute ? s.consts.get() : s.gfxConsts.get();
+        const uint64_t setBits = compute ? s.constSet[p.index] : s.gfxConstSet[p.index];
+        if (!set) continue;
+        uint32_t lo = 64, hi = 0;
+        for (const LiveOp& op : p.ops)
+            for (uint32_t c = 0; c < 4; ++c)
+                if (op.components >> c & 1) lo = std::min(lo, op.row * 4 + c), hi = std::max(hi, op.row * 4 + c + 1);
+        if (lo >= hi || hi > 64 || hi - lo > kLiveMaxOps * 4) continue;
+        uint32_t words[64];
+        std::memcpy(words, &set[p.index * 64], sizeof(words));
+        for (uint32_t w = lo; w < hi; ++w)
+            if (!(setBits >> w & 1))
+                return live_hold_pass(LiveHold::kPass, plan->shader, "a root constant it patches was never set");
+        std::memcpy(o.words, &words[lo], (hi - lo) * 4);
+        live_apply(p.ops, words, 64, fa);
+        if (compute)
+            l->SetComputeRoot32BitConstants(p.index, hi - lo, &words[lo], lo);
+        else
+            l->SetGraphicsRoot32BitConstants(p.index, hi - lo, &words[lo], lo);
+        o.at = lo;
+        o.n = hi - lo;
+        liveConstWords.fetch_add(hi - lo, std::memory_order_relaxed);
+        ++b.n;
+    }
+    if (b.n) liveBoundCalls.fetch_add(1, std::memory_order_relaxed);
+}
+// After it: the game's own values back for whatever comes next (the focus views' calls read them).
+void live_unbind(List* l, bool compute, const LiveBound& b) {
+    if (!b.n || liveControl.load(std::memory_order_relaxed)) return;
+    Own own;
+    for (uint32_t i = 0; i < b.n; ++i) {
+        const LiveBound::Param& o = b.p[i];
+        if (o.kind == kLiveParamCbv) {
+            if (compute)
+                l->SetComputeRootConstantBufferView(o.index, o.va);
+            else
+                l->SetGraphicsRootConstantBufferView(o.index, o.va);
+        } else if (compute) {
+            l->SetComputeRoot32BitConstants(o.index, o.n, o.words, o.at);
+        } else {
+            l->SetGraphicsRoot32BitConstants(o.index, o.n, o.words, o.at);
+        }
+    }
+}
+// An eye call: drawn or dispatched with the live constants (graphics: only into room targets, the passes the region
+// draws; compute: every dispatch a rule names). At the launch size, or with no rules, nothing more than the call.
+template <class F>
+void live_call(List* l, ListState& s, bool compute, F&& f) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
+        !live_list(s, le)) {
+        f();
+        return;
+    }
+    LiveBound b;
+    live_bind(l, s, compute, le, b);
+    f();
+    live_unbind(l, compute, b);
+}
+// Live and a plan that patches: why its eyes can't get their own constants here (the launch size from the next frame).
+bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
+    LiveEyes le;
+    plan = nullptr;
+    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
+        !live_list(s, le))
+        return false;
+    plan = live_plan_of(s, compute);
+    return plan && plan->known && !plan->params.empty();
+}
+// A stereo draw drawn as one call for the eyes and focus views (focus textures off for its pass): one set of
+// constants for both.
+void live_shared(ListState& s) {
+    const LivePlan* plan = nullptr;
+    if (live_patching(s, false, plan))
+        live_hold_pass(LiveHold::kPass, plan->shader,
+                       "its eyes and focus views are drawn in one call (one constant buffer for both)");
+}
+// An ExecuteIndirect whose commands set a root argument the plan patches (each command's own value: not ours).
+void live_signature_sets(ListState& s, bool compute, const IndirectLayout& lay) {
+    const LivePlan* plan = nullptr;
+    if (!live_patching(s, compute, plan)) return;
+    for (uint8_t i = 0; i < lay.setN && i < kIndirectMostSets; ++i)
+        for (const LiveParam& p : plan->params)
+            if ((lay.sets[i].what == kSetConsts || lay.sets[i].what == kSetCbv) && lay.sets[i].index == p.index)
+                return live_hold_pass(LiveHold::kPass, plan->shader,
+                                      "an ExecuteIndirect's commands set a root argument its rules patch");
+}
+// At the list's Close: our buffer back to the common state (its next list, on any queue, starts from there).
+void live_close(List* l, ListState& s) {
+    if (!s.liveK || s.liveK->state == 0 || s.liveK->type < 0) return;
+    Own own;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {livePatchBuf[s.liveK->type].Get(), 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                    D3D12_RESOURCE_STATE_COMMON};
+    l->ResourceBarrier(1, &b);
+    s.liveK->state = 0;
 }
 // Where this list's focus views of `room` are: its focus texture in the list's set (subresource 0, the texture's size),
 // else the room's slice 1 (the room's size). False with a set and no texture of the room in it (counted): never slice 1.
@@ -5896,12 +6324,12 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
             censusSkipped.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    ListState& s = state_of(l);
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
-        dispatchOriginal(l, x, y, z);
+        live_call(l, s, true, [&] { dispatchOriginal(l, x, y, z); });  // (live eyes: an eye's dispatch, its constants)
     }
     const UINT groups[3] = {x, y, z};
-    ListState& s = state_of(l);
     if (aa_auto() && packingFound.load(std::memory_order_relaxed)) packing_capture(s);
     s.writesKnown = false;
     post_after(l, s, true, 0, 0, groups,
@@ -8118,23 +8546,25 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
         if (s.comp) {
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
+            const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
             if (const uint8_t keep = group_keep(s); keep == kKeeps) {
                 GroupDraw d;
                 d.kind = 0;
                 d.a[0] = v, d.a[1] = i, d.a[2] = sv, d.a[3] = si;
-                return comp_group_draw(l, s, again, d, [](GroupDraw&) {});
+                return comp_group_draw(l, s, eyes, d, [](GroupDraw&) {});
             } else {
                 group_kept(l, s, keep);
             }
-            return comp_split_draw(l, s, again, again);
+            return comp_split_draw(l, s, eyes, again);
         }
         if (s.split || s.flagsSplit) {  // (focus culling's split, or a widened flags pass's: the eyes by the game's
                                         // pipeline, the focus views by its flag twin)
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
-            split_draw(l, s, again, again);
+            split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
             (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        live_shared(s);  // (live eyes: one call for eyes and focus views can't give the eyes their own constants)
         focus_pass(l, s, twin);
         {
             const FourAround four(l, s);
@@ -8147,7 +8577,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     }
     game_pipeline(l, s);
     s.lastDraw = {false, v, i, sv, si, 0};
-    drawOriginal(l, v, i, sv, si);
+    live_call(l, s, false, [&] { drawOriginal(l, v, i, sv, si); });  // (live eyes: an eye's pass, its constants)
     const UINT none[3] = {};
     const PostOutcome o = post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
     const uint32_t drawn = s.passFocusDraws;
@@ -8170,23 +8600,25 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
         if (s.comp) {
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
+            const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
             if (const uint8_t keep = group_keep(s); keep == kKeeps) {
                 GroupDraw d;
                 d.kind = 1;
                 d.a[0] = c, d.a[1] = i, d.a[2] = si, d.a[3] = sinst;
                 d.base = bv;
-                return comp_group_draw(l, s, again, d, [](GroupDraw&) {});
+                return comp_group_draw(l, s, eyes, d, [](GroupDraw&) {});
             } else {
                 group_kept(l, s, keep);
             }
-            return comp_split_draw(l, s, again, again);
+            return comp_split_draw(l, s, eyes, again);
         }
         if (s.split || s.flagsSplit) {  // (as drawHook)
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
-            split_draw(l, s, again, again);
+            split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
             (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        live_shared(s);  // (as drawHook)
         focus_pass(l, s, twin);
         {
             const FourAround four(l, s);
@@ -8199,7 +8631,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     }
     game_pipeline(l, s);
     s.lastDraw = {true, c, i, si, sinst, bv};
-    drawIndexedOriginal(l, c, i, si, bv, sinst);
+    live_call(l, s, false, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });  // (as drawHook)
     const UINT none[3] = {};
     const PostOutcome o =
         post_after(l, s, false, c, i, none, [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); });
@@ -8267,7 +8699,12 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                     d.sig = sig, d.max = max, d.args = args, d.argOffset = argOffset, d.count = count;
                     d.countOffset = countOffset;
                     comp_group_draw(
-                        l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); }, d,
+                        l, s,
+                        [&] {
+                            live_call(l, s, false,
+                                      [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+                        },
+                        d,
                         [&](GroupDraw& r) {  // (focus culling: our culled commands, its instances' buffers moved)
                             CullEiPlan cp;
                             if (!s.split || !cull_focus_ei(l, s, sig, max, args, argOffset, count, countOffset, &cp))
@@ -8289,7 +8726,11 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 }
                 group_kept(l, s, keep);
                 comp_split_draw(
-                    l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); },
+                    l, s,
+                    [&] {
+                        live_call(l, s, false,
+                                  [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+                    },
                     [&] {
                         if (!s.split || !cull_focus_ei(l, s, sig, max, args, argOffset, count, countOffset, nullptr))
                             indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
@@ -8302,7 +8743,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 // (a widened flags pass: as the split below, no culled commands)
                 ei_cut(s, kEiCutOtherEi);
                 const auto again = [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); };
-                split_draw(l, s, again, again);
+                split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
                 flagsSplitDraws.fetch_add(1, std::memory_order_relaxed);
                 unknownWrites.fetch_add(1, std::memory_order_relaxed);
                 return;
@@ -8312,7 +8753,11 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 // same call under the flag twin for the focus views.
                 ei_cut(s, kEiCutOtherEi);
                 const bool focus = split_draw(
-                    l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); },
+                    l, s,
+                    [&] {
+                        live_call(l, s, false,
+                                  [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+                    },
                     [&] {  // (stage 3: from our culled commands when they're there)
                         if (!cull_focus_ei(l, s, sig, max, args, argOffset, count, countOffset, nullptr))
                             indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
@@ -8336,6 +8781,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                     if (copied) prof::end(l, timed, prof::kArgCopy);
                 }
                 if (copied) {
+                    live_shared(s);  // (as drawHook)
                     focus_pass(l, s, twin);
                     {
                         const FourAround four(l, s);
@@ -8357,7 +8803,12 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     }
     ei_cut(s, kEiCutOtherEi);  // (its commands may write what a later ExecuteIndirect of the run reads)
     game_pipeline(l, s);
-    indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+    {  // (live eyes: an eye's pass or an indirect dispatch, its constants; one whose signature sets a patched one held)
+        IndirectLayout lay;
+        const bool dispatch = signature_layout(sig, lay) && lay.kind == 3;
+        if (lay.setN) live_signature_sets(s, dispatch, lay);
+        live_call(l, s, dispatch, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+    }
     note_draw(s, false);
     unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (its commands' UAV writes aren't enumerated)
     if (!twin) per_eye_after(l, s, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
@@ -20215,6 +20666,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
     if (!ownCalls) {
         ListState& s = state_of(l);
         if (s.grp.draws) group_flush(l, s, kGrpClose);
+        if (s.liveK) live_close(l, s);  // (live eyes' constants: our buffer back to common)
         finish_pass(l, s);
         flush_writes(s);
         comp_close(l, s);  // (focus textures: each one this list moved back to kCompRest)
@@ -23307,10 +23759,12 @@ void live_frame(Geometry& g) {
         std::memcpy(&x, &lo, sizeof(x));
         std::memcpy(&y, &hi, sizeof(y));
     }
-    settle.step(x, y);
+    if (settle.step(x, y)) liveSticky.store(0, std::memory_order_relaxed);  // (a new share: a held pass tried again)
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
     LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
+    if (hold == LiveHold::kNone && liveSticky.load(std::memory_order_relaxed))
+        hold = static_cast<LiveHold>(liveSticky.load(std::memory_order_relaxed));
     const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY)
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);
     g.liveW = le.w;
@@ -23330,7 +23784,22 @@ void live_frame(Geometry& g) {
         logf("d3d12 multiview: live eyes: off (the launch size %ux%u)%s", g.eyeW, g.eyeH,
              hold != LiveHold::kNone && asked ? ": held" : "");
 }
+// Live eyes' constants, each second they ran: copies made (and their bytes), eye calls patched, root constant words.
+void live_consts_second() {
+    static uint64_t last[5] = {};
+    const uint64_t now[5] = {liveCopies.load(), liveCopyBytes.load(), liveBoundCalls.load(), liveConstWords.load(),
+                             liveRoomShort.load()};
+    if (std::memcmp(now, last, sizeof(now)) == 0) return;
+    logf(
+        "d3d12 multiview: live eyes: constants last second: copies %llu (%llu KB), eye calls patched %llu, root "
+        "constant words %llu, copies refused for room %llu",
+        static_cast<unsigned long long>(now[0] - last[0]), static_cast<unsigned long long>((now[1] - last[1]) / 1024),
+        static_cast<unsigned long long>(now[2] - last[2]), static_cast<unsigned long long>(now[3] - last[3]),
+        static_cast<unsigned long long>(now[4] - last[4]));
+    std::memcpy(last, now, sizeof(now));
+}
 void live_second() {
+    live_consts_second();
     static uint64_t lastScaled = 0, lastCleared = 0;
     const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),
                    cl = liveOutsideClears.load(std::memory_order_relaxed);
@@ -24018,6 +24487,43 @@ void live_eyes_for_tests(bool on) {
 void live_eyes_counts(uint64_t& scaled, uint64_t& cleared) {
     scaled = liveScaledPasses.load(std::memory_order_relaxed);
     cleared = liveOutsideClears.load(std::memory_order_relaxed);
+}
+int32_t set_live_constants(const std::vector<LiveRule>& rules) {
+    auto kept = std::make_shared<std::vector<LiveRule>>();
+    uint32_t wild = 0, refused = 0;
+    std::vector<uint64_t> shaders;
+    for (size_t i = 0; i < rules.size(); ++i) {
+        if (const char* bad = live_rule_bad(rules[i])) {
+            if (++refused <= 8)
+                logf("d3d12 multiview: live eyes: constants: rule %zu (shader %016llx) refused: %s", i,
+                     static_cast<unsigned long long>(rules[i].shader), bad);
+            continue;
+        }
+        kept->push_back(rules[i]);
+        if (!rules[i].shader)
+            ++wild;
+        else if (std::find(shaders.begin(), shaders.end(), rules[i].shader) == shaders.end())
+            shaders.push_back(rules[i].shader);
+    }
+    const bool any = !kept->empty();
+    AcquireSRWLockExclusive(&liveRulesLock);
+    liveRules = any ? std::move(kept) : nullptr;
+    ReleaseSRWLockExclusive(&liveRulesLock);
+    // (0: none, nothing looked up at the eyes' calls; any other value: a new generation, every plan made again)
+    static std::atomic<uint64_t> gens{0};
+    liveRulesGen.store(any ? gens.fetch_add(1) + 1 : 0, std::memory_order_release);
+    logf(
+        "d3d12 multiview: live eyes: constants: %zu rule(s) taken (%u for every shader binding their cbuffer, %zu "
+        "shader(s) by hash), %u refused",
+        rules.size() - refused, wild, shaders.size(), refused);
+    return static_cast<int32_t>(rules.size() - refused);
+}
+void live_consts_counts(uint64_t& copies, uint64_t& bound) {
+    copies = liveCopies.load(std::memory_order_relaxed);
+    bound = liveBoundCalls.load(std::memory_order_relaxed);
+}
+void live_consts_control(bool focusPatched) {
+    liveControl.store(focusPatched, std::memory_order_relaxed);
 }
 
 void frame_from(Geometry g, double scale, double scaleY, bool offAxis) {
