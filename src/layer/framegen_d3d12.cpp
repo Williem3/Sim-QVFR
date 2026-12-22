@@ -455,9 +455,23 @@ void native_retire_collect(NativeD3D12& n) {
                     n.retired.end());
 }
 
-void native_shutdown(NativeD3D12& n) {
-    if (n.fence && n.fenceValue > 0)
-        wait_native_fence(n, n.fenceValue, 500);
+// The slots' input references let go; those of a list still in flight are retired to its fence instead (freed by
+// native_retire_collect once it passes), never freed under the GPU. Returns how many were kept that way.
+size_t native_release_slot_refs(NativeD3D12& n) {
+    size_t kept = 0;
+    const UINT64 done = n.fence ? n.fence->GetCompletedValue() : UINT64_MAX;
+    for (UINT s = 0; s < kNativeFrames; ++s) {
+        if (done != UINT64_MAX && n.slotFence[s] > done)
+            for (ComPtr<ID3D12Resource>& r : n.slotRefs[s]) {
+                n.retired.push_back({r, n.slotFence[s]});
+                ++kept;
+            }
+        n.slotRefs[s].clear();
+    }
+    return kept;
+}
+
+void native_free(NativeD3D12& n) {
     if (n.cbUpload && n.cbMapped) {
         n.cbUpload->Unmap(0, nullptr);
         n.cbMapped = nullptr;
@@ -469,7 +483,69 @@ void native_shutdown(NativeD3D12& n) {
     n = NativeD3D12{};
 }
 
+// Native states whose work outlived the end-of-session wait: kept whole (queue, lists, heaps, buffers, textures, the
+// event the fence still signals), never reused, freed once their fence passes or the device is gone. A new native
+// start is refused while kNativeKeptMax are kept, so a GPU that never finishes can't grow it without end. Left to the
+// process's end on purpose (never freed at unload, under the loader lock).
+constexpr size_t kNativeKeptMax = 4;
+std::mutex nativeKeptLock;
+std::vector<NativeD3D12*>& nativeKept = *new std::vector<NativeD3D12*>();
+constexpr DWORD kNativeShutdownWaitMs = 500;
+
+// Frees the kept states whose work is done (or whose device is removed). Returns how many are still kept.
+size_t native_kept_collect() {
+    std::lock_guard guard(nativeKeptLock);
+    for (auto it = nativeKept.begin(); it != nativeKept.end();) {
+        NativeD3D12* k = *it;
+        const UINT64 done = k->fence->GetCompletedValue();
+        if (done != UINT64_MAX && done < k->fenceValue) {
+            ++it;
+            continue;
+        }
+        logf("framegen: D3D12 native: a kept session's warp work %s (fence %llu): freed now (%zu still kept)",
+             done == UINT64_MAX ? "ended with its device removed" : "finished",
+             static_cast<unsigned long long>(k->fenceValue), nativeKept.size() - 1);
+        native_free(*k);
+        delete k;
+        it = nativeKept.erase(it);
+    }
+    return nativeKept.size();
+}
+
+// keepOnTimeout false: the old rule (free after the wait either way), for the offline gate's control only.
+void native_shutdown(NativeD3D12& n, bool keepOnTimeout = true) {
+    native_kept_collect();
+    if (n.fence && n.fenceValue > 0) {
+        if (!wait_native_fence(n, n.fenceValue, kNativeShutdownWaitMs) && keepOnTimeout) {
+            const UINT64 done = n.fence->GetCompletedValue();
+            if (done != UINT64_MAX && done < n.fenceValue) {
+                size_t refs = 0;
+                for (const auto& r : n.slotRefs) refs += r.size();
+                std::lock_guard guard(nativeKeptLock);
+                nativeKept.push_back(new NativeD3D12(std::move(n)));
+                logf(
+                    "framegen: D3D12 native: session end: the warp queue's work not done after %lu ms (fence %llu of "
+                    "%llu): its queue, lists, heaps, buffers, textures, %zu slot references, %zu retired objects and "
+                    "fence event kept to the process's end, not freed (%zu states kept)",
+                    kNativeShutdownWaitMs, static_cast<unsigned long long>(done),
+                    static_cast<unsigned long long>(nativeKept.back()->fenceValue), refs,
+                    nativeKept.back()->retired.size(), nativeKept.size());
+                n = NativeD3D12{};
+                return;
+            }
+        }
+    }
+    native_free(n);
+}
+
 bool native_init(NativeD3D12& n, ID3D12Device* device, ID3D12CommandQueue* gameQueue) {
+    if (const size_t kept = native_kept_collect(); kept >= kNativeKeptMax) {
+        logf(
+            "framegen: D3D12 native: %zu earlier sessions' warp work still not done on the GPU (kept, at most %zu): "
+            "native warp not started again in this process",
+            kept, kNativeKeptMax);
+        return false;
+    }
     n.device = device;
     n.gameQueue = gameQueue;
     {
@@ -1872,6 +1948,113 @@ bool framegen_d3d12_fence_wait_selftest(bool& stale, bool& waited) {
     return !first;
 }
 
+bool framegen_d3d12_native_shutdown_selftest(bool keepOnTimeout, NativeShutdownSelftest& out) {
+    out = {};
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warpAdapter;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> blocker;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter))) ||
+        FAILED(D3D12CreateDevice(warpAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&blocker))))
+        return false;
+    const auto others = [](IUnknown* p) {
+        p->AddRef();
+        return static_cast<int>(p->Release()) - 1;
+    };
+    // A session whose last work waits for `blocker`: its end can't see that work done.
+    const auto start_held = [&](NativeD3D12& n) {
+        if (!native_init(n, device.Get(), nullptr)) return false;
+        n.warpQueue->Wait(blocker.Get(), 1);
+        if (FAILED(n.warpQueue->Signal(n.fence.Get(), n.fenceValue + 1))) return false;
+        ++n.fenceValue;
+        return true;
+    };
+    const size_t kept0 = native_kept_collect();
+    NativeD3D12 n{};
+    if (!start_held(n)) {
+        native_shutdown(n);
+        return false;
+    }
+    const ComPtr<ID3D12CommandQueue> queue = n.warpQueue;
+    const ComPtr<ID3D12Fence> fence = n.fence;
+    const UINT64 heldValue = n.fenceValue;
+    const auto release_held = [&] {
+        blocker->Signal(1);
+        for (int i = 0; i < 1000 && fence->GetCompletedValue() < heldValue; ++i) Sleep(10);
+    };
+
+    // A chain's end with the slot's list in flight: its input stays referenced (retired to the list's fence).
+    ComPtr<ID3D12Resource> input;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                   IID_PPV_ARGS(&input)))) {
+            release_held();
+            native_shutdown(n);
+            return false;
+        }
+    }
+    n.slotRefs[0].push_back(input);
+    n.slotFence[0] = heldValue;
+    if (keepOnTimeout) {
+        out.inputsKept = native_release_slot_refs(n);
+        out.inputRefsAfterRelease = others(input.Get());
+    }
+
+    native_shutdown(n, keepOnTimeout);
+    out.queueRefsAfterEnd = others(queue.Get());
+    out.keptAfterEnd = static_cast<int>(native_kept_collect() - kept0);
+    if (!keepOnTimeout) {
+        release_held();
+        return true;
+    }
+
+    // The same process starts again: a state of its own, its finished work freed at its end.
+    {
+        NativeD3D12 r{};
+        out.restartFresh = native_init(r, device.Get(), nullptr) && r.warpQueue && r.warpQueue.Get() != queue.Get();
+        const ComPtr<ID3D12CommandQueue> rq = r.warpQueue;
+        if (rq && SUCCEEDED(rq->Signal(r.fence.Get(), r.fenceValue + 1))) ++r.fenceValue;
+        native_shutdown(r);
+        out.normalQueueRefsAfterEnd = rq ? others(rq.Get()) : -1;
+    }
+
+    // Held ends up to the most kept: the next start is refused (no growth without end).
+    for (int i = 0; i < 2 * static_cast<int>(kNativeKeptMax) && native_kept_collect() < kNativeKeptMax; ++i) {
+        NativeD3D12 m{};
+        start_held(m);
+        native_shutdown(m);
+    }
+    out.keptAtCap = static_cast<int>(native_kept_collect());
+    {
+        NativeD3D12 c{};
+        out.capRefused = !native_init(c, device.Get(), nullptr);
+        native_shutdown(c);
+    }
+
+    release_held();
+    size_t left = native_kept_collect();
+    for (int i = 0; i < 500 && left > kept0; ++i) {
+        Sleep(10);
+        left = native_kept_collect();
+    }
+    out.keptAfterDone = static_cast<int>(left - kept0);
+    out.queueRefsAfterDone = others(queue.Get());
+    out.inputRefsAfterDone = others(input.Get());
+    return true;
+}
+
 void framegen_d3d12_selftest_slice_ms(unsigned long ms) {
     selftestSliceMs = ms;
 }
@@ -2935,8 +3118,12 @@ void framegen_d3d12_chain_destroyed(XrSwapchain chain) {
         NativeD3D12& n = fg12.native;
         if (n.fence && n.fenceValue > 0)
             wait_native_fence(n, n.fenceValue, 500);
-        for (auto& refs : n.slotRefs)
-            refs.clear();
+        if (const size_t kept = native_release_slot_refs(n))
+            logf(
+                "framegen: D3D12 native: chain %p destroyed with the warp queue's work not done after 500 ms (fence "
+                "%llu of %llu): %zu input references kept until it is, not freed",
+                static_cast<void*>(chain), static_cast<unsigned long long>(n.fence->GetCompletedValue()),
+                static_cast<unsigned long long>(n.fenceValue), kept);
         n.hist.valid = false;
         native_retire_collect(n);
     }
