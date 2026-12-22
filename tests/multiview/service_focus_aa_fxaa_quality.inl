@@ -470,6 +470,49 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         const Img ctl = imgNow();
                         const int ctlWrong = patWrong(ctl);
                         mv::focus_upscale_scene_for_tests(false);
+                        // ---- Every mode at a focus that fits the eye (64 a view, the eye's whole width): below DLAA
+                        // the focus textures are made though slice 1 would hold it, and the mode runs at its drawn
+                        // size (or says why not: too small). Changed below DLAA, so the gate takes no new step down.
+                        // Control: focus textures off: the mode never runs (the check sees a mode that can't).
+                        std::string modesSeen;
+                        int modesOk = 0;
+                        for (const float s : {0.77f, 0.67f, 0.58f, 0.5f}) {
+                            for (int i = 0; i < 2; ++i) frameUp(s);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                            for (int i = 0; i < 4; ++i) frameUp(s);
+                            const mv::UpscaleState st = mv::focus_upscale_state();
+                            uint32_t mw = 0, mh = 0;
+                            mv::focus_drawn_size(64, 64, s, mw, mh);
+                            const bool notMode = mv::focus_share_too_small(64, 64, s) != nullptr;
+                            const bool ok = notMode ? st.off == mv::UpscaleOff::kTooSmall
+                                                  : st.off == mv::UpscaleOff::kNone && st.drawnW == mw &&
+                                                        st.drawnH == mh && st.outW == 64 && pat.w == mw && pat.ow == 64;
+                            modesOk += ok ? 1 : 0;
+                            modesSeen += std::to_string(int(s * 100 + 0.5f)) + "%: off=" +
+                                         std::to_string(static_cast<int>(st.off)) + " drawn " +
+                                         std::to_string(st.drawnW) + "x" + std::to_string(st.drawnH) + " out " +
+                                         std::to_string(st.outW) + (notMode ? " (too small here)" : "") + "; ";
+                        }
+                        mv::set_focus_textures(false);
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        const mv::UpscaleState modesCtl = mv::focus_upscale_state();
+                        mv::set_focus_textures(true);
+                        for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                        for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                        const int modesErr = errors("focus quality every mode");
+                        std::printf("d3d12 multiview gate focus quality every mode: a focus that fits the eye: %s%d of "
+                                    "4 as they must; errors=%d -> %s\n",
+                                    modesSeen.c_str(), modesOk, modesErr,
+                                    modesOk == 4 && modesErr == 0 ? "PASS" : "CHECK (see the numbers)");
+                        std::printf("d3d12 multiview gate focus quality every mode control: focus textures off: off=%d "
+                                    "(%d: textures off) -> %s\n",
+                                    static_cast<int>(modesCtl.off), static_cast<int>(mv::UpscaleOff::kTexturesOff),
+                                    modesCtl.off == mv::UpscaleOff::kTexturesOff ? "FAIL as it must" : "CHECK");
+                        check(modesOk == 4 && modesErr == 0 && modesCtl.off == mv::UpscaleOff::kTexturesOff,
+                              "focus quality: every mode runs at a focus that fits the eye (its focus textures made)");
                         for (int i = 0; i < 4; ++i) frameUp(1.0f);
                         uint32_t upW1 = 0, upH1 = 0;
                         mv::focus_upscale_texture_size(upW1, upH1);

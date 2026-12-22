@@ -128,12 +128,20 @@ struct FeatureShelf {
     std::vector<Old> old;
     uint64_t clock = 0;
     bool spare(const Old& o) const { return o.due == UINT64_MAX; }
-    void retire(F f, int eye, const FeatureKey& key, uint64_t now, uint64_t readyAt = 0) {
+    // keepSpare false (video memory short, spare_fits): only its lists' window, then released.
+    void retire(F f, int eye, const FeatureKey& key, uint64_t now, uint64_t readyAt = 0, bool keepSpare = true) {
         if (!f) return;
         for (Old& o : old)  // (one spare per key and eye: the older one only its lists' window now)
             if (spare(o) && o.eye == eye && o.key == key) o.due = now + kFeatureRetire;
-        old.push_back({f, UINT64_MAX, eye, key, readyAt, ++clock});
+        old.push_back({f, keepSpare ? UINT64_MAX : now + kFeatureRetire, eye, key, readyAt, ++clock});
         trim(eye, now, kSparesPerEye);
+    }
+    // Those retired and not released yet (their lists' window still running), spares left out.
+    template <typename Alive>
+    size_t retiring(Alive alive) const {
+        size_t n = 0;
+        for (const Old& o : old) n += !spare(o) && alive(o.f) ? 1 : 0;
+        return n;
     }
     // The spares of `eye` beyond `keep`, the least recently used first, set to go kFeatureRetire on; how many.
     size_t trim(int eye, uint64_t now, size_t keep) {
@@ -215,6 +223,53 @@ inline bool size_moves_output(const LiveFocusSize& sent, const LiveFocusSize& as
            apart(box_y_of(sent) * scale_y_of(sent), box_y_of(asked) * scale_y_of(asked));
 }
 constexpr unsigned kSizeCost = 2;
+
+// A live focus size is sent once it stood this long unchanged: the headset menu writes a step 500 ms after the last
+// one, so a player stepping slower than that would otherwise send (and make features for) every step. The size before
+// stays drawn meanwhile, its features with it. (Appended 2026-12-22.)
+constexpr uint64_t kSizeRestMs = 1000;
+struct SizeRest {
+    LiveFocusSize asked;
+    uint64_t since = 0;
+    bool seen = false;
+};
+inline bool same_size(const LiveFocusSize& a, const LiveFocusSize& b) {
+    return a.box == b.box && box_y_of(a) == box_y_of(b) && a.scale == b.scale && scale_y_of(a) == scale_y_of(b);
+}
+// Each frame with the size asked: true once it stood restMs.
+inline bool size_rested(SizeRest& r, const LiveFocusSize& asked, uint64_t nowMs, uint64_t restMs = kSizeRestMs) {
+    if (!r.seen || !same_size(r.asked, asked)) r.asked = asked, r.since = nowMs, r.seen = true;
+    return nowMs >= r.since + restMs;
+}
+
+// At DLAA a new output size is made only once the core asked it this long: going from slice 1 to focus textures the
+// core first draws a capped size for its own 500 ms settle, then the size asked; a feature for that first size would
+// be thrown away (and charged) half a second later. Below DLAA the core keeps the set in use until the new one is made,
+// and a mode change (the output kept) has rested already: both made at once. The eye has nothing yet: at once.
+constexpr uint64_t kOutputRestMs = 600;
+struct KeyRest {
+    FeatureKey key;
+    uint64_t since = 0;
+    bool seen = false;
+};
+inline bool key_rested(KeyRest& r, const FeatureKey& want, const FeatureKey& have, uint64_t nowMs,
+                       uint64_t restMs = kOutputRestMs) {
+    if (!r.seen || !(r.key == want)) r.key = want, r.since = nowMs, r.seen = true;
+    const bool dlaa = want.w == want.ow && want.h == want.oh;
+    const bool outputMoves = have.ow != want.ow || have.oh != want.oh;
+    return !have.ow || !dlaa || !outputMoves || nowMs >= r.since + restMs;
+}
+
+// A replaced feature is kept as a spare only while the process's video memory is under 90% of the OS's budget; a
+// spare holds 50-240 MB at real focus sizes. Unknown (budget 0): kept, as before.
+inline bool spare_fits(uint64_t used, uint64_t budget) {
+    return !budget || used <= budget / 10 * 9;
+}
+// Video memory short: a new feature waits until those retired are released (the old size's go first, not both alive
+// at the peak), the last image held meanwhile; with room, made at once (the old one retires after it, as before).
+inline bool make_waits_for_release(bool memoryShort, size_t retiring) {
+    return memoryShort && retiring > 0;
+}
 
 // A mode the player asked, before it is sent: how many features it needs that neither eye has in use or pending
 // (`have`, each eye's) nor the shelf holds (`kept(key)`: how many of that key); `want` each eye's key at that share.
