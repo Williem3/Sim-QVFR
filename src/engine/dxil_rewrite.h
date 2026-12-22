@@ -77,6 +77,11 @@ enum class Transform {
     // ExecuteIndirect's GPU-written counts untouched. No output is added (viewOutput doesn't apply): kPixelFocusToEye
     // behind it reads SV_ViewID itself (view 1: a focus view) and takes the right eye from SV_Position.x >= row 3.z.
     kStereoToQuadViewId,
+    // A shader that makes a float divisor from a uint constant (uitofp of a cbuffer load, used only as fdiv's divisor:
+    // 1 / size): those divisors from row divRow's components divComps read divSrcRow's same components instead; every
+    // other use of the row (a bound test) stays. Keyed by a game's fingerprint (its caller's rule), not by semantics:
+    // live eyes' histogram, whose flags uv must stay over the launch size while its bound test takes the region's.
+    kDivisorFromRow,
 };
 
 enum class Hash {
@@ -123,6 +128,9 @@ struct Options {
     // LODs (SampleLevel: depth pyramids, LUTs, chosen mips), comparisons (shadow maps), loads and gathers stay the
     // game's. A pixel shader without SV_Position reads is rewritten for it too (the view read from the twin).
     bool mipBias = false;
+    // kDivisorFromRow: the row whose uint components (bits 0-3) are divided by, and the row read instead.
+    int divRow = 0, divSrcRow = 0;
+    uint32_t divComps = 0;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes

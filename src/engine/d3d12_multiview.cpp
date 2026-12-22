@@ -4645,6 +4645,12 @@ struct LivePipe {
     ID3D12RootSignature* planRoot = nullptr;
     uint64_t planGen = 0;
     std::shared_ptr<const LivePlan> plan;
+    // (a compute shader a DIVISOR rule names) its bytecode, and the eyes' twin made from it at the first live dispatch:
+    // made once (twinTried), for the root signature bound then
+    std::shared_ptr<const std::vector<uint8_t>> cs;
+    ComPtr<ID3D12PipelineState> twin;
+    ID3D12RootSignature* twinRoot = nullptr;
+    bool twinTried = false;
 };
 SRWLOCK livePipesLock = SRWLOCK_INIT;
 std::unordered_map<const void*, LivePipe> livePipes;
@@ -4800,6 +4806,17 @@ void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D1
     };
     if (cs.pShaderBytecode) {
         add(cs, kLiveStageCs);
+        // (its bytecode kept only when a DIVISOR rule names it: its eyes' twin is made from it)
+        AcquireSRWLockShared(&liveRulesLock);
+        const auto rules = liveRules;
+        ReleaseSRWLockShared(&liveRulesLock);
+        if (rules && p.n)
+            for (const LiveRule& r : *rules)
+                if (r.op == kLiveDivisor && r.shader == p.sh[0].hash) {
+                    const auto* b = static_cast<const uint8_t*>(cs.pShaderBytecode);
+                    p.cs = std::make_shared<const std::vector<uint8_t>>(b, b + cs.BytecodeLength);
+                    break;
+                }
     } else {
         add(vs, kLiveStageVs);
         add(ps, kLiveStagePs);
@@ -4913,6 +4930,75 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
     return dst;
 }
 
+std::atomic<uint64_t> liveTwinDispatches{0};
+// The eyes' twin of a compute pipeline whose plan carries DIVISOR edits (made at its first live dispatch, on the
+// game's thread: once, logged), or null with the reason (the launch size then holds).
+ID3D12PipelineState* live_twin(List* l, ListState& s, const LivePlan& plan, const char*& why) {
+    why = nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> code;
+    AcquireSRWLockShared(&livePipesLock);
+    const auto it = livePipes.find(s.gamePso);
+    if (it != livePipes.end()) {
+        if (it->second.twinTried && it->second.twinRoot == s.computeRoot) {
+            ID3D12PipelineState* t = it->second.twin.Get();
+            ReleaseSRWLockShared(&livePipesLock);
+            if (!t) why = "its twin couldn't be made (the line above)";
+            return t;
+        }
+        code = it->second.cs;
+    }
+    ReleaseSRWLockShared(&livePipesLock);
+    if (!code) {
+        why = "its bytecode wasn't kept (made before the rules were given)";
+        return nullptr;
+    }
+    const dxil::DxcStatus& dxc = dxil::dxc_load();
+    dxil::Options o;
+    o.transform = dxil::Transform::kDivisorFromRow;
+    o.hash = dxc.validator ? dxil::Hash::kValidator : dxil::Hash::kBypass;
+    o.divRow = static_cast<int>(plan.edits[0].row);
+    o.divSrcRow = static_cast<int>(plan.edits[0].srcRow);
+    for (const LiveOp& e : plan.edits)
+        if (static_cast<int>(e.row) == o.divRow && static_cast<int>(e.srcRow) == o.divSrcRow)
+            o.divComps |= e.components;
+    ComPtr<ID3D12PipelineState> twin;
+    std::string err;
+    if (plan.edits.size() > 1 && o.divComps != (plan.edits[0].components | plan.edits[1].components))
+        err = "divisor edits from more than one row";
+    else if (!dxc.compiler)
+        err = "no dxcompiler.dll (" + dxc.error + ")";
+    if (err.empty()) {
+        const dxil::Result r = dxil::rewrite(code->data(), code->size(), o);
+        ComPtr<ID3D12Device> d;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = s.computeRoot;
+        pd.CS = {r.container.data(), r.container.size()};
+        Own own;
+        if (!r.error.empty())
+            err = "the edit: " + r.error;
+        else if (!s.computeRoot || FAILED(l->GetDevice(IID_PPV_ARGS(&d))) ||
+                 FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&twin))))
+            err = "its pipeline was refused";
+        else
+            logf(
+                "d3d12 multiview: live eyes: constants: pipeline %p (cs %016llx): its eyes' twin made (%s), used only "
+                "while live",
+                static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(plan.shader), r.notes.c_str());
+    }
+    if (!err.empty())
+        logf("d3d12 multiview: live eyes: constants: pipeline %p (cs %016llx): its eyes' twin can't be made (%s)",
+             static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(plan.shader), err.c_str());
+    AcquireSRWLockExclusive(&livePipesLock);
+    if (const auto at = livePipes.find(s.gamePso); at != livePipes.end()) {
+        at->second.twin = twin;
+        at->second.twinRoot = s.computeRoot;
+        at->second.twinTried = true;
+    }
+    ReleaseSRWLockExclusive(&livePipesLock);
+    if (!twin) why = "its twin couldn't be made (the line above)";
+    return twin.Get();
+}
+
 // What live_bind changed, put back after the eyes' call.
 struct LiveBound {
     struct Param {
@@ -4924,6 +5010,7 @@ struct LiveBound {
     };
     Param p[8];
     uint32_t n = 0;
+    ID3D12PipelineState* twin = nullptr;  // (DIVISOR edits) the eyes' twin bound for the call
 };
 void grp_param(ListState& s, UINT index, uint8_t kind, UINT64 v);  // (focus groups' record of root arguments: below)
 void live_unknown_draw(ListState& s);                              // (below)
@@ -4937,6 +5024,11 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         return;
     }
     if (plan->hold) return live_hold_pass(LiveHold::kPass, plan->shader, plan->why.c_str());
+    if (compute && !plan->edits.empty()) {  // (its eyes run our edited twin: made first, or the launch size held)
+        const char* why = nullptr;
+        b.twin = live_twin(l, s, *plan, why);
+        if (!b.twin) return live_hold_pass(LiveHold::kPass, plan->shader, why);
+    }
     const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
     Own own;
     for (const LiveParam& p : plan->params) {
@@ -5003,6 +5095,7 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         liveConstWords.fetch_add(hi - lo, std::memory_order_relaxed);
         ++b.n;
     }
+    if (b.twin && b.n < plan->params.size()) b.twin = nullptr;  // (its patched values missing: not the twin either)
     if (b.n) liveBoundCalls.fetch_add(1, std::memory_order_relaxed);
 }
 // After it: the game's own values back for whatever comes next (the focus views' calls read them).
@@ -5035,7 +5128,16 @@ void live_call(List* l, ListState& s, bool compute, F&& f) {
     }
     LiveBound b;
     live_bind(l, s, compute, le, b);
+    if (b.twin) {  // (after the copies: live_copy puts the game's pipeline back)
+        Own own;
+        psoOriginal(l, b.twin);
+        liveTwinDispatches.fetch_add(1, std::memory_order_relaxed);
+    }
     f();
+    if (b.twin) {
+        Own own;
+        psoOriginal(l, s.gamePso);
+    }
     live_unbind(l, compute, b);
 }
 // Live and a plan that patches: why its eyes can't get their own constants here (the launch size from the next frame).
@@ -23932,18 +24034,19 @@ void live_frame(Geometry& g) {
 }
 // Live eyes' constants, each second they ran: copies made (and their bytes), eye calls patched, root constant words.
 void live_consts_second() {
-    static uint64_t last[7] = {};
-    const uint64_t now[7] = {liveCopies.load(),     liveCopyBytes.load(), liveBoundCalls.load(),
-                             liveConstWords.load(), liveRoomShort.load(), liveCutDispatches.load(),
-                             liveRectClears.load()};
+    static uint64_t last[8] = {};
+    const uint64_t now[8] = {liveCopies.load(),     liveCopyBytes.load(),     liveBoundCalls.load(),
+                             liveConstWords.load(), liveRoomShort.load(),     liveCutDispatches.load(),
+                             liveRectClears.load(), liveTwinDispatches.load()};
     if (std::memcmp(now, last, sizeof(now)) == 0) return;
     logf(
         "d3d12 multiview: live eyes: constants last second: copies %llu (%llu KB), eye calls patched %llu, root "
-        "constant words %llu, copies refused for room %llu; dispatches cut %llu, rect clears scaled %llu",
+        "constant words %llu, copies refused for room %llu; dispatches cut %llu, rect clears scaled %llu, twin "
+        "dispatches %llu",
         static_cast<unsigned long long>(now[0] - last[0]), static_cast<unsigned long long>((now[1] - last[1]) / 1024),
         static_cast<unsigned long long>(now[2] - last[2]), static_cast<unsigned long long>(now[3] - last[3]),
         static_cast<unsigned long long>(now[4] - last[4]), static_cast<unsigned long long>(now[5] - last[5]),
-        static_cast<unsigned long long>(now[6] - last[6]));
+        static_cast<unsigned long long>(now[6] - last[6]), static_cast<unsigned long long>(now[7] - last[7]));
     std::memcpy(last, now, sizeof(now));
 }
 void live_second() {

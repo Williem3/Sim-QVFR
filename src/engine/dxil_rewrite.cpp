@@ -2910,6 +2910,111 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir, bool mip0Only) {
     return out;
 }
 
+// kDivisorFromRow: line by line on the IR text (one CBV handle, createHandle). Each uitofp of an extractvalue of the
+// row's i32 load, in a component asked, whose every use is an fdiv's divisor, takes a load of divSrcRow instead
+// (inserted before it). Refused unless every component asked has at least one.
+IrEdit divisor_from_row(const std::string& ir, const Options& o) {
+    IrEdit r;
+    if (ir.find("%sq.") != std::string::npos) {
+        r.error = "already rewritten (%sq. values present)";
+        return r;
+    }
+    std::vector<std::string> lines;
+    {
+        std::istringstream in(ir);
+        for (std::string line; std::getline(in, line);) lines.push_back(line);
+    }
+    auto def = [](const std::string& line) {  // "%x = ..." -> "%x"
+        const size_t a = line.find_first_not_of(' ');
+        if (a == std::string::npos || line[a] != '%') return std::string();
+        const size_t e = line.find(' ', a);
+        return e != std::string::npos && line.compare(e, 3, " = ") == 0 ? line.substr(a, e - a) : std::string();
+    };
+    auto uses = [&](const std::string& v, size_t self) {  // every line naming v as an operand
+        std::vector<size_t> at;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i == self) continue;
+            for (size_t p = lines[i].find(v); p != std::string::npos; p = lines[i].find(v, p + 1)) {
+                const size_t e = p + v.size();
+                if (e >= lines[i].size() || !(std::isalnum(static_cast<unsigned char>(lines[i][e])) ||
+                                              lines[i][e] == '.' || lines[i][e] == '_')) {
+                    at.push_back(i);
+                    break;
+                }
+            }
+        }
+        return at;
+    };
+    std::string handle;
+    int handles = 0;
+    for (const std::string& line : lines)
+        if (line.find("@dx.op.createHandle(i32 57, i8 2,") != std::string::npos) handle = def(line), ++handles;
+    if (handles != 1 || handle.empty()) {
+        r.error = handles ? "more than one constant buffer handle" : "no constant buffer made by createHandle";
+        return r;
+    }
+    const std::string load =
+        "@dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle " + handle + ", i32 " + std::to_string(o.divRow) + ")";
+    uint32_t done = 0;
+    int edits = 0;
+    std::vector<std::pair<size_t, std::string>> inserts;  // (before line, text)
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find(load) == std::string::npos) continue;
+        const std::string row = def(lines[i]);
+        for (size_t j : uses(row, i)) {
+            const std::string& ev = lines[j];
+            const std::string head = "extractvalue %dx.types.CBufRet.i32 " + row + ", ";
+            const size_t at = ev.find(head);
+            if (at == std::string::npos) continue;
+            const int comp = std::atoi(ev.c_str() + at + head.size());
+            if (comp < 0 || comp > 3 || !(o.divComps >> comp & 1)) continue;
+            const std::string val = def(ev);
+            for (size_t k : uses(val, j)) {
+                const std::string conv = "uitofp i32 " + val + " to float";
+                const size_t cp = lines[k].find(conv);
+                if (cp == std::string::npos) continue;
+                const std::string f = def(lines[k]);
+                bool divisorOnly = true;
+                const std::vector<size_t> fu = uses(f, k);
+                for (size_t u : fu) {
+                    const std::string& t = lines[u];
+                    const size_t comma = t.rfind(", " + f);
+                    divisorOnly = divisorOnly && t.find(" fdiv ") != std::string::npos && comma != std::string::npos &&
+                                  comma + 2 + f.size() == t.size();
+                }
+                if (!divisorOnly || fu.empty()) continue;
+                const std::string n = std::to_string(edits);
+                inserts.push_back({k, "  %sq.dl" + n +
+                                          " = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, "
+                                          "%dx.types.Handle " +
+                                          handle + ", i32 " + std::to_string(o.divSrcRow) + ")"});
+                inserts.push_back({k, "  %sq.dv" + n + " = extractvalue %dx.types.CBufRet.i32 %sq.dl" + n + ", " +
+                                          std::to_string(comp)});
+                lines[k].replace(cp, conv.size(), "uitofp i32 %sq.dv" + n + " to float");
+                done |= 1u << comp;
+                ++edits;
+            }
+        }
+    }
+    if (!o.divComps || (done & o.divComps) != o.divComps) {
+        r.error = "a divisor from row " + std::to_string(o.divRow) + " not found in every component asked";
+        return r;
+    }
+    std::stable_sort(inserts.begin(), inserts.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t q = 0; q < inserts.size();) {  // (each line's inserts in the order made, from the last line up)
+        size_t e = q;
+        while (e < inserts.size() && inserts[e].first == inserts[q].first) ++e;
+        for (size_t t = e; t > q; --t)
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(inserts[q].first), inserts[t - 1].second);
+        q = e;
+    }
+    for (const std::string& line : lines) r.ir += line + "\n";
+    r.changed = true;
+    r.notes = std::to_string(edits) + " divisor(s) from row " + std::to_string(o.divRow) + " read from row " +
+              std::to_string(o.divSrcRow);
+    return r;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
@@ -2919,6 +3024,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
     if (o.transform == Transform::kNone) {
         r.ir = ir;
         return r;
+    }
+    if (o.transform == Transform::kDivisorFromRow) {
+        if (e.stage != "cs") {
+            r.error = "a " + e.stage + " shader for this transform";
+            return r;
+        }
+        return divisor_from_row(ir, o);
     }
     if (m.has("%sq.")) {
         r.error = "already rewritten (%sq. values present)";

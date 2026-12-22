@@ -595,7 +595,12 @@ pass and switches them in. What each side does:
   axis's share); a forward projection's x row takes `SCALE_X` plus `ADD_X` (f - 1) of its w row, y (NDC y up) `SCALE_Y`
   plus `ADD_Y` (1 - f). `COPY` sets the value to a source's bits. A dispatch that isn't by pixel (by particle) takes
   `WHOLE_GROUPS`: its groups as given (otherwise they are cut by the share). Ops apply in the rules' order; a source
-  is always read as the game wrote it.
+  is always read as the game wrote it. `DIVISOR` (compute only): the shader's float divisors made from (row,
+  components) as uint (uitofp, used only as a divisor: 1 / size) read `srcRow`'s same components in a twin the core
+  makes from the bytecode at the first live dispatch (rules given before the pipeline is made) and runs for the eyes
+  only while live; pair it with a `COPY` that fills that row (for a bound test at the region's size and a uv at the
+  launch size's). Log: `... pipeline P (cs H): its eyes' twin made (N divisor(s) from row R read from row S), used
+  only while live` or `... its eyes' twin can't be made (<why>)` (the launch size then holds).
   Log: `d3d12 multiview: live eyes: constants: N rule(s) taken (...), R refused`, `... rule I (shader H) refused:
   <why>`, `... pipeline P (shader|cs H): N parameter(s) patched for the eyes`, `... our patch ready ...` or `... our
   patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on

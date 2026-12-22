@@ -209,12 +209,17 @@ void const_checks() {
     mv::RootShape tableRoot = root;  // renderPassData behind a table
     tableRoot.params[1] = tableRoot.params[2];
     const mv::LivePlan tbl = mv::live_plan(rules, scene, 2, &tableRoot);
-    const bool ok = sceneOk && constsOk && hp.known && hp.hold && !op.known && tbl.known && tbl.hold;
+    const bool histOk = hp.known && !hp.hold && hp.edits.size() == 1 && hp.edits[0].row == 0 &&
+                        hp.edits[0].srcRow == 1 && hp.edits[0].components == 12 && hp.params.size() == 1 &&
+                        hp.params[0].ops.size() == 3;
+    const bool ok = sceneOk && constsOk && histOk && !op.known && tbl.known && tbl.hold;
     std::printf(
         "live-eyes gate const plan: scene (wildcard) params=%zu ops=%zu root CBV=%d; tileFrustums root constants=%d; "
-        "histogram held=%d; a PS without b1 known=%d; renderPassData behind a table held=%d (%s) -> %s\n",
+        "histogram held=%d edits=%zu (its twin's divisor) ops=%zu; a PS without b1 known=%d; renderPassData behind a "
+        "table held=%d (%s) -> %s\n",
         sp.params.size(), sp.params.empty() ? size_t{0} : sp.params[0].ops.size(), sceneOk ? 1 : 0, constsOk ? 1 : 0,
-        hp.hold ? 1 : 0, op.known ? 1 : 0, tbl.hold ? 1 : 0, tbl.why.c_str(), ok ? "PASS" : "CHECK");
+        hp.hold ? 1 : 0, hp.edits.size(), hp.params.empty() ? size_t{0} : hp.params[0].ops.size(), op.known ? 1 : 0,
+        tbl.hold ? 1 : 0, tbl.why.c_str(), ok ? "PASS" : "CHECK");
     check(ok, "live constants: plans from rules and root signatures (CBV, constants, a table held, unknown, held)");
     // Control: a shader with rules of its own (deferredShadows) that binds b1 too: had the wildcard applied, a second
     // parameter (b1) would be patched.

@@ -57,11 +57,16 @@ inline constexpr LiveConstRule kLiveConstRules[] = {
     {kRuleCs, 0xd830c5ebb94c031eull, 0, 20, 17, 2, kRuleY, kRulePx, "packing: pixelOffset.y"},
     {kRuleCs, 0xd830c5ebb94c031eull, 0, 20, 18, 1 | 4, kRuleX, kRuleF, "packing: uvScaleAndOffset.xz"},
     {kRuleCs, 0xd830c5ebb94c031eull, 0, 20, 18, 2 | 8, kRuleY, kRuleF, "packing: uvScaleAndOffset.yw"},
-    // histogram: LuminanceHistogramBuffer resolution 0.zw (uint2). Held: with useFlagsBuffer (1.y) it samples the flags
-    // at threadId / resolution, which the scaled resolution stretches; it needs its own divisor (a shader edit).
+    // histogram: LuminanceHistogramBuffer resolution 0.zw (uint2), its bound test the region's. With useFlagsBuffer
+    // (1.y) it samples the flags at threadId x (1 / resolution): the eyes' twin divides by the unused pad 1.zw instead
+    // (its two uitofp operands, %24 and %28 of 3b57d731), which holds the launch resolution as the game wrote it. No
+    // constant alone does it: the flags read is a mask that needs the launch-size uv.
     {kRuleCs, 0x580dc55e80727863ull, 0, 2, 0, 4, kRuleX, kRuleU, "histogram: resolution.x"},
     {kRuleCs, 0x580dc55e80727863ull, 0, 2, 0, 8, kRuleY, kRuleU, "histogram: resolution.y"},
-    {kRuleCs, 0x580dc55e80727863ull, 0, 2, 0, 0, kRuleHold, kRuleF, "histogram: the flags uv needs its own divisor"},
+    {kRuleCs, 0x580dc55e80727863ull, 0, 2, 1, 4 | 8, kRuleCopy, kRuleU, "histogram: pad = the launch resolution", 0,
+     kSame},
+    {kRuleCs, 0x580dc55e80727863ull, 0, 2, 0, 4 | 8, kRuleDivisor, kRuleU, "histogram: the flags uv over pad", 1,
+     kSame},
     // histogramAverage: LuminanceHistogramAverageBuffer pixelCount 0.x.
     {kRuleCs, 0xdfb314944c242179ull, 0, 3, 0, 1, kRuleArea, kRuleU, "histogramAverage: pixelCount"},
     // deferredShadows (per eye, three builds of the pass): params uvScaleAndOffset 57.
