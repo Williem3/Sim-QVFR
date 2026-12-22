@@ -70,6 +70,9 @@ void log_stats(const char* why, bool always = false) {
         "%.2f / %.2f ms; refused by the runtime %llu, discarded %llu",
         s.drawGpu.average(), ms_of(s.drawGpu.max), s.drawCpu.average(), ms_of(s.drawCpu.max), s.end.average(),
         ms_of(s.end.max), (U)s.endErrors, (U)s.discarded);
+    if (s.back)
+        logf("framegen paced: picture perfect: %llu of the generated frames between two of the game's (moved back)",
+             (U)s.back);
     if (s.moved)
         logf(
             "framegen paced: the picture: pushed %.3f of the vectors' span on average, the eyes %.2f / %.2f mm "
@@ -131,6 +134,13 @@ void settle(Session& s) {
     if (g.windowMs == 0) g.windowMs = now_ms();
     const Settings c = settings();
     configure_automatic(c);
+    if (c.interpolate != g.between) {
+        g.between = c.interpolate;
+        logf("framegen paced: %s", c.interpolate
+                                       ? "picture perfect (framegen_mode=interpolate): the generated frame between the "
+                                         "game's last two, each frame a refresh later"
+                                       : "lowest latency: the generated frame past the game's last one");
+    }
     const Block b = decide(conditions(c));
     blockNow = b;
     show(b);
@@ -370,7 +380,7 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     if (XR_FAILED(s->error)) return s->error;
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
     Session::Started f;
-    f.at = s->pace.start(every);
+    f.at = s->pace.start(every, g.between && settings().warps);
     f.startNs = clock_ns();
     f.beforeNs = std::exchange(s->lastStartNs, f.startNs);
     f.shouldRender = s->shouldRender;
@@ -441,7 +451,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     ++gameTotal;
 
     std::lock_guard lock(g.m);
-    if (s->ready && s->pace.now().index < f->at.due) f->ready = s->pace.now().index;
+    if (s->ready && s->pace.now().index < f->at.first()) f->ready = s->pace.now().index;
     ++g.stats.game;
     if (gpuMs >= 0) g.stats.gameGpu.add((int64_t)(gpuMs * 1e6));
     feed_automatic(clock_ns(), s->pace.period());

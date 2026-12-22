@@ -268,6 +268,7 @@ bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
 // is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
 // chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
+ID3D11Texture2D* v4d3d11_framegen_acquire_any(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
 // The composed output chain's index of `image` (-1: not one of its images; the copy below: the image it holds).
 int v4d3d11_out_index(ID3D11Texture2D* image);
@@ -343,6 +344,8 @@ int framegen_mode_ini(const wchar_t* ini);
 void framegen_live_mode(int mode);
 // Whether the active frame generation backend supports Picture Perfect (bidirectional interpolation).
 bool framegen_supports_interpolate();
+// Offline D3D11 WARP pixel-level test for Picture Perfect bidirectional interpolation (dist_ps + push_ps + interp_ps).
+bool framegen_d3d11_interp_warp_selftest();
 // The ini worker applied a re-read now (the framegen stall lines name it).
 void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).

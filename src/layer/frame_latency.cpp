@@ -18,6 +18,7 @@ int64_t windowStart = 0;
 bool windowTwoX = false;
 XrTime pendingDisplay = 0;  // the game's last xrWaitFrame's display time, its frame not yet begun
 bool pendingTwoX = false;
+int64_t pendingExtraNs = 0;
 
 // (mutex held) The window logged and restarted: every kWindowNs, and when the mode changes.
 void flush(int64_t nowNs) {
@@ -42,20 +43,23 @@ void record(bool twoX, LatencyStats::Kind kind, int64_t ns, int64_t nowNs) {
 
 }  // namespace
 
-void frame_latency_waited(XrTime display, bool twoX) {
+void frame_latency_waited(XrTime display, bool twoX, int64_t extraNs) {
     std::lock_guard guard(mutex);
     pendingDisplay = display;
     pendingTwoX = twoX;
+    pendingExtraNs = extraNs;
 }
 
 void frame_latency_began(int64_t beganNs) {
     int64_t offset = 0;
     std::lock_guard guard(mutex);
     const XrTime display = pendingDisplay;
+    const int64_t extra = pendingExtraNs;
     pendingDisplay = 0;
+    pendingExtraNs = 0;
     if (display <= 0 || !xr_clock::offset(offset))
         return;
-    record(pendingTwoX, LatencyStats::Real, display - (beganNs + offset), beganNs);
+    record(pendingTwoX, LatencyStats::Real, display + extra - (beganNs + offset), beganNs);
 }
 
 void frame_latency_end() {

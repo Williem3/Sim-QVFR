@@ -191,6 +191,7 @@ void live(const LiveSettings& settings) {
     Settings s;
     s.on = settings.fgOn;
     s.warps = warps && settings.fgMode != static_cast<int>(FramegenMode::Copy);
+    s.interpolate = s.warps && settings.fgMode == static_cast<int>(FramegenMode::Interpolate);
     s.automatic = settings.fgAutomatic;
     s.belowPercent = settings.fgAutoBelow;
     s.headroomPercent = settings.fgAutoHeadroom;

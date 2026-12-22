@@ -1537,7 +1537,7 @@ float4 path_holds(float3 c, float2 a, float2 b) {
 // Single flat loop (8 directions x 2 radii = 16 taps, only when a nearer surface exists within ~24 px of q).
 bool extrap_find_car(float2 q, float dq0, out float2 pOut) {
     pOut = q;
-    if (thr.z <= 1)
+    if (thr.z <= 1 || dq0 <= 2.0)
         return false;
     float dNear = dq0;
     dNear = min(dNear, min(distance_at(q + float2(24, 0)), distance_at(q - float2(24, 0))));
@@ -1926,6 +1926,10 @@ float prev_distance_min(float2 uv) {
     float4 g = max(prevDistIn.GatherRed(linearClamp, uv), float4(1e-4, 1e-4, 1e-4, 1e-4));
     return min(min(g.x, g.y), min(g.z, g.w));
 }
+float prev_distance_max(float2 uv) {
+    float4 g = max(prevDistIn.GatherRed(linearClamp, uv), float4(1e-4, 1e-4, 1e-4, 1e-4));
+    return max(max(g.x, g.y), max(g.z, g.w));
+}
 bool view_texel(int view, float2 q, out float2 tp) {
     float2 t = tangents(q);
     if (view == 1) {
@@ -2110,6 +2114,18 @@ float glass_at(float2 x) {
     }
     return g;
 }
+float ui_at(float2 x) {
+    if (ui.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float u = inside(uv) ? 1 - uiIn.SampleLevel(linearClamp, uiOuter.xy + uv * uiOuter.zw, 0) : 0;
+    float2 fuv;
+    float fw = focus_weight(t, fuv);
+    if (fw > 0)
+        u = lerp(u, 1 - uiIn.SampleLevel(linearClamp, uiFocus.xy + fuv * uiFocus.zw, 0), fw);
+    return smoothstep(0.02, 0.25, u);
+}
 float interp_hold_at(float2 x) { return max(reactive_at(x), glass_at(x)); }
 float interp_weight(float dNow, float dPrev) {
     if (thr.z <= 1 || dNow <= 0 || dPrev <= 0)
@@ -2126,13 +2142,20 @@ bool counted(float2 qd) {
     return ((iq.x | iq.y) & m) == 0;
 }
 float dist_ps(float4 pos : SV_Position) : SV_Target0 {
-    return clamp(distance_at(pos.xy * size.xy / max(hist.yz, float2(1, 1))), 0.01, 65000.0);
+    float2 scale = size.xy / max(hist.yz, float2(1, 1));
+    float2 p = pos.xy * scale;
+    float2 d = scale * 0.25;
+    // 4-tap min across the 4x4 cell so thin foreground features (2-4 px front splitters, wing edges) are never missed.
+    float z = min(min(distance_at(p + float2(-d.x, -d.y)), distance_at(p + float2(d.x, -d.y))),
+                  min(distance_at(p + float2(-d.x, d.y)), distance_at(p + float2(d.x, d.y))));
+    return clamp(z, 0.01, 65000.0);
 }
 )"
 R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;
     float2 q = qd * size.xy / dsz.xy;
-    float rq = interp_hold_at(q);
+    float uq = ui_at(q);
+    float rq = max(interp_hold_at(q), uq);
     if (rq >= 0.999)
         return read_tex(colorIn, q);
 
@@ -2166,7 +2189,10 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
         float dNowP = min(distance_at(pNow), 65000.0);
         float2 qPrevUv;
         if (prev_uv_of(q, qPrevUv)) {
-            float dPrevQ = prev_distance_min(qPrevUv);
+            // Use max of the 4 quarter-res taps when checking if q was background in N-1 (leading occlusion):
+            // prev_distance_min dilates foreground cars outward by ~6-8 px and would miss narrow leading edges,
+            // causing frame N's front bumper to draw forward of N-0.5.
+            float dPrevQ = prev_distance_max(qPrevUv);
             if (dPrevQ > dNowQ * thr.z) {
                 float w = interp_weight(dNowQ, dPrevQ);
                 float4 c = lerp(read_tex(prevColorIn, qPrevUv * size.xy), read_tex(colorIn, q), w);
@@ -2177,9 +2203,20 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
                 return rq > 0 ? lerp(c, read_tex(colorIn, q), rq) : c;
             }
         }
-        // If the gather did not settle AND crossed a depth jump (e.g. road pixel oscillating onto a car's side during
-        // oversteer where fRoad > fCar) or diverged severely (> 4 px), never sample the oscillating foreground hit.
-        if (dNowP * thr.z < dNowQ || dNowQ * thr.z < dNowP || residual > max(thr.x * 4.0, 4.0)) {
+        // If q is foreground in N and pNow jumped off onto background road (dNowQ * thr.z < dNowP), never fall back
+        // to foreground read_tex(colorIn, q) (that draws a sliver of frame N's front bumper forward of N-0.5); sample
+        // the background road at pNow instead.
+        if (dNowQ * thr.z < dNowP) {
+            if (counted(qd)) {
+                counts.InterlockedAdd(0, 1);
+                counts.InterlockedAdd(4, 1);
+            }
+            float4 c = read_tex(colorIn, pNow);
+            return rq > 0 ? lerp(c, read_tex(colorIn, q), rq) : c;
+        }
+        // If the gather did not settle AND jumped from background onto a foreground car (oversteer) or diverged
+        // severely (> 4 px), hold q instead of sampling the oscillating foreground hit.
+        if (dNowP * thr.z < dNowQ || residual > max(thr.x * 4.0, 4.0)) {
             if (counted(qd)) {
                 counts.InterlockedAdd(0, 1);
                 counts.InterlockedAdd(4, 1);
@@ -2205,14 +2242,16 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
         dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv - float2(0, duv.y))));
     }
     if (thr.w > 0 && prevOk && dNow > dPrevNear * thr.z) {
-        const float2 dirs[8] = {
+        const float2 dirs[16] = {
             float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
-            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071)
+            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
+            float2(0.9239, 0.3827), float2(-0.9239, 0.3827), float2(0.9239, -0.3827), float2(-0.9239, -0.3827),
+            float2(0.3827, 0.9239), float2(-0.3827, 0.9239), float2(0.3827, -0.9239), float2(-0.3827, -0.9239)
         };
-        const float steps[4] = {6.0, 14.0, 28.0, 52.0};
+        const float steps[4] = {3.0, 10.0, 24.0, 48.0};
         bool found = false;
         [loop] for (int si = 0; si < 4 && !found; ++si) {
-            [loop] for (int d = 0; d < 8 && !found; ++d) {
+            [loop] for (int d = 0; d < 16 && !found; ++d) {
                 float2 seed = q + dirs[d] * steps[si];
                 float2 fs = push(seed);
                 if (length(fs) > 1.0) {
@@ -2239,20 +2278,32 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
 
     float4 cNow = read_tex(colorIn, pNow);
     float4 c = cNow;
+    float uiNow = ui_at(pNow);
     if (prevOk) {
         float wNow = interp_weight(dNow, dPrev);
         float4 cPrev = read_tex(prevColorIn, prevUv * size.xy);
-        // On matching-depth pixels (wNow near 0.5), if N-1 and N disagree in colour (1-2 px misalignment, specular
-        // shift, or fast-car edge), bias smoothly to single-source cNow so a 50/50 blend never creates a double edge,
-        // while keeping 100% cPrev on leading occlusions (wNow near 0) and 100% cNow on trailing disocclusions (1).
-        float interior = 1.0 - abs(wNow * 2.0 - 1.0);
-        float3 dc = abs(cNow.rgb - cPrev.rgb);
-        float diff = max(dc.r, max(dc.g, dc.b));
-        float disagree = smoothstep(0.05, 0.16, diff);
-        wNow = lerp(wNow, 1.0, interior * disagree);
+        float uiPrev = ui_at(pPrevInN);
+        if (uiNow > 0.5 && uiPrev < 0.5) {
+            // Frame N's sample is covered by stationary UI (e.g. LMU HUD): take the unoccluded N-1 sample instead.
+            wNow = 0.0;
+        } else if (uiPrev > 0.5 && uiNow < 0.5) {
+            wNow = 1.0;
+        } else {
+            // On matching-depth pixels (wNow near 0.5), if N-1 and N disagree in colour (1-2 px misalignment, specular
+            // shift, or fast-car edge), bias smoothly to single-source cNow so a 50/50 blend never creates a double
+            // edge, while keeping 100% cPrev on leading occlusions (wNow near 0) and 100% cNow on trailing
+            // disocclusions (1).
+            float interior = 1.0 - abs(wNow * 2.0 - 1.0);
+            float3 dc = abs(cNow.rgb - cPrev.rgb);
+            float diff = max(dc.r, max(dc.g, dc.b));
+            float disagree = smoothstep(0.05, 0.16, diff);
+            wNow = lerp(wNow, 1.0, interior * disagree);
+        }
         c = lerp(cPrev, cNow, wNow);
     }
     float reactiveHere = max(rq, interp_hold_at(pNow));
+    if (uiNow > 0.5 && (!prevOk || ui_at(pPrevInN) > 0.5))
+        reactiveHere = max(reactiveHere, uiNow);
     if (reactiveHere > 0)
         c = lerp(c, read_tex(colorIn, q), reactiveHere);
     if (counted(qd)) {

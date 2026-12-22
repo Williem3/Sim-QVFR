@@ -352,7 +352,8 @@ void menu_open(int64_t now) {
         const bool paced = framegen_paced::has_session();  // (experiment.framegen is off for its session)
         menu.model.launch.ownFg =
             (experiment.framegen || paced) && game && game->info() && game->info()->features.frameGen;
-        menu.model.launch.ownFgInterp = menu.model.launch.ownFg && framegen_supports_interpolate();
+        // (the paced engine has a Picture Perfect of its own: framegen_paced/engine.h)
+        menu.model.launch.ownFgInterp = menu.model.launch.ownFg && (paced || framegen_supports_interpolate());
         menu.model.launch.refreshHz = paced ? framegen_paced::refresh_hz() : framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;

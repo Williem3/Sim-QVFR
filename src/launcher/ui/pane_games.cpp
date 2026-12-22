@@ -497,7 +497,7 @@ Card own_fg_card() {
                  false, Applies::NextLaunch);
         if (!app.s.ownFg)
             return;
-        if (games::wide_id(games::launcher_game()) == L"ace") {  // native D3D12 interpolation (ACE)
+        {  // Frame pacing: Lowest Latency (extrapolation) vs Picture Perfect (bidirectional interpolation)
             std::vector<std::wstring> fgModes;
             const int fgModeSel = choice_items(kOwnFgMode, fgModes);
             b.segments(kOwnFgMode, tr(L"Frame pacing"), fgModes, fgModeSel);

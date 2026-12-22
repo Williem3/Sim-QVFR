@@ -56,6 +56,7 @@ struct PaceRun {
     };
     Pace pace;
     int every = 2;
+    bool back = false;  // Picture Perfect
     std::function<double(int)> cpu, gpu;    // by the frame's number
     double now = 0, gpuFree = 0, free = 0;  // the game's thread is free at
     int64_t slot = 0, time = 100 * kPeriod;
@@ -68,7 +69,7 @@ struct PaceRun {
 
     void started() {
         Frame f;
-        f.at = pace.start(every);
+        f.at = pace.start(every, back);
         start = now;
         cpuEnd = now + cpu(number);
         current = f;
@@ -103,10 +104,10 @@ struct PaceRun {
         pace.tick(time, periods * kPeriod);
         now = std::max(now, (double)slot);
         for (Frame& f : pending)
-            if (!f.ready && f.done <= (double)slot && f.at.due > slot) f.ready = slot;
+            if (!f.ready && f.done <= (double)slot && f.at.first() > slot) f.ready = slot;
         int take = -1;
         for (int i = 0; i < (int)pending.size(); ++i)
-            if (pending[i].at.due <= slot && pending[i].done <= (double)slot + 0.4) take = i;
+            if (pending[i].at.first() <= slot && pending[i].done <= (double)slot + 0.4) take = i;
         if (take >= 0) {
             shownFrame = pending[take];
             taken += take + 1;
@@ -130,6 +131,7 @@ struct PaceRun {
 
     struct Sum {
         int asIs = 0, moved = 0, stale = 0, late = 0, frames = 0;
+        int between = 0;  // of `moved`: a slot before its own, moved back
     };
     Sum last(int n) const {
         Sum s;
@@ -137,6 +139,7 @@ struct PaceRun {
         for (size_t i = seen.size() - std::min<size_t>(n, seen.size()); i < seen.size(); ++i) {
             const Seen& x = seen[i];
             ++(!x.past ? s.asIs : x.past <= x.planned ? s.moved : s.stale);
+            s.between += x.past < 0;
             if (x.frame != last) ++s.frames, s.late += x.past > 0;
             last = x.frame;
         }
@@ -175,6 +178,34 @@ void pacing() {
                  "others moved on (%d + %d of 400, shown %d refreshes after its start)",
                  c.cpu, c.gpu, s.asIs, s.moved, r.pace.lead());
         check(s.asIs == 200 && s.moved == 200 && s.frames <= 201 && r.pace.lead() <= c.lead, what);
+    }
+    for (const Case c : {Case{0.3, 0.3, 1}, {0.6, 0.5, 2}, {0.7, 1.05, 2}, {0.7, 1.5, 2}, {1.8, 1.8, 3}}) {
+        // Picture Perfect: the generated frame is the next frame moved back, a slot before that frame's own.
+        PaceRun r = game_of(2, c.cpu, c.gpu);
+        r.back = true;
+        r.slots(1200);
+        const PaceRun::Sum s = r.last(400);
+        char what[200];
+        snprintf(what, sizeof(what),
+                 "picture perfect, %.1f refreshes of CPU and %.2f of GPU: every second refresh the game's frame, the "
+                 "others the next one moved back (%d + %d of 400, %d moved on), finished as early as without (%d)",
+                 c.cpu, c.gpu, s.asIs, s.between, s.moved - s.between, r.pace.lead());
+        check(s.asIs == 200 && s.between == 200 && s.moved == 200 && s.frames <= 201 && r.pace.lead() <= c.lead, what);
+    }
+    {
+        // The switch while it runs: no refresh without something new, no frame shown before the one before it.
+        PaceRun r = game_of(2, 0.6, 0.5);
+        r.slots(400);
+        r.back = true;
+        r.slots(400);
+        r.back = false;
+        r.slots(400);
+        const PaceRun::Sum s = r.last(1000);
+        bool ordered = true;
+        for (size_t i = 1; i < r.seen.size(); ++i) ordered &= r.seen[i].frame >= r.seen[i - 1].frame;
+        check(ordered && s.stale == 0 && s.between >= 195 && s.between <= 200,
+              "picture perfect switched on and off live: " + std::to_string(s.between) + " frames between, " +
+                  std::to_string(s.stale) + " refreshes repeated, the frames in order");
     }
     {
         // A game too slow for half the refresh: every refresh still shows something new, at the right time.
