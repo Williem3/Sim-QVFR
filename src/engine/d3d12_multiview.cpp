@@ -23096,6 +23096,7 @@ std::atomic<uint32_t> upStateDrawn{0}, upStateOut{0};  // (width << 16 | height)
 // Focus quality's gate now (the frame thread): below DLAA only while both eyes' focus AA runs; one line when it changes.
 UpscaleGate upGate;
 std::atomic<bool> upGateOpenForTests{false};  // (the tests: sizes checked without focus AA)
+std::atomic<bool> upMsaaCheckOffForTests{false};  // (the tests' control: multisampled rooms not looked for)
 // Once a second while below DLAA (or anything held): views upscaled, images published, held by why.
 void up_second_log() {
     static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastEye[2] = {}, lastSkip = 0;
@@ -23276,6 +23277,7 @@ void comp_frame(Geometry& g) {
             atlasSig += x ^ (x >> 29);
         }
     ReleaseSRWLockShared(&roomLock);
+    if (upMsaaCheckOffForTests.load(std::memory_order_relaxed)) msaa = false;
     if (need && msaa) {  // (MSAA rooms: their resolves and depth copies aren't made for focus textures yet)
         if (!compMsaaSaid || compNow) {
             compMsaaSaid = true;
@@ -24925,6 +24927,9 @@ void focus_upscale_scene_for_tests(bool on) {
 }
 void focus_upscale_game_publish_for_tests(bool on) {
     upGameForTests.store(on);
+}
+void focus_upscale_msaa_check_off_for_tests(bool on) {
+    upMsaaCheckOffForTests.store(on);
 }
 uint64_t focus_upscale_final_skipped() {
     return upFinalSkipped.load();

@@ -16233,6 +16233,86 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                                   "focus quality: below DLAA the game list's final pass isn't drawn again, the same "
                                   "images published; without the deferred redraw's capture none would be");
                         }
+                        // ---- Focus quality's MSAA gate: a 4x room of the atlas's size alive at 50%: the focus views
+                        // drawn at the full size (64), the reason said, the image still coming; the room released:
+                        // below DLAA again. Control: the MSAA check left out (the share drawn with MSAA rooms).
+                        {
+                            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{colour->GetDesc().Format, 4};
+                            const bool msOffered = SUCCEEDED(r.device->CheckFeatureSupport(
+                                                       D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+                                                   q.NumQualityLevels > 0;
+                            if (!msOffered) {
+                                std::puts(
+                                    "note 4x MSAA of the scene colour's format not offered here: the focus "
+                                    "quality MSAA gate skipped");
+                            } else {
+                                (void)errors("focus quality msaa before");
+                                D3D12_RESOURCE_DESC msDesc = colour->GetDesc();
+                                msDesc.SampleDesc = {4, 0};
+                                msDesc.MipLevels = 1;
+                                msDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                                ComPtr<ID3D12Resource> msRoom;
+                                const uint64_t rooms0 = mv::count(mv::kRoomTextures);
+                                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &msDesc,
+                                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                  IID_PPV_ARGS(&msRoom));
+                                const bool isRoom = msRoom && mv::count(mv::kRoomTextures) > rooms0;
+                                mv::focus_upscale_msaa_check_off_for_tests(true);  // (control first)
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(700));
+                                for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                                mv::Geometry msCtl;
+                                mv::geometry_latest(msCtl);
+                                mv::focus_upscale_msaa_check_off_for_tests(false);
+                                (void)errors("focus quality msaa control");
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                (void)imgNow();
+                                const uint64_t msSerial0 = mv::debug_serial();
+                                for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                                const Img msImg = imgNow();
+                                const uint64_t msSerials = mv::debug_serial() - msSerial0;
+                                mv::Geometry msNow;
+                                mv::geometry_latest(msNow);
+                                const mv::UpscaleState msState = mv::focus_upscale_state();
+                                const std::string msLine = log_last("focus upscale: off: multisampled rooms");
+                                const int msWrong = patWrong(msImg);
+                                const int msErr = errors("focus quality msaa");
+                                msRoom.Reset();  // (released: the room dropped)
+                                for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                                for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                                mv::Geometry single;
+                                mv::geometry_latest(single);
+                                const Img singleImg = imgNow();
+                                const int singleWrong = patWrong(singleImg);
+                                const mv::UpscaleState singleState = mv::focus_upscale_state();
+                                const int singleErr = errors("focus quality msaa released");
+                                const bool msOk = isRoom && msNow.focusW == 64 && msNow.outW == 64 &&
+                                                  msNow.renderScale == 1.0f && msState.off == mv::UpscaleOff::kMsaa &&
+                                                  msState.asked == 0.5f && !msLine.empty() && msSerials > 0 &&
+                                                  msWrong == 0 && msErr == 0 && single.focusW == 32 &&
+                                                  single.outW == 64 && singleState.off == mv::UpscaleOff::kNone &&
+                                                  singleWrong == 0 && singleErr == 0;
+                                std::printf(
+                                    "d3d12 multiview gate focus quality msaa: a 4x room alive (room=%d) at 50%%: drawn "
+                                    "%u (out %u) scale %.2f, state off=%d asked %.2f, images %llu pattern_wrong=%d; "
+                                    "released: drawn %u (out %u) state off=%d pattern_wrong=%d; errors=%d/%d -> %s\n",
+                                    isRoom ? 1 : 0, msNow.focusW, msNow.outW, msNow.renderScale,
+                                    static_cast<int>(msState.off), msState.asked,
+                                    static_cast<unsigned long long>(msSerials), msWrong, single.focusW, single.outW,
+                                    static_cast<int>(singleState.off), singleWrong, msErr, singleErr,
+                                    msOk ? "PASS" : "CHECK (see the numbers)");
+                                std::printf("     log: %s\n", msLine.c_str());
+                                std::printf(
+                                    "d3d12 multiview gate focus quality msaa control: the MSAA check left out, a 4x "
+                                    "room alive: drawn %u (out %u) -> %s\n",
+                                    msCtl.focusW, msCtl.outW,
+                                    msCtl.focusW == 32 ? "FAIL as it must" : "CHECK (the full size without the check)");
+                                check(msOk && msCtl.focusW == 32,
+                                      "focus quality: with multisampled rooms a share below 1 draws the full size, "
+                                      "the reason said and the image coming; single-sampled again, below DLAA");
+                            }
+                        }
                         // ---- Focus quality (step 3, gating and hold): below DLAA only our deferred list publishes, with
                         // both eyes upscaled. One eye declined: the image's serial unchanged (held), then back. The
                         // trigger lost for over a second and 30 frames: DLAA (drawn at 64), and below it again a second

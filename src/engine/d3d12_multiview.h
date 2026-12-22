@@ -529,6 +529,8 @@ void focus_upscale_gate_open_for_tests(bool on);
 uint64_t focus_upscale_final_skipped();
 void focus_upscale_game_final_for_tests(bool on);
 void focus_upscale_capture_skip_for_tests(bool on);
+// (the tests) focus quality's MSAA control: multisampled rooms not looked for (focus textures, a share below 1).
+void focus_upscale_msaa_check_off_for_tests(bool on);
 // Focus quality now, as the core decided it this frame (the headset menu's Focus views line): the share the mod asked,
 // what is drawn and output a view, and what keeps a share below 1 from running (kNone: it runs).
 enum class UpscaleOff : uint8_t {
