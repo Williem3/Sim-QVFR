@@ -469,18 +469,36 @@ pass and switches them in. What each side does:
   made again from its next culling`); a third shed within a minute holds the next restore 30 s more (`FLAPPING`). A
   frame or two past it (the OS's budget dipping as other processes take video memory) changes nothing. The rooms
   stay (they can't be shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
-  **Focus textures** (`[experiment] ace_multiview_focus_textures`, 0 by default; appended 2026-12-21, nothing for a mod
-  to set): with 1, a focus size the eye can't hold (`focus_size`'s cap, "the asked density didn't fit the room") is
+  **Focus textures** (`[experiment] ace_multiview_focus_textures`, 0 by default; appended 2026-12-21, for a mod that
+  opts in with `SqvfrD3D12MultiViewStart.focusTextures` = 1, appended to ABI 1 2026-12-21). A mod that leaves it 0 (and
+  every mod built before it) is untouched: the key is ignored for it (`focus textures asked for by the key
+  (ace_multiview_focus_textures=1) but the mod hasn't opted in ...`) and the focus views stay in slice 1 at its capped
+  size, as before. Opting in, the mod takes on: `focus_source` may hand out a focus texture in place of a room texture
+  (below: `room` that texture, one slice, `subresource` 0, `rect` past the eye's size, `stateFrom` 1), so it sizes its
+  upscaler's buffers from `rect`, never from the eye or the room; it never barriers a focus texture (the core moves
+  them in each list and puts them back in COMMON at its close); it hands a source back to `focus_copy` /
+  `focus_hand_back` as it got it. With the key 1, a focus size the eye can't hold (`focus_size`'s cap, "the asked density didn't fit the room") is
   drawn at its size (8192 px a view at most) into one texture of the focus views' own size per room of the eye atlas
   (2 x focusW x focusH, one slice), and every stereo draw is split: the eyes into the room as bound, the focus views by
   the focus-flag twin into those textures (row 6.w of the twins' constants: the focus views' array slice, 1 in slice
   1, 0 in a texture of their own). A size that fits stays in slice 1 (nothing made). A new size is acted on once it
-  held 0.5 s; rooms made or released make the set again at once (every room has its texture, or none is used). They
+  held 0.5 s; rooms of the eye atlas made or released make the set again at once (every room has its texture, or none
+  is used; rooms of another size change nothing; a check that finds every texture reused and no room added or removed
+  keeps the set and its epoch: `focus textures: rooms checked again: every texture of set N reused, ...`). They
   are made past the memory guard, never smaller: `focus textures: on|off: <why> (asked WxH per view, eye WxH, N
-  rooms, M MB, past the guard yes|no)`, counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
+  rooms, M MB, past the guard yes|no)` (past the guard only when something new was made), counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
   the player the focus size needs more video memory than is free: the ACE mod's headset notice). A creation that
   fails lets the whole set go and draws slice 1 at its capped size (`focus textures: NOT made (<why>, hr 0x...) ...`,
-  `SQVFR_MV12_FOCUS_TEXTURES_FAILED`), asked again after 300 frames or at the next size change. While a set is in use:
+  `SQVFR_MV12_FOCUS_TEXTURES_FAILED`, once per failed size), asked again at a size change, when the eye atlas's rooms
+  change, when the process's usage dropped by what the set needs, else after 5 s, 15 s, then every 60 s; a larger set
+  that failed while a smaller one was in use is asked again once that one is freed (`focus textures: the set let go
+  for the failed WxH is held by nothing now ...`). Each of the game's lists holds the set in use at its reset only as
+  long as it may need it: to its close when it used none of it, else to its submission (the textures then kept
+  kGraveFrames, 16 frames, for the GPU); a list that used a set and is closed but never submitted keeps it, said 64
+  frames after the set was replaced (`focus textures: set N (WxH a view, M MB) replaced 64 frames ago is still held
+  by L list(s) closed and not submitted ...`); a list executed again without a reset after its set was let go can't
+  be made right (`focus textures: list <p> executed again without a reset after set N was let go ...`). While a set is
+  in use:
   `focus textures: last second: N focus draws into them, B target binds, S skipped (<reasons>), C copies, R barriers
   mirrored; ...`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
   that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
@@ -495,7 +513,9 @@ pass and switches them in. What each side does:
   replace is loaded at the pixel. Read once per pipeline (`focus textures: guard read pipeline <p> (vs <hash> ps
   <hash>): ...`, both forms counted; when drawn: `focus textures: the final pass's|the composite's pipeline <p> drawn
   WxH over its list's set N ...`). With the upscaler or focus AA in use, a set's image is held (the last good one
-  shown) until the first hand-back into that set: `focus textures: focus image held: no hand-back into set N yet ...`. A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
+  shown) until the first hand-back into that set (one into its textures under a set made earlier for a room change
+  counts): `focus textures: focus image held: no hand-back into set N yet ...`; after it, a frame without a hand-back
+  is drawn as slice 1 draws it. A set that gets none in 30 frames and 1 s (both) from its first use is refused. A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
   the chain on refuses the set (`focus textures: refused by pipeline <p> (vs <hash> ps <hash>), set N: <why>`, then the
   `off: a reader can't take them` line); that frame's focus image is held, never slice 1's stale views. A refusal
   counts only for the set the refusing list drew with (`a refusal by a list of set N ... ignored` otherwise). Readers
@@ -507,7 +527,7 @@ pass and switches them in. What each side does:
   refused). The core moves a focus texture itself and puts it back in COMMON when the list closes: a mod never
   barriers it. Focus AA's input copies and the chain-off scene copy are taken from the focus textures too. All or
   nothing: when the upscaler or focus AA can't take them (a format that doesn't copy, FSR or a texture of ours not
-  made at that size, or no hand-back for 30 frames while inputs were taken) every focus view goes back to slice 1 at
+  made at that size, or no hand-back into the set 30 frames and 1 s from its first use) every focus view goes back to slice 1 at
   its capped size until the asked size changes (`focus textures: off: a reader can't take them (<why>): ...`).
   Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
   before them answers 0 for the three counters.
