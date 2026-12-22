@@ -1459,6 +1459,31 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         SettingsMenu without;
         go(without, MenuPage::Game);
         check(!has(without, MenuItem::OwnFgAutomatic), "no section in a launch without it");
+        // Live Frame pacing (Lowest Latency <-> Picture Perfect): shown only when ownFgInterp is true and FG is on.
+        f.launch.ownFgInterp = false;
+        f.values.fgOn = true;
+        check(!has(f, MenuItem::OwnFgPacing), "Frame pacing hidden when backend does not support interpolation");
+        f.launch.ownFgInterp = true;
+        check(has(f, MenuItem::OwnFgPacing) && line_of(f, MenuItem::OwnFgPacing).value == L"Lowest Latency",
+              "Frame pacing defaults to Lowest Latency when supported");
+        pick(f, MenuItem::OwnFgPacing);
+        check(menu_key(f, MenuKey::Right) && f.values.fgInterpolate &&
+                  line_of(f, MenuItem::OwnFgPacing).value == L"Picture Perfect",
+              "Right toggles Frame pacing to Picture Perfect");
+        const std::wstring pacingIni = temp_path(L"simqvfr-menu-fg-pacing.ini");
+        DeleteFileW(pacingIni.c_str());
+        check(write_menu_values(pacingIni.c_str(), f.values) && read_menu_values(pacingIni.c_str()).fgInterpolate,
+              "Picture Perfect writes framegen_mode=interpolate");
+        check(menu_key(f, MenuKey::Left) && !f.values.fgInterpolate &&
+                  line_of(f, MenuItem::OwnFgPacing).value == L"Lowest Latency" &&
+                  write_menu_values(pacingIni.c_str(), f.values) && !read_menu_values(pacingIni.c_str()).fgInterpolate,
+              "Left toggles back to Lowest Latency and writes framegen_mode=extrapolate");
+        WritePrivateProfileStringW(L"experiment", L"framegen_mode", L"copy", pacingIni.c_str());
+        MenuValues copyVals = read_menu_values(pacingIni.c_str());
+        check(copyVals.fgCopy && !copyVals.fgInterpolate && write_menu_values(pacingIni.c_str(), copyVals) &&
+                  read_menu_values(pacingIni.c_str()).fgCopy,
+              "manual framegen_mode=copy preserved across menu writes");
+        DeleteFileW(pacingIni.c_str());
     }
 
     // Only what changed is written (ini_put.h): WritePrivateProfileString rewrites the whole ini for every key, even

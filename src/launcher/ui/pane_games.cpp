@@ -497,6 +497,16 @@ Card own_fg_card() {
                  false, Applies::NextLaunch);
         if (!app.s.ownFg)
             return;
+        if (games::wide_id(games::launcher_game()) == L"ace") {  // native D3D12 interpolation (ACE)
+            std::vector<std::wstring> fgModes;
+            const int fgModeSel = choice_items(kOwnFgMode, fgModes);
+            b.segments(kOwnFgMode, tr(L"Frame pacing"), fgModes, fgModeSel);
+            b.note(app.s.ownFgInterpolate
+                       ? tr(L"Picture Perfect (next game start): interpolates between two real frames for the cleanest "
+                            L"image on fast cars, at the cost of one extra frame of latency.")
+                       : tr(L"Lowest Latency (the default, next game start): extrapolates ahead from the latest frame for "
+                            L"the fastest response, with occasional shimmer on fast sideways motion."));
+        }
         b.toggle(kOwnFgAuto, tr(L"Automatic"), app.s.ownFgAuto,
                  app.s.ownFgAuto ? tr(L"On: frames are made only while the game can’t hold the headset’s refresh; while it "
                                       L"can, every frame is the game’s.")
@@ -537,6 +547,7 @@ Card own_fg_card() {
     };
     c.reset = [](Settings& s) {
         s.ownFg = Settings{}.ownFg;
+        s.ownFgInterpolate = Settings{}.ownFgInterpolate;
         s.ownFgAuto = Settings{}.ownFgAuto;
         s.ownFgBelow = Settings{}.ownFgBelow;
         s.ownFgHeadroom = Settings{}.ownFgHeadroom;

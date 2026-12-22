@@ -231,6 +231,9 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
     } else if (owner == kNrOrder) {
         items = {tr(L"After DLSS"), tr(L"Before DLSS")};
         selected = app.s.nr.beforeDlss ? 1 : 0;
+    } else if (owner == kOwnFgMode) {
+        items = {tr(L"Lowest Latency"), tr(L"Picture Perfect")};
+        selected = app.s.ownFgInterpolate ? 1 : 0;
     } else if (owner == kVisor) {
         add_all(kVisorPositionNames);
         selected = static_cast<int>(app.s.helmet.visor);
@@ -508,6 +511,8 @@ void choose(Ctl owner, int option) {
         app.s.nr.preset = kNrPresets[std::clamp(option, 0, static_cast<int>(std::size(kNrPresets)) - 1)].value;
     else if (owner == kNrOrder)
         app.s.nr.beforeDlss = option == 1;
+    else if (owner == kOwnFgMode)
+        app.s.ownFgInterpolate = option == 1;
     else if (owner == kVisor)
         app.s.helmet.visor = static_cast<VisorPosition>(std::clamp(option, 0, 2));
     else if (owner == kHelmetDetail)

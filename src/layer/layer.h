@@ -333,6 +333,12 @@ void framegen_live_soft_blend(bool on);
 // has it; applied live.
 bool framegen_disocclusion_bg_ini(const wchar_t* ini);
 void framegen_live_disocclusion_bg(bool on);
+// [experiment] framegen_mode (extrapolate | interpolate | copy; framegen_warp.h FramegenMode) as the ini has it;
+// applied live, resetting interpolation history on mode switch.
+int framegen_mode_ini(const wchar_t* ini);
+void framegen_live_mode(int mode);
+// Whether the active frame generation backend supports Picture Perfect (bidirectional interpolation).
+bool framegen_supports_interpolate();
 // The ini worker applied a re-read now (the framegen stall lines name it).
 void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).

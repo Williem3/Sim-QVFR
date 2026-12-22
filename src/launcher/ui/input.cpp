@@ -245,6 +245,7 @@ void activate(Ctl id, int option) {
     case kNrOrder:
     case kLayerProfile:
     case kOverviewProfile:
+    case kOwnFgMode:
     case kPreviewEye: {  // segmented: the segment clicked, or (the keyboard's Space) the next one
         std::vector<std::wstring> items;
         const int selected = choice_items(id, items);
@@ -602,6 +603,7 @@ bool space_control(Ctl id) {
     case kCpuIsolateMain:
     case kTurbo:
     case kOwnFg:
+    case kOwnFgMode:
     case kOwnFgAuto:
     case kUpdateCheck:
     case kCloseToTray:
