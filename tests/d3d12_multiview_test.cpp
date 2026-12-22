@@ -6658,6 +6658,197 @@ void live_divisor_gate(Run& r, const mv::Geometry& g, const std::function<int(co
     mv::live_eyes_for_tests(false);
 }
 
+// Live eyes on a compute queue, with root constants, and an indirect dispatch: the by-pixel pass of live_dispatch_gate
+// with its 1 / size in root constants (b0, 4 values), recorded on a compute list and executed on a compute queue. At
+// 75% and 50% the region what a game of that size writes, outside untouched. Then the same pass dispatched by
+// ExecuteIndirect: its group count is the GPU's, so the launch size holds from the next frame on (named). Control:
+// the rules cleared on the compute queue: the region wrong.
+constexpr char kLiveComputeRc[] = R"(
+cbuffer Pass : register(b0) { float4 rcpSize; };
+RWTexture2D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) {
+    dst[id] = float4((id.x + 0.5) * rcpSize.x, (id.y + 0.5) * rcpSize.y, 0.0, 1.0);
+})";
+void live_queue_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[0].Constants = {0, 0, 4};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = {1, &range};
+    const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    mv::live_eyes_for_tests(true);
+    std::string err;
+    const auto cs = dxil::compile_hlsl(kLiveComputeRc, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = root.Get();
+    cd.CS = {cs.data(), cs.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 kAtlasW,
+                                 kEye,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> tex, args;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      IID_PPV_ARGS(&tex));
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&args));
+    {
+        uint32_t* m = nullptr;
+        args->Map(0, nullptr, reinterpret_cast<void**>(&m));
+        m[0] = kAtlasW / 8, m[1] = kEye / 8, m[2] = 1;
+        args->Unmap(0, nullptr);
+    }
+    D3D12_INDIRECT_ARGUMENT_DESC ia{};
+    ia.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    const D3D12_COMMAND_SIGNATURE_DESC sd{12, 1, &ia, 0};
+    ComPtr<ID3D12CommandSignature> sig;
+    r.device->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&sig));
+    ComPtr<ID3D12DescriptorHeap> heap, cpuHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    r.device->CreateUnorderedAccessView(tex.Get(), nullptr, &uv, heap->GetCPUDescriptorHandleForHeapStart());
+    r.device->CreateUnorderedAccessView(tex.Get(), nullptr, &uv, cpuHeap->GetCPUDescriptorHandleForHeapStart());
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    r.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc));
+    r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+    list->Close();
+    r.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    uint64_t fenceValue = 0;
+    auto pass = [&](bool indirect) {
+        alloc->Reset();
+        list->Reset(alloc.Get(), pso.Get());
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        const float sentinel[4] = {-2, -2, -2, -2};
+        list->ClearUnorderedAccessViewFloat(heap->GetGPUDescriptorHandleForHeapStart(),
+                                            cpuHeap->GetCPUDescriptorHandleForHeapStart(), tex.Get(), sentinel, 0,
+                                            nullptr);
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = tex.Get();
+        list->ResourceBarrier(1, &ub);
+        list->SetComputeRootSignature(root.Get());
+        const float rcp[4] = {1.0f / kAtlasW, 1.0f / kEye, 0, 0};
+        list->SetComputeRoot32BitConstants(0, 4, rcp, 0);
+        list->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+        if (indirect)
+            list->ExecuteIndirect(sig.Get(), 1, args.Get(), 0, nullptr, 0);
+        else
+            list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+        list->ResourceBarrier(1, &ub);
+        list->Close();
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        queue->Signal(fence.Get(), ++fenceValue);
+        while (fence->GetCompletedValue() < fenceValue) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    auto wrong_at = [&](UINT w, UINT h) {
+        const std::vector<float> px = read_slice(r, tex.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &px[(y * kAtlasW + x) * 4];
+                if (x >= 2 * w || y >= h) {
+                    wrong += c[0] == -2.0f ? 0 : 1;
+                    continue;
+                }
+                wrong += close_to(c[0], (x + 0.5) / (2.0 * w), 1e-5) && close_to(c[1], (y + 0.5) / h, 1e-5) ? 0 : 1;
+            }
+        return wrong;
+    };
+    mv::LiveRule rule;
+    rule.stage = mv::kLiveStageCs, rule.shader = mv::live_hash(cs.data(), cs.size()), rule.rows = 1;
+    std::vector<mv::LiveRule> rules;
+    rule.components = 1, rule.op = mv::kLiveInvX;
+    rules.push_back(rule);
+    rule.components = 2, rule.op = mv::kLiveInvY;
+    rules.push_back(rule);
+    mv::set_live_constants(rules);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::live_eyes_settle(1);
+    for (const double share : {0.75, 0.5}) {
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
+        mv::set_eye_region(share, share);
+        mv::frame_from(g, 3.0, 0);
+        pass(false);
+        mv::frame_from(g, 3.0, 0);
+        pass(false);
+        const int wrong = wrong_at(le.w, le.h);
+        const int errs = errors("live compute queue");
+        const bool ok = wrong == 0 && errs == 0;
+        std::printf(
+            "d3d12 multiview gate live-queue %.0f%%: a compute queue, 1 / size in root constants, region %ux%u "
+            "wrong=%d, "
+            "debug errors=%d -> %s\n",
+            share * 100, le.w, le.h, wrong, errs, ok ? "PASS" : "CHECK");
+        check(ok, "live eyes: a compute queue's dispatch with root constants patched and cut to the region");
+    }
+    mv::set_live_constants({});
+    mv::frame_from(g, 3.0, 0);
+    pass(false);
+    const int noRules = wrong_at(kEye / 2, kEye / 2);
+    std::printf("d3d12 multiview gate live-queue control: no rules on the compute queue at 50%%, wrong=%d -> %s\n",
+                noRules, noRules > 0 ? "FAIL as it must" : "CHECK");
+    check(noRules > 0, "live eyes: the control: without rules the compute queue's pass is the launch size's");
+    // ExecuteIndirect of the same pass: held from the next frame on, named.
+    mv::set_live_constants(rules);
+    mv::set_eye_region(0.75, 0.75);
+    mv::frame_from(g, 3.0, 0);
+    pass(false);
+    mv::frame_from(g, 3.0, 0);
+    pass(true);
+    mv::frame_from(g, 3.0, 0);
+    pass(true);
+    ID3D12Resource* img = nullptr;
+    D3D12_RESOURCE_STATES ist{};
+    mv::frame_from(g, 3.0, 0);
+    mv::debug_image(img, ist);
+    float fx = 0, fy = 0;
+    const bool live = mv::drawn_eye_region(fx, fy);
+    const bool named = !log_last_here("an indirect dispatch's group count is the GPU's").empty();
+    const int heldWrong = wrong_at(kEye, kEye);
+    std::printf(
+        "d3d12 multiview gate live-queue indirect: named=%d, the composed region live=%d, the launch size's pass "
+        "wrong=%d -> %s\n",
+        named ? 1 : 0, live ? 1 : 0, heldWrong, named && !live && heldWrong == 0 ? "PASS" : "CHECK");
+    check(named && !live && heldWrong == 0,
+          "live eyes: an indirect dispatch of a pass with rules holds the launch size");
+    errors("live compute queue indirect");
+    mv::set_live_constants({});
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 3.0, 0);
+    pass(false);
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -9224,6 +9415,7 @@ RWTexture2D<float4> dst : register(u0);
             live_dispatch_gate(r, g, errors);
             live_rowadd_gate(r, g, errors);
             live_divisor_gate(r, g, errors);
+            live_queue_gate(r, g, errors);
             mv::twin_queue(h1, m1);
             grpTwins += mv::count(mv::kTwinsMade) - made0;
             grpHits += h1 - h0;
