@@ -23053,6 +23053,12 @@ CompWait compWait;
 // the mod's render scale; 1 (DLAA) with the key off.
 std::atomic<bool> focusUpscaleKey{true}, focusJitterKey{true}, focusMipKey{true};
 std::atomic<const char*> upGateWhy{nullptr};  // what keeps the share at 1 (upscale_gate), null when it doesn't
+std::atomic<bool> upGateFresh{false};         // (the menu's why: both eyes' focus AA runs, the gate still settling)
+// Focus quality as this frame decided it (focus_upscale_state: the headset menu reads it from another thread).
+std::atomic<bool> upStateSeen{false};
+std::atomic<float> upStateAsked{1.0f};
+std::atomic<uint8_t> upStateOff{static_cast<uint8_t>(UpscaleOff::kDlaaAsked)};
+std::atomic<uint32_t> upStateDrawn{0}, upStateOut{0};  // (width << 16 | height)
 // Focus quality's gate now (the frame thread): below DLAA only while both eyes' focus AA runs; one line when it changes.
 UpscaleGate upGate;
 std::atomic<bool> upGateOpenForTests{false};  // (the tests: sizes checked without focus AA)
@@ -23081,6 +23087,7 @@ bool up_gate_now() {
     const bool on =
         upscale_gate(upGate, GetTickCount64(), frames.load(std::memory_order_relaxed) + 1, ranMs, ranFrame, why);
     const char* before = upGateWhy.exchange(why, std::memory_order_relaxed);
+    upGateFresh.store(upGate.freshSinceMs != 0, std::memory_order_relaxed);
     if (on != was || (!on && before != why))
         logf("d3d12 multiview: focus upscale: gate: %s%s",
              on ? "below DLAA: both eyes' focus AA runs" : "DLAA: ", on ? "" : why);
@@ -23104,12 +23111,32 @@ void up_release() {
     logf("d3d12 multiview: focus upscale: our output texture let go (%.1f MB): the focus views drawn at the full size",
          was / (1024.0 * 1024.0));
 }
-void comp_out_size(Geometry& g, const CompSet* set, const char* why) {
+void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff off) {
     const bool below = set && (set->outW != set->focusW || set->outH != set->focusH);
     const float asked = render_scale(g.renderScale);
     g.outW = below ? set->outW : g.focusW;
     g.outH = below ? set->outH : g.focusH;
     if (!below) g.renderScale = 1.0f;
+    {  // (the menu's state: the first reason that holds, the way a player would fix it)
+        const bool gateShut = upGateWhy.load(std::memory_order_relaxed) != nullptr;
+        const bool ownWhy = off == UpscaleOff::kTexturesOff || off == UpscaleOff::kNoDevice ||
+                            off == UpscaleOff::kMsaa || off == UpscaleOff::kTexturesRefused ||
+                            off == UpscaleOff::kTexturesFailed;
+        UpscaleOff now = below ? UpscaleOff::kNone : off;
+        if (!below && !ownWhy && gateShut)
+            now = upGateFresh.load(std::memory_order_relaxed) ? UpscaleOff::kSettling : UpscaleOff::kNoFocusAa;
+        else if (!below && now == UpscaleOff::kNone)
+            now = UpscaleOff::kTexturesNotMade;
+        if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) now = UpscaleOff::kKeyOff;
+        if (!(asked < 1.0f)) now = UpscaleOff::kDlaaAsked;
+        upStateAsked.store(asked, std::memory_order_relaxed);
+        upStateOff.store(static_cast<uint8_t>(now), std::memory_order_relaxed);
+        upStateDrawn.store(std::min<uint32_t>(g.focusW, 0xFFFF) << 16 | std::min<uint32_t>(g.focusH, 0xFFFF),
+                           std::memory_order_relaxed);
+        upStateOut.store(std::min<uint32_t>(g.outW, 0xFFFF) << 16 | std::min<uint32_t>(g.outH, 0xFFFF),
+                         std::memory_order_relaxed);
+        upStateSeen.store(true, std::memory_order_relaxed);
+    }
     if (!why && !below) why = upGateWhy.load(std::memory_order_relaxed);  // (the gate's, when it holds DLAA)
     if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) why = "ace_multiview_focus_upscale=0";
     if (!(asked < 1.0f)) why = "DLAA asked (a render scale of 1)";
@@ -23187,9 +23214,10 @@ void comp_frame(Geometry& g) {
             comp_say(false, "ace_multiview_focus_textures off", g, g.askedW, g.askedH, compNow.get(), false, 0);
             comp_drop();
         }
-        return comp_out_size(g, nullptr, "focus textures off (ace_multiview_focus_textures=0)");
+        return comp_out_size(g, nullptr, "focus textures off (ace_multiview_focus_textures=0)",
+                             UpscaleOff::kTexturesOff);
     }
-    if (!device) return comp_out_size(g, nullptr, "no device yet");
+    if (!device) return comp_out_size(g, nullptr, "no device yet", UpscaleOff::kNoDevice);
     const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;
     // (below DLAA: always focus textures, drawn at the share of the output's size; their UV is 0..1, slice 1's not)
     const float share = comp_share(g);
@@ -23343,7 +23371,11 @@ void comp_frame(Geometry& g) {
                   msaa          ? "multisampled rooms (the game's MSAA): focus textures can't take them"
                   : compRefused ? "the focus textures refused (a reader can't take them)"
                   : !compNow    ? "the focus textures not made (yet)"
-                                : nullptr);
+                                : nullptr,
+                  msaa          ? UpscaleOff::kMsaa
+                  : compRefused ? UpscaleOff::kTexturesRefused
+                  : !compNow    ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
+                                : UpscaleOff::kNone);
 }
 namespace {
 // Focus groups: the one line saying whether they are on and why (at instance creation and when the key changes).
@@ -24860,6 +24892,15 @@ void focus_upscale_game_publish_for_tests(bool on) {
 }
 void focus_upscale_gate_open_for_tests(bool on) {
     upGateOpenForTests.store(on);
+}
+UpscaleState focus_upscale_state() {
+    UpscaleState u;
+    u.seen = upStateSeen.load(std::memory_order_relaxed);
+    u.asked = upStateAsked.load(std::memory_order_relaxed);
+    u.off = static_cast<UpscaleOff>(upStateOff.load(std::memory_order_relaxed));
+    const uint32_t d = upStateDrawn.load(std::memory_order_relaxed), o = upStateOut.load(std::memory_order_relaxed);
+    u.drawnW = d >> 16, u.drawnH = d & 0xFFFF, u.outW = o >> 16, u.outH = o & 0xFFFF;
+    return u;
 }
 void focus_upscale_said_reset_for_tests() {
     said[kSayCompFinal].store(0);

@@ -524,6 +524,28 @@ void focus_upscale_game_publish_for_tests(bool on);
 void focus_upscale_said_reset_for_tests();
 // (the tests) focus quality's gate open (below DLAA without focus AA running: sizes alone).
 void focus_upscale_gate_open_for_tests(bool on);
+// Focus quality now, as the core decided it this frame (the headset menu's Focus views line): the share the mod asked,
+// what is drawn and output a view, and what keeps a share below 1 from running (kNone: it runs).
+enum class UpscaleOff : uint8_t {
+    kNone,
+    kDlaaAsked,        // the mod asked 1 (or sends no render scale)
+    kKeyOff,           // [experiment] ace_multiview_focus_upscale=0
+    kTexturesOff,      // ace_multiview_focus_textures=0
+    kNoDevice,         // no session yet
+    kMsaa,             // the game's MSAA rooms
+    kTexturesRefused,  // a reader can't take focus textures
+    kTexturesFailed,   // focus textures not made at that size (memory)
+    kTexturesNotMade,  // focus textures for the size not made yet (their settle time)
+    kNoFocusAa,        // focus AA hasn't run on both eyes for over a second
+    kSettling,         // both eyes' focus AA runs, for less than a second
+};
+struct UpscaleState {
+    bool seen = false;  // a frame decided it
+    float asked = 1.0f;
+    UpscaleOff off = UpscaleOff::kDlaaAsked;
+    uint32_t drawnW = 0, drawnH = 0, outW = 0, outH = 0;
+};
+UpscaleState focus_upscale_state();
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,

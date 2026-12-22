@@ -295,8 +295,8 @@ struct MenuLaunch {
     // size, quad/output_density.h); above it the density only antialiases. 0: no such cap (the runtime composes).
     double outputCap = 0;
     bool apiDlss = false;  // the API path with DLSS: the two presets on the settings page ([dlss] eye_preset, focus_preset)
-    // The API path on the core's multi-view service (ACE's Four views): its focus views at DLAA (no Focus views mode,
-    // a preset applies when their DLSS is next made) and its periphery at the launch size until the next launch.
+    // The API path on the core's multi-view service (ACE's Four views): its Focus views mode live (MenuFocusMode says
+    // what runs), a preset applies when their DLSS is next made, its periphery at the launch size until the next launch.
     bool apiMultiView = false;
     // The game's adapter makes QVFR at the D3D11 level (GameAdapter::adapter_qvfr: RF2) and the menu steers it: periphery,
     // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
@@ -313,6 +313,25 @@ struct MenuMod {
     std::vector<mod_api::ModSetting> settings;
     mod_api::ModValues values;  // by key (mod_api::mod_values)
 };
+// ACE's Four views: what the Focus views mode does now (layer/menu.cpp, from the core's state each draw). A mode below
+// DLAA runs only when `off` is None; else the focus views are drawn at DLAA for the reason named.
+enum class FocusModeOff : uint8_t {
+    None,             // drawn at the mode's share, upscaled to the size asked
+    Unknown,          // nothing decided yet (no frame)
+    ModNotAsked,      // the game's mod hasn't sent this mode (still settling, or a mod without it)
+    Refused,          // NVIDIA DLSS refused this mode's feature: DLAA until another mode is picked
+    KeyOff,           // [experiment] ace_multiview_focus_upscale=0
+    TexturesOff,      // [experiment] ace_multiview_focus_textures=0
+    TexturesRefused,  // focus textures refused or not made (memory)
+    Msaa,             // the game's anti-aliasing is MSAA
+    NoFocusAa,        // no DLSS on the focus views (the game's FSR, or its DLSS off)
+    Settling,         // starting: the focus views' DLSS runs a second first, or their textures are being made
+};
+struct MenuFocusMode {
+    FocusModeOff off = FocusModeOff::Unknown;
+    int drawnW = 0, drawnH = 0, outW = 0, outH = 0;  // a focus view as drawn and as output (0: not known)
+};
+
 // Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
 bool menu_mod_has_page(const MenuMod& mod);
 
@@ -334,6 +353,7 @@ struct SettingsMenu {
     // (the periphery under native quad views couldn't be graded), 2 not applied in this mode (focus_layer).
     int colorState = 0;
     std::wstring dlssState;  // the API path: what DLSS runs on the periphery and the focus views (empty: nothing to say)
+    MenuFocusMode focusMode;   // ACE's Four views: what the Focus views mode does now
     std::wstring dlssWaiting;  // why the own DLSS isn't running though on (GameAdapter::qvfr_dlss_waiting; translated)
     std::wstring notice;  // a passing message under the title of any page (a CPU capture running or done; empty: none)
     // The frame times beside the title (osd_menu_line; with the overlay off, how to see them), and whether they're over

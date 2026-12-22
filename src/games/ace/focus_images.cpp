@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../engine/d3d12_multiview_logic.h"
@@ -1149,6 +1150,14 @@ public:
             }
             const bool on = reaches(mv.table, &SqvfrD3D12MultiView::session) && mv.table->session(s.device, s.queue);
             simqvfr::logf("ace multiview: session %s", on ? "started" : "refused (the service's line above says why)");
+            // The player's saved Focus views mode from the start (the menu's live changes come through set_size).
+            static bool savedSaid = false;
+            if (on && s.dlssScale > 0 && s.dlssScale < 1 && !std::exchange(savedSaid, true))
+                simqvfr::logf(
+                    "ace multiview: focus quality: the saved Focus views mode %.0f%% ([dlss] focus_scale) asked from "
+                    "the start: below DLAA once the core's focus AA runs on both eyes (its focus upscale lines say)",
+                    s.dlssScale * 100.0);
+            if (on) focus_mode_ask(s.dlssScale);
             return on;
         }
         return simqvfr::replay_probe_start(s.device, s.mode, s.queue, read_switches(s));
