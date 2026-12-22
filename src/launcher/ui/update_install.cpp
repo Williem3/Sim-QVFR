@@ -136,6 +136,7 @@ void startup_updates_poll() {
             update_core();
             return;
         }
+        app.settingsTab = 0;              // Mods tab shows each mod's update progress
         open_panel(PanelKind::Settings);  // each mod's progress shows there
         start_mods_update_all(core ? std::function<void()>(update_core) : std::function<void()>());
     };

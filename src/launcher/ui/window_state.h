@@ -192,9 +192,9 @@ enum Ctl {
     // setting's; option: a choice's item), then the list read again.
     kModApprove0, kModApproveLast = kModApprove0 + 7, kModOnline0, kModOnlineLast = kModOnline0 + 7,
     kModSetting0, kModSettingLast = kModSetting0 + kModsMax * kModSettingsMax - 1, kModsReload,
-    // The Settings panel (the rail's Settings button, kSettings): the mods folder opened, a mod's Remove
-    // (kModRemove0 + its index).
-    kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
+    // The Settings panel (the rail's Settings button, kSettings): its segmented tabs, the mods folder opened, a mod's
+    // Remove (kModRemove0 + its index).
+    kSettings, kSettingsTab, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
     kCloseToTray, kTrayOnGameStart, kFocusLayerToggle, kAceFourViews,
     // Settings > Streaming (pane_streaming.cpp): its Open… in the Settings panel, then the panel's controls ([mirror]:
@@ -367,6 +367,7 @@ struct SearchEntry {
     Pane pane;
     std::wstring hiddenBy, more;
     PanelKind panel = PanelKind::None;
+    int settingsTab = -1;  // Settings' segmented tab (0..3), when panel == PanelKind::Settings
 };
 
 // app.tip for a hit's own tip text (Hit::tip) rather than an entry of kHelp.
@@ -628,8 +629,14 @@ struct App {
     // Disclosures: when each parent (by Ctl) turned on, while its rows slide open, and its state as last drawn.
     std::map<int, unsigned long long> revealStart;
     std::map<int, bool> revealLast;
-    // The open panel (panels.cpp), its content's scroll and the content's rect as last drawn.
+    // The open panel (panels.cpp), its parent when opened from Settings (Streaming, Custom colour), its content's
+    // scroll and the content's rect as last drawn.
     PanelKind panel = PanelKind::None;
+    PanelKind panelParent = PanelKind::None;
+    float panelParentScroll = 0;
+    Ctl panelParentFocus = kNone;
+    int settingsTab = 0;  // 0 Mods, 1 Games in the rail, 2 General & tray, 3 Backup & release
+    bool searchIndexing = false;  // true during offscreen Ctrl+K indexing (no disk scans or HTTP fetches)
     float panelScroll = 0, panelScrollMax = 0;
     Rect panelBody;
     // The Overview's summary cards as last drawn: the card each one opens (kOverviewCard's options).
@@ -975,7 +982,12 @@ Range mod_slider_range(Ctl id);
 int mod_choice_items(Ctl id, std::vector<std::wstring>& items);
 // The mod sliders moved since they were last written, into [mod_<id>] (changed() calls it).
 void mods_sliders_flush();
-float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section
+float settings_pane(float x, float y, float w, bool draw);  // the Settings panel (pane_settings.cpp)
+int settings_tab_items(std::vector<std::wstring>& items);
+void settings_tab_bar(const Rect& r);
+bool mod_update_available(size_t i);
+void draw_mod_tile(const ModEntry& m, const Rect& r);
+float settings_mods_tab(float x, float y, float w, bool draw);
 
 // pane_streaming.cpp: Settings > Streaming (a panel): the clean mirror for OBS ([mirror], quad/mirror_settings.h).
 float streaming_pane(float x, float y, float w, bool draw);

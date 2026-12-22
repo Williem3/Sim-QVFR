@@ -383,27 +383,39 @@ Card online_card() {
     return c;
 }
 
-// The colour panel (Custom…): the wheel and its brightness, how the game looks with it on the rail, its own colour back.
+// The colour panel (Custom…): the wheel and its preview in an inset card, brightness below, balanced action footer.
 float color_panel(float x, float y, float w, bool draw) {
     Body b(x, y, w, draw);
-    b.custom(184, [](const Rect& r) {
+    b.custom(208, [](const Rect& card) {
+        app.canvas.fill(card, col(app.dark ? app.c->bg : app.c->surface_2), 6.0f);
+        app.canvas.stroke(card, col(app.c->line), 1, 6.0f);
+        const Rect r = card.inset(14, 14);
         color_wheel({r.x, r.y, r.h, r.h});
         const games::GameInfo& game = color_game();
         const t::Accent a = game_accent(game);
-        const float px = r.x + r.h + t::kSpace6, pw = std::min(200.0f, r.right() - px);
+        const float px = r.x + r.h + t::kSpace5, pw = std::min(190.0f, r.right() - px);
         if (pw < 100)
             return;
-        app.canvas.text(tr(L"On the rail"), t::kSubheadline, {px, r.y + 20, pw, 18}, col(app.c->label_secondary));
-        const Rect block{px, r.y + 44, pw, 64};
-        app.canvas.fill(block, col(app.c->rail));
+        app.canvas.text(tr(L"On the rail"), t::kFootnote, {px, r.y + 44, pw, 16}, col(app.c->label_muted));
+        const Rect block{px, r.y + 66, pw, 64};
+        app.canvas.fill(block, col(app.c->rail), 4.0f);
         app.canvas.fill({block.x, block.y, 4, block.h}, col(a.accent_fill));
-        app.canvas.text(rail_abbreviation(game), t::kRailAbbrev, {block.x + 16, block.y + 10, pw - 20, 24}, col(app.c->rail_text));
+        app.canvas.text(rail_abbreviation(game), t::kRailAbbrev, {block.x + 16, block.y + 10, pw - 20, 24},
+                        col(app.c->rail_text));
         app.canvas.text(fit(game.name, t::kRailName, pw - 20), t::kRailName, {block.x + 16, block.y + 36, pw - 20, 16},
                         col(app.c->rail_text_muted));
     });
     b.slider({kColorValue, tr(L"Accent brightness"), app.colorValue});
+    b.divider();
     // Done: the panel's close (kPanelClose) as a stop of its own (option 1), after the ✕'s (option -1).
-    b.actions({{kColorReset, tr(L"Use its own colour")}, {kPanelClose, tr(L"Done"), Btn::Primary, nullptr, 1}});
+    b.custom(t::kControlHeight, [](const Rect& r) {
+        const std::wstring resetLabel = tr(L"Use its own colour");
+        const std::wstring doneLabel = tr(L"Done");
+        const float rw = button_width(resetLabel);
+        const float dw = std::max(88.0f, button_width(doneLabel));
+        button(kColorReset, {r.x, r.y, rw, r.h}, resetLabel, Btn::Secondary);
+        button(kPanelClose, {r.right() - dw, r.y, dw, r.h}, doneLabel, Btn::Primary, nullptr, 1);
+    });
     return b.height();
 }
 

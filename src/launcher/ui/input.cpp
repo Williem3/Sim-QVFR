@@ -197,11 +197,13 @@ void activate(Ctl id, int option) {
     case kReportOpen: open_panel(PanelKind::Report); return;
     case kOverviewCard:
         if (option >= 0 && option < static_cast<int>(app.overviewTargets.size())) {
-            // Games in the rail: in Settings (the rail's Settings button), not on the Game tab.
-            if (app.overviewTargets[static_cast<size_t>(option)].label == tr(L"Games in the rail"))
+            // Games in the rail: in Settings (the rail's Settings button), on its Games in the rail tab.
+            if (app.overviewTargets[static_cast<size_t>(option)].label == tr(L"Games in the rail")) {
+                app.settingsTab = 1;
                 open_panel(PanelKind::Settings);
-            else
+            } else {
                 jump_to(app.overviewTargets[static_cast<size_t>(option)]);
+            }
         }
         return;
     case kKofiTile: ShellExecuteW(app.hwnd, L"open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
@@ -236,6 +238,7 @@ void activate(Ctl id, int option) {
     case kHelmetDetail:
     case kEyeOff:
     case kStreamEye:
+    case kSettingsTab:
     case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
@@ -615,6 +618,7 @@ bool space_control(Ctl id) {
     case kStreamSpout:
     case kStreamColor:
     case kStreamEye:
+    case kSettingsTab:
     case kStreamFeed:
     case kCropOn:
     case kHelmetOn:
