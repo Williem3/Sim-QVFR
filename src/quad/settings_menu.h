@@ -326,6 +326,9 @@ enum class FocusModeOff : uint8_t {
     Msaa,             // the game's anti-aliasing is MSAA
     NoFocusAa,        // no DLSS on the focus views (the game's FSR, or its DLSS off)
     Settling,         // starting: the focus views' DLSS runs a second first, or their textures are being made
+    Backoff,          // the focus views' DLSS stopped and came back: a wait before the lower mode again
+    Capped,           // the lower mode left too often this minute or session: DLAA (protects NVIDIA's driver)
+    TooSmall,         // the focus views too small to draw smaller
 };
 struct MenuFocusMode {
     FocusModeOff off = FocusModeOff::Unknown;

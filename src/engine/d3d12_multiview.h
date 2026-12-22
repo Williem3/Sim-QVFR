@@ -527,6 +527,8 @@ void focus_upscale_gate_open_for_tests(bool on);
 // (the tests) below DLAA the game list's final pass isn't drawn again (only the deferred redraw publishes): the times
 // skipped; the comparison: drawn again as before; the control: the deferred redraw's capture skipped too.
 uint64_t focus_upscale_final_skipped();
+// (the tests) focus quality: images held below DLAA so far by why (UpHold, d3d12_multiview_logic.h).
+uint64_t focus_upscale_held(int why);
 void focus_upscale_game_final_for_tests(bool on);
 void focus_upscale_capture_skip_for_tests(bool on);
 // (the tests) focus quality's MSAA control: multisampled rooms not looked for (focus textures, a share below 1).
@@ -545,6 +547,9 @@ enum class UpscaleOff : uint8_t {
     kTexturesNotMade,  // focus textures for the size not made yet (their settle time)
     kNoFocusAa,        // focus AA hasn't run on both eyes for over a second
     kSettling,         // both eyes' focus AA runs, for less than a second
+    kBackoff,          // focus AA stopped and came back: a wait before below DLAA again (UpscaleGateRules)
+    kCapped,           // below DLAA too often this minute or session: DLAA (protects NVIDIA's driver)
+    kTooSmall,         // the focus views too small to draw smaller (upscale_pair)
 };
 struct UpscaleState {
     bool seen = false;  // a frame decided it
