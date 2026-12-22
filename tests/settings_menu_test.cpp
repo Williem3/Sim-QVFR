@@ -910,6 +910,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     {PeripheryHold::Pass, 30, L"30%  (launch size now)", true, L"change it again to retry"},
                     {PeripheryHold::ConstRoom, 30, L"30%  (launch size now)", true, L"constants ran out of room"},
                     {PeripheryHold::NoSet, 30, L"30%  (launch size now)", true, L"couldn't be made"},
+                    {PeripheryHold::ModDlssMode, 30, L"30%  (launch size now)", true, L"DLSS isn't at DLAA"},
+                    {PeripheryHold::ModNoDlss, 30, L"30%  (launch size now)", true, L"DLSS hasn't run yet"},
                 };
                 int wrong = 0;
                 for (const Hold& h : holds) {

@@ -1163,6 +1163,10 @@ const wchar_t* periphery_hold_reason(PeripheryHold h) {
             return I18N(L"the game's constants ran out of room (the log says when); change it again to retry");
         case PeripheryHold::NoSet:
             return I18N(L"the focus textures it needs couldn't be made");
+        case PeripheryHold::ModDlssMode:
+            return I18N(L"the game's DLSS isn't at DLAA (set DLAA in the game)");
+        case PeripheryHold::ModNoDlss:
+            return I18N(L"the game's DLSS hasn't run yet");
     }
     return nullptr;
 }

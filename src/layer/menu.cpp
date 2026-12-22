@@ -70,6 +70,8 @@ PeripheryHold menu_periphery_hold(const FocusDlssState& d) {
                    : d.liveHold == 2 ? PeripheryHold::ModMsaa
                    : d.liveHold == 3 ? PeripheryHold::ModFsr
                    : d.liveHold == 4 ? PeripheryHold::Framegen
+                   : d.liveHold == 5 ? PeripheryHold::ModDlssMode
+                   : d.liveHold == 6 ? PeripheryHold::ModNoDlss
                                      : PeripheryHold::Mod;
         case H::kPass:
             return PeripheryHold::Pass;

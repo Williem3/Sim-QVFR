@@ -351,6 +351,8 @@ enum class PeripheryHold : uint8_t {
     Pass,              // a pass that can't draw smaller ran (the log names it): until the periphery is asked again
     ConstRoom,         // the game's patched constants ran out of room: until asked again
     NoSet,             // the focus textures the region needs couldn't be made
+    ModDlssMode,       // the mod: the game's DLSS in a mode below DLAA
+    ModNoDlss,         // the mod: no DLSS evaluation of the game's seen yet
 };
 
 // Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
