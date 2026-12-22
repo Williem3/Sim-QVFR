@@ -101,6 +101,7 @@ void hold_checks() {
                       mv::live_hold(true, false, 2076, 1667, false) == H::kNotOpted &&
                       mv::live_hold(true, true, 0, 0, false) == H::kNoEyeSize &&
                       mv::live_hold(true, true, 2076, 1667, true) == H::kFramegen &&
+                      mv::live_hold(true, true, 2076, 1667, false, false) == H::kNoSlots &&
                       mv::live_hold(true, true, 2076, 1667, false) == H::kNone;
     ace::LiveEyesInputs in;
     const char* now = ace::live_eyes_hold(in);
@@ -122,9 +123,30 @@ void hold_checks() {
     check(now != nullptr, "live eyes: the control: ACE's passes not resized never go live");
 }
 
+// The clear outside the region: once per room and region; a room re-created at the same address (a new generation)
+// cleared again. Control: the record keyed by the address alone (the first version) skips the new room.
+void clear_checks() {
+    mv::LiveCleared kept;
+    const uint64_t half = 1024 | uint64_t{832} << 32, quarter = 528 | uint64_t{432} << 32;
+    const bool first = mv::live_clear_due(kept, 7, half);
+    const bool again = mv::live_clear_due(kept, 7, half);
+    const bool remade = mv::live_clear_due(kept, 9, half);  // (released, made again at the same address)
+    const bool resized = mv::live_clear_due(kept, 9, quarter);
+    const bool ok = first && !again && remade && resized;
+    std::printf("live-eyes gate clear record: first=%d again=%d remade_same_address=%d new_region=%d -> %s\n", first,
+                again, remade, resized, ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: a room's outside cleared once per region, and again when re-made at the same address");
+    uint64_t byAddress = half;  // control: the address -> region record alone
+    const bool ctlRemade = byAddress != half;
+    std::printf("live-eyes gate clear record control: keyed by the address, remade cleared=%d -> %s\n", ctlRemade,
+                ctlRemade ? "CHECK" : "FAIL as it must");
+    check(!ctlRemade, "live eyes: the control: an address-keyed record skips a re-made room");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    clear_checks();
     size_checks();
     viewport_checks();
     settle_checks();

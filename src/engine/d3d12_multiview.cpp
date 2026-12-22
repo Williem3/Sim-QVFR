@@ -4508,7 +4508,7 @@ std::atomic<bool> liveModHold{false};
 std::atomic<uint32_t> liveSettleFrames{30};
 std::atomic<uint64_t> liveScaledPasses{0}, liveOutsideClears{0};
 SRWLOCK liveClearLock = SRWLOCK_INIT;
-std::unordered_map<const void*, uint64_t> liveClearedRooms;  // room -> the region last cleared outside (w | h << 32)
+std::unordered_map<const void*, LiveCleared> liveClearedRooms;  // room -> the generation and region last cleared
 
 // The region of a frame's geometry (0, 0: the launch size).
 LiveEyes live_of(const Geometry& g) {
@@ -4591,11 +4591,11 @@ void live_clear(List* l, ListState& s) {
     D3D12_RECT out[2];
     const uint32_t n = live_outside(le, out);
     const uint64_t key = le.w | static_cast<uint64_t>(le.h) << 32;
-    auto due = [&](const void* room) {
+    auto due = [&](ID3D12Resource* room) {
+        Room made;
+        if (!room_of(room, &made)) return false;
         AcquireSRWLockExclusive(&liveClearLock);
-        uint64_t& was = liveClearedRooms[room];
-        const bool d = was != key;
-        was = key;
+        const bool d = live_clear_due(liveClearedRooms[room], made.generation, key);
         ReleaseSRWLockExclusive(&liveClearLock);
         return d;
     };
@@ -23309,7 +23309,7 @@ void live_frame(Geometry& g) {
     }
     settle.step(x, y);
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
-    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on());
+    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
     const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY)
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);

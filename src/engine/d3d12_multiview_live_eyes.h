@@ -131,7 +131,8 @@ enum class LiveHold : uint8_t {
     kNotOpted,   // the mod didn't opt in (SqvfrD3D12MultiViewStart::liveEyes 0, or a mod built before it)
     kNoEyeSize,  // no launch eye size yet
     kFramegen,   // frame generation's inputs are made at the launch size
-    kMod,        // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
+    kNoSlots,  // focus textures off: a list reads the latest geometry, not its frame's (drawn and composed may differ)
+    kMod,      // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
 };
 inline const char* live_hold_name(LiveHold h) {
     switch (h) {
@@ -145,18 +146,34 @@ inline const char* live_hold_name(LiveHold h) {
             return "no launch eye size yet";
         case LiveHold::kFramegen:
             return "frame generation's inputs are made at the launch size";
+        case LiveHold::kNoSlots:
+            return "focus textures are off (ace_multiview_focus_textures=0): a list may read another frame's region "
+                   "than the one composed";
         case LiveHold::kMod:
             return "the mod holds it";
     }
     return "?";
 }
-// The hold, first reason first: the key, the opt-in, an eye size, frame generation.
-inline LiveHold live_hold(bool key, bool opted, uint32_t launchW, uint32_t launchH, bool framegen) {
+// The hold, first reason first: the key, the opt-in, an eye size, per-frame geometry slots, frame generation.
+inline LiveHold live_hold(bool key, bool opted, uint32_t launchW, uint32_t launchH, bool framegen, bool slots = true) {
     if (!key) return LiveHold::kKeyOff;
     if (!opted) return LiveHold::kNotOpted;
     if (!launchW || !launchH) return LiveHold::kNoEyeSize;
+    if (!slots) return LiveHold::kNoSlots;
     if (framegen) return LiveHold::kFramegen;
     return LiveHold::kNone;
+}
+
+// A room's clear outside the region: due once per region and per room as made (`generation`: a room re-created at
+// the same address is another room and is cleared again). `kept`: what was last cleared at that address.
+struct LiveCleared {
+    uint64_t generation = 0, region = 0;
+    bool any = false;
+};
+inline bool live_clear_due(LiveCleared& kept, uint64_t generation, uint64_t region) {
+    const bool due = !kept.any || kept.generation != generation || kept.region != region;
+    kept = {generation, region, true};
+    return due;
 }
 
 }  // namespace simqvfr::mv12

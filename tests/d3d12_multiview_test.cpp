@@ -5804,6 +5804,24 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     const std::vector<float> launchFocus = read_slice(r, colour, 1);
     mv::live_eyes_for_tests(true);
     mv::live_eyes_settle(1);
+    {  // Hold: with focus textures off a list reads the latest geometry, not its frame's: the launch size holds.
+        mv::set_eye_region(0.5, 0.5);
+        mv::frame_from(g, 1.0, 0);
+        stereoPass();
+        float hx = 0, hy = 0;
+        const int launchWrong = wrong_at(read_slice(r, colour, 0), kEye, kEye, false);
+        const bool held = !mv::drawn_eye_region(hx, hy) && launchWrong == 0;
+        std::printf(
+            "d3d12 multiview gate live-eyes no slots: focus textures off, eyes at the launch size wrong=%d, "
+            "region %.2f -> %s\n",
+            launchWrong, hx, held ? "PASS" : "CHECK");
+        check(held, "live eyes: focus textures off: held at the launch size (no drawn/composed mismatch)");
+        log_print("live eyes: held at the launch size");
+        mv::set_eye_region(1, 1);
+        mv::frame_from(g, 1.0, 0);
+    }
+    mv::set_focus_textures(true);  // (per-frame geometry slots: a list's region is its frame's)
+    mv::focus_textures_settle_ms(0);
     uint64_t scaled0 = 0, cleared0 = 0, scaled1 = 0, cleared1 = 0;
     mv::live_eyes_counts(scaled0, cleared0);
     const bool taken = mv::set_eye_region(0.5, 0.5);
@@ -5848,6 +5866,8 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     check(wrongBack > 0 && launchWrong == 0, "live eyes: the control: at the launch size the eyes are drawn as before");
     mv::frame_from(g, 1.0, 0);
     mv::debug_image(img, ist);  // (the control's pass composed here: the gates after this see no pending image)
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
     log_print("d3d12 multiview: live eyes:");
     mv::live_eyes_settle(30);
     mv::live_eyes_for_tests(false);
