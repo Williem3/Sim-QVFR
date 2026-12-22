@@ -1185,6 +1185,16 @@ sim_qvfr_test(framegen_test tests/framegen_test.cpp)
 target_include_directories(framegen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
+# The paced frame generator ([experiment] framegen_engine=paced, layer/framegen_paced/): its rules without a device
+# (tests/framegen_paced_test.cpp), its warp on a WARP device against the same math on the CPU
+# (tests/framegen_paced_warp_test.cpp), and the whole with its presenter and two devices against a fake runtime in real
+# time (tests/framegen_paced_presenter_test.cpp).
+foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_presenter_test)
+  sim_qvfr_test(${_paced} tests/${_paced}.cpp)
+  target_include_directories(${_paced} PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(${_paced} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(${_paced} PRIVATE sim_qvfr_layer)
+endforeach()
 # Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
 # eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
@@ -2328,8 +2338,9 @@ endforeach()
 #   on a saturated machine the two drift apart by 6-9 points (78 vs 85%, 70 vs 79%), past its 5-point tolerance.
 # - turbo_test's frame loop checks the game's xrWaitFrame returns within 3 ms instead of blocking for an 8 ms display
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
-# Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
-set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
+# - framegen_paced_presenter_test plays a 50 Hz game and headset in real time and counts the refreshes that repeat a frame.
+# All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
+set_tests_properties(load_test turbo_test framegen_paced_presenter_test PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2337,6 +2348,7 @@ set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
+  framegen_paced_warp_test framegen_paced_presenter_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
