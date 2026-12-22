@@ -384,6 +384,11 @@ struct Room {
     uint64_t bytes = 0;  // both slices, as the device sizes them
     uint64_t slice = 0;  // ... of them the second slice's (ours: the game asked for one)
     uint32_t width = 0, height = 0;  // as the game asked (the focus home report counts the eye atlas's rooms)
+    // (focus textures: theirs made from these, never from the game's resource outside roomLock) its flags, and the
+    // optimized clear value it was made with, if any
+    D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
+    bool hasClear = false;
+    D3D12_CLEAR_VALUE clear{};
 };
 std::atomic<uint64_t> roomBytes{0}, roomSliceBytes{0};  // the rooms alive, both slices; of them the second slices
 std::atomic<uint32_t> roomsLive{0};
@@ -1444,6 +1449,7 @@ void forget_address(void* out) {  // a resource made at an address a room textur
     note_live(out);
 }
 
+thread_local const D3D12_CLEAR_VALUE* roomClear = nullptr;  // (the creation being made: its clear value, for note_room)
 void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
     auto* r = static_cast<ID3D12Resource*>(object);
     const uint64_t generation = roomGeneration.fetch_add(1) + 1;
@@ -1474,7 +1480,10 @@ void note_room(void* object, const D3D12_RESOURCE_DESC& d, const char* how) {
                 bytes,
                 slice,
                 static_cast<uint32_t>(std::min<uint64_t>(d.Width, UINT32_MAX)),
-                d.Height};
+                d.Height,
+                d.Flags,
+                roomClear != nullptr,
+                roomClear ? *roomClear : D3D12_CLEAR_VALUE{}};
     roomBytes.fetch_add(bytes);
     roomSliceBytes.fetch_add(slice);
     roomsLive.fetch_add(1);
@@ -1553,6 +1562,7 @@ HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
                                         const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES s,
                                         const D3D12_CLEAR_VALUE* cv, REFIID riid, void** out) {
     HookClock clock(kHookResources);
+    roomClear = cv;  // (note_room keeps it: a focus texture made beside the room gets the same)
     const HRESULT hr =
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
             return clock.d3d12([&] { return committedOriginal(d, hp, hf, x, s, cv, riid, out); });
@@ -1565,6 +1575,7 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
     HookClock clock(kHookResources);
+    roomClear = cv;  // (note_room keeps it: a focus texture made beside the room gets the same)
     const HRESULT hr =
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
             return clock.d3d12([&] { return committed1Original(d, hp, hf, x, s, cv, ps, riid, out); });
@@ -1577,6 +1588,7 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, REFIID riid,
                                          void** out) {
     HookClock clock(kHookResources);
+    roomClear = cv;  // (note_room keeps it: a focus texture made beside the room gets the same)
     const HRESULT hr =
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
             return clock.d3d12([&] { return committed2Original(d, hp, hf, x, s, cv, ps, riid, out); });
@@ -1589,6 +1601,7 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
                                          const D3D12_CLEAR_VALUE* cv, ID3D12ProtectedResourceSession* ps, UINT32 nf,
                                          const DXGI_FORMAT* formats, REFIID riid, void** out) {
     HookClock clock(kHookResources);
+    roomClear = cv;  // (note_room keeps it: a focus texture made beside the room gets the same)
     return make_resource(d, desc, hf, _ReturnAddress(), out, "committed3", [&](const D3D12_RESOURCE_DESC1* x) {
         return clock.d3d12([&] { return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out); });
     });
@@ -3558,6 +3571,10 @@ struct CullSetup;  // (focus culling, below)
 // mirrored from the texture's state in that list, a draw, clear or copy into the state it needs) and back to kCompRest
 // at its close, so lists recorded on several threads and submitted in any order always agree on it.
 void bury(ComPtr<ID3D12Resource> r);  // (below: let go after the frames that may use it)
+void comp_forget_book(const void* t);  // (below: a focus texture's states booked by submitted lists forgotten)
+// False once the grave (debug, defined after this) is destroyed at process exit: a set let go then releases its
+// textures at once instead of burying them in a dead object.
+std::atomic<bool> graveOpen{true};
 constexpr D3D12_RESOURCE_STATES kCompRest = D3D12_RESOURCE_STATE_COMMON;
 constexpr uint32_t kCompViews = 16;  // render target or depth views of one texture (formats and read-only flags)
 struct Companion {
@@ -3567,6 +3584,8 @@ struct Companion {
     uint32_t w = 0, h = 0;  // the texture: two focus views side by side
     bool depth = false;
     uint64_t bytes = 0;
+    bool hasClear = false;  // the room's optimized clear value (fast clears kept), when it was made with one
+    D3D12_CLEAR_VALUE clear{};
     ComPtr<ID3D12DescriptorHeap> heap;  // its views (CPU only), made as the game's views of its room ask
     UINT step = 0;
     SRWLOCK lock = SRWLOCK_INIT;
@@ -3577,7 +3596,10 @@ struct Companion {
     };
     std::vector<ViewAt> views;  // under lock
     ~Companion() {
-        if (tex) bury(std::move(tex));
+        if (!tex) return;
+        if (!graveOpen.load(std::memory_order_acquire)) return;  // (process exit: released with the process)
+        comp_forget_book(tex.Get());  // (its address may be a game resource's next: no state of ours left there)
+        bury(std::move(tex));
     }
 };
 struct CompSet {
@@ -7104,6 +7126,9 @@ struct Debug {
         grave;  // released this many frames on (lists may use them)
 };
 Debug debug;
+struct GraveClose {  // (destroyed before `debug`: Companion's destructor stops burying from here on)
+    ~GraveClose() { graveOpen.store(false, std::memory_order_release); }
+} graveClose;
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> queue;
 constexpr uint64_t kGraveFrames = 16;
@@ -18152,6 +18177,13 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
     }
     ReleaseSRWLockExclusive(&closedLock);
 }
+void comp_forget_book(const void* t) {
+    AcquireSRWLockExclusive(&closedLock);
+    for (auto& [q, book] : queueBooks) book.forget(t);
+    roomLastQueue.erase(t);
+    roomWriteSeq.erase(t);
+    ReleaseSRWLockExclusive(&closedLock);
+}
 bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out) {
     AcquireSRWLockShared(&closedLock);
     bool found = false;
@@ -20773,14 +20805,14 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
                 set->bytes += it->second->bytes;
                 continue;
             }
-        D3D12_RESOURCE_DESC d = real_desc(r);
-        d.Width = 2ull * w;
-        d.Height = h;
-        d.DepthOrArraySize = 1;
-        d.MipLevels = 1;
-        d.SampleDesc = {1, 0};
-        d.Alignment = 0;
+        // (from the room's record, copied under roomLock: never the game's resource, which another thread may be
+        // releasing now)
+        const D3D12_RESOURCE_DESC d{
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,         2ull * w, h, 1, 1, room.format, {1, 0},
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,       room.flags};
         auto c = std::make_shared<Companion>();
+        c->hasClear = room.hasClear;
+        c->clear = room.clear;
         c->room = r;
         c->roomGen = room.generation;
         c->w = 2 * w;
@@ -20804,8 +20836,8 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
         while (fail && !compFailNext.compare_exchange_weak(fail, fail - 1)) {
         }
         hr = fail ? E_OUTOFMEMORY
-                  : device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kCompRest, nullptr,
-                                                    IID_PPV_ARGS(&c->tex));
+                  : device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kCompRest,
+                                                    c->hasClear ? &c->clear : nullptr, IID_PPV_ARGS(&c->tex));
         D3D12_DESCRIPTOR_HEAP_DESC hd{c->depth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                                       kCompViews};
         if (SUCCEEDED(hr)) hr = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c->heap));
@@ -21054,6 +21086,7 @@ void frame(const Geometry& given) {
     }
     // (focus textures: the set and the slot made for it published as one: a list reset takes both, new_list)
     const bool compPublish = opts.focusTextures || compActive;
+    std::shared_ptr<const CompSet> compOld;  // (let go after the lock: its textures' destructors take other locks)
     if (compPublish) AcquireSRWLockExclusive(&compLock);
     AcquireSRWLockExclusive(&geometryLock);
     const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped ||
@@ -21062,7 +21095,7 @@ void frame(const Geometry& given) {
     slotGeometry[next] = g;
     ReleaseSRWLockExclusive(&geometryLock);
     slotEpoch[next].store(compNow ? compNow->epoch : 0, std::memory_order_relaxed);
-    if (compPublish) compActive = compNow;
+    if (compPublish) compOld = std::exchange(compActive, compNow);
     frameSlot.store(next, std::memory_order_release);
     if (compPublish) ReleaseSRWLockExclusive(&compLock);
     geometryKnown.store(true, std::memory_order_release);
