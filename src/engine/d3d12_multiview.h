@@ -292,6 +292,9 @@ struct FocusSource {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     int stateFrom = 0;
     const char* carriedWhy = "";
+    // The room texture traced (the key the core's books take): `room` itself, or the room whose focus texture `room`
+    // is when the list draws its focus views into focus textures (subresource 0 then, `rect` that texture's).
+    ID3D12Resource* key = nullptr;
 };
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
 // Focus view `eye` of `source` copied out of slice 1 into `ours` at 0,0 (in `oursState`, put back after), on `list`:
@@ -471,6 +474,8 @@ void set_focus_textures(bool on);
 void focus_textures_settle_ms(uint32_t ms);
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);
+// The focus geometry the latest frame published (its focus size, capped, in focus textures); false: none yet.
+bool geometry_latest(Geometry& out);
 void focus_textures_size(uint32_t& w, uint32_t& h);
 // (the tests' control) the store scale (rows 3.w, 5.w) left at 1 with focus textures: reads by atlas UV off.
 void focus_textures_scale_off(bool off);

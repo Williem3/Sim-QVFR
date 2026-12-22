@@ -7044,24 +7044,138 @@ POut main(float4 pos : SV_Position) {
         check(depthOk && roOk && ctlCapped > 0 && ctlNoTest > 0 && ctlReadOnlyIgnored > 0,
               "focus textures: two render targets, overlapping draws' depth test and a read-only depth pass drawn "
               "into the focus textures at their size, exact; the eyes as drawn");
-        {  // A reader not made for focus textures (the upscaler's focus input): skipped and counted with a set in use,
-            // never handed slice 1; control: the key off, the same call reads slice 1 (a source, or another refusal).
-            auto ask = [&]() {
-                r.allocator->Reset();
-                r.list->Reset(r.allocator.Get(), nullptr);
-                mv::FocusSource src{};
-                const bool got = mv::focus_source(r.list.Get(), colour.Get(), src);
-                r.list->Close();
-                return got;
+        {  // The upscaler's path (stage 3) with a set: colour, depth and a second target (as the vectors) copied out of
+            // their focus textures at the focus views' size, our image handed back into the colour's focus texture.
+            // Controls: the rect at the capped size (slice 1's) reads other pixels; slice 1 isn't handed out.
+            mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
+            const D3D12_HEAP_PROPERTIES dh2{D3D12_HEAP_TYPE_DEFAULT};
+            auto tex = [&](UINT w2, UINT h2, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl) {
+                ComPtr<ID3D12Resource> t;
+                const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w2, h2, 1, 1, f, {1, 0},
+                                            D3D12_TEXTURE_LAYOUT_UNKNOWN,       fl};
+                r.device->CreateCommittedResource(&dh2, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                  IID_PPV_ARGS(&t));
+                return t;
             };
-            const bool withSet = ask();
-            const std::string line = log_last("focus textures: skipped: the upscaler's focus input");
-            const bool said = line.find("first time") != std::string::npos;
+            auto floats_of = [&](ID3D12Resource* t2, UINT bpp, UINT& w2, UINT& h2) {
+                const std::vector<uint8_t> b = read_sub0(r, t2, D3D12_RESOURCE_STATE_COMMON, bpp, w2, h2);
+                std::vector<float> f(b.size() / 4);
+                std::memcpy(f.data(), b.data(), b.size());
+                return f;
+            };
+            ID3D12Resource* in[3] = {colour.Get(), depth.Get(), colourB.Get()};
+            ID3D12Resource* comps[3] = {ta.Get(), td2.Get(), tb.Get()};
+            const UINT bpps[3] = {16, 4, 16};
+            const DXGI_FORMAT oursFmt[3] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+                                            DXGI_FORMAT_R32G32B32A32_FLOAT};
+            ComPtr<ID3D12Resource> ours[3][2], ctl = tex(fw, fh, oursFmt[0], D3D12_RESOURCE_FLAG_NONE);
+            for (int i = 0; i < 3; ++i)
+                for (int e = 0; e < 2; ++e) ours[i][e] = tex(fw, fh, oursFmt[i], D3D12_RESOURCE_FLAG_NONE);
+            errors("focus textures: before the upscaler");
+            mv::FocusSource src[3]{};
+            bool got[3] = {}, keyed = true, sized = true;
+            int copied = 0;
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            for (int i = 0; i < 3; ++i) {
+                got[i] = mv::focus_source(r.list.Get(), in[i], src[i]);
+                keyed = keyed && got[i] && src[i].room == comps[i] && src[i].key == in[i] && src[i].subresource == 0 &&
+                        src[i].stateFrom == 1;
+                for (int e = 0; e < 2; ++e) {
+                    sized = sized && src[i].rect[e][2] == fw && src[i].rect[e][3] == fh &&
+                            src[i].rect[e][0] == UINT(e) * fw;
+                    copied +=
+                        mv::focus_copy(r.list.Get(), src[i], e, ours[i][e].Get(), D3D12_RESOURCE_STATE_COMMON) > 0;
+                }
+            }
+            mv::FocusSource capSrc = src[0];  // (control: eye 1's rect where slice 1 holds it, the capped size)
+            capSrc.rect[1][0] = capped.focusW, capSrc.rect[1][2] = capped.focusW, capSrc.rect[1][3] = capped.focusH;
+            mv::focus_copy(r.list.Get(), capSrc, 1, ctl.Get(), D3D12_RESOURCE_STATE_COMMON);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            // Each copy against its focus texture at the rect (bounds from the textures read).
+            int wrongIn[3] = {}, ctlWrong = 0;
+            for (int i = 0; i < 3; ++i) {
+                UINT cw = 0, chh = 0;
+                const std::vector<float> c = floats_of(comps[i], bpps[i], cw, chh);
+                const UINT ch = bpps[i] / 4;
+                for (int e = 0; e < 2; ++e) {
+                    UINT ow = 0, oh = 0;
+                    const std::vector<float> o = floats_of(ours[i][e].Get(), bpps[i], ow, oh);
+                    if (ow != fw || oh != fh || c.size() < size_t(cw) * chh * ch) {
+                        ++wrongIn[i];
+                        continue;
+                    }
+                    for (UINT y = 0; y < oh && y < chh; ++y)
+                        for (UINT x = 0; x < ow && e * fw + x < cw; ++x)
+                            for (UINT k = 0; k < ch; ++k)
+                                wrongIn[i] +=
+                                    o[(size_t(y) * ow + x) * ch + k] != c[(size_t(y) * cw + e * fw + x) * ch + k];
+                }
+                if (i == 0) {
+                    UINT ow = 0, oh = 0;
+                    const std::vector<float> o = floats_of(ctl.Get(), 16, ow, oh);
+                    for (UINT y = 0; y < oh && y < chh; ++y)
+                        for (UINT x = 0; x < ow && fw + x < cw; ++x)
+                            ctlWrong += o[(size_t(y) * ow + x) * 4] != c[(size_t(y) * cw + fw + x) * 4];
+                }
+            }
+            // The hand-back: our image (a cleared render target, fw x fh) into eye 1 of the colour's focus texture.
+            ComPtr<ID3D12Resource> up = tex(fw, fh, oursFmt[0], D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            ComPtr<ID3D12DescriptorHeap> uh;
+            D3D12_DESCRIPTOR_HEAP_DESC uhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+            r.device->CreateDescriptorHeap(&uhd, IID_PPV_ARGS(&uh));
+            r.device->CreateRenderTargetView(up.Get(), &rv2, uh->GetCPUDescriptorHandleForHeapStart());
+            UINT bw = 0, bh = 0;
+            const std::vector<float> before = floats_of(ta.Get(), 16, bw, bh);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER ub{};
+            ub.Transition = {up.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            r.list->ResourceBarrier(1, &ub);
+            const float upv[4] = {7, 8, 9, 10};
+            r.list->ClearRenderTargetView(uh->GetCPUDescriptorHandleForHeapStart(), upv, 0, nullptr);
+            const int handed =
+                mv::focus_hand_back(r.list.Get(), colour.Get(), 1, up.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+            std::swap(ub.Transition.StateBefore, ub.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &ub);
+            r.list->Close();
+            {
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            }
+            UINT aw = 0, ah = 0;
+            const std::vector<float> after = floats_of(ta.Get(), 16, aw, ah);
+            int handWrong = aw == bw && ah == bh ? 0 : 1, keptWrong = 0;
+            for (UINT y = 0; y < ah && !handWrong; ++y)
+                for (UINT x = 0; x < aw; ++x)
+                    for (int k = 0; k < 4; ++k) {
+                        const size_t at = (size_t(y) * aw + x) * 4 + k;
+                        if (x >= fw && x < 2 * fw && y < fh)
+                            handWrong += after[at] != upv[k];
+                        else
+                            keptWrong += after[at] != before[at];
+                    }
+            const int upErr = errors("focus textures: upscaler");
+            const bool upOk = keyed && sized && copied == 6 && !wrongIn[0] && !wrongIn[1] && !wrongIn[2] &&
+                              handed == 1 && !handWrong && !keptWrong && upErr == 0;
             std::printf(
-                "d3d12 multiview gate focus-textures readers: the upscaler's focus input with a set=%d, its line=%d "
-                "-> %s\n",
-                withSet, said, !withSet && said ? "PASS" : "CHECK");
-            check(!withSet && said, "focus textures: a reader not made for them is skipped and said, never slice 1");
+                "d3d12 multiview gate focus-textures upscaler: sources %d%d%d keyed=%d rects %ux%u=%d copied=%d wrong "
+                "colour %d depth %d vectors %d, hand-back=%d wrong %d (the rest changed %d), errors=%d -> %s\n",
+                got[0], got[1], got[2], keyed, fw, fh, sized, copied, wrongIn[0], wrongIn[1], wrongIn[2], handed,
+                handWrong, keptWrong, upErr, upOk ? "PASS" : "CHECK (see the numbers)");
+            std::printf(
+                "d3d12 multiview gate focus-textures upscaler control: eye 1 read at slice 1's capped rect (%ux%u at "
+                "%u), %d wrong -> %s\n",
+                capped.focusW, capped.focusH, capped.focusW, ctlWrong, ctlWrong > 0 ? "FAIL as it must" : "CHECK");
+            check(upOk && ctlWrong > 0,
+                  "focus textures: the upscaler's inputs out of the focus textures at their size, its hand-back in");
+            mv::set_stages(0, true);
         }
         {  // Per-eye draws (stage 2): each eye's draw made again into its focus view, in the focus texture.
             mv::set_stages(mv::kStagePost | mv::kStagePerEye, true);
@@ -7123,6 +7237,56 @@ POut main(float4 pos : SV_Position) {
             std::printf("d3d12 multiview gate focus-textures per-eye control: the capped size, %d wrong -> %s\n", peCtl,
                         peCtl > 0 ? "FAIL as it must" : "CHECK (it matched)");
             check(peOk && peCtl > 0, "focus textures: per-eye draws made again into the focus texture at its size");
+            mv::set_stages(0, true);
+        }
+        {  // All or nothing: an upscaler that can't take the focus textures (its texture of a format the focus texture
+            // doesn't copy into) refuses them: the next frames draw every focus view in slice 1 at its capped size,
+            // said once; another asked size tries them again. Control: the same frame without the refusal keeps them.
+            mv::set_stages(mv::kStagePost | mv::kStageDlss, true);
+            mv::frame_from(g, 3.0, 0);
+            const bool keptBefore = mv::focus_texture_of(colour.Get()) != nullptr;
+            const int said0 = log_count("focus textures: off: a reader can't take them");
+            ComPtr<ID3D12Resource> bad;
+            const D3D12_HEAP_PROPERTIES bh{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                         0,
+                                         64,
+                                         64,
+                                         1,
+                                         1,
+                                         DXGI_FORMAT_R8G8B8A8_UNORM,
+                                         {1, 0},
+                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                         D3D12_RESOURCE_FLAG_NONE};
+            r.device->CreateCommittedResource(&bh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_PPV_ARGS(&bad));
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            mv::FocusSource rs{};
+            const bool sourced = mv::focus_source(r.list.Get(), colour.Get(), rs);
+            const int badCopy = mv::focus_copy(r.list.Get(), rs, 0, bad.Get(), D3D12_RESOURCE_STATE_COMMON);
+            r.list->Close();
+            mv::frame_from(g, 3.0, 0);
+            mv::frame_from(g, 3.0, 0);
+            uint32_t rw = 0, rh2 = 0;
+            mv::focus_textures_size(rw, rh2);
+            const bool dropped = !mv::focus_texture_of(colour.Get()) && rw == 0;
+            const int said = log_count("focus textures: off: a reader can't take them") - said0;
+            mv::Geometry now{};
+            mv::geometry_latest(now);
+            const bool cappedWhole = now.capped && !now.companion && now.focusW == capped.focusW;
+            mv::frame_from(g, 2.9, 0);  // (another asked size: tried again)
+            const bool again = mv::focus_texture_of(colour.Get()) != nullptr;
+            const bool rfOk = keptBefore && sourced && badCopy == 0 && dropped && said == 1 && cappedWhole && again;
+            std::printf(
+                "d3d12 multiview gate focus-textures refused: set before=%d source=%d copy=%d set after=%d (%ux%u) "
+                "capped slice 1 whole=%d (%ux%u) its line=%d, another size made again=%d -> %s\n",
+                keptBefore, sourced, badCopy, !dropped, rw, rh2, cappedWhole, now.focusW, now.focusH, said, again,
+                rfOk ? "PASS" : "CHECK (see the numbers)");
+            std::printf("     log: %s\n", log_last("focus textures: off: a reader can't take them").c_str());
+            std::printf("d3d12 multiview gate focus-textures refused control: no refusal, the set kept=%d -> %s\n",
+                        keptBefore, keptBefore ? "FAIL as it must (no fallback without a refusal)" : "CHECK");
+            check(rfOk, "focus textures: an upscaler that can't take them sends every focus view to capped slice 1");
             mv::set_stages(0, true);
         }
         mv::set_focus_textures(false);

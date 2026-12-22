@@ -3653,6 +3653,17 @@ constexpr const char* kCompSkipNames[kCompSkips] = {"none",
                                                     "the upscaler's focus input or hand-back",
                                                     "the slice probe or the box-edge check"};
 std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
+// All or nothing: a reader of the focus views that can't take the focus textures (the upscaler, focus AA) refuses them
+// (`why`: static text, said once by comp_frame); every focus view then goes to slice 1 at its capped size until the
+// asked size or the key changes. The first refusal wins.
+std::atomic<const char*> compRefused{nullptr};
+void comp_refuse(const char* why) {
+    const char* none = nullptr;
+    compRefused.compare_exchange_strong(none, why);
+}
+// comp_frame's watch: the upscaler's focus inputs taken from focus textures, and hand-backs put into them, since the
+// last frame.
+std::atomic<bool> compSourced{false}, compHanded{false};
 void comp_skip(uint8_t why) {
     if (why >= kCompSkips) why = kCompSkipNoTexture;
     compSkips[why].fetch_add(1, std::memory_order_relaxed);
@@ -4135,6 +4146,42 @@ bool list_geometry(const ListState& s, Geometry& g) {
     g = slotGeometry[slot];
     ReleaseSRWLockShared(&geometryLock);
     return g.focusW && g.focusH;
+}
+// Where this list's focus views of `room` are: its focus texture in the list's set (subresource 0, the texture's size),
+// else the room's slice 1 (the room's size). False with a set and no texture of the room in it (counted): never slice 1.
+struct FocusAt {
+    ID3D12Resource* resource = nullptr;
+    UINT sub = 0;
+    uint32_t w = 0, h = 0;  // the storage's size (copy boxes and stages from it)
+    Companion* comp = nullptr;
+};
+bool focus_at(const ListState& s, ID3D12Resource* room, const Room& info, FocusAt& out) {
+    out = {};
+    if (s.comp) {
+        out.comp = comp_of(s, room);
+        if (!out.comp) return comp_skip(kCompSkipNoTexture), false;
+        out.resource = out.comp->tex.Get();
+        out.w = out.comp->w;
+        out.h = out.comp->h;
+        return true;
+    }
+    const FocusStore st = focus_store(room, info);
+    out.resource = st.resource;
+    out.sub = st.sub(0);
+    out.w = st.width;
+    out.h = st.height;
+    return true;
+}
+// The focus texture `tex` in the list's set (a FocusSource handed back by a mod names the texture), else null.
+Companion* comp_by_tex(const ListState& s, const void* tex) {
+    if (!s.comp || !tex) return nullptr;
+    for (const auto& e : s.comp->rooms)
+        if (e.second->tex.Get() == tex) return comp_of(s, e.first);
+    return nullptr;
+}
+// The geometry a list's readers of its focus views take: with a set, the one its focus draws were made with.
+bool reader_geometry(const ListState& s, Geometry& g) {
+    return s.comp ? list_geometry(s, g) : geometry_now(g);
 }
 // The focus textures' targets bound for the pass's focus draws (each moved to its draw state first); false with the
 // reason counted when the pass has none.
@@ -9419,6 +9466,7 @@ struct Post {
     std::atomic<ID3D12Resource*> sceneRoom{nullptr}, sceneCopied{nullptr};
     std::atomic<int> sceneHow{0};
     std::atomic<uint64_t> sceneFrame{0}, sceneCopies{0};
+    std::atomic<uint64_t> sceneEpoch{0};  // the focus texture set the scene copy was last taken from (0: slice 1)
     std::mutex sceneLock;
     ComPtr<ID3D12Resource> sceneTex;  // (under sceneLock)
     D3D12_RESOURCE_DESC sceneMade{};  // (under sceneLock)
@@ -9478,10 +9526,11 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
     if (!(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() || !device ||
         target != post.sceneRoom.load(std::memory_order_relaxed))
         return;
-    if (s.comp) return comp_skip(kCompSkipScene);  // (its reader, the final pass made again, is skipped too)
     Room room;
     Geometry g;
-    if (!room_of(target, &room) || !geometry_now(g)) return;
+    if (!room_of(target, &room) || !reader_geometry(s, g)) return;
+    FocusAt at;  // (focus textures: the list's set's texture of the scene colour, at its size; else slice 1)
+    if (!focus_at(s, target, room, at)) return;
     const bool ms = room.samples > 1;
     if (ms && s.dsRoomResource) msaaDepthRoom.store(s.dsRoomResource, std::memory_order_relaxed);  // (MSAA (b))
     const DXGI_FORMAT typed = readable(room.format);
@@ -9493,7 +9542,8 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
                                           : "a resolve on a list that isn't a direct one");
         return;
     }
-    const D3D12_RESOURCE_DESC rd = real_desc(target);
+    D3D12_RESOURCE_DESC rd = real_desc(target);
+    if (at.comp) rd.Width = at.w, rd.Height = at.h;  // (our copy the focus texture's size)
     ComPtr<ID3D12Resource> ours;
     {
         std::lock_guard<std::mutex> lock(post.sceneLock);
@@ -9533,13 +9583,15 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
         }
         ours = post.sceneTex;
     }
-    const FocusStore store = focus_store(target, room);
-    const UINT second = store.sub(0);
+    struct {
+        ID3D12Resource* resource;
+    } store{at.resource};
+    const UINT second = at.sub;
     const D3D12_RESOURCE_STATES srcOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 dstOp = ms ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST;
     D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
     UINT nb = 0;
-    if (s.debugState != srcOp) to[nb++].Transition = {store.resource, second, s.debugState, srcOp};
+    if (!at.comp && s.debugState != srcOp) to[nb++].Transition = {store.resource, second, s.debugState, srcOp};
     to[nb++].Transition = {ours.Get(), 0, kSceneRest, dstOp};
     for (UINT i = 0; i < nb; ++i) {
         back[i] = to[i];
@@ -9557,6 +9609,7 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
         return;
     {
         Own own;
+        if (at.comp) comp_need(l, s, *at.comp, srcOp);  // (kCompRest again at the list's close)
         barrierOriginal(l, nb, to);
         if (ms)
             resolveOriginal(l, ours.Get(), 0, store.resource, second, typed);
@@ -9566,6 +9619,9 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
     }
     post.sceneCopied.store(target, std::memory_order_relaxed);
     post.sceneFrame.store(frames.load(), std::memory_order_relaxed);
+    if (post.sceneEpoch.exchange(s.compEpoch, std::memory_order_relaxed) != s.compEpoch)
+        logf("d3d12 multiview: post: scene copy now taken from room %p's %s (%llux%u)", static_cast<void*>(target),
+             at.comp ? "focus texture" : "slice 1", static_cast<unsigned long long>(rd.Width), rd.Height);
     if (post.sceneCopies.fetch_add(1) < 2)
         logf(
             "d3d12 multiview: post: scene copy: room %p's slice 1 (fmt %d, %u sample(s)) %s into ours as its stereo "
@@ -9585,6 +9641,7 @@ struct RoleCopy {
     ID3D12Resource* room = nullptr;
     uint64_t frame = 0;            // frames when copied
     const void* writer = nullptr;  // the pipeline that last drew into it (the vectors': its velocity encoding)
+    uint64_t epoch = 0;            // the focus texture set it was copied from (0: slice 1)
 };
 std::mutex roleLock;
 RoleCopy roleCopy[3];  // [1] depth, [2] vectors (under roleLock)
@@ -9659,9 +9716,11 @@ void depth_check_log() {                              // (once a second: the rea
 void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
     Room info;
     Geometry g;
-    if (!room_of(room, &info) || !geometry_now(g) || !device) return;
-    if (s.comp) return comp_skip(kCompSkipFocusAa);  // (slice 1's copy never taken for the focus textures' views)
-    const D3D12_RESOURCE_DESC rd = real_desc(room);
+    if (!room_of(room, &info) || !reader_geometry(s, g) || !device) return;
+    FocusAt at;  // (focus textures: the list's set's texture of the room, at its size; else slice 1)
+    if (!focus_at(s, room, info, at)) return;
+    D3D12_RESOURCE_DESC rd = real_desc(room);
+    if (at.comp) rd.Width = at.w, rd.Height = at.h;  // (our copy the focus texture's size: a depth copies whole)
     const bool depth = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
     const auto refuse = [&](const char* why) {
         if (say(kSayFocusAaRole, 8))
@@ -9675,7 +9734,9 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
     // Its state now: this list's barriers; else as bound (a render target, a writable depth view: the states D3D12
     // asks for while bound).
     D3D12_RESOURCE_STATES st{};
-    if (!state_in_list(s, room, 0, st)) {
+    if (at.comp) {
+        st = D3D12_RESOURCE_STATE_COPY_SOURCE;  // (comp_need below: its state is this list's own)
+    } else if (!state_in_list(s, room, 0, st)) {
         if (room == s.dsRoomResource)
             st = s.dsReadOnly ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE;
         else
@@ -9722,19 +9783,18 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
         }
         ours = c.tex;
     }
-    const FocusStore store = focus_store(room, info);
-    const UINT second = store.sub(0);
+    const UINT second = at.sub;
     D3D12_RESOURCE_BARRIER to[2] = {}, back[2] = {};
     UINT nb = 0;
     if (st != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        to[nb++].Transition = {store.resource, second, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        to[nb++].Transition = {at.resource, second, st, D3D12_RESOURCE_STATE_COPY_SOURCE};
     to[nb++].Transition = {ours.Get(), 0, kSceneRest, D3D12_RESOURCE_STATE_COPY_DEST};
     for (UINT i = 0; i < nb; ++i) {
         back[i] = to[i];
         std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
     }
     D3D12_TEXTURE_COPY_LOCATION dst{ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        src{store.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        src{at.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     src.SubresourceIndex = second;
     // (a depth-stencil texture copies only whole; the vectors only their focus views)
     const D3D12_BOX box{
@@ -9744,16 +9804,22 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
         return refuse("refused by the copy's validation");
     {
         Own own;
+        if (at.comp) comp_need(l, s, *at.comp, D3D12_RESOURCE_STATE_COPY_SOURCE);  // (kCompRest again at the close)
         barrierOriginal(l, nb, to);
         copyRegionOriginal(l, &dst, 0, 0, 0, &src, depth ? nullptr : &box);
         barrierOriginal(l, nb, back);
     }
-    if (role == 1 && log_debug()) depth_check_copy(l, room, st, info);
+    if (role == 1 && log_debug() && !at.comp) depth_check_copy(l, room, st, info);
     std::lock_guard<std::mutex> lock(roleLock);
     RoleCopy& c = roleCopy[role];
+    if (c.epoch != s.compEpoch)
+        logf("d3d12 multiview: focus aa: our %s copy now taken from room %p's %s (%llux%u)",
+             role == 1 ? "depth" : "vectors", static_cast<void*>(room), at.comp ? "focus texture" : "slice 1",
+             static_cast<unsigned long long>(rd.Width), rd.Height);
     c.room = room;
     c.frame = frames.load(std::memory_order_relaxed);
     c.writer = s.gamePso;
+    c.epoch = s.compEpoch;
 }
 // The depth: the scene's own depth target (the writable depth room a stereo pass into the scene colour binds), at the
 // end of each such pass (the last one in the frame is the depth the scene ends with). Never the depth room the game
@@ -10843,6 +10909,10 @@ struct AaJob {
     uint64_t submitSeq = 0;                     // the submission its list was in (aaSubmitSeq)
     std::vector<ID3D12Resource*> writtenAfter;  // rooms its list wrote after the trigger
     std::vector<ListState::RoomWriteInfo> writtenAfterInfo;  // ... by what
+    // Focus textures: the set its list took at its reset (its inputs and hand-back read there in our deferred list)
+    std::shared_ptr<const CompSet> comp;
+    uint64_t compEpoch = 0;
+    uint32_t compSlot = 0;
 };
 std::mutex aaJobLock;
 std::vector<AaJob> aaJobs;  // under aaJobLock
@@ -10954,18 +11024,18 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     a.gameOutputState = outState;
     if (!out || !room_of(out)) {
         FocusSource cs;
-        if (!focus_source(l, a.colour, cs) || !cs.room) {
+        if (!focus_source(l, a.colour, cs) || !cs.key) {
             aa_not_run(eye, "the colour input traces to no room texture to hand the result back into");
             return 0;
         }
-        a.gameOutput = cs.room;
+        a.gameOutput = cs.key;
         a.gameOutputState = -1;
         if (say(kSayFocusAaTarget, 2))
             logf(
                 "d3d12 multiview: focus aa: eye %d: the game's upscaler output %p isn't a room texture: the result "
                 "goes into the scene colour's slice 1 (room texture %p, which the final pass reads with the post "
                 "chain off) at %s",
-                eye, static_cast<void*>(out), static_cast<void*>(cs.room), kAaSiteNames[site]);
+                eye, static_cast<void*>(out), static_cast<void*>(cs.key), kAaSiteNames[site]);
     }
     a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
     a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
@@ -10994,11 +11064,11 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     j.eye = eye;
     for (int k = 0; k < 3; ++k) {
         FocusSource rs;
-        if (!focus_source(l, *slots[k], rs) || !rs.room) {
+        if (!focus_source(l, *slots[k], rs) || !rs.key) {
             aa_not_run(eye, "an input lost its room texture");
             return 0;
         }
-        j.in[k] = rs.room;
+        j.in[k] = rs.key;
     }
     j.target = a.gameOutput;
     j.jitter[0] = a.jitter[0], j.jitter[1] = a.jitter[1];
@@ -11010,6 +11080,7 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
     j.writeMark = s.roomWrites.size();
     j.gen = s.recordGen;
     j.exposure = arm ? arm->exposure : nullptr;
+    j.comp = s.comp, j.compEpoch = s.compEpoch, j.compSlot = s.compSlot;
     for (int k = 0; k < 3; ++k) aaRoleRoom[k].store(j.in[k], std::memory_order_relaxed);
     if (s.roomWritesFull) {
         aa_not_run(eye, "its list's room writes overflowed (not followed exactly)");
@@ -15853,10 +15924,12 @@ void hand_consumed(ID3D12Resource* output, int eye) {
 // Our focus output into slice 1 of `room` at focus view `eye`: the room's slice 1 from `roomState` to a copy's and back.
 bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState) {
-    if (state_of(l).comp) return comp_skip(kCompSkipUpscaler), false;  // (slice 1 isn't where its focus views are)
+    ListState& ls = state_of(l);
     Room r{};
     Geometry g;
-    if (!room_of(room, &r) || r.samples != 1 || !geometry_now(g)) return false;
+    if (!room_of(room, &r) || r.samples != 1 || !reader_geometry(ls, g)) return false;
+    FocusAt at;  // (focus textures: the list's set's texture of the room, `roomState` not used; else slice 1)
+    if (!focus_at(ls, room, r, at)) return false;
     const D3D12_RESOURCE_DESC od = ours->GetDesc();
     if (!copy_compatible(od.Format, r.format)) {
         if (say(kSayHandBack, 8))
@@ -15867,8 +15940,15 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
     uint32_t rect[2][4];
     float density[2];
     focus_rects(g, rect, density);
-    const FocusStore store = focus_store(room, r);
-    const UINT sub = store.sub(0);
+    if (at.comp && (od.Width != rect[eye][2] || od.Height != rect[eye][3])) {  // (made for another size: dropped)
+        if (say(kSayHandBack, 8))
+            logf(
+                "d3d12 multiview: dlss: focus view %d's upscaled image is %llux%u, its focus texture's view %ux%u: "
+                "dropped",
+                eye, static_cast<unsigned long long>(od.Width), od.Height, rect[eye][2], rect[eye][3]);
+        return false;
+    }
+    const UINT sub = at.sub;
     std::vector<D3D12_RESOURCE_BARRIER> to, back;
     auto move = [&](ID3D12Resource* res, UINT s1, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES into) {
         if (from == into) return;
@@ -15878,9 +15958,9 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
     };
-    move(store.resource, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!at.comp) move(at.resource, sub, roomState, D3D12_RESOURCE_STATE_COPY_DEST);
     move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    D3D12_TEXTURE_COPY_LOCATION dst{store.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+    D3D12_TEXTURE_COPY_LOCATION dst{at.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     dst.SubresourceIndex = sub;
     const D3D12_BOX box{
@@ -15889,13 +15969,15 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
         !safe_copy(kSiteHandBack, dst, rect[eye][0], rect[eye][1], 0, src, &box))
         return false;
     Own own;
+    if (at.comp) comp_need(l, ls, *at.comp, D3D12_RESOURCE_STATE_COPY_DEST);  // (back to kCompRest at the close)
     if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     copyRegionOriginal(l, &dst, rect[eye][0], rect[eye][1], 0, &src, &box);
     if (!back.empty()) barrierOriginal(l, static_cast<UINT>(back.size()), back.data());
     bump(kHandBacks);
+    if (at.comp) compHanded.store(true, std::memory_order_relaxed);
     if (say(kSayHandBack, 8))
-        logf("d3d12 multiview: dlss: focus view %d's upscaled image put into room texture %p's slice 1 (%ux%u at %u,0)",
-             eye, static_cast<void*>(room), box.right, box.bottom, rect[eye][0]);
+        logf("d3d12 multiview: dlss: focus view %d's upscaled image put into room texture %p's %s (%ux%u at %u,0)", eye,
+             static_cast<void*>(room), at.comp ? "focus texture" : "slice 1", box.right, box.bottom, rect[eye][0]);
     return true;
 }
 
@@ -18845,6 +18927,11 @@ const char* deferred_ours(const AaJob& j, const FinalCapture& f, FocusAaInputs& 
     g = slotGeometry[f.plan.slot % kFrames];
     ReleaseSRWLockShared(&geometryLock);
     if (!g.eyeW || !g.eyeH) return "deferred: no geometry in the final pass's slot";
+    // (focus textures: copies of the views at the final pass's size only, never another set's or slice 1's)
+    const uint64_t epoch = slotEpoch[f.plan.slot % kFrames].load(std::memory_order_relaxed);
+    if (d.epoch != epoch || v.epoch != epoch || post.sceneEpoch.load(std::memory_order_relaxed) != epoch)
+        return "deferred: our scene, depth or vectors copy was taken from another focus texture set than the final "
+               "pass's (a size change)";
     a.ours[0] = f.plan.sceneTex, a.ours[1] = d.tex.Get(), a.ours[2] = v.tex.Get();
     a.oursOut = f.plan.sceneTex;
     a.oursState = kSceneRest;
@@ -19149,6 +19236,10 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         return dropJobs("deferred: our list didn't reset");
     }
+    // (focus textures: our list moves none until a job's set does; each moved back to kCompRest before its close)
+    ListState& deferredState = state_of(l);
+    deferredState.compStates.clear();
+    deferredState.comp.reset();
     const uint64_t timedList = prof::begin(l);  // (the GPU profile: our list whole, and its parts below)
     uint64_t done = 0;
     if (f.plan.sceneTex && !mine.empty() && packingFound.load(std::memory_order_relaxed)) {
@@ -19209,6 +19300,8 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             deferred_exposure(l, j, a);
             prof::end(l, timedExposure, prof::kDeferredPrep);
         }
+        // (the job's list's set: its focus views read and handed back where that list drew them, never slice 1)
+        deferredState.comp = j.comp, deferredState.compEpoch = j.compEpoch, deferredState.compSlot = j.compSlot;
         spliceGameList = j.gameList;  // (the mod's upscaler matches the trigger's list: FocusUpscale::gameList)
         const uint64_t timed = prof::begin(l);
         const int ran = focus_aa(a);
@@ -19342,6 +19435,9 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         redrawn = true;
     }
     prof::end(l, timedList, prof::kDeferredList);
+    comp_close(l, deferredState);  // (COMMON again: the next list, any thread or queue, finds them there)
+    deferredState.compStates.clear();
+    deferredState.comp.reset();
     if (FAILED(l->Close())) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: our list didn't close");
@@ -20978,8 +21074,18 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
 }
 // Each frame, before its constants: whether the focus views go to focus textures this frame, and at which size. `g`
 // is changed to the size drawn there (not capped) while a set is in use.
+uint32_t compRefusedW = 0, compRefusedH = 0;  // the asked size a refusal was said at (0: none said)
+uint32_t compNoHand = 0;                      // frames the upscaler took focus inputs from a set and handed none back
+constexpr uint32_t kCompNoHandFrames = 30;
 void comp_frame(Geometry& g) {
+    const bool sourced = compSourced.exchange(false, std::memory_order_relaxed),
+               handed = compHanded.exchange(false, std::memory_order_relaxed);
+    compNoHand = compNow && sourced && !handed ? compNoHand + 1 : 0;
+    if (compNoHand >= kCompNoHandFrames)
+        comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames");
     if (!opts.focusTextures) {
+        compRefused.store(nullptr);
+        compRefusedW = compRefusedH = 0;
         if (compNow) {
             comp_say(false, "ace_multiview_focus_textures off", g, g.askedW, g.askedH, compNow.get(), false, 0);
             comp_drop();
@@ -21010,6 +21116,24 @@ void comp_frame(Geometry& g) {
         need = false;
     } else if (!msaa) {
         compMsaaSaid = false;
+    }
+    if (const char* refused = compRefused.load()) {  // (all or nothing: one look for the whole frame's focus views)
+        if (compRefusedW && (aW != compRefusedW || aH != compRefusedH)) {
+            compRefused.store(nullptr);  // (another asked size: tried again)
+            compRefusedW = compRefusedH = 0;
+        } else if (need) {
+            if (!compRefusedW) {
+                compRefusedW = aW, compRefusedH = aH;
+                char text[300];
+                std::snprintf(text, sizeof(text),
+                              "a reader can't take them (%s): every focus view drawn in slice 1 at its capped size "
+                              "until the asked size changes",
+                              refused);
+                comp_say(false, text, g, aW, aH, compNow.get(), false, atlasRooms);
+            }
+            if (compNow) comp_drop();
+            need = false;
+        }
     }
     const uint64_t gen = roomGeneration.load(std::memory_order_relaxed);
     const uint32_t nLive = roomsLive.load(std::memory_order_relaxed);
@@ -21820,6 +21944,9 @@ ID3D12Resource* focus_texture_of(ID3D12Resource* room) {
 void focus_textures_scale_off(bool off) {
     compScaleOff.store(off);
 }
+bool geometry_latest(Geometry& out) {
+    return geometry_now(out);
+}
 void focus_textures_size(uint32_t& w, uint32_t& h) {
     AcquireSRWLockShared(&compLock);
     w = compActive ? compActive->focusW : 0;
@@ -21888,9 +22015,9 @@ void set_touch(bool roomsOn, bool rootOn) {
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out) {
     out = {};
     Geometry g;
-    // (focus textures: the upscaler's input sized from the room, its hand-back into slice 1: neither made for them)
-    if (list && state_of(list).comp) return comp_skip(kCompSkipUpscaler), false;
-    if (!resource || !list || !(opts.stages & kStageDlss) || !is_active() || post_blocked() || !geometry_now(g))
+    // (focus textures: the rects at the size the list's focus views are drawn at, its set's)
+    if (!resource || !list || !(opts.stages & kStageDlss) || !is_active() || post_blocked() ||
+        !reader_geometry(state_of(list), g))
         return false;
     ID3D12Resource* room = nullptr;
     int how = 0;
@@ -21924,12 +22051,33 @@ bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, Foc
                 static_cast<void*>(resource));
         return false;
     }
-    const FocusStore store = focus_store(room, r);
-    out.room = store.resource;
-    out.subresource = store.sub(0);
+    ListState& ls = state_of(list);
+    FocusAt at;
+    if (!focus_at(ls, room, r, at)) {  // (a set without this room's texture: never slice 1's stale views)
+        if (say(kSaySource, 8))
+            logf("d3d12 multiview: dlss: room texture %p has no focus texture in this list's set: no focus source",
+                 static_cast<void*>(room));
+        return false;
+    }
+    out.room = at.resource;
+    out.key = room;
+    out.subresource = at.sub;
     out.how = how;
     out.format = r.format;
     focus_rects(g, out.rect, out.density);
+    if (at.comp) {  // (its state in this list: exact, the texture rests in kCompRest between lists)
+        out.state = comp_state(ls, at.resource);
+        out.stateFrom = 1;
+        compSourced.store(true, std::memory_order_relaxed);
+        bump(kFocusSources);
+        if (say(kSaySource, 8))
+            logf(
+                "d3d12 multiview: dlss: texture %p's focus views are in room texture %p's focus texture %p (%ux%u, "
+                "views %ux%u; state 0x%x in the list)",
+                static_cast<void*>(resource), static_cast<void*>(room), static_cast<void*>(at.resource), at.w, at.h,
+                g.focusW, g.focusH, static_cast<unsigned>(out.state));
+        return true;
+    }
     // Slice 1's state (it follows slice 0's: the barriers are mirrored): this list's barriers, else the state the list
     // closed last that moved it left it in; else not known (the caller copies nothing).
     D3D12_RESOURCE_STATES st{};
@@ -21990,13 +22138,24 @@ void forget_stage(ID3D12Resource* room) {  // (the room texture dropped)
 }  // namespace
 int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID3D12Resource* ours,
                D3D12_RESOURCE_STATES oursState) {
-    if (l && state_of(l).comp) return comp_skip(kCompSkipUpscaler), 0;
     Room r{};
-    if (!l || !ours || !src.room || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active() ||
-        post_blocked() || !room_of(static_cast<ID3D12Resource*>(src.room), &r) || r.samples != 1)
+    if (!l || !ours || !src.room || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active() || post_blocked())
         return 0;
-    auto* room = static_cast<ID3D12Resource*>(src.room);
-    if (!src.stateFrom) {
+    ListState& ls = state_of(l);
+    // Focus textures: a source names the list's set's texture; a room (slice 1) or another set's is refused.
+    Companion* comp = comp_by_tex(ls, src.room);
+    if (ls.comp && !comp) {
+        if (say(kSayCopyOut, 8))
+            logf(
+                "d3d12 multiview: dlss: source %p isn't a focus texture of this list's set (slice 1 or another set's): "
+                "focus view %d not copied out",
+                static_cast<void*>(src.room), eye);
+        return comp_skip(kCompSkipUpscaler), 0;
+    }
+    auto* room = comp ? comp->room : static_cast<ID3D12Resource*>(src.room);  // (the key: stages, logs)
+    if (!room_of(room, &r) || r.samples != 1) return 0;
+    ID3D12Resource* const from_res = comp ? comp->tex.Get() : room;
+    if (!comp && !src.stateFrom) {
         if (say(kSayCopyOut, 8))
             logf(
                 "d3d12 multiview: dlss: room texture %p's slice 1 state not known in this list (nor carried from a "
@@ -22004,8 +22163,9 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
                 static_cast<void*>(room), eye);
         return 0;
     }
-    const D3D12_RESOURCE_DESC rd = real_desc(room), od = ours->GetDesc();
+    const D3D12_RESOURCE_DESC rd = comp ? comp->tex->GetDesc() : real_desc(room), od = ours->GetDesc();
     if (!copy_compatible(od.Format, rd.Format) || planar_format(od.Format)) {
+        if (comp) comp_refuse("the upscaler's input texture can't take a focus texture's format");
         if (say(kSayCopyOut, 8))
             logf(
                 "d3d12 multiview: dlss: room texture %p fmt %d can't be copied into a texture of fmt %d: focus view "
@@ -22062,11 +22222,11 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         back.push_back(b);
     };
-    move(room, src.subresource, src.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!comp) move(room, src.subresource, src.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     move(ours, 0, oursState, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst{ours, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-        from{room, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    from.SubresourceIndex = src.subresource;
+        from{from_res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    from.SubresourceIndex = comp ? 0 : src.subresource;
     const D3D12_BOX box{rect[0], rect[1], 0, rect[0] + w, rect[1] + h, 1};
     {
         const D3D12_TEXTURE_COPY_LOCATION staged{stage.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -22077,6 +22237,7 @@ int focus_copy(ID3D12GraphicsCommandList* l, const FocusSource& src, int eye, ID
             return 0;
     }
     Own own;
+    if (comp) comp_need(l, ls, *comp, D3D12_RESOURCE_STATE_COPY_SOURCE);  // (back to kCompRest at the list's close)
     if (!to.empty()) barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
     if (!depth) {
         copyRegionOriginal(l, &dst, 0, 0, 0, &from, &box);
@@ -22100,13 +22261,17 @@ int focus_hand_back(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput,
     if (!list || !gameOutput || !ours || eye < 0 || eye > 1 || !(opts.stages & kStageDlss) || !is_active() ||
         post_blocked())
         return 0;
-    if (state_of(list).comp) return comp_skip(kCompSkipUpscaler), 0;
     return hand_back_as(list, gameOutput, eye, ours, oursState, -1);
 }
 // (`known`: the state the caller knows the room texture is in now, -1: as this list's barriers left it; neither known:
 // refused, never a guessed state)
 int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, int eye, ID3D12Resource* ours,
                  D3D12_RESOURCE_STATES oursState, int32_t known) {
+    if (room_of(gameOutput) && state_of(list).comp) {  // (focus textures: the room's state isn't needed)
+        if (write_focus(list, gameOutput, D3D12_RESOURCE_STATE_COMMON, eye, ours, oursState)) return 1;
+        bump(kHandBacksDropped);
+        return 0;
+    }
     if (room_of(gameOutput)) {
         D3D12_RESOURCE_STATES st{};
         const char* bookWhy = "";
@@ -22857,7 +23022,7 @@ int focus_aa(const FocusAaInputs& in) {
         g = slotGeometry[static_cast<uint32_t>(in.geometrySlot) % kFrames];
         ReleaseSRWLockShared(&geometryLock);
         if (!g.focusW || !g.focusH) return aa_refuse("no focus geometry in the final pass's slot", in.eye);
-    } else if (!geometry_now(g)) {
+    } else if (!reader_geometry(state_of(in.list), g)) {  // (focus textures: the list's set's size)
         return aa_refuse("no focus geometry yet", in.eye);
     }
     const bool oursPath = in.ours[0] && in.ours[1] && in.ours[2] && in.oursOut;
@@ -22904,8 +23069,10 @@ int focus_aa(const FocusAaInputs& in) {
         !aa_texture(d.Get(), me.depth, w, h, formats[1], false, read) ||
         !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], false, read) ||
         !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
-        !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE))
+        !aa_texture(d.Get(), me.output, w, h, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
+        if (state_of(in.list).comp) comp_refuse("focus AA: a texture of ours at the focus textures' size not made");
         return aa_refuse("a texture of ours not made (the memory guard, or a format refused)", in.eye);
+    }
     if (remade || (!me.view && !strict)) {
         if (me.view) fsr::release12(me.view, frames.load());
         me.view = nullptr;
@@ -22926,6 +23093,7 @@ int focus_aa(const FocusAaInputs& in) {
         return me.view != nullptr;
     };
     if (!strict && !fsr_view()) {
+        if (state_of(in.list).comp) comp_refuse("focus AA: FSR refused a context at the focus textures' size");
         char t[96];
         std::snprintf(t, sizeof(t), "FSR refused a %ux%u context (result 0x%08x)", w, h, fsrResult);
         return aa_refuse(t, in.eye);
