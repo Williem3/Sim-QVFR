@@ -104,15 +104,17 @@ struct Options {
     float focusAaMotionScale[2] = {1, 1};  // the mod's: the game's vectors times this are eye render pixels
     bool focusAaJitterLog = false;
     bool sliceCopies = true;
-    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): our optional buffers (the debug
-    // images, the slice probe, focus culling's) are made only while the process's usage plus them stays under this
-    // share of its budget (vramGuardRooms: the rest too); over the OS's budget itself for 0.5 s sheds: nothing new of
-    // the optional ones, focus culling's buffers let go, the focus views kept, until the usage is under 97% of the
+    // The video memory guard ([experiment] ace_multiview_vram_guard_percent, 0 off): our optional buffers (the slice
+    // probe, focus culling's, frame generation's inputs) are made only while the process's usage plus them stays under
+    // this share of its budget (vramGuardRooms: the rest too); over the OS's budget itself for 0.5 s sheds: nothing new
+    // of the optional ones, focus culling's buffers let go, the focus views kept, until the usage is under 97% of the
     // budget for 10 s (VramGuard; a third shed in a minute holds 30 s more). Past the guard alone never sheds.
     uint32_t vramGuardPercent = 85;
     // [experiment] ace_multiview_vram_guard_rooms (0 by default): 0, the guard leaves out only our optional buffers
-    // (the debug images, the slice probe, focus culling's); a room's second slice and the textures a focus view needs
-    // are made past it (logged), since one left out loses the focus views for that texture's life. 1: as before.
+    // (the slice probe, focus culling's, frame generation's inputs); a room's second slice and the textures a focus
+    // view needs are made past it (logged), since one left out loses the focus views for that texture's life. 1: as
+    // before, but for the focus image and its copy, made past it either way (left out, the focus area is lost or
+    // frozen).
     bool vramGuardRooms = false;
     // The check ([experiment] ace_multiview_check, off by default): at each focus image phase change and every 5 s, a
     // small readback of the focus image and the eye over the box edge (and the tonemap input's slices), logged; the
@@ -445,6 +447,16 @@ uint64_t vram_refused();  // things of ours the guard left out so far
 // (the tests) ace_multiview_vram_guard_rooms: true, the guard leaves rooms and the focus views' textures out as before
 void set_vram_guard_rooms(bool asBefore);
 uint64_t vram_past();  // the focus views' own made past the guard so far
+// (the tests) the focus image and its copy optional to the guard as before (the control); the next `n` creations of
+// the focus image's textures fail as a full heap answers; its creations that failed so far (the image, stage, copy).
+void focus_image_old_rule(bool on);
+void focus_image_fail_next(uint32_t n);
+uint32_t focus_image_failures();
+// (the tests) the focus image and its stage let go (the next one is a first); the guard's answer now for 1 MB of each
+// optional kind (the slice probe, focus culling's, frame generation's: how many refused) and of the focus image and
+// its copy (how many made), the counts put back.
+void focus_image_release();
+void vram_kinds(int& optionalRefused, int& focusImageMade);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.

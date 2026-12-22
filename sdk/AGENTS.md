@@ -443,18 +443,23 @@ pass and switches them in. What each side does:
   ...`), `_rooms_extra` (0 by default: render targets and depth only; 1: rooms for UAV and plain
   atlas textures too), `_slice_copies` (the game's copies between room textures made for slice 1 too). `memory: the process uses N of B MB of video memory ...` each second.
   Memory guard (`[experiment] ace_multiview_vram_guard_percent`, 85 by default, 0 off): past that share of the OS
-  budget the core's **optional** buffers (the debug images, the slice probe, focus culling's) are left out (`memory:
-  <what> (N MB) not made: ...`, up to 8 a kind). A room's second slice and every texture a focus view needs (veils,
-  hand-backs, depth stages, the heap tail, the final pass's, focus AA's, masks', the argument ring) are made past it
-  (`ace_multiview_vram_guard_rooms=0`, the default since 2026-12-19): one left out keeps its passes off the focus views
-  for that texture's whole life (ACE's MSAA x4 made live at 98% of the budget lost the focus area). Lines: `memory: a
-  room texture WxH fmt F samples S flags 0xX (second slice N MB) made past the guard ...` (48 at most), `memory: <what>
-  (N MB) made past the guard: ...` (4 a kind), and the per-second `memory: ...; N thing(s) of ours left out by it, M
-  of the focus views' own made past it`. `ace_multiview_vram_guard_rooms=1` leaves them out as before (`memory: a room
-  texture ... left out by the guard: made as the game asked, its passes get no focus views`). Past it alone never
-  pauses anything (a game may sit at 95% of its budget a whole race). A room or texture of the focus views' own that
-  would take the process past the OS's budget itself first sheds at once, before it is made (`memory: <what> (N MB)
-  would take the process past the OS's budget (U + N > B MB): SHEDDING now, before it is made: ...`); the room's own
+  budget the core's **optional** buffers (the slice probe, focus culling's, frame generation's inputs) are left out
+  (`memory: <what> (N MB) not made: ...`, up to 8 a kind). A room's second slice and every texture a focus view needs
+  (veils, hand-backs, depth stages, the heap tail, the final pass's, focus AA's, masks', the argument ring) are made
+  past it (`ace_multiview_vram_guard_rooms=0`, the default since 2026-12-19): one left out keeps its passes off the
+  focus views for that texture's whole life (ACE's MSAA x4 made live at 98% of the budget lost the focus area).
+  Lines: `memory: a room texture WxH fmt F samples S flags 0xX (second slice N MB) made past the guard ...` (48 at
+  most), `memory: <what> (N MB) made past the guard: ...` (4 a kind), and the per-second `memory: ...; N thing(s) of
+  ours left out by it, M of the focus views' own made past it`. `ace_multiview_vram_guard_rooms=1` leaves them out as
+  before (`memory: a room texture ... left out by the guard: made as the game asked, its passes get no focus views`).
+  The focus image that `debug_image` answers and the copy it is made from are made past the guard with either setting
+  (one left out lost the focus area, or froze it at the old box, on a live focus size change): `focus image: WxH made
+  for the new focus size (was WxH), past the guard: yes|no`; one that can't be made keeps the old one, the eyes alone,
+  asked again every 30 frames (`focus image: <what> WxH not made (...)`, then `... made after N failure(s)`). Past it
+  alone never pauses anything (a game may sit at 95% of its budget a whole race). A room or texture of the focus
+  views' own that would take the process past the OS's budget itself first sheds at once, before it is made
+  (`memory: <what> (N MB) would take the process past the OS's budget (U + N > B MB): SHEDDING now, before it is made:
+  ...`); the room's own
   line then gives the usage right after it was made. Over the OS's budget itself for 0.5 s (the eviction risk) the core
   sheds: nothing new of its own optional buffers is made and those are let go (focus culling's: culling off, the focus
   views drawn from the eyes' culling), while the focus views stay on (pausing them would free nothing): `memory: over
