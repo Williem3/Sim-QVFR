@@ -3650,6 +3650,9 @@ struct PackingCapture {
 bool aa_auto();
 void aa_trace_keep(const D3D12_SHADER_BYTECODE& cs);  // (mv12_aa_trace's compute shaders, below)
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
+    // (a pipeline made at a released one's address isn't it: focus culling's record of the old one goes even while
+    // culling is off now, or cs_hash names this one by the old shader: live eyes' rules, the trace, the logs)
+    if (object && !ownCalls) cull_forget(object);
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     if (object && !ownCalls && opts.liveEyes) live_pipe_note(object, {}, {}, cs);
     if (object && !ownCalls && opts.aaTrace) aa_trace_keep(cs);
