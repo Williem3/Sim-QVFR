@@ -237,6 +237,11 @@ void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
 // focus draws take): the launch eye size and the live size (0, 0: the launch size). False: not known (no geometry yet,
 // or live eyes off). The game's upscaler evaluation on that list is told by it (its jitter in the region's pixels).
 bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// The mod's upscaler knowingly waits for eye `eye`'s feature (why 1-4, HandWait): a focus-texture set's wait for its
+// first hand-back doesn't count this frame (bounded at kHandAllowMs).
+void focus_upscale_wait(int eye, int why);
+// (the tests' control) the mod's waits not allowed for: the hand-back clock as before.
+void focus_upscale_wait_off_for_tests(bool off);
 // (the tests) the control: copies between a room and a texture of one of its eyes left as the game gave them; and the
 // counts of those moved and of eye textures cleared outside the region.
 void live_eye_copy_old_for_tests(bool on);
@@ -547,6 +552,10 @@ uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& cod
 // (the tests) the share the focus views are drawn at for a render scale asked, and the focus upscale gate's runs it made.
 float comp_share_for_tests(float renderScale, uint64_t& gateRuns);
 void focus_textures_settle_ms(uint32_t ms);
+// (the tests) video memory at a set's size change: 0 measured, 1 short (the old set let go first), 2 room; holdOff: the
+// control, the focus image not held while a drop-first change waits. drop_waiting: one waits now (the image held).
+void focus_textures_memory_for_tests(int shortOrRoom, bool holdOff);
+bool focus_textures_drop_waiting();
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);
 // The focus geometry the latest frame published (its focus size, capped, in focus textures); false: none yet.

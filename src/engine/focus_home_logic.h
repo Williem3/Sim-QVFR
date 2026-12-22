@@ -224,8 +224,9 @@ struct FocusTexturesPlan {
     uint64_t retryAt = 0;    // (a frame) the once-only retry after the old set went; 0: none
     uint64_t retryWaitMs() const { return kRetryMs[failCount ? std::min<uint32_t>(failCount, 3) - 1 : 0]; }
 
+    // dropNow: video memory short, a set no longer needed is let go without the settle (its memory back sooner).
     TexAction step(bool needed, uint32_t sw, uint32_t sh, uint64_t nowMs, uint64_t frame, bool roomsChanged,
-                   bool freed = false) {
+                   bool freed = false, bool dropNow = false) {
         if (!needed) sw = sh = 0;
         if (needed != wanted || sw != wantW || sh != wantH) {
             wanted = needed;
@@ -234,7 +235,7 @@ struct FocusTexturesPlan {
             wantSince = nowMs;
         }
         const bool settled = nowMs - wantSince >= settleMs;
-        if (!needed) return on && settled ? TexAction::kDrop : TexAction::kKeep;
+        if (!needed) return on && (settled || dropNow) ? TexAction::kDrop : TexAction::kKeep;
         if (on && sw == w && sh == h) return roomsChanged ? TexAction::kMake : TexAction::kKeep;
         if (!settled) return TexAction::kKeep;
         if (failed && sw == failW && sh == failH) {
@@ -272,6 +273,76 @@ struct FocusTexturesPlan {
         w = h = 0;
     }
 };
+
+// Video memory short at a size change of the set in use: the old set and the new one together would pass 90% of the
+// OS's budget (`usage` holds the old one already). Then the old one is let go first. (Appended 2026-12-22.)
+inline bool drop_first_needed(uint64_t usage, uint64_t budget, uint64_t newBytes) {
+    return budget && usage + newBytes > budget / 10 * 9;
+}
+// The new set's bytes, from the set in use's at its size (the same rooms and formats: bytes go with the area).
+inline uint64_t set_bytes_at(uint64_t bytes, uint32_t w, uint32_t h, uint32_t newW, uint32_t newH) {
+    return w && h ? static_cast<uint64_t>(static_cast<double>(bytes) * newW * newH / (double(w) * h)) : bytes;
+}
+// The wait of a drop-first size change: the old set let go, the new one made once nothing holds the old any more (the
+// game's lists that recorded with it submitted or reset) and its textures left the grave (`graveFrames` after that,
+// when the GPU is done with them), the last good focus image held meanwhile. Bounded: past kDropFirstMaxFrames or
+// kDropFirstMaxMs, whichever comes first, the new set is made anyway (as before: old and new may overlap a moment).
+constexpr uint64_t kDropFirstMaxFrames = 60, kDropFirstMaxMs = 2000;
+enum class DropStep : uint8_t { kWait, kMake, kTimeout };
+struct DropFirst {
+    bool on = false;
+    uint32_t oldW = 0, oldH = 0, w = 0, h = 0;  // the set let go, the one asked
+    uint64_t oldBytes = 0, usageBefore = 0, budget = 0;
+    uint64_t startFrame = 0, startMs = 0, freedFrame = 0;  // freedFrame: the first frame nothing held the old set
+    void start(uint32_t fromW, uint32_t fromH, uint32_t toW, uint32_t toH, uint64_t bytes, uint64_t usage,
+               uint64_t budgetBytes, uint64_t frame, uint64_t nowMs) {
+        *this = {true, fromW, fromH, toW, toH, bytes, usage, budgetBytes, frame, nowMs, 0};
+    }
+    DropStep step(bool oldHeld, uint64_t frame, uint64_t nowMs, uint64_t graveFrames,
+                  uint64_t maxFrames = kDropFirstMaxFrames, uint64_t maxMs = kDropFirstMaxMs) {
+        if (!oldHeld && !freedFrame) freedFrame = frame;
+        if (freedFrame && frame >= freedFrame + graveFrames + 1) return DropStep::kMake;
+        if (frame >= startFrame + maxFrames || nowMs >= startMs + maxMs) return DropStep::kTimeout;
+        return DropStep::kWait;
+    }
+};
+
+// A set's wait for its first hand-back: refused when none came kHandNoneFrames frames and `noHandMs` after one could be
+// expected. Frames in which the mod said its upscaler knowingly waits (SqvfrD3D12MultiView::focus_upscale_wait: a size
+// that rests, old features released first, the NGX budget, a feature being made) don't count: the clock starts again
+// after them. Bound: kHandAllowMs (and kHandNoneFrames frames) after the set's first use it is refused all the same, so
+// a set never handed back goes even while the mod keeps saying it waits. (Appended 2026-12-22.)
+constexpr uint64_t kHandNoneFrames = 30, kHandAllowMs = 10000;
+enum class HandVerdict : uint8_t { kKeep, kRefuse, kRefuseBound };
+struct HandWait {
+    uint32_t w = 0, h = 0;  // the set's size (another one starts over)
+    bool started = false;
+    uint64_t firstFrame = 0, firstMs = 0;  // its first use
+    uint64_t frame = 0, ms = 0;            // the clock: from the first use, or the end of the mod's last wait
+    int allowed = 0;                       // the mod's last wait allowed for (its why; 0 none)
+    uint64_t allowedMs = 0;                // ms allowed for in all
+    // Each frame while a set without a hand-back is in use: sourced (inputs taken from it this frame), modWaits (the
+    // mod said it waits within the last few frames: its why, else 0).
+    HandVerdict step(bool sourced, int modWaits, uint64_t f, uint64_t t, uint64_t noHandMs,
+                     uint64_t allowMs = kHandAllowMs) {
+        if (!started && sourced) started = true, firstFrame = frame = f, firstMs = ms = t;
+        if (!started) return HandVerdict::kKeep;
+        if (modWaits) {
+            allowedMs += t > ms ? t - ms : 0;
+            allowed = modWaits, frame = f, ms = t;
+        }
+        if (f - firstFrame >= kHandNoneFrames && t - firstMs >= allowMs) return HandVerdict::kRefuseBound;
+        if (!modWaits && f - frame >= kHandNoneFrames && t - ms >= noHandMs) return HandVerdict::kRefuse;
+        return HandVerdict::kKeep;
+    }
+};
+inline const char* hand_wait_name(int why) {
+    return why == 1   ? "a new size resting"
+           : why == 2 ? "old features released first (video memory short)"
+           : why == 3 ? "the NGX budget"
+           : why == 4 ? "a feature being made"
+                      : "none";
+}
 
 // Why a report after the first one for the same sizes and rooms.
 enum class HomeWhy : uint8_t { kNone, kMoved, kSettled };

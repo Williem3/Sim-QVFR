@@ -13,6 +13,13 @@ extern std::atomic<uint64_t> compSettleMs;
 extern FocusTexturesPlan compPlan;
 extern std::shared_ptr<const CompSet> compNow;
 extern std::weak_ptr<const CompSet> compFreedWatch;
+// Video memory short at a set's size change: the old set let go first, the new one made once the GPU is done with it
+// (DropFirst), the last good focus image held meanwhile (final_publish reads compDropHold).
+extern DropFirst compDropFirst;
+extern std::atomic<bool> compDropHold;
+extern std::atomic<int> compDropShortForTests;     // (the tests) 0 measured, 1 short, 2 room
+extern std::atomic<bool> compDropHoldOffForTests;  // (the tests' control: the image not held while it waits)
+extern std::atomic<bool> compModWaitOffForTests;   // (the tests' control: the mod's waits not allowed for)
 // A set replaced (frame()'s publication): said once when lists closed and not submitted still hold it kCompHeldFrames
 // later (a list that used a set keeps it until it is submitted or reset: it may still be executed).
 struct CompRetired {

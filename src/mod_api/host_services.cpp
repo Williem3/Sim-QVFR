@@ -1334,6 +1334,16 @@ int32_t mv12_list_eye_region(void* list, uint32_t* out) {
     std::memcpy(out, v, sizeof(v));
     return known ? 1 : 0;
 }
+// The mod's upscaler knowingly waits for an eye's feature (a set's hand-back clock doesn't count it).
+int32_t mv12_focus_upscale_wait(int32_t eye, int32_t why) {
+    if (eye < 0 || eye > 1 || why < SQVFR_FOCUS_WAIT_SIZE_RESTS || why > SQVFR_FOCUS_WAIT_MAKING) return 0;
+    try {
+        mv12::focus_upscale_wait(eye, why);
+    } catch (...) {
+        return 0;
+    }
+    return 1;
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1369,7 +1379,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_set_eye_region,
                                               mv12_drawn_eye_region,
                                               mv12_set_live_constants,
-                                              mv12_list_eye_region};
+                                              mv12_list_eye_region,
+                                              mv12_focus_upscale_wait};
     return &table;
 }
 

@@ -523,6 +523,16 @@ float comp_share_for_tests(float renderScale, uint64_t& gateRuns) {
 void focus_textures_settle_ms(uint32_t ms) {
     compSettleMs.store(ms);
 }
+void focus_upscale_wait_off_for_tests(bool off) {
+    compModWaitOffForTests.store(off);
+}
+void focus_textures_memory_for_tests(int shortOrRoom, bool holdOff) {
+    compDropShortForTests.store(shortOrRoom);
+    compDropHoldOffForTests.store(holdOff);
+}
+bool focus_textures_drop_waiting() {
+    return compDropHold.load();
+}
 void focus_textures_fail_next(uint32_t n) {
     compFailNext.store(n);
 }

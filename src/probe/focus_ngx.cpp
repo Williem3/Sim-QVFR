@@ -34,28 +34,83 @@ std::mutex budgetLock;
 CreationBudget budget;
 BudgetRules budgetRules;
 BudgetWait budgetSaid = BudgetWait::kNone;
+const char* use_name(BudgetUse use) {
+    return use == BudgetUse::kMode ? "a focus mode" : use == BudgetUse::kSize ? "a focus size" : "other";
+}
+void expire_holds(uint64_t now) {  // (budgetLock held)
+    for (int u = 0; u < kBudgetHolders; ++u) {
+        const BudgetHold h = budget.holds[u];
+        if (!h.n || now < h.atMs + budgetRules.holdMs) continue;
+        budget.holds[u] = {};
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: not used in %llu ms (%u still kept in all)",
+             h.n, use_name(static_cast<BudgetUse>(u)), static_cast<unsigned long long>(budgetRules.holdMs),
+             budget.held());
+    }
+}
+void say_wait(BudgetWait w, unsigned n, const char* who, uint64_t now) {  // (budgetLock held)
+    if (budgetSaid == w) return;
+    budgetSaid = w;
+    logf(
+        "focus dlss: budget: %u creation(s) for %s wait: %u made this minute (of %u, the last %u kept for a focus "
+        "mode), %u this session (of %u), %u kept for decisions: %s (one budget for every NGX feature of ours in this "
+        "process; what runs stays drawn)",
+        n, who ? who : "?", budget.this_minute(now), budgetRules.perMinute, budgetRules.modeRoom, budget.made,
+        budgetRules.perSession, budget.held(),
+        w == BudgetWait::kMinute ? "until the minute frees one" : "until the next launch");
+}
 }  // namespace
-bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait, bool dlaa) {
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait, bool dlaa, bool focus) {
     std::lock_guard<std::mutex> hold(budgetLock);
     const uint64_t now = GetTickCount64();
+    expire_holds(now);
+    // A focus view's feature uses a creation a decision kept (no new look at the room: the decision had it).
+    if (focus && n == 1 && budget.held()) {
+        if (wait) *wait = BudgetWait::kNone;
+        if (charge) budget.use_hold(now), budgetSaid = BudgetWait::kNone;
+        return true;
+    }
     uint64_t freeAt = 0;
-    const BudgetWait w = budget.room(n, now, budgetRules, &freeAt, dlaa);
+    const BudgetWait w = budget.room_for(n, now, BudgetUse::kOther, budgetRules, &freeAt, dlaa);
     if (wait) *wait = w;
     if (w == BudgetWait::kNone) {
         if (charge) budget.charge(n, now);
         if (charge) budgetSaid = BudgetWait::kNone;
         return true;
     }
-    if (budgetSaid != w) {
-        budgetSaid = w;
-        logf(
-            "focus dlss: budget: %u creation(s) for %s wait: %u made this minute (of %u), %u this session (of %u): %s "
-            "(one budget for every NGX feature of ours in this process; what runs stays drawn)",
-            n, who ? who : "?", budget.this_minute(now), budgetRules.perMinute, budget.made, budgetRules.perSession,
-            w == BudgetWait::kMinute ? "until the minute frees one" : "until the next launch");
-    }
+    say_wait(w, n, who, now);
     (void)freeAt;
     return false;
+}
+bool creation_reserve(BudgetUse use, unsigned n, const char* who, BudgetWait* wait, bool dlaa) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    const uint64_t now = GetTickCount64();
+    expire_holds(now);
+    const uint32_t had = budget.holds[static_cast<int>(use)].n;
+    const BudgetWait w = budget.reserve(use, n, now, budgetRules, nullptr, dlaa);
+    if (wait) *wait = w;
+    if (w != BudgetWait::kNone) {
+        if (had)
+            logf("focus dlss: budget: %u creation(s) kept for %s given back: superseded by a decision that waits", had,
+                 use_name(use));
+        say_wait(w, n, who, now);
+        return false;
+    }
+    budgetSaid = BudgetWait::kNone;
+    if (n)
+        logf(
+            "focus dlss: budget: %u creation(s) kept for %s (%s%u given back): %u made this minute (of %u), %u this "
+            "session (of %u), %u kept in all",
+            n, who ? who : use_name(use), had ? "replacing its earlier ones, " : "", had, budget.this_minute(now),
+            budgetRules.perMinute, budget.made, budgetRules.perSession, budget.held());
+    else if (had)
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: its decision needs none", had, use_name(use));
+    return true;
+}
+void creation_give_back(BudgetUse use, const char* why) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    if (const uint32_t n = budget.give_back(use))
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: %s (%u still kept in all)", n, use_name(use),
+             why ? why : "?", budget.held());
 }
 BudgetState budget_state() {
     std::lock_guard<std::mutex> hold(budgetLock);
@@ -63,6 +118,7 @@ BudgetState budget_state() {
     s.made = budget.made;
     s.thisMinute = budget.this_minute(GetTickCount64());
     s.rules = budgetRules;
+    s.held = budget.held();
     return s;
 }
 void budget_reset_for_tests(const BudgetRules& rules) {
@@ -2152,7 +2208,7 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                                                             : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
     if (!hooked.load())
         return nullptr;
-    if (!creation_budget(1, "a focus feature", true, nullptr, pair == mv12::UpscalePair::kDlaa)) {  // (waits)
+    if (!creation_budget(1, "a focus feature", true, nullptr, pair == mv12::UpscalePair::kDlaa, true)) {  // (waits)
         if (overBudget) *overBudget = true;
         return nullptr;
     }

@@ -3856,8 +3856,8 @@ void d3d12_multiview_append() {
         olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, list_eye_region));
         const bool olderReaches =
             offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) <= olderCore.size;
-        const bool appended =
-            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) == sizeof(SqvfrD3D12MultiView);
+        const bool appended = offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) ==
+                              offsetof(SqvfrD3D12MultiView, focus_upscale_wait);  // (the next append follows it)
         uint32_t out[4] = {7, 7, 7, 7};
         const int32_t idle = t->list_eye_region ? t->list_eye_region(nullptr, out) : -1;
         const int32_t noOut = t->list_eye_region ? t->list_eye_region(nullptr, nullptr) : -1;
@@ -3880,6 +3880,33 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate list-eye-region control: the table read at this core's size reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches list_eye_region");
+    }
+    {  // The mod's upscaler waits (appended 2026-12-22): focus_upscale_wait after list_eye_region, the table's new end.
+        // A core's table cut before it (every core up to list_eye_region) doesn't reach it: the mod doesn't call it and
+        // the core's 1 s hand-back rule stands as it was. Bad eye or why: 0; a good one: 1.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_upscale_wait));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) ==
+                              sizeof(SqvfrD3D12MultiView);
+        const int32_t good = t->focus_upscale_wait ? t->focus_upscale_wait(0, SQVFR_FOCUS_WAIT_BUDGET) : -1;
+        const int32_t badEye = t->focus_upscale_wait ? t->focus_upscale_wait(2, SQVFR_FOCUS_WAIT_BUDGET) : -1;
+        const int32_t badWhy = t->focus_upscale_wait ? t->focus_upscale_wait(1, 9) : -1;
+        const bool whys = SQVFR_FOCUS_WAIT_SIZE_RESTS == 1 && SQVFR_FOCUS_WAIT_MAKING == 4;
+        const bool ok = !olderReaches && appended && good == 1 && badEye == 0 && badWhy == 0 && whys;
+        std::printf(
+            "mod_api gate focus-upscale-wait: older core reaches=%d; appended=%d; good=%d bad eye=%d bad why=%d; whys "
+            "1..4=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, good, badEye, badWhy, whys ? 1 : 0, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: focus_upscale_wait appended after list_eye_region; an older core doesn't reach it; bad "
+              "arguments refused");
+        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) <=
+                                  static_cast<size_t>(t->size);
+        std::printf("mod_api gate focus-upscale-wait control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_upscale_wait");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
