@@ -620,7 +620,8 @@ endif()
 set(SIM_QVFR_AC_SOURCES src/games/ac/mod_main.cpp src/games/ac/mod_probe.cpp src/games/ac/mod_w0.cpp
   src/games/ac/mod_w0_stretch.cpp src/games/ac/mod_w1.cpp src/games/ac/mod_w2.cpp src/games/ac/mod_w4.cpp
   src/games/ac/mod_w5.cpp src/games/ac/mod_hooks.cpp src/games/ac/mod_asked_copy.cpp
-  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp
+  src/games/ac/mod_layout_probe.cpp src/games/ac/mod_mask.cpp src/games/ac/mod_gate.cpp src/games/ac/mod_fence.cpp
+  src/games/ac/mod_resolve_watch.cpp
   src/games/ac/mod_fg_probe.cpp src/games/ac/mod_jitter.cpp src/games/ac/mod_fgen.cpp src/games/ac/mod_upscale.cpp
   src/games/ac/mod_cars.cpp src/games/ac/mod_cars_live.cpp src/games/ac/mod_look.cpp
   src/games/ac/mod_resolve_fix.cpp src/games/ac/mod_upscale_watch.cpp src/games/ac/mod_player.cpp)
