@@ -382,6 +382,7 @@ enum Said {
     kSayCompHeld,        // (... a replaced set still held by lists closed and not submitted)
     kSayCompKept,        // (... rooms checked again, every texture reused: the set and its epoch kept)
     kSayCompFreed,       // (... the set let go after a failed larger one: freed, that size asked again)
+    kSayCompView,        // (... a room read through a view other than a 2D one of its only mip: how it is remade)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3809,8 +3810,14 @@ std::atomic<uint32_t> compNoHandNow{0};     // (the old rule's count, read by th
 std::atomic<uint32_t> compNoHandMs{1000};   // a set's wait for its first hand-back: kCompHoldFrames and this long
 std::atomic<bool> compOldHand{false};       // (the tests' control: the count reset by any frame, the hold on each one)
 // (the tests' controls, each the rule before it: rooms of every size counted, no set kept when every texture is reused,
-// past the guard with nothing new, the hold by the set's epoch alone)
-enum : uint32_t { kCompOldCount = 1, kCompOldKeep = 2, kCompOldPast = 4, kCompOldHold = 8 };
+// past the guard with nothing new, the hold by the set's epoch alone, a room read only through a 2D view of its top mip)
+enum : uint32_t {
+    kCompOldCount = 1,
+    kCompOldKeep = 2,
+    kCompOldPast = 4,
+    kCompOldHold = 8,
+    kCompOldView = 32
+};
 std::atomic<uint32_t> compOldRooms{0};
 bool comp_old(uint32_t bit) {
     return (compOldRooms.load(std::memory_order_relaxed) & bit) != 0;
@@ -7479,8 +7486,10 @@ bool is_typeless(DXGI_FORMAT f) {
 
 DXGI_FORMAT readable(DXGI_FORMAT f);
 // A shader view of focus texture `c` for a reader that viewed its room with `rec`: the reader's format (else the
-// texture's, made readable), its one mip and slice. False: no typed format to read it in.
-bool comp_srv(const Companion& c, const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+// texture's, made readable), its one mip and slice; with `fit` (comp_view_fit's), multisampled where the game's view
+// of its single-sample room is (its one sample), of the game's plane. False: no typed format to read it in.
+bool comp_srv(const Companion& c, const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW_DESC& v,
+              const CompView* fit = nullptr) {
     v = {};
     const DXGI_FORMAT made = c.tex->GetDesc().Format;
     const bool game = rec.hasDesc && rec.srv.Format != DXGI_FORMAT_UNKNOWN && !is_typeless(rec.srv.Format);
@@ -7506,8 +7515,13 @@ bool comp_srv(const Companion& c, const ViewRec& rec, D3D12_SHADER_RESOURCE_VIEW
             break;
     }
     v.Shader4ComponentMapping = game ? rec.srv.Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    v.Texture2D = {0, 1, 0, 0.0f};
+    const UINT plane = fit && game ? fit->plane : 0;
+    if (fit && fit->ms) {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    } else {
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Texture2D = {0, 1, plane, 0.0f};
+    }
     return v.Format != DXGI_FORMAT_UNKNOWN &&
            (!is_typeless(v.Format) || v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
             v.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
@@ -17127,7 +17141,28 @@ void composite_not_said(const ListState& s, const char* why, const PassTally& t,
 
 // Focus textures: the set refused for the pass the list is at (`why`: static text): every focus view in slice 1 at its
 // capped size from the next frame, this frame's focus image held. Its pipeline's hashes said once per pipeline.
-void comp_refuse_pass(const ListState& s, const char* why) {
+// A room's view as the refusal and the remade-view lines name it: its binding (UINT32_MAX: not named), the view as the
+// game made it, the room as it is.
+void comp_view_text(const ViewRec& rec, const Room& room, uint32_t binding, std::string& out) {
+    char b[400];
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& v = rec.srv;
+    const bool d2 = rec.hasDesc && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D,
+               a2 = rec.hasDesc && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    const UINT most = d2 ? v.Texture2D.MostDetailedMip : a2 ? v.Texture2DArray.MostDetailedMip : 0;
+    const UINT levels = d2 ? v.Texture2D.MipLevels : a2 ? v.Texture2DArray.MipLevels : 1;
+    const UINT first = a2 ? v.Texture2DArray.FirstArraySlice : 0, size = a2 ? v.Texture2DArray.ArraySize : 1;
+    char reg[48] = "an unnamed register";
+    if (binding != UINT32_MAX) std::snprintf(reg, sizeof(reg), "t%u space %u", binding & 0xffff, binding >> 16);
+    std::snprintf(b, sizeof(b),
+                  "binding %s: view dimension %d, format %d, first mip %u, mips %d, slices %u+%u, desc %s; room %p "
+                  "format %d, mips %u, samples %u",
+                  reg, rec.hasDesc ? static_cast<int>(v.ViewDimension) : -1,
+                  rec.hasDesc ? static_cast<int>(v.Format) : -1, most,
+                  levels == UINT(-1) ? -1 : static_cast<int>(levels), first, size, rec.hasDesc ? "yes" : "no (default)",
+                  static_cast<void*>(rec.resource), static_cast<int>(room.format), room.mips, room.samples);
+    out = b;
+}
+void comp_refuse_pass(const ListState& s, const char* why, const char* detail = nullptr) {
     comp_refuse(why, s.comp.get());
     post.transient[kTrComp].fetch_add(1, std::memory_order_relaxed);
     static std::mutex refusedSaidLock;
@@ -17139,9 +17174,10 @@ void comp_refuse_pass(const ListState& s, const char* why) {
     }
     if (!first) return;
     const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
-    logf("d3d12 multiview: focus textures: refused by pipeline %p (vs %016llx ps %016llx), set %llu: %s",
+    logf("d3d12 multiview: focus textures: refused by pipeline %p (vs %016llx ps %016llx), set %llu: %s%s%s%s",
          static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(h.first),
-         static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(s.compEpoch), why);
+         static_cast<unsigned long long>(h.second), static_cast<unsigned long long>(s.compEpoch), why,
+         detail ? " (" : "", detail ? detail : "", detail ? ")" : "");
 }
 // The guard: a pass made again over a focus texture only if every binding whose view we replace (a room's focus
 // texture, the scene copy) is either sampled at TEXCOORD as interpolated, or loaded at the target's own pixel
@@ -17150,6 +17186,7 @@ void comp_refuse_pass(const ListState& s, const char* why) {
 // why not (static text).
 struct CompReplaced {
     uint32_t binding = 0, w = 0, h = 0;  // space << 16 | register, the size of the texture we bind there
+    bool mip0 = false;  // the game's view covers lower mips: right only if every read is a same-pixel load of mip 0
 };
 const char* comp_guard_why(const ListState& s, const std::vector<CompReplaced>& replaced, uint32_t tw, uint32_t th) {
     const std::shared_ptr<const CompGuard> guard = comp_guard(s.gamePso);
@@ -17159,6 +17196,9 @@ const char* comp_guard_why(const ListState& s, const std::vector<CompReplaced>& 
     if (r.readsPosition) return "the guard: its pixel shader uses SV_Position other than as a load's own pixel";
     if (r.unknown) return "the guard: its pixel shader reads a texture whose binding can't be named";
     for (const CompReplaced& x : replaced) {
+        if (x.mip0 && !r.at_pixel_only(x.binding))
+            return "the guard: a binding we replace is a view of several mips read other than by a same-pixel load "
+                   "of mip 0 (the focus texture has one mip)";
         if (r.at_uv_only(x.binding)) continue;
         if (!r.at_pixel_only(x.binding))
             return "the guard: a binding we replace is read other than at TEXCOORD as interpolated or at the pixel "
@@ -17613,6 +17653,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
     if (!why && plan.comp) {
         std::vector<CompReplaced> replaced;
         const char* compWhy = nullptr;
+        std::string viewText, compDetail;
         for (uint32_t u = 0; u < nUses && !compWhy && !why; ++u) {
             const TableShape& ts = shape->params[uses[u].param];
             const HeapRec& heap = *uses[u].heap;
@@ -17625,6 +17666,13 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                 if (rec.kind == 2 && isRoom) compWhy = "a pass made again that writes a room through a UAV";
                 if (rec.kind != 1 || (!isRoom && rec.resource != sceneInput)) continue;
                 CompReplaced rep;
+                bool named = false;
+                for (const TableShape::SrvRange& r : ts.srvRanges)
+                    if (k >= r.offset && (r.count == UINT_MAX || k - r.offset < r.count)) {
+                        rep.binding = r.space << 16 | (r.base + (k - r.offset));
+                        named = true;
+                        break;
+                    }
                 if (Companion* c = isRoom && !sceneTakes(rec, room) ? comp_of(s, rec.resource) : nullptr)
                     rep.w = c->w, rep.h = c->h;
                 else if (sceneTex && (!isRoom || sceneTakes(rec, room)))
@@ -17636,22 +17684,40 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                         transient = kTrComp;
                         break;
                     }
-                    if (!topMip2d(rec)) compWhy = "a room read through a view other than a 2D view of its top mip";
-                }
-                bool named = false;
-                for (const TableShape::SrvRange& r : ts.srvRanges)
-                    if (k >= r.offset && (r.count == UINT_MAX || k - r.offset < r.count)) {
-                        rep.binding = r.space << 16 | (r.base + (k - r.offset));
-                        replaced.push_back(rep);
-                        named = true;
-                        break;
+                    // (a colour room the final pass reads as the scene copy keeps that rule: a 2D view of its top mip)
+                    const bool sceneRule = sceneTex && colour_rank(room.format) > 0;
+                    CompView cv = comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips,
+                                                room.samples);
+                    if ((comp_old(kCompOldView) || sceneRule) && !topMip2d(rec))
+                        cv = {CompViewFit::kRefused, false, 0,
+                              sceneRule ? "a colour room the scene copy stands for, read other than at its top mip "
+                                          "through a 2D view"
+                                        : "only a 2D view of its top mip taken (the old rule)"};
+                    rep.mip0 = cv.fit == CompViewFit::kTopIfMip0 && !comp_old(kCompOldView);
+                    if (cv.fit == CompViewFit::kRefused) {
+                        compWhy = "a room read through a view other than a 2D view of its top mip";
+                        comp_view_text(rec, room, named ? rep.binding : UINT32_MAX, compDetail);
+                        compDetail += ": ";
+                        compDetail += cv.why;
+                    } else if ((cv.ms || cv.fit == CompViewFit::kTopIfMip0 || cv.plane || !topMip2d(rec)) &&
+                               say(kSayCompView, 8)) {  // (only a view other than a plain 2D one of the top mip)
+                        comp_view_text(rec, room, named ? rep.binding : UINT32_MAX, viewText);
+                        logf(
+                            "d3d12 multiview: focus textures: pipeline %p reads a room through %s: remade over its "
+                            "focus texture as %s",
+                            static_cast<void*>(s.gamePso), viewText.c_str(),
+                            cv.fit == CompViewFit::kTop
+                                ? (cv.ms ? "a multisampled view of its one sample" : "a 2D view of its one mip")
+                                : "its one mip, if the guard finds only same-pixel loads of mip 0");
                     }
+                }
+                if (named) replaced.push_back(rep);
                 if (!named) compWhy = "a replaced read whose shader register isn't in its table's ranges";
             }
         }
         if (!why && !compWhy) compWhy = comp_guard_why(s, replaced, 2 * g.focusW, g.focusH);
         if (!why && compWhy) {
-            comp_refuse_pass(s, compWhy);
+            comp_refuse_pass(s, compWhy, compDetail.empty() ? nullptr : compDetail.c_str());
             why = "focus textures: the guard refused this pass (the set refused)";
         }
         if (!why && say(finalPass ? kSayCompFinal : kSayCompComposite, 8))
@@ -17709,7 +17775,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (plan.comp && rec.kind == 1 && rec.resource && room_of(rec.resource, &room) && !sceneTakes(rec, room)) {
                 Companion* c = comp_of(s, rec.resource);  // (the guard above found each one)
                 D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-                if (!c || !comp_srv(*c, rec, v) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
+                const CompView cv =
+                    comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips, room.samples);
+                if (!c || !comp_srv(*c, rec, v, &cv) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
                     why = "focus textures: a focus texture we can't view";
                     break;
                 }
@@ -22566,8 +22634,7 @@ void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& o
 }
 void focus_textures_old_rooms_rule(uint32_t bits) {
     compOldRooms.store(bits);
-}
-void focus_textures_no_hand_ms(uint32_t ms) {
+}void focus_textures_no_hand_ms(uint32_t ms) {
     compNoHandMs.store(ms);
 }
 void focus_textures_old_hand_rule(bool on) {

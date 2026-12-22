@@ -627,6 +627,50 @@ void post_logic_checks() {
     check(srvOk && mv::slice_srv(ms) && ms.Texture2DMSArray.FirstArraySlice == 1 && !mv::slice_srv(buf) &&
               mv::slice_uav(uv) && uv.Texture2DArray.MipSlice == 2 && uv.Texture2DArray.FirstArraySlice == 1,
           "post: slice-1 views of the game's room views (2D, 2D MS, UAV); other kinds refused");
+    {  // Focus textures: which views of a room are made again over its one-mip, one-slice focus texture.
+        using F = mv::CompViewFit;
+        auto fit = [](const D3D12_SHADER_RESOURCE_VIEW_DESC* v, bool typeless, uint32_t mips, uint32_t samples) {
+            return mv::comp_view_fit(v, typeless, mips, samples);
+        };
+        D3D12_SHADER_RESOURCE_VIEW_DESC t2{}, all{}, past{}, arr{}, arr2{}, arr1{}, msv{}, cube{}, clampV{}, plane{};
+        t2.ViewDimension = all.ViewDimension = past.ViewDimension = clampV.ViewDimension = plane.ViewDimension =
+            D3D12_SRV_DIMENSION_TEXTURE2D;
+        t2.Texture2D = {0, 1, 0, 0.0f};
+        all.Texture2D = {0, UINT(-1), 0, 0.0f};
+        past.Texture2D = {1, 1, 0, 0.0f};
+        clampV.Texture2D = {0, 1, 0, 0.5f};
+        plane.Texture2D = {0, 1, 1, 0.0f};
+        arr.ViewDimension = arr2.ViewDimension = arr1.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        arr.Texture2DArray = {0, 1, 0, 1, 0, 0.0f};
+        arr2.Texture2DArray = {0, 1, 0, 2, 0, 0.0f};
+        arr1.Texture2DArray = {0, 1, 1, 1, 0, 0.0f};
+        msv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        cube.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        const mv::CompView a1 = fit(&t2, false, 1, 1), a2 = fit(&all, false, 1, 1), a3 = fit(&msv, false, 1, 1),
+                           a4 = fit(nullptr, false, 1, 1), a5 = fit(&all, false, 4, 1), a6 = fit(nullptr, false, 3, 1),
+                           a7 = fit(&t2, false, 4, 1), a8 = fit(&plane, false, 1, 1);
+        const mv::CompView r1 = fit(&past, false, 4, 1), r2 = fit(&arr, false, 1, 1), r3 = fit(&arr1, false, 1, 1),
+                           r4 = fit(&msv, false, 1, 4), r5 = fit(&cube, false, 1, 1), r6 = fit(nullptr, true, 1, 1),
+                           r7 = fit(&clampV, false, 1, 1), r8 = fit(&msv, false, 2, 1);
+        const bool accepted = a1.fit == F::kTop && !a1.ms && a2.fit == F::kTop && a3.fit == F::kTop && a3.ms &&
+                              a4.fit == F::kTop && a5.fit == F::kTopIfMip0 && a6.fit == F::kTopIfMip0 &&
+                              a7.fit == F::kTop && a8.fit == F::kTop && a8.plane == 1;
+        int refusedN = 0;
+        for (const mv::CompView& x : {r1, r2, r3, r4, r5, r6, r7, r8})
+            refusedN += x.fit == F::kRefused && x.why ? 1 : 0;
+        std::printf(
+            "d3d12 multiview gate focus-textures view forms: accepted 2D top=%d all-mips-of-one=%d MS of one "
+            "sample=%d default=%d plane 1=%d; top-if-mip-0 all-of-four=%d default-of-three=%d; refused %d of 8 (first "
+            "mip 1: %s; array: %s; MS room: %s) -> %s\n",
+            a1.fit == F::kTop, a2.fit == F::kTop, a3.fit == F::kTop && a3.ms, a4.fit == F::kTop,
+            a8.fit == F::kTop && a8.plane == 1, a5.fit == F::kTopIfMip0, a6.fit == F::kTopIfMip0, refusedN,
+            r1.why ? r1.why : "-", r2.why ? r2.why : "-", r4.why ? r4.why : "-",
+            accepted && refusedN == 8 ? "PASS" : "CHECK (see the numbers)");
+        check(accepted && refusedN == 8,
+              "focus textures: a room's 2D view of its top mip (or MS view of its one sample) is remade over its "
+              "focus texture, a "
+              "view of lower mips only on mip-0 reads, any other view refused with why");
+    }
     // The heap tail's ring: slots taken while their list isn't submitted, stamped at the submission, free once that
     // queue's fence passed them; a list reset unsubmitted gives them back.
     mv::DescriptorRing ring;
@@ -14699,11 +14743,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         float flagClear;
                         std::memcpy(&flagClear, &flagBits, 4);
                         const float oitClear[3][4] = {{0.25f, 0.5f, 0.125f, 1}, {0, 0.75f, 0, 0}, {flagClear, 0, 0, 0}};
+                        // (the rooms, their render target views and the composite's table in use: the three above
+                        // and slot 710 unless a view-form gate below sets others)
+                        ComPtr<ID3D12Resource>* curRooms = oit;
+                        D3D12_CPU_DESCRIPTOR_HANDLE* curRtv = oitRtv;
+                        UINT curTable = 710;
                         auto stereoInto = [&](int i) {  // (the game's stereo pipeline into room i: drawn in slice 1)
                             r.allocator->Reset();
                             r.list->Reset(r.allocator.Get(), pso.Get());
-                            r.list->OMSetRenderTargets(1, &oitRtv[i], FALSE, &dsv);
-                            r.list->ClearRenderTargetView(oitRtv[i], oitClear[i], 0, nullptr);
+                            r.list->OMSetRenderTargets(1, &curRtv[i], FALSE, &dsv);
+                            r.list->ClearRenderTargetView(curRtv[i], oitClear[i], 0, nullptr);
                             r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
                             r.list->SetGraphicsRootSignature(root.Get());
                             const float shift[4] = {};
@@ -14730,7 +14779,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             r.list->SetDescriptorHeaps(1, hs);
                             D3D12_RESOURCE_BARRIER b4[4] = {};
                             for (int i = 0; i < 3; ++i)
-                                b4[i].Transition = {oit[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                b4[i].Transition = {curRooms[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
                             b4[3].Transition = {expo.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -14742,7 +14791,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             r.list->RSSetViewports(1, &whole);
                             r.list->RSSetScissorRects(1, &sc);
                             r.list->SetGraphicsRootSignature(aRoot.Get());
-                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(710));
+                            r.list->SetGraphicsRootDescriptorTable(0, gpuAt(curTable));
                             r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                             r.list->DrawInstanced(3, 1, 0, 0);
                             for (auto& x : b4) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
@@ -14767,9 +14816,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                             compWrong = -1;
                             compW = 0;
                             ID3D12Resource* ct = mv::focus_texture_of(colour.Get());
-                            ID3D12Resource* ot[3] = {mv::focus_texture_of(oit[0].Get()),
-                                                     mv::focus_texture_of(oit[1].Get()),
-                                                     mv::focus_texture_of(oit[2].Get())};
+                            ID3D12Resource* ot[3] = {mv::focus_texture_of(curRooms[0].Get()),
+                                                     mv::focus_texture_of(curRooms[1].Get()),
+                                                     mv::focus_texture_of(curRooms[2].Get())};
                             UINT w = 0, h = 0;
                             std::vector<float> before, src[3];
                             if (ct && ot[0] && ot[1] && ot[2]) {
@@ -14897,6 +14946,139 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                               "focus textures: a load beside the pixel, a scaled SV_Position and a same-pixel load of "
                               "a texture we don't replace each refuse the set");
                         mv::frame_from(g, 1.0, 0);
+                        // ---- The composite's rooms read through other view forms. Accepted: a multisampled view
+                        // of the single-sample rooms (Texture2DMS in the shader, loaded at sample 0); a 2D view of both
+                        // mips of rooms with two, loaded at the pixel at mip 0. Each drawn over the focus texture at
+                        // 1.5x and 2x equal to the sum computed from the focus textures. Refused, the line naming the
+                        // binding, the view and the room: a 2D view from mip 1; the two-mip view sampled at TEXCOORD.
+                        // Control: the old rule (a 2D view of the top mip only) refuses the multisampled view.
+                        {
+                            constexpr char kMsPs[] = R"(
+Texture2DMS<float4> Acc : register(t0);
+Texture2DMS<float4> Rev : register(t1);
+Texture2DMS<float4> Flg : register(t2);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float4 a = Acc.Load(p, 0);
+    float r = Rev.Load(p, 0).y;
+    if (asuint(Flg.Load(p, 0).x) & 1) discard;
+    return float4(a.xyz * (1 - r), 0);
+})";
+                            constexpr char kSampledPs[] = R"(
+Texture2D<float4> Acc : register(t0);
+Texture2D<float4> Rev : register(t1);
+Texture2D<float4> Flg : register(t2);
+SamplerState lin : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = Acc.SampleLevel(lin, uv, 0);
+    float r = Rev.SampleLevel(lin, uv, 0).y;
+    if (asuint(Flg.SampleLevel(lin, uv, 0).x) & 1) discard;
+    return float4(a.xyz * (1 - r), 0);
+})";
+                            const auto msPs = dxil::compile_hlsl(kMsPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                            const auto smpPs = dxil::compile_hlsl(kSampledPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+                            const ComPtr<ID3D12PipelineState> msPso = makePso(msPs, true),
+                                                              msCtlPso = makePso(msPs, true),
+                                                              pastPso = makePso(compositePs("", "pos.xy"), true),
+                                                              smpPso = makePso(smpPs, true);
+                            // Multisampled views of the three rooms (one sample), the exposure beside.
+                            D3D12_SHADER_RESOURCE_VIEW_DESC msView{};
+                            msView.Format = sv2.Format;
+                            msView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                            msView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                            for (int i = 0; i < 3; ++i)
+                                r.device->CreateShaderResourceView(oit[i].Get(), &msView,
+                                                                   cpuAt(big.Get(), 1200 + UINT(i)));
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 1203), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            const int viewErr = errors("focus textures: a multisampled view of a single-sample room");
+                            // Rooms of two mips (drawn into mip 0), viewed through a 2D view of both and one from mip 1.
+                            D3D12_RESOURCE_DESC md2 = od;
+                            md2.MipLevels = 2;
+                            ComPtr<ID3D12Resource> oitM[3];
+                            ComPtr<ID3D12DescriptorHeap> oitMRtvHeap;
+                            r.device->CreateDescriptorHeap(&ohd, IID_PPV_ARGS(&oitMRtvHeap));
+                            D3D12_CPU_DESCRIPTOR_HANDLE oitMRtv[3];
+                            D3D12_SHADER_RESOURCE_VIEW_DESC mv2 = sv2, mvPast = sv2;
+                            mv2.Texture2D.MipLevels = 2;
+                            mvPast.Texture2D.MostDetailedMip = 1;
+                            D3D12_RENDER_TARGET_VIEW_DESC mrv0{};
+                            mrv0.Format = sv2.Format;
+                            mrv0.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                            for (int i = 0; i < 3; ++i) {
+                                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md2,
+                                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                  IID_PPV_ARGS(&oitM[i]));
+                                oitMRtv[i] = oitMRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                                oitMRtv[i].ptr += SIZE_T(i) * rtvStep;
+                                r.device->CreateRenderTargetView(oitM[i].Get(), &mrv0, oitMRtv[i]);
+                                r.device->CreateShaderResourceView(oitM[i].Get(), &mv2,
+                                                                   cpuAt(big.Get(), 1210 + UINT(i)));
+                                r.device->CreateShaderResourceView(oitM[i].Get(), i == 0 ? &mvPast : &mv2,
+                                                                   cpuAt(big.Get(), 1220 + UINT(i)));
+                            }
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 1213), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            r.device->CopyDescriptorsSimple(1, cpuAt(big.Get(), 1223), cpuAt(stage.Get(), 2),
+                                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            const int viewLines0 = log_count_here("remade over its focus texture as");
+                            auto formAt = [&](ID3D12PipelineState* p, int (&cw)[2], UINT(&cwW)[2]) {
+                                for (int k = 0; k < 2; ++k)
+                                    for (int i = 0; i < 5; ++i) oitFrame(densities[k], p, cw[k], cwW[k]);
+                            };
+                            int msWrong[2] = {-9, -9}, mipWrong[2] = {-9, -9};
+                            UINT msW[2] = {}, mipW[2] = {};
+                            curTable = 1200;
+                            formAt(msPso.Get(), msWrong, msW);
+                            curRooms = oitM, curRtv = oitMRtv, curTable = 1210;
+                            formAt(compPso.Get(), mipWrong, mipW);
+                            const int viewLines = log_count_here("remade over its focus texture as") - viewLines0;
+                            const int formErr = errors("focus textures: view forms");
+                            const bool formsOk = msWrong[0] == 0 && msWrong[1] == 0 && msW[0] == 192 && msW[1] == 256 &&
+                                                 mipWrong[0] == 0 && mipWrong[1] == 0 && mipW[0] == 192 &&
+                                                 mipW[1] == 256 && viewLines >= 2 && formErr == 0 && viewErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus-textures view forms on the GPU: MS of one sample 1.5x %u "
+                                "wrong=%d 2x %u wrong=%d (view errors %d); 2D of two mips loaded at mip 0 1.5x %u "
+                                "wrong=%d 2x %u wrong=%d; remade-view lines=%d errors=%d -> %s\n",
+                                msW[0], msWrong[0], msW[1], msWrong[1], viewErr, mipW[0], mipWrong[0], mipW[1],
+                                mipWrong[1], viewLines, formErr, formsOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n", log_last_here("remade over its focus texture as").c_str());
+                            check(formsOk,
+                                  "focus textures: a composite reading its rooms through multisampled views of one "
+                                  "sample, or 2D views of two mips loaded at mip 0, matches the sum at 1.5x and 2x");
+                            // Refused forms (their lines checked for the binding, the view and the room); the control.
+                            mv::frame_from(g, 1.0, 0);
+                            curRooms = oit, curRtv = oitRtv, curTable = 1200;
+                            mv::focus_textures_old_rooms_rule(32);
+                            const bool ctlRefused = refusedBy(msCtlPso.Get(), 3.5, false, "view dimension 6");
+                            mv::focus_textures_old_rooms_rule(0);
+                            curRooms = oitM, curRtv = oitMRtv, curTable = 1220;
+                            const bool pastRefused = refusedBy(pastPso.Get(), 3.0, false, "first mip 1, mips 1");
+                            const std::string pastLine = log_last_here("focus textures: refused by pipeline");
+                            const bool pastFull = pastLine.find("binding t0 space 0") != std::string::npos &&
+                                                  pastLine.find("past the top") != std::string::npos &&
+                                                  pastLine.find("mips 2, samples 1") != std::string::npos &&
+                                                  pastLine.find("desc yes; room ") != std::string::npos;
+                            curTable = 1210;
+                            const bool smpRefused = refusedBy(smpPso.Get(), 3.5, false, "several mips");
+                            curRooms = oit, curRtv = oitRtv, curTable = 710;
+                            std::printf(
+                                "d3d12 multiview gate focus-textures view forms refused: 2D from mip 1 refused=%d "
+                                "(full line %d), two mips sampled at TEXCOORD refused=%d -> %s\n",
+                                pastRefused, pastFull, smpRefused,
+                                pastRefused && pastFull && smpRefused ? "PASS" : "CHECK (one was taken)");
+                            std::printf("     log: %s\n", pastLine.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus-textures view forms control: the old rule (2D top mip "
+                                "only) on the multisampled view refused=%d -> %s\n",
+                                ctlRefused, ctlRefused ? "FAIL as it must" : "CHECK (it was taken)");
+                            check(pastRefused && pastFull && smpRefused && ctlRefused &&
+                                      errors("focus textures: view forms refused") == 0,
+                                  "focus textures: a 2D view from mip 1 and a two-mip view sampled at TEXCOORD each "
+                                  "refuse the set with the full line; the old rule refuses the multisampled view");
+                            mv::frame_from(g, 1.0, 0);
+                        }
                     }
                     // ---- The upscaler in use (focus_source each frame, its output handed back into M's focus views,
                     // read by the final pass): live size changes with no hand-back in the first frame of each new set.

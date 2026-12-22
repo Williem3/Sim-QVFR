@@ -832,6 +832,45 @@ inline bool slice_srv(D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
     }
     return false;
 }
+// Focus textures: how the game's view of a room (`v`; null: its default view) is made again over the room's focus
+// texture (one mip, one slice, single-sample, the room's format). kTop: the view reads the top mip alone, all the focus
+// texture holds; kTopIfMip0: it also covers lower mips, right only where every read of it is at mip 0 (the guard's
+// same-pixel loads); kRefused: `why` (static text). `ms`: a 2D multisampled view of a single-sample room (an
+// MSAA-agnostic shader's), remade as one of the focus texture (its one sample); `plane`: the view's plane. (A 2D array
+// view never comes here: the pass's census keeps it single first, as no slice-1 view can be made of it.)
+enum class CompViewFit : uint8_t { kRefused, kTop, kTopIfMip0 };
+struct CompView {
+    CompViewFit fit = CompViewFit::kRefused;
+    bool ms = false;
+    UINT plane = 0;
+    const char* why = nullptr;
+};
+inline CompView comp_view_fit(const D3D12_SHADER_RESOURCE_VIEW_DESC* v, bool roomTypeless, uint32_t roomMips,
+                              uint32_t roomSamples) {
+    CompView out;
+    if (roomSamples > 1) return out.why = "a multisampled room (its focus texture is single-sample)", out;
+    const uint32_t mips = roomMips ? roomMips : 1;
+    UINT most = 0, levels = mips;
+    float clamp = 0.0f;
+    if (!v) {
+        if (roomTypeless) return out.why = "a default view of a typeless room (no format to read it in)", out;
+    } else if (v->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+        most = v->Texture2D.MostDetailedMip, levels = v->Texture2D.MipLevels, out.plane = v->Texture2D.PlaneSlice;
+        clamp = v->Texture2D.ResourceMinLODClamp;
+    } else if (v->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS) {
+        if (mips != 1) return out.why = "a multisampled view of a room with several mips", out;
+        out.ms = true;
+        levels = 1;
+    } else {
+        return out.why = "a view that is neither a 2D nor a 2D multisampled one (an array, cube, 3D or a buffer)", out;
+    }
+    if (most != 0) return out.why = "a view whose first mip is past the top (the focus texture has one mip)", out;
+    if (levels == 0) return out.why = "a view of no mips", out;
+    if (clamp != 0.0f) return out.why = "a view with a minimum LOD clamp", out;
+    const uint32_t covered = levels == UINT(-1) || levels > mips ? mips : levels;
+    out.fit = covered <= 1 ? CompViewFit::kTop : CompViewFit::kTopIfMip0;
+    return out;
+}
 inline bool slice_uav(D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
     if (v.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D) return false;
     const D3D12_TEX2D_UAV t = v.Texture2D;
