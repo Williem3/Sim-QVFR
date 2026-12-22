@@ -84,6 +84,15 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
         case O::kNoFocusAa:
             m.off = FocusModeOff::NoFocusAa;
             break;
+        case O::kBackoff:
+            m.off = FocusModeOff::Backoff;
+            break;
+        case O::kCapped:
+            m.off = FocusModeOff::Capped;
+            break;
+        case O::kTooSmall:
+            m.off = FocusModeOff::TooSmall;
+            break;
         case O::kDlaaAsked:
             m.off = asked < 1.0 ? FocusModeOff::ModNotAsked : FocusModeOff::None;
             break;

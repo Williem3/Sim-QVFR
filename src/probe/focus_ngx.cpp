@@ -15,6 +15,7 @@
 
 
 #include "../engine/code_patch.h"
+#include "../engine/d3d12_multiview_logic.h"
 #include "../engine/ngx_common.h"
 #include "../log.h"
 #include "framegen_copy.h"
@@ -1951,12 +1952,21 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
         outWidth = width;
         outHeight = height;
     }
-    // the mode by the ratio (NGX refuses UltraQuality: the LMU work), DLAA at render = output
-    const double ratio = static_cast<double>(width) / outWidth;
-    const int mode = (width == outWidth && height == outHeight) ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA)
-                     : ratio >= 0.62                            ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality)
-                     : ratio >= 0.54                            ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced)
-                                                                : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    // The mode by both sizes (NGX refuses UltraQuality: the LMU work), DLAA at render = output; none (sizes no mode
+    // takes: too small, or not one share both ways) never reaches NGX.
+    const char* notMode = nullptr;
+    const mv12::UpscalePair pair = mv12::upscale_pair(width, height, outWidth, outHeight, notMode);
+    if (pair == mv12::UpscalePair::kNone) {
+        static std::atomic<int> notModeLogged{0};
+        if (notModeLogged.fetch_add(1) < 8)
+            logf("focus dlss: our feature %ux%u -> %ux%u not made: %s (NGX not asked)", width, height, outWidth,
+                 outHeight, notMode);
+        return nullptr;
+    }
+    const int mode = pair == mv12::UpscalePair::kDlaa       ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA)
+                     : pair == mv12::UpscalePair::kQuality  ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality)
+                     : pair == mv12::UpscalePair::kBalanced ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced)
+                                                            : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
     if (!hooked.load())
         return nullptr;
     const CreateInfo c = create_info();

@@ -233,35 +233,177 @@ inline Geometry out_geometry(Geometry g) {
     return g;
 }
 // Focus quality's gate: a share below 1 only while both eyes' focus AA runs. It steps down once both eyes ran within
-// the last kUpFreshMs (or kUpFreshFrames) without a break for kUpSettleMs since it last stepped up; it steps up (DLAA)
-// once an eye hasn't run for more than kUpFreshMs and kUpFreshFrames (the focus image held until then, never longer).
+// the last kUpFreshMs (or kUpFreshFrames) without a break for kUpSettleMs; it steps up (DLAA) once an eye hasn't run
+// for more than kUpFreshMs and kUpFreshFrames (the focus image held until then, never longer).
+// Each drop and return makes both eyes' DLSS features and the focus-texture set again, twice; our own NGX features in a
+// game's process once took the PC down in NVIDIA's driver (0x139). So after a drop it backs off before stepping down
+// again (UpscaleGateRules::backoffMs by the drops since the last clean stretch), and the steps down are capped a
+// minute and a session (then DLAA, the line and the menu say why). (recon: ace/four-views-focus-quality)
 constexpr uint64_t kUpFreshMs = 1000, kUpFreshFrames = 30, kUpSettleMs = 1000;
+struct UpscaleGateRules {
+    uint64_t backoffMs[4] = {1000, 4000, 16000, 60000};  // after the 1st, 2nd, 3rd, later drops
+    uint64_t cleanMs = 60000;                            // both eyes fresh this long without a break: backoff reset
+    uint32_t perMinute = 4, perSession = 16;             // steps below DLAA (0: no cap; perMinute at most 16)
+};
+enum class UpGateHold : uint8_t { kNone, kNoFocusAa, kSettling, kBackoff, kCappedMinute, kCappedSession };
 struct UpscaleGate {
     bool on = false;
     uint64_t freshSinceMs = 0;  // both eyes fresh without a break since (0: not now)
     uint64_t offAtMs = 0;       // when it last stepped up (0: never on)
+    uint32_t drops = 0;         // steps up since the last clean stretch (the backoff's step)
+    uint32_t downs = 0;         // steps down this session
+    uint64_t downAtMs[16] = {};  // the last steps down (a ring, downs % 16)
+    UpGateHold hold = UpGateHold::kSettling;
+    uint64_t holdUntilMs = 0;  // the backoff's end (kBackoff)
 };
-// ranMs/ranFrame: each eye's last run (0: never). `why`: what keeps it at DLAA (null when on). True: below DLAA allowed.
+// ranMs/ranFrame: each eye's last run (0: never). `why`: what keeps it at DLAA (null when on; a static string, the same
+// pointer while the reason is the same). True: below DLAA allowed.
 inline bool upscale_gate(UpscaleGate& s, uint64_t nowMs, uint64_t nowFrame, const uint64_t (&ranMs)[2],
-                         const uint64_t (&ranFrame)[2], const char*& why) {
+                         const uint64_t (&ranFrame)[2], const char*& why, const UpscaleGateRules& rules = {}) {
     bool fresh = true;
     for (int e = 0; e < 2; ++e)
         fresh = fresh && ranMs[e] && ranFrame[e] &&
                 (nowMs <= ranMs[e] + kUpFreshMs || nowFrame <= ranFrame[e] + kUpFreshFrames);
     why = nullptr;
     if (!fresh) {
-        if (s.on) s.offAtMs = nowMs;
+        if (s.on) s.offAtMs = nowMs, ++s.drops;
         s.on = false;
         s.freshSinceMs = 0;
+        s.hold = UpGateHold::kNoFocusAa;
         why =
             "focus AA hasn't run on both eyes for over a second (no trigger: the game's own upscaler isn't one the "
             "mod hands over, e.g. its FSR; or an eye declined)";
         return false;
     }
     if (!s.freshSinceMs) s.freshSinceMs = nowMs;
-    if (!s.on && nowMs >= s.freshSinceMs + kUpSettleMs && nowMs >= s.offAtMs + kUpSettleMs) s.on = true;
-    if (!s.on) why = "settling: both eyes' focus AA must run for a second first (a session starts at DLAA)";
-    return s.on;
+    if (s.drops && nowMs >= s.freshSinceMs + rules.cleanMs) s.drops = 0;  // (a clean stretch: the backoff starts over)
+    if (s.on) {
+        s.hold = UpGateHold::kNone;
+        return true;
+    }
+    if (nowMs < s.freshSinceMs + kUpSettleMs || nowMs < s.offAtMs + kUpSettleMs) {
+        s.hold = UpGateHold::kSettling;
+        why = "settling: both eyes' focus AA must run for a second first (a session starts at DLAA)";
+        return false;
+    }
+    if (s.drops) {
+        static const char* const kBackoffWhy[4] = {
+            "backing off: below DLAA again 1 s after focus AA stopped and came back (the 1st time)",
+            "backing off: below DLAA again 4 s after focus AA stopped and came back (the 2nd time)",
+            "backing off: below DLAA again 16 s after focus AA stopped and came back (the 3rd time)",
+            "backing off: below DLAA again 60 s after focus AA stopped and came back (4 times or more)"};
+        const uint32_t step = std::min<uint32_t>(s.drops, 4) - 1;
+        if (nowMs < s.offAtMs + rules.backoffMs[step]) {
+            s.hold = UpGateHold::kBackoff;
+            s.holdUntilMs = s.offAtMs + rules.backoffMs[step];
+            why = kBackoffWhy[step];
+            return false;
+        }
+    }
+    if (rules.perSession && s.downs >= rules.perSession) {
+        s.hold = UpGateHold::kCappedSession;
+        why =
+            "capped for this session: below DLAA too many times (each remakes both eyes' DLSS features and the focus "
+            "textures, which once took the PC down in NVIDIA's driver): DLAA until the next launch";
+        return false;
+    }
+    const uint32_t perMinute = std::min<uint32_t>(rules.perMinute, 16);
+    if (perMinute) {
+        uint32_t inMinute = 0;
+        for (uint32_t i = 0; i < std::min<uint32_t>(s.downs, 16); ++i)
+            if (nowMs < s.downAtMs[i] + 60000) ++inMinute;
+        if (inMinute >= perMinute) {
+            s.hold = UpGateHold::kCappedMinute;
+            why =
+                "capped this minute: below DLAA too many times in the last minute (each remakes both eyes' DLSS "
+                "features and the focus textures): DLAA until a minute has passed";
+            return false;
+        }
+    }
+    s.on = true;
+    s.downAtMs[s.downs % 16] = nowMs;
+    ++s.downs;
+    s.hold = UpGateHold::kNone;
+    return true;
+}
+
+// Focus quality, below DLAA: why an image wasn't published (the last one held), counted once a second
+// (up_second_log). The eyes: our deferred list ran and redrew, without an eye upscaled. The others: our deferred list
+// didn't draw the final pass again (the game list's redraw isn't published below DLAA either).
+enum UpHold : uint8_t {
+    kUpHoldEye0,
+    kUpHoldEye1,
+    kUpHoldCapture,      // the final pass not captured for our deferred list (aa_capture_final's line says why)
+    kUpHoldDescriptors,  // its descriptors rewritten after it was recorded
+    kUpHoldOld,          // the capture frames old
+    kUpHoldNoList,       // no list of ours for that queue
+    kUpHoldRingBusy,     // our lists' ring busy
+    kUpHoldRead,         // a texture it reads can't be read exactly
+    kUpHoldReset,        // our list didn't reset
+    kUpHoldClose,        // our list didn't close
+    kUpHolds
+};
+inline const char* up_hold_name(int why) {
+    static const char* const kNames[kUpHolds] = {"eye 0 not upscaled",
+                                                 "eye 1 not upscaled",
+                                                 "the final pass not captured",
+                                                 "its descriptors rewritten",
+                                                 "the capture frames old",
+                                                 "no list of ours for the queue",
+                                                 "our ring busy",
+                                                 "a read not exact",
+                                                 "our list not reset",
+                                                 "our list not closed"};
+    return why >= 0 && why < kUpHolds ? kNames[why] : "?";
+}
+// One second's focus-quality counts (deltas): views upscaled, images published, the game list's final passes held or
+// not drawn again (each frame below DLAA: not a hold of the image), holds by why, and the longest gap between published
+// images (ms, an image still held counted to now).
+struct UpSecond {
+    uint64_t views = 0, published = 0, gameHeld = 0, skipped = 0, held[kUpHolds] = {}, longestMs = 0;
+};
+// Whether the second's line speaks: anything happened below DLAA, the game list's holds and skips alone included.
+inline bool up_second_speaks(const UpSecond& d) {
+    bool any = d.views || d.published || d.gameHeld || d.skipped;
+    for (const uint64_t h : d.held) any = any || h;
+    return any;
+}
+// The holds by why, e.g. "2 eye 1 not upscaled, 1 our ring busy"; "none".
+inline std::string up_second_held(const UpSecond& d) {
+    std::string t;
+    for (int i = 0; i < kUpHolds; ++i)
+        if (d.held[i]) t += (t.empty() ? "" : ", ") + std::to_string(d.held[i]) + " " + up_hold_name(i);
+    return t.empty() ? "none" : t;
+}
+
+// A focus view's DLSS mode from its drawn and output sizes, both axes: DLAA (the same), else by the pair's mean share
+// (quality from 62%, balanced from 54%, else performance); `why` notes a pair that isn't one share both ways (each axis
+// within its rounding to even). None when no mode fits: drawn larger than the output, under kUpMinDrawn, or one axis
+// at the output's size while the other is smaller.
+constexpr uint32_t kUpMinDrawn = 16;  // (focus_drawn_size's floor)
+enum class UpscalePair : uint8_t { kDlaa, kQuality, kBalanced, kPerformance, kNone };
+inline UpscalePair upscale_pair(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, const char*& why) {
+    why = nullptr;
+    if (!w || !h || !ow || !oh) return why = "a size of 0", UpscalePair::kNone;
+    if (w == ow && h == oh) return UpscalePair::kDlaa;
+    if (w > ow || h > oh) return why = "drawn larger than the output", UpscalePair::kNone;
+    if (w < kUpMinDrawn || h < kUpMinDrawn || w == ow || h == oh)
+        return why = "too small to draw smaller (an axis under 16 px, or at the output's size)", UpscalePair::kNone;
+    const double rx = static_cast<double>(w) / ow, ry = static_cast<double>(h) / oh;
+    if (std::fabs(rx - ry) > 1.5 / ow + 1.5 / oh + 0.005) why = "not one share both ways (the mode by their mean)";
+    const double share = 0.5 * (rx + ry);
+    return share >= 0.62 ? UpscalePair::kQuality : share >= 0.54 ? UpscalePair::kBalanced : UpscalePair::kPerformance;
+}
+// Focus quality: why `share` can't be drawn for an output of outW x outH (null: it can): an axis under focus_drawn_size's
+// 16 px floor at that share (the floor would draw another share that way), or a drawn size no DLSS mode takes.
+inline const char* focus_share_too_small(uint32_t outW, uint32_t outH, float share) {
+    if (!(share < 1.0f)) return nullptr;
+    if (static_cast<double>(outW) * share < kUpMinDrawn - 0.5 || static_cast<double>(outH) * share < kUpMinDrawn - 0.5)
+        return "too small to draw smaller: under 16 px a side at this share (drawn at the output's size)";
+    uint32_t w = 0, h = 0;
+    focus_drawn_size(outW, outH, share, w, h);
+    const char* why = nullptr;
+    return upscale_pair(w, h, outW, outH, why) == UpscalePair::kNone ? why : nullptr;
 }
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).

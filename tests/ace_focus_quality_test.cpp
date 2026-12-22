@@ -5,6 +5,7 @@
 // feature_sized says so: one per eye per settled change, none while the slider moves. Control: the old width/height
 // test misses a mode change whose drawn size equals the old output size.
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -108,10 +109,82 @@ void debounce_rules() {
     check(pass, "focus quality debounce: 0 unchanged, held 500 ms, clamped 0.5..1, a repeat nothing");
 }
 
+// The core's gate drops the focus views to DLAA and back (focus AA lost a while) every 3 s for a minute: the upscaler
+// is asked DLAA 3282 then 50% of it in turn. Replaced features on the shelf are taken again: 2 creations per eye in
+// all. Control: no shelf (the feature released 64 evaluations on, as before): a creation per eye per change.
+void shelf_reuse() {
+    struct Feature {
+        bool alive = true;
+    };
+    const auto run = [](bool shelfOn, uint64_t& made, uint64_t& reused, uint64_t& released) {
+        std::vector<std::unique_ptr<Feature>> all;
+        ace::FeatureShelf<Feature*> shelf;
+        Feature* live[2] = {};
+        ace::FeatureSize sizes[2];
+        made = reused = released = 0;
+        const auto alive = [](Feature* f) { return f && f->alive; };
+        uint64_t evals = 0;
+        for (uint64_t ms = 0; ms < 60000; ms += 11) {  // (90 Hz, two of ACE's evaluations a frame)
+            evals += 2;
+            const bool below = (ms / 3000) % 2 == 1;
+            uint32_t w = 0, h = 0;
+            simqvfr::mv12::focus_drawn_size(3282, 2634, below ? 0.5f : 1.0f, w, h);
+            const ace::FeatureSize want{w, h, 3282, 2634};
+            for (int e = 0; e < 2; ++e) {
+                if (ace::feature_sized(sizes[e], w, h, 3282, 2634)) continue;
+                Feature* kept = shelfOn ? shelf.take(want, alive) : nullptr;
+                if (shelfOn)
+                    shelf.retire(live[e], e, sizes[e], evals);
+                else if (live[e])  // (as before: released 64 evaluations on, never taken again)
+                    live[e]->alive = false, ++released;
+                if (kept) {
+                    live[e] = kept, ++reused;
+                } else {
+                    all.push_back(std::make_unique<Feature>());
+                    live[e] = all.back().get(), ++made;
+                }
+                sizes[e] = want;
+            }
+            released += shelf.release_due(evals, alive, [](Feature* f) { f->alive = false; });
+        }
+    };
+    uint64_t made = 0, reused = 0, released = 0, madeCtl = 0, reusedCtl = 0, releasedCtl = 0;
+    run(true, made, reused, released);
+    run(false, madeCtl, reusedCtl, releasedCtl);
+    const bool ok = made == 4 && reused == 2 * 18;
+    std::printf(
+        "ace gate focus-quality shelf: DLAA <-> 50%% every 3 s for a minute (19 changes): %llu features made, %llu "
+        "taken again, %llu released -> %s\n",
+        static_cast<unsigned long long>(made), static_cast<unsigned long long>(reused),
+        static_cast<unsigned long long>(released), ok ? "PASS" : "CHECK");
+    std::printf("ace gate focus-quality shelf control: no shelf: %llu features made -> %s\n",
+                static_cast<unsigned long long>(madeCtl), madeCtl > 4 ? "FAIL as it must" : "CHECK");
+    check(ok && madeCtl > 4, "focus quality: a mode that drops to DLAA and comes back takes its feature again");
+}
+
+// A feature NGX refused marks the mode refused only when its size is the mode sent now: a feature for an earlier mode
+// (its set still in use while the new one settles) marks nothing. Control: the old rule (the mode sent, whatever size).
+void refused_share_rule() {
+    const float now50 = ace::refused_share(1640, 1316, 3282, 2634, 0.5f);
+    const float stale = ace::refused_share(1640, 1316, 3282, 2634, 0.67f);  // (50%'s size, 67% sent since)
+    const float dlaa = ace::refused_share(3282, 2634, 3282, 2634, 1.0f);
+    const bool ok = now50 == 0.5f && stale == 0.0f && dlaa == 0.0f;
+    const float oldRule = 0.67f;  // (the old rule: mv.mode.sent stored)
+    std::printf(
+        "ace gate focus-quality refused share: 50%%'s feature refused, 50%% sent: %.2f; 67%% sent since: %.2f; DLAA: "
+        "%.2f -> %s\n",
+        now50, stale, dlaa, ok ? "PASS" : "CHECK");
+    std::printf("ace gate focus-quality refused share control: the old rule marks %.2f for 50%%'s feature -> %s\n",
+                oldRule, oldRule != stale ? "FAIL as it must" : "CHECK");
+    check(ok, "focus quality: a refused feature marks only the mode whose size it was");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     live_modes();
     debounce_rules();
+    shelf_reuse();
+    refused_share_rule();
     return test_result();
 }

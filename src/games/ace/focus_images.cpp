@@ -368,12 +368,13 @@ struct StrictDlss {
         uint64_t retryAfter = 0, retryLife = 0;          // a refused creation: not again before (or a new lifetime)
         bool reset = true, said = false;
         unsigned ow = 0, oh = 0;  // focus quality: the output size of `feature` (or `pending`)
+        ace::FeatureSize live, waiting;  // (the sizes `feature` and `pending` were made for)
     } eyes[2];
-    std::vector<simqvfr::focus_ngx::Feature*> old;  // replaced: released 64 of ACE's evaluations later
-    std::vector<uint64_t> oldDue;
-    // Focus quality: our features made and released (each logged), and the share whose feature NGX refused (the
-    // frames then carry DLAA, the full size, until another share is asked; 0: none).
-    uint64_t made = 0, released = 0;
+    // Replaced: released 64 of ACE's evaluations later, the newest per eye kept longer to be taken again (focus quality).
+    ace::FeatureShelf<simqvfr::focus_ngx::Feature*> old;
+    // Focus quality: our features made, taken again off the shelf and released (each logged), and the share whose
+    // feature NGX refused (the frames then carry DLAA, the full size, until another share is asked; 0: none).
+    uint64_t made = 0, reused = 0, released = 0;
     std::atomic<float> refusedShare{0.0f};
 };
 StrictDlss sd;
@@ -391,17 +392,19 @@ void strict_decline(const char* why, int eye) {  // (FSR does this focus view; t
     if (logged.fetch_add(1) < 12)
         simqvfr::logf("ace multiview: focus dlss: eye %d declined (FSR this frame): %s", eye, why);
 }
-void strict_retire(simqvfr::focus_ngx::Feature* f) {
-    if (!f) return;
-    sd.old.push_back(f);
-    sd.oldDue.push_back(simqvfr::focus_ngx::game_evaluations() + kRetireEvaluations);
+void strict_retire(simqvfr::focus_ngx::Feature* f, int eye, const ace::FeatureSize& size) {
+    sd.old.retire(f, eye, size, simqvfr::focus_ngx::game_evaluations());
 }
 
-// Our feature for one focus view, made on our own list on ACE's queue: `busy` when our last list hasn't completed.
+// What became of a creation: made, our creation list still running, or not made: no queue or list of ours yet (not
+// NGX's doing), sizes no DLSS mode takes (NGX not asked), or NGX refused it (its line says why).
+enum class StrictMade { kMade, kBusy, kNoQueue, kOurList, kNotAMode, kNgxRefused };
+// Our feature for one focus view, made on our own list on ACE's queue.
 simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h, unsigned ow, unsigned oh,
-                                         uint64_t& readyAt, bool& busy) {
-    busy = false;
+                                         uint64_t& readyAt, StrictMade& how) {
+    how = StrictMade::kNoQueue;
     if (!sd.queue) return nullptr;
+    how = StrictMade::kOurList;
     if (!sd.allocator &&
         (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sd.allocator))) ||
          FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sd.allocator.Get(), nullptr,
@@ -412,9 +415,12 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
         sd.fence.Reset();
         return nullptr;
     }
-    if (sd.fence->GetCompletedValue() < sd.fenceValue) return busy = true, nullptr;
+    if (sd.fence->GetCompletedValue() < sd.fenceValue) return how = StrictMade::kBusy, nullptr;
+    const char* notMode = nullptr;
+    if (simqvfr::mv12::upscale_pair(w, h, ow, oh, notMode) == simqvfr::mv12::UpscalePair::kNone)
+        return how = StrictMade::kNotAMode, nullptr;
     if (FAILED(sd.allocator->Reset()) || FAILED(sd.list->Reset(sd.allocator.Get(), nullptr))) return nullptr;
-    // (DLAA at ow x oh = w x h, else the mode by the ratio; ACE's flags, presets)
+    // (DLAA at ow x oh = w x h, else the mode by both sizes; ACE's flags, presets)
     simqvfr::focus_ngx::Feature* f = simqvfr::focus_ngx::make(sd.list.Get(), w, h, 0, ow, oh);
     const HRESULT closed = sd.list->Close();
     if (FAILED(closed)) {  // (nothing submitted: the feature's creation never runs)
@@ -423,6 +429,8 @@ simqvfr::focus_ngx::Feature* strict_make(ID3D12Device* d, unsigned w, unsigned h
         simqvfr::focus_ngx::release(f);
         return nullptr;
     }
+    how = f ? StrictMade::kMade : StrictMade::kNgxRefused;
+    if (!f) return nullptr;
     ID3D12CommandList* lists[] = {sd.list.Get()};
     sd.queue->ExecuteCommandLists(1, lists);
     sd.queue->Signal(sd.fence.Get(), ++sd.fenceValue);
@@ -506,81 +514,108 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
     if (ci.seen && (ci.width != ci.outWidth || ci.height != ci.outHeight))
         return strict_decline("ACE upscales (render below output): DLAA only", in->eye), 0;
-    {  // replaced features released once ACE's lists that may still evaluate them have run
-        const uint64_t done = simqvfr::focus_ngx::game_evaluations();
-        for (size_t i = 0; i < sd.old.size();)
-            if (sd.oldDue[i] <= done || !simqvfr::focus_ngx::alive(sd.old[i])) {
-                simqvfr::focus_ngx::release(sd.old[i]);
-                ++sd.released;
-                simqvfr::logf("ace multiview: focus dlss: a replaced feature released (%llu made, %llu released)",
-                              static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.released));
-                sd.old.erase(sd.old.begin() + static_cast<std::ptrdiff_t>(i));
-                sd.oldDue.erase(sd.oldDue.begin() + static_cast<std::ptrdiff_t>(i));
-            } else {
-                ++i;
-            }
-    }
+    // Replaced features released once ACE's lists that may still evaluate them have run (a spare kept longer).
+    sd.old.release_due(simqvfr::focus_ngx::game_evaluations(), simqvfr::focus_ngx::alive,
+                       [](simqvfr::focus_ngx::Feature* f) {
+                           simqvfr::focus_ngx::release(f);
+                           ++sd.released;
+                           simqvfr::logf(
+                               "ace multiview: focus dlss: a replaced feature released (%llu made, %llu taken again, "
+                               "%llu released)",
+                               static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.reused),
+                               static_cast<unsigned long long>(sd.released));
+                       });
     StrictDlss::Eye& me = sd.eyes[in->eye];
     const uint64_t life = simqvfr::focus_ngx::lifetime(), now = simqvfr::focus_ngx::game_evaluations();
     // A made feature in use only once its creation list has completed (so it ran before ACE's list, which ACE
     // submits after this call returns).
     if (me.pending && simqvfr::focus_ngx::alive(me.pending) && sd.fence &&
         sd.fence->GetCompletedValue() >= me.readyAt) {
-        strict_retire(me.feature);
+        strict_retire(me.feature, in->eye, me.live);
         me.feature = me.pending;
+        me.live = me.waiting;
         me.pending = nullptr;
         me.reset = true;
     }
     // Focus quality: the output size asked (a core before it: the input's, DLAA); the feature made again when either
     // size changes (the core's sizes change only once a new focus size or mode has settled).
-    const bool hasOut = in->size >= offsetof(SqvfrFocusUpscale, outHeight) + sizeof(in->outHeight);
-    const unsigned ow = hasOut && in->outWidth ? in->outWidth : in->width,
-                   oh = hasOut && in->outHeight ? in->outHeight : in->height;
+    unsigned ow = 0, oh = 0;
+    ace::upscale_out_size(*in, offsetof(SqvfrFocusUpscale, outHeight) + sizeof(in->outHeight), ow, oh);
+    const ace::FeatureSize want{in->width, in->height, ow, oh};
     const bool sized = ace::feature_sized({me.w, me.h, me.ow, me.oh}, in->width, in->height, ow, oh);
     if (!sized || (!simqvfr::focus_ngx::alive(me.feature) && !simqvfr::focus_ngx::alive(me.pending))) {
-        if (now < me.retryAfter && me.retryLife == life)
-            return strict_decline("our feature was refused: tried again later (or after an NGX shutdown)", in->eye), 0;
-        ComPtr<ID3D12Device> d;
-        if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return 0;
-        uint64_t readyAt = 0;
-        bool busy = false;
-        simqvfr::focus_ngx::Feature* made = strict_make(d.Get(), in->width, in->height, ow, oh, readyAt, busy);
-        if (!made) {
-            if (!busy) {
-                me.retryAfter = now + kRetryEvaluations;
-                me.retryLife = life;
+        // A feature of these sizes still on the shelf (the mode dropped to DLAA and came back): taken again, no creation.
+        if (simqvfr::focus_ngx::Feature* kept = sd.old.take(want, simqvfr::focus_ngx::alive)) {
+            strict_retire(me.pending, in->eye, me.waiting);
+            if (me.feature != kept) strict_retire(me.feature, in->eye, me.live);
+            me.feature = kept;
+            me.pending = nullptr;
+            me.live = me.waiting = want;
+            me.w = in->width, me.h = in->height, me.ow = ow, me.oh = oh;
+            me.reset = true;
+            ++sd.reused;
+            simqvfr::logf(
+                "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u taken again off the shelf, no NGX "
+                "creation (%llu made, %llu taken again, %llu released)",
+                in->eye, in->width, in->height, ow, oh, static_cast<unsigned long long>(sd.made),
+                static_cast<unsigned long long>(sd.reused), static_cast<unsigned long long>(sd.released));
+        } else {
+            if (now < me.retryAfter && me.retryLife == life)
+                return strict_decline("our feature was refused: tried again later (or after an NGX shutdown)", in->eye),
+                       0;
+            ComPtr<ID3D12Device> d;
+            if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return 0;
+            uint64_t readyAt = 0;
+            StrictMade how = StrictMade::kNoQueue;
+            simqvfr::focus_ngx::Feature* made = strict_make(d.Get(), in->width, in->height, ow, oh, readyAt, how);
+            if (!made) {
+                if (how == StrictMade::kOurList || how == StrictMade::kNgxRefused) {
+                    me.retryAfter = now + kRetryEvaluations;
+                    me.retryLife = life;
+                }
+                // (only NGX's own refusal marks a mode refused, and only the mode whose size it was: the frames' now)
+                if (how == StrictMade::kNgxRefused && (ow != in->width || oh != in->height)) {
+                    std::lock_guard<std::mutex> modeHold(mv.modeLock);
+                    const float share = ace::refused_share(in->width, in->height, ow, oh, mv.mode.sent);
+                    if (share > 0) sd.refusedShare.store(share);
+                    simqvfr::logf(
+                        "ace multiview: focus dlss: eye %d: NGX refused our feature %ux%u -> %ux%u: %s (the mode sent "
+                        "%.0f%%)",
+                        in->eye, in->width, in->height, ow, oh,
+                        share > 0 ? "that mode marked refused, the focus views back to DLAA at the full size until "
+                                    "another mode is asked"
+                                  : "a size of a mode asked before (its set still in use): no mode marked refused",
+                        mv.mode.sent * 100.0);
+                }
+                return strict_decline(how == StrictMade::kBusy       ? "our creation list is still running"
+                                      : how == StrictMade::kNoQueue  ? "no queue of ACE's for our creation list yet"
+                                      : how == StrictMade::kOurList  ? "our creation list not made, reset or closed"
+                                      : how == StrictMade::kNotAMode ? "sizes no DLSS mode takes (too small)"
+                                                                     : "NGX refused our feature (the focus dlss line "
+                                                                       "above says why)",
+                                      in->eye),
+                       0;
             }
-            if (!busy && (ow != in->width || oh != in->height)) {  // (below DLAA: back to DLAA at the full size)
-                std::lock_guard<std::mutex> modeHold(mv.modeLock);
-                sd.refusedShare.store(mv.mode.sent);
-                simqvfr::logf(
-                    "ace multiview: focus dlss: eye %d: NGX refused our feature %ux%u -> %ux%u: the focus views back "
-                    "to DLAA at the full size until another mode is asked",
-                    in->eye, in->width, in->height, ow, oh);
+            strict_retire(me.pending, in->eye, me.waiting);
+            if (!sized) {  // (the old size's feature can't serve this one)
+                strict_retire(me.feature, in->eye, me.live);
+                me.feature = nullptr;
             }
-            return strict_decline(busy ? "our creation list is still running"
-                                       : "NGX refused our feature (the focus "
-                                         "dlss line above says why)",
-                                  in->eye),
-                   0;
+            me.pending = made;
+            me.waiting = want;
+            me.readyAt = readyAt;
+            me.w = in->width;
+            me.h = in->height;
+            me.ow = ow;
+            me.oh = oh;
+            ++sd.made;
+            simqvfr::logf(
+                "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u made (%s) on our list on ACE's queue "
+                "(%llu made, %llu taken again, %llu released)",
+                in->eye, in->width, in->height, ow, oh, ow == in->width && oh == in->height ? "DLAA" : "upscaling",
+                static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.reused),
+                static_cast<unsigned long long>(sd.released));
         }
-        strict_retire(me.pending);
-        if (!sized) {  // (the old size's feature can't serve this one)
-            strict_retire(me.feature);
-            me.feature = nullptr;
-        }
-        me.pending = made;
-        me.readyAt = readyAt;
-        me.w = in->width;
-        me.h = in->height;
-        me.ow = ow;
-        me.oh = oh;
-        ++sd.made;
-        simqvfr::logf(
-            "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u made (%s) on our list on ACE's queue (%llu "
-            "made, %llu released)",
-            in->eye, in->width, in->height, ow, oh, ow == in->width && oh == in->height ? "DLAA" : "upscaling",
-            static_cast<unsigned long long>(sd.made), static_cast<unsigned long long>(sd.released));
     }
     if (!simqvfr::focus_ngx::alive(me.feature))
         return strict_decline("our feature's creation hasn't completed yet", in->eye), 0;
@@ -1156,9 +1191,8 @@ public:
                     simqvfr::focus_ngx::release(e.pending);
                     e = StrictDlss::Eye{};
                 }
-                for (simqvfr::focus_ngx::Feature* f : sd.old) simqvfr::focus_ngx::release(f);
-                sd.old.clear();
-                sd.oldDue.clear();
+                for (const auto& o : sd.old.old) simqvfr::focus_ngx::release(o.f);
+                sd.old.old.clear();
                 sd.queue = s.queue;
                 sd.allocator.Reset();
                 sd.list.Reset();

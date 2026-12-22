@@ -860,8 +860,20 @@ pass and switches them in. What each side does:
   counted in the per-second line); its capture for the redraw is still taken. The core goes below
   DLAA only once both eyes' focus AA has run for a second (a session starts at DLAA), and back to DLAA once an eye has
   not run for over a second and 30 frames (no trigger, e.g. the game's own FSR, or your upscaler declining an eye):
-  `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`, and once a second `focus upscale: last
-  second N focus view(s) upscaled, N image(s) published ...; held: ...`. Your upscaler keys its feature on all four
+  `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`. Each drop and return makes your
+  upscaler's features (both eyes) and the focus textures again, so after a drop the core waits 1, 4, 16 then 60 s
+  before going below DLAA again (`gate: DLAA: backing off: ...`; a minute with focus AA running throughout starts it
+  over), and goes below DLAA at most 4 times a minute and 16 a session (`gate: DLAA: capped this minute: ...` /
+  `capped for this session: ...`; the menu says so). While the gate has dropped and the focus textures drawn below DLAA
+  are still in use (until DLAA's are made), the image is held and the line says `focus upscale: off: <why> (... the set
+  in use still drawn WxH -> WxH, the last image held ...)`. A share whose drawn size no DLSS mode takes (under 32 px a
+  side) stays at DLAA (`focus upscale: off: too small to draw smaller ...`). Once a second while anything happens below
+  DLAA: `focus upscale: last second N focus view(s) upscaled, N image(s) published from our deferred list; the game
+  list's final pass N held, N not drawn again ...; images held: <count why, ...> ...; longest gap between published
+  images N ms` (a why for each image not published: an eye not upscaled, the final pass not captured, its descriptors
+  rewritten, the capture frames old, no list of ours or our ring busy, a read not exact, our list not reset or
+  closed). Keep a feature you replaced for a while (the ACE mod keeps the newest per eye ~20 s): when the gate drops
+  and returns, take it again instead of making one. Your upscaler keys its feature on all four
   sizes (`width`, `height`, `outWidth`, `outHeight`): DLAA at one output and a lower mode at a larger one can draw the
   same input size. Send the player's mode once their slider rests (the ACE mod waits 500 ms, the core's focus-texture
   settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size); say which mode in `SqvfrFocusDlssState.focusRefusedScale` (appended 2026-12-22; 0 none) from your focus-image table's `dlss_state`, and keep it refused until the player asks another mode (no timed retry): the headset menu's Focus views row says so. The menu reads the rest from the core: `(DLAA now)` on the row and a note naming why (your mod hasn't sent the mode, the key off, focus textures off or refused, the game's MSAA, no focus AA, starting). Below DLAA the core draws the focus views with a jitter of its own (`[experiment] ace_multiview_focus_jitter`, live, on unless 0): the phases your upscaler wants for the share (18, 24, 32 at 67, 58, 50%), the game's predicted jitter taken out; the `jitter` you are told already holds it and `SqvfrFocusUpscale.shift` (appended to ABI 1 2026-12-22; 0, and a core before it: none) says how much of it is the core's, so a check of `jitter` against your game's own skips while it isn't 0. Nothing to do on your side. Lines: `focus upscale: jitter: ours, N phases ...`, `focus upscale: jitter: the game's kept: <why>` (the key 0, the game's jitter not predicted yet, or images drawn with two constant slots: past 8 the game's for the session), `focus upscale: an image drawn with two constant slots ...`. The focus views drawn below DLAA also sample their textures log2(drawn / asked) mip levels sharper (`ace_multiview_focus_mip`, live, on unless 0; the focus-flag and per-eye twins carry the bias, the eyes keep theirs): `focus upscale: texture detail: focus -1.00 mip level(s) ...`. Once your upscaler has done a focus view, FSR
@@ -1107,7 +1119,9 @@ pass and switches them in. What each side does:
   depth, copied in its deferred list right after it ran; a frame whose focus history was reset (a box jump, a size
   change) is never fresh. Each view is handed over by the table's `framegen_view(view, &v)` (appended after
   `focus_aa_after_upscaler`): `api` 1, the core's textures, `width` x `height` the eye's render size or the focus
-  view's, `fresh` 1 only for the copy of the frame the focus image handed to the compositor was drawn in, and only
+  view's as drawn (below DLAA smaller than the focus image, which is at the output's size: lay the vectors over the
+  view by its tangents or UV, never by the image's pixels; their values and `jitter` are in the drawn size's pixels),
+  `fresh` 1 only for the copy of the frame the focus image handed to the compositor was drawn in, and only
   once; `jitter` the content's shift (where the unjittered point is drawn) in the view's texels, from each eye's drawn
   projection offsets (x by the eye pair, y less that eye's own mean: an eye whose y jitter runs the other way keeps
   it), times the density for a focus view; `depthTerms` from the drawn projection's z and w rows (`depth = t0 + t1 /

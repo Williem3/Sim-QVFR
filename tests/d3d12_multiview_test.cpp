@@ -1835,6 +1835,171 @@ std::vector<uint8_t> serialize(const D3D12_ROOT_SIGNATURE_DESC& d) {
     return std::vector<uint8_t>(p, p + blob->GetBufferSize());
 }
 
+// Focus quality's pure parts in the core: the gate's hysteresis (settle, drop, backoff 1/4/16/60 s, a clean minute
+// resets it, the caps), a trigger that flaps every 2 s for 2 minutes against the cap on DLSS feature creations (each
+// change of the drawn size makes both eyes' features again), the per-second line's silent case, and the DLSS mode by
+// both sizes (tiny ones: none). Each with its control.
+struct GateRun {
+    mv::UpscaleGate g;
+    mv::UpscaleGateRules rules;
+    uint64_t ranMs[2] = {}, ranFrame[2] = {}, frame = 0;
+    uint32_t changes = 0;  // drawn size changes: on or off
+    // Frames every 10 ms from `from` to `to` (inclusive), both eyes running while `running(t)`.
+    template <typename Running>
+    void run(uint64_t from, uint64_t to, Running running) {
+        for (uint64_t t = from; t <= to; t += 10) {
+            ++frame;
+            if (running(t))
+                for (int e = 0; e < 2; ++e) ranMs[e] = t, ranFrame[e] = frame;
+            const char* why = nullptr;
+            const bool was = g.on;
+            mv::upscale_gate(g, t, frame, ranMs, ranFrame, why, rules);
+            if (g.on != was) ++changes;
+        }
+    }
+};
+void focus_quality_logic_checks() {
+    using H = mv::UpGateHold;
+    {  // The hysteresis table: (time ms, expected below DLAA, expected hold) after running up to that time.
+        GateRun r;
+        struct Row {
+            uint64_t t;
+            bool on;
+            H hold;
+            const char* what;
+        };
+        // Both eyes run from 0; lost 1500-2700, 3800-5000, 70000-71200; else run. (100 ms ticks of 10 ms frames)
+        const auto running = [](uint64_t t) {
+            return !(t >= 1500 && t < 2700) && !(t >= 3800 && t < 5000) && !(t >= 70000 && t < 71200);
+        };
+        const Row rows[] = {{500, false, H::kSettling, "settling"},
+                            {1010, true, H::kNone, "below 1 s after the first run (10)"},
+                            {2400, true, H::kNone, "eye out 0.9 s: still below"},
+                            {2600, false, H::kNoFocusAa, "out over 1 s: DLAA (drop 1 at 2500)"},
+                            {3600, false, H::kSettling, "back 0.9 s: settling"},
+                            {3700, true, H::kNone, "back 1 s, 1.1 s since the drop: below"},
+                            {5500, false, H::kSettling, "drop 2, back: settling"},
+                            {6200, false, H::kBackoff, "settled, 4 s backoff from the drop at 4800"},
+                            {8780, false, H::kBackoff, "still backing off"},
+                            {8800, true, H::kNone, "backoff over: below"},
+                            {71100, false, H::kNoFocusAa, "a clean minute later, dropped again"},
+                            {72200, true, H::kNone, "the backoff reset: 1 s again"}};
+        uint64_t at = 10;  // (a run time of 0 reads as never)
+        int wrong = 0;
+        std::string table;
+        for (const Row& row : rows) {
+            r.run(at, row.t, running);
+            at = row.t + 10;
+            const bool ok = r.g.on == row.on && r.g.hold == row.hold;
+            wrong += ok ? 0 : 1;
+            table += std::string(ok ? "" : " WRONG:") + " " + std::to_string(row.t) + (r.g.on ? " below" : " DLAA");
+        }
+        std::printf("d3d12 multiview gate focus quality hysteresis: %zu rows,%s; downs %u drops %u -> %s\n",
+                    std::size(rows), table.c_str(), r.g.downs, r.g.drops, wrong == 0 ? "PASS" : "CHECK");
+        // Control: the old rule (1 s after the drop, no backoff): below DLAA at 6200 already.
+        GateRun c;
+        for (uint64_t& b : c.rules.backoffMs) b = 1000;
+        c.run(10, 6200, running);
+        std::printf("d3d12 multiview gate focus quality hysteresis control: no backoff, at 6200 %s -> %s\n",
+                    c.g.on ? "below" : "DLAA", c.g.on ? "FAIL as it must" : "CHECK (backed off without it)");
+        check(wrong == 0 && c.g.on,
+              "focus quality's gate: settle, drop, backoff 1/4/16/60 s, a clean minute resets it");
+    }
+    {  // A trigger lost and back every 2 s for 2 minutes: drawn size changes x 2 eyes = DLSS features made.
+        const auto flapping = [](uint64_t t) { return (t / 2000) % 2 == 0; };
+        GateRun r;
+        r.run(10, 120000, flapping);
+        const mv::UpscaleGateRules rules;
+        const uint32_t made = 2 * r.changes, cap = 2 * 2 * rules.perMinute * 2;  // (2 eyes, down and up, 2 minutes)
+        // (control: no backoff, no caps)
+        GateRun c;
+        for (uint64_t& b : c.rules.backoffMs) b = 0;
+        c.rules.perMinute = c.rules.perSession = 0;
+        c.run(10, 120000, flapping);
+        const uint32_t madeCtl = 2 * c.changes;
+        const char* lastWhy = nullptr;
+        mv::upscale_gate(r.g, 120010, r.frame + 1, r.ranMs, r.ranFrame, lastWhy, r.rules);
+        std::printf(
+            "d3d12 multiview gate focus quality flapping: a trigger lost and back every 2 s for 2 min: %u size "
+            "changes, %u DLSS features made (cap %u: %u a minute each way, both eyes), %u steps below DLAA, hold %d "
+            "-> %s\n",
+            r.changes, made, cap, rules.perMinute, r.g.downs, static_cast<int>(r.g.hold),
+            made <= cap && r.g.downs >= 1 ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus quality flapping control: no backoff, no caps: %u features made -> %s\n",
+            madeCtl, madeCtl > cap ? "FAIL as it must" : "CHECK (under the cap without the rules)");
+        // The session cap: a long flap with backoffs short, the minute cap off: no more than perSession steps down.
+        GateRun s;
+        for (uint64_t& b : s.rules.backoffMs) b = 1000;
+        s.rules.perMinute = 0;
+        s.run(10, 600000, flapping);
+        std::printf(
+            "d3d12 multiview gate focus quality session cap: 10 min of flapping, backoff 1 s, no minute cap: %u steps "
+            "below DLAA (cap %u), hold %d -> %s\n",
+            s.g.downs, s.rules.perSession, static_cast<int>(s.g.hold),
+            s.g.downs == s.rules.perSession ? "PASS" : "CHECK");
+        check(made <= cap && r.g.downs >= 1 && madeCtl > cap && s.g.downs == s.rules.perSession,
+              "focus quality's gate: a flapping trigger stays under the cap on DLSS feature creations; the session "
+              "cap holds; without the rules it doesn't");
+    }
+    {  // The per-second line speaks when only the game list's holds or skips happened (below DLAA, each frame).
+        mv::UpSecond d;
+        d.gameHeld = 90, d.skipped = 90;
+        const bool speaks = mv::up_second_speaks(d);
+        const bool oldRule = d.views || d.published;  // (the old test: views, published, eye holds)
+        mv::UpSecond held;
+        held.held[mv::kUpHoldRingBusy] = 3, held.held[mv::kUpHoldEye1] = 2, held.longestMs = 140;
+        const std::string text = mv::up_second_held(held);
+        const bool named = text == "2 eye 1 not upscaled, 3 our ring busy" && mv::up_second_speaks(held) &&
+                           !mv::up_second_speaks(mv::UpSecond{}) && mv::up_second_held(mv::UpSecond{}) == "none";
+        std::printf(
+            "d3d12 multiview gate focus quality second: game list held/skipped only: speaks=%d; holds named \"%s\"; "
+            "nothing: silent -> %s\n",
+            speaks ? 1 : 0, text.c_str(), speaks && named ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus quality second control: the old rule speaks=%d -> %s\n",
+                    oldRule ? 1 : 0, !oldRule ? "FAIL as it must" : "CHECK (the old rule spoke)");
+        check(speaks && named && !oldRule, "focus quality's per-second line: speaks for the game list's holds alone");
+    }
+    {  // The DLSS mode by both sizes; a share too small to draw: none (DLAA, the reason said).
+        const char* why = nullptr;
+        struct Case {
+            uint32_t w, h, ow, oh;
+            mv::UpscalePair want;
+        };
+        uint32_t w67, h67, w58, h58, w50, h50, w32, h32;
+        mv::focus_drawn_size(3282, 2634, 0.67f, w67, h67);
+        mv::focus_drawn_size(3282, 2634, 0.58f, w58, h58);
+        mv::focus_drawn_size(3282, 2634, 0.5f, w50, h50);
+        mv::focus_drawn_size(32, 32, 0.5f, w32, h32);
+        const Case cases[] = {{3282, 2634, 3282, 2634, mv::UpscalePair::kDlaa},
+                              {w67, h67, 3282, 2634, mv::UpscalePair::kQuality},
+                              {w58, h58, 3282, 2634, mv::UpscalePair::kBalanced},
+                              {w50, h50, 3282, 2634, mv::UpscalePair::kPerformance},
+                              {w32, h32, 32, 32, mv::UpscalePair::kPerformance},
+                              {2068, 1316, 3282, 2634, mv::UpscalePair::kBalanced},  // (63% wide, 50% high)
+                              {1640, 2634, 3282, 2634, mv::UpscalePair::kNone},
+                              {3300, 2634, 3282, 2634, mv::UpscalePair::kNone},
+                              {12, 12, 24, 24, mv::UpscalePair::kNone}};
+        int wrong = 0;
+        for (const Case& c : cases) wrong += mv::upscale_pair(c.w, c.h, c.ow, c.oh, why) == c.want ? 0 : 1;
+        const char* tiny = mv::focus_share_too_small(20, 18, 0.5f);
+        const bool fits = !mv::focus_share_too_small(32, 32, 0.5f) && !mv::focus_share_too_small(3282, 2634, 0.5f) &&
+                          !mv::focus_share_too_small(20, 18, 1.0f);
+        // Control: the width alone (the old rule) for 63% wide, 50% high: quality.
+        const double widthOnly = 2068.0 / 3282;
+        const bool oldQuality = widthOnly >= 0.62;
+        std::printf(
+            "d3d12 multiview gate focus quality ngx mode: %zu cases, %d wrong (63%% x 50%%: balanced by the pair); "
+            "20x18 at 50%%: %s; 32x32 at 50%% and 3282x2634 fit=%d -> %s\n",
+            std::size(cases), wrong, tiny ? tiny : "fits (wrong)", fits ? 1 : 0,
+            wrong == 0 && tiny && fits ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus quality ngx mode control: the width alone, %.2f: %s -> %s\n", widthOnly,
+                    oldQuality ? "quality" : "not quality", oldQuality ? "FAIL as it must" : "CHECK");
+        check(wrong == 0 && tiny && fits && oldQuality,
+              "focus quality: the DLSS mode by both sizes; a share too small to draw stays DLAA");
+    }
+}
+
 void root_checks() {
     D3D12_ROOT_PARAMETER p[2] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -17711,9 +17876,16 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             mv::focus_upscale_capture_skip_for_tests(true);  // (control)
                             (void)imgNow();
                             const uint64_t serialC0 = mv::debug_serial();
+                            const uint64_t heldCap0 = mv::focus_upscale_held(mv::kUpHoldCapture),
+                                           heldEyes0 = mv::focus_upscale_held(mv::kUpHoldEye0) +
+                                                       mv::focus_upscale_held(mv::kUpHoldEye1);
                             for (int i = 0; i < 3; ++i) frameUp(0.5f);
                             (void)imgNow();
                             const uint64_t serialsCtl = mv::debug_serial() - serialC0;
+                            const uint64_t heldCap = mv::focus_upscale_held(mv::kUpHoldCapture) - heldCap0,
+                                           heldEyes = mv::focus_upscale_held(mv::kUpHoldEye0) +
+                                                      mv::focus_upscale_held(mv::kUpHoldEye1) - heldEyes0;
+                            const std::string capLine = log_last("focus aa: the final pass not deferred");
                             mv::focus_upscale_capture_skip_for_tests(false);
                             for (int i = 0; i < 3; ++i) frameUp(0.5f);
                             (void)errors("focus quality final skipped control");
@@ -17738,6 +17910,26 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             check(skipOk && serialsCtl == 0,
                                   "focus quality: below DLAA the game list's final pass isn't drawn again, the same "
                                   "images published; without the deferred redraw's capture none would be");
+                            // Those 3 frames without an image are counted as holds, by why, and the refusal's line
+                            // says the image is held (not that the game list's redraw stands). Control: the eyes'
+                            // holds alone (what the per-second line counted before) see none of them.
+                            const bool capOk =
+                                heldCap == 3 && capLine.find("the last image held") != std::string::npos;
+                            std::printf(
+                                "d3d12 multiview gate focus quality holds counted: 3 frames without the capture: %llu "
+                                "held as \"the final pass not captured\", the line says the image held=%d -> %s\n",
+                                static_cast<unsigned long long>(heldCap),
+                                capLine.find("the last image held") != std::string::npos ? 1 : 0,
+                                capOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n", capLine.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus quality holds counted control: the eyes' holds alone: "
+                                "%llu -> %s\n",
+                                static_cast<unsigned long long>(heldEyes),
+                                heldEyes == 0 ? "FAIL as it must" : "CHECK (the eyes' counts saw them)");
+                            check(capOk && heldEyes == 0,
+                                  "focus quality: a frame below DLAA without our deferred redraw is counted as a hold "
+                                  "with its why, its line true");
                         }
                         // ---- Focus quality's MSAA gate: a 4x room of the atlas's size alive at 50%: the focus views
                         // drawn at the full size (64), the reason said, the image still coming; the room released:
@@ -17843,10 +18035,20 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         const int declinedWrong = patWrong(declined), backWrong = patWrong(back);
                         mv::Geometry belowNow;
                         mv::geometry_latest(belowNow);
-                        upArm = false;  // the trigger lost: 20 frames, a second, 20 more
-                        for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        upArm = false;  // the trigger lost: 31 frames, a second, the gate's drop, 20 more frames
+                        // (the focus textures' settle time on: the frame the gate drops still draws with the set made
+                        // below DLAA, the full size's made 400 ms later)
+                        mv::focus_textures_settle_ms(400);
+                        for (int i = 0; i < 31; ++i) frameUp(0.5f);
                         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                        frameUp(0.5f);
+                        mv::Geometry dropped;
+                        mv::geometry_latest(dropped);
+                        const mv::UpscaleState droppedState = mv::focus_upscale_state();
+                        const std::string droppedLine = log_last("focus upscale: off: focus AA hasn't run");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(450));
                         for (int i = 0; i < 20; ++i) frameUp(0.5f);
+                        mv::focus_textures_settle_ms(0);
                         mv::Geometry lost;
                         mv::geometry_latest(lost);
                         const std::string lostLine = log_last("focus upscale: gate: DLAA: focus AA hasn't run");
@@ -17876,7 +18078,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         std::printf("     log: %s\n", heldLine.c_str());
                         std::printf(
                             "d3d12 multiview gate focus quality trigger: settling drawn %u; below %u (out %u); the "
-                            "trigger lost a second and 40 frames: drawn %u (out %u); back 3 frames: %u, a second on: "
+                            "trigger lost a second and 52 frames: drawn %u (out %u); back 3 frames: %u, a second on: "
                             "%u (out %u) pattern_wrong=%d; errors=%d -> %s\n",
                             settling.focusW, belowNow.focusW, belowNow.outW, lost.focusW, lost.outW, backSoon.focusW,
                             backBelow.focusW, backBelow.outW, againWrong, gateErr,
@@ -17887,6 +18089,26 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             "an eye declined: serial %llu -> %llu -> %s\n",
                             static_cast<unsigned long long>(serialHeld), static_cast<unsigned long long>(serialCtl),
                             serialCtl > serialHeld ? "FAIL as it must" : "CHECK (held without the rule)");
+                        // The gate dropped, the set drawn below DLAA still in use: drawn 32 of 64, never said to run
+                        // below (the menu's reason the gate's, the line "off" naming the set in use). Control: the old
+                        // rule (below whenever the set in use is).
+                        const bool droppedOk = dropped.focusW == 32 && dropped.outW == 64 &&
+                                               droppedState.off == mv::UpscaleOff::kNoFocusAa &&
+                                               droppedLine.find("the set in use still drawn") != std::string::npos;
+                        const bool oldSaysBelow = dropped.focusW != dropped.outW;
+                        std::printf(
+                            "d3d12 multiview gate focus quality dropped: the gate dropped, its set still in use: "
+                            "drawn %u (out %u), state off=%d (%d: no focus AA) -> %s\n",
+                            dropped.focusW, dropped.outW, static_cast<int>(droppedState.off),
+                            static_cast<int>(mv::UpscaleOff::kNoFocusAa), droppedOk ? "PASS" : "CHECK");
+                        std::printf("     log: %s\n", droppedLine.c_str());
+                        std::printf(
+                            "d3d12 multiview gate focus quality dropped control: the old rule (below while the set is) "
+                            "says below=%d -> %s\n",
+                            oldSaysBelow ? 1 : 0, oldSaysBelow ? "FAIL as it must" : "CHECK");
+                        check(droppedOk && oldSaysBelow,
+                              "focus quality: the gate dropped with the set below DLAA still in use: never said to run "
+                              "below");
                         check(declineOk && lostOk && gateErr == 0 && serialCtl > serialHeld,
                               "focus quality: below DLAA only our deferred list publishes, both eyes upscaled, else "
                               "the image held; no trigger for over a second: DLAA, below it again a second after");
@@ -20403,6 +20625,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     logic_checks();
     post_logic_checks();
     dlss_logic_checks();
+    focus_quality_logic_checks();
     validate_logic_checks();
     vram_logic_checks();
     doubling_logic_checks();

@@ -11868,7 +11868,13 @@ std::atomic<bool> upGameForTests{false};   // (the tests' control: the game's li
 // Focus quality's publishing: our deferred list's eyes upscaled while it publishes (bit per eye; -1 elsewhere); the
 // last second's images published below DLAA, and those held by why.
 thread_local int deferredUpDone = -1;
-std::atomic<uint64_t> upPublished{0}, upHeldGame{0}, upHeldEye[2] = {};
+std::atomic<uint64_t> upPublished{0}, upHeldGame{0}, upHeld[kUpHolds] = {};
+// When an image was last published (GetTickCount64, any mode), and the longest gap between two since the last
+// per-second line: the longest hold below DLAA.
+std::atomic<uint64_t> upLastPubMs{0}, upLongestMs{0};
+void up_hold(UpHold why) {
+    upHeld[why].fetch_add(1, std::memory_order_relaxed);
+}
 // Below DLAA the game list's final pass isn't drawn again (its image is never published): skipped so far; the tests'
 // switches: the redraw kept (the comparison), the capture skipped with it (the control).
 std::atomic<uint64_t> upFinalSkipped{0};
@@ -20753,7 +20759,7 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
                 upHeldGame.fetch_add(1, std::memory_order_relaxed);
             } else {
                 for (int e = 0; e < 2; ++e)
-                    if (!(done >> e & 1)) upHeldEye[e].fetch_add(1, std::memory_order_relaxed);
+                    if (!(done >> e & 1)) up_hold(e ? kUpHoldEye1 : kUpHoldEye0);
             }
             compHeldFrame.store(frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
             return;
@@ -20766,6 +20772,13 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
     if (debug.copies.load() == before || (again && !upPublish)) return;  // (refused: logged by the validation)
     bump(kFinalCopies);
     if (upPublish) upPublished.fetch_add(1, std::memory_order_relaxed);
+    {  // (the longest gap between published images: the longest hold, in the per-second line)
+        const uint64_t now = GetTickCount64(), was = upLastPubMs.exchange(now, std::memory_order_relaxed);
+        const uint64_t gap = was && now > was ? now - was : 0;
+        for (uint64_t m = upLongestMs.load(std::memory_order_relaxed);
+             gap > m && !upLongestMs.compare_exchange_weak(m, gap, std::memory_order_relaxed);) {
+        }
+    }
     if (!upPublish) post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (below DLAA: the game list's hold did)
     post.finalImage.store(finalTarget, std::memory_order_relaxed);
 }
@@ -20954,6 +20967,12 @@ const char* aa_capture_refusal(const ListState& s, const RootShape& shape, std::
     return aa_table_reads(shape, s.gfxTables, reads, where);
 }
 
+// What stands when our deferred list doesn't draw the final pass again: the game list's redraw, except below DLAA
+// (focus quality), where that one is never published: the last image held (counted by why, up_second_log).
+const char* aa_redraw_stands(const PostPlan& plan) {
+    return plan.upTex ? "below DLAA the game list's redraw isn't published either: the last image held"
+                      : "its redraw in the game's list stands";
+}
 bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
     const auto refuse = [&](const char* why) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
@@ -20961,11 +20980,10 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
         aa_drop_jobs(l);
         aa_drop_submitted_jobs();
         aa_shown(false, false);
+        if (plan.upTex) up_hold(kUpHoldCapture);
         if (say(kSayFocusAaCapture, 8))
-            logf(
-                "d3d12 multiview: focus aa: the final pass not deferred (%s): its redraw in the game's list stands, no "
-                "focus AA this frame",
-                why);
+            logf("d3d12 multiview: focus aa: the final pass not deferred (%s): %s, no focus AA this frame", why,
+                 aa_redraw_stands(plan));
         return false;
     };
     if (prof::phase_no_deferred(s.profPhase)) return refuse("the GPU profile's phase without focus AA");
@@ -22076,10 +22094,12 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
             aaSpliceDropped.fetch_add(mine.size(), std::memory_order_relaxed);
             aa_count("deferred: a descriptor the final pass reads was rewritten after it was recorded");
             for (size_t i = 0; i < mine.size(); ++i) aa_count("deferred: its final pass's descriptors were rewritten");
+            if (f.plan.upTex) up_hold(kUpHoldDescriptors);
             if (say(kSayFocusAaDeferred, 8))
-                log_line(
+                logf(
                     "d3d12 multiview: focus aa: deferred: the final pass's descriptors were rewritten after it was "
-                    "recorded (a volatile range): not drawn again, its redraw in the game's list stands");
+                    "recorded (a volatile range): not drawn again, %s",
+                    aa_redraw_stands(f.plan));
             return;
         }
     }
@@ -22088,6 +22108,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aaSpliceDropped.fetch_add(mine.size(), std::memory_order_relaxed);
         for (size_t i = 0; i < mine.size(); ++i) aa_count("deferred: its final pass capture is frames old");
+        if (f.plan.upTex) up_hold(kUpHoldOld);
         return;
     }
     // What the game wrote after the final pass in this submission (its own list after it, the lists after that one):
@@ -22122,6 +22143,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     const std::shared_ptr<DeferredRing> r = deferred_ring(q);
     if (!r) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
+        if (f.plan.upTex) up_hold(kUpHoldNoList);
         return dropJobs("deferred: no list of ours for that queue (the focus views keep the drawn scene)");
     }
     std::vector<FinalCapture> released;  // (destroyed after the ring's lock below is let go)
@@ -22129,6 +22151,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
     const uint32_t slot = static_cast<uint32_t>(r->next % DeferredRing::kSlots);
     if (r->fence->GetCompletedValue() < r->value[slot]) {
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
+        if (f.plan.upTex) up_hold(kUpHoldRingBusy);
         return dropJobs("deferred: our lists' ring is busy");
     }
     released.swap(r->held[slot]);
@@ -22219,15 +22242,16 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         submitLastQueue = nullptr;
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: the final pass not drawn again (a texture it reads)");
+        if (f.plan.upTex) up_hold(kUpHoldRead);
         if (say(kSayFocusAaDeferred, 8)) {
             const std::string what =
                 whyAt < reads.size()
                     ? describe_read(reads[whyAt], whyAt < readWhere.size() ? readWhere[whyAt] : UINT32_MAX)
                     : std::string("(a later list)");
             logf(
-                "d3d12 multiview: focus aa: the final pass not drawn again in our deferred list: %s: %s (its redraw in "
-                "the game's list stands, no focus AA this frame)",
-                why, what.c_str());
+                "d3d12 multiview: focus aa: the final pass not drawn again in our deferred list: %s: %s (%s, no focus "
+                "AA this frame)",
+                why, what.c_str(), aa_redraw_stands(f.plan));
         }
         return dropJobs("deferred: its final pass can't be drawn again exactly (the line above)");
     }
@@ -22243,6 +22267,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         submitQueue = nullptr;
         submitLastQueue = nullptr;
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
+        if (f.plan.upTex) up_hold(kUpHoldReset);
         return dropJobs("deferred: our list didn't reset");
     }
     // (focus textures: our list moves none until a job's set does; each moved back to kCompRest before its close)
@@ -22475,6 +22500,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         aaFinalsRefused.fetch_add(1, std::memory_order_relaxed);
         aa_count("deferred: our list didn't close");
         shown.aa[0] = shown.aa[1] = false;
+        if (f.plan.upTex) up_hold(kUpHoldClose);  // (its publish recorded, never submitted)
         return;
     }
     ID3D12CommandList* ours[] = {l};
@@ -24211,7 +24237,7 @@ CompWait compWait;
 // the mod's render scale; 1 (DLAA) with the key off.
 std::atomic<bool> focusUpscaleKey{true}, focusJitterKey{true}, focusMipKey{true};
 std::atomic<const char*> upGateWhy{nullptr};  // what keeps the share at 1 (upscale_gate), null when it doesn't
-std::atomic<bool> upGateFresh{false};         // (the menu's why: both eyes' focus AA runs, the gate still settling)
+std::atomic<uint8_t> upGateHold{static_cast<uint8_t>(UpGateHold::kSettling)};  // (the menu's why: UpGateHold)
 // Focus quality as this frame decided it (focus_upscale_state: the headset menu reads it from another thread).
 std::atomic<bool> upStateSeen{false};
 std::atomic<float> upStateAsked{1.0f};
@@ -24221,22 +24247,37 @@ std::atomic<uint32_t> upStateDrawn{0}, upStateOut{0};  // (width << 16 | height)
 UpscaleGate upGate;
 std::atomic<bool> upGateOpenForTests{false};  // (the tests: sizes checked without focus AA)
 std::atomic<bool> upMsaaCheckOffForTests{false};  // (the tests' control: multisampled rooms not looked for)
-// Once a second while below DLAA (or anything held): views upscaled, images published, held by why.
+// Once a second while anything happened below DLAA (the game list's holds and skips alone included): views upscaled,
+// images published, held by why, the longest gap between published images.
+UpSecond up_second_take() {
+    static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastSkip = 0, lastHeld[kUpHolds] = {};
+    UpSecond d;
+    const uint64_t v = count(kFocusUpscaled), p = upPublished.load(), gm = upHeldGame.load(),
+                   sk = upFinalSkipped.load();
+    d.views = v - lastViews, d.published = p - lastPub, d.gameHeld = gm - lastGame, d.skipped = sk - lastSkip;
+    lastViews = v, lastPub = p, lastGame = gm, lastSkip = sk;
+    for (int i = 0; i < kUpHolds; ++i) {
+        const uint64_t h = upHeld[i].load();
+        d.held[i] = h - lastHeld[i];
+        lastHeld[i] = h;
+    }
+    d.longestMs = upLongestMs.exchange(0, std::memory_order_relaxed);
+    bool held = false;
+    for (const uint64_t h : d.held) held = held || h;
+    const uint64_t lastPubMs = upLastPubMs.load(std::memory_order_relaxed), now = GetTickCount64();
+    if ((held || d.gameHeld) && lastPubMs && now > lastPubMs) d.longestMs = std::max(d.longestMs, now - lastPubMs);
+    return d;
+}
 void up_second_log() {
-    static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastEye[2] = {}, lastSkip = 0;
-    const uint64_t v = count(kFocusUpscaled), p = upPublished.load(), gm = upHeldGame.load(), e0 = upHeldEye[0].load(),
-                   e1 = upHeldEye[1].load(), sk = upFinalSkipped.load();
-    const uint64_t dv = v - lastViews, dp = p - lastPub, dg = gm - lastGame, d0 = e0 - lastEye[0], d1 = e1 - lastEye[1],
-                   ds = sk - lastSkip;
-    lastViews = v, lastPub = p, lastGame = gm, lastEye[0] = e0, lastEye[1] = e1, lastSkip = sk;
-    if (!dv && !dp && !d0 && !d1) return;
+    const UpSecond d = up_second_take();
+    if (!up_second_speaks(d)) return;
+    const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
     logf(
         "d3d12 multiview: focus upscale: last second %llu focus view(s) upscaled, %llu image(s) published from our "
-        "deferred list; held: %llu the game's list's (below DLAA only our deferred list publishes; %llu of its final "
-        "passes not drawn again), %llu/%llu eye 0/1 not upscaled (the last image kept until both are, or an eye is "
-        "out for over a second: then DLAA)",
-        static_cast<unsigned long long>(dv), static_cast<unsigned long long>(dp), static_cast<unsigned long long>(dg),
-        static_cast<unsigned long long>(ds), static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
+        "deferred list; the game list's final pass %llu held, %llu not drawn again (below DLAA only our deferred list "
+        "publishes); images held: %s (the last image kept until both eyes are upscaled in our deferred list, or an eye "
+        "is out for over a second: then DLAA); longest gap between published images %llu ms",
+        u(d.views), u(d.published), u(d.gameHeld), u(d.skipped), up_second_held(d).c_str(), u(d.longestMs));
 }
 bool up_gate_now() {
     if (upGateOpenForTests.load(std::memory_order_relaxed)) return true;
@@ -24248,10 +24289,17 @@ bool up_gate_now() {
     const bool on =
         upscale_gate(upGate, GetTickCount64(), frames.load(std::memory_order_relaxed) + 1, ranMs, ranFrame, why);
     const char* before = upGateWhy.exchange(why, std::memory_order_relaxed);
-    upGateFresh.store(upGate.freshSinceMs != 0, std::memory_order_relaxed);
-    if (on != was || (!on && before != why))
-        logf("d3d12 multiview: focus upscale: gate: %s%s",
-             on ? "below DLAA: both eyes' focus AA runs" : "DLAA: ", on ? "" : why);
+    upGateHold.store(static_cast<uint8_t>(upGate.hold), std::memory_order_relaxed);
+    if (on != was || (!on && before != why)) {
+        const UpscaleGateRules rules;
+        if (on)
+            logf(
+                "d3d12 multiview: focus upscale: gate: below DLAA: both eyes' focus AA runs (step %u below DLAA this "
+                "session, cap %u a minute and %u a session; %u drop(s) since the last clean minute)",
+                upGate.downs, rules.perMinute, rules.perSession, upGate.drops);
+        else
+            logf("d3d12 multiview: focus upscale: gate: DLAA: %s", why);
+    }
     return on;
 }
 float comp_share(const Geometry& g) {
@@ -24272,21 +24320,38 @@ void up_release() {
     logf("d3d12 multiview: focus upscale: our output texture let go (%.1f MB): the focus views drawn at the full size",
          was / (1024.0 * 1024.0));
 }
+// What the gate's hold reads as in the headset menu.
+UpscaleOff gate_off(UpGateHold h) {
+    switch (h) {
+        case UpGateHold::kNoFocusAa:
+            return UpscaleOff::kNoFocusAa;
+        case UpGateHold::kBackoff:
+            return UpscaleOff::kBackoff;
+        case UpGateHold::kCappedMinute:
+        case UpGateHold::kCappedSession:
+            return UpscaleOff::kCapped;
+        default:
+            return UpscaleOff::kSettling;
+    }
+}
 void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff off) {
+    // (`below`: the set in use draws below its output, the geometry follows it; `running`: and the gate is open. The gate
+    // dropped with that set still in use until DLAA's is made: drawn below, never said to run below.)
     const bool below = set && (set->outW != set->focusW || set->outH != set->focusH);
+    const char* gateWhy = upGateOpenForTests.load(std::memory_order_relaxed) ? nullptr : upGateWhy.load();
+    const bool running = below && !gateWhy;
     const float asked = render_scale(g.renderScale);
     g.outW = below ? set->outW : g.focusW;
     g.outH = below ? set->outH : g.focusH;
     if (!below) g.renderScale = 1.0f;
     {  // (the menu's state: the first reason that holds, the way a player would fix it)
-        const bool gateShut = upGateWhy.load(std::memory_order_relaxed) != nullptr;
         const bool ownWhy = off == UpscaleOff::kTexturesOff || off == UpscaleOff::kNoDevice ||
                             off == UpscaleOff::kMsaa || off == UpscaleOff::kTexturesRefused ||
-                            off == UpscaleOff::kTexturesFailed;
-        UpscaleOff now = below ? UpscaleOff::kNone : off;
-        if (!below && !ownWhy && gateShut)
-            now = upGateFresh.load(std::memory_order_relaxed) ? UpscaleOff::kSettling : UpscaleOff::kNoFocusAa;
-        else if (!below && now == UpscaleOff::kNone)
+                            off == UpscaleOff::kTexturesFailed || off == UpscaleOff::kTooSmall;
+        UpscaleOff now = running ? UpscaleOff::kNone : off;
+        if (!running && !ownWhy && gateWhy)
+            now = gate_off(static_cast<UpGateHold>(upGateHold.load(std::memory_order_relaxed)));
+        else if (!running && now == UpscaleOff::kNone)
             now = UpscaleOff::kTexturesNotMade;
         if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) now = UpscaleOff::kKeyOff;
         if (!(asked < 1.0f)) now = UpscaleOff::kDlaaAsked;
@@ -24298,24 +24363,29 @@ void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff 
                          std::memory_order_relaxed);
         upStateSeen.store(true, std::memory_order_relaxed);
     }
-    if (!why && !below) why = upGateWhy.load(std::memory_order_relaxed);  // (the gate's, when it holds DLAA)
+    if (!why && !running) why = gateWhy;  // (the gate's, when it holds DLAA)
     if (!focusUpscaleKey.load(std::memory_order_relaxed) && asked < 1.0f) why = "ace_multiview_focus_upscale=0";
     if (!(asked < 1.0f)) why = "DLAA asked (a render scale of 1)";
     struct Said {
-        bool below = false;
+        bool below = false, running = false;
         uint32_t w = 0, h = 0, ow = 0, oh = 0;
         const char* why = nullptr;
         bool operator==(const Said&) const = default;
     };
-    static Said last{false, 0, 0, 0, 0, "DLAA asked (a render scale of 1)"};
-    const Said now{below, g.focusW, g.focusH, g.outW, g.outH, below ? nullptr : why};
+    static Said last{false, false, 0, 0, 0, 0, "DLAA asked (a render scale of 1)"};
+    const Said now{below, running, g.focusW, g.focusH, g.outW, g.outH, running ? nullptr : why};
     if (now == last) return;
     last = now;
     if (!below) up_release();
-    if (below)
+    if (running)
         logf("d3d12 multiview: focus upscale: on: drawn %ux%u -> %ux%u a view (%.0f%% asked, %.1f%% x %.1f%% drawn)",
              g.focusW, g.focusH, g.outW, g.outH, asked * 100.0, 100.0 * g.focusW / std::max<uint32_t>(1, g.outW),
              100.0 * g.focusH / std::max<uint32_t>(1, g.outH));
+    else if (below)
+        logf(
+            "d3d12 multiview: focus upscale: off: %s (asked %.0f%%; the set in use still drawn %ux%u -> %ux%u, the "
+            "last image held, until the full size's is made)",
+            why ? why : "nothing upscales the focus views", asked * 100.0, g.focusW, g.focusH, g.outW, g.outH);
     else
         logf("d3d12 multiview: focus upscale: off: %s (asked %.0f%%; drawn at the full %ux%u a view)",
              why ? why : "nothing upscales the focus views", asked * 100.0, g.focusW, g.focusH);
@@ -24388,9 +24458,15 @@ void comp_frame(Geometry& g) {
     liveSetWhy = nullptr;
     uint32_t w = 0, h = 0, outW = 0, outH = 0;
     bool limited = false;
+    const char* tooSmall = nullptr;  // (a share below 1 no mode can take: DLAA, the reason said)
     if (need) {
         focus_texture_size(aW, aH, outW, outH, limited);
         focus_drawn_size(outW, outH, share, w, h);
+        tooSmall = focus_share_too_small(outW, outH, share);
+        if (tooSmall) {
+            w = outW, h = outH;
+            need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH);
+        }
     }
     uint32_t atlasRooms = 0;
     uint64_t atlasSig = 0;  // (the eye atlas's rooms, which ones: rooms of another size change nothing here)
@@ -24548,10 +24624,12 @@ void comp_frame(Geometry& g) {
     comp_out_size(g, compNow.get(),
                   msaa          ? "multisampled rooms (the game's MSAA): focus textures can't take them"
                   : compRefused ? "the focus textures refused (a reader can't take them)"
+                  : tooSmall    ? tooSmall
                   : !compNow    ? "the focus textures not made (yet)"
                                 : nullptr,
                   msaa          ? UpscaleOff::kMsaa
                   : compRefused ? UpscaleOff::kTexturesRefused
+                  : tooSmall    ? UpscaleOff::kTooSmall
                   : !compNow    ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
                                 : UpscaleOff::kNone);
 }
@@ -26322,6 +26400,9 @@ void focus_upscale_msaa_check_off_for_tests(bool on) {
 }
 uint64_t focus_upscale_final_skipped() {
     return upFinalSkipped.load();
+}
+uint64_t focus_upscale_held(int why) {
+    return why >= 0 && why < kUpHolds ? upHeld[why].load() : 0;
 }
 void focus_upscale_game_final_for_tests(bool on) {
     upGameFinalForTests.store(on);

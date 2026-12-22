@@ -843,6 +843,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                  L"Drawn at DLAA for now"},
                 {FocusModeOff::Settling, 67, L"Quality (67%)  (DLAA now)", true, L"Starting the lower mode",
                  L"Drawn at DLAA for now"},
+                {FocusModeOff::Backoff, 50, L"Performance (50%)  (DLAA now)", true, L"waiting before the lower mode",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Capped, 58, L"Balanced (58%)  (DLAA now)", true, L"to spare NVIDIA's driver",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TooSmall, 50, L"Performance (50%)  (DLAA now)", true, L"too small to draw smaller",
+                 L"Drawn at DLAA for now"},
             };
             int rowsWrong = 0;
             for (const Want& want : wants) {

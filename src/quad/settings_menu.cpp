@@ -1183,6 +1183,15 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
         case FocusModeOff::Settling:
             why = I18N(L"Starting the lower mode: DLSS must run on both focus views first");
             break;
+        case FocusModeOff::Backoff:
+            why = I18N(L"DLSS on the focus views stopped and came back: waiting before the lower mode again");
+            break;
+        case FocusModeOff::Capped:
+            why = I18N(L"The lower mode stopped too often: DLAA for now, to spare NVIDIA's driver");
+            break;
+        case FocusModeOff::TooSmall:
+            why = I18N(L"The focus views are too small to draw smaller");
+            break;
         default:
             return;  // (None, Unknown: above)
     }
