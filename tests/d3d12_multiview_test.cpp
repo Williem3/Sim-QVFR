@@ -5321,7 +5321,8 @@ RWTexture2D<float> dst : register(u0);
 }
 
 void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
-    const int changedStart = log_count("screen masks: mask texture changed");  // (the log holds earlier runs too)
+    // (this thread's lines only: the log holds earlier runs too, and another process's when several run at once)
+    const int changedStart = log_count_here("screen masks: mask texture changed");
     MaskCase c;
     c.on = false;
     const MaskRun off = screen_mask_run(r, errors, c);
@@ -5329,15 +5330,15 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     c.p6 = true;
     const MaskRun on = screen_mask_run(r, errors, c);
     c.p6 = false;
-    const int changed0 = log_count("screen masks: mask texture changed") - changedStart;  // (one texture: none)
+    const int changed0 = log_count_here("screen masks: mask texture changed") - changedStart;  // (one texture: none)
     MaskCase st;
     st.stereo = st.linear = st.inFlight = st.churn = true;
     const MaskRun ace = screen_mask_run(r, errors, st);
-    const int changed1 = log_count("screen masks: mask texture changed") - changedStart;  // (made again: named)
+    const int changed1 = log_count_here("screen masks: mask texture changed") - changedStart;  // (made again: named)
     const bool changedOk = changed1 > changed0;
     std::printf("d3d12 multiview gate screen masks texture changed: the mask made again at its index, lines=%d -> %s\n",
                 changed1 - changed0, changedOk ? "PASS" : "CHECK");
-    if (changedOk) std::printf("     log: %s\n", log_last("screen masks: mask texture changed").c_str());
+    if (changedOk) std::printf("     log: %s\n", log_last_here("screen masks: mask texture changed").c_str());
     std::printf(
         "d3d12 multiview gate screen masks texture changed control: one texture at the index throughout, lines=%d -> "
         "%s\n",
