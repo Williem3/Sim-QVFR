@@ -214,6 +214,21 @@ inline LiveHold live_set_hold(bool wants, bool setInUse, const char* refused) {
     return refused ? LiveHold::kNoSet : LiveHold::kWaitSet;
 }
 
+// Whether the focus views stay in slice 1 (at their size, the launch size's constants) while the eyes are live, the
+// eyes drawn by a call of their own with the live constants ([experiment] ace_multiview_live_slice1, on unless 0): null
+// if they can, else why not (the focus textures for the live region then, as before). Every stereo draw must be split
+// (doubled draws only through focus culling's split: one instanced call can't give the eyes their own constants), the
+// rooms single-sampled (MSAA's resolves are made for focus textures only), and no stereo draw met as one call since
+// what it depends on last changed (`oneCallSeen`: live_shared's fallback, kept until the rooms, the post path or the
+// rules change: no flip back and forth).
+inline const char* live_slice1_refused(bool key, bool doubling, bool split, bool msaa, bool oneCallSeen) {
+    if (!key) return "the key is off (ace_multiview_live_slice1=0)";
+    if (doubling && !split) return "stereo draws are doubled in one call (focus culling's split off)";
+    if (msaa) return "multisampled rooms";
+    if (oneCallSeen) return "a stereo draw was drawn as one call for the eyes and the focus views";
+    return nullptr;
+}
+
 // What a held pass depends on: the eye atlas's rooms (which ones, as made), the game's AA or post path, the mod's rules.
 // A hold known to hold still (a shader with no rule) is tried again only once one of them changed.
 inline uint64_t live_context(uint64_t atlasRooms, uint64_t postPaths, uint64_t rulesGen) {

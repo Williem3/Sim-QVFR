@@ -46,6 +46,8 @@ extern std::atomic<bool> liveControl;
 // the rooms, the post path or the rules change, not at each new share (no focus textures made for a try that holds).
 extern std::atomic<uint64_t> liveStillAt, livePathChanges;
 uint64_t live_context_now();
+extern std::atomic<bool> liveSlice1Key, liveSlice1Now, liveStickyOneCall;
+extern std::atomic<uint64_t> liveSlice1OneCallAt;
 inline void live_hold_pass(LiveHold why, uint64_t shader, const char* detail, bool still) {
     int none = 0;
     if (!liveSticky.compare_exchange_strong(none, static_cast<int>(why))) return;
@@ -141,11 +143,23 @@ inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
 }
 // A stereo draw drawn as one call for the eyes and focus views (focus textures off for its pass): one set of
 // constants for both.
+// In slice-1 mode (no focus textures for the region): the focus textures from the next frame on instead, kept until
+// the rooms, the post path or the rules change (live_ask).
 inline void live_shared(ListState& s) {
     const LivePlan* plan = nullptr;
-    if (live_patching(s, false, plan))
-        live_hold_pass(LiveHold::kPass, plan->shader,
-                       "its eyes and focus views are drawn in one call (one constant buffer for both)");
+    if (!live_patching(s, false, plan)) return;
+    const bool slice1 = !s.comp && liveSlice1Now.load(std::memory_order_relaxed);
+    if (slice1 && !liveSlice1OneCallAt.exchange(live_context_now(), std::memory_order_relaxed))
+        logf(
+            "d3d12 multiview: live eyes: slice 1: a stereo draw (shader %016llx) drawn as one call for the eyes and "
+            "the focus views: the focus textures for the live region from the next frame on, until the rooms, the "
+            "post path or the rules change",
+            static_cast<unsigned long long>(plan->shader));
+    int none = 0;
+    if (slice1 && liveSticky.load(std::memory_order_relaxed) == none)
+        liveStickyOneCall.store(true, std::memory_order_relaxed);  // (its hold lifted once the set path is asked)
+    live_hold_pass(LiveHold::kPass, plan->shader,
+                   "its eyes and focus views are drawn in one call (one constant buffer for both)");
 }
 // An ExecuteIndirect whose commands set a root argument the plan patches (each command's own value: not ours).
 inline void live_signature_sets(ListState& s, bool compute, const IndirectLayout& lay) {

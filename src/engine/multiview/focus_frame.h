@@ -25,6 +25,7 @@ void comp_watch_retired(const std::shared_ptr<const CompSet>& old);
 extern bool liveWantsSet;
 extern const char* liveSetWhy;
 extern std::atomic<uint64_t> liveAtlasSig;  // (live eyes: the eye atlas's rooms as comp_frame last saw them)
+extern std::atomic<bool> liveAtlasMsaa;     // (... and whether any of them is multisampled)
 extern std::atomic<bool> compTooSmallOld, liveOrderOld;
 extern std::atomic<bool> focusUpscaleKey, focusJitterKey, focusMipKey;
 extern std::atomic<uint8_t> upGateHold;

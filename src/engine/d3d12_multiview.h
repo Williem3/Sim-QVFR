@@ -782,6 +782,11 @@ void set_rain_switches(bool flagsWidth, bool oitComposite);
 // eyes by the game's own pipeline (as without multi-view) and for the focus views by the pipeline's focus-flag twin
 // (made for every stereo pipeline while on); 0: drawn by the doubled twin as before. Logged on a change.
 void set_flags_eyes_game(bool on);
+// [experiment] ace_multiview_live_slice1 (live, 1 by default): a live periphery with the focus fitting slice 1 keeps
+// the focus views there, the eyes drawn by their own call (every stereo draw split), no focus textures made for the
+// region; 0: the focus textures for the region as before (d3d12_multiview_live_eyes.h live_slice1_refused). Logged
+// on a change.
+void set_live_slice1(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

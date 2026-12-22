@@ -150,6 +150,7 @@ const char* compRefused = nullptr;            // the refusal in force (comp_fram
 bool liveWantsSet = false;
 const char* liveSetWhy = nullptr;
 std::atomic<uint64_t> liveAtlasSig{0};
+std::atomic<bool> liveAtlasMsaa{false};
 std::atomic<bool> compTooSmallOld{false}, liveOrderOld{false};  // (the tests' controls: the order and need before)
 uint32_t compRefusedW = 0, compRefusedH = 0;  // the refused set's focus size
 bool compRefusedSaid = false;
@@ -434,6 +435,7 @@ void comp_frame(Geometry& g) {
         }
     ReleaseSRWLockShared(&roomLock);
     liveAtlasSig.store(atlasSig, std::memory_order_relaxed);  // (a held pass tried again once the rooms change)
+    liveAtlasMsaa.store(msaa, std::memory_order_relaxed);     // (slice-1 mode: not with MSAA rooms)
     if (upMsaaCheckOffForTests.load(std::memory_order_relaxed)) msaa = false;
     if (need && msaa) {  // (MSAA rooms: their resolves and depth copies aren't made for focus textures yet)
         if (!compMsaaSaid || compNow) {

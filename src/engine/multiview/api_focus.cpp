@@ -7,6 +7,7 @@
 #include "engine/multiview/twins.h"
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/live_consts.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -612,6 +613,13 @@ void set_flags_eyes_game(bool on) {
         logf("d3d12 multiview: flags eyes: a widened flags pass's stereo draws %s (ace_multiview_flags_eyes_game=%d)",
              on ? "split: the eyes by the game's pipeline, the focus views by its flag twin"
                 : "doubled by its twin as before",
+             on ? 1 : 0);
+}
+void set_live_slice1(bool on) {
+    if (liveSlice1Key.exchange(on) != on)
+        logf("d3d12 multiview: live eyes: slice 1 %s (ace_multiview_live_slice1=%d)",
+             on ? "on: a live periphery keeps the focus views in slice 1 where every stereo draw is split"
+                : "off: the focus textures for a live region, as before",
              on ? 1 : 0);
 }
 void set_rain_switches(bool flagsWidth, bool oitComposite) {

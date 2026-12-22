@@ -68,8 +68,38 @@ void live_ask(const Geometry& g) {
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
     if (hold == LiveHold::kNone && liveSticky.load(std::memory_order_relaxed))
         hold = static_cast<LiveHold>(liveSticky.load(std::memory_order_relaxed));
-    // (the focus fitting slice 1: the set comp_frame makes for the region, in use before the eyes are drawn live)
-    liveWantsSet = live_wants_set(asked, hold);
+    // Slice-1 mode: the eyes by their own call, the focus views in slice 1: no focus textures for the region; else
+    // (the focus fitting slice 1) the set comp_frame makes for the region, in use before the eyes are drawn live.
+    uint64_t oneCall = liveSlice1OneCallAt.load(std::memory_order_relaxed);
+    if (oneCall && oneCall != live_context_now()) {  // (what it depends on changed: slice 1 tried again)
+        liveSlice1OneCallAt.store(0, std::memory_order_relaxed);
+        oneCall = 0;
+        logf("d3d12 multiview: live eyes: slice 1 tried again: the rooms, the post path or the rules changed");
+    }
+    const char* slice1Refused = live_slice1_refused(
+        liveSlice1Key.load(std::memory_order_relaxed), doublingOn.load(std::memory_order_relaxed),
+        focusCullMode.load(std::memory_order_relaxed) != 0 && !splitOff.load(std::memory_order_relaxed),
+        liveAtlasMsaa.load(std::memory_order_relaxed), oneCall != 0);
+    if (oneCall && liveStickyOneCall.exchange(false, std::memory_order_relaxed) &&
+        liveSticky.load(std::memory_order_relaxed) == static_cast<int>(LiveHold::kPass) && hold == LiveHold::kPass) {
+        liveSticky.store(0, std::memory_order_relaxed);  // (the one-call draw's hold: the set path serves it now)
+        hold = LiveHold::kNone;
+    }
+    liveSlice1Now.store(asked && !slice1Refused, std::memory_order_relaxed);
+    static const char* saidSlice1 = "";
+    if (asked && slice1Refused != saidSlice1) {
+        saidSlice1 = slice1Refused;
+        if (slice1Refused)
+            logf(
+                "d3d12 multiview: live eyes: slice 1 can't serve the live region (%s): the focus textures for it, as "
+                "before",
+                slice1Refused);
+        else
+            logf(
+                "d3d12 multiview: live eyes: slice 1: the eyes by their own call with the live constants, the focus "
+                "views in slice 1 at the launch size's constants and their size: no focus textures for the region");
+    }
+    liveWantsSet = live_wants_set(asked, hold) && slice1Refused;
     liveAskedNow = asked;
     liveHoldNow = hold;
 }

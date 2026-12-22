@@ -96,6 +96,30 @@ void retry_checks() {
     check(oldTries == 4, "live retry: the control: any new share tries again");
 }
 
+// Slice-1 mode's decision: served with every stereo draw split (or no doubling at all: the eyes are the game's own
+// calls); refused, named, with the doubled route's one call, MSAA rooms, a one-call draw met, the key off. Control:
+// without the split's condition a doubled one-call route would be taken as served.
+void slice1_checks() {
+    const bool served = !mv::live_slice1_refused(true, true, true, false, false) &&
+                        !mv::live_slice1_refused(true, false, false, false, false);
+    const char* oneCall = mv::live_slice1_refused(true, true, false, false, false);
+    const bool refused = oneCall && mv::live_slice1_refused(true, true, true, true, false) &&
+                         mv::live_slice1_refused(true, true, true, false, true) &&
+                         mv::live_slice1_refused(false, true, true, false, false);
+    const bool ok = served && refused;
+    std::printf(
+        "ace gate live-slice1 decision: split served=%d; one call, MSAA, a one-call draw met, key off "
+        "refused=%d (%s) -> %s\n",
+        served ? 1 : 0, refused ? 1 : 0, oneCall ? oneCall : "-", ok ? "PASS" : "CHECK");
+    check(ok, "live slice 1: served only where every stereo draw is split, refused and named otherwise");
+    const bool ctl = !mv::live_slice1_refused(true, false, false, false, false);  // (the split's test left out)
+    std::printf(
+        "ace gate live-slice1 decision control: the split's condition left out, a doubled one-call route "
+        "served=%d -> %s\n",
+        ctl ? 1 : 0, ctl ? "FAIL as it must" : "CHECK");
+    check(ctl, "live slice 1: the control: without the split's condition the one-call route would be served");
+}
+
 // Every rule passes the core's check; each pass outside the eyes plans whole with nothing patched; each pixel shader
 // with a KEEP is known with nothing patched. Control: the rules before this change
 // leave them all unknown (held: the run's hold).
@@ -407,6 +431,7 @@ void chain_checks() {
 
 int SIM_QVFR_TEST_MAIN() {
     retry_checks();
+    slice1_checks();
     plan_checks();
     mip_checks();
     chain_checks();

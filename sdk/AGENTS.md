@@ -569,7 +569,13 @@ pass and switches them in. What each side does:
   the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
   `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
   resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
-  does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on.
+  does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
+  culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended
+  2026-12-22, `[experiment] ace_multiview_live_slice1`, live, 1 by default): no focus textures are made for it. Where a
+  draw can't split (the doubled route's one call, MSAA rooms, the key 0) the focus textures for the region, as before,
+  until the rooms, the post path or the rules change. Lines: `... live eyes: slice 1: the eyes by their own call ...`,
+  `... live eyes: slice 1 can't serve the live region (<why>): the focus textures for it, as before`, `... live eyes:
+  slice 1: a stereo draw (shader H) drawn as one call ...`, `... live eyes: slice 1 tried again: ...`.
   Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
   focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
   `_FRAMEGEN`, and (appended 2026-12-22) `_DLSS_MODE` (5: your game's DLSS below DLAA) and `_NO_DLSS` (6: no DLSS

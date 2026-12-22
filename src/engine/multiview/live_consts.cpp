@@ -43,6 +43,10 @@ std::atomic<int> liveSticky{0};  // a LiveHold (as int), 0 none
 std::atomic<uint64_t> liveStickyShader{0};
 std::atomic<uint64_t> liveStillAt{0};      // (live_context when a hold that holds still was set; 0: another hold)
 std::atomic<uint64_t> livePathChanges{0};  // (the game's AA or post path changes: note_path)
+// Slice-1 mode: the key, whether this frame's live region is served without focus textures (live_ask), and the
+// context a one-call stereo draw met it in (0: none; live_shared).
+std::atomic<bool> liveSlice1Key{true}, liveSlice1Now{false}, liveStickyOneCall{false};
+std::atomic<uint64_t> liveSlice1OneCallAt{0};
 uint64_t live_context_now() {
     return live_context(liveAtlasSig.load(std::memory_order_relaxed), livePathChanges.load(std::memory_order_relaxed),
                         liveRulesGen.load(std::memory_order_relaxed));
