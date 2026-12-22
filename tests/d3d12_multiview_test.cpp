@@ -9,6 +9,7 @@
 //
 //   sim_qvfr_tests d3d12_multiview_test [--pairs <a shader_dump run's logs\shaders folder> <its session log>]
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -127,6 +129,38 @@ std::string log_last(const char* needle) {
     const size_t from = text.rfind('\n', at), to = text.find('\n', at);
     const size_t start = from == std::string::npos ? 0 : from + 1;
     return text.substr(start, (to == std::string::npos ? text.size() : to) - start);
+}
+// A weak reference to a D3D12 object: `gone` set when the object is destroyed (private data it releases then).
+struct ReleaseFlag final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    std::shared_ptr<std::atomic<bool>> gone;
+    explicit ReleaseFlag(std::shared_ptr<std::atomic<bool>> g) : gone(std::move(g)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (!out) return E_POINTER;
+        if (id != __uuidof(IUnknown)) return *out = nullptr, E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<IUnknown*>(this);
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs;
+        if (!n) {
+            gone->store(true);
+            delete this;
+        }
+        return n;
+    }
+};
+// (null: not watched)
+std::shared_ptr<std::atomic<bool>> watch_release(ID3D12Object* o) {
+    static const GUID kFlag = {0x5c1e7a11, 0x2b6d, 0x4f0e, {0x9a, 0x31, 0x7d, 0x52, 0x0c, 0x44, 0xe1, 0x93}};
+    if (!o) return nullptr;
+    auto gone = std::make_shared<std::atomic<bool>>(false);
+    auto* f = new ReleaseFlag(gone);
+    const bool ok = SUCCEEDED(o->SetPrivateDataInterface(kFlag, f));
+    f->Release();
+    return ok ? gone : nullptr;
 }
 // ... the last such line written on this thread (copies of the test run at once may share a log file).
 std::string log_last_here(const char* needle) {
@@ -6283,6 +6317,204 @@ bool service_checks() {
                 check(growOk,
                       "focus textures: a failed larger set shows slice 1 whole at the capped size at once, then is "
                       "made once the old set is freed");
+            }
+
+            {  // A list holds its set only as long as it may need it: one used and submitted, then left idle, and one
+                // reset and closed without use let it go; after a size change the old textures are released within
+                // the grave's frames. A list executed again without a reset after its set went: counted, said.
+                // Control: every list keeps its set to its next reset: never released.
+                ComPtr<ID3D12CommandAllocator> a3, a4;
+                ComPtr<ID3D12GraphicsCommandList> l3, l4;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a3));
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a4));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a3.Get(), nullptr, IID_PPV_ARGS(&l3));
+                l3->Close();
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a4.Get(), nullptr, IID_PPV_ARGS(&l4));
+                l4->Close();
+                // frames until the watched texture is gone after the size change (-1: not within 40)
+                auto lifetime = [&](bool keep, uint64_t& reexec, int& reexecLines) {
+                    mv::focus_textures_keep_list_sets(keep);
+                    mv::frame_from(g, 3.0, 0);  // (a 96 set: fresh after the 112 one)
+                    const auto gone = watch_release(mv::focus_texture_of(colour.Get()));
+                    const bool watched = gone != nullptr;
+                    const uint64_t re0 = mv::focus_textures_reexecuted();
+                    const int lines0 = log_count_here("executed again without a reset after set");
+                    rec(l3.Get(), a3.Get(), 0);  // used, submitted, left idle
+                    submit(l3.Get());
+                    submit(l3.Get());  // (again, no reset: its set still alive, the case only counted)
+                    reexec = mv::focus_textures_reexecuted() - re0;
+                    reexecLines = log_count_here("executed again without a reset after set") - lines0;
+                    a4->Reset();  // reset and closed without use
+                    l4->Reset(a4.Get(), nullptr);
+                    l4->Close();
+                    mv::frame_from(g, 3.5, 0);  // a size change: 112
+                    int n = -1;
+                    for (int i = 0; i < 40 && watched; ++i) {
+                        mv::frame_from(g, 3.5, 0);
+                        if (gone->load()) {
+                            n = i + 1;
+                            break;
+                        }
+                    }
+                    mv::focus_textures_keep_list_sets(false);
+                    a3->Reset();  // (the control's lists let theirs go)
+                    l3->Reset(a3.Get(), nullptr);
+                    l3->Close();
+                    a4->Reset();
+                    l4->Reset(a4.Get(), nullptr);
+                    l4->Close();
+                    for (int i = 0; i < 20; ++i) mv::frame_from(g, 3.5, 0);
+                    return watched ? n : -2;
+                };
+                uint64_t reexec = 0, reexecCtl = 0;
+                int reexecLines = 0, reexecLinesCtl = 0;
+                const int freedIn = lifetime(false, reexec, reexecLines);
+                const int lifeErr = errors("focus textures: lists let their set go");
+                const int freedCtl = lifetime(true, reexecCtl, reexecLinesCtl);
+                const bool lifeOk = freedIn > 0 && freedIn <= 16 + 3 && reexec == 1 && reexecLines >= 1 && !lifeErr;
+                std::printf(
+                    "d3d12 multiview gate focus-textures lifetime: old 96 textures freed %d frames after the size "
+                    "change (grave 16), executed again without a reset counted=%llu said=%d, errors=%d -> %s\n",
+                    freedIn, static_cast<unsigned long long>(reexec), reexecLines, lifeErr,
+                    lifeOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n", log_last_here("executed again without a reset after set").c_str());
+                std::printf(
+                    "d3d12 multiview gate focus-textures lifetime control: every list keeps its set, freed in %d "
+                    "frames -> %s\n",
+                    freedCtl, freedCtl < 0 ? "FAIL as it must" : "CHECK (freed all the same)");
+                check(lifeOk && freedCtl < 0,
+                      "focus textures: a list submitted, or closed without use, lets its set go: the old textures "
+                      "freed within the grave's frames; executed again without a reset: counted and said");
+
+                // A list that used a set, closed and not submitted, keeps it (it may still be executed): said 64
+                // frames after the set was replaced; submitted then, it draws, and the set goes. Control: the same
+                // list submitted before the size change: nothing held, no line.
+                auto held = [&](bool submitFirst, int& lines, bool& keptWhileHeld) {
+                    mv::frame_from(g, 3.0, 0);
+                    auto gone = watch_release(mv::focus_texture_of(colour.Get()));
+                    if (!gone) gone = std::make_shared<std::atomic<bool>>(false);  // (not watched: never "freed")
+                    const int l0 = log_count_here("replaced 64 frames ago is still held by 1 list(s)");
+                    rec(l3.Get(), a3.Get(), 0);
+                    if (submitFirst) submit(l3.Get());
+                    mv::frame_from(g, 3.5, 0);
+                    for (int i = 0; i < 70; ++i) mv::frame_from(g, 3.5, 0);
+                    lines = log_count_here("replaced 64 frames ago is still held by 1 list(s)") - l0;
+                    keptWhileHeld = !gone->load();
+                    if (!submitFirst) submit(l3.Get());  // (its textures alive: a valid execution)
+                    for (int i = 0; i < 20 && !gone->load(); ++i) mv::frame_from(g, 3.5, 0);
+                    return gone->load();
+                };
+                int heldLines = 0, heldLinesCtl = 0;
+                bool heldKept = false, keptCtl = false;
+                const bool heldFreed = held(false, heldLines, heldKept);
+                const int heldErr = errors("focus textures: a closed list holding its set");
+                const bool ctlFreed = held(true, heldLinesCtl, keptCtl);
+                const bool heldOk = heldLines == 1 && heldKept && heldFreed && !heldErr;
+                std::printf(
+                    "d3d12 multiview gate focus-textures held: a closed list kept its set=%d, said=%d, freed once "
+                    "submitted=%d, errors=%d -> %s\n",
+                    heldKept ? 1 : 0, heldLines, heldFreed ? 1 : 0, heldErr,
+                    heldOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n", log_last_here("replaced 64 frames ago is still held by").c_str());
+                std::printf(
+                    "d3d12 multiview gate focus-textures held control: the list submitted first, said=%d kept=%d "
+                    "-> %s\n",
+                    heldLinesCtl, keptCtl ? 1 : 0, heldLinesCtl == 0 && !keptCtl ? "FAIL as it must" : "CHECK");
+                check(heldOk && heldLinesCtl == 0 && !keptCtl && ctlFreed,
+                      "focus textures: a list closed and not submitted keeps its set (said after 64 frames), lets "
+                      "it go once submitted");
+            }
+            {  // Rooms of another size change nothing; a check that reuses every texture keeps the set and its epoch;
+                // a set made again with nothing new isn't past the guard. Controls: the rule before each.
+                auto otherRoom = [&](uint32_t oldBits, uint64_t& makes, bool& sameEpoch, int& keptLines) {
+                    mv::focus_textures_old_rooms_rule(oldBits);
+                    mv::frame_from(g, 3.0, 0);
+                    mv::frame_from(g, 3.0, 0);
+                    const uint64_t e0 = mv::focus_textures_epoch(), m0 = mv::focus_textures_makes();
+                    const int k0 = log_count_here("every texture of set");
+                    uint32_t ow = 0, oh = 0, tw = 0, th = 0;
+                    mv::focus_textures_room_eye(kEye / 2, kEye / 2, ow, oh);  // (rooms made now: another eye's)
+                    D3D12_RESOURCE_DESC od = colour->GetDesc();
+                    od.Width = kEye, od.Height = kEye / 2;
+                    ComPtr<ID3D12Resource> other;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&other));
+                    mv::focus_textures_room_eye(ow, oh, tw, th);
+                    mv::frame_from(g, 3.0, 0);
+                    other.Reset();
+                    mv::frame_from(g, 3.0, 0);
+                    makes = mv::focus_textures_makes() - m0;
+                    sameEpoch = e0 && mv::focus_textures_epoch() == e0;
+                    keptLines = log_count_here("every texture of set") - k0;
+                    mv::focus_textures_old_rooms_rule(0);
+                };
+                uint64_t mk = 0, mkCtl = 0, mkKeep = 0, mkKeepCtl = 0;
+                bool same = false, sameCtl = false, sameKeep = false, sameKeepCtl = false;
+                int kl = 0, klCtl = 0, klKeep = 0, klKeepCtl = 0;
+                otherRoom(0, mk, same, kl);
+                otherRoom(1, mkCtl, sameCtl, klCtl);                  // (rooms of every size counted)
+                otherRoom(1, mkKeep, sameKeep, klKeep);               // (... and the set made: every texture reused)
+                otherRoom(1 | 2, mkKeepCtl, sameKeepCtl, klKeepCtl);  // (... and no set kept)
+                const int roomErr = errors("focus textures: rooms of another size");
+                const bool otherOk = mk == 0 && same && !roomErr;
+                std::printf(
+                    "d3d12 multiview gate focus-textures other rooms: a room of another eye made and released: sets "
+                    "asked=%llu epoch kept=%d errors=%d -> %s\n",
+                    static_cast<unsigned long long>(mk), same ? 1 : 0, roomErr, otherOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate focus-textures other rooms control: rooms of every size counted, sets "
+                    "asked=%llu -> %s\n",
+                    static_cast<unsigned long long>(mkCtl), mkCtl > 0 ? "FAIL as it must" : "CHECK");
+                check(otherOk && mkCtl > 0, "focus textures: rooms of another size neither make nor change the set");
+                const bool keepOk = mkKeep > 0 && sameKeep && klKeep >= 1;
+                std::printf(
+                    "d3d12 multiview gate focus-textures kept: asked again with every texture reused (%llu asks): "
+                    "epoch kept=%d, said=%d -> %s\n",
+                    static_cast<unsigned long long>(mkKeep), sameKeep ? 1 : 0, klKeep, keepOk ? "PASS" : "CHECK");
+                std::printf("     log: %s\n", log_last_here("every texture of set").c_str());
+                std::printf("d3d12 multiview gate focus-textures kept control: no set kept, epoch kept=%d -> %s\n",
+                            sameKeepCtl ? 1 : 0, !sameKeepCtl && mkKeepCtl > 0 ? "FAIL as it must" : "CHECK");
+                check(keepOk && !sameKeepCtl && mkKeepCtl > 0,
+                      "focus textures: a set asked for again with every texture reused keeps the one in use and its "
+                      "epoch");
+
+                // A room of the atlas removed past the guard: the set made again from kept textures only (a new
+                // epoch), not past the guard (nothing new). Control: past counted with nothing new.
+                auto removed = [&](uint32_t oldBits, uint64_t& pastN, bool& newEpoch) {
+                    mv::frame_from(g, 3.0, 0);
+                    D3D12_RESOURCE_DESC cd3 = colour->GetDesc();
+                    ComPtr<ID3D12Resource> extra;
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &cd3,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&extra));
+                    mv::frame_from(g, 3.0, 0);  // (its texture made: the set made again)
+                    const uint64_t e0 = mv::focus_textures_epoch(), p0 = mv::count(mv::kFocusTexturesPastGuard);
+                    mv::focus_textures_old_rooms_rule(oldBits);
+                    mv::vram_test(900ull << 20, 1000ull << 20);
+                    extra.Reset();
+                    mv::frame_from(g, 3.0, 0);
+                    mv::vram_test(0, 0);
+                    mv::focus_textures_old_rooms_rule(0);
+                    pastN = mv::count(mv::kFocusTexturesPastGuard) - p0;
+                    newEpoch = mv::focus_textures_epoch() != e0 && mv::focus_textures_epoch() != 0;
+                };
+                uint64_t pastRm = 0, pastCtl = 0;
+                bool newE = false, newECtl = false;
+                removed(0, pastRm, newE);
+                removed(4, pastCtl, newECtl);
+                const int pastErr = errors("focus textures: a room removed past the guard");
+                const bool pastOk = newE && pastRm == 0 && !pastErr;
+                std::printf(
+                    "d3d12 multiview gate focus-textures removed room: set made again=%d, past the guard counted=%llu "
+                    "errors=%d -> %s\n",
+                    newE ? 1 : 0, static_cast<unsigned long long>(pastRm), pastErr, pastOk ? "PASS" : "CHECK");
+                std::printf(
+                    "d3d12 multiview gate focus-textures removed room control: past with nothing new, counted=%llu "
+                    "-> %s\n",
+                    static_cast<unsigned long long>(pastCtl), pastCtl > 0 ? "FAIL as it must" : "CHECK");
+                check(pastOk && pastCtl > 0,
+                      "focus textures: a set made again from kept textures only isn't past the guard");
             }
 
             // Off again: the set let go; slice 1 at the capped size, as before the key.
@@ -14745,6 +14977,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         mv::focus_textures_hand_hold_off(true);
                         sweepUp(shownB, unprocB, skipB);
                         mv::focus_textures_hand_hold_off(false);
+                        const std::function<void()> upBetween = between;  // (the gates below: the same upscaler)
                         between = nullptr;
                         const int upErr = errors("focus textures: the upscaler's first frames");
                         const bool upOk = skipA >= 3 && shownA >= 6 && unprocA == 0 && shownA == 13 && holdLines >= 1 &&
@@ -14763,6 +14996,159 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         check(upOk && unprocB > 0,
                               "focus textures: with the upscaler in use, no frame shows the focus views before the "
                               "first hand-back into their set (the last good image held)");
+                        // ---- The wait for a set's first hand-back, counted from its first use: inputs taken every
+                        // other frame and never handed back, refused 30 frames on (the count before it started over
+                        // at each frame without inputs: never refused, the control); inputs every frame and none
+                        // handed back, refused only once 30 frames and the time both passed (the control: frames
+                        // alone).
+                        {
+                            int k = 0, every = 1;  // (the upscaler's frames; outlive noHand: `between` reads them)
+                            auto noHand = [&](int everyN, bool oldRule, uint32_t ms, int n) {
+                                mv::focus_textures_old_hand_rule(oldRule);
+                                mv::focus_textures_no_hand_ms(ms);
+                                k = 0, every = everyN;
+                                between = [&]() {
+                                    mv::FocusSource src{};
+                                    if (k++ % every == 0) mv::focus_source(r.list.Get(), mTex.Get(), src);
+                                };
+                                frame(1.0, acePso.Get(), true);
+                                frame(3.0, acePso.Get(), true);  // (the set made)
+                                int refusedAt = -1;
+                                for (int i = 0; i < n && refusedAt < 0; ++i) {
+                                    frame(3.0, acePso.Get(), true);
+                                    uint32_t w = 0, h = 0;
+                                    mv::focus_textures_size(w, h);
+                                    if (!w) refusedAt = i + 1;
+                                }
+                                return refusedAt;
+                            };
+                            auto restore = [&]() {
+                                between = nullptr;
+                                mv::focus_textures_old_hand_rule(false);
+                                mv::focus_textures_no_hand_ms(1000);
+                                frame(1.0, acePso.Get(), true);  // (another size: the refusal let go)
+                            };
+                            const int alt = noHand(2, false, 0, 60);
+                            restore();
+                            const int altCtl = noHand(2, true, 0, 60);
+                            restore();
+                            const int timed = noHand(1, false, 60000, 45);  // (not before the time passed)
+                            mv::focus_textures_no_hand_ms(0);
+                            frame(3.0, acePso.Get(), true);
+                            uint32_t tw = 0, th = 0;
+                            mv::focus_textures_size(tw, th);
+                            const bool timedThen = tw == 0;
+                            restore();
+                            const int timedCtl = noHand(1, true, 60000, 45);
+                            restore();
+                            const int waitErr = errors("focus textures: the wait for a first hand-back");
+                            const bool waitOk = alt >= 30 && alt <= 34 && timed < 0 && timedThen && waitErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus-textures first hand-back wait: inputs every other frame, "
+                                "none handed back: refused at frame %d; every frame with 60 s: refused in 45 "
+                                "frames=%d, at the time=%d; errors=%d -> %s\n",
+                                alt, timed > 0 ? 1 : 0, timedThen ? 1 : 0, waitErr,
+                                waitOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n", log_last_here("handed none back into them").c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus-textures first hand-back wait control: the count started "
+                                "over by frames without inputs, refused at %d; frames alone, refused at %d -> %s\n",
+                                altCtl, timedCtl, altCtl < 0 && timedCtl > 0 ? "FAIL as it must" : "CHECK");
+                            check(waitOk && altCtl < 0 && timedCtl > 0,
+                                  "focus textures: a set never handed back into is refused 30 frames and the time "
+                                  "after its first use, whatever frames went without inputs");
+                        }
+                        // ---- After the first hand-back, a frame without one is drawn as slice 1 draws it: inputs
+                        // every frame, handed back every third, 60 frames: no hold, the set kept. Control: the rule
+                        // before (a frame without one after another held).
+                        {
+                            auto third = [&](bool oldRule, uint64_t& holdsOut, bool& keptOut) {
+                                mv::focus_textures_old_hand_rule(oldRule);
+                                between = upBetween;
+                                handNow = true;
+                                frame(1.0, acePso.Get(), true);
+                                frame(3.0, acePso.Get(), true);  // (the set made)
+                                const uint64_t h0 = mv::focus_textures_holds();
+                                for (int i = 0; i < 60; ++i) {
+                                    handNow = i % 3 == 0;
+                                    frame(3.0, acePso.Get(), true);
+                                }
+                                holdsOut = mv::focus_textures_holds() - h0;
+                                uint32_t w = 0, h = 0;
+                                mv::focus_textures_size(w, h);
+                                keptOut = w == 96;
+                                between = nullptr;
+                                handNow = true;
+                                mv::focus_textures_old_hand_rule(false);
+                                frame(1.0, acePso.Get(), true);
+                            };
+                            uint64_t holds = 0, holdsCtl = 0;
+                            bool setKept = false, keptCtl = false;
+                            third(false, holds, setKept);
+                            third(true, holdsCtl, keptCtl);
+                            const int thirdErr = errors("focus textures: hand-backs every third frame");
+                            const bool thirdOk = holds == 0 && setKept && thirdErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus-textures missing hand-back: every third frame, 60 frames: "
+                                "held=%llu set kept=%d errors=%d -> %s\n",
+                                static_cast<unsigned long long>(holds), setKept ? 1 : 0, thirdErr,
+                                thirdOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf(
+                                "d3d12 multiview gate focus-textures missing hand-back control: the rule before, "
+                                "held=%llu -> %s\n",
+                                static_cast<unsigned long long>(holdsCtl),
+                                holdsCtl > 0 ? "FAIL as it must" : "CHECK (nothing held)");
+                            check(thirdOk && holdsCtl > 0,
+                                  "focus textures: after the first hand-back, a frame without one isn't held");
+                        }
+                        // ---- A room added (the set made again, a new epoch): a texture that had a hand-back keeps
+                        // the hold off. Control: the hold by the set's epoch alone.
+                        {
+                            auto roomAdded = [&](uint32_t bits, uint64_t& holds, bool& newEpoch) {
+                                between = upBetween;
+                                handNow = true;
+                                frame(1.0, acePso.Get(), true);
+                                for (int i = 0; i < 3; ++i) frame(3.0, acePso.Get(), true);
+                                mv::focus_textures_old_rooms_rule(bits);
+                                const uint64_t e0 = mv::focus_textures_epoch();
+                                D3D12_RESOURCE_DESC xd = colour->GetDesc();
+                                ComPtr<ID3D12Resource> extra;
+                                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &xd,
+                                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                                  IID_PPV_ARGS(&extra));
+                                frame(3.0, acePso.Get(), true);  // (made again at its end: the room came)
+                                newEpoch = mv::focus_textures_epoch() != e0;
+                                const uint64_t h0 = mv::focus_textures_holds();
+                                handNow = false;
+                                frame(3.0, acePso.Get(), true);  // (inputs taken, none handed back)
+                                holds = mv::focus_textures_holds() - h0;
+                                handNow = true;
+                                extra.Reset();
+                                frame(3.0, acePso.Get(), true);
+                                mv::focus_textures_old_rooms_rule(0);
+                                between = nullptr;
+                                frame(1.0, acePso.Get(), true);
+                            };
+                            uint64_t holds = 0, holdsCtl = 0;
+                            bool newE = false, newECtl = false;
+                            roomAdded(0, holds, newE);
+                            roomAdded(8, holdsCtl, newECtl);
+                            const int raErr = errors("focus textures: a room added after the first hand-back");
+                            const bool raOk = newE && holds == 0 && raErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus-textures room added: new epoch=%d, held after it=%llu "
+                                "errors=%d -> %s\n",
+                                newE ? 1 : 0, static_cast<unsigned long long>(holds), raErr,
+                                raOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf(
+                                "d3d12 multiview gate focus-textures room added control: the hold by epoch alone, "
+                                "held=%llu -> %s\n",
+                                static_cast<unsigned long long>(holdsCtl),
+                                newECtl && holdsCtl > 0 ? "FAIL as it must" : "CHECK");
+                            check(raOk && newECtl && holdsCtl > 0,
+                                  "focus textures: a set made again for a room keeps the hold off for textures that "
+                                  "had a hand-back");
+                        }
                         mv::set_stages(mv::kStagePost, false);
                     }
                     // ---- As ACE's frame runs with focus AA: the scene, then the final list (the game's

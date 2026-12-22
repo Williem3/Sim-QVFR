@@ -378,6 +378,10 @@ enum Said {
     kSayCompFinal,       // (focus textures: the final pass or the composite drawn over the list's set)
     kSayCompComposite,   // (... the composite)
     kSayCompHold,        // (focus textures: the focus image held for a set without a hand-back)
+    kSayCompReexec,      // (focus textures: a list executed again without a reset after its set was let go)
+    kSayCompHeld,        // (... a replaced set still held by lists closed and not submitted)
+    kSayCompKept,        // (... rooms checked again, every texture reused: the set and its epoch kept)
+    kSayCompFreed,       // (... the set let go after a failed larger one: freed, that size asked again)
     kSayCount
 };
 static_assert(kSayCount <= 128, "said[] holds every Said");
@@ -3708,6 +3712,7 @@ struct Companion {
         uint32_t at;
     };
     std::vector<ViewAt> views;  // under lock
+    std::atomic<bool> handed{false};  // a hand-back went into it (a set made again for a room keeps it: no new hold)
     ~Companion() {
         if (!tex) return;
         if (!graveOpen.load(std::memory_order_acquire)) return;  // (process exit: released with the process)
@@ -3715,11 +3720,17 @@ struct Companion {
         bury(std::move(tex));
     }
 };
+std::atomic<uint32_t> compSetsAlive{0};  // sets alive (the submission hook's look is skipped while 0)
 struct CompSet {
+    CompSet() { compSetsAlive.fetch_add(1, std::memory_order_relaxed); }
+    ~CompSet() { compSetsAlive.fetch_sub(1, std::memory_order_relaxed); }
+    CompSet(const CompSet&) = delete;
+    CompSet& operator=(const CompSet&) = delete;
     uint64_t epoch = 0;
     uint32_t focusW = 0, focusH = 0;  // one focus view as drawn
     uint64_t bytes = 0;
     std::unordered_map<ID3D12Resource*, std::shared_ptr<Companion>> rooms;
+    mutable std::atomic<uint32_t> lists{0};  // the game's lists holding it (ListState::compCounted)
 };
 SRWLOCK compLock = SRWLOCK_INIT;                // compActive, and frame()'s publication of a slot with it
 std::shared_ptr<const CompSet> compActive;      // the set in use (null: slice 1)
@@ -3794,7 +3805,26 @@ std::atomic<uint64_t> compHandedEpoch{0};   // the set the last hand-back into a
 std::atomic<uint64_t> compHeldFrame{0};     // the last frame a focus image was held for a set without a hand-back
 std::atomic<bool> compHandHoldOff{false};   // (the tests' control: that hold off)
 constexpr uint32_t kCompHoldFrames = 30;    // (as long as the refusal for no hand-back waits)
-std::atomic<uint32_t> compNoHandNow{0};  // (comp_frame's count, read by the final pass: its focus image held while > 0)
+std::atomic<uint32_t> compNoHandNow{0};     // (the old rule's count, read by the final pass: its image held while > 0)
+std::atomic<uint32_t> compNoHandMs{1000};   // a set's wait for its first hand-back: kCompHoldFrames and this long
+std::atomic<bool> compOldHand{false};       // (the tests' control: the count reset by any frame, the hold on each one)
+// (the tests' controls, each the rule before it: rooms of every size counted, no set kept when every texture is reused,
+// past the guard with nothing new, the hold by the set's epoch alone)
+enum : uint32_t { kCompOldCount = 1, kCompOldKeep = 2, kCompOldPast = 4, kCompOldHold = 8 };
+std::atomic<uint32_t> compOldRooms{0};
+bool comp_old(uint32_t bit) {
+    return (compOldRooms.load(std::memory_order_relaxed) & bit) != 0;
+}
+std::atomic<uint64_t> compMakes{0};  // sets asked for (comp_make)
+std::atomic<uint64_t> compHolds{0};  // final passes whose focus image was held (no hand-back into the set yet)
+// Whether `set` had a hand-back: into it, or into one of its textures under an earlier set (a room came or went).
+bool comp_set_handed(const CompSet& set) {
+    if (compHandedEpoch.load(std::memory_order_relaxed) == set.epoch) return true;
+    if (comp_old(kCompOldHold)) return false;
+    for (const auto& e : set.rooms)
+        if (e.second->handed.load(std::memory_order_relaxed)) return true;
+    return false;
+}
 void comp_skip(uint8_t why) {
     if (why >= kCompSkips) why = kCompSkipNoTexture;
     compSkips[why].fetch_add(1, std::memory_order_relaxed);
@@ -4055,6 +4085,10 @@ struct ListState {
     Companion* compRt[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     Companion* compDs = nullptr;
     std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> compStates;
+    // `comp` counted in its set's `lists` (taken at a reset); the set let go at its submission after the list used it
+    // (executed again without a reset: counted, comp_submitted), and which one it was.
+    bool compCounted = false, compLetGo = false;
+    std::weak_ptr<const CompSet> compWas;
     // Focus culling's split (latched at the reset: a doubling list while focus culling is on): every stereo draw drawn
     // by the game's pipeline for the eyes, then by its focus-flag twin for the focus views; the last draw's flag twin.
     bool split = false;
@@ -4259,6 +4293,24 @@ void comp_close(List* l, ListState& s) {
     for (auto& e : s.compStates)
         if (e.second != kCompRest) comp_move(l, s, e.first, kCompRest);
 }
+// A list holds its set only as long as it may need it: from its reset to its close when it used none of it, else to
+// its submission (the grave keeps the textures for the GPU; focus AA's work and captures hold their own reference).
+std::atomic<bool> compKeepListSets{false};  // (the tests' control: every list keeps its set to its next reset)
+std::atomic<uint64_t> compReexecuted{0};    // lists executed again without a reset after their set was let go
+bool comp_used(const ListState& s) {
+    return !s.compStates.empty() || s.compBound;
+}
+void comp_take(ListState& s, std::shared_ptr<const CompSet> set) {
+    s.comp = std::move(set);
+    s.compCounted = s.comp != nullptr;
+    if (s.comp) s.comp->lists.fetch_add(1, std::memory_order_relaxed);
+}
+// The list's set out of it (the caller lets it go outside its locks: its textures' destructors take others).
+std::shared_ptr<const CompSet> comp_let_go(ListState& s) {
+    if (s.compCounted && s.comp) s.comp->lists.fetch_sub(1, std::memory_order_relaxed);
+    s.compCounted = false;
+    return std::exchange(s.comp, nullptr);
+}
 // The frame slot a list's focus draws read: the one now, unless it was made for another set than the list's (its own
 // slot from its reset then; UINT32_MAX when that is gone from the ring). Without the key: the one now, as before.
 uint32_t list_slot(const ListState& s) {
@@ -4346,6 +4398,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
         aa_drop_finals(l);
     }
     ListState& s = state_of(l);
+    const std::shared_ptr<const CompSet> oldSet = comp_let_go(s);  // (its last recording's, let go after the reset)
     if (!s.submitted) {
         for (const ListState::RingUse& u : s.ringUses) {
             std::lock_guard<std::mutex> lock(u.heap->ringLock);
@@ -4369,7 +4422,7 @@ void new_list(List* l, ID3D12PipelineState* initial) {
     s.recordGen = recordGenNext.fetch_add(1, std::memory_order_relaxed) + 1;
     if (opts.focusTextures) {  // (the set in use and the slot made with it, as frame() published them together)
         AcquireSRWLockShared(&compLock);
-        s.comp = compActive;
+        comp_take(s, compActive);
         s.compSlot = frameSlot.load(std::memory_order_acquire);
         ReleaseSRWLockShared(&compLock);
         s.compEpoch = s.comp ? s.comp->epoch : 0;
@@ -16119,6 +16172,7 @@ bool write_focus(List* l, ID3D12Resource* room, D3D12_RESOURCE_STATES roomState,
     if (at.comp) {
         compHanded.store(true, std::memory_order_relaxed);
         compHandedEpoch.store(ls.compEpoch, std::memory_order_relaxed);
+        at.comp->handed.store(true, std::memory_order_relaxed);  // (kept by a set made again for a room)
     }
     if (say(kSayHandBack, 8))
         logf("d3d12 multiview: dlss: focus view %d's upscaled image put into room texture %p's %s (%ux%u at %u,0)", eye,
@@ -18166,21 +18220,28 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
         return;
     }
     // Focus textures, the upscaler or focus AA in use: until a hand-back went into this set (its first frames, a size
-    // change), or none this frame after a frame without one, the last good image held (never the unprocessed views).
-    // In our deferred list this is decided after its own hand-back.
+    // change; one into its textures under an earlier set counts), the last good image held (never the unprocessed
+    // views); after it, a frame without one is drawn as slice 1 draws it. In our deferred list this is decided after
+    // its own hand-back. comp_frame refuses a set that gets none (kCompHoldFrames and compNoHandMs from its first use).
     if (plan.comp && !compHandHoldOff.load(std::memory_order_relaxed)) {
         const uint64_t now = frames.load(std::memory_order_relaxed);
         const bool inUse = now <= compSourcedFrame.load(std::memory_order_relaxed) + 2;
-        const bool unhanded = compHandedEpoch.load(std::memory_order_relaxed) != plan.compEpoch ||
-                              (compNoHandNow.load(std::memory_order_relaxed) && !compHanded.load());
+        const ListState& ps = state_of(l);
+        const bool oldRule = compOldHand.load(std::memory_order_relaxed);
+        bool unhanded = compHandedEpoch.load(std::memory_order_relaxed) != plan.compEpoch;
+        if (oldRule)
+            unhanded = unhanded || (compNoHandNow.load(std::memory_order_relaxed) && !compHanded.load());
+        else if (ps.comp && ps.comp->epoch == plan.compEpoch)
+            unhanded = !comp_set_handed(*ps.comp);
         if (inUse && unhanded) {  // (not a passing hold of the source: the last good image stays shown)
             post.finalThis.fetch_add(1, std::memory_order_relaxed);  // (a final pass was drawn: its source stays)
+            compHolds.fetch_add(1, std::memory_order_relaxed);
             if (compHeldFrame.exchange(now, std::memory_order_relaxed) + 1 < now && say(kSayCompHold, 16))
                 logf(
                     "d3d12 multiview: focus textures: focus image held: no hand-back into set %llu yet (%s): the last "
-                    "good image shown, up to %u frames",
+                    "good image shown until the first one, or the set refused %u frames and %u ms after its first use",
                     static_cast<unsigned long long>(plan.compEpoch), again ? "our deferred list" : "the game's list",
-                    kCompHoldFrames);
+                    kCompHoldFrames, compNoHandMs.load(std::memory_order_relaxed));
             return;
         }
     }
@@ -18761,11 +18822,14 @@ bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RES
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
     if (!ownCalls) aa_close(l);  // (an eye still armed with no draw after its trigger: declined, never run here)
     HookClock clock(kHookLists);
+    std::shared_ptr<const CompSet> unused;  // (let go after the game's Close)
     if (!ownCalls) {
         ListState& s = state_of(l);
         finish_pass(l, s);
         flush_writes(s);
         comp_close(l, s);  // (focus textures: each one this list moved back to kCompRest)
+        if (s.comp && !comp_used(s) && !compKeepListSets.load(std::memory_order_relaxed))
+            unused = comp_let_go(s);  // (none of it used: nothing to keep for its execution)
         if (opts.stages & (kStageDlss | kStagePost)) note_closed(l, s);  // (stage 1: a slice fill's source state)
         s.eiBatch.open = false;
         arg_ring_close(l, s);
@@ -18797,6 +18861,47 @@ void stamp_lists(const std::vector<ListState*>& ours, int qi, uint64_t value) {
         }
     }
 }
+// Focus textures: each list submitted lets its set go (moved into `letGo`, released when the hook returns: the grave
+// then keeps the textures kGraveFrames for the GPU). Before the lists go to the queue, as stamp_lists: a list reset on
+// another thread once they went can't race with us. Nothing after this reads a submitted recording's set: focus AA's
+// work and final pass captures hold their own. A list that used a set and is executed again without a reset may read
+// textures already released: that can't be made right here; counted and said.
+void comp_submitted(UINT n, ID3D12CommandList* const* cmds, std::vector<std::shared_ptr<const CompSet>>& letGo) {
+    if (compKeepListSets.load(std::memory_order_relaxed)) return;
+    struct Again {
+        const void* list;
+        uint64_t epoch;
+        bool alive;
+    };
+    std::vector<Again> again;
+    AcquireSRWLockShared(&listLock);
+    for (UINT i = 0; i < n; ++i) {
+        const auto it = lists.find(reinterpret_cast<List*>(cmds[i]));
+        if (it == lists.end() || !it->second) continue;
+        ListState& s = *it->second;
+        if (s.comp) {
+            if (comp_used(s)) {
+                s.compLetGo = true;
+                s.compWas = s.comp;
+            }
+            letGo.push_back(comp_let_go(s));
+        } else if (s.compLetGo) {
+            again.push_back({cmds[i], s.compEpoch, !s.compWas.expired()});
+        }
+    }
+    ReleaseSRWLockShared(&listLock);
+    for (const Again& a : again) {
+        const uint64_t total = compReexecuted.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (say(kSayCompReexec, 8))
+            logf(
+                "d3d12 multiview: focus textures: list %p executed again without a reset after set %llu was let go at "
+                "its first submission (the set %s): its focus draws may read released textures (%llu such so far)",
+                a.list, static_cast<unsigned long long>(a.epoch),
+                a.alive ? "still alive now" : "already released: its textures freed after the grave's frames",
+                static_cast<unsigned long long>(total));
+    }
+}
+
 // focus_aa's deferred list: one list of ours per queue (a ring of allocators, our fence), recorded and submitted
 // right after the game's ExecuteCommandLists that holds a captured final pass (aa_deferred).
 struct DeferredRing {
@@ -19825,6 +19930,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
         if (ownCalls) own_passed(ownExecutes);
         return executeOriginal(q, n, cmds);
     }
+    std::vector<std::shared_ptr<const CompSet>> letGo;  // (focus textures: released as the hook returns, last)
     // (focus_aa's triggers: the book's update, the game's call, our deferred list and our fence one step per queue,
     // so two threads submitting on one queue never leave the book ahead of what ran)
     std::unique_lock<std::recursive_mutex> ordered;
@@ -19838,6 +19944,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
         aa_deferred(q, n, cmds);
     };
     if (focusCullMode.load(std::memory_order_relaxed) == 1) cull_submitted(n, cmds);  // (stage 3's order check)
+    if (compSetsAlive.load(std::memory_order_relaxed)) comp_submitted(n, cmds, letGo);
     std::vector<ListState*> ours;
     AcquireSRWLockShared(&listLock);
     for (UINT i = 0; i < n; ++i) {
@@ -21331,6 +21438,39 @@ uint64_t compLastFresh = 0;  // (comp_make) the bytes its last attempt asked for
 uint64_t compFailUsage = 0;  // the process's usage when a creation failed (a retry once it dropped by compLastFresh)
 uint32_t compRoomsLive = 0;
 bool compMsaaSaid = false;
+std::weak_ptr<const CompSet> compFreedWatch;  // the set let go for a failed larger one, until nothing holds it
+bool compFreedWatching = false;
+// A set replaced (frame()'s publication): said once when lists closed and not submitted still hold it kCompHeldFrames
+// later (a list that used a set keeps it until it is submitted or reset: it may still be executed).
+struct CompRetired {
+    std::weak_ptr<const CompSet> set;
+    uint64_t at = 0, epoch = 0, bytes = 0;
+    uint32_t w = 0, h = 0;
+};
+std::vector<CompRetired> compRetired;
+constexpr uint64_t kCompHeldFrames = 64;
+void comp_watch_retired(const std::shared_ptr<const CompSet>& old) {
+    const uint64_t now = frames.load(std::memory_order_relaxed);
+    if (old && old != compNow) compRetired.push_back({old, now, old->epoch, old->bytes, old->focusW, old->focusH});
+    for (auto it = compRetired.begin(); it != compRetired.end();) {
+        if (!it->set.expired() && now < it->at + kCompHeldFrames) {
+            ++it;
+            continue;
+        }
+        if (const std::shared_ptr<const CompSet> set = it->set.lock()) {
+            const uint32_t n = set->lists.load(std::memory_order_relaxed);
+            if (n && say(kSayCompHeld, 16))
+                logf(
+                    "d3d12 multiview: focus textures: set %llu (%ux%u a view, %.0f MB) replaced %llu frames ago is "
+                    "still held by %u list(s) closed and not submitted: its textures stay until they are submitted or "
+                    "reset",
+                    static_cast<unsigned long long>(it->epoch), it->w, it->h,
+                    static_cast<double>(it->bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(now - it->at),
+                    n);
+        }
+        it = compRetired.erase(it);
+    }
+}
 // The decision line: on (a set made: its size, rooms, bytes, the guard) or off, and why.
 void comp_say(bool on, const char* why, const Geometry& g, uint32_t aW, uint32_t aH, const CompSet* set, bool past,
               uint32_t atlasRooms) {
@@ -21352,6 +21492,7 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
                                    HRESULT& hr) {
     past = false;
     hr = S_OK;
+    compMakes.fetch_add(1, std::memory_order_relaxed);
     auto set = std::make_shared<CompSet>();
     set->focusW = w;
     set->focusH = h;
@@ -21391,7 +21532,8 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
     }
     compLastFresh = fresh;
     if (set->rooms.empty() && toMake.empty()) return why = "no room of the eye atlas yet", nullptr;
-    if (const uint32_t pct = opts.vramGuardPercent) {
+    // (past the guard only with something new to make: a set of kept textures adds nothing)
+    if (const uint32_t pct = opts.vramGuardPercent; pct && (fresh || comp_old(kCompOldPast))) {
         DXGI_QUERY_VIDEO_MEMORY_INFO m{};
         if (memory_info(device.Get(), m) && m.Budget && m.CurrentUsage + fresh > vram_guard_bytes(m.Budget, pct))
             past = true;
@@ -21412,8 +21554,14 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
         c->step = device->GetDescriptorHandleIncrementSize(hd.Type);
         set->rooms[c->room] = c;
     }
-    set->epoch = ++compEpochNext;
-    return set;
+    return set;  // (its epoch given by comp_frame when it takes it in place of the one in use)
+}
+// The set just made holds exactly the textures of the one in use (every one reused, no room added or removed).
+bool comp_same(const CompSet& a, const CompSet* b) {
+    if (!b || a.focusW != b->focusW || a.focusH != b->focusH || a.rooms.size() != b->rooms.size()) return false;
+    for (const auto& [r, c] : a.rooms)
+        if (const auto it = b->rooms.find(r); it == b->rooms.end() || it->second != c) return false;
+    return true;
 }
 // Each frame, before its constants: whether the focus views go to focus textures this frame, and at which size. `g`
 // is changed to the size drawn there (not capped) while a set is in use.
@@ -21422,14 +21570,40 @@ uint32_t compRefusedW = 0, compRefusedH = 0;  // the refused set's focus size
 bool compRefusedSaid = false;
 uint32_t compNoHand = 0;                      // frames the upscaler took focus inputs from a set and handed none back
 constexpr uint32_t kCompNoHandFrames = 30;
+// A set's wait for its first hand-back, from the first frame the upscaler or focus AA took inputs from it (kept across
+// a set made again at the same size for a room).
+struct CompWait {
+    uint32_t w = 0, h = 0;
+    bool started = false;
+    uint64_t frame = 0, ms = 0;
+};
+CompWait compWait;
 void comp_frame(Geometry& g) {
     const bool sourced = compSourced.exchange(false, std::memory_order_relaxed),
                handed = compHanded.exchange(false, std::memory_order_relaxed);
-    compNoHand = compNow && sourced && !handed ? compNoHand + 1 : 0;
-    compNoHandNow.store(compNoHand, std::memory_order_relaxed);
-    if (compNoHand >= kCompNoHandFrames)
-        comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames",
+    if (compOldHand.load(std::memory_order_relaxed)) {  // (the control: any frame without inputs starts it over)
+        compNoHand = compNow && sourced && !handed ? compNoHand + 1 : 0;
+        compNoHandNow.store(compNoHand, std::memory_order_relaxed);
+        if (compNoHand >= kCompNoHandFrames)
+            comp_refuse("the upscaler took its focus inputs from the focus textures and handed none back for 30 frames",
+                        compNow.get());
+    } else {
+        compNoHandNow.store(0, std::memory_order_relaxed);
+        if (!compNow || comp_set_handed(*compNow)) {
+            compWait = {};
+        } else {
+            if (compWait.w != compNow->focusW || compWait.h != compNow->focusH)
+                compWait = {compNow->focusW, compNow->focusH};
+            const uint64_t f = frames.load(std::memory_order_relaxed), t = GetTickCount64();
+            if (!compWait.started && sourced) compWait.started = true, compWait.frame = f, compWait.ms = t;
+            if (compWait.started && f - compWait.frame >= kCompNoHandFrames &&
+                t - compWait.ms >= compNoHandMs.load(std::memory_order_relaxed))
+                comp_refuse(
+                    "the upscaler or focus AA took focus inputs from the focus textures and handed none back into "
+                    "them in 30 frames and 1 s from their first use",
                     compNow.get());
+        }
+    }
     CompRefusal pending;
     {
         std::lock_guard<std::mutex> lock(compRefuseLock);
@@ -21468,10 +21642,16 @@ void comp_frame(Geometry& g) {
     bool limited = false;
     if (need) focus_texture_size(aW, aH, w, h, limited);
     uint32_t atlasRooms = 0;
+    uint64_t atlasSig = 0;  // (the eye atlas's rooms, which ones: rooms of another size change nothing here)
     bool msaa = false;
     AcquireSRWLockShared(&roomLock);
     for (const auto& [r, room] : rooms)
-        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) ++atlasRooms, msaa = msaa || room.samples > 1;
+        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) {
+            ++atlasRooms, msaa = msaa || room.samples > 1;
+            uint64_t x = reinterpret_cast<uintptr_t>(r) ^ (room.generation * 0x9E3779B97F4A7C15ull);
+            x = (x ^ (x >> 31)) * 0xBF58476D1CE4E5B9ull;  // (order-free: a sum of each room's mix)
+            atlasSig += x ^ (x >> 29);
+        }
     ReleaseSRWLockShared(&roomLock);
     if (need && msaa) {  // (MSAA rooms: their resolves and depth copies aren't made for focus textures yet)
         if (!compMsaaSaid || compNow) {
@@ -21505,13 +21685,25 @@ void comp_frame(Geometry& g) {
             need = false;
         }
     }
-    const uint64_t gen = roomGeneration.load(std::memory_order_relaxed);
-    const uint32_t nLive = roomsLive.load(std::memory_order_relaxed);
+    const bool oldRooms = comp_old(kCompOldCount);
+    const uint64_t gen = oldRooms ? roomGeneration.load(std::memory_order_relaxed) : atlasSig;
+    const uint32_t nLive = oldRooms ? roomsLive.load(std::memory_order_relaxed) : atlasRooms;
     const bool roomsChanged = (compNow || compPlan.failed) && (gen != compRoomsGen || nLive != compRoomsLive);
     bool freed = false;  // (after a failure: the process's usage dropped by what the set needs)
     if (compPlan.failed && compFailUsage && compLastFresh) {
         DXGI_QUERY_VIDEO_MEMORY_INFO m{};
         freed = memory_info(device.Get(), m) && m.CurrentUsage + compLastFresh <= compFailUsage;
+    }
+    if (compFreedWatching && compFreedWatch.expired()) {  // (its textures buried now: freed after the grave's frames)
+        compFreedWatching = false;
+        if (compPlan.failed) {
+            compPlan.retryAt = frames.load() + kGraveFrames + 2;
+            if (say(kSayCompFreed, 8))
+                logf(
+                    "d3d12 multiview: focus textures: the set let go for the failed %ux%u is held by nothing now: that "
+                    "size asked again once its textures are freed (%llu frames)",
+                    compPlan.failW, compPlan.failH, static_cast<unsigned long long>(kGraveFrames + 2));
+        }
     }
     compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
     const TexAction a = compPlan.step(need, w, h, GetTickCount64(), frames.load(), roomsChanged, freed);
@@ -21530,8 +21722,9 @@ void comp_frame(Geometry& g) {
             // A smaller set in use is let go now (all or nothing: this frame draws slice 1 at its capped size, whole);
             // the new size asked again once after its textures are really freed (the grave's frames), then as below.
             const bool hadSet = compNow != nullptr;
-            const bool first =
-                compPlan.failed_at(w, h, GetTickCount64(), hadSet ? frames.load() + kGraveFrames + 2 : 0);
+            const bool first = compPlan.failed_at(w, h, GetTickCount64(), 0);
+            compFreedWatch = compNow;  // (the retry's frame set once nothing holds it any more: comp_frame)
+            compFreedWatching = hadSet;
             compNow.reset();
             compBytesLive.store(0, std::memory_order_relaxed);
             DXGI_QUERY_VIDEO_MEMORY_INFO m{};
@@ -21544,21 +21737,35 @@ void comp_frame(Geometry& g) {
                 why, static_cast<unsigned long>(hr), w, h, atlasRooms,
                 static_cast<unsigned long long>(compLastFresh >> 20), compPlan.failCount,
                 hadSet ? " (the set in use let go: all or nothing)" : "",
-                hadSet ? "once the set let go is freed, then at a size or room change, when the usage drops by "
-                         "that much, or after 5 s, 15 s, then each 60 s"
+                hadSet ? "once the set let go is freed (no list or work holds it, then the grave's frames), then at a "
+                         "size or room change, when the usage drops by that much, or after 5 s, 15 s, then each 60 s"
                        : "at a size or room change, when the usage drops by that much, or after 5 s, 15 s, then each "
                          "60 s");
+        } else if (!comp_old(kCompOldKeep) && comp_same(*set, compNow.get())) {
+            compPlan.made(w, h);  // (nothing new: the set in use, its epoch, hold and slots kept)
+            if (say(kSayCompKept, 64))
+                logf(
+                    "d3d12 multiview: focus textures: rooms checked again: every texture of set %llu reused, none "
+                    "added or removed: the set kept (its epoch, hold and slots unchanged)",
+                    static_cast<unsigned long long>(compNow->epoch));
         } else {
             const bool sizeChange = !compNow || compNow->focusW != w || compNow->focusH != h;
+            size_t kept = 0;  // (textures of the set in use taken over)
+            for (const auto& [r, c] : set->rooms)
+                if (compNow)
+                    if (const auto it = compNow->rooms.find(r); it != compNow->rooms.end() && it->second == c) ++kept;
+            set->epoch = ++compEpochNext;
             compNow = set;
             compPlan.made(w, h);
             compBytesLive.store(set->bytes, std::memory_order_relaxed);
             bump(kFocusTexturesMade);
             if (past) bump(kFocusTexturesPastGuard);
             char text[256];
+            char roomsText[96];
+            std::snprintf(roomsText, sizeof(roomsText), "rooms came or went: set %llu made again, %zu of %zu kept",
+                          static_cast<unsigned long long>(set->epoch), kept, set->rooms.size());
             std::snprintf(text, sizeof(text), "%s: the focus views drawn %ux%u each in textures of their own%s",
-                          sizeChange ? "the asked size doesn't fit slice 1" : "rooms came or went: the set made again",
-                          w, h,
+                          sizeChange ? "the asked size doesn't fit slice 1" : roomsText, w, h,
                           limited ? " (scaled down whole to 8192 px a view, D3D12's 16384 for two side by side)" : "");
             comp_say(true, text, g, aW, aH, set.get(), past, atlasRooms);
         }
@@ -21738,6 +21945,7 @@ void frame(const Geometry& given) {
     if (compPublish) compOld = std::exchange(compActive, compNow);
     frameSlot.store(next, std::memory_order_release);
     if (compPublish) ReleaseSRWLockExclusive(&compLock);
+    if (compPublish || !compRetired.empty()) comp_watch_retired(compOld);
     geometryKnown.store(true, std::memory_order_release);
     if (changed)
         logf("d3d12 multiview: focus views %ux%u each in %s (box %.0f%% x %.0f%% of the eye%s)", g.focusW, g.focusH,
@@ -21986,9 +22194,12 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
     // (no copy for over two frames: the source stopped, e.g. a menu without the passes: the eyes alone, never an old
     // focus image)
     // (the post path: only a source shown by the gate; a passing hold within it is the gate's, the chain off)
-    // (focus textures waiting for their first hand-back: the last good image kept as long as that wait may last)
+    // (focus textures waiting for their first hand-back: the last good image kept as long as that wait lasts, ended by
+    // the hand-back or comp_frame's refusal)
     const bool compHold = frames.load() <= compHeldFrame.load(std::memory_order_relaxed) + 1;
-    const bool stale = frames.load() > debug.copyFrame.load() + (compHold ? kCompHoldFrames : 2);
+    const bool stale = compHold && !compOldHand.load(std::memory_order_relaxed)
+                           ? false
+                           : frames.load() > debug.copyFrame.load() + (compHold ? kCompHoldFrames : 2);
     const bool notShown = msaaFocusOff.load(std::memory_order_relaxed) ||
                           (fromFinal && (post.from.load() == static_cast<int>(FocusFrom::kNone) ||
                                          (opts.postChain && post.held.load()) || post_blocked()));
@@ -22327,6 +22538,40 @@ uint32_t packing_found_for_tests(uint32_t set) {
 }
 void focus_textures_hand_hold_off(bool off) {
     compHandHoldOff.store(off);
+}
+uint64_t focus_textures_reexecuted() {
+    return compReexecuted.load();
+}
+uint32_t focus_textures_sets_alive() {
+    return compSetsAlive.load();
+}
+void focus_textures_keep_list_sets(bool on) {
+    compKeepListSets.store(on);
+}
+uint64_t focus_textures_epoch() {
+    AcquireSRWLockShared(&compLock);
+    const uint64_t e = compActive ? compActive->epoch : 0;
+    ReleaseSRWLockShared(&compLock);
+    return e;
+}
+uint64_t focus_textures_makes() {
+    return compMakes.load();
+}
+uint64_t focus_textures_holds() {
+    return compHolds.load();
+}
+void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& oldH) {
+    oldW = opts.eyeW, oldH = opts.eyeH;
+    opts.eyeW = w, opts.eyeH = h;
+}
+void focus_textures_old_rooms_rule(uint32_t bits) {
+    compOldRooms.store(bits);
+}
+void focus_textures_no_hand_ms(uint32_t ms) {
+    compNoHandMs.store(ms);
+}
+void focus_textures_old_hand_rule(bool on) {
+    compOldHand.store(on);
 }
 void focus_textures_final_atlas_vp(bool on) {
     compAtlasVp.store(on);

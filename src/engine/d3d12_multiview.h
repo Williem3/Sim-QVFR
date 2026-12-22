@@ -485,6 +485,23 @@ void focus_textures_refuse_any_epoch(bool on);
 void focus_textures_final_atlas_vp(bool on);
 // (the tests' control) no hold of the focus image for a set the upscaler hasn't handed back into yet.
 void focus_textures_hand_hold_off(bool off);
+// (the tests) focus textures' lifetime: lists executed again without a reset after their set was let go; the sets alive
+// now; the control: every list keeps its set to its next reset.
+uint64_t focus_textures_reexecuted();
+uint32_t focus_textures_sets_alive();
+void focus_textures_keep_list_sets(bool on);
+// (the tests) the set in use's epoch (0: none) and the sets asked for so far; the eye the next rooms are made for (its
+// last value out; 0, 0: the size offered); the controls, each bit the rule before it: 1 rooms of every size counted,
+// 2 no set kept when every texture is reused, 4 past the guard with nothing new, 8 the hold by the set's epoch alone.
+uint64_t focus_textures_epoch();
+uint64_t focus_textures_makes();
+void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& oldH);
+void focus_textures_old_rooms_rule(uint32_t bits);
+// (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it
+// (frames with inputs taken and none handed back in a row, any other frame starting it over; the hold on each one).
+void focus_textures_no_hand_ms(uint32_t ms);
+uint64_t focus_textures_holds();  // final passes whose focus image was held for want of a hand-back
+void focus_textures_old_hand_rule(bool on);
 // (the tests) the count of packing passes found (a frame without one then gets no focus AA): set, the old one back.
 uint32_t packing_found_for_tests(uint32_t set);
 // (the tests) the guard's kept pixel shaders not read yet (their bytes) and the answers kept.
