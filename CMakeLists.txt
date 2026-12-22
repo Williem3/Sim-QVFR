@@ -1219,8 +1219,8 @@ target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompi
 
 # The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make) on a WARP device: vectors against the analytic
 # answer for a camera that moves, turns and both, the head's box and removal, refusals, two purposes, the state put back
-# (tests/vectors_service_test.cpp).
-sim_qvfr_test(vectors_service_test tests/vectors_service_test.cpp)
+# (tests/vectors_service_test/).
+sim_qvfr_test(vectors_service_test tests/vectors_service_test/main.cpp)
 target_include_directories(vectors_service_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(vectors_service_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(vectors_service_test PRIVATE /W4 /permissive- /utf-8)
