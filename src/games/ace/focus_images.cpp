@@ -1197,6 +1197,7 @@ public:
                 }
                 for (const auto& o : sd.old.old) simqvfr::focus_ngx::release(o.f);
                 sd.old.old.clear();
+                sd.made = sd.reused = sd.released = 0;  // (the log's counts are a session's)
                 sd.queue = s.queue;
                 sd.allocator.Reset();
                 sd.list.Reset();
