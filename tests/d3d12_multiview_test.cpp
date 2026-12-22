@@ -15047,6 +15047,57 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                             check(formsOk,
                                   "focus textures: a composite reading its rooms through multisampled views of one "
                                   "sample, or 2D views of two mips loaded at mip 0, matches the sum at 1.5x and 2x");
+                            // The per-second line's skips with a set in use: a dispatch that isn't the game's MSAA
+                            // resolve counts as neither a mask depth fill under MSAA nor a resolve (ACE's run counted
+                            // ~130 a frame with no MSAA). Control: the rule before counts each one.
+                            {
+                                const auto ecs = dxil::compile_hlsl("[numthreads(1, 1, 1)] void main() {}",
+                                                                    {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+                                const auto eBlob = serialize({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                                ComPtr<ID3D12RootSignature> eRoot;
+                                r.device->CreateRootSignature(0, eBlob.data(), eBlob.size(), IID_PPV_ARGS(&eRoot));
+                                D3D12_COMPUTE_PIPELINE_STATE_DESC ecd{};
+                                ecd.pRootSignature = eRoot.Get();
+                                ecd.CS = {ecs.data(), ecs.size()};
+                                ComPtr<ID3D12PipelineState> ePso;
+                                r.device->CreateComputePipelineState(&ecd, IID_PPV_ARGS(&ePso));
+                                auto dispatches = [&](int n) {
+                                    r.allocator->Reset();
+                                    r.list->Reset(r.allocator.Get(), ePso.Get());
+                                    r.list->SetComputeRootSignature(eRoot.Get());
+                                    for (int i = 0; i < n; ++i) r.list->Dispatch(1, 1, 1);
+                                    r.list->Close();
+                                    ID3D12CommandList* lists[] = {r.list.Get()};
+                                    r.queue->ExecuteCommandLists(1, lists);
+                                    r.wait();
+                                };
+                                const char* kMaskSkip = "a mask depth fill under MSAA";
+                                const char* kResolve = "the game's MSAA resolve";
+                                const bool setOn = mv::focus_textures_epoch() != 0;
+                                const uint64_t m0 = mv::focus_textures_skipped(kMaskSkip),
+                                               q0 = mv::focus_textures_skipped(kResolve);
+                                dispatches(10);
+                                const uint64_t m1 = mv::focus_textures_skipped(kMaskSkip),
+                                               q1 = mv::focus_textures_skipped(kResolve);
+                                mv::focus_textures_old_rooms_rule(16);
+                                dispatches(10);
+                                mv::focus_textures_old_rooms_rule(0);
+                                const uint64_t m2 = mv::focus_textures_skipped(kMaskSkip);
+                                const bool skipOk = setOn && m1 == m0 && q1 == q0 && errors("msaa skip count") == 0;
+                                std::printf(
+                                    "d3d12 multiview gate focus-textures msaa skip count: set in use=%d, 10 plain "
+                                    "dispatches counted mask=%llu resolve=%llu -> %s\n",
+                                    setOn, static_cast<unsigned long long>(m1 - m0),
+                                    static_cast<unsigned long long>(q1 - q0), skipOk ? "PASS" : "CHECK");
+                                std::printf(
+                                    "d3d12 multiview gate focus-textures msaa skip count control: the rule before, "
+                                    "counted %llu -> %s\n",
+                                    static_cast<unsigned long long>(m2 - m1),
+                                    m2 - m1 >= 10 ? "FAIL as it must" : "CHECK (not counted)");
+                                check(skipOk && m2 - m1 >= 10,
+                                      "focus textures: a dispatch that isn't the game's MSAA resolve isn't counted "
+                                      "as an MSAA skip; the rule before counted it");
+                            }
                             // Refused forms (their lines checked for the binding, the view and the room); the control.
                             mv::frame_from(g, 1.0, 0);
                             curRooms = oit, curRtv = oitRtv, curTable = 1200;

@@ -3753,12 +3753,13 @@ enum CompSkip : uint8_t {
     kCompSkipMaskSet,     // a mask's focus views written for another set than its table's (the eye mask that frame)
     kCompSkipMaskMsaa,    // a mask producer's depth fill under MSAA (never with a set: MSAA rooms keep slice 1)
     // Readers of the focus views not made for focus textures: skipped with a set in use (never slice 1's stale views)
-    kCompSkipPost,      // a post pass made again: same coordinates, UVs from the atlas size in the game's constants
-    kCompSkipFinal,     // the final pass made again (as a post pass), and the display tail captured for focus AA
-    kCompSkipScene,     // the chain-off scene copy for the final pass
-    kCompSkipFocusAa,   // focus AA's input copies (depth, vectors)
-    kCompSkipUpscaler,  // the upscaler's focus input (focus_source) or hand-back (focus_hand_back, write_focus)
-    kCompSkipDiag,      // the slice probe, the box-edge check
+    kCompSkipPost,         // a post pass made again: same coordinates, UVs from the atlas size in the game's constants
+    kCompSkipFinal,        // the final pass made again (as a post pass), and the display tail captured for focus AA
+    kCompSkipScene,        // the chain-off scene copy for the final pass
+    kCompSkipFocusAa,      // focus AA's input copies (depth, vectors)
+    kCompSkipUpscaler,     // the upscaler's focus input (focus_source) or hand-back (focus_hand_back, write_focus)
+    kCompSkipDiag,         // the slice probe, the box-edge check
+    kCompSkipMsaaResolve,  // the game's MSAA resolve recognised (never with a set: MSAA rooms keep slice 1)
     kCompSkips
 };
 constexpr const char* kCompSkipNames[kCompSkips] = {"none",
@@ -3776,7 +3777,8 @@ constexpr const char* kCompSkipNames[kCompSkips] = {"none",
                                                     "the scene copy for the final pass",
                                                     "focus AA's input copies",
                                                     "the upscaler's focus input or hand-back",
-                                                    "the slice probe or the box-edge check"};
+                                                    "the slice probe or the box-edge check",
+                                                    "the game's MSAA resolve"};
 std::atomic<uint64_t> compDraws{0}, compBinds{0}, compCopies{0}, compBarriers{0}, compSkips[kCompSkips] = {};
 // All or nothing: a reader of the focus views that can't take the focus textures (the upscaler, focus AA) refuses them
 // (`why`: static text, said once by comp_frame); every focus view then goes to slice 1 at its capped size until the
@@ -3810,12 +3812,14 @@ std::atomic<uint32_t> compNoHandNow{0};     // (the old rule's count, read by th
 std::atomic<uint32_t> compNoHandMs{1000};   // a set's wait for its first hand-back: kCompHoldFrames and this long
 std::atomic<bool> compOldHand{false};       // (the tests' control: the count reset by any frame, the hold on each one)
 // (the tests' controls, each the rule before it: rooms of every size counted, no set kept when every texture is reused,
-// past the guard with nothing new, the hold by the set's epoch alone, a room read only through a 2D view of its top mip)
+// past the guard with nothing new, the hold by the set's epoch alone, every dispatch counted as an MSAA skip, a room
+// read only through a 2D view of its top mip)
 enum : uint32_t {
     kCompOldCount = 1,
     kCompOldKeep = 2,
     kCompOldPast = 4,
     kCompOldHold = 8,
+    kCompOldMsaaSkip = 16,
     kCompOldView = 32
 };
 std::atomic<uint32_t> compOldRooms{0};
@@ -16755,9 +16759,11 @@ void msaa_again(List* l, ListState& s) {
     if (opts.msaaFocus < 2 || !(opts.stages & kStagePost) || opts.postChain || opts.debugImage || !is_active() ||
         !device || !s.gamePso || !s.computeRoot)
         return;
-    if (s.comp) return comp_skip(kCompSkipMaskMsaa);  // (never: MSAA rooms keep slice 1 for the whole frame)
+    if (s.comp && comp_old(kCompOldMsaaSkip)) return comp_skip(kCompSkipMaskMsaa);  // (the tests' control)
     const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
     if (!pipe || !pipe->shape.found) return;  // (its msaa line said why at its recognition)
+    // (counted only for a recognised resolve, never for every dispatch; never with a set: MSAA rooms keep slice 1)
+    if (s.comp) return comp_skip(kCompSkipMsaaResolve);
     const dxil::MsaaResolveShape& r = pipe->shape;
     const auto refuse = [&](const char* why) {
         msaaF.refused.fetch_add(1, std::memory_order_relaxed);
@@ -22634,7 +22640,13 @@ void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& o
 }
 void focus_textures_old_rooms_rule(uint32_t bits) {
     compOldRooms.store(bits);
-}void focus_textures_no_hand_ms(uint32_t ms) {
+}
+uint64_t focus_textures_skipped(const char* name) {
+    for (int i = 0; i < kCompSkips; ++i)
+        if (name && std::strcmp(kCompSkipNames[i], name) == 0) return compSkips[i].load();
+    return 0;
+}
+void focus_textures_no_hand_ms(uint32_t ms) {
     compNoHandMs.store(ms);
 }
 void focus_textures_old_hand_rule(bool on) {

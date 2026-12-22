@@ -497,7 +497,9 @@ uint64_t focus_textures_epoch();
 uint64_t focus_textures_makes();
 void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& oldH);
 void focus_textures_old_rooms_rule(uint32_t bits);
-// (the tests) old-rule bit 32: a room read only through a 2D view of its top mip.
+// (the tests) the per-second line's skip count named `name` (kCompSkipNames) so far. Old-rule bits continued: 16 every
+// dispatch with a set counted as a mask depth fill under MSAA, 32 a room read only through a 2D view of its top mip.
+uint64_t focus_textures_skipped(const char* name);
 // (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it
 // (frames with inputs taken and none handed back in a row, any other frame starting it over; the hold on each one).
 void focus_textures_no_hand_ms(uint32_t ms);
