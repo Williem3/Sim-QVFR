@@ -56,16 +56,52 @@ namespace prof = simqvfr::mv12::prof;
 
 namespace {
 
+// What a code is, for the CRASH line (0x87D: facility D3D12, raised by the debug layer, e.g. a pass bound with a view
+// of a released resource; the exit code is then 0x87D, 125 in a shell that keeps its low byte).
+const char* crash_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+            return "access violation";
+        case EXCEPTION_STACK_OVERFLOW:
+            return "stack overflow";
+        case 0xC0000409:
+            return "fail fast (/GS, CFG or a runtime check)";
+        case 0xC0000374:
+            return "heap corruption";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+            return "illegal instruction";
+        case 0xE06D7363:
+            return "C++ exception not caught";
+        case 0x87D:
+            return "raised by the D3D12 debug layer (see the D3D12 ERROR line above)";
+        default:
+            return "unhandled exception";
+    }
+}
+// "module+0xoffset" of an address (no PDB needed: a system module's frames named too).
+void module_offset(DWORD64 address, char* out, size_t size) {
+    HMODULE m = nullptr;
+    char path[MAX_PATH] = {};
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &m) &&
+        GetModuleFileNameA(m, path, MAX_PATH)) {
+        const char* name = std::strrchr(path, '\\');
+        std::snprintf(out, size, "%s+0x%llx", name ? name + 1 : path,
+                      static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(m)));
+    } else {
+        std::snprintf(out, size, "?");
+    }
+}
 // A crash in the test process: its stack printed (symbols from the PDBs beside the binary) before the process ends,
 // so a fault seen once in a run says where it was.
-LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
+LONG WINAPI crash_print(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 &&
-        code != EXCEPTION_ILLEGAL_INSTRUCTION)
-        return EXCEPTION_CONTINUE_SEARCH;
     static LONG once = 0;
     if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
-    std::printf("CRASH 0x%08lx at %p (thread %lu)", code, e->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
+    char where[MAX_PATH + 32];
+    module_offset(reinterpret_cast<DWORD64>(e->ExceptionRecord->ExceptionAddress), where, sizeof(where));
+    std::printf("CRASH 0x%08lx %s at %p %s (thread %lu)", code, crash_name(code), e->ExceptionRecord->ExceptionAddress,
+                where, GetCurrentThreadId());
     if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
         std::printf(" %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                     reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
@@ -89,11 +125,26 @@ LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
         DWORD lineOff = 0;
         const bool named = SymFromAddr(p, f.AddrPC.Offset, &off, sym);
         const bool lined = SymGetLineFromAddr64(p, f.AddrPC.Offset, &lineOff, &line);
-        std::printf("CRASH   #%02d %p %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset),
+        char module[MAX_PATH + 32];
+        module_offset(f.AddrPC.Offset, module, sizeof(module));
+        std::printf("CRASH   #%02d %p %s %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset), module,
                     named ? sym->Name : "?", static_cast<unsigned long long>(off), lined ? line.FileName : "",
                     lined ? line.LineNumber : 0ul);
     }
     std::fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// First chance, for the faults something might swallow on the way.
+LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
+    const DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return crash_print(e);
+}
+// Any exception nobody handles (the debug layer's 0x87D ended the run without a line before this).
+LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* e) {
+    crash_print(e);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -18190,6 +18241,33 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.InterlockedAdd(0, 1); retu
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");
     check(errors("lifetimes") == 0, "service: no debug layer error after the lifetime steps");
+    // The game's depth made again at its view at once: `dsv` still names the released one, and any pass recorded after
+    // this point with it (a gate placed late) is stopped by the debug layer (exception 0x87D, the process gone).
+    // Control: the depth as the lifetime step left it.
+    {
+        const bool releasedLeft = !depth;
+        D3D12_RESOURCE_DESC dd = colour->GetDesc();
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                          IID_PPV_ARGS(&depth));
+        if (depth) r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
+        int lateWrong = -1;
+        if (depth) {  // (never recorded with a released depth: that is the death this gate is about)
+            record(true);
+            lateWrong = wrong_eyes();
+        }
+        const int lateErrors = errors("late record");
+        const bool lateOk = depth && lateWrong == 0 && lateErrors == 0;
+        std::printf("d3d12 multiview gate late record: depth_alive=%d eyes_wrong=%d debug_errors=%d -> %s\n",
+                    depth ? 1 : 0, lateWrong, lateErrors, lateOk ? "PASS" : "CHECK (a pass here binds a dead depth)");
+        std::printf(
+            "d3d12 multiview gate late record control: the depth as the lifetime step left it, alive=%d (a pass bound "
+            "with its view: the debug layer raises 0x87D) -> %s\n",
+            releasedLeft ? 0 : 1, releasedLeft ? "FAIL as it must" : "CHECK");
+        check(lateOk && releasedLeft,
+              "late record: the released depth made again at once, a pass recorded late binds a live depth");
+    }
 
     // The launch cost: a game's launch makes its pipelines through our hooks (ACE: 1084 before its first frame). Ours
     // per pipeline, apart from D3D12's compile, timed as before a first frame.
@@ -18279,14 +18357,6 @@ float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.271828, 0.31
     // (or waited for) on the drawing thread, the draw doubled, the eyes never mixed; (2) a stereo pipeline whose twin
     // is refused, drawn into the room targets: doubling off for the session from the next frame, every eye the game's.
     {
-        {  // (the lifetime steps released the depth room: the game's depth made again at its view)
-            D3D12_RESOURCE_DESC dd = colour->GetDesc();
-            dd.Format = DXGI_FORMAT_D32_FLOAT;
-            dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
-                                              IID_PPV_ARGS(&depth));
-            r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
-        }
         focus_textures_cases();
         const auto settle = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::doubling_counts().pending > 0 && std::chrono::steady_clock::now() < settle)
@@ -18441,6 +18511,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (every printed line out, also when the run ends abruptly)
     AddVectoredExceptionHandler(1, crash_stack);
+    SetUnhandledExceptionFilter(crash_unhandled);
     logic_checks();
     post_logic_checks();
     dlss_logic_checks();
