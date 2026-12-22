@@ -488,11 +488,14 @@ pass and switches them in. What each side does:
   mask that frame (`a mask written for another set` among the skip reasons). With the post chain off, the final pass
   and the scene colour's composite are drawn again over the whole focus texture (viewport = scissor = 2 x focusW by
   focusH, a texture of ours that size for the final pass): its room reads take the focus textures, the colour one the
-  scene copy, and the veil is resampled with a target UV over the focus texture. Only once a guard proves it: the pass's
-  pixel shader doesn't read SV_Position, and every binding the core replaces is sampled at a TEXCOORD exactly as
-  interpolated (no arithmetic, no offset, no Load or size query), read once per pipeline (`focus textures: guard read
-  pipeline <p> (vs <hash> ps <hash>): ...`; when drawn: `focus textures: the final pass's pipeline <p> drawn WxH over
-  its list's set N ...`). A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
+  scene copy, and the veil is resampled with a target UV over the focus texture. Only once a guard proves it: every
+  binding the core replaces is either sampled at a TEXCOORD exactly as interpolated (no arithmetic, no offset, no size
+  query), or loaded at the target's own pixel (TextureLoad at the converted SV_Position x and y, mip 0, no offset; the
+  texture bound there of the target's size); SV_Position is used for nothing else, and no texture the core doesn't
+  replace is loaded at the pixel. Read once per pipeline (`focus textures: guard read pipeline <p> (vs <hash> ps
+  <hash>): ...`, both forms counted; when drawn: `focus textures: the final pass's|the composite's pipeline <p> drawn
+  WxH over its list's set N ...`). With the upscaler or focus AA in use, a set's image is held (the last good one
+  shown) until the first hand-back into that set: `focus textures: focus image held: no hand-back into set N yet ...`. A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
   the chain on refuses the set (`focus textures: refused by pipeline <p> (vs <hash> ps <hash>), set N: <why>`, then the
   `off: a reader can't take them` line); that frame's focus image is held, never slice 1's stale views. A refusal
   counts only for the set the refusing list drew with (`a refusal by a list of set N ... ignored` otherwise). Readers
