@@ -5283,6 +5283,8 @@ bool framegen_d3d11_interp_warp_selftest() {
         {"diag_pass_moving_road", 50, 20, 60, 56, 40, 16, -10, 4, false},
         {"ui_mask_hud_over_car", 60, 32, 60, 64, 40, 0, 0, 0, true},
         {"thin_splitter_4px", 70, 50, 60, 4, 16, 4, -4, 0, false},
+        {"leading_bumper_lr", 80, 32, 60, 64, 12, 0, -6, 0, false},
+        {"leading_bumper_rl", 110, 32, 60, 64, -12, 0, 6, 0, false},
     };
 
     std::vector<uint8_t> bufC(static_cast<size_t>(kW) * kH * 4), bufUi(static_cast<size_t>(kW) * kH);

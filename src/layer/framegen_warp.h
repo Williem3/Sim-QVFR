@@ -1926,6 +1926,10 @@ float prev_distance_min(float2 uv) {
     float4 g = max(prevDistIn.GatherRed(linearClamp, uv), float4(1e-4, 1e-4, 1e-4, 1e-4));
     return min(min(g.x, g.y), min(g.z, g.w));
 }
+float prev_distance_max(float2 uv) {
+    float4 g = max(prevDistIn.GatherRed(linearClamp, uv), float4(1e-4, 1e-4, 1e-4, 1e-4));
+    return max(max(g.x, g.y), max(g.z, g.w));
+}
 bool view_texel(int view, float2 q, out float2 tp) {
     float2 t = tangents(q);
     if (view == 1) {
@@ -2185,7 +2189,10 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
         float dNowP = min(distance_at(pNow), 65000.0);
         float2 qPrevUv;
         if (prev_uv_of(q, qPrevUv)) {
-            float dPrevQ = prev_distance_min(qPrevUv);
+            // Use max of the 4 quarter-res taps when checking if q was background in N-1 (leading occlusion):
+            // prev_distance_min dilates foreground cars outward by ~6-8 px and would miss narrow leading edges,
+            // causing frame N's front bumper to draw forward of N-0.5.
+            float dPrevQ = prev_distance_max(qPrevUv);
             if (dPrevQ > dNowQ * thr.z) {
                 float w = interp_weight(dNowQ, dPrevQ);
                 float4 c = lerp(read_tex(prevColorIn, qPrevUv * size.xy), read_tex(colorIn, q), w);
@@ -2196,9 +2203,20 @@ R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
                 return rq > 0 ? lerp(c, read_tex(colorIn, q), rq) : c;
             }
         }
-        // If the gather did not settle AND crossed a depth jump (e.g. road pixel oscillating onto a car's side during
-        // oversteer where fRoad > fCar) or diverged severely (> 4 px), never sample the oscillating foreground hit.
-        if (dNowP * thr.z < dNowQ || dNowQ * thr.z < dNowP || residual > max(thr.x * 4.0, 4.0)) {
+        // If q is foreground in N and pNow jumped off onto background road (dNowQ * thr.z < dNowP), never fall back
+        // to foreground read_tex(colorIn, q) (that draws a sliver of frame N's front bumper forward of N-0.5); sample
+        // the background road at pNow instead.
+        if (dNowQ * thr.z < dNowP) {
+            if (counted(qd)) {
+                counts.InterlockedAdd(0, 1);
+                counts.InterlockedAdd(4, 1);
+            }
+            float4 c = read_tex(colorIn, pNow);
+            return rq > 0 ? lerp(c, read_tex(colorIn, q), rq) : c;
+        }
+        // If the gather did not settle AND jumped from background onto a foreground car (oversteer) or diverged
+        // severely (> 4 px), hold q instead of sampling the oscillating foreground hit.
+        if (dNowP * thr.z < dNowQ || residual > max(thr.x * 4.0, 4.0)) {
             if (counted(qd)) {
                 counts.InterlockedAdd(0, 1);
                 counts.InterlockedAdd(4, 1);
