@@ -35,7 +35,9 @@ public:
     // Draws both eyes into `output` (double-wide: eye e into its half; an array image of two slices: eye e into slice
     // e, the whole width) from `views` (eyes[e].outerSource and focusSource are regions of it). With the helmet in either eye (EyeComposition::helmet), the frame's light
     // is taken from the eyes' outer views first. Both images stay bound to nothing afterwards.
-    bool compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2]);
+    // Optional clip rectangles use eye-local pixels. Pixels outside them are cleared to opaque black.
+    bool compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2],
+                 const D3D11_RECT* clips = nullptr);
     // Draws the helmet's own layer into `target` (a kHelmetLayerFormat swapchain image): the frame's light from
     // `views` (d.outerSource), then the pieces, premultiplied, with alpha = how much of the scene they hide; only
     // d.bands (all of it when empty). False without pieces.

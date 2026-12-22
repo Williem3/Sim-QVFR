@@ -181,6 +181,10 @@ void views4_output_density(OutputDensity& d, const char* who);
 // fixed_output.cpp (wmr fixed output, quad/fixed_output.h; under quad.mutex unless said)
 // At xrCreateSession: experiment.fixedOutput for the runtime named `runtimeName` ([experiment] wmr_fixed_output), logged.
 void fixed_output_for_runtime(const std::string& runtimeName);
+// Decide once per session whether stereo projection views must use the FOV returned by xrLocateViews.
+bool fixed_stereo_fov(XrInstance instance, XrSystemId system, const std::string& name);
+// Check whether this frame needs padding to cover the full stereo FOV. Caller holds quad.mutex.
+bool pad_stereo_crop();
 // replay_compose with nothing composed this frame (`why`, for the log), in ACE's xrReleaseSwapchainImage: ACE's eyes
 // enlarged over the whole recommended eye of our output chain. True: drawn (quad.v4Upscaled, for views4_submit).
 bool fixed_output_upscale_eyes(const char* why);
@@ -238,7 +242,7 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
 // Composes both eyes of `proj` into the D3D11 output chain and points `copy` at it; false: nothing changed. With
 // focus_layer (`focus` given): the periphery in `copy`, the focus views' layer in `focus`, `*layered` true.
 // Native quad views with the FOV crop, a frame with the game's own views 0-1: padded out to the runtime's eyes (`copy`
-// pointed at the pad chain). False: `copy` as it was.
+// pointed at the pad chain). A fixed stereo FOV (pad_stereo_crop): the same. False: `copy` as it was.
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime);
 // Frame generation: the image `chain` last showed (the output, focus layer or one of the game's chains) and its chain's
 // format. False: unknown.

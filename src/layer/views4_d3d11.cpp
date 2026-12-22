@@ -578,9 +578,11 @@ void v4d3d11_region_note() {
 // `own` (focus_layer on eye columns, ACC): the periphery always copied into the chain, padded or not, so the runtime
 // never reads the game's image around it (the focus views sit right below the outer views there: a reprojected frame
 // showed them creeping up from the bottom).
+// `stereoEyes` (a fixed stereo FOV, pad_stereo_crop): each eye's FOV as the runtime located it, padded out to and
+// submitted in place of the quad view session's eyes.
 bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<XrCompositionLayerProjectionView>& copy,
                            ID3D11Device* device, const float (*grade)[3] = nullptr, bool* graded = nullptr,
-                           bool own = false) {
+                           bool own = false, const XrFovf* stereoEyes = nullptr) {
     if (graded)
         *graded = false;
     if (v4d3d11.padRetired && --v4d3d11.padRetiredFrames <= 0) {
@@ -594,7 +596,10 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     if (grade && v4d3d11.padGradeFailed)
         grade = nullptr;
     float runtimeEyes[2][4];
-    const bool eyesKnown = runtime_eye_tangents(displayTime, runtimeEyes);
+    if (stereoEyes)
+        for (int e = 0; e < 2; ++e)
+            fov_tangents(stereoEyes[e], runtimeEyes[e]);
+    const bool eyesKnown = stereoEyes || runtime_eye_tangents(displayTime, runtimeEyes);
     if (!device || v4d3d11.padFailed || copy.size() < 2 || (!eyesKnown && !grade && !own))
         return false;
     RegionImage pad[2];
@@ -699,7 +704,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         v4d3d11.padPending = {};
         logf("%s: the periphery %s in a chain of its own %ux%u (%u images, "
              "format %lld; eye 0: its %dx%d texels at %d,%d of %dx%d over tangents %.3f %.3f %.3f %.3f, black around)",
-             nativeQuad.active ? "native quad views" : "focus_layer",
+             stereoEyes ? "fixed stereo FOV" : nativeQuad.active ? "native quad views" : "focus_layer",
              any ? "padded out to the runtime's eyes" : "copied out of the game's image", info.width, info.height, count, static_cast<long long>(format), copy[0].subImage.imageRect.extent.width,
              copy[0].subImage.imageRect.extent.height, pad[0].boxX, pad[0].boxY, pad[0].width, pad[0].height,
              pad[0].tan[0], pad[0].tan[1], pad[0].tan[2], pad[0].tan[3]);
@@ -780,7 +785,7 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
     }
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);
     for (int e = 0; e < 2; ++e) {
-        copy[e].fov = tangents_fov(pad[e].tan);
+        copy[e].fov = stereoEyes ? stereoEyes[e] : tangents_fov(pad[e].tan);
         copy[e].subImage.swapchain = v4d3d11.padChain;
         copy[e].subImage.imageRect = {{static_cast<int32_t>(e * v4d3d11.padW), 0}, {pad[e].width, pad[e].height}};
         copy[e].subImage.imageArrayIndex = 0;
@@ -794,11 +799,12 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
 // covers (fov_crop.h shown_rect, rounded inward, nothing stretched), so the runtime shows nothing past it, as it shows
 // nothing past a crop the game rendered. The composed image is the same; colour correction and sharpening as before.
 // Not with the helmet on: its shell is drawn past the launch's crop and stays as it is (the asked crop shows at the next
-// race). experiment.cropMasked is never set for any other game: nothing changes there.
+// race). experiment.cropMasked is set only for a game whose crop is held (live_ini.cpp crop_held). Not with
+// pad_stereo_crop: compose clips to the shown crop instead.
 void v4d3d11_crop_mask(std::vector<XrCompositionLayerProjectionView>& copy, bool helmetOn) {
     static FovCrop said;
     static bool saidHelmet = false, saidOn = false;
-    if (!experiment.cropMasked || copy.size() < 2) {
+    if (!experiment.cropMasked || copy.size() < 2 || pad_stereo_crop()) {
         saidOn = false;
         return;
     }
@@ -1187,16 +1193,24 @@ bool v4d3d11_fixed_again(std::vector<XrCompositionLayerProjectionView>& copy, co
 
 // A frame that goes out with the game's own views 0-1 (no four views: menus, loading, or multi-view without its focus
 // views) under native quad views with the FOV crop: padded out to the runtime's eyes as a race frame's periphery is.
+// The same with a fixed stereo FOV (pad_stereo_crop).
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime) {
-    if (!nativeQuad.active)
+    if (!nativeQuad.active && !experiment.fixedStereoFov)
         return false;
     std::lock_guard guard(v4d3d11.mutex);
     ID3D11Device* device;
+    XrFovf stereoEyes[2];
+    const bool stereo = !nativeQuad.active;
     {
         std::lock_guard quadGuard(quad.mutex);  // after v4d3d11.mutex, as v4d3d11_compose takes them
+        if (stereo) {
+            if (!pad_stereo_crop())
+                return false;
+            std::copy_n(quad.v4RuntimeFov, 2, stereoEyes);
+        }
         device = sessionGraphics.d3d11;
     }
-    if (!v4d3d11_pad_periphery(session, displayTime, copy, device))
+    if (!v4d3d11_pad_periphery(session, displayTime, copy, device, nullptr, nullptr, false, stereo ? stereoEyes : nullptr))
         return false;
     for (int e = 0; e < 2; ++e)
         copy[e].next = nullptr;  // the game's depth info would describe its own image, not the pad
@@ -1282,9 +1296,11 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         int render[2] = {}, output[2] = {};
         game->qvfr_target_sizes(render, output);
         bool helmetOn;
+        bool pad;
         {
             std::lock_guard helmetGuard(quad.mutex);
             helmetOn = helmetSettings.on;
+            pad = pad_stereo_crop();
         }
         // Eye columns (ACC): a frame the game recorded with its four views (its record places them in its image), not
         // one with its eyes only.
@@ -1292,10 +1308,16 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
                                                desc.Width == 2u * static_cast<UINT>(render[0]) &&
                                                desc.Height == 2u * static_cast<UINT>(render[1])
                                          : recorded && !frame.eyesOnly;
-        useLayered = sceneAtlas && !helmetOn;
+        // A separate focus layer would require its own narrower projection on a fixed-FOV runtime.
+        useLayered = sceneAtlas && !helmetOn && !pad;
         if (sceneAtlas && helmetOn && !v4d3d11.helmetComposedLogged) {
             log_line("views4 d3d11: focus_layer: the helmet is on: composed as without focus_layer while it is");
             v4d3d11.helmetComposedLogged = true;
+        }
+        if (sceneAtlas && pad && !v4d3d11.padComposedLogged) {
+            log_line("views4 d3d11: focus_layer: the FOV crop is padded to the runtime's fixed FOV: composed as without "
+                     "focus_layer while it is");
+            v4d3d11.padComposedLogged = true;
         }
     }
     if (!useLayered && !v4d3d11_resources(session, it->second.format))
@@ -1326,11 +1348,23 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     // The output's density only for a composed frame: with focus_layer the runtime samples the focus views itself, and
     // the eyes' sizes stay the native eye's (the display's pixels, for the sharpening's footprint below).
     OutputDensity layeredDensity;  // scale 1, the native eye
+    // Clip both views to the visible area so a focus box crossing an edge cannot paint over the black bars.
+    // Helmet pieces drawn in the scene need the full output.
+    const bool pad = pad_stereo_crop();
+    const bool clip = pad && !helmetFrame.piecesInScene;
+    const bool masked = clip && !helmet.on && experiment.cropMasked;
+    const FovCrop shown = masked ? experiment.crop_shown() : FovCrop{};
+    D3D11_RECT clips[2];
     for (int e = 0; e < 2; ++e) {
         views4_eye(frame, e, source, eyes[e]);
         views4_helmet_eye(helmet, helmetFrame, e, eyes[e], submitFov[e], extent[e],
                           useLayered ? layeredDensity : v4d3d11.outDensity,
                           useLayered ? 0.0 : static_cast<double>(eyes[e].focusSource[2]) * texW);
+        if (clip) {
+            const ShownRect r = stereo_crop_rect(eyes[e].viewTan, eyes[e].outerTan, extent[e].width, extent[e].height,
+                                                 e, quad.v4Crop, masked ? &shown : nullptr);
+            clips[e] = {r.x, r.y, r.x + r.w, r.y + r.h};
+        }
     }
     if (!useLayered)
         views4_output_density(v4d3d11.outDensity, "views4 d3d11");
@@ -1394,7 +1428,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         if (gpu_marks::armed() && sessionGraphics.d3d11)
             sessionGraphics.d3d11->GetImmediateContext(&marked);
         gpu_marks::mark(marked.Get(), "before the layer's composition", outIndex);
-        ok = v4d3d11.compositor.compose(views, v4d3d11.outImages[outIndex], eyes);
+        ok = v4d3d11.compositor.compose(views, v4d3d11.outImages[outIndex], eyes, clip ? clips : nullptr);
         gpu_marks::mark(marked.Get(), "after the layer's composition", outIndex);
     }
     if (ok && experiment.d3d11CaptureFrame) {
@@ -1430,11 +1464,16 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
              eyes[0].outerSource[3] * texH, eyes[0].focusSource[0] * texW, eyes[0].focusSource[1] * texH,
              eyes[0].focusSource[2] * texW, eyes[0].focusSource[3] * texH, desc.Width, desc.Height, eyes[0].focusTan[1],
              eyes[0].focusTan[2]);
+        if (clip)
+            logf("fixed stereo FOV: full eye %dx%d, visible rects L [%ld,%ld,%ld,%ld] R [%ld,%ld,%ld,%ld]",
+                 extent[0].width, extent[0].height, clips[0].left, clips[0].top, clips[0].right, clips[0].bottom,
+                 clips[1].left, clips[1].top, clips[1].right, clips[1].bottom);
         v4d3d11.lastFallback = nullptr;
     }
     for (uint32_t v = 0; v < 2; ++v) {
         // The game's own pose; the FOV the output was composed over (the game's rendered projection, or with the
         // helmet's pieces in the scene the uncropped eye), which the runtime must display it with.
+        // With pad_stereo_crop: the FOV the runtime located.
         copy[v].fov = submitFov[v];
         copy[v].next = nullptr;  // depth info would describe the game's views, not the output
         // Side by side, eye v from v x the eye's width; in slices (Varjo), eye v in slice v from its left.
