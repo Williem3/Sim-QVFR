@@ -1178,6 +1178,7 @@ bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
     in.exposureWanted = u.exposureWanted ? 1 : 0;
     in.outWidth = u.outWidth ? u.outWidth : u.width;  // (the same as the input's at DLAA)
     in.outHeight = u.outHeight ? u.outHeight : u.height;
+    in.shift[0] = u.shift[0], in.shift[1] = u.shift[1];  // (focus quality's shift, in `jitter` already)
     // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
     return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
 }

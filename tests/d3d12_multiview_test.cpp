@@ -37,6 +37,7 @@
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_live_eyes.h"
+#include "engine/dlss_math.h"
 #include "games/ace/live_constants.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/shader_dump.h"
@@ -58,16 +59,52 @@ namespace prof = simqvfr::mv12::prof;
 
 namespace {
 
+// What a code is, for the CRASH line (0x87D: facility D3D12, raised by the debug layer, e.g. a pass bound with a view
+// of a released resource; the exit code is then 0x87D, 125 in a shell that keeps its low byte).
+const char* crash_name(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+            return "access violation";
+        case EXCEPTION_STACK_OVERFLOW:
+            return "stack overflow";
+        case 0xC0000409:
+            return "fail fast (/GS, CFG or a runtime check)";
+        case 0xC0000374:
+            return "heap corruption";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+            return "illegal instruction";
+        case 0xE06D7363:
+            return "C++ exception not caught";
+        case 0x87D:
+            return "raised by the D3D12 debug layer (see the D3D12 ERROR line above)";
+        default:
+            return "unhandled exception";
+    }
+}
+// "module+0xoffset" of an address (no PDB needed: a system module's frames named too).
+void module_offset(DWORD64 address, char* out, size_t size) {
+    HMODULE m = nullptr;
+    char path[MAX_PATH] = {};
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &m) &&
+        GetModuleFileNameA(m, path, MAX_PATH)) {
+        const char* name = std::strrchr(path, '\\');
+        std::snprintf(out, size, "%s+0x%llx", name ? name + 1 : path,
+                      static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(m)));
+    } else {
+        std::snprintf(out, size, "?");
+    }
+}
 // A crash in the test process: its stack printed (symbols from the PDBs beside the binary) before the process ends,
 // so a fault seen once in a run says where it was.
-LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
+LONG WINAPI crash_print(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 &&
-        code != EXCEPTION_ILLEGAL_INSTRUCTION)
-        return EXCEPTION_CONTINUE_SEARCH;
     static LONG once = 0;
     if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
-    std::printf("CRASH 0x%08lx at %p (thread %lu)", code, e->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
+    char where[MAX_PATH + 32];
+    module_offset(reinterpret_cast<DWORD64>(e->ExceptionRecord->ExceptionAddress), where, sizeof(where));
+    std::printf("CRASH 0x%08lx %s at %p %s (thread %lu)", code, crash_name(code), e->ExceptionRecord->ExceptionAddress,
+                where, GetCurrentThreadId());
     if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
         std::printf(" %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                     reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
@@ -91,11 +128,26 @@ LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
         DWORD lineOff = 0;
         const bool named = SymFromAddr(p, f.AddrPC.Offset, &off, sym);
         const bool lined = SymGetLineFromAddr64(p, f.AddrPC.Offset, &lineOff, &line);
-        std::printf("CRASH   #%02d %p %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset),
+        char module[MAX_PATH + 32];
+        module_offset(f.AddrPC.Offset, module, sizeof(module));
+        std::printf("CRASH   #%02d %p %s %s+0x%llx %s:%lu\n", i, reinterpret_cast<void*>(f.AddrPC.Offset), module,
                     named ? sym->Name : "?", static_cast<unsigned long long>(off), lined ? line.FileName : "",
                     lined ? line.LineNumber : 0ul);
     }
     std::fflush(stdout);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// First chance, for the faults something might swallow on the way.
+LONG WINAPI crash_stack(EXCEPTION_POINTERS* e) {
+    const DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return crash_print(e);
+}
+// Any exception nobody handles (the debug layer's 0x87D ended the run without a line before this).
+LONG WINAPI crash_unhandled(EXCEPTION_POINTERS* e) {
+    crash_print(e);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -2913,6 +2965,185 @@ void focus_aa_offset_jitter_checks() {
     check(pass && gapMax > 0.02f,
           "focus aa jitter: from the drawn projections' offset terms alone, ACE's x is its NGX x x 0.5 (the eye pair) "
           "and y its NGX y (less the period's mean), to 0.002 px; no change: 0; under two periods: none");
+}
+
+// Focus quality's jitter (ace_multiview_focus_jitter): focus views drawn at 50% of a 96 output (48, density 3) shifted
+// by our 32-phase jitter less the eye's predicted one (ACE's 8 phases), over 32 frames.
+void focus_quality_jitter_checks() {
+    mv::Geometry g;
+    g.eyeW = g.eyeH = 64;
+    g.box = g.boxY = 0.25;
+    g.focusW = g.focusH = 48;
+    g.outW = g.outH = 96;
+    g.renderScale = 0.5f;
+    uint32_t rect[2][4];
+    float density[2];
+    mv::focus_rects(g, rect, density);
+    const uint32_t phases = simqvfr::dlss::jitter_phases(0.5);
+    // (a) A sub-pixel edge at eye NDC 0.013, -0.021, drawn with the eye's jitter (eye px as drawn, x right, y down)
+    // through the focus rows: its focus pixel less the jitter told is the same every frame; told without the shift
+    // (the control) it wanders. (b) The mask read at that focus pixel, through rows 2-5, lands on the eye pixel the
+    // eye pass drew it at; with rows 2-5 unshifted (the control) up to half a focus pixel off.
+    const double x0 = 0.013, y0 = -0.021;
+    double posLessTold[2][2] = {{1e9, -1e9}, {1e9, -1e9}}, unshiftedTold[2] = {1e9, -1e9};
+    double maskErr = 0, maskErrUnshifted = 0;
+    std::set<std::pair<float, float>> told;
+    for (uint64_t n = 1; n <= 32; ++n) {
+        float eye[2];
+        mv::focus_own_jitter(n, 8, eye);  // (ACE's 8 phases, as the eye's)
+        float own[2], shift[2], t[2];
+        mv::focus_own_jitter(n, phases, own);
+        mv::focus_core_shift(own, eye, density, shift);
+        mv::Geometry s = g;
+        for (int e = 0; e < 2; ++e) s.shift[e][0] = shift[0], s.shift[e][1] = shift[1];
+        s.coreShift = true;
+        mv::focus_told_shifted(eye, density, shift, t);
+        told.insert({t[0], t[1]});
+        float rows[mv::kRows * 4], plain[mv::kRows * 4];
+        mv::remap_rows(s, true, rows);
+        std::memcpy(plain, rows, sizeof(rows));
+        mv::shift_pixel_rows(s, rows);
+        const double nx = x0 + 2.0 * eye[0] / g.eyeW, ny = y0 - 2.0 * eye[1] / g.eyeH;  // (the eye's jittered NDC)
+        const double fx = nx * rows[0] + rows[2], fy = ny * rows[1] + rows[3];          // (focus NDC, w 1)
+        const double px = (fx + 1) * 0.5 * g.focusW, py = (1 - fy) * 0.5 * g.focusH;    // (focus px)
+        const double d[2] = {px - t[0], py - t[1]};
+        for (int c = 0; c < 2; ++c)
+            posLessTold[c][0] = std::min(posLessTold[c][0], d[c]),
+            posLessTold[c][1] = std::max(posLessTold[c][1], d[c]);
+        const double u = px - density[0] * eye[0];
+        unshiftedTold[0] = std::min(unshiftedTold[0], u), unshiftedTold[1] = std::max(unshiftedTold[1], u);
+        const double ex = (nx + 1) * 0.5 * g.eyeW, ey = (1 - ny) * 0.5 * g.eyeH;  // (the eye pass's pixel, left eye)
+        const double mx = rows[10] + (px - rows[8]) * rows[12], my = rows[11] + (py - rows[9]) * rows[13];
+        const double ux = plain[10] + (px - plain[8]) * plain[12], uy = plain[11] + (py - plain[9]) * plain[13];
+        maskErr = std::max(maskErr, std::max(std::fabs(mx - ex), std::fabs(my - ey)) * density[0]);
+        maskErrUnshifted = std::max(maskErrUnshifted, std::max(std::fabs(ux - ex), std::fabs(uy - ey)) * density[0]);
+    }
+    const double spread = std::max(posLessTold[0][1] - posLessTold[0][0], posLessTold[1][1] - posLessTold[1][0]);
+    const bool edgeOk = phases == 32 && told.size() == 32 && spread < 1e-3;
+    std::printf(
+        "d3d12 multiview gate focus-quality jitter: phases=%u told distinct=%zu of 32 frames; edge position less told: "
+        "spread %.2g focus px -> %s\n",
+        phases, told.size(), spread, edgeOk ? "PASS" : "CHECK (see the numbers)");
+    const double uSpread = unshiftedTold[1] - unshiftedTold[0];
+    std::printf(
+        "d3d12 multiview gate focus-quality jitter control: told without the shift, spread %.3f focus px -> %s\n",
+        uSpread, uSpread > 0.25 ? "FAIL as it must" : "CHECK (the control can't tell)");
+    check(edgeOk && uSpread > 0.25, "focus quality: the jitter told is how far the focus pass moved, 32 phases");
+    const bool maskOk = maskErr < 1e-3;
+    std::printf("d3d12 multiview gate focus-quality mask read: rows 2-5 moved, off by %.2g focus px -> %s\n", maskErr,
+                maskOk ? "PASS" : "CHECK");
+    std::printf(
+        "d3d12 multiview gate focus-quality mask read control: rows 2-5 unshifted, off by up to %.3f focus px -> %s\n",
+        maskErrUnshifted, maskErrUnshifted > 0.1 ? "FAIL as it must" : "CHECK (the control can't tell)");
+    check(maskOk && maskErrUnshifted > 0.1, "focus quality: a mask read lands on its own pixel with rows 2-5 shifted");
+    // (c) The rows without the core's shift (DLAA, the key off): shift_pixel_rows leaves every byte.
+    {
+        mv::Geometry s = g;
+        s.shift[0][0] = 0.3f;  // (the mod's own stage-3 shift: not ours)
+        float a[mv::kRows * 4], b[mv::kRows * 4];
+        mv::remap_rows(s, true, a);
+        std::memcpy(b, a, sizeof(a));
+        mv::shift_pixel_rows(s, b);
+        float pa[mv::kRows * 4], pb[mv::kRows * 4];
+        mv::per_eye_rows(s, 0, pa);
+        std::memcpy(pb, pa, sizeof(pa));
+        mv::shift_per_eye_rows(s, 0, pb);
+        const bool same = std::memcmp(a, b, sizeof(a)) == 0 && std::memcmp(pa, pb, sizeof(pa)) == 0;
+        std::printf("d3d12 multiview gate focus-quality rows unshifted: not the core's shift, bytes kept=%d -> %s\n",
+                    same, same ? "PASS" : "CHECK");
+        check(same, "focus quality: rows without the core's shift keep every byte");
+    }
+    // (d) The slot watch: an image of two slots with different shifts counted; past 8 the game's jitter for the
+    // session. Two slots with the same shift, one slot, none: never. Control: 8 such images, still ours.
+    {
+        mv::FocusShiftWatch w;
+        bool mixedNow = false;
+        const uint32_t one = w.take(0b1, 0, false, mixedNow);
+        const bool oneMixed = mixedNow;
+        w.take(0b11, 1, false, mixedNow);
+        const bool sameMixed = mixedNow;
+        const uint32_t kept = w.take(0, 1, false, mixedNow);
+        mv::FocusShiftWatch eight;
+        for (int i = 0; i < 8; ++i) eight.take(0b110, 2, true, mixedNow);
+        mv::FocusShiftWatch nine = eight;
+        nine.take(0b11, 1, true, mixedNow);
+        const bool ok = one == 0 && !oneMixed && !sameMixed && kept == 1 && w.mixed == 0 && nine.mixed == 9 &&
+                        nine.fallback && mixedNow;
+        std::printf(
+            "d3d12 multiview gate focus-quality slot watch: one slot mixed=%d, same shifts mixed=%d, none keeps slot "
+            "%u; 9 images of two slots: mixed=%llu fallback=%d -> %s\n",
+            oneMixed, sameMixed, kept, static_cast<unsigned long long>(nine.mixed), nine.fallback,
+            ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus-quality slot watch control: 8 such images, fallback=%d -> %s\n",
+                    eight.fallback, !eight.fallback ? "FAIL as it must" : "CHECK");
+        check(ok && !eight.fallback, "focus quality: two slots in one image counted, the game's jitter past 8");
+    }
+    // (e) The slots by submission: frame f's lists draw with slot f % 8 (each slot its own shift). Each frame the next
+    // frame's list is recorded before this frame's trigger but submitted after it: not mixed, 12 frames. One image
+    // really drawn from two slots (a list of the next slot submitted before the trigger): mixed. Control: one global
+    // mask at record time, as before: every early-recorded frame counted mixed, the game's jitter past 8.
+    {
+        const auto bit = [](uint32_t f) { return 1u << (f % 8); };
+        mv::ShiftSlotsSubmitted sub;
+        mv::FocusShiftWatch early, control;
+        uint32_t global = 0, drawnOk = 0;
+        bool mixedNow = false;
+        global |= bit(0);  // (frame 0's first list, recorded)
+        sub.add(bit(0), 0);
+        for (uint32_t f = 0; f < 12; ++f) {
+            global |= bit(f + 1);  // the next frame's list recorded early (not submitted yet)
+            global |= bit(f);      // this frame's trigger list, its focus draws before the trigger
+            control.take(global, f % 8, (global & (global - 1)) != 0, mixedNow);
+            global = 0;
+            uint32_t used = 0, latest = UINT32_MAX;
+            sub.take(bit(f), f % 8, used, latest);  // the trigger list submitted
+            drawnOk += early.take(used, latest, (used & (used - 1)) != 0, mixedNow) == f % 8 ? 1 : 0;
+            sub.add(bit(f + 1), (f + 1) % 8);  // the early list submitted after it
+        }
+        mv::ShiftSlotsSubmitted two;
+        mv::FocusShiftWatch real;
+        two.add(bit(1), 1);
+        two.add(bit(2), 2);  // (submitted before the trigger: part of its image)
+        uint32_t used = 0, latest = UINT32_MAX;
+        two.take(bit(2), 2, used, latest);
+        const uint32_t toldSlot = real.take(used, latest, (used & (used - 1)) != 0, mixedNow);
+        const bool realMixed = mixedNow;
+        const bool ok = early.mixed == 0 && !early.fallback && drawnOk == 12 && realMixed && real.mixed == 1 &&
+                        toldSlot == 2 && used == (bit(1) | bit(2));
+        std::printf(
+            "d3d12 multiview gate focus-quality slots by submission: next frame recorded early, 12 frames: mixed=%llu "
+            "slot_right=%u fallback=%d; one image of two submitted slots: mixed=%d (slots %02x, told slot %u) -> "
+            "%s\n",
+            static_cast<unsigned long long>(early.mixed), drawnOk, early.fallback, realMixed, used, toldSlot,
+            ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus-quality slots by submission control: one global mask at record time, "
+            "mixed=%llu "
+            "fallback=%d -> %s\n",
+            static_cast<unsigned long long>(control.mixed), control.fallback,
+            control.fallback ? "FAIL as it must" : "CHECK (the control can't tell)");
+        check(ok && control.fallback,
+              "focus quality: an image's slots are those of the lists submitted for it; the next frame recorded early "
+              "never mixes, one image of two slots does");
+    }
+    // Texture detail's levels: -0.58, -0.79, -1 at 67, 58, 50%, the focus clamp -2..0; the eyes' 0..4 (the control).
+    {
+        const float q = mv::focus_mip_levels(64, 64, 96, 96), b = mv::focus_mip_levels(56, 56, 96, 96),
+                    p = mv::focus_mip_levels(48, 48, 96, 96), deep = mv::focus_mip_clamp(-3.0f),
+                    up = mv::focus_mip_clamp(1.0f), nan = mv::focus_mip_clamp(std::nanf(""));
+        float rows[mv::kRows * 4] = {};
+        mv::periphery_mip_rows(rows, 1.5f, 0.0f);
+        mv::focus_mip_rows(rows, p);
+        const bool ok = std::fabs(q + 0.585f) < 0.01f && std::fabs(b + 0.778f) < 0.01f && p == -1.0f && deep == -2.0f &&
+                        up == 0.0f && nan == 0.0f && rows[26] == -1.0f && rows[25] == 1.5f;
+        std::printf(
+            "d3d12 multiview gate focus-quality mip levels: 67%% %.3f 58%% %.3f 50%% %.3f; clamp -3->%.0f 1->%.0f "
+            "NaN->%.0f; rows 6.y %.1f 6.z %.1f -> %s\n",
+            q, b, p, deep, up, nan, rows[25], rows[26], ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus-quality mip levels control: the eyes' clamp at 50%%: %.0f -> %s\n",
+                    mv::periphery_mip_clamp(p), mv::periphery_mip_clamp(p) == 0.0f ? "FAIL as it must" : "CHECK");
+        check(ok, "focus quality: the focus views' levels log2(drawn / output), clamped -2..0, the eyes' kept");
+    }
 }
 
 void focus_aa_jitter_checks() {
@@ -7428,6 +7659,98 @@ bool service_checks() {
                 check(qOk && ctl,
                       "focus quality: drawn at the render scale's share in focus textures, the output size published; "
                       "100% and the key off draw the size asked");
+            }
+            // Focus quality's jitter and texture detail through the service's frames: at DLAA the constants are the
+            // same bytes with every key and the eye's jitter known or not; at 50% (48 of 96) the slot carries our
+            // shift (32 phases: 32 frames, 32 shifts), rows 2-5 moved with it, and 6.z -1 (eyes, flag 0, and
+            // per-eye rows). Control: the key off at 50%, the game's jitter (no shift), and its line.
+            {
+                const float eyeJ[1][2] = {{0.2f, -0.1f}};  // (a constant eye jitter: its prediction exact)
+                auto rows_now = [&](uint32_t view) {
+                    std::vector<float> v(mv::kRows * 4);
+                    float rr[mv::kRows * 4];
+                    if (mv::slot_rows(view, rr)) std::memcpy(v.data(), rr, sizeof(rr));
+                    return v;
+                };
+                auto dlaa = [&](bool keys, bool known) {
+                    mv::set_focus_quality_keys(true, keys, keys);
+                    mv::set_focus_aa_for_tests(known, 0);
+                    mv::jitter_sequence_for_tests(1, eyeJ, 1, known ? 16 : 0);
+                    mv::set_focus_mip_twins(keys);
+                    mv::Geometry x = g;
+                    x.renderScale = 1.0f;
+                    mv::frame_from(x, 3.0, 0);
+                    std::vector<float> all;
+                    for (uint32_t v : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                        const std::vector<float> r1 = rows_now(v);
+                        all.insert(all.end(), r1.begin(), r1.end());
+                    }
+                    return all;
+                };
+                const std::vector<float> dOff = dlaa(false, false), dOn = dlaa(true, true);
+                const bool dSame =
+                    dOff.size() == dOn.size() && std::memcmp(dOff.data(), dOn.data(), dOff.size() * sizeof(float)) == 0;
+                mv::Geometry dg;
+                mv::geometry_latest(dg);
+                std::set<std::pair<float, float>> shifts;
+                int rowsOff = 0, mipOff = 0, frames = 0;
+                bool always = true;
+                for (int k = 0; k < 32; ++k) {
+                    mv::Geometry x = g;
+                    x.renderScale = 0.5f;
+                    mv::frame_from(x, 3.0, 0);
+                    mv::Geometry now;
+                    mv::geometry_latest(now);
+                    always = always && now.coreShift && now.focusW == 48 && now.outW == 96;
+                    shifts.insert({now.shift[0][0], now.shift[0][1]});
+                    const std::vector<float> f1 = rows_now(1), p4 = rows_now(4), e0 = rows_now(0);
+                    mv::Geometry plain = now;
+                    plain.coreShift = false;
+                    std::memset(plain.shift, 0, sizeof(plain.shift));
+                    float base[mv::kRows * 4];
+                    mv::remap_rows(plain, true, base);
+                    const double wantX = base[10] - now.shift[0][0] * base[12],
+                                 wantY = base[11] - now.shift[0][1] * base[13];
+                    if (std::fabs(f1[10] - wantX) > 1e-4 || std::fabs(f1[11] - wantY) > 1e-4 ||
+                        std::fabs(p4[10] - wantX) > 1e-4 || std::fabs(p4[11] - wantY) > 1e-4)
+                        ++rowsOff;
+                    if (f1[26] != -1.0f || e0[26] != -1.0f || p4[26] != -1.0f || f1[25] != 0.0f) ++mipOff;
+                    ++frames;
+                }
+                const std::string jitLine = log_last_here("focus upscale: jitter: ours");
+                const std::string mipLine = log_last_here("focus upscale: texture detail: focus");
+                mv::set_focus_quality_keys(true, false, true);
+                mv::Geometry x = g;
+                x.renderScale = 0.5f;
+                mv::frame_from(x, 3.0, 0);
+                mv::Geometry keyOff;
+                mv::geometry_latest(keyOff);
+                const std::string keptLine = log_last_here("focus upscale: jitter: the game's kept");
+                mv::set_focus_quality_keys(true, true, true);
+                mv::set_focus_aa_for_tests(false, 0);
+                mv::jitter_sequence_for_tests(1, eyeJ, 1, 0);
+                mv::set_focus_mip_twins(false);
+                mv::frame_from(g, 1.0, 0);  // (back to slice 1 for the gates below)
+                const int jErr = errors("focus quality jitter and mip");
+                const bool jOk = dSame && !dg.coreShift && always && frames == 32 && shifts.size() == 32 &&
+                                 rowsOff == 0 && mipOff == 0 && !jitLine.empty() &&
+                                 jitLine.find("32 phases") != std::string::npos && !mipLine.empty() && jErr == 0;
+                std::printf(
+                    "d3d12 multiview gate focus quality service: DLAA bytes same=%d (shift %d); 50%% x 32 frames: "
+                    "shifted=%d distinct shifts=%zu rows 2-5 off=%d 6.z off=%d; errors=%d -> %s\n",
+                    dSame, dg.coreShift, always, shifts.size(), rowsOff, mipOff, jErr,
+                    jOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf("     log: %s\n     log: %s\n     log: %s\n", jitLine.c_str(), mipLine.c_str(),
+                            keptLine.c_str());
+                const bool jCtl =
+                    !keyOff.coreShift && keptLine.find("ace_multiview_focus_jitter=0") != std::string::npos;
+                std::printf(
+                    "d3d12 multiview gate focus quality service control: ace_multiview_focus_jitter=0 at 50%%, "
+                    "shift=%d "
+                    "-> %s\n",
+                    keyOff.coreShift, jCtl ? "FAIL as it must" : "CHECK (shifted with the key off)");
+                check(jOk && jCtl,
+                      "focus quality: DLAA's constants unchanged; at 50% our 32-phase shift with rows 2-5 and 6.z -1");
             }
 
             // On, the size doesn't fit (density 3: 96 a view, the eye 64): textures of 192x96 per room, every stereo
@@ -19711,6 +20034,33 @@ float4 main(float4 pos : SV_Position) : SV_Target { H.InterlockedAdd(0, 1); retu
     depth.Reset();
     check(mv::count(mv::kRoomsDropped) == roomsBefore + 1, "lifetime: a released room texture's record goes with it");
     check(errors("lifetimes") == 0, "service: no debug layer error after the lifetime steps");
+    // The game's depth made again at its view at once: `dsv` still names the released one, and any pass recorded after
+    // this point with it (a gate placed late) is stopped by the debug layer (exception 0x87D, the process gone).
+    // Control: the depth as the lifetime step left it.
+    {
+        const bool releasedLeft = !depth;
+        D3D12_RESOURCE_DESC dd = colour->GetDesc();
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                          IID_PPV_ARGS(&depth));
+        if (depth) r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
+        int lateWrong = -1;
+        if (depth) {  // (never recorded with a released depth: that is the death this gate is about)
+            record(true);
+            lateWrong = wrong_eyes();
+        }
+        const int lateErrors = errors("late record");
+        const bool lateOk = depth && lateWrong == 0 && lateErrors == 0;
+        std::printf("d3d12 multiview gate late record: depth_alive=%d eyes_wrong=%d debug_errors=%d -> %s\n",
+                    depth ? 1 : 0, lateWrong, lateErrors, lateOk ? "PASS" : "CHECK (a pass here binds a dead depth)");
+        std::printf(
+            "d3d12 multiview gate late record control: the depth as the lifetime step left it, alive=%d (a pass bound "
+            "with its view: the debug layer raises 0x87D) -> %s\n",
+            releasedLeft ? 0 : 1, releasedLeft ? "FAIL as it must" : "CHECK");
+        check(lateOk && releasedLeft,
+              "late record: the released depth made again at once, a pass recorded late binds a live depth");
+    }
 
     // The launch cost: a game's launch makes its pipelines through our hooks (ACE: 1084 before its first frame). Ours
     // per pipeline, apart from D3D12's compile, timed as before a first frame.
@@ -19800,14 +20150,6 @@ float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.271828, 0.31
     // (or waited for) on the drawing thread, the draw doubled, the eyes never mixed; (2) a stereo pipeline whose twin
     // is refused, drawn into the room targets: doubling off for the session from the next frame, every eye the game's.
     {
-        {  // (the lifetime steps released the depth room: the game's depth made again at its view)
-            D3D12_RESOURCE_DESC dd = colour->GetDesc();
-            dd.Format = DXGI_FORMAT_D32_FLOAT;
-            dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
-                                              IID_PPV_ARGS(&depth));
-            r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
-        }
         focus_textures_cases();
         const auto settle = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::doubling_counts().pending > 0 && std::chrono::steady_clock::now() < settle)
@@ -19962,6 +20304,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (every printed line out, also when the run ends abruptly)
     AddVectoredExceptionHandler(1, crash_stack);
+    SetUnhandledExceptionFilter(crash_unhandled);
     logic_checks();
     post_logic_checks();
     dlss_logic_checks();
@@ -19976,6 +20319,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     carried_state_checks();
     state_book_checks();
     focus_aa_jitter_checks();
+    focus_quality_jitter_checks();
     focus_aa_offset_jitter_checks();
     focus_aa_pick_checks();
     fsr_smoke_checks();

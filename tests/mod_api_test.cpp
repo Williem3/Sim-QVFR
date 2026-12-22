@@ -3785,6 +3785,7 @@ void d3d12_multiview_append() {
     u.gameList = reinterpret_cast<const void*>(0x60);
     u.exposure = reinterpret_cast<ID3D12Resource*>(0x70);
     u.exposureWanted = true;
+    u.shift[0] = 0.125f, u.shift[1] = -0.375f;  // (focus quality's shift, appended 2026-12-22)
     t->set_focus_upscaler(fake, &seen);
     const bool done1 = simqvfr::mod_api::mv12_upscale(&seen, u);
     const bool marshalled =
@@ -3793,7 +3794,10 @@ void d3d12_multiview_append() {
         seen.in.output == u.output && seen.in.width == 640 && seen.in.height == 480 && seen.in.density[0] == 5.0f &&
         seen.in.density[1] == 4.5f && seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1 &&
         seen.in.gameList == reinterpret_cast<void*>(0x60) && seen.in.exposure == reinterpret_cast<void*>(0x70) &&
-        seen.in.exposureWanted == 1 && offsetof(SqvfrFocusUpscale, exposure) > offsetof(SqvfrFocusUpscale, gameList);
+        seen.in.exposureWanted == 1 && offsetof(SqvfrFocusUpscale, exposure) > offsetof(SqvfrFocusUpscale, gameList) &&
+        seen.in.shift[0] == 0.125f && seen.in.shift[1] == -0.375f &&
+        offsetof(SqvfrFocusUpscale, shift) == offsetof(SqvfrFocusUpscale, outHeight) + sizeof(uint32_t) &&
+        offsetof(SqvfrFocusUpscale, shift) + sizeof(seen.in.shift) <= sizeof(SqvfrFocusUpscale);
     seen.answer = 0;
     const bool done0 = simqvfr::mod_api::mv12_upscale(&seen, u);
     seen.answer = 2;

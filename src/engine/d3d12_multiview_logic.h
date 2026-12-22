@@ -199,6 +199,9 @@ struct Geometry {
     // size focus AA's output takes (the focus view as asked: focusW/H is what is drawn). outW/H 0: as focusW/H.
     float renderScale = 1.0f;
     uint32_t outW = 0, outH = 0;
+    // Focus quality: `shift` is the core's own jitter for the focus views drawn below their output size
+    // (ace_multiview_focus_jitter), not the mod's: rows 2-5 move with it and the upscaler is told it.
+    bool coreShift = false;
 };
 
 // A mod's render scale (SqvfrD3D12MultiViewFrame::renderScale): 0 or not a number 1 (DLAA), else within 0.5..1.
@@ -388,6 +391,21 @@ inline float periphery_mip_clamp(float levels) {
 inline void periphery_mip_rows(float (&rows)[kRows * 4], float eyes, float focus) {
     rows[25] = periphery_mip_clamp(eyes);
     rows[26] = periphery_mip_clamp(focus);
+}
+
+// Focus quality (ace_multiview_focus_mip): the focus views' texture detail for their drawn size, log2(drawn / output)
+// over both axes (-0.58, -0.79, -1 at 67, 58, 50%), clamped to -2..0 (a NaN: 0): sharper for the upscaler, never
+// coarser; the eyes keep periphery_mip_clamp's 0..4.
+inline float focus_mip_clamp(float levels) {
+    return std::isfinite(levels) ? std::clamp(levels, -2.0f, 0.0f) : 0.0f;
+}
+inline float focus_mip_levels(uint32_t drawnW, uint32_t drawnH, uint32_t outW, uint32_t outH) {
+    if (!drawnW || !drawnH || !outW || !outH) return 0.0f;
+    return static_cast<float>(0.5 *
+                              std::log2((static_cast<double>(drawnW) * drawnH) / (static_cast<double>(outW) * outH)));
+}
+inline void focus_mip_rows(float (&rows)[kRows * 4], float focus) {
+    rows[26] = focus_mip_clamp(focus);
 }
 
 // Row 7's resolved slots (z: 0-31, w: 32-63) as their bits (the pixel shader reads them as words).
@@ -2508,6 +2526,75 @@ inline void focus_told_jitter(int mode, const float (&eye)[2], const float (&own
     told[0] = (mode ? own[0] : 0.0f) + density[0] * dx;
     told[1] = (mode ? own[1] : 0.0f) + density[1] * dy;
 }
+
+// Focus quality (ace_multiview_focus_jitter): our own jitter for focus views drawn below their output size, in
+// `phases` phases of Halton(2, 3) (dlss::jitter_phases: 18, 24, 32 at 67, 58, 50%), in [-0.5, 0.5).
+inline void focus_own_jitter(uint64_t frame, uint32_t phases, float (&out)[2]) {
+    const uint32_t i = static_cast<uint32_t>(frame % (phases ? phases : 8u)) + 1;
+    out[0] = halton(i, 2) - 0.5f;
+    out[1] = halton(i, 3) - 0.5f;
+}
+// The focus pass's shift (focus pixels, x right, y down: how far its geometry moves, the core's jitter convention):
+// ours less the eye's predicted jitter (eye pixels as drawn) scaled into the focus view, so the two add up to ours.
+inline void focus_core_shift(const float (&own)[2], const float (&predicted)[2], const float (&density)[2],
+                             float (&shift)[2]) {
+    for (int c = 0; c < 2; ++c) shift[c] = own[c] - density[c] * predicted[c];
+}
+// The jitter the focus upscaler is told: the eye's (as drawn) x density plus the shift the image's slot drew.
+inline void focus_told_shifted(const float (&eye)[2], const float (&density)[2], const float (&shift)[2],
+                               float (&told)[2]) {
+    for (int c = 0; c < 2; ++c) told[c] = density[c] * eye[c] + shift[c];
+}
+// Rows 2-5 (remap_rows' pixel maps) moved with the shift: a focus pixel shows the eye's point `shift` focus pixels
+// back (eyeOrigin -= shift x inv), so a screen-mask read lands on the eye pixel the geometry there came from.
+inline void shift_pixel_rows(const Geometry& g, float (&rows)[kRows * 4]) {
+    if (!g.coreShift) return;
+    for (int e = 0; e < 2; ++e) {
+        float* map = rows + 8 + 8 * e;
+        map[2] -= g.shift[e][0] * map[4];
+        map[3] -= g.shift[e][1] * map[5];
+    }
+}
+// The same for a per-eye twin's rows (per_eye_rows: rows 2-3 hold `eye`'s map).
+inline void shift_per_eye_rows(const Geometry& g, int eye, float (&rows)[kRows * 4]) {
+    if (!g.coreShift || eye < 0 || eye > 1) return;
+    rows[10] -= g.shift[eye][0] * rows[12];
+    rows[11] -= g.shift[eye][1] * rows[13];
+}
+// Which slot drew the focus image an upscaler call takes: the slots of the focus draws submitted since the last call
+// (bits, `latest` the last one; ShiftSlotsSubmitted), one image drawn with two slots that carry different shifts
+// counted as mixed; past kMixedLimit of them the core's jitter is off for the session (ACE's kept). (list_slot gives
+// the slot now: a game that records across our frame call can draw one image with two.)
+struct FocusShiftWatch {
+    static constexpr uint64_t kMixedLimit = 8;
+    uint32_t drawn = UINT32_MAX;  // the slot the last image was drawn with
+    uint64_t mixed = 0;
+    bool fallback = false;
+    // `differ`: whether two of the `used` slots' shifts differ. Returns the slot to tell (UINT32_MAX: none yet).
+    uint32_t take(uint32_t used, uint32_t latest, bool differ, bool& mixedNow) {
+        mixedNow = (used & (used - 1)) != 0 && differ;
+        if (mixedNow && ++mixed > kMixedLimit) fallback = true;
+        if (used) drawn = latest;
+        return drawn;
+    }
+};
+// The slots an upscaler trigger's image was drawn with, in submission order: each list keeps its focus draws' slots,
+// added here as it is submitted; the trigger's own submission takes them with its list's slots before the trigger.
+// A list recorded early for the next frame counts only once submitted, so it never mixes into this frame's image.
+struct ShiftSlotsSubmitted {
+    uint32_t pending = 0, last = UINT32_MAX;
+    void add(uint32_t slots, uint32_t lastSlot) {
+        if (!slots) return;
+        pending |= slots;
+        last = lastSlot;
+    }
+    void take(uint32_t listSlots, uint32_t listLast, uint32_t& used, uint32_t& latest) {
+        add(listSlots, listLast);
+        used = pending;
+        latest = last;
+        pending = 0;
+    }
+};
 
 // Objects a list recorded before may still use (a texture or feature replaced on a size change): kept until a count
 // the caller advances as the GPU moves on (evaluations, frames) has passed their due, then handed back to be released.

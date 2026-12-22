@@ -366,6 +366,9 @@ struct FocusUpscale {
     bool exposureWanted = false;
     // Focus quality: the size `output` takes (larger than width x height below DLAA; else the same).
     uint32_t outWidth = 0, outHeight = 0;
+    // Focus quality: the core's shift of the focus pass this image was drawn with (focus pixels), in `jitter` already
+    // (0: none, the game's jitter alone).
+    float shift[2] = {};
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
@@ -404,6 +407,9 @@ struct FocusAaInputs {
     bool basesGiven = false;
     uint32_t inputSize[2] = {};
     bool sizeGiven = false;
+    // Focus quality (focus_aa's deferred list): the core's shift the focus image was drawn with (focus pixels), added
+    // to the jitter the upscaler is told (0: none).
+    float coreShift[2] = {};
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
@@ -577,6 +583,17 @@ struct UpscaleState {
     uint32_t drawnW = 0, drawnH = 0, outW = 0, outH = 0;
 };
 UpscaleState focus_upscale_state();
+// (the tests) the newest slot's constants of view `view` (0 the flag-0 rows, 1 the focus rows, 4-5 a per-eye eye's):
+// false before a frame made them.
+bool slot_rows(uint32_t view, float (&rows)[kRows * 4]);
+// (the tests) the eyes' measured jitter as if read back: `n` frames from `first` (+1, as the service counts) of a
+// sequence `xy` (eye pixels) repeated; 0 clears it.
+void jitter_sequence_for_tests(uint64_t first, const float (*xy)[2], size_t period, size_t n);
+// (the tests) focus quality's slot watch: images drawn with two slots so far, and whether the game's jitter is back
+// for the session; `reset` starts it again.
+void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset = false);
+// (the tests) the focus-flag and per-eye twins made from now on carry the focus views' mip bias (as early() decides).
+void set_focus_mip_twins(bool on);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
