@@ -227,7 +227,9 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
-  src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
+  src/games/ace/mod_entry.cpp src/probe/focus_ngx/eye_features.cpp
+  src/probe/focus_ngx/framegen_inputs.cpp src/probe/focus_ngx/hooks.cpp src/probe/focus_ngx/own_feature.cpp
+  src/probe/focus_ngx/state.cpp)
 
 # Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
 # The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
