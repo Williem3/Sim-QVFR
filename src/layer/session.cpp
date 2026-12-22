@@ -373,6 +373,19 @@ static void copy_at_release_for_runtime(XrInstance instance) {
                                   : "off (the released image read at xrEndFrame; [experiment] copy_at_release=1 forces it)");
 }
 
+// The session the hang watch follows: a late event of the one before it (AMS2 makes two) mustn't stop it.
+static std::atomic<XrSession> hangWatchSession{XR_NULL_HANDLE};
+
+void hang_watch_session_state(XrSession session, XrSessionState state) {
+    if (session != hangWatchSession.load()) return;
+    if (state == XR_SESSION_STATE_STOPPING)
+        hang_watch_stand_down("STOPPING");
+    else if (state == XR_SESSION_STATE_LOSS_PENDING)
+        hang_watch_stand_down("LOSS_PENDING");
+    else if (state == XR_SESSION_STATE_EXITING)
+        hang_watch_stand_down("EXITING");
+}
+
 XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreateInfo* info, XrSession* session) {
     const auto* binding = static_cast<const XrBaseInStructure*>(info->next);
     game->session_running(false);  // no views until it begins
@@ -403,6 +416,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
             sessionGraphics = session_graphics(binding);
         }
         mirror_session_created(binding);  // the clean mirror's copy kit and thread (layer/mirror.h)
+        hangWatchSession = *session;
         hang_watch_arm(experiment.hangWatchSeconds);
         log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
         games::anticheat_session_check();  // a mod's game judged offline: its anti-cheat may be up by now
@@ -669,7 +683,10 @@ XrResult XRAPI_CALL layerEndSession(XrSession session) {
     if (turboWait.drain())  // the runtime's wait in flight finishes before the session ends
         log_line("turbo: a pending wait joined at xrEndSession");
     framegen_session_ended(session);  // an early wait in flight finishes before the session ends
-    return next.EndSession(session);
+    const XrResult r = next.EndSession(session);
+    if (XR_SUCCEEDED(r) && session == hangWatchSession.load())
+        hang_watch_stand_down("xrEndSession");  // after the call: one stuck in the runtime is still a hang
+    return r;
 }
 
 XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
@@ -763,6 +780,7 @@ XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInf
         if (!game->attaches_action_sets())  // no OpenXR input of its own (LMU): the gaze set by itself
             gaze_attach_alone(session);
         game->session_running(true);
+        hang_watch_begin();  // if it stood down at the last stop
     }
     return r;
 }

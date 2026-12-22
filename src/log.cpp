@@ -201,7 +201,22 @@ void line(const char* message) {
 
 void log_line(const char* message) { line(message); }
 
-void log_process_ending() { processEnding.store(true); }
+void log_process_ending() {
+    processEnding.store(true);
+    std::unique_lock lock(logMutex, std::try_to_lock);
+    std::unique_lock file(fileMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !file.owns_lock() || logFile == INVALID_HANDLE_VALUE) return;
+    // Past the size limit too: one short line, and the last.
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char text[96];
+    const int p = log_prefix(text, sizeof(text), t, GetCurrentThreadId());
+    std::snprintf(text + p, sizeof(text) - static_cast<size_t>(p), "process ending: the game exited by itself\r\n");
+    writer.pending += text;
+    DWORD written = 0;
+    WriteFile(logFile, writer.pending.data(), static_cast<DWORD>(writer.pending.size()), &written, nullptr);
+    writer.pending.clear();
+}
 
 void log_async(bool on) {
     if (!on) {

@@ -7,7 +7,7 @@
 // - Closed: its time, and the session's frame rate when the layer measured this launch (runtime.ini's session_log is
 //   this launch's log).
 // - Crashed: a crash exit code, or a new crash report from the game's crash reporter (GameInfo::crashReports); it
-//   stopped responding: the layer's hang watch dumped it.
+//   stopped responding: the layer's hang watch dumped it and it never went on or quit by itself (launch_hung).
 // - Closed without loading Sim-QVFR.
 #pragma once
 
@@ -30,6 +30,15 @@ inline constexpr double kLayerLoadSeconds = 180;
 // After the game exits, how long its crash reporter has to write its report.
 inline constexpr double kCrashReportSeconds = 15;
 
+// What the launch's log says after the last hang its watch logged (probe/hang_watch.h, log.h log_process_ending).
+enum class HangEnd {
+    None,          // nothing: the game was stuck to its end, as far as the log shows
+    Recovered,     // frames came again
+    SessionEnded,  // the VR session ended after it: the game was quitting, or went on to
+    Exited,        // the game exited by itself, its session left open
+};
+HangEnd hang_end(const std::string& log);
+
 // What the watch saw of the launched game.
 struct LaunchSeen {
     double seconds = 0;         // since the launch
@@ -40,6 +49,7 @@ struct LaunchSeen {
     std::wstring loaderError;   // the OpenXR loader's first error (loader_error); empty: none
     bool crashReport = false;   // the game wrote a crash report since the launch
     bool hang = false;          // the layer's hang watch dumped it (logs\hang-*.dmp) since the launch
+    HangEnd hangEnd = HangEnd::None;  // and what came after its last hang
     double fps = -1;            // this launch's measured frame rate, -1: not measured
     // Whose a crash was (crash_blame.h), and what the launch's log says of its mod: which loaded, and a fault the
     // core's guard stopped (the game ran on).
@@ -71,7 +81,12 @@ struct LaunchOutcome {
 
 // The status for what was seen of `gameName` ("Assetto Corsa EVO").
 LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& gameName);
-// Whether the launch crashed (a crash exit code, a crash report or a hang) / closed clean after Sim-QVFR loaded.
+// Whether the game was stuck to its end: a hang dump, with no frame, session end or exit of its own after the hang. A
+// game terminated from outside (Task Manager, Windows' "not responding") has an exit code other than 0; one that exits
+// with 0 ended itself. A pause (a minimized game, a long load) and a slow quit write the same dump and aren't.
+bool launch_hung(const LaunchSeen& seen);
+// Whether the launch crashed (a crash exit code, a crash report or a hang) / closed clean after Sim-QVFR loaded (after a
+// hang: only if it went on or ended its session; an exit alone neither counts as a crash nor clears the streak).
 bool launch_crashed(const LaunchSeen& seen);
 bool launch_clean(const LaunchSeen& seen);
 

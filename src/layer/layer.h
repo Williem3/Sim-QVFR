@@ -132,6 +132,8 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
 XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* info);
 XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInfo* info);
 XrResult XRAPI_CALL layerEndSession(XrSession session);
+// The session's state, from layerPollEvent: the hang watch stands down once the session is ending (session.cpp).
+void hang_watch_session_state(XrSession session, XrSessionState state);
 void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's frame generator count
 // Every game frame (layerEndFrame): every 30th, video memory against its budget and the GPU's clocks and load, logged
 // every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
