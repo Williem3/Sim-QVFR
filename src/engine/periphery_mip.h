@@ -17,6 +17,8 @@ void set_live_slice1(bool on);
 void set_live_census(bool on);
 // [experiment] ace_multiview_live_compute_pass (live): d3d12_multiview.h's.
 void set_live_compute_pass(bool on);
+// [experiment] ace_multiview_live_holds_off (live): d3d12_multiview.h's.
+void set_live_holds_off(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

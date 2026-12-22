@@ -73,8 +73,8 @@ PeripheryHold menu_periphery_hold(const FocusDlssState& d) {
                    : d.liveHold == 5 ? PeripheryHold::ModDlssMode
                    : d.liveHold == 6 ? PeripheryHold::ModNoDlss
                                      : PeripheryHold::Mod;
-        case H::kPass:
-            return PeripheryHold::Pass;
+        case H::kPass:  // (a pass with no rule holds still: no retry promised for it)
+            return st.still ? PeripheryHold::PassStill : PeripheryHold::Pass;
         case H::kConstRoom:
             return PeripheryHold::ConstRoom;
         case H::kNoSet:

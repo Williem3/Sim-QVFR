@@ -68,6 +68,7 @@ inline void live_four(ListState& s, D3D12_VIEWPORT (&four)[4], D3D12_RECT (&rect
 void live_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
                   const D3D12_CPU_DESCRIPTOR_HANDLE* ds);
 void live_hold_pass(LiveHold why, uint64_t shader, const char* detail, bool still = false);  // (live_consts.h)
+void live_hold_at(ListState& s, LiveHold why, const char* detail);  // (live_passes.cpp: the pass named after detail)
 void live_clear(List* l, ListState& s);
 
 }  // namespace impl

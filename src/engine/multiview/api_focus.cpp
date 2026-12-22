@@ -628,6 +628,14 @@ void set_live_census(bool on) {
              on ? "on: each shader that would hold live periphery named once a session, nothing drawn changed" : "off",
              on ? 1 : 0);
 }
+void set_live_holds_off(bool on) {
+    if (liveHoldsOff.exchange(on) != on)
+        logf("d3d12 multiview: live eyes: holds %s (ace_multiview_live_holds_off=%d)",
+             on ? "not applied (a diagnostic: each hold logged once, the eyes stay live, the picture may be wrong; "
+                  "the hold of frame generation, MSAA rooms, the mod and the key still apply)"
+                : "applied",
+             on ? 1 : 0);
+}
 void set_live_compute_pass(bool on) {
     if (liveComputePassOn.exchange(on) != on)
         logf("d3d12 multiview: live eyes: compute pass %s (ace_multiview_live_compute_pass=%d)",

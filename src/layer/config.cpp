@@ -101,6 +101,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveSlice1 = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1", 1, ini) != 0;
     l.mvLiveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_census", 0, ini) != 0;
     l.mvLiveComputePass = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_compute_pass", 1, ini) != 0;
+    l.mvLiveHoldsOff = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_holds_off", 0, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
@@ -627,6 +628,7 @@ void load_experiment() {
     mv12::set_live_slice1(settings.mvLiveSlice1);
     mv12::set_live_census(settings.mvLiveCensus);
     mv12::set_live_compute_pass(settings.mvLiveComputePass);
+    mv12::set_live_holds_off(settings.mvLiveHoldsOff);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
     mv12::set_focus_group(settings.mvFocusGroup);
     mv12::set_focus_quality_keys(settings.mvFocusUpscale, settings.mvFocusJitter, settings.mvFocusMip);

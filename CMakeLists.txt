@@ -732,7 +732,7 @@ target_compile_definitions(focus_store_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_compile_options(focus_store_test PRIVATE /W4 /permissive- /utf-8)
 # Its files are tests/multiview/ (main.cpp first: the one test program reads its entry from the first source); they
 # share one failure count (SIM_QVFR_TEST_SHARED_COUNT, tests/test_util.h).
-sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_rows_queue.cpp tests/multiview/service.cpp)
+sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_copy_holds.cpp tests/multiview/live_rows_queue.cpp tests/multiview/service.cpp)
 target_include_directories(d3d12_multiview_test PRIVATE src tests ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(d3d12_multiview_test PRIVATE SIM_QVFR_TEST_SHARED_COUNT UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)

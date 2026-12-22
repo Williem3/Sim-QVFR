@@ -10,5 +10,7 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
                       ID3D12Resource* vb, const mv::Geometry& g, const std::function<int(const char*)>& errors);
 void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors);
 void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors);
+void live_copy_gate(Run& r, const mv::Geometry& g,
+                    const std::function<int(const char*)>& errors);  // (live_copy_holds.cpp)
 
 }  // namespace mv12test

@@ -165,7 +165,7 @@ inline const char* live_hold_name(LiveHold h) {
         case LiveHold::kMod:
             return "the mod holds it";
         case LiveHold::kPass:
-            return "a pass the region can't serve ran (the line above names it)";
+            return "a pass the region can't serve ran (named on this line)";
         case LiveHold::kConstRoom:
             return "our patched copies of the game's constants ran out of room (our ring: the GPU behind)";
         case LiveHold::kWaitSet:

@@ -919,6 +919,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     {PeripheryHold::Mod, 30, L"30%  (launch size now)", true, L"the game's mod keeps it there"},
                     {PeripheryHold::FocusTexturesOff, 30, L"30%  (launch size now)", true, L"focus textures are off"},
                     {PeripheryHold::Pass, 30, L"30%  (launch size now)", true, L"change it again to retry"},
+                    {PeripheryHold::PassStill, 30, L"30%  (launch size now)", true,
+                     L"held until the game's graphics settings change"},
                     {PeripheryHold::ConstRoom, 30, L"30%  (launch size now)", true, L"constants ran out of room"},
                     {PeripheryHold::NoSet, 30, L"30%  (launch size now)", true, L"couldn't be made"},
                     {PeripheryHold::ModDlssMode, 30, L"30%  (launch size now)", true, L"DLSS isn't at DLAA"},
@@ -943,6 +945,25 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 }
                 std::printf("settings menu gate four views live periphery rows: %zu states, %d wrong -> %s\n",
                             std::size(holds), wrong, wrong == 0 ? "PASS" : "CHECK");
+                {  // A pass that holds still promises no retry. Control: the Pass text (the one before) does.
+                    SettingsMenu m = four;
+                    m.launch.peripheryNextStart = false;
+                    m.launch.peripheryDown = true;
+                    m.values.periphery = 30;
+                    m.peripheryHold = PeripheryHold::PassStill;
+                    go(m, MenuPage::Picture);
+                    const bool stillOk = !noted(m, L"retry") && noted(m, L"graphics settings");
+                    m.peripheryHold = PeripheryHold::Pass;
+                    go(m, MenuPage::Picture);
+                    const bool oldPromise = noted(m, L"retry");
+                    std::printf(
+                        "settings menu gate four views pass hold still: no retry promised=%d -> %s; control: the "
+                        "retried hold's text promises a retry=%d -> %s\n",
+                        stillOk ? 1 : 0, stillOk ? "PASS" : "CHECK", oldPromise ? 1 : 0,
+                        oldPromise ? "FAIL as it must" : "CHECK");
+                    check(stillOk && oldPromise,
+                          "four views with live eyes: a pass that holds still says so, no retry promised");
+                }
                 SettingsMenu old = four;  // (no live eyes: the next launch, as before)
                 old.peripheryHold = PeripheryHold::ModPasses;
                 old.values.periphery = 30;

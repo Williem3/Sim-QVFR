@@ -1159,6 +1159,10 @@ const wchar_t* periphery_hold_reason(PeripheryHold h) {
             return I18N(L"focus textures are off");
         case PeripheryHold::Pass:
             return I18N(L"a pass of the game can't draw smaller (the log names it); change it again to retry");
+        case PeripheryHold::PassStill:
+            return I18N(
+                L"a pass of the game can't draw smaller (the log names it): held until the game's graphics settings "
+                L"change");
         case PeripheryHold::ConstRoom:
             return I18N(L"the game's constants ran out of room (the log says when); change it again to retry");
         case PeripheryHold::NoSet:
