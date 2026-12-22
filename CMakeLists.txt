@@ -1817,8 +1817,10 @@ sim_qvfr_test(look_to_show_test tests/look_to_show_test.cpp)
 target_include_directories(look_to_show_test PRIVATE src)
 target_compile_definitions(look_to_show_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
-# Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
-sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)
+# Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test/).
+sim_qvfr_test(settings_menu_test
+  tests/settings_menu_test/main.cpp tests/settings_menu_test/common.cpp tests/settings_menu_test/menu_basics.cpp
+  tests/settings_menu_test/pages.cpp tests/settings_menu_test/focus_shape.cpp tests/settings_menu_test/ini_and_dlss.cpp)
 target_include_directories(settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 # The documented ini, for timing a menu step on a file of its size (each ini write rewrites it).
