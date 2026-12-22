@@ -16176,6 +16176,63 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         check(upOk && ctlWrong > 0,
                               "focus quality: below DLAA the upscaler's output at the full size reaches the focus "
                               "image through our output texture, equal to DLAA's; the scene copy alone doesn't");
+                        // ---- Focus quality: below DLAA the game list's final pass isn't drawn again (its image is
+                        // never published). The same images as with it drawn, one final pass fewer a frame. Control:
+                        // the deferred redraw's capture skipped too: no new image.
+                        {
+                            mv::focus_upscale_game_final_for_tests(true);  // (as before: drawn again, held)
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();  // (debug_serial: the copies up to the image last asked for)
+                            const uint64_t drawsKept0 = mv::count(mv::kPostDraws), serialKept0 = mv::debug_serial();
+                            for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                            const Img keptImg = imgNow();
+                            const uint64_t drawsKept = mv::count(mv::kPostDraws) - drawsKept0,
+                                           serialsKept = mv::debug_serial() - serialKept0;
+                            mv::focus_upscale_game_final_for_tests(false);
+                            for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t upDraws0 = mv::count(mv::kPostDraws),
+                                           skip0 = mv::focus_upscale_final_skipped(), upSerial0 = mv::debug_serial();
+                            for (int i = 0; i < 4; ++i) frameUp(0.5f);
+                            const Img skipped = imgNow();
+                            const uint64_t draws = mv::count(mv::kPostDraws) - upDraws0,
+                                           skips = mv::focus_upscale_final_skipped() - skip0,
+                                           serials = mv::debug_serial() - upSerial0;
+                            const int skippedWrong = patWrong(skipped), skippedApart = apart(skipped, keptImg);
+                            const std::string skipLine =
+                                log_last("focus upscale: the game list's final pass not drawn");
+                            const int skipErr = errors("focus quality final skipped");
+                            mv::focus_upscale_capture_skip_for_tests(true);  // (control)
+                            (void)imgNow();
+                            const uint64_t serialC0 = mv::debug_serial();
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            (void)imgNow();
+                            const uint64_t serialsCtl = mv::debug_serial() - serialC0;
+                            mv::focus_upscale_capture_skip_for_tests(false);
+                            for (int i = 0; i < 3; ++i) frameUp(0.5f);
+                            (void)errors("focus quality final skipped control");
+                            const bool skipOk = skippedWrong == 0 && skippedApart == 0 && skipped.w == 128 &&
+                                                drawsKept == draws + 4 && skips == 4 && serials == serialsKept &&
+                                                serials > 0 && !skipLine.empty() && skipErr == 0;
+                            std::printf(
+                                "d3d12 multiview gate focus quality final skipped: 4 frames at 50%%: the game list's "
+                                "redraw kept: post draws %llu, images %llu; skipped: post draws %llu, skipped %llu, "
+                                "images %llu, image %ux%u pattern_wrong=%d apart_from_kept=%d; errors=%d -> %s\n",
+                                static_cast<unsigned long long>(drawsKept),
+                                static_cast<unsigned long long>(serialsKept), static_cast<unsigned long long>(draws),
+                                static_cast<unsigned long long>(skips), static_cast<unsigned long long>(serials),
+                                skipped.w, skipped.h, skippedWrong, skippedApart, skipErr,
+                                skipOk ? "PASS" : "CHECK (see the numbers)");
+                            std::printf("     log: %s\n", skipLine.c_str());
+                            std::printf(
+                                "d3d12 multiview gate focus quality final skipped control: the capture skipped too, "
+                                "images %llu in 3 frames -> %s\n",
+                                static_cast<unsigned long long>(serialsCtl),
+                                serialsCtl == 0 ? "FAIL as it must" : "CHECK (an image without the capture)");
+                            check(skipOk && serialsCtl == 0,
+                                  "focus quality: below DLAA the game list's final pass isn't drawn again, the same "
+                                  "images published; without the deferred redraw's capture none would be");
+                        }
                         // ---- Focus quality (step 3, gating and hold): below DLAA only our deferred list publishes, with
                         // both eyes upscaled. One eye declined: the image's serial unchanged (held), then back. The
                         // trigger lost for over a second and 30 frames: DLAA (drawn at 64), and below it again a second

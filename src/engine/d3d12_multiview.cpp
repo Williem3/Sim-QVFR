@@ -5142,6 +5142,7 @@ struct Passing {
 };
 // After the game's own call: its focus pass on slice 1 when post_prepare plans one (`again` repeats the call).
 void aa_final_site(List* l, ListState& s, ID3D12Resource* colour);  // (focus_aa's final-pass trigger, below)
+bool up_final_skip(List* l, ListState& s, const PostPlan& plan, bool captured);  // (focus quality, below)
 bool aa_capture_final(List* l, ListState& s, const PostPlan& plan);  // (focus_aa's deferred redraw, below)
 void aa_capture_tail(List* l, ListState& s, const PostPlan& plan);   // (... and the display tail's passes)
 template <typename Again>
@@ -5209,7 +5210,11 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
         // The final pass drawn again here as before (the focus image always exists); with focus_aa's triggers also
         // captured for our deferred list, which draws it again over our texture after the game's whole submission
         // (with the focus AA in slice 1) when every state is exact; a frame it refuses keeps this one.
-        if (aa_auto()) aa_capture_final(l, s, plan);
+        const bool captured = aa_auto() && aa_capture_final(l, s, plan);
+        if (up_final_skip(l, s, plan, captured)) {  // (below DLAA: only the deferred redraw's image is published)
+            prof::end(l, timed, prof::kFinalInList);
+            return PostOutcome::kDoubled;
+        }
         final_begin(l, plan);
         again(plan);
         final_end(l, s, plan);
@@ -10806,6 +10811,10 @@ std::atomic<bool> upGameForTests{false};   // (the tests' control: the game's li
 // last second's images published below DLAA, and those held by why.
 thread_local int deferredUpDone = -1;
 std::atomic<uint64_t> upPublished{0}, upHeldGame{0}, upHeldEye[2] = {};
+// Below DLAA the game list's final pass isn't drawn again (its image is never published): skipped so far; the tests'
+// switches: the redraw kept (the comparison), the capture skipped with it (the control).
+std::atomic<uint64_t> upFinalSkipped{0};
+std::atomic<bool> upGameFinalForTests{false}, upCaptureSkipForTests{false};
 ID3D12Resource* up_texture(const Geometry& g, ID3D12Resource* scene, const char*& why) {
     const D3D12_RESOURCE_DESC sd = scene->GetDesc();
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -19674,6 +19683,29 @@ void final_publish(List* l, const PostPlan& plan, ID3D12Resource* finalTarget, D
     post.finalImage.store(finalTarget, std::memory_order_relaxed);
 }
 
+// Focus quality: below DLAA (our output texture in the plan) the game list's redraw of the final pass, over the
+// drawn-size scene copy into the output-size texture, is never published (final_publish holds it for the deferred
+// list's): not drawn once the deferred redraw's capture was taken. Its accounting kept (the hold, the counts).
+bool up_final_skip(List* l, ListState& s, const PostPlan& plan, bool captured) {
+    const bool control = upCaptureSkipForTests.load(std::memory_order_relaxed);
+    if (!plan.upTex || (!captured && !control) || opts.debugImage ||
+        upGameFinalForTests.load(std::memory_order_relaxed) || upGameForTests.load(std::memory_order_relaxed))
+        return false;
+    post.finalPasses.fetch_add(1, std::memory_order_relaxed);
+    DXGI_FORMAT copyFormat;
+    {
+        std::lock_guard<std::mutex> lock(post.finalLock);
+        copyFormat = post.finalCopy;
+    }
+    final_publish(l, plan, s.finalTarget.resource, copyFormat);  // (below DLAA it records nothing: the hold's counts)
+    if (upFinalSkipped.fetch_add(1, std::memory_order_relaxed) == 0)  // (then counted in the per-second line)
+        logf(
+            "d3d12 multiview: focus upscale: the game list's final pass not drawn again below DLAA (%.0fx%.0f): its "
+            "image is never published, our deferred list's redraw from the output texture is",
+            plan.vp.Width, plan.vp.Height);
+    return true;
+}
+
 // ---- focus_aa's deferred redraw ----
 //
 // With focus_aa's triggers on, the final pass isn't drawn again in the game's list: what our redraw needs is captured
@@ -19850,6 +19882,8 @@ bool aa_capture_final(List* l, ListState& s, const PostPlan& plan) {
         return false;
     };
     if (prof::phase_no_deferred(s.profPhase)) return refuse("the GPU profile's phase without focus AA");
+    if (plan.upTex && upCaptureSkipForTests.load(std::memory_order_relaxed))
+        return refuse("the tests' control: the capture skipped below DLAA");
     if (s.renderPass) return refuse("inside a render pass");
     if (!s.gfxRoot || !s.gamePso || !plan.ours) return refuse("its pipeline or root signature not known");
     const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
@@ -23064,18 +23098,20 @@ UpscaleGate upGate;
 std::atomic<bool> upGateOpenForTests{false};  // (the tests: sizes checked without focus AA)
 // Once a second while below DLAA (or anything held): views upscaled, images published, held by why.
 void up_second_log() {
-    static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastEye[2] = {};
+    static uint64_t lastViews = 0, lastPub = 0, lastGame = 0, lastEye[2] = {}, lastSkip = 0;
     const uint64_t v = count(kFocusUpscaled), p = upPublished.load(), gm = upHeldGame.load(), e0 = upHeldEye[0].load(),
-                   e1 = upHeldEye[1].load();
-    const uint64_t dv = v - lastViews, dp = p - lastPub, dg = gm - lastGame, d0 = e0 - lastEye[0], d1 = e1 - lastEye[1];
-    lastViews = v, lastPub = p, lastGame = gm, lastEye[0] = e0, lastEye[1] = e1;
+                   e1 = upHeldEye[1].load(), sk = upFinalSkipped.load();
+    const uint64_t dv = v - lastViews, dp = p - lastPub, dg = gm - lastGame, d0 = e0 - lastEye[0], d1 = e1 - lastEye[1],
+                   ds = sk - lastSkip;
+    lastViews = v, lastPub = p, lastGame = gm, lastEye[0] = e0, lastEye[1] = e1, lastSkip = sk;
     if (!dv && !dp && !d0 && !d1) return;
     logf(
         "d3d12 multiview: focus upscale: last second %llu focus view(s) upscaled, %llu image(s) published from our "
-        "deferred list; held: %llu the game's list's (below DLAA only our deferred list publishes), %llu/%llu eye 0/1 "
-        "not upscaled (the last image kept until both are, or an eye is out for over a second: then DLAA)",
+        "deferred list; held: %llu the game's list's (below DLAA only our deferred list publishes; %llu of its final "
+        "passes not drawn again), %llu/%llu eye 0/1 not upscaled (the last image kept until both are, or an eye is "
+        "out for over a second: then DLAA)",
         static_cast<unsigned long long>(dv), static_cast<unsigned long long>(dp), static_cast<unsigned long long>(dg),
-        static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
+        static_cast<unsigned long long>(ds), static_cast<unsigned long long>(d0), static_cast<unsigned long long>(d1));
 }
 bool up_gate_now() {
     if (upGateOpenForTests.load(std::memory_order_relaxed)) return true;
@@ -24889,6 +24925,15 @@ void focus_upscale_scene_for_tests(bool on) {
 }
 void focus_upscale_game_publish_for_tests(bool on) {
     upGameForTests.store(on);
+}
+uint64_t focus_upscale_final_skipped() {
+    return upFinalSkipped.load();
+}
+void focus_upscale_game_final_for_tests(bool on) {
+    upGameFinalForTests.store(on);
+}
+void focus_upscale_capture_skip_for_tests(bool on) {
+    upCaptureSkipForTests.store(on);
 }
 void focus_upscale_gate_open_for_tests(bool on) {
     upGateOpenForTests.store(on);

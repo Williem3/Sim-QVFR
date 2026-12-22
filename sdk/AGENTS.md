@@ -789,7 +789,9 @@ pass and switches them in. What each side does:
   upscaler only in its deferred list (the chain off, "ours in, ours out"): `output` is a texture of the core's at
   `outWidth` x `outHeight`, put into its output texture (`focus upscale: our output texture WxH fmt F made ...`) that
   the final pass drawn again there reads (`focus upscale: deferred: the final pass drawn again at WxH ...`). Only that
-  redraw is shown below DLAA, and only with both eyes upscaled; otherwise the last image is held. The core goes below
+  redraw is shown below DLAA, and only with both eyes upscaled; otherwise the last image is held. The game's own list
+  then doesn't draw the final pass again (`focus upscale: the game list's final pass not drawn again below DLAA`;
+  counted in the per-second line); its capture for the redraw is still taken. The core goes below
   DLAA only once both eyes' focus AA has run for a second (a session starts at DLAA), and back to DLAA once an eye has
   not run for over a second and 30 frames (no trigger, e.g. the game's own FSR, or your upscaler declining an eye):
   `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`, and once a second `focus upscale: last
