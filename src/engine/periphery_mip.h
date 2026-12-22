@@ -15,5 +15,7 @@ void set_flags_eyes_game(bool on);
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);
 void set_flags_fixes(bool wholeClear, bool twoViewports);
+// [experiment] ace_multiview_focus_group (live): d3d12_multiview.h's.
+void set_focus_group(bool on);
 
 }  // namespace simqvfr::mv12

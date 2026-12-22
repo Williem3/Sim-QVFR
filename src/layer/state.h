@@ -364,6 +364,9 @@ struct LiveSettings {
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
     // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
     bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
+    // [experiment] ace_multiview_focus_group (live, 1 by default): focus textures' focus draws drawn in one bind per
+    // pass (mv12::set_focus_group).
+    bool mvFocusGroup = true;
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)

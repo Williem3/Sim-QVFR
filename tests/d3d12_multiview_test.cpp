@@ -6047,6 +6047,8 @@ bool service_checks() {
     // Focus textures ([experiment] ace_multiview_focus_textures): the gates below, run later in the session; here too
     // (right after the first focus pass, before the coverage gate's own checks: those then see the gates' frames)
     // SIM_QVFR_FT_RUNS times when it is set (a loop for a fault seen once in a while).
+    // (twins the focus group gates make, and their queue's hits and misses: the absolute counts checked later are without)
+    uint64_t grpTwins = 0, grpHits = 0, grpMisses = 0;
     auto focus_textures_gates =
         [&]() {  // Focus textures ([experiment] ace_multiview_focus_textures): the asked size past the eye (64) drawn at its size
             // into a one-slice texture per room, every stereo draw split; a size that fits stays in slice 1.
@@ -6199,6 +6201,522 @@ bool service_checks() {
             check(kindsOk && controlWrong > 0,
                   "focus textures: draws, indexed draws and ExecuteIndirect split into 96x96 focus views, exact; the "
                   "eyes as drawn; depth written; no doubled draw; no debug layer error");
+            // Focus groups ([experiment] ace_multiview_focus_group): a pass's focus draws recorded and drawn after its
+            // eyes' draws in one bind of the focus textures' targets. Every gate compares against the per-draw way
+            // (the key off), byte for byte: the focus textures (colour, depth) and the eyes.
+            if (made) {
+                constexpr char kGroupPs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+float4 main(float4 pos : SV_Position) : SV_Target { return float4(shift.z, shift.w, frac(pos.x * 0.37), 1.0); })";
+                constexpr char kGroupTexPs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+Texture2D<float4> t : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target { return t.Load(int3(0, 0, 0)) + float4(0, 0, shift.z, 0); })";
+                constexpr char kGroupCs[] = "[numthreads(1, 1, 1)] void main() {}";
+                const std::vector<std::wstring> psArgs{L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"};
+                const auto colourPs = dxil::compile_hlsl(kGroupPs, psArgs, &err);
+                const auto texPs = dxil::compile_hlsl(kGroupTexPs, psArgs, &err);
+                const auto oneVs =
+                    dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+                const auto groupCs =
+                    dxil::compile_hlsl(kGroupCs, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+                // A second root signature: the constants and a table of one SRV (a table set per draw).
+                D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+                D3D12_ROOT_PARAMETER rp2[2] = {};
+                rp2[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                rp2[0].Constants = {0, 0, 4};
+                rp2[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                rp2[1].DescriptorTable = {1, &range};
+                const std::vector<uint8_t> root2Blob =
+                    serialize({2, rp2, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT});
+                ComPtr<ID3D12RootSignature> root2, csRoot;
+                r.device->CreateRootSignature(0, root2Blob.data(), root2Blob.size(), IID_PPV_ARGS(&root2));
+                const std::vector<uint8_t> csBlob = serialize({0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+                r.device->CreateRootSignature(0, csBlob.data(), csBlob.size(), IID_PPV_ARGS(&csRoot));
+                // (no stencil pass: a depth with a stencil plane is never a room, so no focus draw tests or writes
+                // stencil; the stencil reference is still logged, replayed and put back, checked below)
+                ComPtr<ID3D12DescriptorHeap> gRtvHeap, srvHeap;
+                D3D12_DESCRIPTOR_HEAP_DESC ghd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+                r.device->CreateDescriptorHeap(&ghd, IID_PPV_ARGS(&gRtvHeap));
+                ghd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+                r.device->CreateDescriptorHeap(&ghd, IID_PPV_ARGS(&srvHeap));
+                // Two 1x1 textures of their own colour (the table's two SRVs); a 2x MSAA pair to resolve.
+                D3D12_RESOURCE_DESC pxd = colour->GetDesc();
+                pxd.Width = pxd.Height = 1;
+                ComPtr<ID3D12Resource> px[2], msaa, single, scratch, scratch2;
+                const UINT rtvStep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                const UINT srvStep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                for (int k = 0; k < 2; ++k) {
+                    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pxd,
+                                                      D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                                      IID_PPV_ARGS(&px[k]));
+                    D3D12_CPU_DESCRIPTOR_HANDLE h = gRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                    h.ptr += k * rtvStep;
+                    r.device->CreateRenderTargetView(px[k].Get(), nullptr, h);
+                    D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                    sh.ptr += k * srvStep;
+                    r.device->CreateShaderResourceView(px[k].Get(), nullptr, sh);
+                }
+                D3D12_RESOURCE_DESC md = pxd;
+                md.Width = md.Height = 4;
+                md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                md.SampleDesc = {2, 0};
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                                                  nullptr, IID_PPV_ARGS(&msaa));
+                md.SampleDesc = {1, 0};
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                                                  nullptr, IID_PPV_ARGS(&single));
+                D3D12_RESOURCE_DESC bd2 = ibuf->GetDesc();
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd2, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                  nullptr, IID_PPV_ARGS(&scratch));
+                r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd2, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                  nullptr, IID_PPV_ARGS(&scratch2));
+                ComPtr<ID3D12Resource> vb2;
+                {  // (the quad moved right: a vertex buffer change between draws)
+                    const float v2[8] = {-0.4f, -0.5f, -0.4f, 0.0f, 0.1f, -0.5f, 0.1f, 0.0f};
+                    D3D12_RESOURCE_DESC vd = vb->GetDesc();
+                    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                      nullptr, IID_PPV_ARGS(&vb2));
+                    void* vm = nullptr;
+                    vb2->Map(0, nullptr, &vm);
+                    std::memcpy(vm, v2, sizeof(v2));
+                    vb2->Unmap(0, nullptr);
+                }
+                ComPtr<ID3D12CommandAllocator> ga, bundleA;
+                ComPtr<ID3D12GraphicsCommandList> gl, bundle;
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ga));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ga.Get(), nullptr, IID_PPV_ARGS(&gl));
+                gl->Close();
+                r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&bundleA));
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundleA.Get(), nullptr,
+                                            IID_PPV_ARGS(&bundle));
+                bundle->Close();
+                ComPtr<ID3D12QueryHeap> queries;
+                const D3D12_QUERY_HEAP_DESC qhd{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 1, 0};
+                r.device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queries));
+                {  // the two textures' colours
+                    ga->Reset();
+                    gl->Reset(ga.Get(), nullptr);
+                    const float cA[4] = {0.25f, 0.5f, 0.0f, 1.0f}, cB[4] = {0.75f, 0.125f, 0.0f, 1.0f};
+                    D3D12_CPU_DESCRIPTOR_HANDLE h = gRtvHeap->GetCPUDescriptorHandleForHeapStart();
+                    gl->ClearRenderTargetView(h, cA, 0, nullptr);
+                    h.ptr += rtvStep;
+                    gl->ClearRenderTargetView(h, cB, 0, nullptr);
+                    D3D12_RESOURCE_BARRIER b[2] = {};
+                    for (int k = 0; k < 2; ++k)
+                        b[k].Transition = {px[k].Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    gl->ResourceBarrier(2, b);
+                    gl->Close();
+                    submit(gl.Get());
+                }
+                // The pipelines: the game's (depth LESS), and on the same shaders' pattern a colour from the
+                // constants (depth LESS_EQUAL: the last of equal depth wins), blended by the blend factor (no
+                // depth), reading the table, one view only.
+                auto gpso = [&](ID3D12RootSignature* rs, const std::vector<uint8_t>& psb, int mode, DXGI_FORMAT ds,
+                                const std::vector<uint8_t>* vsb = nullptr) {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = pd;
+                    d.pRootSignature = rs;
+                    d.PS = {psb.data(), psb.size()};
+                    if (vsb) d.VS = {vsb->data(), vsb->size()};
+                    d.DSVFormat = ds;
+                    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                    if (mode == 1) {
+                        D3D12_RENDER_TARGET_BLEND_DESC& bl = d.BlendState.RenderTarget[0];
+                        bl.BlendEnable = TRUE;
+                        bl.SrcBlend = D3D12_BLEND_BLEND_FACTOR;
+                        bl.DestBlend = D3D12_BLEND_INV_BLEND_FACTOR;
+                        bl.BlendOp = D3D12_BLEND_OP_ADD;
+                        bl.SrcBlendAlpha = D3D12_BLEND_ONE;
+                        bl.DestBlendAlpha = D3D12_BLEND_ZERO;
+                        bl.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                        d.DepthStencilState.DepthEnable = FALSE;
+                        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                    }
+                    ComPtr<ID3D12PipelineState> p;
+                    r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
+                    return p;
+                };
+                const uint64_t twins0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused),
+                               made0 = mv::count(mv::kTwinsMade);
+                uint64_t hits0 = 0, misses0 = 0;
+                mv::twin_queue(hits0, misses0);
+                const ComPtr<ID3D12PipelineState> psoColour = gpso(root.Get(), colourPs, 0, DXGI_FORMAT_D32_FLOAT),
+                                                  psoBlend = gpso(root.Get(), colourPs, 1, DXGI_FORMAT_D32_FLOAT),
+                                                  psoTex = gpso(root2.Get(), texPs, 0, DXGI_FORMAT_D32_FLOAT),
+                                                  psoOne = gpso(root.Get(), colourPs, 0, DXGI_FORMAT_D32_FLOAT, &oneVs);
+                ComPtr<ID3D12PipelineState> psoCs;
+                {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                    cd.pRootSignature = csRoot.Get();
+                    cd.CS = {groupCs.data(), groupCs.size()};
+                    r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&psoCs));
+                }
+                const auto twinsUntil = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+                while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) < twins0 + 3 &&
+                       std::chrono::steady_clock::now() < twinsUntil)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                {
+                    uint64_t hits1 = 0, misses1 = 0;
+                    mv::twin_queue(hits1, misses1);
+                    grpTwins += mv::count(mv::kTwinsMade) - made0;
+                    grpHits += hits1 - hits0;
+                    grpMisses += misses1 - misses0;
+                }
+                const int setupErr = errors("focus groups: setup");
+                std::printf(
+                    "note focus groups: setup twins=%llu errors=%d (pipelines %d%d%d%d%d)\n",
+                    static_cast<unsigned long long>(mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) - twins0),
+                    setupErr, psoColour ? 1 : 0, psoBlend ? 1 : 0, psoTex ? 1 : 0, psoOne ? 1 : 0, psoCs ? 1 : 0);
+                const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8},
+                    vbv2{vb2->GetGPUVirtualAddress(), sizeof(verts), 8};
+                const D3D12_INDEX_BUFFER_VIEW ibv{ibuf->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
+                D3D12_GPU_DESCRIPTOR_HANDLE srv0 = srvHeap->GetGPUDescriptorHandleForHeapStart(), srv1 = srv0;
+                srv1.ptr += srvStep;
+                const D3D12_VIEWPORT gv[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                              {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+                const D3D12_RECT gs[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+                auto consts = [&](ID3D12GraphicsCommandList* l, float x, float y, float a, float b) {
+                    const float k[4] = {x, y, a, b};
+                    l->SetGraphicsRoot32BitConstants(0, 4, k, 0);
+                };
+                // The pass's start: targets, clears, root signature, viewports, topology, vertex buffer.
+                auto begin = [&](ID3D12GraphicsCommandList* l, ID3D12PipelineState* p) {
+                    ga->Reset();
+                    l->Reset(ga.Get(), p);
+                    const float clear[4] = {-1, -1, -1, -1};
+                    l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                    l->ClearRenderTargetView(rtv, clear, 0, nullptr);
+                    l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                    ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
+                    l->SetDescriptorHeaps(1, heaps);
+                    l->SetGraphicsRootSignature(root.Get());
+                    l->RSSetScissorRects(2, gs);
+                    l->RSSetViewports(2, gv);
+                    l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    l->IASetVertexBuffers(0, 1, &vbv);
+                };
+                auto end = [&](ID3D12GraphicsCommandList* l, bool barrier) {
+                    if (barrier) {
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        l->ResourceBarrier(1, &b);
+                        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                        l->ResourceBarrier(1, &b);
+                    }
+                    l->Close();
+                };
+                // The mix: one pass of opaque, depth-equal, blended, indexed, indirect and table draws with the
+                // pipeline, constants, vertex buffer, index buffer, blend factor, stencil reference and root
+                // signature changed between them.
+                auto mix = [&](ID3D12GraphicsCommandList* l) {
+                    begin(l, pso.Get());
+                    consts(l, 0, 0, 0, 0);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    l->SetPipelineState(psoColour.Get());
+                    consts(l, 0.1f, 0.1f, 0.3f, 0.6f);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    consts(l, 0.05f, 0.05f, 0.9f, 0.2f);
+                    l->IASetIndexBuffer(&ibv);
+                    l->DrawIndexedInstanced(4, 2, 0, 0, 0);
+                    l->SetPipelineState(psoBlend.Get());
+                    const float bf1[4] = {0.5f, 0.5f, 0.5f, 0.5f}, bf2[4] = {0.25f, 0.75f, 0.25f, 0.25f};
+                    l->OMSetStencilRef(3);
+                    l->OMSetBlendFactor(bf1);
+                    consts(l, 0.08f, 0.0f, 0.7f, 0.1f);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    l->OMSetBlendFactor(bf2);
+                    l->OMSetStencilRef(5);
+                    consts(l, 0.02f, 0.06f, 0.2f, 0.9f);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    l->SetPipelineState(psoColour.Get());
+                    l->IASetVertexBuffers(0, 1, &vbv2);
+                    consts(l, 0.0f, 0.03f, 0.5f, 0.5f);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    l->IASetVertexBuffers(0, 1, &vbv);
+                    consts(l, 0.04f, 0.02f, 0.6f, 0.3f);
+                    l->ExecuteIndirect(eiSig.Get(), 1, eiArgs.Get(), 0, nullptr, 0);
+                    l->SetGraphicsRootSignature(root2.Get());
+                    l->SetPipelineState(psoTex.Get());
+                    consts(l, 0.07f, 0.07f, 0.1f, 0.0f);
+                    l->SetGraphicsRootDescriptorTable(1, srv0);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    consts(l, 0.11f, 0.01f, 0.2f, 0.0f);
+                    l->SetGraphicsRootDescriptorTable(1, srv1);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    l->SetGraphicsRootSignature(root.Get());
+                    l->SetPipelineState(psoBlend.Get());
+                    consts(l, 0.03f, 0.09f, 0.95f, 0.05f);
+                    l->DrawInstanced(4, 2, 0, 0);
+                    end(l, true);
+                };
+                struct Shot {
+                    std::vector<uint8_t> focus, depthTex, eyes;
+                };
+                auto shot = [&]() {
+                    Shot o;
+                    UINT w = 0, h = 0;
+                    o.focus = read_sub0(r, ct.Get(), D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+                    o.depthTex = read_sub0(r, dt.Get(), D3D12_RESOURCE_STATE_COMMON, 4, w, h);
+                    const std::vector<float> e = read_slice(r, colour.Get(), 0);
+                    o.eyes.resize(e.size() * 4);
+                    std::memcpy(o.eyes.data(), e.data(), o.eyes.size());
+                    return o;
+                };
+                auto diff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+                    if (a.size() != b.size() || a.empty()) return -1;
+                    int n = 0;
+                    for (size_t i = 0; i + 4 <= a.size(); i += 4) n += std::memcmp(&a[i], &b[i], 4) ? 1 : 0;
+                    return n;
+                };
+                // A list recorded with grouping on or off (taken at its reset), submitted; its pixels.
+                auto run = [&](bool grouped, const std::function<void(ID3D12GraphicsCommandList*)>& rec) {
+                    mv::set_focus_group(grouped);
+                    rec(gl.Get());
+                    submit(gl.Get());
+                    return shot();
+                };
+                char gline[400];
+                // 1. The mix, per draw then grouped: the same bytes; one group per pass, two binds each.
+                const mv::FocusGroupCounts m0 = mv::focus_group_counts();
+                const Shot perDraw = run(false, mix);
+                const mv::FocusGroupCounts m1 = mv::focus_group_counts();
+                const Shot grouped = run(true, mix);
+                const mv::FocusGroupCounts m2 = mv::focus_group_counts();
+                const int mixErr = errors("focus groups: the mix");
+                const int fd = diff(perDraw.focus, grouped.focus), dd = diff(perDraw.depthTex, grouped.depthTex),
+                          ed = diff(perDraw.eyes, grouped.eyes);
+                const uint64_t mixGroups = m2.groups - m1.groups, mixDraws = m2.draws - m1.draws,
+                               bindsPer = m1.binds - m0.binds, bindsGrouped = m2.binds - m1.binds;
+                int drawnPx = 0;  // (the focus texture isn't the clear colour there: the mix drew it)
+                for (size_t i = 0; i + 16 <= grouped.focus.size(); i += 16) {
+                    float f;
+                    std::memcpy(&f, &grouped.focus[i], 4);
+                    drawnPx += f != -1.0f ? 1 : 0;
+                }
+                const bool mixOk = fd == 0 && dd == 0 && ed == 0 && !mixErr && mixGroups == 1 && mixDraws == 10 &&
+                                   bindsGrouped == 2 && bindsPer == 19 && drawnPx > 0;
+                std::snprintf(gline, sizeof(gline),
+                              "focus_diff=%d depth_diff=%d eyes_diff=%d drawn_px=%d groups=%llu draws=%llu "
+                              "binds=%llu (per draw %llu) errors=%d",
+                              fd, dd, ed, drawnPx, static_cast<unsigned long long>(mixGroups),
+                              static_cast<unsigned long long>(mixDraws), static_cast<unsigned long long>(bindsGrouped),
+                              static_cast<unsigned long long>(bindsPer), mixErr);
+                std::printf("d3d12 multiview gate focus-group mix: %s -> %s\n", gline,
+                            mixOk ? "PASS" : "CHECK (see the numbers)");
+                check(mixOk,
+                      "focus groups: opaque, depth-equal, blended, indexed, indirect and table draws with state "
+                      "changes between them drawn grouped exactly as per draw, two binds a pass");
+                // Controls: one captured state left out (the root constants), the order reversed.
+                mv::focus_group_test(1u << 30);
+                const Shot noConsts = run(true, mix);
+                mv::focus_group_test(1u << 31);
+                const Shot reversedShot = run(true, mix);
+                mv::focus_group_test(0);
+                errors("focus groups: the controls");
+                const int ncd = diff(perDraw.focus, noConsts.focus), rvd = diff(perDraw.focus, reversedShot.focus);
+                std::printf(
+                    "d3d12 multiview gate focus-group mix control: root constants not replayed, focus_diff=%d -> %s\n",
+                    ncd, ncd > 0 ? "FAIL as it must" : "CHECK (it matched)");
+                std::printf("d3d12 multiview gate focus-group mix control: order reversed, focus_diff=%d -> %s\n", rvd,
+                            rvd > 0 ? "FAIL as it must" : "CHECK (it matched)");
+                check(ncd > 0 && rvd > 0, "focus groups: controls (constants left out, order reversed) differ");
+
+                // 2. N draws in one pass: 2 target binds grouped, 2N per draw.
+                constexpr int kN = 16;
+                auto many = [&](int n, const std::function<void(ID3D12GraphicsCommandList*)>& between, bool barrier) {
+                    return [&, n, between, barrier](ID3D12GraphicsCommandList* l) {
+                        begin(l, psoColour.Get());
+                        for (int k = 0; k < n; ++k) {
+                            consts(l, 0.05f * (k % 8), 0.04f * (k % 7), 0.05f * (k % 19), 0.03f * (k % 31));
+                            l->DrawInstanced(4, 2, 0, 0);
+                            if (k == 0 && between) {
+                                between(l);
+                                l->SetPipelineState(psoColour.Get());  // (a dispatch's pipeline replaced it)
+                            }
+                        }
+                        end(l, barrier);
+                    };
+                };
+                const mv::FocusGroupCounts n0 = mv::focus_group_counts();
+                const Shot nPer = run(false, many(kN, nullptr, true));
+                const mv::FocusGroupCounts n1 = mv::focus_group_counts();
+                const Shot nGrouped = run(true, many(kN, nullptr, true));
+                const mv::FocusGroupCounts n2 = mv::focus_group_counts();
+                const int nErr = errors("focus groups: N draws");
+                const uint64_t nBindsPer = n1.binds - n0.binds, nBindsGrouped = n2.binds - n1.binds;
+                // (per draw: a bind and a restore each, the last restore left to the game's next targets)
+                const bool nOk = nBindsPer == 2 * kN - 1 && nBindsGrouped == 2 &&
+                                 diff(nPer.focus, nGrouped.focus) == 0 && diff(nPer.eyes, nGrouped.eyes) == 0 && !nErr;
+                std::printf(
+                    "d3d12 multiview gate focus-group switches: %d draws in one pass, binds grouped=%llu per_draw=%llu "
+                    "focus_diff=%d errors=%d -> %s\n",
+                    kN, static_cast<unsigned long long>(nBindsGrouped), static_cast<unsigned long long>(nBindsPer),
+                    diff(nPer.focus, nGrouped.focus), nErr, nOk ? "PASS" : "CHECK (see the numbers)");
+                check(nOk, "focus groups: N focus draws in one pass bind the focus textures' targets twice, not 2N");
+
+                // 3. One gate per reason a group is drawn: X between two draws (or the list's close, or the group
+                // full), grouped against per draw; the state after the replay as the list had it (the draw after X
+                // sets nothing but its constants).
+                mv::FocusSource fsrc;
+                struct Reason {
+                    const char* name;
+                    int why;
+                    std::function<void(ID3D12GraphicsCommandList*)> x;
+                    int n = 2;
+                    bool barrier = true;
+                };
+                ComPtr<ID3D12GraphicsCommandList2> gl2;
+                gl.As(&gl2);
+                const std::vector<Reason> reasons = {
+                    {"targets", 0, [&](ID3D12GraphicsCommandList* l) { l->OMSetRenderTargets(1, &rtv, FALSE, &dsv); }},
+                    {"barrier", 1,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         D3D12_RESOURCE_BARRIER b{};
+                         b.Transition = {scratch.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                         D3D12_RESOURCE_STATE_GENERIC_READ};
+                         l->ResourceBarrier(1, &b);
+                         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                         l->ResourceBarrier(1, &b);
+                     }},
+                    {"copy", 2,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         l->CopyBufferRegion(scratch2.Get(), 0, scratch.Get(), 0, 16);
+                     }},
+                    {"resolve", 3,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         l->ResolveSubresource(single.Get(), 0, msaa.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+                     }},
+                    {"clear", 4,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         const float c[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+                         l->ClearRenderTargetView(rtv, c, 0, nullptr);
+                     }},
+                    {"dispatch", 5,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         l->SetComputeRootSignature(csRoot.Get());
+                         l->SetPipelineState(psoCs.Get());
+                         l->Dispatch(1, 1, 1);
+                     }},
+                    {"draw", 6,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         l->SetPipelineState(psoOne.Get());
+                         l->DrawInstanced(4, 1, 0, 0);
+                     }},
+                    {"query", 7,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         l->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0);
+                         l->EndQuery(queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0);
+                     }},
+                    {"heaps", 8,
+                     [&](ID3D12GraphicsCommandList* l) {
+                         ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
+                         l->SetDescriptorHeaps(1, heaps);
+                     }},
+                    {"bundle", 9, [&](ID3D12GraphicsCommandList* l) { l->ExecuteBundle(bundle.Get()); }},
+                    {"immediate", 10,
+                     [&](ID3D12GraphicsCommandList*) {
+                         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wp{scratch2->GetGPUVirtualAddress(), 7};
+                         if (gl2) gl2->WriteBufferImmediate(1, &wp, nullptr);
+                     }},
+                    {"raster", 11, [&](ID3D12GraphicsCommandList* l) { l->RSSetScissorRects(2, gs); }},
+                    {"ours", 12, [&](ID3D12GraphicsCommandList* l) { mv::focus_source(l, colour.Get(), fsrc); }},
+                    {"close", 13, nullptr, 2, false},
+                    {"full", 14, nullptr, 2050, true},
+                };
+                int reasonsFailed = 0;
+                Shot clearPer;
+                for (const Reason& re : reasons) {
+                    const Shot a = run(false, many(re.n, re.x, re.barrier));
+                    const mv::FocusGroupCounts r0 = mv::focus_group_counts();
+                    const Shot b = run(true, many(re.n, re.x, re.barrier));
+                    const mv::FocusGroupCounts r1 = mv::focus_group_counts();
+                    if (re.why == 4) clearPer = a;
+                    const int rErr = errors(re.name);
+                    const uint64_t got = r1.flushes[re.why] - r0.flushes[re.why];
+                    const int rfd = diff(a.focus, b.focus), rdd = diff(a.depthTex, b.depthTex),
+                              red = diff(a.eyes, b.eyes);
+                    const bool ok = got >= 1 && rfd == 0 && rdd == 0 && red == 0 && !rErr;
+                    reasonsFailed += ok ? 0 : 1;
+                    std::printf(
+                        "d3d12 multiview gate focus-group flush %s: drawn_at_it=%llu focus_diff=%d depth_diff=%d "
+                        "eyes_diff=%d errors=%d -> %s\n",
+                        re.name, static_cast<unsigned long long>(got), rfd, rdd, red, rErr,
+                        ok ? "PASS" : "CHECK (see the numbers)");
+                }
+                check(reasonsFailed == 0,
+                      "focus groups: each reason draws the group first, exactly as per draw, the state put back");
+                // Control: the clear left out (its group drawn after the clear): the first draw survives it.
+                mv::focus_group_test(1u << 4);
+                const Shot clearMissed = run(true, many(2, reasons[4].x, true));
+                mv::focus_group_test(0);
+                errors("focus groups: the clear control");
+                const int cmd = diff(clearPer.focus, clearMissed.focus);
+                std::printf("d3d12 multiview gate focus-group flush control: the clear left out, focus_diff=%d -> %s\n",
+                            cmd, cmd > 0 ? "FAIL as it must" : "CHECK (it matched)");
+                check(cmd > 0, "focus groups: a reason left out (the clear) changes the focus views");
+
+                // 4. Live: grouped, off, grouped again (each list takes the key at its reset): the same bytes.
+                const mv::FocusGroupCounts l0 = mv::focus_group_counts();
+                const Shot liveA = run(true, mix);
+                const mv::FocusGroupCounts l1 = mv::focus_group_counts();
+                const Shot liveB = run(false, mix);
+                const mv::FocusGroupCounts l2c = mv::focus_group_counts();
+                const Shot liveC = run(true, mix);
+                const mv::FocusGroupCounts l3 = mv::focus_group_counts();
+                // (taken at the reset: switched off after it, the list still groups its draws)
+                mv::set_focus_group(true);
+                const mv::FocusGroupCounts l4 = mv::focus_group_counts();
+                begin(gl.Get(), psoColour.Get());
+                mv::set_focus_group(false);
+                for (int k = 0; k < 4; ++k) {
+                    consts(gl.Get(), 0.01f * k, 0.0f, 0.2f * k, 0.5f);
+                    gl->DrawInstanced(4, 2, 0, 0);
+                }
+                end(gl.Get(), true);
+                submit(gl.Get());
+                const uint64_t latched = mv::focus_group_counts().groups - l4.groups;
+                mv::set_focus_group(true);
+                const int liveErr = errors("focus groups: live");
+                const bool liveOk = diff(liveA.focus, perDraw.focus) == 0 && diff(liveB.focus, perDraw.focus) == 0 &&
+                                    diff(liveC.focus, perDraw.focus) == 0 && l1.groups - l0.groups == 1 &&
+                                    l2c.groups == l1.groups && l3.groups - l2c.groups == 1 && latched == 1 && !liveErr;
+                std::printf(
+                    "d3d12 multiview gate focus-group live: on groups=%llu, off groups=%llu, on again groups=%llu, "
+                    "switched off after a reset groups=%llu, focus_diff=%d,%d,%d errors=%d -> %s\n",
+                    static_cast<unsigned long long>(l1.groups - l0.groups),
+                    static_cast<unsigned long long>(l2c.groups - l1.groups),
+                    static_cast<unsigned long long>(l3.groups - l2c.groups), static_cast<unsigned long long>(latched),
+                    diff(liveA.focus, perDraw.focus), diff(liveB.focus, perDraw.focus),
+                    diff(liveC.focus, perDraw.focus), liveErr, liveOk ? "PASS" : "CHECK (see the numbers)");
+                check(liveOk, "focus groups: switched off and on between lists, each list drawn its way, the same");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // (the per-second line, as a run has it)
+                mv::frame_from(g, 3.0, 0);
+                std::printf("     log: %s\n", log_last_here("focus groups: last second").c_str());
+
+                // 5. The CPU a recording takes (not submitted): 512 focus draws per draw against grouped.
+                auto record_us = [&](bool g2) {
+                    mv::set_focus_group(g2);
+                    double best = 1e30;
+                    for (int k = 0; k < 5; ++k) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        many(512, nullptr, true)(gl.Get());
+                        const double us =
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                        best = std::min(best, us);
+                        submit(gl.Get());
+                    }
+                    return best / 512.0;
+                };
+                const double usPer = record_us(false), usGrouped = record_us(true);
+                errors("focus groups: CPU");
+                std::printf(
+                    "note focus groups: recording CPU (WARP's list, best of 5, 512 focus draws): per draw %.2f us a "
+                    "draw, grouped %.2f us a draw (the replay at the barrier included)\n",
+                    usPer, usGrouped);
+                mv::set_focus_group(true);
+            }
             if (mv::focus_ready()) {  // The focus image the compositor shows: the focus views at full size (once shown at all).
                 ID3D12Resource* img = nullptr;
                 D3D12_RESOURCE_STATES ist{};
@@ -7662,15 +8180,15 @@ POut main(float4 pos : SV_Position) {
         ComPtr<ID3D12PipelineState> again;
         r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&again));
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (mv::count(mv::kTwinsMade) < 2 && std::chrono::steady_clock::now() < by)
+        while (mv::count(mv::kTwinsMade) < 2 + grpTwins && std::chrono::steady_clock::now() < by)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         uint64_t hitsAgain = 0, missesAgain = 0;
         mv::twin_queue(hitsAgain, missesAgain);
-        check(hitsAgain == 1 && missesAgain == 1,
+        check(hitsAgain - grpHits == 1 && missesAgain - grpMisses == 1,
               "twin cache: the same shaders made again are queued as a disk-cache hit (first in the queue)");
         const uint64_t before = mv::count(mv::kTwinsDropped);
         again.Reset();
-        check(mv::count(mv::kTwinsMade) == 2 && mv::count(mv::kTwinsFromCache) >= 1 &&
+        check(mv::count(mv::kTwinsMade) == 2 + grpTwins && mv::count(mv::kTwinsFromCache) >= 1 &&
                   mv::count(mv::kTwinsDropped) == before + 1,
               "lifetime: a released game pipeline's twin goes with it");
     }

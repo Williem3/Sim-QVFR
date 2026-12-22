@@ -102,6 +102,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
     l.mvFlagsTwoVp = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_two_viewports", 0, ini) != 0;
+    l.mvFocusGroup = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_group", 1, ini) != 0;
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
     if (features.showcase)
@@ -618,6 +619,7 @@ void load_experiment() {
     mv12::set_rain_switches(settings.mvFlagsWidth, settings.mvOitComposite);
     mv12::set_flags_eyes_game(settings.mvFlagsEyesGame);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
+    mv12::set_focus_group(settings.mvFocusGroup);
     mv12::set_ghost_probe(settings.mvGhostProbe);
     mv12::set_ghost_bisect(settings.mvGhostBisect);
     experiment.colorGrade = color_grade_bits(settings.color);

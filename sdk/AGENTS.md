@@ -500,7 +500,19 @@ pass and switches them in. What each side does:
   be made right (`focus textures: list <p> executed again without a reset after set N was let go ...`). While a set is
   in use:
   `focus textures: last second: N focus draws into them, B target binds, S skipped (<reasons>), C copies, R barriers
-  mirrored; ...`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
+  mirrored; ...`. **Focus groups** (`[experiment] ace_multiview_focus_group`, on unless 0; live, each list takes it
+  at its reset; appended 2026-12-21): a pass's focus draws are recorded and drawn after its eyes' draws, in the same
+  list, in one bind of the focus textures' targets instead of a bind and a restore each (each switch of targets costs
+  the GPU ~5 us). A mod sees no change: the focus draws land in the same textures, in their own order, with the state
+  each was recorded with. Anything a focus draw can't be moved across draws the group first: render targets or a
+  render pass, any barrier, copies, resolves, clears and discards, dispatches, queries and predication, heaps set, a
+  bundle, an immediate write, raster state the core doesn't follow (viewports, scissors, depth bounds, ...), another
+  draw, the core's own work on the list (`focus_source`, `focus_copy`, `focus_hand_back` included) and the list's
+  close. A stereo draw whose pipeline declares a UAV (or whose shaders don't say), under stream output, inside a
+  render pass, or after a bundle or ClearState in that list stays per draw. Lines: `focus groups ON|off
+  (ace_multiview_focus_group=N): <why>` once and on a change; while groups are drawn: `focus groups: last second N
+  groups of M focus draws (X a group; drawn at: <the most common reasons>), B target binds; K stereo draws kept per
+  draw (<why>); CPU: replays T ms, records U us a draw`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
   that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
   that store by rows 3.w and 5.w (exactly 1 in slice 1); a slot whose mask was written for another set reads the eye
   mask that frame (`a mask written for another set` among the skip reasons). With the post chain off, the final pass
