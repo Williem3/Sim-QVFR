@@ -192,6 +192,9 @@ struct Geometry {
     uint32_t askedW = 0, askedH = 0;
     // The focus views drawn into focus textures of their own (ace_multiview_focus_textures), not slice 1: row 6.w 0.
     bool companion = false;
+    // Live eyes (d3d12_multiview_live_eyes.h): the eyes drawn into the region liveW x liveH of each eye's launch size
+    // (eyeW x eyeH stays the targets'); 0, 0: the launch size. The focus constants keep eyeW x eyeH.
+    uint32_t liveW = 0, liveH = 0;
 };
 
 // An eye's forward axis in its NDC: (0, 0) only for a symmetric FOV (tangents left, right, up, down).

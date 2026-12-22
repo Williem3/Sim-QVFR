@@ -187,6 +187,10 @@ struct Options {
     // slice 1 always, as before. Made past the memory guard (logged, SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD); a creation
     // that fails falls back to slice 1's capped size (SQVFR_MV12_FOCUS_TEXTURES_FAILED). MSAA rooms: slice 1 for now.
     bool focusTextures = false;
+    // Live eyes ([experiment] ace_multiview_live_eyes, with the mod's SqvfrD3D12MultiViewStart::liveEyes): the eyes
+    // drawn into a smaller region of the launch-size targets (set_eye_region; d3d12_multiview_live_eyes.h). Off: as
+    // before, byte for byte.
+    bool liveEyes = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -206,6 +210,18 @@ void frame_from(Geometry geometry, double scale, double scaleY, bool offAxis = f
 void eye_tangents(const float (&tan)[2][4]);
 // The geometry the image debug_image last answered was drawn with (the focus passes' frame, not the latest).
 bool debug_geometry(Geometry& out);
+// Live eyes (Options::liveEyes): the share of each launch eye the eyes are drawn into from now on, each way (1: the
+// launch size); taken once it has stood for 30 frames, at a frame's start (frame). True: taken for the settle, false:
+// the launch size holds (logged once with the reason: the key, the opt-in, frame generation). `modHold`: the mod's own
+// reason to hold (it logs that), the launch size meanwhile.
+bool set_eye_region(double shareX, double shareY, bool modHold = false);
+// The region the frame of the image debug_image last answered was drawn with: the share of each launch eye, from its
+// top left. False (1, 1): the launch size.
+bool drawn_eye_region(float& fx, float& fy);
+// The tests': the settle in frames (30 by default), and the counters (passes scaled, outside clears made).
+void live_eyes_settle(uint32_t frames);
+void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)
+void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
 // The serial of the image debug_image last answered: the debug copies recorded up to it (changes only with new ones).
 uint64_t debug_serial();
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.

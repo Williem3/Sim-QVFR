@@ -949,6 +949,11 @@ sim_qvfr_test(ace_dlaa_notice_test tests/ace_dlaa_notice_test.cpp)
 target_include_directories(ace_dlaa_notice_test PRIVATE src)
 target_compile_definitions(ace_dlaa_notice_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_dlaa_notice_test PRIVATE /W4 /permissive- /utf-8)
+# Live eyes' pure rules: the region, its viewports, the settle, the holds (tests/ace_live_eyes_test.cpp).
+sim_qvfr_test(ace_live_eyes_test tests/ace_live_eyes_test.cpp)
+target_include_directories(ace_live_eyes_test PRIVATE src)
+target_compile_definitions(ace_live_eyes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_live_eyes_test PRIVATE /W4 /permissive- /utf-8)
 # ACE's multi-view live focus size: the density from the asked share and the new box (tests/ace_live_focus_size_test.cpp).
 sim_qvfr_test(ace_live_focus_size_test tests/ace_live_focus_size_test.cpp)
 target_include_directories(ace_live_focus_size_test PRIVATE src)

@@ -45,6 +45,7 @@
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview_framegen_logic.h"
+#include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/focus_home_logic.h"
 #include "engine/focus_store_logic.h"
@@ -4290,6 +4291,13 @@ struct ListState {
     // Focus groups: the pass's focus draws recorded, not drawn yet; the split twin's UAV writes (1, 0, -1 not known).
     FocusGroup grp;
     int splitTwinUav = -1;
+    // Live eyes (live_list): the region latched at the list's first use (one region a list); whether the viewports
+    // bound now are scaled; the game's own target handles of a room pass, cleared outside the region at its first draw.
+    LiveEyes live{};
+    bool liveLatched = false, liveScaled = false, liveClearDue = false;
+    UINT liveRtN = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE liveRt[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, liveDs{};
+    bool liveDsSet = false;
 };
 enum CullEventKind : uint8_t { kEvWhole, kEvNotWhole, kEvUse };
 SRWLOCK listLock = SRWLOCK_INIT;
@@ -4491,6 +4499,117 @@ bool list_geometry(const ListState& s, Geometry& g) {
     g = slotGeometry[slot];
     ReleaseSRWLockShared(&geometryLock);
     return g.focusW && g.focusH;
+}
+
+// ---- live eyes (Options::liveEyes; d3d12_multiview_live_eyes.h): the eyes drawn into a smaller region ----
+
+std::atomic<uint64_t> liveAsked{0};  // the share asked: two floats (x low, y high); 0: none (1, 1)
+std::atomic<bool> liveModHold{false};
+std::atomic<uint32_t> liveSettleFrames{30};
+std::atomic<uint64_t> liveScaledPasses{0}, liveOutsideClears{0};
+SRWLOCK liveClearLock = SRWLOCK_INIT;
+std::unordered_map<const void*, uint64_t> liveClearedRooms;  // room -> the region last cleared outside (w | h << 32)
+
+// The region of a frame's geometry (0, 0: the launch size).
+LiveEyes live_of(const Geometry& g) {
+    LiveEyes le;
+    le.launchW = g.eyeW, le.launchH = g.eyeH, le.w = g.liveW, le.h = g.liveH;
+    return le;
+}
+// The one place a list reads its region: latched at its first use from the geometry its focus draws are made with.
+bool live_list(ListState& s, LiveEyes& le) {
+    if (!opts.liveEyes) return false;
+    if (!s.liveLatched) {
+        Geometry g;
+        if (!list_geometry(s, g)) return false;
+        s.live = live_of(g);
+        s.liveLatched = true;
+    }
+    le = s.live;
+    return le.on();
+}
+// A pass into room textures, live: its viewports and scissors scaled into the region (the game's kept in the state).
+bool live_pass(ListState& s, LiveEyes& le) {
+    return s.roomTargets && live_list(s, le);
+}
+D3D12_VIEWPORT live_vp(ListState& s, const D3D12_VIEWPORT& v) {
+    LiveEyes le;
+    return live_pass(s, le) ? live_viewport(le, v) : v;
+}
+D3D12_RECT live_rc(ListState& s, const D3D12_RECT& r) {
+    LiveEyes le;
+    return live_pass(s, le) ? live_rect(le, r) : r;
+}
+void put_viewports(List* l, ListState& s, UINT n, const D3D12_VIEWPORT* v) {
+    LiveEyes le;
+    D3D12_VIEWPORT buf[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    const D3D12_VIEWPORT* put = live_pass(s, le) ? live_viewports(le, n, v, buf) : v;
+    s.liveScaled = put != v;
+    if (s.liveScaled) liveScaledPasses.fetch_add(1, std::memory_order_relaxed);
+    viewportsOriginal(l, n, put);
+}
+void put_scissors(List* l, ListState& s, UINT n, const D3D12_RECT* r) {
+    LiveEyes le;
+    D3D12_RECT buf[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    scissorsOriginal(l, n, live_pass(s, le) ? live_rects(le, n, r, buf) : r);
+}
+// A stereo pass's four views: the eyes' two scaled into the region, the focus views' as they are (launch-size
+// constants: the focus image is the same at any live size).
+void live_four(ListState& s, D3D12_VIEWPORT (&four)[4], D3D12_RECT (&rects)[4]) {
+    LiveEyes le;
+    s.liveScaled = live_pass(s, le);
+    if (!s.liveScaled) return;
+    for (int i = 0; i < 2; ++i) {
+        four[i] = live_viewport(le, four[i]);
+        rects[i] = live_rect(le, rects[i]);
+    }
+    liveScaledPasses.fetch_add(1, std::memory_order_relaxed);
+}
+// A room pass bound: the game's own target handles kept (they address slice 0 only), for the clear outside the region
+// at its first draw.
+void live_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
+                  const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
+    LiveEyes le;
+    s.liveClearDue = false;
+    if (!live_pass(s, le) || n > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (n && !rts)) return;
+    s.liveRtN = n;
+    for (UINT i = 0; i < n; ++i) {
+        s.liveRt[i] = single ? rts[0] : rts[i];
+        if (single) s.liveRt[i].ptr += static_cast<SIZE_T>(i) * rtvStep;
+    }
+    s.liveDsSet = ds != nullptr;
+    if (ds) s.liveDs = *ds;
+    s.liveClearDue = true;
+}
+// Each room texture the pass draws into, once per region: what lies outside the region cleared (colour 0, depth 0) on
+// slice 0, so an edge tap past the region never reads what a larger region left there. A read-only depth is left (its
+// state is a read state).
+void live_clear(List* l, ListState& s) {
+    s.liveClearDue = false;
+    LiveEyes le;
+    if (!live_pass(s, le)) return;
+    D3D12_RECT out[2];
+    const uint32_t n = live_outside(le, out);
+    const uint64_t key = le.w | static_cast<uint64_t>(le.h) << 32;
+    auto due = [&](const void* room) {
+        AcquireSRWLockExclusive(&liveClearLock);
+        uint64_t& was = liveClearedRooms[room];
+        const bool d = was != key;
+        was = key;
+        ReleaseSRWLockExclusive(&liveClearLock);
+        return d;
+    };
+    const FLOAT zero[4] = {};
+    for (UINT i = 0; i < s.liveRtN && n; ++i) {
+        View v;
+        if (!view_of(s.liveRt[i], v) || v.depth || v.mip || !due(v.resource)) continue;
+        clearRtvOriginal(l, s.liveRt[i], zero, n, out);
+        liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (View v; s.liveDsSet && n && view_of(s.liveDs, v) && v.depth && !v.readOnlyDepth && !v.mip && due(v.resource)) {
+        clearDsvOriginal(l, s.liveDs, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, n, out);
+        liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 // Where this list's focus views of `room` are: its focus texture in the list's set (subresource 0, the texture's size),
 // else the room's slice 1 (the room's size). False with a set and no texture of the room in it (counted): never slice 1.
@@ -5316,12 +5435,13 @@ bool per_eye_after(List* l, ListState& s, Again again) {
                 "(its eye-atlas reads from slice 1 at the focus view's UV)",
                 static_cast<void*>(s.gamePso), eye ? "right" : "left");
     }
-    const D3D12_VIEWPORT v[2] = {s.vps[0], focus_viewport(g, eye, s.vps[0].MinDepth, s.vps[0].MaxDepth)};
+    const D3D12_VIEWPORT v[2] = {live_vp(s, s.vps[0]),  // (live eyes: the eye's view in the region)
+                                 focus_viewport(g, eye, s.vps[0].MinDepth, s.vps[0].MaxDepth)};
     const D3D12_RECT eyeRect =
         s.scN ? s.scs[0]
-              : D3D12_RECT{static_cast<LONG>(v[0].TopLeftX), 0, static_cast<LONG>(v[0].TopLeftX + v[0].Width),
-                           static_cast<LONG>(v[0].Height)};
-    const D3D12_RECT r[2] = {eyeRect,
+              : D3D12_RECT{static_cast<LONG>(s.vps[0].TopLeftX), 0,
+                           static_cast<LONG>(s.vps[0].TopLeftX + s.vps[0].Width), static_cast<LONG>(s.vps[0].Height)};
+    const D3D12_RECT r[2] = {live_rc(s, eyeRect),
                              {static_cast<LONG>(v[1].TopLeftX), 0, static_cast<LONG>(v[1].TopLeftX + v[1].Width),
                               static_cast<LONG>(v[1].Height)}};
     psoOriginal(l, twin);
@@ -5335,8 +5455,8 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
     s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
-    viewportsOriginal(l, s.vpN, s.vps);
-    scissorsOriginal(l, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
+    put_viewports(l, s, s.vpN, s.vps);
+    put_scissors(l, s, s.scN ? s.scN : 1, s.scN ? s.scs : &eyeRect);
     s.focusSlot = slot;
     ++s.passFocusDraws;
     if (s.comp) compDraws.fetch_add(1, std::memory_order_relaxed);
@@ -6766,12 +6886,13 @@ void set_four(List* l, ListState& s) {
     D3D12_VIEWPORT four[4];
     D3D12_RECT rects[4];
     four_views(g, s.eyes, four, rects, s.eyeRectsSet ? s.eyeRects : nullptr);
+    live_four(s, four, rects);
     viewportsOriginal(l, 4, four);
     scissorsOriginal(l, 4, rects);
 }
 // A widened flags pass with two viewports (ace_multiview_flags_two_viewports): the eyes' two as the replay binds them,
 // the four only around its focus draws (FourAround).
-void bind_two(List* l, const ListState& s) {
+void bind_two(List* l, ListState& s) {
     D3D12_RECT rects[2];
     for (int i = 0; i < 2; ++i)
         rects[i] = s.eyeRectsSet
@@ -6779,8 +6900,8 @@ void bind_two(List* l, const ListState& s) {
                        : D3D12_RECT{static_cast<LONG>(s.eyes[i].TopLeftX), static_cast<LONG>(s.eyes[i].TopLeftY),
                                     static_cast<LONG>(s.eyes[i].TopLeftX + s.eyes[i].Width),
                                     static_cast<LONG>(s.eyes[i].TopLeftY + s.eyes[i].Height)};
-    viewportsOriginal(l, 2, s.eyes);
-    scissorsOriginal(l, 2, rects);
+    put_viewports(l, s, 2, s.eyes);
+    put_scissors(l, s, 2, rects);
 }
 std::atomic<bool> fourAroundOff{false};  // (the tests' control: the focus draws left with the two viewports)
 struct FourAround {
@@ -7022,7 +7143,7 @@ void STDMETHODCALLTYPE viewportsHook(List* l, UINT n, const D3D12_VIEWPORT* v) {
     s.vpN = v ? std::min<UINT>(n, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) : 0;
     if (s.vpN) std::memcpy(s.vps, v, s.vpN * sizeof(*v));
     s.flagsTwoVp = false;
-    if (!s.stereo) return viewportsOriginal(l, n, v);
+    if (!s.stereo) return put_viewports(l, s, n, v);
     s.eyes[0] = v[0];
     s.eyes[1] = v[1];
     bump(kStereoPasses);
@@ -7057,7 +7178,7 @@ void STDMETHODCALLTYPE scissorsHook(List* l, UINT n, const D3D12_RECT* r) {
     } else {
         s.eyeRectsSet = false;
     }
-    scissorsOriginal(l, n, r);
+    put_scissors(l, s, n, r);
 }
 
 void finish_pass(List* l, ListState& s);  // (the debug compose, below)
@@ -7223,12 +7344,27 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         if (s.stereo) set_four(l, s);
     }
 }
+// Live eyes, targets bound: viewports set before them scaled (or put back) to match the pass, its handles kept.
+void live_bound(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
+                const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
+    ListState& s = state_of(l);
+    live_targets(s, n, rts, single, ds);
+    LiveEyes le;
+    if (s.liveScaled == live_pass(s, le) || !s.vpN) return;
+    if (s.stereo && !s.flagsTwoVp) {
+        set_four(l, s);
+        return;
+    }
+    put_viewports(l, s, s.vpN, s.vps);
+    if (s.scN) put_scissors(l, s, s.scN, s.scs);
+}
 void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
                               const D3D12_CPU_DESCRIPTOR_HANDLE* ds) {
     HookClock clock(kHookLists);
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     grp_flush(l, kGrpTargets);
     om_bind(l, n, rts, single, ds);
+    if (opts.liveEyes) live_bound(l, n, rts, single, ds);
     // A quarter-width pair set before its target was bound: widened now (its scissors too). Room targets bound as the
     // game bound them (a mixed pass) stay as before; a target that isn't a room is widened too.
     ListState& s = state_of(l);
@@ -7421,6 +7557,7 @@ void flags_reader_note(const ListState& s) {
 }
 ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool indirect = false) {
     if (ownCalls) return nullptr;
+    if (s.liveClearDue) live_clear(l, s);
     flags_reader_note(s);
     if (ghostProbeOn.load(std::memory_order_relaxed) || s.flagsPass) ghost_draw(l, s);
     if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
@@ -16218,14 +16355,14 @@ bool mask_plain_producer(List* l, ListState& s, Again again) {
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
     s.cbvSlot = UINT32_MAX;
     psoOriginal(l, s.gamePso);
-    viewportsOriginal(l, s.vpN, s.vps);
+    put_viewports(l, s, s.vpN, s.vps);
     if (s.scN) {
-        scissorsOriginal(l, s.scN, s.scs);
+        put_scissors(l, s, s.scN, s.scs);
     } else {  // (none set by the game: its viewport's rectangle, as D3D12's default-less state needs one)
         const D3D12_RECT eyeRect{static_cast<LONG>(v[0].TopLeftX), static_cast<LONG>(v[0].TopLeftY),
                                  static_cast<LONG>(v[0].TopLeftX + v[0].Width),
                                  static_cast<LONG>(v[0].TopLeftY + v[0].Height)};
-        scissorsOriginal(l, 1, &eyeRect);
+        put_scissors(l, s, 1, &eyeRect);
     }
     omOriginal(l, 1, &s.maskRtv, FALSE, nullptr);
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
@@ -19103,14 +19240,14 @@ void post_end(List* l, ListState& s, bool dispatch, const PostPlan& plan) {
         else
             omOriginal(l, s.rtN, s.rtBoth, FALSE, s.dsBound ? &s.dsBoth : nullptr);
         s.compBound = false;
-        if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
+        if (s.vpN) put_viewports(l, s, s.vpN, s.vps);
         if (s.scN) {
-            scissorsOriginal(l, s.scN, s.scs);
+            put_scissors(l, s, s.scN, s.scs);
         } else {
             const D3D12_RECT whole{static_cast<LONG>(s.vps[0].TopLeftX), static_cast<LONG>(s.vps[0].TopLeftY),
                                    static_cast<LONG>(s.vps[0].TopLeftX + s.vps[0].Width),
                                    static_cast<LONG>(s.vps[0].TopLeftY + s.vps[0].Height)};
-            scissorsOriginal(l, 1, &whole);
+            put_scissors(l, s, 1, &whole);
         }
     }
     bump(dispatch ? kPostDispatches : kPostDraws);
@@ -19444,14 +19581,14 @@ void final_end(List* l, ListState& s, const PostPlan& plan) {
     for (uint32_t i = 0; i < plan.nSwaps; ++i)
         gfxTableOriginal(l, plan.swaps[i].param, {s.gfxTables[plan.swaps[i].param]});
     omOriginal(l, 1, &s.finalRtv, FALSE, nullptr);
-    if (s.vpN) viewportsOriginal(l, s.vpN, s.vps);
+    if (s.vpN) put_viewports(l, s, s.vpN, s.vps);
     if (s.scN) {
-        scissorsOriginal(l, s.scN, s.scs);
+        put_scissors(l, s, s.scN, s.scs);
     } else {
         const D3D12_RECT whole{static_cast<LONG>(s.vps[0].TopLeftX), static_cast<LONG>(s.vps[0].TopLeftY),
                                static_cast<LONG>(s.vps[0].TopLeftX + s.vps[0].Width),
                                static_cast<LONG>(s.vps[0].TopLeftY + s.vps[0].Height)};
-        scissorsOriginal(l, 1, &whole);
+        put_scissors(l, s, 1, &whole);
     }
     bump(kPostDraws);
     post.finalPasses.fetch_add(1, std::memory_order_relaxed);
@@ -23157,6 +23294,53 @@ void comp_second() {
                 : "none in use");
 }
 
+// Live eyes, each frame: the share asked once it has settled, held at the launch size for a reason the log names once,
+// into the geometry this frame's lists take (their region) and the focus image is tagged with (drawn_eye_region).
+void live_frame(Geometry& g) {
+    static LiveSettle settle;
+    static LiveEyes saidEyes{};
+    static LiveHold saidHold = LiveHold::kNone;
+    settle.frames = std::max<uint32_t>(1, liveSettleFrames.load(std::memory_order_relaxed));
+    float x = 1, y = 1;
+    if (const uint64_t a = liveAsked.load(std::memory_order_relaxed)) {
+        const uint32_t lo = static_cast<uint32_t>(a), hi = static_cast<uint32_t>(a >> 32);
+        std::memcpy(&x, &lo, sizeof(x));
+        std::memcpy(&y, &hi, sizeof(y));
+    }
+    settle.step(x, y);
+    const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
+    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on());
+    if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
+    const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY)
+                                                : live_eye_size(g.eyeW, g.eyeH, 1, 1);
+    g.liveW = le.w;
+    g.liveH = le.h;
+    if (asked && hold != LiveHold::kNone && hold != saidHold)
+        logf("d3d12 multiview: live eyes: held at the launch size %ux%u (asked %.0f%% x %.0f%%): %s", g.eyeW, g.eyeH,
+             settle.takenX * 100, settle.takenY * 100, live_hold_name(hold));
+    saidHold = asked ? hold : LiveHold::kNone;
+    if (le == saidEyes) return;
+    saidEyes = le;
+    if (le.on())
+        logf(
+            "d3d12 multiview: live eyes: on (launch %ux%u -> live %ux%u, %.0f%% x %.0f%%): the eyes drawn into the "
+            "region, the focus views at the launch size's constants",
+            g.eyeW, g.eyeH, le.w, le.h, le.fx() * 100, le.fy() * 100);
+    else
+        logf("d3d12 multiview: live eyes: off (the launch size %ux%u)%s", g.eyeW, g.eyeH,
+             hold != LiveHold::kNone && asked ? ": held" : "");
+}
+void live_second() {
+    static uint64_t lastScaled = 0, lastCleared = 0;
+    const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),
+                   cl = liveOutsideClears.load(std::memory_order_relaxed);
+    if (sc == lastScaled && cl == lastCleared) return;
+    logf("d3d12 multiview: live eyes: last second: passes scaled %llu, outside clears %llu",
+         static_cast<unsigned long long>(sc - lastScaled), static_cast<unsigned long long>(cl - lastCleared));
+    lastScaled = sc;
+    lastCleared = cl;
+}
+
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
@@ -23256,6 +23440,7 @@ void frame(const Geometry& given) {
         return;
     }
     if (!constantsMapped) return;
+    if (opts.liveEyes) live_frame(g);
     comp_frame(g);
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     uint32_t maskValues[32];
@@ -23324,6 +23509,7 @@ void frame(const Geometry& given) {
         flags_second();
         if (opts.focusTextures || compNow) comp_second();
         if (opts.focusTextures) group_second();
+        if (opts.liveEyes) live_second();
         ghost_second();
         uint64_t c[kCounts];
         for (uint32_t i = 0; i < kCounts; ++i) {
@@ -23792,6 +23978,46 @@ bool debug_geometry(Geometry& out) {
     if (!debug.imageGeometryKnown) return false;
     out = debug.imageGeometry;
     return true;
+}
+
+bool set_eye_region(double shareX, double shareY, bool modHold) {
+    if (!opts.liveEyes) {
+        static std::atomic<bool> saidOff{false};
+        if ((shareX < kLiveEyeFullShare || shareY < kLiveEyeFullShare) && !saidOff.exchange(true))
+            logf(
+                "d3d12 multiview: live eyes: held at the launch size (asked %.0f%% x %.0f%%): the key is off "
+                "(ace_multiview_live_eyes=0) or the mod didn't opt in",
+                shareX * 100, shareY * 100);
+        return false;
+    }
+    const float x = static_cast<float>(std::isfinite(shareX) ? std::clamp(shareX, kLiveEyeMinShare, 1.0) : 1.0);
+    const float y = static_cast<float>(std::isfinite(shareY) ? std::clamp(shareY, kLiveEyeMinShare, 1.0) : x);
+    uint32_t lo = 0, hi = 0;
+    std::memcpy(&lo, &x, sizeof(x));
+    std::memcpy(&hi, &y, sizeof(y));
+    liveAsked.store(lo | static_cast<uint64_t>(hi) << 32, std::memory_order_relaxed);
+    liveModHold.store(modHold, std::memory_order_relaxed);
+    return !modHold;
+}
+bool drawn_eye_region(float& fx, float& fy) {
+    fx = fy = 1.0f;
+    Geometry g;
+    if (!opts.liveEyes || !debug_geometry(g)) return false;
+    const LiveEyes le = live_of(g);
+    if (!le.on()) return false;
+    fx = static_cast<float>(le.fx());
+    fy = static_cast<float>(le.fy());
+    return true;
+}
+void live_eyes_settle(uint32_t n) {
+    liveSettleFrames.store(n, std::memory_order_relaxed);
+}
+void live_eyes_for_tests(bool on) {
+    opts.liveEyes = on;
+}
+void live_eyes_counts(uint64_t& scaled, uint64_t& cleared) {
+    scaled = liveScaledPasses.load(std::memory_order_relaxed);
+    cleared = liveOutsideClears.load(std::memory_order_relaxed);
 }
 
 void frame_from(Geometry g, double scale, double scaleY, bool offAxis) {

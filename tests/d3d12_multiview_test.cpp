@@ -5777,6 +5777,82 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
           "screen masks: control, a 128-slot tail can't carry the post load (so the share above is what carries it)");
 }
 
+// Live eyes (d3d12_multiview_live_eyes.h) through the real hooks: the share 0.5 asked, the next stereo pass draws the
+// eyes into the region (32x32 of each 64x64 eye, packed: the right eye at x 32), equal to the eyes a game of that eye
+// size draws; the focus views (slice 1) the same bytes as at the launch size; outside the region cleared to 0 at the
+// pass's first draw; the composed frame's region 0.5. Control: the share back to 1, the region's reference no longer
+// matches (the eyes at the launch size again, as before).
+void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const std::function<void()>& stereoPass,
+                    const std::function<int(const char*)>& errors) {
+    auto wrong_at = [&](const std::vector<float>& eyes, UINT ew, UINT eh, bool outsideZero) {
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &eyes[(y * kAtlasW + x) * 4];
+                if (x >= 2 * ew || y >= eh) {  // outside the region
+                    wrong += outsideZero && c[0] != 0.0f ? 1 : 0;
+                    continue;
+                }
+                const UINT lx = x % ew;
+                const bool in = lx >= ew / 4 && lx < ew / 2 && y >= eh / 2 && y < eh * 3 / 4;
+                wrong += (in ? close_to(c[0], x + 0.5, 1e-3) && close_to(c[1], y + 0.5, 1e-3) : c[0] == -1.0f) ? 0 : 1;
+            }
+        return wrong;
+    };
+    mv::frame_from(g, 1.0, 0);  // (the launch size's focus views, the reference)
+    stereoPass();
+    const std::vector<float> launchFocus = read_slice(r, colour, 1);
+    mv::live_eyes_for_tests(true);
+    mv::live_eyes_settle(1);
+    uint64_t scaled0 = 0, cleared0 = 0, scaled1 = 0, cleared1 = 0;
+    mv::live_eyes_counts(scaled0, cleared0);
+    const bool taken = mv::set_eye_region(0.5, 0.5);
+    mv::frame_from(g, 1.0, 0);
+    stereoPass();
+    const std::vector<float> eyes = read_slice(r, colour, 0);
+    const std::vector<float> focus = read_slice(r, colour, 1);
+    mv::live_eyes_counts(scaled1, cleared1);
+    const int wrongLive = wrong_at(eyes, kEye / 2, kEye / 2, true);
+    const bool sameFocus = focus.size() == launchFocus.size() &&
+                           std::memcmp(focus.data(), launchFocus.data(), focus.size() * sizeof(float)) == 0;
+    ID3D12Resource* img = nullptr;
+    D3D12_RESOURCE_STATES ist{};
+    mv::debug_image(img, ist);
+    float fx = 0, fy = 0;
+    const bool drawn = mv::drawn_eye_region(fx, fy);
+    const int errs = errors("live eyes at 50%");
+    const bool ok = taken && wrongLive == 0 && sameFocus && scaled1 > scaled0 && cleared1 > cleared0 && errs == 0;
+    std::printf(
+        "d3d12 multiview gate live-eyes: share 0.5 taken=%d, eyes 32x32 packed wrong=%d (outside 0), focus "
+        "byte-identical=%d, passes scaled=%llu clears=%llu, drawn region=%d %.2fx%.2f, debug errors=%d -> %s\n",
+        taken ? 1 : 0, wrongLive, sameFocus ? 1 : 0, static_cast<unsigned long long>(scaled1 - scaled0),
+        static_cast<unsigned long long>(cleared1 - cleared0), drawn ? 1 : 0, fx, fy, errs,
+        ok ? "PASS" : "CHECK (see the FAIL lines)");
+    check(ok,
+          "live eyes: the eyes drawn into the region as a game of that size draws them, the focus views unchanged, "
+          "outside cleared, no debug layer error");
+    std::printf("d3d12 multiview gate live-eyes region: drawn_eye_region=%d %.3f x %.3f -> %s\n", drawn ? 1 : 0, fx, fy,
+                drawn && fx == 0.5f && fy == 0.5f ? "PASS" : "CHECK (the composed frame's region)");
+    check(drawn && fx == 0.5f && fy == 0.5f, "live eyes: the composed frame's region is the one it was drawn with");
+    // Control: back at the launch size the same reference misses (the eyes are where today's path draws them).
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 1.0, 0);
+    stereoPass();
+    const std::vector<float> back = read_slice(r, colour, 0);
+    const int wrongBack = wrong_at(back, kEye / 2, kEye / 2, false);
+    const int launchWrong = wrong_at(back, kEye, kEye, false);
+    std::printf(
+        "d3d12 multiview gate live-eyes control: the share back to 1, the region's reference wrong=%d (launch "
+        "reference wrong=%d) -> %s\n",
+        wrongBack, launchWrong, wrongBack > 0 && launchWrong == 0 ? "FAIL as it must" : "CHECK");
+    check(wrongBack > 0 && launchWrong == 0, "live eyes: the control: at the launch size the eyes are drawn as before");
+    mv::frame_from(g, 1.0, 0);
+    mv::debug_image(img, ist);  // (the control's pass composed here: the gates after this see no pending image)
+    log_print("d3d12 multiview: live eyes:");
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -8334,6 +8410,7 @@ RWTexture2D<float4> dst : register(u0);
     {
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         focus_textures_gates();
+        live_eyes_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
         ftDoubled += mv::count(mv::kDoubledDraws) - d0;
     }
     // Focus textures: two render targets, overlapping draws at different depths, then a read-only depth pass; the eyes

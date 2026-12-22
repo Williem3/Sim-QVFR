@@ -1,0 +1,162 @@
+// Live eyes ([experiment] ace_multiview_live_eyes): the game's eyes drawn into a smaller region of its launch-size
+// targets, the periphery changed live downward from the launch size with no relaxing of the game's textures. Pure
+// logic (no D3D12 calls): the region's size and rounding, the viewports and scissors of passes into room textures, the
+// pixels outside the region cleared once after a change, the settle of a new size, the reasons the launch size holds.
+// The focus views keep the launch size's constants: their image is the same at any live eye size.
+// (recon: ace/four-views-live-periphery)
+#pragma once
+
+#include <d3d12.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace simqvfr::mv12 {
+
+// The region: each eye at (e x w, 0), w x h, packed from the targets' top left (the compositor's eye_region layout:
+// eye e's source starts at e x the live width). launchW/H: one eye of the targets as the game made them.
+struct LiveEyes {
+    uint32_t launchW = 0, launchH = 0;
+    uint32_t w = 0, h = 0;  // 0, 0: the launch size (off)
+    bool on() const { return launchW && launchH && w && h && (w < launchW || h < launchH); }
+    double fx() const { return on() ? static_cast<double>(w) / launchW : 1.0; }
+    double fy() const { return on() ? static_cast<double>(h) / launchH : 1.0; }
+    bool operator==(const LiveEyes& o) const {
+        return launchW == o.launchW && launchH == o.launchH && w == o.w && h == o.h;
+    }
+    bool operator!=(const LiveEyes& o) const { return !(*this == o); }
+};
+
+// The rounding: whole 16-pixel blocks, rounded down (ACE's by-pixel passes work in 16 x 16 groups with no bounds test:
+// a part block would run past the region), at least a quarter of the launch size and one block. A share at or above
+// 0.995, or one that rounds to the launch size, is the launch size (0, 0).
+inline constexpr uint32_t kLiveEyeBlock = 16;
+inline constexpr uint32_t kLiveEyeMin = kLiveEyeBlock;
+inline constexpr double kLiveEyeMinShare = 0.25;
+inline constexpr double kLiveEyeFullShare = 0.995;
+inline LiveEyes live_eye_size(uint32_t launchW, uint32_t launchH, double shareX, double shareY) {
+    LiveEyes le;
+    le.launchW = launchW;
+    le.launchH = launchH;
+    if (!launchW || !launchH) return le;
+    if (!std::isfinite(shareX)) shareX = 1.0;
+    if (!std::isfinite(shareY)) shareY = shareX;
+    if (shareX >= kLiveEyeFullShare && shareY >= kLiveEyeFullShare) return le;
+    auto side = [](uint32_t launch, double share) {
+        share = std::clamp(share, kLiveEyeMinShare, 1.0);
+        const uint32_t least = std::max<uint32_t>(
+            kLiveEyeMin, static_cast<uint32_t>(std::ceil(launch * kLiveEyeMinShare / kLiveEyeBlock)) * kLiveEyeBlock);
+        uint32_t v = static_cast<uint32_t>(launch * share / kLiveEyeBlock) * kLiveEyeBlock;
+        v = std::max(v, least);
+        return std::min(v, launch);
+    };
+    le.w = side(launchW, shareX);
+    le.h = side(launchH, shareY);
+    if (le.w >= launchW && le.h >= launchH) le.w = le.h = 0;
+    return le;
+}
+
+// A viewport of a pass into room textures, from the game's (launch-size coordinates) to the region's: x and y scaled
+// by the region's share each way (an eye at e x launchW lands at e x w). Depth kept.
+inline D3D12_VIEWPORT live_viewport(const LiveEyes& le, const D3D12_VIEWPORT& v) {
+    if (!le.on()) return v;
+    const double fx = le.fx(), fy = le.fy();
+    return {static_cast<float>(v.TopLeftX * fx),
+            static_cast<float>(v.TopLeftY * fy),
+            static_cast<float>(v.Width * fx),
+            static_cast<float>(v.Height * fy),
+            v.MinDepth,
+            v.MaxDepth};
+}
+inline D3D12_RECT live_rect(const LiveEyes& le, const D3D12_RECT& r) {
+    if (!le.on()) return r;
+    auto x = [&](LONG v) { return static_cast<LONG>(std::llround(static_cast<double>(v) * le.w / le.launchW)); };
+    auto y = [&](LONG v) { return static_cast<LONG>(std::llround(static_cast<double>(v) * le.h / le.launchH)); };
+    return {x(r.left), y(r.top), x(r.right), y(r.bottom)};
+}
+// n viewports (or rects) into `out` (at most 16): `out` when scaled, `v` itself when not.
+inline const D3D12_VIEWPORT* live_viewports(
+    const LiveEyes& le, uint32_t n, const D3D12_VIEWPORT* v,
+    D3D12_VIEWPORT (&out)[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]) {
+    if (!le.on() || !v || !n || n > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) return v;
+    for (uint32_t i = 0; i < n; ++i) out[i] = live_viewport(le, v[i]);
+    return out;
+}
+inline const D3D12_RECT* live_rects(const LiveEyes& le, uint32_t n, const D3D12_RECT* r,
+                                    D3D12_RECT (&out)[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]) {
+    if (!le.on() || !r || !n || n > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) return r;
+    for (uint32_t i = 0; i < n; ++i) out[i] = live_rect(le, r[i]);
+    return out;
+}
+
+// What lies outside the region in a launch-size target (2 x launchW by launchH): the strip right of both eyes and the
+// one below them. Cleared once after a change (colour 0, depth 0), so a pass's edge taps past the region never read
+// what an earlier, larger region left there. The count of non-empty rects.
+inline uint32_t live_outside(const LiveEyes& le, D3D12_RECT (&out)[2]) {
+    if (!le.on()) return 0;
+    uint32_t n = 0;
+    const LONG W = static_cast<LONG>(2 * le.launchW), H = static_cast<LONG>(le.launchH);
+    const LONG w = static_cast<LONG>(2 * le.w), h = static_cast<LONG>(le.h);
+    if (w < W) out[n++] = {w, 0, W, H};
+    if (h < H) out[n++] = {0, h, w, H};
+    return n;
+}
+
+// The settle: a new share is taken once it has stood for `frames` frames (a slider moved step by step is one change).
+struct LiveSettle {
+    uint32_t frames = 30;
+    double askedX = 1, askedY = 1;  // the last share seen
+    uint32_t left = 0;              // frames until it is taken
+    double takenX = 1, takenY = 1;  // what is in effect
+    // True on the frame the share in effect changes.
+    bool step(double x, double y) {
+        if (x != askedX || y != askedY) {
+            askedX = x;
+            askedY = y;
+            left = frames;
+        }
+        if (left && --left) return false;
+        if (takenX == askedX && takenY == askedY) return false;
+        takenX = askedX;
+        takenY = askedY;
+        return true;
+    }
+};
+
+// Why the launch size holds (the log names it once per change).
+enum class LiveHold : uint8_t {
+    kNone,
+    kKeyOff,     // [experiment] ace_multiview_live_eyes=0
+    kNotOpted,   // the mod didn't opt in (SqvfrD3D12MultiViewStart::liveEyes 0, or a mod built before it)
+    kNoEyeSize,  // no launch eye size yet
+    kFramegen,   // frame generation's inputs are made at the launch size
+    kMod,        // the mod held it (its own reason, logged by the mod: MSAA, its upscaler, ...)
+};
+inline const char* live_hold_name(LiveHold h) {
+    switch (h) {
+        case LiveHold::kNone:
+            return "none";
+        case LiveHold::kKeyOff:
+            return "the key is off (ace_multiview_live_eyes=0)";
+        case LiveHold::kNotOpted:
+            return "the mod didn't opt in (SqvfrD3D12MultiViewStart::liveEyes)";
+        case LiveHold::kNoEyeSize:
+            return "no launch eye size yet";
+        case LiveHold::kFramegen:
+            return "frame generation's inputs are made at the launch size";
+        case LiveHold::kMod:
+            return "the mod holds it";
+    }
+    return "?";
+}
+// The hold, first reason first: the key, the opt-in, an eye size, frame generation.
+inline LiveHold live_hold(bool key, bool opted, uint32_t launchW, uint32_t launchH, bool framegen) {
+    if (!key) return LiveHold::kKeyOff;
+    if (!opted) return LiveHold::kNotOpted;
+    if (!launchW || !launchH) return LiveHold::kNoEyeSize;
+    if (framegen) return LiveHold::kFramegen;
+    return LiveHold::kNone;
+}
+
+}  // namespace simqvfr::mv12
