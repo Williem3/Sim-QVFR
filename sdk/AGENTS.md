@@ -485,11 +485,19 @@ pass and switches them in. What each side does:
   mirrored; ...`. Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
   that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
   that store by rows 3.w and 5.w (exactly 1 in slice 1); a slot whose mask was written for another set reads the eye
-  mask that frame (`a mask written for another set` among the skip reasons). Readers not made for focus textures are
-  skipped while a set is in use, never fed slice 1's stale focus views, each reason said once (`focus textures:
-  skipped: <reason> (first time; ...)`) and counted: post passes and the final pass made again (they work their UVs
-  out from the atlas size in the game's own constants, which the core's rows can't scale), the display tail, the
-  slice probe and the box-edge check. The upscaler's path (stage DLSS) reads the focus textures: `focus_source` hands
+  mask that frame (`a mask written for another set` among the skip reasons). With the post chain off, the final pass
+  and the scene colour's composite are drawn again over the whole focus texture (viewport = scissor = 2 x focusW by
+  focusH, a texture of ours that size for the final pass): its room reads take the focus textures, the colour one the
+  scene copy, and the veil is resampled with a target UV over the focus texture. Only once a guard proves it: the pass's
+  pixel shader doesn't read SV_Position, and every binding the core replaces is sampled at a TEXCOORD exactly as
+  interpolated (no arithmetic, no offset, no Load or size query), read once per pipeline (`focus textures: guard read
+  pipeline <p> (vs <hash> ps <hash>): ...`; when drawn: `focus textures: the final pass's pipeline <p> drawn WxH over
+  its list's set N ...`). A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
+  the chain on refuses the set (`focus textures: refused by pipeline <p> (vs <hash> ps <hash>), set N: <why>`, then the
+  `off: a reader can't take them` line); that frame's focus image is held, never slice 1's stale views. A refusal
+  counts only for the set the refusing list drew with (`a refusal by a list of set N ... ignored` otherwise). Readers
+  still not made for focus textures are skipped while a set is in use, each reason said once (`focus textures:
+  skipped: <reason> (first time; ...)`) and counted: the slice probe and the box-edge check. The upscaler's path (stage DLSS) reads the focus textures: `focus_source` hands
   out the list's focus texture as `room` (subresource 0, `state` that texture's in the list, `stateFrom` 1) and `rect`
   at the size the focus views are drawn at, so a mod sizes its upscaler from `rect` as before; `focus_copy` and
   `focus_hand_back` take it from there (a mod hands the struct back as it got it; one of another list's set is
