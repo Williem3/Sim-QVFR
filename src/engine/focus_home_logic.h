@@ -307,6 +307,43 @@ struct DropFirst {
     }
 };
 
+// A set's wait for its first hand-back: refused when none came kHandNoneFrames frames and `noHandMs` after one could be
+// expected. Frames in which the mod said its upscaler knowingly waits (SqvfrD3D12MultiView::focus_upscale_wait: a size
+// that rests, old features released first, the NGX budget, a feature being made) don't count: the clock starts again
+// after them. Bound: kHandAllowMs (and kHandNoneFrames frames) after the set's first use it is refused all the same, so
+// a set never handed back goes even while the mod keeps saying it waits. (Appended 2026-12-22.)
+constexpr uint64_t kHandNoneFrames = 30, kHandAllowMs = 10000;
+enum class HandVerdict : uint8_t { kKeep, kRefuse, kRefuseBound };
+struct HandWait {
+    uint32_t w = 0, h = 0;  // the set's size (another one starts over)
+    bool started = false;
+    uint64_t firstFrame = 0, firstMs = 0;  // its first use
+    uint64_t frame = 0, ms = 0;            // the clock: from the first use, or the end of the mod's last wait
+    int allowed = 0;                       // the mod's last wait allowed for (its why; 0 none)
+    uint64_t allowedMs = 0;                // ms allowed for in all
+    // Each frame while a set without a hand-back is in use: sourced (inputs taken from it this frame), modWaits (the
+    // mod said it waits within the last few frames: its why, else 0).
+    HandVerdict step(bool sourced, int modWaits, uint64_t f, uint64_t t, uint64_t noHandMs,
+                     uint64_t allowMs = kHandAllowMs) {
+        if (!started && sourced) started = true, firstFrame = frame = f, firstMs = ms = t;
+        if (!started) return HandVerdict::kKeep;
+        if (modWaits) {
+            allowedMs += t > ms ? t - ms : 0;
+            allowed = modWaits, frame = f, ms = t;
+        }
+        if (f - firstFrame >= kHandNoneFrames && t - firstMs >= allowMs) return HandVerdict::kRefuseBound;
+        if (!modWaits && f - frame >= kHandNoneFrames && t - ms >= noHandMs) return HandVerdict::kRefuse;
+        return HandVerdict::kKeep;
+    }
+};
+inline const char* hand_wait_name(int why) {
+    return why == 1   ? "a new size resting"
+           : why == 2 ? "old features released first (video memory short)"
+           : why == 3 ? "the NGX budget"
+           : why == 4 ? "a feature being made"
+                      : "none";
+}
+
 // Why a report after the first one for the same sizes and rooms.
 enum class HomeWhy : uint8_t { kNone, kMoved, kSettled };
 inline const char* home_why_name(HomeWhy w) {

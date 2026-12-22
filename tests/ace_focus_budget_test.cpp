@@ -355,8 +355,10 @@ struct PeakRun {
     uint64_t doneMs[3] = {};  // each change: from the core's new size to the new size running (set and features)
     uint64_t heldFrames = 0, heldMs = 0;  // the longest drop-first hold
     bool dropFirstSeen = false;
+    int refused = 0, handed = 0;  // sets the hand-back rule refused, sets handed back
+    uint64_t allowedMs = 0;       // the longest time allowed for the mod's waits
 };
-PeakRun peak_run(bool rulesNew, bool memoryShort) {
+PeakRun peak_run(bool rulesNew, bool memoryShort, uint64_t frameMs = 40, bool reportWaits = true) {
     constexpr double kSetBpp = 465.0 * 1048576 / (2854.0 * 2292), kFeatBpp = 241.0 * 1048576 / (2854.0 * 2292);
     const uint64_t base = 12000ull << 20, budget = (memoryShort ? 12400ull : 30000ull) << 20;
     struct Freed {
@@ -382,9 +384,12 @@ PeakRun peak_run(bool rulesNew, bool memoryShort) {
     for (int e = 0; e < 2; ++e) key[e] = {aW, aH, aW, aH}, featBytes[e] = uint64_t(kFeatBpp * aW * aH);
     int stepAt = -1;
     uint64_t stepMs = 0;
-    for (uint64_t t = 0, frame = 0; t <= 22000; t += kFrameMs, ++frame) {
+    mv::HandWait hand;
+    bool handedSet = false;
+    uint64_t listFreeAt = 0;  // our creation list's next free time
+    for (uint64_t t = 0, frame = 0; t <= 22000; t += frameMs, ++frame) {
         for (int i = 0; i < 3; ++i)
-            if (steps[i].at == t) aW = steps[i].w, aH = steps[i].h, stepAt = i, stepMs = t;
+            if (t >= steps[i].at && stepAt < i) aW = steps[i].w, aH = steps[i].h, stepAt = i, stepMs = t;
         uint64_t alive = setBytes + featBytes[0] + featBytes[1];
         for (auto* list : {&pending, &feats})
             for (auto it = list->begin(); it != list->end();)
@@ -421,6 +426,7 @@ PeakRun peak_run(bool rulesNew, bool memoryShort) {
         } else if (a == mv::TexAction::kMake) {
             if (setOn) pending.push_back({setBytes, frame + 2 + kGrave});
             setBytes = uint64_t(kSetBpp * aW * aH), setW = aW, setH = aH, setOn = true, plan.made(aW, aH);
+            hand = {}, handedSet = false;
             if (dropMade) {
                 r.heldFrames = std::max(r.heldFrames, frame - drop.startFrame);
                 r.heldMs = std::max(r.heldMs, t - drop.startMs);
@@ -437,18 +443,41 @@ PeakRun peak_run(bool rulesNew, bool memoryShort) {
             drawn = {w, h, w, h};
         }
         // The mod's features (no budget wait here: the budget gates are above).
+        int waits = 0;  // (what the mod reports this frame: SQVFR_FOCUS_WAIT_*)
         for (int e = 0; e < 2; ++e) {
             if (key[e] == drawn) continue;
             if (rulesNew && shortNow && featBytes[e]) {  // (retired at once: released after 64 evaluations)
                 feats.push_back({featBytes[e], frame + 32});
                 featBytes[e] = 0;
             }
-            if (rulesNew && !ace::key_rested(rest[e], drawn, key[e], t)) continue;
-            if (rulesNew && ace::make_waits_for_release(shortNow, feats.size())) continue;
+            if (rulesNew && !ace::key_rested(rest[e], drawn, key[e], t)) {
+                waits = 1;
+                continue;
+            }
+            if (rulesNew && ace::make_waits_for_release(shortNow, feats.size())) {
+                waits = 2;
+                continue;
+            }
+            // (one creation list at a time: the run's eye 1 came 0.7 s after eye 0, 09:03:56.277 -> 56.969)
+            if (t < listFreeAt) {
+                waits = 4;
+                continue;
+            }
+            listFreeAt = t + 700;
             // (the run's order: a spare kept, let go at the next memory look, 250 ms, then its 64 evaluations)
-            if (featBytes[e]) feats.push_back({featBytes[e], frame + 32 + 250 / kFrameMs});
+            if (featBytes[e]) feats.push_back({featBytes[e], frame + 32 + 250 / frameMs});
             featBytes[e] = uint64_t(kFeatBpp * drawn.w * drawn.h);
             key[e] = drawn;
+        }
+        // The core's hand-back rule for the set in use (handed: both eyes' features drawn this frame).
+        if (setOn && !handedSet) {
+            if (key[0] == drawn && key[1] == drawn) {
+                handedSet = true, ++r.handed;
+            } else {
+                const mv::HandVerdict v = hand.step(true, reportWaits ? waits : 0, frame, t, 1000);
+                r.allowedMs = std::max(r.allowedMs, hand.allowedMs);
+                if (v != mv::HandVerdict::kKeep) ++r.refused, handedSet = true;  // (refused: slice 1 from here)
+            }
         }
         if (stepAt >= 0 && !r.doneMs[stepAt] && key[0] == drawn && key[1] == drawn &&
             (drawn.w == aW || !mv::focus_textures_needed(kEyeW, kEyeH, aW, aH)) && !drop.on && t > stepMs)
@@ -517,6 +546,43 @@ void hold_bound() {
     check(ok && !c, "focus budget: the drop-first hold is bounded (60 frames or 2 s)");
 }
 
+// The hand-back rule with the mod's waits: the run's changes at 15, 25 and 72 fps, memory short (two focus-texture
+// sets: 2854x2292 and 3114x2500), our creation list taking 0.7 s an eye as in the run: no set on its way refused.
+// Control: the waits not reported (the 30 frames and 1 s rule as it was): refused at 15 fps. A set never handed back, the
+// mod saying it waits all along: refused at the bound (10 s). Control: no bound: never refused.
+void hand_back_waits() {
+    std::string seen;
+    bool ok = true;
+    int ctlRefused = 0;
+    for (const uint64_t fps : {15, 25, 72}) {
+        const PeakRun n = peak_run(true, true, 1000 / fps), c = peak_run(true, true, 1000 / fps, false);
+        ok = ok && n.refused == 0 && n.handed == 2;
+        ctlRefused += fps == 15 ? c.refused : 0;
+        seen += std::to_string(fps) + " fps: " + std::to_string(n.handed) + " handed back, " +
+                std::to_string(n.refused) + " refused, up to " + std::to_string(n.allowedMs) +
+                " ms allowed for the waits (without them: " + std::to_string(c.refused) + " refused); ";
+    }
+    auto never = [](uint64_t allowMs, uint64_t& at) {
+        mv::HandWait h;
+        for (uint64_t f = 0; f < 2000; ++f)
+            if (h.step(true, 3, f, f * 40, 1000, allowMs) != mv::HandVerdict::kKeep) return at = f * 40, true;
+        return at = 0, false;
+    };
+    uint64_t at = 0, atCtl = 0;
+    const bool bounded = never(mv::kHandAllowMs, at), ctl = never(UINT64_MAX, atCtl);
+    std::printf("ace gate focus-budget hand-back waits: %s-> %s\n", seen.c_str(), ok ? "PASS" : "CHECK");
+    std::printf("ace gate focus-budget hand-back waits control: the waits not reported: %d refused at 15 fps -> %s\n",
+                ctlRefused, ctlRefused > 0 ? "FAIL as it must" : "CHECK");
+    std::printf(
+        "ace gate focus-budget hand-back bound: never handed back, the mod waiting all along: refused at %llu ms "
+        "-> %s\n",
+        static_cast<unsigned long long>(at), bounded && at == mv::kHandAllowMs ? "PASS" : "CHECK");
+    std::printf("ace gate focus-budget hand-back bound control: no bound: refused=%d in 80 s -> %s\n", ctl,
+                !ctl ? "FAIL as it must" : "CHECK");
+    check(ok && ctlRefused > 0 && bounded && at == mv::kHandAllowMs && !ctl,
+          "focus budget: a set on its way is never refused for the mod's own waits; one never handed back still is");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -528,5 +594,6 @@ int SIM_QVFR_TEST_MAIN() {
     fits_every_mode();
     peak_sizes();
     hold_bound();
+    hand_back_waits();
     return test_result();
 }

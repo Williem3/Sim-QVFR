@@ -161,12 +161,16 @@ uint32_t compNoHand = 0;                      // frames the upscaler took focus 
 constexpr uint32_t kCompNoHandFrames = 30;
 // A set's wait for its first hand-back, from the first frame the upscaler or focus AA took inputs from it (kept across
 // a set made again at the same size for a room).
-struct CompWait {
-    uint32_t w = 0, h = 0;
-    bool started = false;
-    uint64_t frame = 0, ms = 0;
-};
-CompWait compWait;
+HandWait compWait;
+// The mod's upscaler said it knowingly waits (focus_upscale_wait): the frame and why (0: never).
+std::atomic<uint64_t> compModWaitFrame{0};
+std::atomic<int> compModWaitWhy{0};
+std::atomic<bool> compModWaitOffForTests{false};  // (the tests' control: the mod's waits not allowed for)
+void focus_upscale_wait(int eye, int why) {
+    if (eye < 0 || eye > 1 || why < 1 || why > 4) return;
+    compModWaitWhy.store(why, std::memory_order_relaxed);
+    compModWaitFrame.store(frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // (+1: 0 never)
+}
 // Focus quality ([experiment] ace_multiview_focus_upscale, live, on unless 0): the share of the focus size drawn, from
 // the mod's render scale; 1 (DLAA) with the key off.
 std::atomic<bool> focusUpscaleKey{true}, focusJitterKey{true}, focusMipKey{true};
@@ -359,18 +363,39 @@ void comp_frame(Geometry& g) {
     } else {
         compNoHandNow.store(0, std::memory_order_relaxed);
         if (!compNow || comp_set_handed(*compNow)) {
+            if (compWait.allowed && compWait.started)  // (one line per set the mod's waits were allowed for)
+                logf(
+                    "d3d12 multiview: focus textures: set %ux%u handed back %llu ms after its first use; %llu ms of it "
+                    "allowed for the mod's waits (last: %s)",
+                    compWait.w, compWait.h, static_cast<unsigned long long>(GetTickCount64() - compWait.firstMs),
+                    static_cast<unsigned long long>(compWait.allowedMs), hand_wait_name(compWait.allowed));
             compWait = {};
         } else {
-            if (compWait.w != compNow->focusW || compWait.h != compNow->focusH)
-                compWait = {compNow->focusW, compNow->focusH};
+            if (compWait.w != compNow->focusW || compWait.h != compNow->focusH) compWait = {};
+            compWait.w = compNow->focusW, compWait.h = compNow->focusH;
             const uint64_t f = frames.load(std::memory_order_relaxed), t = GetTickCount64();
-            if (!compWait.started && sourced) compWait.started = true, compWait.frame = f, compWait.ms = t;
-            if (compWait.started && f - compWait.frame >= kCompNoHandFrames &&
-                t - compWait.ms >= compNoHandMs.load(std::memory_order_relaxed))
-                comp_refuse(
-                    "the upscaler or focus AA took focus inputs from the focus textures and handed none back into "
-                    "them in 30 frames and 1 s from their first use",
-                    compNow.get());
+            const uint64_t waitAt = compModWaitFrame.load(std::memory_order_relaxed);
+            const int modWaits =
+                !compModWaitOffForTests.load(std::memory_order_relaxed) && waitAt && f + 1 <= waitAt + 2
+                    ? compModWaitWhy.load(std::memory_order_relaxed)
+                    : 0;
+            const HandVerdict v = compWait.step(sourced, modWaits, f, t, compNoHandMs.load(std::memory_order_relaxed));
+            if (v != HandVerdict::kKeep) {
+                logf(
+                    "d3d12 multiview: focus textures: set %ux%u refused: no hand-back %llu ms (%llu frames) after its "
+                    "first use, %s; %llu ms allowed for the mod's waits (last: %s)",
+                    compWait.w, compWait.h, static_cast<unsigned long long>(t - compWait.firstMs),
+                    static_cast<unsigned long long>(f - compWait.firstFrame),
+                    v == HandVerdict::kRefuseBound ? "the bound (10 s) though the mod still waits"
+                                                   : "30 frames and 1 s after one could be expected",
+                    static_cast<unsigned long long>(compWait.allowedMs), hand_wait_name(compWait.allowed));
+                comp_refuse(v == HandVerdict::kRefuseBound
+                                ? "the mod's upscaler said it waits but handed nothing back into the focus textures "
+                                  "in 10 s from their first use"
+                                : "the upscaler or focus AA took focus inputs from the focus textures and handed none "
+                                  "back into them in 30 frames and 1 s from when one could be expected",
+                            compNow.get());
+            }
         }
     }
     CompRefusal pending;
