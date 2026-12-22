@@ -19,6 +19,7 @@
 #include "engine/multiview/focus_cull_passes.h"
 #include "engine/multiview/post_chain.h"
 #include "engine/multiview/display_tail.h"
+#include "engine/multiview/focus_aa.h"
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/slice1_fresh.h"
@@ -657,6 +658,26 @@ void vram_kinds(int& optionalRefused, int& focusImageMade) {
 }
 bool vram_shedding() {
     return vramOver.load();
+}
+uint64_t vram_counted_for_tests(uint32_t what) {
+    return what < kVramFramegen + 1 ? vram_counted(static_cast<VramWhat>(what)) : 0;
+}
+void vram_book_for_tests(ID3D12Resource* r, uint32_t what, uint64_t bytes, bool tracked) {
+    if (what > kVramFramegen) return;
+    vramMade[what].fetch_add(bytes);
+    if (tracked) vram_alive(r, static_cast<VramWhat>(what), bytes);
+}
+int focus_aa_fsr_for_tests(int eye, bool& fsrOn) {
+    std::lock_guard<std::mutex> lock(aa.lock);
+    fsrOn = aa.fsrOk;
+    return aa.eyes[eye & 1].view ? 1 : 0;
+}
+void focus_aa_forget_for_tests() {
+    std::lock_guard<std::mutex> lock(aa.lock);
+    for (int e = 0; e < 2; ++e) {
+        aa_fsr_let_go(aa.eyes[e], e, "the tests");
+        aa.eyes[e].modWorked = aa.eyes[e].said = aa.eyes[e].saidMod = false;
+    }
 }
 void slice1_booked(const void* room, bool& drawn, bool& firstTarget) {
     AcquireSRWLockShared(&tallyLock);

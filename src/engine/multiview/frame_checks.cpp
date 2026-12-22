@@ -11,6 +11,7 @@
 #include "engine/multiview/slice1_fresh.h"
 #include "engine/multiview/slice_probe.h"
 #include "engine/multiview/final_pass.h"
+#include "engine/multiview/focus_aa.h"
 
 namespace simqvfr::mv12 {
 
@@ -321,19 +322,27 @@ void post_frame() {
     }
 }
 
-// Our video memory by kind: the rooms' second slices (live), the textures and tail made through the guard (focus AA's
-// net of those let go; the others as made); the mod's DLSS features and FSR's contexts aren't the core's to see.
+// Our video memory by kind: the rooms' second slices (live), the textures and tail made through the guard (alive now,
+// or "(made)": kinds still counted as made, never taken out when let go), focus AA's FSR contexts as measured when
+// made; the mod's DLSS features aren't the core's to see.
 std::string vram_footprint() {
     auto mb = [](uint64_t v) { return std::to_string((v + (1 << 19)) >> 20); };
     std::string t = "ours: rooms' second slices " + mb(roomSliceBytes.load()) + " MB (" +
                     std::to_string(roomsLive.load()) + " rooms, " + mb(roomBytes.load()) + " MB both slices)";
+    // (by VramWhat: counted while alive; the others as made)
+    constexpr bool kAlive[] = {true, true,  false, false, true, true, false, false,
+                               true, false, true,  true,  true, true, true};
+    static_assert(sizeof(kAlive) == sizeof(kVramNames) / sizeof(kVramNames[0]));
     for (uint32_t w = 0; w <= kVramCull; ++w) {
         if (w == kVramRoom || !vramMade[w].load()) continue;
-        t += std::string(", ") + kVramNames[w] + (w == kVramAa ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
+        t += std::string(", ") + kVramNames[w] + (kAlive[w] ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }
+    if (const int64_t n = aaFsrLive.load(); n > 0)
+        t += ", focus AA's FSR contexts " + std::to_string(n) + " (about " +
+             mb(static_cast<uint64_t>(std::max<int64_t>(aaFsrBytes.load(), 0))) + " MB as made)";
     if (const uint64_t c = compBytesLive.load()) t += ", focus textures " + mb(c) + " MB";
     if (const uint64_t u = post.upBytes.load()) t += " (+ " + mb(u) + " MB focus upscale output)";
-    return t + "; not counted: the mod's DLSS features, FSR's contexts";
+    return t + "; not counted: the mod's DLSS features";
 }
 
 // Each frame: the guard over time (VramGuard): past the guard only blocks new optional buffers of ours (vram_room_for);

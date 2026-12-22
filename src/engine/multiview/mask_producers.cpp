@@ -515,13 +515,15 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
                                         {1, 0},
                                         D3D12_TEXTURE_LAYOUT_UNKNOWN,
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal))
+            const uint64_t bytes = alloc_bytes(device.Get(), d);
+            if (!vram_room_for(device.Get(), bytes, kVramFinal))
                 return why = "our depth texture left out (the memory guard)", false;
             ComPtr<ID3D12Resource> t;
             Own own;
-            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
-                                                       IID_PPV_ARGS(&t))))
-                return why = "our depth texture refused (CreateCommittedResource)", false;
+            const HRESULT hr =
+                device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr, IID_PPV_ARGS(&t));
+            vram_alive(SUCCEEDED(hr) ? t.Get() : nullptr, kVramFinal, bytes);
+            if (FAILED(hr)) return why = "our depth texture refused (CreateCommittedResource)", false;
             bury(std::move(maskMs.tex));  // (lists recorded before may still use it)
             maskMs.tex = t, maskMs.w = w, maskMs.h = h;
             logf("d3d12 multiview: screen masks: our depth texture for a producer under MSAA made (%ux%u, R32_FLOAT)",

@@ -1008,7 +1008,11 @@ pass and switches them in. What each side does:
   newer core's is longer; an older one's shorter: decline what you can't read). It runs under the core's own-calls
   scope (your D3D12 calls there pass the core's hooks as they are) and its lock (one at a time, any render thread):
   never call `set_focus_upscaler` from inside it (the lock is held), and keep it short. Return 1 when `output` holds
-  your result; return 0 having recorded nothing, and FSR does that focus view. The call goes through your mod's crash
+  your result; return 0 having recorded nothing, and FSR does that focus view until your upscaler has done it once
+  (then no FSR in its place: switching pops). Once it has, that view's FSR context is let go (appended 2026-12-22: its
+  video memory back; made again only if FSR is wanted there, say you remove your upscaler; lines `focus aa: focus view
+  E: FSR context made (...): about N MB ...`, `... FSR context released (...)`, `focus aa: N FSR context(s) destroyed:
+  ...`). The call goes through your mod's crash
   guard like every other callback. **Ordering:** anything your upscaler needs made first (an NGX feature) goes on a
   list of your own; the game's list given to you is submitted later, possibly on another queue, so use it only once
   your list has completed (your fence's completed value on the CPU), and decline until then. With the flag the core

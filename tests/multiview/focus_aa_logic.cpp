@@ -208,6 +208,85 @@ void focus_aa_strict_checks() {
     check(pass,
           "focus aa strict: with the mod's upscaler asked for, a carried state and a waiting hand-back refused, "
           "a state never known always; declined: FSR, FSR failing too: none; no flag: FSR as before");
+
+    // ---- The FSR fallback's context: one eye frame by frame in focus_aa's order (start over, FSR alone made at once,
+    // the mod's upscaler, let go, FSR made where wanted). Rules: 0 this one; 1 before it (never let go); 2 a context
+    // missing starts over even with the strict flag; 3 FSR never made again once the mod's upscaler worked.
+    struct FsrEye {
+        bool ctx = false, modWorked = false;
+        int made = 0, released = 0, startOvers = 0, fsrRuns = 0, framesWithCtx = 0;
+    };
+    const auto fsrFrame = [](FsrEye& e, int rule, bool strict, bool haveUpscaler, bool modDoes, bool remade) {
+        const bool startOver = rule == 2 ? remade || !e.ctx : mv::focus_aa_start_over(remade, e.ctx, strict);
+        if (startOver) {
+            if (e.ctx) e.ctx = false, ++e.released;
+            ++e.startOvers;
+        }
+        if (!strict && !e.ctx) e.ctx = true, ++e.made;
+        const bool asked = strict && haveUpscaler;
+        const bool upscaled = asked && modDoes;
+        if (upscaled) e.modWorked = true;
+        if (rule != 1 && mv::focus_fsr_let_go(strict, upscaled, e.ctx)) e.ctx = false, ++e.released;
+        const bool wanted =
+            rule == 3 ? !upscaled && !(e.modWorked && strict) : mv::focus_fsr_wanted(upscaled, asked, e.modWorked);
+        if (wanted && !e.ctx) e.ctx = true, ++e.made;
+        if (wanted) ++e.fsrRuns;
+        e.framesWithCtx += e.ctx ? 1 : 0;
+    };
+    // ACE's start: its DLSS feature still being made (declined, FSR that frame), then DLSS every frame.
+    const auto aceStart = [&](FsrEye& e, int rule) {
+        fsrFrame(e, rule, true, true, false, true);
+        for (int i = 0; i < 29; ++i) fsrFrame(e, rule, true, true, true, false);
+    };
+    FsrEye now[4];
+    for (int rule = 0; rule < 4; ++rule) aceStart(now[rule], rule);
+    const bool letGo = now[0].made == 1 && now[0].released == 1 && !now[0].ctx && now[0].framesWithCtx == 1 &&
+                       now[0].fsrRuns == now[1].fsrRuns;
+    std::printf(
+        "d3d12 multiview gate focus aa fsr let go: made=%d released=%d live_at_end=%d frames_with_context=%d "
+        "fsr_runs=%d (before %d) -> %s\n",
+        now[0].made, now[0].released, now[0].ctx ? 1 : 0, now[0].framesWithCtx, now[0].fsrRuns, now[1].fsrRuns,
+        letGo ? "PASS" : "CHECK (the context kept, or made again while the upscaler works)");
+    std::printf(
+        "d3d12 multiview gate focus aa fsr let go control: the rule before it, live_at_end=%d frames_with_context=%d "
+        "-> %s\n",
+        now[1].ctx ? 1 : 0, now[1].framesWithCtx, now[1].ctx ? "FAIL as it must" : "CHECK (let go without the rule)");
+    check(letGo && now[1].ctx,
+          "focus aa fsr: the context let go once the mod's upscaler worked, never made again while it works");
+    // The history: started over as often as before the change (the same resets told to the upscaler: the same pixels).
+    const bool history = now[0].startOvers == now[1].startOvers && now[0].startOvers == 1;
+    std::printf("d3d12 multiview gate focus aa fsr history: starts over %d (before %d) -> %s\n", now[0].startOvers,
+                now[1].startOvers, history ? "PASS" : "CHECK (the release reset the history)");
+    std::printf(
+        "d3d12 multiview gate focus aa fsr history control: a missing context starting over with the flag, starts over "
+        "%d -> %s\n",
+        now[2].startOvers, now[2].startOvers > 1 ? "FAIL as it must" : "CHECK (no extra reset)");
+    check(history && now[2].startOvers > 1, "focus aa fsr: the release never resets the anti-aliasing history");
+    // Made again where FSR is really wanted, and FSR runs exactly where it ran before: the upscaler removed (FSR), set
+    // again and working (let go), declining for good after it worked (no FSR, as before), the flag dropped (FSR alone).
+    // (the flag dropped last: a view without a context then starts over, a fresh context's first frame told a reset; the
+    // rule before reused the context the upscaler had left unused)
+    const auto later = [&](FsrEye& e, int rule, int& startOversWithFlag) {
+        for (int i = 0; i < 3; ++i) fsrFrame(e, rule, true, false, false, false);
+        for (int i = 0; i < 3; ++i) fsrFrame(e, rule, true, true, true, false);
+        for (int i = 0; i < 3; ++i) fsrFrame(e, rule, true, true, false, false);
+        startOversWithFlag = e.startOvers;
+        for (int i = 0; i < 3; ++i) fsrFrame(e, rule, false, true, false, false);
+    };
+    int withFlag[4] = {};
+    for (int rule = 0; rule < 4; ++rule) later(now[rule], rule, withFlag[rule]);
+    const bool again = now[0].made == 3 && now[0].ctx && now[0].fsrRuns == now[1].fsrRuns && withFlag[0] == withFlag[1];
+    std::printf(
+        "d3d12 multiview gate focus aa fsr made again: made=%d released=%d live_at_end=%d fsr_runs=%d (before %d) "
+        "starts over with the flag %d (before %d) -> %s\n",
+        now[0].made, now[0].released, now[0].ctx ? 1 : 0, now[0].fsrRuns, now[1].fsrRuns, withFlag[0], withFlag[1],
+        again ? "PASS" : "CHECK (FSR not made where it ran before)");
+    std::printf(
+        "d3d12 multiview gate focus aa fsr made again control: never made again once let go, fsr_runs=%d (before %d) "
+        "-> %s\n",
+        now[3].fsrRuns, now[1].fsrRuns, now[3].fsrRuns != now[1].fsrRuns ? "FAIL as it must" : "CHECK (no difference)");
+    check(again && now[3].fsrRuns != now[1].fsrRuns,
+          "focus aa fsr: FSR made again when the upscaler is removed or the flag dropped; it runs where it ran before");
 }
 
 void focus_aa_mv_checks() {

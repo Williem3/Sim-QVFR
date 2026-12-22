@@ -123,6 +123,12 @@ inline void vram_unmade(uint32_t what, uint64_t bytes) {
     }
 }
 bool memory_info(ID3D12Device* d, DXGI_QUERY_VIDEO_MEMORY_INFO& local);
+// A texture of ours that vram_room_for booked `bytes` of `what` for: counted while it is alive (D3D12 releases an object
+// of ours held in its private data when it destroys it, which takes the bytes out), however it is let go (buried,
+// reset, replaced, the session's end). Null (not made): the booking taken out now.
+void vram_alive(ID3D12Resource* r, VramWhat what, uint64_t bytes);
+// Tests: the bytes counted for `what` now.
+uint64_t vram_counted(VramWhat what);
 
 // The bytes `desc` takes on `d` (0 when the device can't size it: D3D12 then decides).
 inline uint64_t alloc_bytes(ID3D12Device* d, const D3D12_RESOURCE_DESC& desc) {

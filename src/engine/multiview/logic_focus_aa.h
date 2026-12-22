@@ -264,6 +264,22 @@ inline FocusAaBy focus_aa_by(bool strict, bool haveUpscaler, bool upscalerDone, 
     if (strict && haveUpscaler && upscalerDone) return kAaByMod;
     return fsrDone ? kAaByFsr : kAaByNone;
 }
+// A focus view's FSR context, frame by frame (focus_aa). FSR alone (no strict flag): the context made at once, and a
+// view without one starts over (its history reset). With the mod's upscaler asked for (`strict`), FSR is only its
+// fallback: a view without a context is a normal state there and never starts over for it.
+inline bool focus_aa_start_over(bool remade, bool haveContext, bool strict) {
+    return remade || (!haveContext && !strict);
+}
+// FSR runs (its context made first when it has none) for a view the mod's upscaler didn't do, except once that upscaler
+// worked there and is still the one asked: no switching between them (it pops).
+inline bool focus_fsr_wanted(bool upscaled, bool asked, bool modWorked) {
+    return !upscaled && !(asked && modWorked);
+}
+// The context let go: the mod's upscaler did the view (strict only), so FSR won't run there while it is asked; made
+// again only when FSR is really wanted (the upscaler removed, or the strict flag dropped).
+inline bool focus_fsr_let_go(bool strict, bool upscaled, bool haveContext) {
+    return strict && upscaled && haveContext;
+}
 
 // Why a focus view's history goes (FSR's reset), or kAaKeep. The box's move since the last evaluation, in focus pixels
 // (`shift`: what a still point moved, added to every motion vector: (origin now - origin then) x density).

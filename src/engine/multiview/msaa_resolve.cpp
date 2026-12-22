@@ -112,8 +112,14 @@ bool msaa_ours(const D3D12_RESOURCE_DESC& gd, const char*& why) {
         FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
                                                IID_PPV_ARGS(&depth))) ||
         FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                               IID_PPV_ARGS(&cb))))
+                                               IID_PPV_ARGS(&cb)))) {
+        vram_unmade(kVramFinal, bytes);
         return why = "our textures refused (CreateCommittedResource)", false;
+    }
+    // (booked as one: each texture takes its part out when it goes)
+    vram_alive(out.Get(), kVramFinal, alloc_bytes(device.Get(), c));
+    vram_alive(hist.Get(), kVramFinal, alloc_bytes(device.Get(), c));
+    vram_alive(depth.Get(), kVramFinal, alloc_bytes(device.Get(), d));
     bury(std::move(msaaF.out));  // (lists recorded before may still read them)
     bury(std::move(msaaF.hist));
     bury(std::move(msaaF.depth));

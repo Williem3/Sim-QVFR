@@ -468,12 +468,15 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
             d.Alignment = 0;
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             Own own;
-            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramVeil)) {
+            const uint64_t bytes = alloc_bytes(device.Get(), d);
+            if (!vram_room_for(device.Get(), bytes, kVramVeil)) {
                 post.veils.erase(rec.resource);
                 return why = "our veil texture left out (memory guard)", false;
             }
-            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, made->state, nullptr,
-                                                       IID_PPV_ARGS(&made->ours)))) {
+            const HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, made->state, nullptr,
+                                                               IID_PPV_ARGS(&made->ours));
+            vram_alive(SUCCEEDED(hr) ? made->ours.Get() : nullptr, kVramVeil, bytes);
+            if (FAILED(hr)) {
                 post.veils.erase(rec.resource);
                 transient = kTrVeilMade;
                 return why = "our veil texture refused", false;

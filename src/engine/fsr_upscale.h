@@ -132,5 +132,7 @@ bool evaluate12(ID3D12GraphicsCommandList* list, View12* view, const Resources12
 inline constexpr unsigned long long kRetireFrames12 = 8;
 void release12(View12* view, unsigned long long frame);
 void collect12(unsigned long long frame);
+// How many given-up contexts a collect12(`frame`) would destroy now (for a caller that measures what they free).
+unsigned due12(unsigned long long frame);
 
 }  // namespace simqvfr::fsr

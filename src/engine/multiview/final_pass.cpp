@@ -280,12 +280,15 @@ bool final_texture(const Geometry& g, const PlainRtv& target, PostPlan& plan, co
             }
         }
         const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-        if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal)) {
+        const uint64_t bytes = alloc_bytes(device.Get(), d);
+        if (!vram_room_for(device.Get(), bytes, kVramFinal)) {
             why = "our texture left out (the video memory guard)";
             return false;
         }
-        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                   nullptr, IID_PPV_ARGS(&made)))) {
+        const HRESULT hr = device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&made));
+        vram_alive(SUCCEEDED(hr) ? made.Get() : nullptr, kVramFinal, bytes);
+        if (FAILED(hr)) {
             why = "our texture not made (CreateCommittedResource failed)";
             return false;
         }

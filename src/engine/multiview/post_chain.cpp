@@ -91,9 +91,13 @@ void scene_copy(List* l, ListState& s, ID3D12Resource* target) {
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             ComPtr<ID3D12Resource> made;
             Own own;
-            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal) ||
-                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
-                                                       IID_PPV_ARGS(&made)))) {
+            const uint64_t bytes = alloc_bytes(device.Get(), d);
+            if (vram_room_for(device.Get(), bytes, kVramFinal)) {
+                const HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                                   IID_PPV_ARGS(&made));
+                vram_alive(SUCCEEDED(hr) ? made.Get() : nullptr, kVramFinal, bytes);
+            }
+            if (!made) {
                 if (say(kSayScene, 16))
                     logf(
                         "d3d12 multiview: post: scene copy texture %llux%u fmt %d not made (the memory guard, or "
@@ -218,9 +222,12 @@ ID3D12Resource* up_texture(const Geometry& g, ID3D12Resource* scene, const char*
     ComPtr<ID3D12Resource> made;
     Own own;
     const uint64_t bytes = alloc_bytes(device.Get(), d);
-    if (!vram_room_for(device.Get(), bytes, kVramFinal) ||
-        FAILED(
-            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr, IID_PPV_ARGS(&made)))) {
+    if (vram_room_for(device.Get(), bytes, kVramFinal)) {
+        const HRESULT hr =
+            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr, IID_PPV_ARGS(&made));
+        vram_alive(SUCCEEDED(hr) ? made.Get() : nullptr, kVramFinal, bytes);
+    }
+    if (!made) {
         why = "focus upscale: our output texture not made (the memory guard, or refused)";
         return nullptr;
     }
@@ -351,10 +358,13 @@ void role_copy(List* l, ListState& s, ID3D12Resource* room, int role) {
             const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
             ComPtr<ID3D12Resource> made;
             Own own;
-            if (!vram_room_for(device.Get(), alloc_bytes(device.Get(), d), kVramFinal) ||
-                FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
-                                                       IID_PPV_ARGS(&made))))
-                return refuse("our texture not made (the memory guard, or refused)");
+            const uint64_t bytes = alloc_bytes(device.Get(), d);
+            if (vram_room_for(device.Get(), bytes, kVramFinal)) {
+                const HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSceneRest, nullptr,
+                                                                   IID_PPV_ARGS(&made));
+                vram_alive(SUCCEEDED(hr) ? made.Get() : nullptr, kVramFinal, bytes);
+            }
+            if (!made) return refuse("our texture not made (the memory guard, or refused)");
             bury(std::move(c.tex));
             c.tex = made;
             c.made = d;

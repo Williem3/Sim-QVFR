@@ -457,6 +457,54 @@ void vram_logic_checks() {
                     static_cast<unsigned long long>(wrapped >> 20), wrapped > clamped ? "FAIL as it must" : "CHECK");
         check(clamped == 0, "vram guard: a count of ours never wraps below 0");
     }
+    // Our textures counted while they live (vram_alive): the final pass's, a veil, the focus image's copy and the focus
+    // image (VramWhat 8, 1, 4, 5) booked, then out of the count once D3D12 destroys them. Control: one booked as before
+    // (as made only) stays counted after it is gone.
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    ComPtr<ID3D12Device> dev;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
+        check(false, "vram count: a WARP device");
+        return;
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 256,
+                                 256,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    const uint64_t bytes = dev->GetResourceAllocationInfo(0, 1, &td).SizeInBytes;
+    const auto lifetime = [&](uint32_t what, bool tracked, uint64_t& whileAlive) {
+        const uint64_t before = mv::vram_counted_for_tests(what);
+        ComPtr<ID3D12Resource> t;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                     IID_PPV_ARGS(&t));
+        mv::vram_book_for_tests(t.Get(), what, bytes, tracked);
+        whileAlive = mv::vram_counted_for_tests(what) - before;
+        t.Reset();
+        return mv::vram_counted_for_tests(what) - before;
+    };
+    bool fell = bytes > 0;
+    for (const uint32_t what : {8u, 1u, 4u, 5u}) {
+        uint64_t alive = 0;
+        const uint64_t after = lifetime(what, true, alive);
+        std::printf("  (vram count: kind %u: +%llu bytes while alive, +%llu after it is gone)\n", what,
+                    static_cast<unsigned long long>(alive), static_cast<unsigned long long>(after));
+        fell = fell && alive == bytes && after == 0;
+    }
+    uint64_t aliveOld = 0;
+    const uint64_t afterOld = lifetime(8u, false, aliveOld);
+    std::printf("d3d12 multiview gate vram count alive: 4 kinds, %llu bytes each counted while alive, 0 after -> %s\n",
+                static_cast<unsigned long long>(bytes), fell ? "PASS" : "CHECK (a count didn't fall on release)");
+    std::printf("d3d12 multiview gate vram count alive control: counted as made, +%llu bytes after it is gone -> %s\n",
+                static_cast<unsigned long long>(afterOld), afterOld == bytes ? "FAIL as it must" : "CHECK");
+    check(fell && afterOld == bytes, "vram count: our textures counted while they live, out of the count on release");
 }
 
 // Instance doubling's pure parts: the twin layout's step rates, a command signature's layout, the bytes copied, which
