@@ -1,4 +1,4 @@
-// Offline check of the focus views' home beyond slice 1 (engine/focus_home_logic.h, reported by d3d12_multiview.cpp's
+// Offline check of the focus views' home beyond slice 1 (engine/focus_home_logic.h, reported by engine/multiview/'s
 // "focus home: report:" line): three 2.0.6 players whose asked size didn't fit slice 1 get a companion texture drawn
 // at the asked size; a fitting setting stays in the slice; the 8192 px view limit and the memory guard upscale from the
 // largest size they leave; the hysteresis holds over dithering; bad inputs plan nothing or stay in bounds; and

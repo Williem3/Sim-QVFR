@@ -1,4 +1,4 @@
-// Focus culling's pure parts ([experiment] ace_multiview_focus_cull; d3d12_multiview.cpp "focus culling"), checked
+// Focus culling's pure parts ([experiment] ace_multiview_focus_cull; multiview/focus_cull.cpp), checked
 // offline (tests/d3d12_multiview_test.cpp): a game's GPU instance culling found by its shader's reflection, its
 // frustums remapped to the focus boxes, and the culled draw commands compared with the game's.
 //

@@ -118,7 +118,7 @@ inline FocusPlace focus_place(const Geometry& g, int e) {
     return p;
 }
 
-// Submit-time states (focus_aa's spliced work, d3d12_multiview.cpp aa_splice): a queue's book of the states its
+// Submit-time states (focus_aa's spliced work, engine/multiview/ aa_splice): a queue's book of the states its
 // submitted lists' explicit barriers left, in submission order. A list's end states (its last barrier per subresource;
 // UINT32_MAX: all of them) applied in order give each subresource's state at the start of the next list on that
 // queue, exactly: an explicit barrier's state survives ExecuteCommandLists on a texture (rooms are; a promoted state

@@ -1,0 +1,157 @@
+// What other files use from live_consts.cpp.
+#pragma once
+
+#include "engine/multiview/common.h"
+#include "engine/multiview/core.h"
+#include "engine/multiview/hook_entries.h"
+#include "engine/multiview/view_records.h"
+#include "engine/multiview/focus_textures.h"
+#include "engine/multiview/live_eyes.h"
+
+namespace simqvfr::mv12 {
+namespace impl {
+
+extern SRWLOCK liveRulesLock;
+extern std::shared_ptr<const std::vector<LiveRule>> liveRules;
+extern std::atomic<uint64_t> liveRulesGen;
+// Each pipeline's shaders as made (hash, stage, the CBVs they bind), and its plan for the root signature last bound.
+struct LivePipe {
+    LiveShader sh[2];
+    uint32_t n = 0;
+    ID3D12RootSignature* planRoot = nullptr;
+    uint64_t planGen = 0;
+    std::shared_ptr<const LivePlan> plan;
+    // (a compute shader a DIVISOR rule names) its bytecode, and the eyes' twins made from it at the first live dispatch
+    // with each root signature (tried once each, null kept for a refusal; a few roots at most)
+    std::shared_ptr<const std::vector<uint8_t>> cs;
+    std::vector<std::pair<ID3D12RootSignature*, ComPtr<ID3D12PipelineState>>> twins;
+    uint64_t generation = 0;  // (its release sentinel's: a record made again at the address isn't dropped by the old)
+};
+extern SRWLOCK livePipesLock;
+extern std::unordered_map<const void*, LivePipe> livePipes;
+extern std::atomic<uint64_t> livePipeGeneration, livePipesDropped;
+extern std::mutex liveGpuLock;
+extern ComPtr<ID3D12Resource> livePatchBuf[2];
+extern ComPtr<ID3D12RootSignature> livePatchRoot;
+extern ComPtr<ID3D12PipelineState> livePatchPso;
+extern std::shared_ptr<HeapRec> livePatchRing[2];
+extern std::atomic<uint64_t> liveCopies, liveCopyBytes, liveBoundCalls, liveConstWords, liveRoomShort;
+extern std::atomic<int> liveSticky;
+extern std::atomic<uint64_t> liveStickyShader;
+extern std::atomic<bool> liveControl;
+
+// A pass the region can't serve: the launch size from the next frame on, until the periphery is asked again (logged
+// once, naming the shader).
+inline void live_hold_pass(LiveHold why, uint64_t shader, const char* detail) {
+    int none = 0;
+    if (!liveSticky.compare_exchange_strong(none, static_cast<int>(why))) return;
+    liveStickyShader.store(shader, std::memory_order_relaxed);
+    logf("d3d12 multiview: live eyes: shader %016llx: %s: the launch size held from the next frame on (%s)",
+         static_cast<unsigned long long>(shader), detail, live_hold_name(why));
+}
+extern std::mutex liveCodeLock;
+extern std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> liveCode;
+extern std::mutex liveDeclaredLock;
+extern std::unordered_map<uint64_t, uint32_t> liveDeclared;
+extern std::atomic<uint64_t> liveDeclaredOnWorker, liveDeclaredOnRender;
+extern std::atomic<bool> liveDeclaredWorkerOff;
+struct LiveDeclWork {
+    uint64_t hash = 0;
+    std::shared_ptr<const std::vector<uint8_t>> code;
+    std::vector<uint32_t> keys;
+};
+extern std::mutex liveDeclQueueLock;
+extern std::condition_variable liveDeclWake;
+extern std::deque<LiveDeclWork> liveDeclQueue;
+void live_declared_queue(uint64_t hash, std::shared_ptr<const std::vector<uint8_t>> code, std::vector<uint32_t> keys);
+uint32_t live_declared_rows(const LiveShader& sh, uint32_t space, uint32_t reg);
+std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);  // (below)
+const LivePlan* live_plan_of(ListState& s, bool compute);
+
+void restore_compute(List* l, const ListState& s);  // (below)
+bool ring_take(ListState& s, const std::shared_ptr<HeapRec>& heap, uint32_t n, uint32_t& at);  // (below)
+extern std::atomic<uint64_t> liveCopiesStale;
+void live_written(ListState& s, ID3D12Resource* dst, UINT64 offset, UINT64 bytes);
+
+// The game's buffers as made while live eyes are on (committed and placed): start -> end of each GPU range, forgotten
+// when the buffer is released (its sentinel), a new one taking the place of any it overlaps (an aliased placed one).
+// How many bytes lie from `va` to its buffer's end; 0: not known.
+struct LiveBuf {
+    D3D12_GPU_VIRTUAL_ADDRESS end = 0;
+    const void* buffer = nullptr;
+};
+extern std::map<D3D12_GPU_VIRTUAL_ADDRESS, LiveBuf> liveBufs;
+extern std::atomic<uint64_t> liveTwinDispatches;
+
+// What live_bind changed, put back after the eyes' call.
+struct LiveBound {
+    struct Param {
+        uint32_t index = 0;
+        uint8_t kind = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+        uint32_t at = 0, n = 0;  // (root constants: the words set)
+        uint32_t words[kLiveMaxOps * 4] = {};
+    };
+    Param p[8];
+    uint32_t n = 0;
+    ID3D12PipelineState* twin = nullptr;  // (DIVISOR edits) the eyes' twin bound for the call
+};
+void grp_param(ListState& s, UINT index, uint8_t kind, UINT64 v);  // (focus groups' record of root arguments: below)
+void live_unknown_draw(ListState& s);                              // (below)
+void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBound& b);
+void live_unbind(List* l, bool compute, const LiveBound& b);
+// An eye call: drawn or dispatched with the live constants (graphics: only into room targets, the passes the region
+// draws; compute: every dispatch a rule names). At the launch size, or with no rules, nothing more than the call.
+template <class F>
+void live_call(List* l, ListState& s, bool compute, F&& f) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
+        !live_list(s, le)) {
+        f();
+        return;
+    }
+    LiveBound b;
+    live_bind(l, s, compute, le, b);
+    if (b.twin) {  // (after the copies: live_copy puts the game's pipeline back)
+        Own own;
+        psoOriginal(l, b.twin);
+        liveTwinDispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    f();
+    if (b.twin) {
+        Own own;
+        psoOriginal(l, s.gamePso);
+    }
+    live_unbind(l, compute, b);
+}
+// Live and a plan that patches: why its eyes can't get their own constants here (the launch size from the next frame).
+inline bool live_patching(ListState& s, bool compute, const LivePlan*& plan) {
+    LiveEyes le;
+    plan = nullptr;
+    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
+        !live_list(s, le))
+        return false;
+    plan = live_plan_of(s, compute);
+    return plan && plan->known && !plan->params.empty();
+}
+// A stereo draw drawn as one call for the eyes and focus views (focus textures off for its pass): one set of
+// constants for both.
+inline void live_shared(ListState& s) {
+    const LivePlan* plan = nullptr;
+    if (live_patching(s, false, plan))
+        live_hold_pass(LiveHold::kPass, plan->shader,
+                       "its eyes and focus views are drawn in one call (one constant buffer for both)");
+}
+// An ExecuteIndirect whose commands set a root argument the plan patches (each command's own value: not ours).
+inline void live_signature_sets(ListState& s, bool compute, const IndirectLayout& lay) {
+    const LivePlan* plan = nullptr;
+    if (!live_patching(s, compute, plan)) return;
+    for (uint8_t i = 0; i < lay.setN && i < kIndirectMostSets; ++i)
+        for (const LiveParam& p : plan->params)
+            if ((lay.sets[i].what == kSetConsts || lay.sets[i].what == kSetCbv) && lay.sets[i].index == p.index)
+                return live_hold_pass(LiveHold::kPass, plan->shader,
+                                      "an ExecuteIndirect's commands set a root argument its rules patch");
+}
+
+}  // namespace impl
+}  // namespace simqvfr::mv12

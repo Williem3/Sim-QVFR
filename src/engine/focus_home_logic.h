@@ -1,6 +1,6 @@
 // Where the D3D12 multi-view service's focus views would live if slice 1 of the game's eye targets didn't limit them
 // (the "focus home"): kept in the slice, in a companion texture of their own, or upscaled from the largest size the
-// limits leave. Pure, tested offline (tests/focus_home_test.cpp). For now only reported (d3d12_multiview.cpp's
+// limits leave. Pure, tested offline (tests/focus_home_test.cpp). For now only reported (engine/multiview/'s
 // "focus home: report:" line): nothing is drawn differently. No D3D12 objects here.
 #pragma once
 

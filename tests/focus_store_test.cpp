@@ -1,4 +1,4 @@
-// Offline check of the focus store (engine/focus_store_logic.h): where d3d12_multiview.cpp finds a room texture's focus
+// Offline check of the focus store (engine/focus_store_logic.h): where engine/multiview/ finds a room texture's focus
 // views. A room's layout gives the subresource indices and views the code used before it asked (slice 1 of a two-slice
 // array, D3D12's numbering) for every mip, sample count, format and depth flag; a one-slice layout gives plain 2D views
 // of slice 0. Each rung prints its verdict line and a control.

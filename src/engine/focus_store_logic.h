@@ -1,6 +1,6 @@
 // Where a room texture's focus views are stored (the "focus store"): today slice 1 of the room texture itself, so a
 // focus view is capped at the eye's size. The pure parts: a mip's subresource index there, and the views of it the
-// stereo passes, clears and copies use. d3d12_multiview.cpp asks focus_store() for the place instead of assuming slice 1;
+// stereo passes, clears and copies use. engine/multiview/ asks focus_store() for the place instead of assuming slice 1;
 // a texture of the focus views' own (one slice) would be the same calls with another layout. No D3D12 objects here;
 // tested offline (tests/focus_store_test.cpp).
 #pragma once
