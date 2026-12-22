@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -15,6 +17,7 @@
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "games/ace/live_constants.h"
 #include "games/ace/live_eyes.h"
+#include "probe/live_dlss.h"
 #include "test_util.h"
 
 namespace {
@@ -112,37 +115,58 @@ void hold_checks() {
                       mv::live_hold(true, true, 2076, 1667, true) == H::kFramegen &&
                       mv::live_hold(true, true, 2076, 1667, false, false) == H::kNoSlots &&
                       mv::live_hold(true, true, 2076, 1667, false) == H::kNone;
+    // ACE's: every reason from what it really does, in the menu's order; the default (all served, DLAA seen) live.
     ace::LiveEyesInputs in;
-    const char* now = ace::live_eyes_hold(in);
-    in.passesResized = true;
+    const bool resizedDefault = ace::kLiveEyesPassesResized && in.passesResized && in.dlssSeen && in.regionKnown;
     const char* ready = ace::live_eyes_hold(in);
-    in.msaa = true;
-    const char* msaa = ace::live_eyes_hold(in);
-    in.msaa = false;
-    in.fsr = true;
-    const char* fsr = ace::live_eyes_hold(in);
-    // (the menu's codes, SQVFR_LIVE_HOLD_*: the same order)
-    ace::LiveEyesInputs c;
-    const int codeNow = ace::live_eyes_hold_code(c);
-    c.passesResized = true;
-    const int codeReady = ace::live_eyes_hold_code(c);
-    c.msaa = true;
-    const int codeMsaa = ace::live_eyes_hold_code(c);
-    c.msaa = false, c.fsr = true;
-    const int codeFsr = ace::live_eyes_hold_code(c);
-    c.fsr = false, c.framegen = true;
-    const int codeFg = ace::live_eyes_hold_code(c);
-    const bool codes = codeNow == 1 && codeReady == 0 && codeMsaa == 2 && codeFsr == 3 && codeFg == 4;
-    std::printf("live-eyes gate hold codes: now=%d resized=%d msaa=%d fsr=%d framegen=%d -> %s\n", codeNow, codeReady,
-                codeMsaa, codeFsr, codeFg, codes ? "PASS" : "CHECK");
-    check(codes, "live eyes: the menu's hold codes follow live_eyes_hold's reasons");
-    const bool ok = core && now && !ready && msaa && fsr && msaa != fsr;
-    std::printf("live-eyes gate holds: core=%d ace_now=\"%s\" resized=%s msaa=%d fsr=%d -> %s\n", core ? 1 : 0,
-                now ? now : "", ready ? ready : "(none)", msaa ? 1 : 0, fsr ? 1 : 0, ok ? "PASS" : "CHECK");
+    struct Case {
+        const char* name;
+        void (*set)(ace::LiveEyesInputs&);
+        int code;
+    };
+    const Case cases[] = {
+        {"passes", [](ace::LiveEyesInputs& x) { x.passesResized = false; }, 1},
+        {"no region", [](ace::LiveEyesInputs& x) { x.regionKnown = false; }, 1},
+        {"msaa", [](ace::LiveEyesInputs& x) { x.msaa = true; }, 2},
+        {"fsr", [](ace::LiveEyesInputs& x) { x.fsr = true; }, 3},
+        {"dlss mode", [](ace::LiveEyesInputs& x) { x.dlssBelow = true; }, 5},
+        {"no dlss", [](ace::LiveEyesInputs& x) { x.dlssSeen = false; }, 6},
+        {"mv unknown", [](ace::LiveEyesInputs& x) { x.mvUnknown = true; }, 1},
+        {"framegen", [](ace::LiveEyesInputs& x) { x.framegen = true; }, 4},
+    };
+    int wrong = 0;
+    for (const Case& k : cases) {
+        ace::LiveEyesInputs x;
+        k.set(x);
+        const char* why = ace::live_eyes_hold(x);
+        const int code = ace::live_eyes_hold_code(x);
+        const bool ok = why && code == k.code;
+        wrong += ok ? 0 : 1;
+        std::printf("     hold %-10s code=%d \"%s\"%s\n", k.name, code, why ? why : "(none)", ok ? "" : "  <- CHECK");
+    }
+    // (MSAA with DLSS below DLAA: MSAA named first, as the menu's order)
+    ace::LiveEyesInputs both;
+    both.msaa = both.dlssBelow = true;
+    const bool order = ace::live_eyes_hold_code(both) == 2;
+    // A counter that rose within 2 s runs; its first reading is a baseline, not a run.
+    ace::LiveSeen seen;
+    const bool base = !ace::live_running(seen, 5, 1000);
+    const bool rose = ace::live_running(seen, 6, 1500) && ace::live_running(seen, 6, 3000);
+    const bool stopped = !ace::live_running(seen, 6, 3600);
+    const bool running = base && rose && stopped;
+    const bool ok = core && resizedDefault && !ready && wrong == 0 && order && running;
+    std::printf(
+        "live-eyes gate holds: core=%d ace default live=%d (%s), %zu reasons wrong=%d, msaa first=%d, running by a "
+        "counter=%d -> %s\n",
+        core ? 1 : 0, resizedDefault ? 1 : 0, ready ? ready : "none", std::size(cases), wrong, order ? 1 : 0,
+        running ? 1 : 0, ok ? "PASS" : "CHECK");
     check(ok,
-          "live eyes: the key, the opt-in, frame generation hold the launch size; ACE holds until its passes are "
-          "resized, then for MSAA and FSR");
-    std::printf("live-eyes gate holds control: ACE's passes as they are, drawn live=%d -> %s\n", now ? 0 : 1,
+          "live eyes: the key, the opt-in, frame generation hold the launch size; ACE live with its DLAA served, held "
+          "for its MSAA, FSR, a DLSS mode below DLAA, no DLSS seen, frame generation, each with the menu's code");
+    ace::LiveEyesInputs old;
+    old.passesResized = false;
+    const char* now = ace::live_eyes_hold(old);
+    std::printf("live-eyes gate holds control: ACE's passes as they were, drawn live=%d -> %s\n", now ? 0 : 1,
                 now ? "FAIL as it must" : "CHECK");
     check(now != nullptr, "live eyes: the control: ACE's passes not resized never go live");
 }
@@ -692,6 +716,184 @@ void jitter_bias_checks() {
                 caught ? "FAIL as it must" : "CHECK");
     check(caught, "live eyes: the control: a rule on the mip bias is seen");
 }
+// ACE's own DLAA on a live region (probe/live_dlss.h), at its launch eye 2076x1667 and the run's told values (jitter
+// 0.25,-0.3889, MV scale 1,1, reset 0): the jitter told in the region's pixels, the vectors' scale only when uv, a reset
+// on the evaluation the region changed for (each eye once), the game's values back after; at the launch size nothing.
+struct FakeBag {
+    float f[4] = {};
+    int reset = 0;
+    int sets = 0;
+    void set_f(simqvfr::live_dlss::Key k, float v) { f[k] = v, ++sets; }
+    void set_i(simqvfr::live_dlss::Key, int v) { reset = v, ++sets; }
+};
+void dlss_checks() {
+    namespace ld = simqvfr::live_dlss;
+    ld::Told told;
+    told.jitter[0] = 0.25f, told.jitter[1] = -0.3889f;
+    const auto bag_of = [&]() {
+        FakeBag b;
+        b.f[ld::kJitterX] = told.jitter[0], b.f[ld::kJitterY] = told.jitter[1];
+        b.f[ld::kMvScaleX] = told.mvScale[0], b.f[ld::kMvScaleY] = told.mvScale[1];
+        b.reset = told.reset;
+        return b;
+    };
+    const ld::Region launch{2076, 1667, 0, 0};
+    const mv::LiveEyes h = mv::live_eye_size(2076, 1667, 0.5, 0.5), q = mv::live_eye_size(2076, 1667, 0.75, 0.75);
+    const ld::Region half{2076, 1667, h.w, h.h}, three{2076, 1667, q.w, q.h};
+    ld::EyeSeen seen[2];
+    // Frame 1 at the launch size, 2 at 50% (both eyes), 3 at 50%, 4 at 75%, 5 back at the launch size.
+    const ld::Region frames[5] = {launch, half, half, three, launch};
+    int wrong = 0, resets = 0;
+    for (int fr = 0; fr < 5; ++fr)
+        for (int eye = 0; eye < 2; ++eye) {
+            FakeBag b = bag_of();
+            const ld::Fix f = ld::plan(frames[fr], told, seen[eye]);
+            ld::apply(b, f);
+            const float wantX = static_cast<float>(told.jitter[0] * frames[fr].fx()),
+                        wantY = static_cast<float>(told.jitter[1] * frames[fr].fy());
+            const bool resetWanted = fr == 1 || fr == 3 || fr == 4;
+            const bool told1 = b.f[ld::kJitterX] == wantX && b.f[ld::kJitterY] == wantY &&
+                               b.reset == (resetWanted ? 1 : 0) && b.f[ld::kMvScaleX] == 1.0f;
+            ld::restore(b, told, f);
+            const bool back =
+                b.f[ld::kJitterX] == told.jitter[0] && b.f[ld::kJitterY] == told.jitter[1] && b.reset == told.reset;
+            const bool none = fr != 0 || b.sets == 0;  // (the launch size before any change: nothing set at all)
+            wrong += told1 && back && none ? 0 : 1;
+            resets += f.setReset ? 1 : 0;
+        }
+    // ACE's stereo x factor: its told x is twice what it draws (0.375 told for 0.1875); the share applies on top.
+    ld::EyeSeen s2;
+    ld::Told stereo = told;
+    stereo.jitter[0] = 0.375f;
+    const ld::Fix sf = ld::plan(half, stereo, s2, {}, 0.5f);
+    const bool stereoOk = std::fabs(sf.jitter[0] - 0.1875f * static_cast<float>(half.fx())) < 1e-6f;
+    // The vectors in uv (a scale of the launch eye): the scale becomes the region's size; an unknown one is left.
+    ld::EyeSeen s3, s4;
+    ld::Told uv = told;
+    uv.mvScale[0] = 2076, uv.mvScale[1] = -1667;
+    const ld::Fix uf = ld::plan(half, uv, s3);
+    ld::Told odd = told;
+    odd.mvScale[0] = 3.0f, odd.mvScale[1] = 3.0f;
+    const ld::Fix of = ld::plan(half, odd, s4);
+    const bool mvOk = uf.unit == ld::MvUnit::kUv && uf.setMv && uf.mvScale[0] == static_cast<float>(h.w) &&
+                      uf.mvScale[1] == -static_cast<float>(h.h) && of.unit == ld::MvUnit::kUnknown && !of.setMv &&
+                      ld::mv_unit(told, half) == ld::MvUnit::kPixels;
+    const bool ok = wrong == 0 && resets == 6 && stereoOk && mvOk;
+    std::printf(
+        "live-eyes gate dlaa told: 5 frames x 2 eyes (launch, 50%%, 50%%, 75%%, launch) wrong=%d, resets=%d (3 changes "
+        "x 2 eyes), jitter at 50%% %.4f,%.4f, stereo x 0.375->%.4f, uv scale 2076,-1667 -> %.0f,%.0f, unknown kept=%d "
+        "-> %s\n",
+        wrong, resets, told.jitter[0] * half.fx(), told.jitter[1] * half.fy(), sf.jitter[0], uf.mvScale[0],
+        uf.mvScale[1], of.setMv ? 0 : 1, ok ? "PASS" : "CHECK");
+    check(ok,
+          "live eyes: ACE's DLAA told its jitter in the region's pixels, a reset once per eye per change, its values "
+          "back after, nothing at the launch size");
+    // Controls: jitter not scaled, reset not told, values not put back.
+    int ctlJitter = 0, ctlReset = 0, ctlRestore = 0;
+    {
+        ld::EyeSeen a, b, c;
+        ld::plan(launch, told, b);
+        FakeBag x = bag_of();
+        ld::Controls noJ;
+        noJ.jitter = false;
+        ld::apply(x, ld::plan(half, told, a, noJ));
+        ctlJitter = x.f[ld::kJitterX] == told.jitter[0] ? 1 : 0;
+        ld::Controls noR;
+        noR.reset = false;
+        FakeBag y = bag_of();
+        ld::apply(y, ld::plan(half, told, b, noR));
+        ctlReset = y.reset == 0 ? 1 : 0;
+        ld::Controls noB;
+        noB.restore = false;
+        FakeBag z = bag_of();
+        const ld::Fix zf = ld::plan(half, told, c, noB);
+        ld::apply(z, zf);
+        ld::restore(z, told, zf, noB);
+        ctlRestore = z.f[ld::kJitterX] != told.jitter[0] ? 1 : 0;
+    }
+    std::printf(
+        "live-eyes gate dlaa told control: jitter not scaled told=ACE's %d, reset not told on a change %d, values not "
+        "put back left changed %d -> %s\n",
+        ctlJitter, ctlReset, ctlRestore, ctlJitter && ctlReset && ctlRestore ? "FAIL as it must" : "CHECK");
+    check(ctlJitter && ctlReset && ctlRestore, "live eyes: the controls: each part of the fix left out shows");
+}
+
+// ACE's per-eye copies at its launch eye (atlas 4152x1667, dlss_*_viewN 2076x1667) and 50%: out of the atlas the
+// right eye's box moves to x 1024 and lands at 0,0; back in, the texture's 0,0 corner lands at x 1024; the outside of
+// an eye texture is its right strip and the strip below. Refused: a texture of another size, a box over both eyes.
+void eye_copy_checks() {
+    const mv::LiveEyes le = mv::live_eye_size(2076, 1667, 0.5, 0.5);
+    UINT ox = 0, oy = 0;
+    D3D12_BOX ob{};
+    bool empty = false;
+    const char* why = nullptr;
+    const D3D12_BOX right{2076, 0, 0, 4152, 1667, 1};
+    const bool out1 = mv::live_move_eye_copy(le, true, 4152, 1667, 2076, 1667, 0, 0, &right, ox, oy, ob, empty, why) &&
+                      ox == 0 && oy == 0 && ob.left == le.w && ob.right == 2 * le.w && ob.bottom == le.h;
+    const D3D12_BOX left{0, 0, 0, 2076, 1667, 1};
+    const bool out0 = mv::live_move_eye_copy(le, true, 4152, 1667, 2076, 1667, 0, 0, &left, ox, oy, ob, empty, why) &&
+                      ob.left == 0 && ob.right == le.w;
+    const bool back1 =
+        mv::live_move_eye_copy(le, false, 4152, 1667, 2076, 1667, 2076, 0, &left, ox, oy, ob, empty, why) &&
+        ox == le.w && oy == 0 && ob.left == 0 && ob.right == le.w && ob.bottom == le.h;
+    const bool backWhole =
+        mv::live_move_eye_copy(le, false, 4152, 1667, 2076, 1667, 2076, 0, nullptr, ox, oy, ob, empty, why) &&
+        ox == le.w && ob.right == le.w;
+    const D3D12_BOX both{1000, 0, 0, 3000, 1667, 1};
+    const bool spanRefused =
+        !mv::live_move_eye_copy(le, true, 4152, 1667, 2076, 1667, 0, 0, &both, ox, oy, ob, empty, why) && why;
+    const bool sizeRefused =
+        !mv::live_move_eye_copy(le, true, 4152, 1667, 1024, 1667, 0, 0, &left, ox, oy, ob, empty, why) && why;
+    D3D12_RECT outside[2] = {};
+    const uint32_t n = mv::live_outside_eye(le, 2076, 1667, outside);
+    const bool outsideOk = n == 2 && outside[0].left == static_cast<LONG>(le.w) && outside[0].right == 2076 &&
+                           outside[1].top == static_cast<LONG>(le.h) && outside[1].right == static_cast<LONG>(le.w);
+    const mv::LiveEyes off = mv::live_eye_size(2076, 1667, 1, 1);
+    const bool offNone = mv::live_outside_eye(off, 2076, 1667, outside) == 0;
+    const bool ok = out1 && out0 && back1 && backWhole && spanRefused && sizeRefused && outsideOk && offNone;
+    std::printf(
+        "live-eyes gate eye copies: 50%% (%ux%u) out right=%d left=%d, back right=%d whole=%d, span refused=%d, other "
+        "size refused=%d, outside rects=%u ok=%d, launch none=%d -> %s\n",
+        le.w, le.h, out1, out0, back1, backWhole, spanRefused, sizeRefused, n, outsideOk, offNone,
+        ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: ACE's per-eye copies moved between the region and its textures' top left");
+    // Control: the room-to-room rule (live_move_copy) on the same copy puts the right eye's corner at the region's x.
+    bool e2 = false;
+    const char* w2 = nullptr;
+    mv::live_move_copy(le, 4152, 1667, 4152, 1667, 0, 0, &right, ox, oy, ob, e2, w2);
+    const bool wrongPlace = ob.left == le.w && ob.right - ob.left == le.w && w2 == nullptr;
+    const bool ctl = !mv::live_move_eye_copy(le, true, 4152, 1667, 4152, 1667, 0, 0, &right, ox, oy, ob, empty, why);
+    std::printf(
+        "live-eyes gate eye copies control: an atlas-size texture taken as one eye refused=%d (room rule %d) -> "
+        "%s\n",
+        ctl ? 1 : 0, wrongPlace ? 1 : 0, ctl ? "FAIL as it must" : "CHECK");
+    check(ctl, "live eyes: the control: a texture that isn't one eye isn't moved as one");
+}
+
+// The packing shader's own reflection (d830c5ebb94c031e, 3de86a40: cBuffer cb0, 320 bytes) bounds our copy at 20 rows;
+// a cbuffer it doesn't bind: 0.
+void declared_checks() {
+    const std::string ir =
+        ";   } cBuffer;                                        ; Offset:    0 Size:   320\n"
+        ";\n"
+        "; }\n";
+    const std::string full = std::string(
+                                 "; Buffer Definitions:\n;\n; cbuffer cBuffer\n; {\n;\n;   struct hostlayout.cBuffer\n"
+                                 ";   {\n;       int2 resolution;                          ; Offset:  244\n") +
+                             ir +
+                             ";\n; Resource Bindings:\n;\n; Name                                 Type  Format         "
+                             "Dim      ID      HLSL Bind  Count\n; ------------------------------ ---------- ------- "
+                             "----------- ------- -------------- ------\n; cBuffer                           cbuffer   "
+                             "   NA          NA     CB0            cb0     1\n; bindlessTextures2DSpace           "
+                             "texture     f32          2d      T0      t0,space1unbounded\n;\ntarget datalayout\n";
+    const uint32_t rows = mv::cbuffer_declared_rows(full, 0, 0);
+    const uint32_t other = mv::cbuffer_declared_rows(full, 0, 1);
+    const uint32_t space = mv::cbuffer_declared_rows(full, 1, 0);
+    const bool ok = rows == 20 && other == 0 && space == 0;
+    std::printf("live-eyes gate declared rows: packing cb0=%u, b1=%u, b0 space1=%u -> %s\n", rows, other, space,
+                ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: a cbuffer's declared rows read from its shader's reflection");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -708,5 +910,8 @@ int SIM_QVFR_TEST_MAIN() {
     matrix_checks();
     groups_checks();
     jitter_bias_checks();
+    dlss_checks();
+    eye_copy_checks();
+    declared_checks();
     return test_result();
 }

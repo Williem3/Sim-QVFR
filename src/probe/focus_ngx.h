@@ -11,6 +11,8 @@
 #include <functional>
 #include <string>
 
+#include "live_dlss.h"
+
 namespace simqvfr::focus_ngx {
 
 // One of the game's DLSS evaluations, as its parameter bag held it.
@@ -104,6 +106,21 @@ void set_eye_live(uint64_t packed);
 // With it, when the game upscales: the region at the output size, ow | oh << 16 | outW << 32 | outH << 48 (0: the
 // output x the same share as the render size).
 void set_eye_live_out(uint64_t packed);
+// Live eyes with the game's own DLSS (live_dlss.h): `region` answers the region the game's work on a list is drawn
+// with (the core's list_eye_region; false: not known). While a region below the launch size is drawn for one of the
+// game's evaluations, the evaluate detour tells NGX the jitter in the region's pixels (and the vectors' scale when
+// they are in uv), a reset on the evaluation the region changed for, and puts the game's values back after its call.
+// No feature of ours, no handle swapped. Null: off (the game's evaluations as before).
+using LiveRegionOf = bool (*)(ID3D12GraphicsCommandList* list, live_dlss::Region& out);
+void set_live_region(LiveRegionOf region);
+struct LiveDlssStats {
+    uint64_t evaluations = 0;          // the game's evaluations seen with `region` set
+    uint64_t live = 0;                 // ... drawn with a region below the launch size
+    uint64_t corrected = 0;            // ... whose jitter NGX was told in the region's pixels
+    uint64_t resets = 0;               // ... told a reset for a region change
+    uint64_t mvUv = 0, mvUnknown = 0;  // live evaluations whose vectors' scale was uv (put right), or not understood
+};
+LiveDlssStats live_dlss_stats();
 // False once NGX has been shut down since the feature was made (the game does that on an upscaling change): the
 // feature is dead and must be made again.
 bool alive(const Feature* f);

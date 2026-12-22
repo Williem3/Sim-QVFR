@@ -29,7 +29,7 @@
 #include "../../mod_api/mod.hpp"
 #include "../../mod_api/mod_api.h"
 static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_LIVE_HOLD_FSR == 3 &&
-                  SQVFR_LIVE_HOLD_FRAMEGEN == 4,
+                  SQVFR_LIVE_HOLD_FRAMEGEN == 4 && SQVFR_LIVE_HOLD_DLSS_MODE == 5 && SQVFR_LIVE_HOLD_NO_DLSS == 6,
               "ace::live_eyes_hold_code's codes are the ABI's");
 #include "../../probe/focus_ngx.h"
 #include "../../probe/framegen_copy.h"
@@ -86,6 +86,8 @@ struct Multiview {
     bool debug = false;
     bool post = false;  // the focus image is ACE's final output (stage post)
     bool liveEyes = false;    // the core's live eyes offered (set_eye_region, drawn_eye_region)
+    bool liveRegion = false;  // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
+    std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
     ace::LiveFocusSize size;  // the box and density the frames are drawn with (set_size and set_box, live)
     ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
@@ -730,6 +732,76 @@ void dlss_frame_shift(float (&shift)[2][2]) {
     }
 }
 
+// Live eyes: the region ACE's work on a list is drawn with, for its DLSS evaluation on that list (focus_ngx's detour).
+bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region& out) {
+    uint32_t v[4] = {};
+    if (!mv.table || !mv.liveRegion || mv.table->list_eye_region(list, v) != 1) return false;
+    out = {v[0], v[1], v[2], v[3]};
+    return true;
+}
+// Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second.
+ace::LiveEyesInputs live_inputs_now() {
+    static ace::LiveSeen evals, msaa;
+    static ace::LiveEyesInputs last;
+    static ULONGLONG at = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (at && now - at < 250) return last;
+    at = now;
+    ace::LiveEyesInputs in;
+    in.framegen = mv.framegen;
+    in.regionKnown = mv.liveRegion;
+    const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
+    in.dlssSeen = ace::live_running(evals, simqvfr::focus_ngx::game_evaluations(), now);
+    in.dlssBelow = in.dlssSeen && dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, true);
+    in.msaa = mv.table && reaches(mv.table, &SqvfrD3D12MultiView::count) &&
+              ace::live_running(msaa, mv.table->count(SQVFR_MV12_GAME_MSAA_RESOLVES), now);
+    in.fsr = !in.dlssSeen && GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr;
+    const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
+    in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
+    last = in;
+    return in;
+}
+// Each frame: the hold sent again when it starts or ends (a hold that ends resumes the region with no relaunch), and
+// each second the share of ACE's evaluations told the region's jitter.
+void live_eyes_frame() {
+    if (!mv.table || !mv.liveEyes) return;
+    const ace::LiveEyesInputs in = live_inputs_now();
+    const char* hold = ace::live_eyes_hold(in);
+    static const char* said = "";
+    const double scale = mv.liveScale.load();
+    if (hold != said) {
+        if (scale < 0.995) {
+            if (hold)
+                simqvfr::logf("ace multiview: live eyes: the periphery (%.0f%%) held at the launch size: %s",
+                              scale * 100, hold);
+            else
+                simqvfr::logf("ace multiview: live eyes: the hold ended (%s): the periphery %.0f%% live again",
+                              *said ? said : "starting", scale * 100);
+        }
+        said = hold;
+        mv.table->set_eye_region(scale, scale, hold ? 1 : 0);
+    }
+    static ULONGLONG secondAt = 0;
+    static simqvfr::focus_ngx::LiveDlssStats last{};
+    const ULONGLONG now = GetTickCount64();
+    if (now - secondAt < 1000) return;
+    secondAt = now;
+    const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
+    const uint64_t n = st.evaluations - last.evaluations, live = st.live - last.live;
+    if (live || st.resets != last.resets)
+        simqvfr::logf(
+            "ace multiview: live eyes: dlss last second: %llu evaluation(s), %llu of a live region, %llu told the "
+            "region's jitter (%.0f%% of the live ones), %llu reset(s), %llu vector scale(s) put right, %llu not "
+            "understood",
+            static_cast<unsigned long long>(n), static_cast<unsigned long long>(live),
+            static_cast<unsigned long long>(st.corrected - last.corrected),
+            live ? 100.0 * static_cast<double>(st.corrected - last.corrected) / static_cast<double>(live) : 0.0,
+            static_cast<unsigned long long>(st.resets - last.resets),
+            static_cast<unsigned long long>(st.mvUv - last.mvUv),
+            static_cast<unsigned long long>(st.mvUnknown - last.mvUnknown));
+    last = st;
+}
+
 // The multi-view path needs ACE's DLSS at DLAA (dlaa_notice.h): checked a few times a second from frame_end, the notice
 // shown when ACE's DLSS renders below its output, again each minute while it does, and a short "back" one at DLAA.
 std::string utf8_of(const wchar_t* text) {
@@ -1015,7 +1087,19 @@ public:
                 mv.debug = start.debugImage != 0;
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 mv.liveEyes = start.liveEyes != 0;
-                if (mv.liveEyes) give_live_constants(t);
+                if (mv.liveEyes) {
+                    give_live_constants(t);
+                    // ACE's own DLAA told each evaluation's region (its jitter in the region's pixels, a reset on a
+                    // change): no feature of ours, its handle untouched.
+                    mv.liveRegion = reaches(t, &SqvfrD3D12MultiView::list_eye_region);
+                    if (mv.liveRegion) simqvfr::focus_ngx::set_live_region(&live_region_of);
+                    simqvfr::logf("ace multiview: live eyes: ACE's DLAA %s",
+                                  mv.liveRegion
+                                      ? "evaluates the region in its launch-size textures (its jitter and reset told "
+                                        "per evaluation by the core's list_eye_region, its values put back after)"
+                                      : "can't be told the region (this core has no list_eye_region): the launch "
+                                        "size holds");
+                }
                 if (focusDlss && (start.focusAa & SQVFR_FOCUS_AA_MOD_UPSCALER) &&
                     t->set_focus_upscaler(&strict_upscale, nullptr)) {
                     sd.on = true;
@@ -1222,6 +1306,7 @@ public:
         if (!mv.table) return simqvfr::replay_probe_frame_end();
         dlaa_notice_check();
         focus_textures_notice_check();
+        live_eyes_frame();
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
         if (ace::live_focus_said_differs(mv.said, mv.size)) {  // (once per live change, after set_size and set_box)
             const double boxY = ace::box_y_of(mv.size), scaleY = ace::scale_y_of(mv.size);
@@ -1289,9 +1374,8 @@ public:
     void set_eye_scale(double scale) override {
         if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);
         if (mv.liveEyes) {
-            ace::LiveEyesInputs in;
-            in.framegen = mv.framegen;
-            const char* hold = ace::live_eyes_hold(in);
+            mv.liveScale.store(scale);
+            const char* hold = ace::live_eyes_hold(live_inputs_now());
             static const char* saidHold = nullptr;
             if (hold && scale < 0.995 && hold != saidHold)
                 simqvfr::logf("ace multiview: live eyes: the periphery (%.0f%%) held at the launch size: %s",
@@ -1385,11 +1469,8 @@ public:
         out.focusPreset = d.focusPreset;
         out.focusRunning = d.focusRunning;
         out.focusRefusedScale = sd.refusedShare.load();  // (the mode NGX refused: DLAA until another is asked)
-        if (mv.table && mv.liveEyes) {  // why the eyes keep their launch size (set_eye_scale's hold), the menu's words
-            ace::LiveEyesInputs in;
-            in.framegen = mv.framegen;
-            out.liveHold = ace::live_eyes_hold_code(in);
-        }
+        if (mv.table && mv.liveEyes)  // why the eyes keep their launch size (set_eye_scale's hold), the menu's words
+            out.liveHold = ace::live_eyes_hold_code(live_inputs_now());
         return true;
     }
     bool allowed(const wchar_t* ini, std::string& why) override { return simqvfr::ace_fingerprints_start(ini, &why); }

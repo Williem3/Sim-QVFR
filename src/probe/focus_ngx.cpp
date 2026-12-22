@@ -73,6 +73,10 @@ bool right_own_inputs() { return false; }
 bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void set_eye_live_out(uint64_t) {}
+void set_live_region(LiveRegionOf) {}
+LiveDlssStats live_dlss_stats() {
+    return {};
+}
 void set_release_observer(ReleaseObserver) {}
 void set_after_evaluation(AfterEvaluation) {}
 bool evaluate(ID3D12GraphicsCommandList*, Feature*, const Inputs&) { return false; }
@@ -320,6 +324,11 @@ struct GameFeature {
 std::vector<GameFeature> gameFeatures;
 std::atomic<uint64_t> eyeLiveState{0};  // set_eye_live
 std::atomic<uint64_t> eyeLiveOut{0};    // set_eye_live_out
+// Live eyes with the game's own DLSS (set_live_region): each eye's last evaluated region, and the counts.
+std::atomic<LiveRegionOf> liveRegionOf{nullptr};
+SRWLOCK liveSeenLock = SRWLOCK_INIT;
+live_dlss::EyeSeen liveSeen[2];  // (under liveSeenLock)
+std::atomic<uint64_t> liveEvals{0}, liveLive{0}, liveCorrected{0}, liveResets{0}, liveMvUv{0}, liveMvUnknown{0};
 
 // The live region at the output size of a feature with output `outW` x `outH`: the probe's whole-block one when it was
 // worked out for this output, else the output x the render size's share.
@@ -1511,6 +1520,81 @@ NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int e
     return r;
 }
 
+// The game's parameter bag as live_dlss reads it (its keys to NGX's names).
+struct LiveBag {
+    Bag* b;
+    static const char* name(live_dlss::Key k) {
+        switch (k) {
+            case live_dlss::kJitterX:
+                return NVSDK_NGX_Parameter_Jitter_Offset_X;
+            case live_dlss::kJitterY:
+                return NVSDK_NGX_Parameter_Jitter_Offset_Y;
+            case live_dlss::kMvScaleX:
+                return NVSDK_NGX_Parameter_MV_Scale_X;
+            case live_dlss::kMvScaleY:
+                return NVSDK_NGX_Parameter_MV_Scale_Y;
+            case live_dlss::kReset:
+                return NVSDK_NGX_Parameter_Reset;
+        }
+        return NVSDK_NGX_Parameter_Reset;
+    }
+    void set_f(live_dlss::Key k, float v) { b->Set(name(k), v); }
+    void set_i(live_dlss::Key k, int v) { b->Set(name(k), v); }
+};
+// The fix applied at construction, the game's values back at destruction (the detour's return to the game).
+struct LiveRestore {
+    LiveBag bag;
+    live_dlss::Told told;
+    live_dlss::Fix fix;
+    LiveRestore(LiveBag b, const live_dlss::Told& t, const live_dlss::Fix& f) : bag(b), told(t), fix(f) {
+        live_dlss::apply(bag, fix);
+    }
+    ~LiveRestore() { live_dlss::restore(bag, told, fix); }
+    LiveRestore(const LiveRestore&) = delete;
+    LiveRestore& operator=(const LiveRestore&) = delete;
+};
+// Each of the game's evaluations with a region known: counted; one line per eye when its region starts or changes
+// (the sizes, the jitter told before and after, the vectors' unit, the reset, the boxes the core copies).
+void live_note(int eye, const live_dlss::Region& r, const live_dlss::Told& t, const live_dlss::Fix& f) {
+    liveEvals.fetch_add(1, std::memory_order_relaxed);
+    if (f.region) liveLive.fetch_add(1, std::memory_order_relaxed);
+    if (f.setJitter) liveCorrected.fetch_add(1, std::memory_order_relaxed);
+    if (f.setReset) liveResets.fetch_add(1, std::memory_order_relaxed);
+    if (f.setMv) liveMvUv.fetch_add(1, std::memory_order_relaxed);
+    if (f.region && f.unit == live_dlss::MvUnit::kUnknown) {
+        liveMvUnknown.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 2)
+            logf(
+                "focus dlss: live region: eye %d: the game's MV scale %.6g,%.6g is neither 1,1 (pixels) nor its launch "
+                "eye %ux%u (uv): left as told (the mod holds the launch size)",
+                eye, t.mvScale[0], t.mvScale[1], r.launchW, r.launchH);
+    }
+    static std::atomic<uint64_t> saidKey[2] = {};
+    const uint64_t key = (uint64_t{r.on() ? r.w : 0} | uint64_t{r.on() ? r.h : 0} << 16 | uint64_t{r.launchW} << 32 |
+                          uint64_t{r.launchH} << 48) +
+                         1;
+    if (saidKey[eye & 1].exchange(key) == key) return;
+    if (!f.region) {
+        logf(
+            "focus dlss: live region: eye %d: the launch size %ux%u again: the game's values as told (jitter "
+            "%.4f,%.4f), reset %d -> %d",
+            eye, r.launchW, r.launchH, t.jitter[0], t.jitter[1], t.reset, f.setReset ? f.reset : t.reset);
+        return;
+    }
+    const unsigned lw = r.w, lh = r.h;
+    logf(
+        "focus dlss: live region: eye %d: launch %ux%u -> live %ux%u (%.1f%% x %.1f%%): jitter told %.4f,%.4f -> "
+        "%.4f,%.4f; vectors %s, MV scale %.6g,%.6g -> %.6g,%.6g; reset %d -> %d; inputs %ux%u at 0,0 of the game's "
+        "%ux%u textures (from x %u of the atlas), output %ux%u at 0,0 back into the room at x %u; the game's values "
+        "put back after its call",
+        eye, r.launchW, r.launchH, lw, lh, r.fx() * 100, r.fy() * 100, t.jitter[0], t.jitter[1],
+        f.setJitter ? f.jitter[0] : t.jitter[0], f.setJitter ? f.jitter[1] : t.jitter[1],
+        live_dlss::mv_unit_name(f.unit), t.mvScale[0], t.mvScale[1], f.setMv ? f.mvScale[0] : t.mvScale[0],
+        f.setMv ? f.mvScale[1] : t.mvScale[1], t.reset, f.setReset ? f.reset : t.reset, lw, lh, r.launchW, r.launchH,
+        (eye & 1) * lw, lw, lh, (eye & 1) * lw);
+}
+
 thread_local int evaluateDepth = 0;  // this thread inside the game's NGX evaluation (our observer's calls included)
 struct EvaluateScope {
     EvaluateScope() { ++evaluateDepth; }
@@ -1614,9 +1698,31 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                      e.exposureScale, e.sharpness, e.hasFrameTime ? "" : "(unset) ", e.frameTime, e.reset,
                      describe(e.transparency).c_str(), describe(e.bias).c_str());
             }
+            // Live eyes with the game's own DLSS: its evaluation of a region drawn smaller than the launch size told
+            // in that region's pixels (live_dlss.h), the game's values put back after its call. Not with the replay's
+            // own live feature (eyeLiveState).
+            live_dlss::Told gameTold;
+            live_dlss::Fix liveFix;
+            const LiveRegionOf regionOf = liveRegionOf.load(std::memory_order_acquire);
+            if (regionOf && !eyeLiveState.load(std::memory_order_relaxed)) {
+                live_dlss::Region r;
+                if (regionOf(l, r)) {
+                    gameTold.jitter[0] = e.jitter[0];
+                    gameTold.jitter[1] = e.jitter[1];
+                    gameTold.mvScale[0] = e.motionScale[0];
+                    gameTold.mvScale[1] = e.motionScale[1];
+                    gameTold.reset = e.reset;
+                    AcquireSRWLockExclusive(&liveSeenLock);
+                    liveFix = live_dlss::plan(r, gameTold, liveSeen[eye], {}, jitterX.load());
+                    ReleaseSRWLockExclusive(&liveSeenLock);
+                    live_note(eye, r, gameTold, liveFix);
+                }
+            }
             // The horizontal jitter NGX is told, as really drawn (set_options): the kept evaluation holds the game's.
-            if (const float sx = jitterX.load(); sx != 1.0f)
+            if (const float sx = jitterX.load(); sx != 1.0f && !liveFix.setJitter)
                 const_cast<Bag*>(bag)->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, e.jitter[0] * sx);
+            // (applied now; the game's own values put back when this detour returns to the game, after its call)
+            const LiveRestore liveRestore(LiveBag{const_cast<Bag*>(bag)}, gameTold, liveFix);
             bool fresh = false;
             // The live periphery: the eye is drawn smaller, into the top left of its targets: the regions NGX is given,
             // and a feature of ours of that size. (The kept evaluation `e` holds the game's own values.)
@@ -2105,6 +2211,19 @@ uint64_t framegen_copies_made() { return fgMade.load(); }
 
 void set_eye_live(uint64_t packed) { eyeLiveState.store(packed, std::memory_order_relaxed); }
 void set_eye_live_out(uint64_t packed) { eyeLiveOut.store(packed, std::memory_order_relaxed); }
+void set_live_region(LiveRegionOf region) {
+    liveRegionOf.store(region, std::memory_order_release);
+}
+LiveDlssStats live_dlss_stats() {
+    LiveDlssStats st;
+    st.evaluations = liveEvals.load();
+    st.live = liveLive.load();
+    st.corrected = liveCorrected.load();
+    st.resets = liveResets.load();
+    st.mvUv = liveMvUv.load();
+    st.mvUnknown = liveMvUnknown.load();
+    return st;
+}
 
 bool evaluate(ID3D12GraphicsCommandList* list, Feature* f, const Inputs& in) {
     // held from the generation check to the end of the evaluation: a shutdown in between would free the bag and handle
