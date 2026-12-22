@@ -21515,6 +21515,22 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     ghost_logic_checks();
     ghost_depth_checks();
     service_checks();
+    {  // With ace_multiview_focus_upscale=0 the gate isn't run (nor its lines said). Control: the key on.
+        const int lines0 = log_count("focus upscale: gate:");
+        mv::set_focus_quality_keys(false, true, true);
+        uint64_t runsOff = 0, runsOn = 0;
+        const float offShare = mv::comp_share_for_tests(0.5f, runsOff) + mv::comp_share_for_tests(1.0f, runsOff);
+        const int linesOff = log_count("focus upscale: gate:") - lines0;
+        mv::set_focus_quality_keys(true, true, true);
+        (void)mv::comp_share_for_tests(0.5f, runsOn);
+        const bool ok = offShare == 2.0f && runsOff == 0 && linesOff == 0;
+        std::printf(
+            "d3d12 multiview gate focus upscale key off: shares %.2f (two calls), gate runs %llu, lines %d -> %s\n",
+            offShare, static_cast<unsigned long long>(runsOff), linesOff, ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus upscale key off control: the key on, gate runs %llu -> %s\n",
+                    static_cast<unsigned long long>(runsOn), runsOn == 1 ? "FAIL as it must" : "CHECK");
+        check(ok && runsOn == 1, "focus quality: with the upscale key off the gate isn't run");
+    }
     std::error_code gone;  // (this process's own caches: proc_temp)
     std::filesystem::remove_all(proc_temp(L"mv12-twin-cache"), gone);
     std::filesystem::remove_all(proc_temp(L"mv12-mask-cache"), gone);

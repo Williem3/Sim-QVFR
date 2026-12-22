@@ -544,6 +544,8 @@ void set_focus_textures(bool on);
 // workerOff: the control, every read on the render thread as before.
 uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& code, uint32_t space, uint32_t reg,
                                  uint64_t& onWorker, uint64_t& onRender);
+// (the tests) the share the focus views are drawn at for a render scale asked, and the focus upscale gate's runs it made.
+float comp_share_for_tests(float renderScale, uint64_t& gateRuns);
 void focus_textures_settle_ms(uint32_t ms);
 void focus_textures_fail_next(uint32_t n);
 ID3D12Resource* focus_texture_of(ID3D12Resource* room);

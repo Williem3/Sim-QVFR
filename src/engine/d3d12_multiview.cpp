@@ -24890,8 +24890,10 @@ bool game_draws_focus() {
                    sourced = compSourcedFrame.load(std::memory_order_relaxed);
     return (!scene && !sourced) || now <= scene + 3 || now <= sourced + 3;
 }
+std::atomic<uint64_t> upGateRuns{0};  // (the tests: the gate's runs)
 bool up_gate_now(bool asked) {
     if (upGateOpenForTests.load(std::memory_order_relaxed)) return true;
+    upGateRuns.fetch_add(1, std::memory_order_relaxed);
     const uint64_t ranMs[2] = {aaRanMs[0].load(std::memory_order_relaxed), aaRanMs[1].load(std::memory_order_relaxed)},
                    ranFrame[2] = {aaRanFrame[0].load(std::memory_order_relaxed),
                                   aaRanFrame[1].load(std::memory_order_relaxed)};
@@ -24923,8 +24925,10 @@ std::atomic<bool> upStaleGateForTests{false};  // (the tests' control: the gate 
 float comp_share(const Geometry& g) {
     const float asked = render_scale(g.renderScale);
     const bool key = focusUpscaleKey.load(std::memory_order_relaxed), below = key && asked < 1.0f;
-    // (each frame, DLAA too: the gate watches the eyes and is never stale when a lower mode comes back)
-    const bool open = below || !upStaleGateForTests.load(std::memory_order_relaxed) ? up_gate_now(below) : false;
+    // (each frame, DLAA too: the gate watches the eyes and is never stale when a lower mode comes back; with the key
+    // off focus quality never runs below DLAA: no gate, none of its lines)
+    const bool open =
+        key && (below || !upStaleGateForTests.load(std::memory_order_relaxed)) ? up_gate_now(below) : false;
     return below && !open ? 1.0f : key ? asked : 1.0f;
 }
 // The output size published with the frame: the set's (drawn below DLAA at focusW/H, its output outW/H), else what is
@@ -26428,6 +26432,14 @@ uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& cod
     onRender = liveDeclaredOnRender.load() - r0;
     liveDeclaredWorkerOff.store(false);
     return rows;
+}
+float comp_share_for_tests(float renderScale, uint64_t& gateRuns) {
+    Geometry g;
+    g.renderScale = renderScale;
+    const uint64_t r0 = upGateRuns.load();
+    const float share = comp_share(g);
+    gateRuns = upGateRuns.load() - r0;
+    return share;
 }
 void focus_textures_settle_ms(uint32_t ms) {
     compSettleMs.store(ms);
