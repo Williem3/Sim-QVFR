@@ -18830,16 +18830,25 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         mv::Geometry belowNow;
                         mv::geometry_latest(belowNow);
                         upArm = false;  // the trigger lost: 31 frames, a second, the gate's drop, 20 more frames
-                        // (the focus textures' settle time on: the frame the gate drops still draws with the set made
-                        // below DLAA, the full size's made 400 ms later)
-                        mv::focus_textures_settle_ms(400);
+                        // (the focus textures' settle time held long until the drop is seen: the frame the gate drops
+                        // still draws with the set made below DLAA; then 400 ms, the full size's made. Waited on the
+                        // gate's state, not a time: in a slow run the 31 frames alone took over a second, the drop
+                        // came among them and the full size's set was made before the frame looked at)
+                        mv::focus_textures_settle_ms(600000);
                         for (int i = 0; i < 31; ++i) frameUp(0.5f);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-                        frameUp(0.5f);
+                        int dropWaitMs = 0;
+                        while (mv::focus_upscale_state().off != mv::UpscaleOff::kNoFocusAa && dropWaitMs < 20000) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            dropWaitMs += 50;
+                            frameUp(0.5f);
+                        }
                         mv::Geometry dropped;
                         mv::geometry_latest(dropped);
                         const mv::UpscaleState droppedState = mv::focus_upscale_state();
                         const std::string droppedLine = log_last("focus upscale: off: focus AA hasn't run");
+                        std::printf("     focus quality dropped: the gate's drop seen %d ms after the 31 frames\n",
+                                    dropWaitMs);
+                        mv::focus_textures_settle_ms(400);
                         std::this_thread::sleep_for(std::chrono::milliseconds(450));
                         for (int i = 0; i < 20; ++i) frameUp(0.5f);
                         mv::focus_textures_settle_ms(0);
