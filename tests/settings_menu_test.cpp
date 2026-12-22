@@ -891,6 +891,51 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 "row shown=%d -> %s\n",
                 fMode ? 1 : 0, !fMode ? "CHECK (the row hidden)" : "FAIL as it must");
             check(rowsWrong == 0, "four views: the Focus views row and its note in each state the core reports");
+            // A focus size that waits: "(waits)" on Focus width, height and density with the reason on that page; the
+            // size and mode together (+8): one line for both, on both pages. Control: the mode alone waits (1): the
+            // size rows unmarked.
+            {
+                const auto sized = [&](int why, MenuPage page, MenuItem item) {
+                    SettingsMenu m = four;
+                    m.values.dlss.focusScale = 100;
+                    m.focusMode.off = FocusModeOff::Waiting;
+                    m.focusMode.waitWhy = why;
+                    m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 1640;
+                    go(m, page);
+                    pick(m, item);
+                    return std::make_pair(line_of(m, item), m);
+                };
+                const auto [width, mw] = sized(5, MenuPage::Foveation, MenuItem::Width);
+                const auto [height, mh] = sized(5, MenuPage::Foveation, MenuItem::Height);
+                const auto [density, md] = sized(5, MenuPage::Picture, MenuItem::Density);
+                const auto [both, mb] = sized(13, MenuPage::Foveation, MenuItem::Width);
+                const auto [bothDlss, mbd] = sized(13, MenuPage::Picture, MenuItem::DlssFocusMode);
+                const auto [alone, ma] = sized(1, MenuPage::Foveation, MenuItem::Width);
+                const bool ok = width.value.find(L"%  (waits)") != std::wstring::npos && width.capped &&
+                                height.capped && height.value.find(L"(waits)") != std::wstring::npos &&
+                                density.value.find(L"(waits)") != std::wstring::npos &&
+                                noted(mw, L"your focus size follows within a minute") &&
+                                noted(md, L"your focus size follows within a minute") &&
+                                noted(mb, L"your focus size and Focus views mode follow together within a minute") &&
+                                noted(mbd, L"your focus size and Focus views mode follow together within a minute") &&
+                                !noted(mb, L"your focus size follows within a minute");
+                std::printf(
+                    "settings menu gate four views focus size waits: width '%ls', height '%ls', density '%ls'; the "
+                    "reason on the Foveation page=%d, on the Resolution card=%d; both together, one line=%d (DLSS "
+                    "page=%d) -> %s\n",
+                    width.value.c_str(), height.value.c_str(), density.value.c_str(),
+                    noted(mw, L"your focus size follows within a minute") ? 1 : 0,
+                    noted(md, L"your focus size follows within a minute") ? 1 : 0,
+                    noted(mb, L"follow together within a minute") ? 1 : 0,
+                    noted(mbd, L"follow together within a minute") ? 1 : 0, ok ? "PASS" : "CHECK");
+                std::printf(
+                    "settings menu gate four views focus size waits control: the mode alone waits: width '%ls' -> %s\n",
+                    alone.value.c_str(),
+                    alone.value.find(L"(waits)") == std::wstring::npos ? "FAIL as it must" : "CHECK");
+                check(
+                    ok && alone.value.find(L"(waits)") == std::wstring::npos,
+                    "four views: a focus size that waits is said on its own rows and page, both together in one line");
+            }
             // Four views with the core's live eyes (launch.peripheryDown): the Periphery row live from the launch size
             // (50%) down, saying the launch size and that above it needs a relaunch; held, the row stays with
             // "(launch size now)" and the reason from the core's state. Control: the old text (no live eyes).

@@ -93,6 +93,7 @@ struct Multiview {
     ace::LiveFocusSize sent;
     bool sentSeen = false;
     ace::SizeRest sizeRest;   // a size that moves the output, sent once it stood kSizeRestMs (frame_end's thread)
+    uint64_t sizeSentMs = 0;  // when a size that moved the output was last sent (the memory notice's cause)
     ace::LiveFocusSaid said;  // what the live focus size line last said
     float centre[2][2] = {};
     // Focus quality: the focus views' DLSS mode the player asks (set_size's render scale), sent once it rests.
@@ -930,6 +931,7 @@ float focus_mode_now() {
 void focus_size_now() {
     const ace::LiveFocusSize asked = mv.size;
     if (!mv.sentSeen || !ace::size_moves_output(mv.sent, asked) || !sd.on) {
+        if (!mv.sentSeen || ace::size_moves_output(mv.sent, asked)) mv.sizeSentMs = GetTickCount64();
         mv.sent = asked, mv.sentSeen = true;
         sd.sizeWaitWhy.store(0);
         sd.jointWait.store(false);
@@ -954,6 +956,7 @@ void focus_size_now() {
             simqvfr::focus_ngx::creation_give_back(simqvfr::focus_ngx::BudgetUse::kSize, "the size goes with the mode");
             mv.sent = asked;
             mv.sizeRest = {};
+            mv.sizeSentMs = nowMs;
             {
                 std::lock_guard<std::mutex> hold(mv.modeLock);
                 ace::focus_mode_step(mv.mode, nowMs);
@@ -992,6 +995,7 @@ void focus_size_now() {
             static_cast<unsigned long long>(ace::kSizeRestMs));
         mv.sent = asked;
         mv.sizeRest = {};
+        mv.sizeSentMs = nowMs;
         sd.jointWait.store(false);
         return;
     }
@@ -1165,7 +1169,15 @@ void focus_textures_notice_check() {
     checkedAt = now;
     const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD),
                    failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
-    switch (ace::focus_textures_notice_step(state, past, failed, now)) {
+    // (the memory notice speaks of the focus size: shown when a size was just sent, or at DLAA where the focus textures
+    // exist only for the size; a mode below DLAA makes its own set, which isn't the focus size's doing)
+    float sentShare = 1.0f;
+    {
+        std::lock_guard<std::mutex> hold(mv.modeLock);
+        sentShare = mv.mode.sent;
+    }
+    const bool sizeCause = sentShare >= 1.0f || now - mv.sizeSentMs <= ace::kNoticeSizeCauseMs;
+    switch (ace::focus_textures_notice_step(state, past, failed, now, 60000, sizeCause)) {
         case ace::FocusTexturesNotice::kMemory:
             simqvfr::logf(
                 "ace multiview: focus textures notice: made past the memory guard (%llu time(s) so far): the headset "
@@ -1784,6 +1796,8 @@ public:
         out.focusWaitWhy = sd.waitWhy.load();
         if (out.focusWaitScale <= 0 && sd.makeWaitShare.load() > 0)  // (sent, its feature waits at its creation)
             out.focusWaitScale = sd.makeWaitShare.load(), out.focusWaitWhy = 1;
+        if (out.focusWaitScale > 0 && sd.jointWait.load() && sd.sizeWaitWhy.load())  // (both together: +4 +8)
+            out.focusWaitWhy |= 4 | 8;
         if (out.focusWaitScale <= 0 && sd.sizeWaitWhy.load()) {  // (a focus size waits: +4, the mode asked now)
             std::lock_guard<std::mutex> hold(mv.modeLock);
             out.focusWaitScale = mv.mode.pending;

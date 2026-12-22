@@ -987,7 +987,8 @@ typedef struct SqvfrFocusDlssState {
     /* Appended to ABI 1 (2026-12-22): the focus views' render scale the player asked that waits for the mod's own budget
      * on its DLSS feature creations (the mode in use still drawn; the one asked sent once there is room), and which
      * limit holds it: 1 this minute's, 2 this session's (until the next launch); plus 4 when it is the focus size the
-     * player asked that waits (focusWaitScale then the mode asked now). The headset menu says so. 0, and a mod built
+     * player asked that waits (focusWaitScale then the mode asked now); plus 8 (appended 2026-12-22) with 4 when the
+     * size and the mode asked wait together, to be sent at once. The headset menu says so. 0, and a mod built
      * before them: none. */
     float focusWaitScale;
     int32_t focusWaitWhy;

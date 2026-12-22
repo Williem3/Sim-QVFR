@@ -154,7 +154,8 @@ struct FocusDlssState {
     float focusRefusedScale = 0;  // a focus mode the mod could not make (0: none): DLAA until another is asked
     int liveHold = 0;  // why the mod holds the eyes at their launch size (SQVFR_LIVE_HOLD_*; 0: none or not said)
     float focusWaitScale = 0;     // a focus mode asked that waits for the mod's budget on its DLSS creations (0: none)
-    int focusWaitWhy = 0;         // ... held by: 1 this minute's limit, 2 this session's; +4: the focus size waits
+    int focusWaitWhy = 0;         // ... held by: 1 this minute's limit, 2 this session's; +4: the focus size waits;
+                                  // +8 (with 4): the size and the mode wait together
 };
 
 class FocusImages {

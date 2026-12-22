@@ -69,6 +69,22 @@ void focus_textures_notice_checks() {
     std::printf("ace gate focus-textures-notice control: counters at 0 (an older core) shown=%d -> %s\n", none ? 0 : 1,
                 none ? "FAIL as it must" : "CHECK");
     check(none, "focus textures notice: an older core's 0 counters never show one");
+    // The run of 12:44:12: a set past the guard made for a mode change below DLAA (not the focus size's doing): no
+    // memory notice; a focus size sent then a set past the guard: shown; a failure for a mode: still shown. Control:
+    // the rule before (every set past the guard): the mode change shows it.
+    ace::FocusTexturesNoticeState m, z, f, o;
+    const bool modeQuiet = ace::focus_textures_notice_step(m, 1, 0, 1000, 60000, false) == N::kNone;
+    const bool sizeShown = ace::focus_textures_notice_step(z, 1, 0, 1000, 60000, true) == N::kMemory;
+    const bool failShown = ace::focus_textures_notice_step(f, 0, 1, 1000, 60000, false) == N::kFailed;
+    const bool oldShown = ace::focus_textures_notice_step(o, 1, 0, 1000) == N::kMemory;
+    const bool causeOk = modeQuiet && sizeShown && failShown;
+    std::printf(
+        "ace gate focus-textures-notice cause: a mode's set past the guard quiet=%d, a size's shown=%d, a mode's "
+        "failure shown=%d -> %s\n",
+        modeQuiet ? 1 : 0, sizeShown ? 1 : 0, failShown ? 1 : 0, causeOk ? "PASS" : "CHECK");
+    std::printf("ace gate focus-textures-notice cause control: the rule before: a mode's set shown=%d -> %s\n",
+                oldShown ? 1 : 0, oldShown ? "FAIL as it must" : "CHECK");
+    check(causeOk && oldShown, "focus textures notice: the memory notice for the focus size's own sets only");
 }
 
 }  // namespace

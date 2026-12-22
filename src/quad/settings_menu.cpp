@@ -1182,6 +1182,28 @@ bool focus_mode_waits(const SettingsMenu& menu) {
     return menu.launch.apiMultiView && menu.launch.apiDlss && menu.focusMode.off == FocusModeOff::Waiting;
 }
 
+// ACE's Four views: the focus size asked waits for the mod's budget on its DLSS creations (the size before drawn).
+bool focus_size_waits(const SettingsMenu& menu) {
+    return focus_mode_waits(menu) && (menu.focusMode.waitWhy & 4) != 0;
+}
+// ... why, in the words of the page the size is set on: the size alone, or the size and the mode together (+8).
+const wchar_t* focus_size_wait_text(const SettingsMenu& menu) {
+    const int why = menu.focusMode.waitWhy;
+    const bool session = (why & 3) == 2, both = (why & 8) != 0;
+    if (both)
+        return session ? I18N(
+                             L"Waiting: DLSS for the focus views was made many times this session (to spare NVIDIA's "
+                             L"driver); your focus size and Focus views mode follow together at the next launch")
+                       : I18N(
+                             L"Waiting: DLSS for the focus views was made often this minute (to spare NVIDIA's "
+                             L"driver); your focus size and Focus views mode follow together within a minute");
+    return session ? I18N(
+                         L"Waiting: DLSS for the focus views was made many times this session (to spare "
+                         L"NVIDIA's driver); your focus size follows at the next launch, or at DLAA")
+                   : I18N(
+                         L"Waiting: DLSS for the focus views was made often this minute (to spare NVIDIA's "
+                         L"driver); your focus size follows within a minute");
+}
 // ACE's Four views: what the Focus views mode does now; below DLAA when it can't run, why in plain words and what the
 // focus views are drawn at instead. The size asked is the output; the drawn size said where it differs.
 void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes) {
@@ -1191,11 +1213,7 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
     if (f.off == FocusModeOff::Waiting) {  // (any mode asked, DLAA too: the one before still runs)
         const bool session = (f.waitWhy & 3) == 2, focusSize = (f.waitWhy & 4) != 0;
         const wchar_t* why =
-            focusSize ? (session ? I18N(L"Waiting: DLSS for the focus views was made many times this session (to "
-                                        L"spare NVIDIA's driver); your focus size follows at the next launch, or at "
-                                        L"DLAA")
-                                 : I18N(L"Waiting: DLSS for the focus views was made often this minute (to spare "
-                                        L"NVIDIA's driver); your focus size follows within a minute"))
+            focusSize ? focus_size_wait_text(menu)
             : session ? I18N(
                             L"Waiting: DLSS for the focus views was made many times this session (to spare "
                             L"NVIDIA's driver); your mode follows at the next launch")
@@ -1360,6 +1378,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         return notes;
     if (page == MenuPage::Headset || page == MenuPage::Game)
         return notes;
+    // ACE's Four views: a focus size that waits, said where the size is set (the Foveation page, the Resolution card).
+    if ((page == MenuPage::Foveation || section == MenuItem::HeadResolution) && focus_size_waits(menu))
+        notes.push_back(lang::tr(focus_size_wait_text(menu)));
     if (page == MenuPage::Color && section == MenuItem::HeadCarLight) {
         if (menu.launch.carLightFlowOff) {
             notes.push_back(lang::tr(L"Off while Optical flow is used for DLSS car motion"));
@@ -1864,6 +1885,11 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                                        ? w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.densityX)}})
                                        : w.f(I18N(L"({width} x {height} now)"),
                                              {{L"width", percent(fit.densityX)}, {L"height", percent(fit.densityY)}}));
+        } else if ((items[i] == MenuItem::Width || items[i] == MenuItem::Height || items[i] == MenuItem::Density) &&
+                   focus_size_waits(
+                       menu)) {  // (ACE's Four views: the size before still drawn; the page's note says why)
+            line.capped = true;
+            line.value += L"  " + std::wstring(w.t(I18N(L"(waits)")));
         }
         lines.push_back(line);
     }

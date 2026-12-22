@@ -26,9 +26,12 @@ struct FocusTexturesNoticeState {
     uint64_t shownAtMs = 0;
     bool shown = false;
 };
+// sizeCause (appended 2026-12-22): the set past the guard was the focus size's doing (a size just sent, or at DLAA);
+// false (a mode below DLAA made its own set): no memory notice, the failure's still said.
+constexpr uint64_t kNoticeSizeCauseMs = 5000;
 inline FocusTexturesNotice focus_textures_notice_step(FocusTexturesNoticeState& s, uint64_t past, uint64_t failed,
-                                                      uint64_t nowMs, uint64_t gapMs = 60000) {
-    const bool morePast = past > s.past, moreFailed = failed > s.failed;
+                                                      uint64_t nowMs, uint64_t gapMs = 60000, bool sizeCause = true) {
+    const bool morePast = past > s.past && sizeCause, moreFailed = failed > s.failed;
     s.past = past;
     s.failed = failed;
     if (!morePast && !moreFailed) return FocusTexturesNotice::kNone;
