@@ -273,7 +273,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -340,9 +340,13 @@ if(SIM_QVFR_FFX)
   set_property(SOURCE src/engine/fsr_upscale.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_FFX)
 endif()
 if(SIM_QVFR_NVOF_INCLUDE)
-  # Only nvof_flow.cpp includes NVIDIA's optical flow headers.
+  # Only nvof_flow.cpp (D3D11) and d3d12_vectors.cpp (D3D12) include NVIDIA's optical flow headers.
   set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
   set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF)
+  if(EXISTS "${SIM_QVFR_NVOF_INCLUDE}/nvOpticalFlowD3D12.h")
+    set_property(SOURCE src/engine/d3d12_vectors.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
+    set_property(SOURCE src/engine/d3d12_vectors.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF_D3D12)
+  endif()
   message(STATUS "NVIDIA Optical Flow SDK headers: ${SIM_QVFR_NVOF_INCLUDE}")
 endif()
 # C, and C-style COM declarations (CINTERFACE before its includes).

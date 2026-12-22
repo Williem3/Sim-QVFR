@@ -124,6 +124,8 @@ struct FramegenView {
     // flags held fully (ACE: 0xff, any flag), -1 by its value over framegen_reactive_threshold, 0 none said (the core's
     // default: the mask off).
     int reactiveBits = 0;
+    // The simulation frame delta in ms that produced `motion` (0: not supplied; core uses smoothed xrBeginFrame delta).
+    float frameTimeMs = 0;
 };
 
 class GameAdapter {

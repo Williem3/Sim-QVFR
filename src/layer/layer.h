@@ -132,6 +132,8 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
 XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* info);
 XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInfo* info);
 XrResult XRAPI_CALL layerEndSession(XrSession session);
+// The session's state, from layerPollEvent: the hang watch stands down once the session is ending (session.cpp).
+void hang_watch_session_state(XrSession session, XrSessionState state);
 void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's frame generator count
 // Every game frame (layerEndFrame): every 30th, video memory against its budget and the GPU's clocks and load, logged
 // every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
@@ -327,6 +329,16 @@ void framegen_live_head_removal(int mode);
 // as the ini has it; applied live.
 bool framegen_soft_blend_ini(const wchar_t* ini);
 void framegen_live_soft_blend(bool on);
+// [experiment] framegen_disocclusion_bg (1 disoccluded pixels keep background read(p), 0 blend to read(q)) as the ini
+// has it; applied live.
+bool framegen_disocclusion_bg_ini(const wchar_t* ini);
+void framegen_live_disocclusion_bg(bool on);
+// [experiment] framegen_mode (extrapolate | interpolate | copy; framegen_warp.h FramegenMode) as the ini has it;
+// applied live, resetting interpolation history on mode switch.
+int framegen_mode_ini(const wchar_t* ini);
+void framegen_live_mode(int mode);
+// Whether the active frame generation backend supports Picture Perfect (bidirectional interpolation).
+bool framegen_supports_interpolate();
 // The ini worker applied a re-read now (the framegen stall lines name it).
 void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).

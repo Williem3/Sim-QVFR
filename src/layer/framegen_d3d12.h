@@ -28,14 +28,88 @@
 #include <vector>
 
 #include "games/adapter.h"
+#include "layer/framegen_warp.h"
 #include "xr.h"
 
 namespace simqvfr::layer {
 
 struct ComposedEyes;  // layer.h
 
-// The guard's composedD3D12: replay compose on a D3D12 session, the D3D11On12 device made (made here at the first call,
-// its outcome logged once). False elsewhere (a D3D11 session, a test with no device).
+// Whether native D3D12 warp (dedicated DIRECT queue, no D3D11On12) is requested ([experiment] framegen_d3d12_native=1).
+void framegen_d3d12_configure(bool native);
+// True when the native D3D12 warp backend is active (dedicated DIRECT queue; D3D11On12 not used).
+bool framegen_d3d12_native_active();
+// Called in framegen_keep() right before next.EndFrame: signals the cross-queue fence on quad.queue so the dedicated
+// warp queue waits until all frame N producers (composition, DLAA copies, D3D12 vectors/flow) finish on the GPU.
+void framegen_d3d12_mark_kept();
+// Native D3D12: frame N's submitted output image (quad.outImages[quad.fgSubmitted]) and its view format.
+bool framegen_d3d12_submitted_image12(XrSwapchain chain, ID3D12Resource** image, int64_t* format);
+
+// One eye's native D3D12 warp inputs and precomputed constants (built by framegen.cpp, executed on fg12's DIRECT queue).
+struct NativeD3D12WarpEye {
+    int eye = 0;  // 0 left, 1 right
+    ID3D12Resource* frameN = nullptr;
+    int64_t format = 0;
+    int32_t dstX = 0, dstY = 0, dstW = 0, dstH = 0;
+    int32_t srcX = 0, srcY = 0, srcW = 0, srcH = 0;
+    ID3D12Resource *motion = nullptr, *depth = nullptr;
+    int motionState = 0, depthState = 0;
+    unsigned texW = 0, texH = 0;
+    bool focus = false;
+    ID3D12Resource *focusMotion = nullptr, *focusDepth = nullptr;
+    int focusMotionState = 0, focusDepthState = 0;
+    unsigned focusTexW = 0, focusTexH = 0;
+    ID3D12Resource *reactive = nullptr, *focusReactive = nullptr;
+    int reactiveState = 0, focusReactiveState = 0;
+    ID3D12Resource *glassOpaque = nullptr, *glassComposed = nullptr;
+    ID3D12Resource *focusGlassOpaque = nullptr, *focusGlassComposed = nullptr;
+    int glassState = 0, focusGlassState = 0;
+    WarpConstants pushOuter{}, pushFocus{}, warp{};
+    XrTime realTime = 0, previousRealTime = 0;
+    float orientation[4] = {0, 0, 0, 1};
+    unsigned lumaW = 0, lumaH = 0;
+};
+
+// Native D3D12: previous real frame's luma orientation for eye `eye` (if kept for `previousRealTime` at lumaW x lumaH).
+bool framegen_d3d12_native_luma_orientation(int eye, XrTime previousRealTime, unsigned lumaW, unsigned lumaH,
+                                            float (&orientation)[4]);
+
+// Native D3D12 interpolation: previous real frame's orientation for eye `eye` (when hist[prev] matches previousRealTime).
+bool framegen_d3d12_native_hist_orientation(int eye, XrTime previousRealTime, float (&orientation)[4]);
+
+// Native D3D12 interpolation: copies real frame N into the 2-slot history ring (plus half-res linear depth per eye).
+// When `canPresentInterp` is true and history holds N-1, acquires the next output image, renders midpoint N-0.5 into it,
+// releases it (so the caller's next.EndFrame presents N-0.5), and returns true (real N is held for the next slot).
+bool framegen_d3d12_native_interp_present(XrSwapchain chain, const NativeD3D12WarpEye* eyes, size_t eyeCount,
+                                          bool canPresentInterp, uint32_t* countsOut, uint64_t countsSeqIn,
+                                          bool& countsReady, uint64_t& countsSeqOut, double& slotGpuMs,
+                                          int& outIndexUsed, int& frameIndexUsed);
+
+// Native D3D12 interpolation: presents the held real frame N from the history ring into the next output image on the
+// intermediate slot via CopyResource (~0.1 ms GPU).
+bool framegen_d3d12_native_present_held(XrSwapchain chain, double& slotGpuMs, int& outIndexUsed);
+
+// Native D3D12 interpolation: invalidates history ring (on disarm, resize, swapchain or session teardown).
+void framegen_d3d12_native_interp_reset();
+
+// Native D3D12: acquires the next image of `chain`, runs push + warp + luma on the dedicated DIRECT queue synced via
+// fence with quad.queue, releases the swapchain image, and returns true if drawn. `countsOut` (when non-null and a
+// previous slot's readback finished) receives kWarpCountsTotal uint32s along with its `countsSeqOut`; `slotGpuMs`
+// receives the latest completed slot GPU time (negative if none ready yet).
+bool framegen_d3d12_native_warp_slot(XrSwapchain chain, const NativeD3D12WarpEye* eyes, size_t eyeCount,
+                                     uint32_t* countsOut, uint64_t countsSeqIn, bool& countsReady,
+                                     uint64_t& countsSeqOut, double& slotGpuMs, int& outIndexUsed,
+                                     int& frameIndexUsed);
+
+// Offline test helper: verifies native D3D12 barrier helper logic and compiles kWarpShader + kInterpShader entry points.
+bool framegen_d3d12_native_selftest();
+// Offline D3D12 WARP pixel-level gates: run push_ps + dist_ps + interp_ps (Picture Perfect) and push_ps + ps
+// (Lowest Latency) across symmetric VR driving scenarios and assert zero doubling, slivers, or clipping.
+bool framegen_d3d12_native_interp_warp_selftest();
+bool framegen_d3d12_native_extrap_warp_selftest();
+
+// The guard's composedD3D12: replay compose on a D3D12 session, the D3D12/D3D11On12 backend made (made here at the
+// first call, its outcome logged once). False elsewhere (a D3D11 session, a test with no device).
 bool framegen_d3d12_composited();
 // "framegen: on" for the D3D12 case (logged with framegen_log_line(None) when composedD3D12 armed it).
 const char* framegen_d3d12_log_line();

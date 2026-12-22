@@ -256,6 +256,7 @@ public:
         out.glassComposed = v.motion12 ? static_cast<void*>(v.glassComposed12) : static_cast<void*>(v.glassComposed);
         out.glassState = v.glassState;
         out.reactiveBits = v.reactiveBits;
+        out.frameTimeMs = v.frameTimeMs;
         return true;
     }
     void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }

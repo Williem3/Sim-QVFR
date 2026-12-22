@@ -43,8 +43,9 @@
 // made), then split_wait() gives it the runtime's next wait. When split_slot's wait didn't end in a generated frame
 // (shouldRender false, a missed slot, xrBeginFrame failed) its state is the game's: handed to the game's next
 // xrWaitFrame (handoff), held to its wake-up there for a missed slot as on one thread. The slot's wait starts early, on
-// the layer's worker at the game's xrBeginFrame (split_began), joined on the ending thread; no late-frame cover. Fixed
-// 2x and Automatic 2x: Automatic's full rate disarms at the game's next xrWaitFrame (FramegenBlock::AutomaticIdle, the
+// the layer's worker at the game's xrBeginFrame (split_began), joined on the ending thread; late-frame cover (cover =
+// true) runs on split threads too, so a refresh-late frame's next slot is covered instead of starving the next frame to
+// one period. Fixed 2x and Automatic 2x: Automatic's full rate disarms at the game's next xrWaitFrame (FramegenBlock::AutomaticIdle, the
 // same live disarm as framegen_sweep's SweepOff), a slot already owed made or its early wait's state handed on, and its
 // need is measured per thread (framegen_cpu_need). The runtime still sees wait, begin, end in order: the game's wait
 // comes only after the slot's end, and the slot's wait only after the game's xrBeginFrame of the frame before it. (The same design and names as the plain-eyes split threads of feature/framegen-plain-eyes, 6ae77eed.)
@@ -729,9 +730,8 @@ private:
 
     // The slot between (the runtime's state `first`, returned at `returnedNs`) filled with the kept frame, then the
     // game's own wait; or `first` given to the game.
-    // `split` (split threads, on the ending thread): no late-frame cover, no hold to a missed slot's wake-up (the game's
-    // wait does it), no wait for the game's slot (the game's own, split_wait); a state not generated is left in `state`
-    // for the game.
+    // `split` (split threads, on the ending thread): no hold to a missed slot's wake-up (the game's wait does it), no
+    // wait for the game's slot (the game's own, split_wait); a state not generated is left in `state` for the game.
     XrResult fill(const Runtime& rt, const XrFrameState& first, int64_t startNs, int64_t returnedNs, XrFrameState& state,
                   Waited& out, bool split = false) {
         const XrDuration period = first.predictedDisplayPeriod;
@@ -742,11 +742,12 @@ private:
             return XR_SUCCESS;
         }
         // The slot right after the kept frame's (within half a period); later, the game was too slow for it. A refresh
-        // late (up to kCoverPeriods) with cover on: that slot generated from the kept frame too.
+        // late (up to kCoverPeriods) with cover on: that slot generated from the kept frame too (single-thread and split
+        // threads alike, breaking miss clusters).
         const double ahead = period > 0 ? static_cast<double>(first.predictedDisplayTime - lastRealTime_) /
                                               static_cast<double>(period)
                                         : 0.0;
-        if (period > 0 && ahead > 1.5 && cover && !split && ahead <= kCoverPeriods) {
+        if (period > 0 && ahead > 1.5 && cover && ahead <= kCoverPeriods) {
             out.cover = true;
             out.periodsAhead = ahead;
             ++stats_.covered;

@@ -156,6 +156,13 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     const fs::path ending = dir / L"ending.log";
     check(run_child("ending", ending, L"") == 0, "log: a process ending with lines queued exits (nothing waited for)");
+    {
+        const std::string e = read(ending);
+        const std::string last = "] process ending: the game exited by itself\r\n";
+        check(e.size() > last.size() && e.compare(e.size() - last.size(), last.size(), last) == 0 &&
+                  e.find("queued 2000\r\n") != std::string::npos,
+              "log: a process ending says so, last, after what was queued");
+    }
 
     const fs::path flood = dir / L"flood.log";
     check(run_child("flood", flood, L"") == 0, "log: the flooding child ran");

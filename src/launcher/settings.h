@@ -99,9 +99,11 @@ struct Settings {
     // [experiment] ace_multiview (Assetto Corsa EVO's Game tab, Render path card; next launch): its four views drawn in
     // the game's own pass (true, the default) or by the classic replay (false: written as 0). One value for every game.
     bool aceFourViews = true;
-    // Sim-QVFR's frame generation (a game with GameFeatures::frameGen, layer/framegen.h): on (at launch), Automatic (else
-    // Fixed 2x), Automatic's kick-in (percent of the refresh) and headroom (percent); the last three live.
+    // Sim-QVFR's frame generation (a game with GameFeatures::frameGen, layer/framegen.h): on (at launch), Picture
+    // Perfect (interpolate) vs Lowest Latency (extrapolate, at launch), Automatic (else Fixed 2x), Automatic's kick-in
+    // (percent of the refresh) and headroom (percent); the last three live.
     bool ownFg = kFramegenOn.def != 0;
+    bool ownFgInterpolate = false;
     bool ownFgAuto = kFramegenAutomatic.def != 0;
     int ownFgBelow = kFramegenAutoBelow.def, ownFgHeadroom = kFramegenAutoHeadroom.def;
     OsdPlacement osd;         // [osd]: the performance overlay, its corner and size (live)

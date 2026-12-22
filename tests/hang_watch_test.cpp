@@ -3,8 +3,11 @@
 // process) with a folder of its own, all at once, each lasting until its watch has answered (not a set time): frames
 // keep coming, or the session ends, so no dump; frames stop mid-session, so the helper writes a dump; no helper, or
 // one that can't start, so no dump (never one from inside); frames stop while another thread holds the loader lock
-// (X-Plane loading a plugin), so a dump all the same, and log_modules doesn't wait for the lock; and in
-// this process, armed twice with no frame at all, one dump, the modules logged, and dbghelp never loaded here.
+// (X-Plane loading a plugin), so a dump all the same, and log_modules doesn't wait for the lock; frames that come back
+// after a dump, said so and watched on; a session that is ending, however long the game takes to quit, so no dump, and
+// one that begins again, watched again; and in this process, armed twice with no frame at all, one dump, the modules
+// logged, and dbghelp never loaded here.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -96,6 +99,15 @@ bool wait_logged(const std::filesystem::path& log, const char* what) {
             return false;
         Sleep(20);
     }
+}
+
+// The same for the `n`th.
+bool wait_count(const std::filesystem::path& log, const char* what, size_t n) {
+    for (DWORD i = 0; i < kWaitMs / 20; ++i) {
+        if (count(read(log), what) >= n) return true;
+        Sleep(20);
+    }
+    return false;
 }
 
 // When the first line with `what` was logged ("HH:MM:SS.mmm [tid] ..."), in seconds of the day; -1 if none.
@@ -270,6 +282,40 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             Sleep(2000);  // twice the limit, the watch counting
             return 0;
         }
+        if (std::strcmp(argv[1], "--resumed") == 0) {  // more pauses than dumps, each followed by frames
+            for (size_t stall = 1; stall <= kHangDumpsMax + 1u; ++stall) {
+                if (!wait_count(log, "the game's window: ", stall)) return 1;
+                hang_watch_frame();
+                if (!wait_count(log, "frames again after", stall)) return 2;
+                // As in a game, frames go on until the next helper stands by.
+                const size_t helpers = std::min<size_t>(stall + 1, kHangDumpsMax);
+                for (DWORD i = 0; i < kWaitMs / 50 && count(read(log), "dump helper standing by") < helpers; ++i) {
+                    hang_watch_frame();
+                    Sleep(50);
+                }
+                hang_watch_frame();
+            }
+            return 0;
+        }
+        if (std::strcmp(argv[1], "--quitting") == 0) {  // the session is ending, its game slow to quit
+            hang_watch_stand_down("STOPPING");
+            hang_watch_stand_down("xrEndSession");  // said once
+            wait_logged(log, "dump helper standing by");
+            Sleep(2000);  // twice the limit, the watch counting
+            return 0;
+        }
+        if (std::strcmp(argv[1], "--begun-again") == 0) {  // stopped, begun again, then stuck
+            hang_watch_begin();                            // it hasn't stood down: nothing changes
+            hang_watch_stand_down("STOPPING");
+            wait_logged(log, "dump helper standing by");
+            Sleep(1500);
+            log_line("hang watch test: begins again");
+            hang_watch_begin();
+            hang_watch_frame();
+            wait_logged(log, "hang watch: minidump");
+            hang_watch_stand_down("EXITING");  // a session that ends after the hang says so too
+            return 0;
+        }
         // --stall, --no-helper, --bad-helper: no frame after the first, until the watch has answered: the helper's
         // exit, or the modules from here.
         wait_logged(log, std::strcmp(argv[1], "--stall") == 0 ? "hang watch: minidump" : "modules from here");
@@ -280,7 +326,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     std::filesystem::remove_all(dir, ec);
 
     // Every case at once, each in its own folder: the children, then this process's own case.
-    const wchar_t* const modes[] = {L"framing", L"ended", L"stall", L"no-helper", L"bad-helper", L"loader-lock"};
+    const wchar_t* const modes[] = {L"framing",     L"ended",   L"stall",    L"no-helper",  L"bad-helper",
+                                    L"loader-lock", L"resumed", L"quitting", L"begun-again"};
     HANDLE children[std::size(modes)] = {};
     for (size_t i = 0; i < std::size(modes); ++i)
         children[i] = start_child(self, (L"--" + std::wstring(modes[i])).c_str(), dir / modes[i]);
@@ -322,6 +369,24 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     expect(exits[5] == 0, "frames stop while a thread holds the loader lock: the helper dumps, log_modules doesn't wait");
     expect(dumps(folder(L"loader-lock")) == 1, "  and that dump is there");
+
+    text = log_of(L"resumed");
+    expect(exits[6] == 0 && count(text, "; not a hang") == kHangDumpsMax + 1u &&
+               count(text, "no xrEndFrame for 1 s mid-session") == kHangDumpsMax + 1u,
+           "frames come back after a hang: said so, and the next one is logged too");
+    expect(count(text, "written (helper exit 0") == static_cast<size_t>(kHangDumpsMax) &&
+               count(text, "no more dumps this launch") == 1,
+           "  each with a helper of its own, up to the most dumps a launch makes");
+    expect(count(text, "the game's window: gone or hidden") == kHangDumpsMax + 1u, "  and where the window was");
+    text = log_of(L"quitting");
+    expect(exits[7] == 0 && dumps(folder(L"quitting")) == 0 && count(text, "looks stuck") == 0 &&
+               count(text, "stands down: the session is ending (STOPPING)") == 1 && count(text, "stands down") == 1,
+           "the session is ending: no dump, said once");
+    text = log_of(L"begun-again");
+    const size_t again = text.find("begins again"), stuck = text.find("looks stuck");
+    expect(dumps(folder(L"begun-again")) == 1 && count(text, "looks stuck") == 1 && again != std::string::npos &&
+               stuck > again && text.find("stands down: the session is ending (EXITING)", stuck) != std::string::npos,
+           "a session that begins again is watched again");
 
     text = read(own / L"test.log");
     expect(dumps(own) == 1, "no frame at all: one minidump");

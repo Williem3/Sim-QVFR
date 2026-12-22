@@ -103,11 +103,31 @@ std::wstring loader_error(const std::string& output) {
     return {};
 }
 
-bool launch_crashed(const LaunchSeen& seen) {
-    return seen.exited && (seen.hang || seen.crashReport || crash_exit_code(seen.exitCode));
+HangEnd hang_end(const std::string& log) {
+    size_t at = log.rfind("] hang watch: no xrEndFrame");
+    if (at == std::string::npos)
+        at = log.rfind(" written from outside the game");  // the helper's own line: the layer's log was full
+    if (at == std::string::npos) return HangEnd::None;
+    const auto after = [&](const char* text) { return log.find(text, at) != std::string::npos; };
+    if (after("] hang watch: frames again after ")) return HangEnd::Recovered;
+    if (after("] hang watch: stands down: ") || after("] session state: STOPPING") ||
+        after("] session state: EXITING") || after("] xrDestroySession\r\n") || after("] xrDestroySession\n"))
+        return HangEnd::SessionEnded;
+    return after("] process ending: ") ? HangEnd::Exited : HangEnd::None;
 }
 
-bool launch_clean(const LaunchSeen& seen) { return seen.exited && seen.layerLoaded && !launch_crashed(seen); }
+bool launch_hung(const LaunchSeen& seen) {
+    return seen.exited && seen.hang && seen.hangEnd == HangEnd::None && seen.exitCode != 0;
+}
+
+bool launch_crashed(const LaunchSeen& seen) {
+    return seen.exited && (launch_hung(seen) || seen.crashReport || crash_exit_code(seen.exitCode));
+}
+
+bool launch_clean(const LaunchSeen& seen) {
+    const bool wentOn = !seen.hang || seen.hangEnd == HangEnd::Recovered || seen.hangEnd == HangEnd::SessionEnded;
+    return seen.exited && seen.layerLoaded && wentOn && !launch_crashed(seen);
+}
 
 LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     using lang::tr;
@@ -136,7 +156,7 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     }
     const std::wstring ran = duration_text(seen.ranSeconds);
     const std::wstring crashedWord = tr(L"Crashed");
-    if (seen.hang)
+    if (launch_hung(seen))
         return {LaunchState::Crashed, 2,
                 trf(L"{game} stopped responding after {time}", {{L"game", name}, {L"time", ran}}) +
                     (offerSafe ? safe : report),
@@ -344,10 +364,13 @@ bool LaunchWatch::poll() {
             if (!log_.empty() && _wcsicmp(session.log.c_str(), log_.c_str()) == 0 && session.fps > 0)
                 seen_.fps = session.fps;
         }
-        // The launch's log (complete once the game has exited): its mod, and a fault the guard stopped.
+        // The launch's log (complete once the game has exited): its mod, a fault the guard stopped, and what came after
+        // a hang.
         if (!logRead_ && !log_.empty()) {
             logRead_ = true;
-            seen_.modLog = read_layer_mod_log(read_text(log_));
+            const std::string log = read_text(log_);
+            seen_.modLog = read_layer_mod_log(log);
+            seen_.hangEnd = hang_end(log);
             if (const BlameMod* m = mod_at(seen_.modLog.modPath, mods_))
                 seen_.loadedMod = *m;
             // the core's own word: a mod it took for "third-party" is a community mod, whatever the catalog says now
@@ -355,7 +378,7 @@ bool LaunchWatch::poll() {
                 seen_.loadedMod.thirdParty = true;
         }
         // Whose a crash was: a dump, else Windows' record (written a moment after the exit), else the guard's.
-        if (launch_crashed(seen_) && !seen_.hang && seen_.blame.fault.from != CrashFault::From::Dump &&
+        if (launch_crashed(seen_) && !launch_hung(seen_) && seen_.blame.fault.from != CrashFault::From::Dump &&
             seen_.blame.fault.from != CrashFault::From::Windows) {
             CrashFault fault;
             if (crash_dump_fault(crashFolder_, exe_, pid_, started_, fault) || windows_fault(pid_, started_, fault))

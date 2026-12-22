@@ -37,8 +37,48 @@ namespace simqvfr::layer {
 // [experiment] framegen_mode: what the slot between shows.
 enum class FramegenMode {
     Copy,         // frame N again (phase 1)
-    Extrapolate,  // frame N pushed half a game frame on along the game's vectors (the default)
+    Extrapolate,  // frame N pushed half a game frame on along the game's vectors (Lowest Latency, the default)
+    Interpolate,  // midpoint N-0.5 blended between N-1 and N, real N held for the next slot (Picture Perfect)
 };
+
+inline FramegenMode warp_mode_of(const wchar_t* text) {
+    if (!text)
+        return FramegenMode::Extrapolate;
+    while (*text == L' ' || *text == L'\t')
+        ++text;
+    if (_wcsicmp(text, L"copy") == 0)
+        return FramegenMode::Copy;
+    if (_wcsicmp(text, L"interpolate") == 0)
+        return FramegenMode::Interpolate;
+    return FramegenMode::Extrapolate;
+}
+
+inline const char* warp_mode_name(FramegenMode mode) {
+    switch (mode) {
+    case FramegenMode::Copy: return "copy";
+    case FramegenMode::Interpolate: return "interpolate";
+    default: return "extrapolate";
+    }
+}
+
+// Depth-aware blend weight for frame N in bidirectional interpolation (0 = 100% N-1, 0.5 = equal blend, 1 = 100% N).
+// Trailing disocclusion (dNow >> dPrev: N sees background where N-1 had the moving object) -> 1.0 (use N).
+// Leading occlusion (dPrev >> dNow: N-1 sees background where N now has the moving object) -> 0.0 (use N-1).
+inline float warp_interp_weight(float dNow, float dPrev, float thrZ) {
+    if (thrZ <= 1.0f || dNow <= 0.0f || dPrev <= 0.0f)
+        return 0.5f;
+    const auto smooth = [](float e0, float e1, float x) {
+        if (e1 <= e0)
+            return x >= e1 ? 1.0f : 0.0f;
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    const float lo = 1.0f + (thrZ - 1.0f) * 0.5f;
+    const float hi = 1.0f + (thrZ - 1.0f) * 1.5f;
+    const float nowFarther = smooth(lo, hi, dNow / dPrev);
+    const float prevFarther = smooth(lo, hi, dPrev / dNow);
+    return std::clamp(0.5f + 0.5f * nowFarther - 0.5f * prevFarther, 0.0f, 1.0f);
+}
 
 // [experiment] framegen_* (live: read at launch for now).
 struct FramegenWarpSettings {
@@ -102,6 +142,10 @@ struct FramegenWarpSettings {
     // surfaces come apart (disoccluded: the suppression's blend); 0 not: the warped pixel alone there (the colour check,
     // the UI, the reactive flags and the glass still hold). Isolates that blend as the ghost's maker in one run.
     bool softBlend = true;
+    // framegen_disocclusion_bg (live): 1 (the default) when a pixel is disoccluded (p lies farther than q's departed
+    // foreground), keep the background sample read(p) instead of blending back to read(q) (which ghosts the foreground);
+    // 0 restores the old suppression blend to read(q) for A/B comparison.
+    bool disocclusionBg = true;
     // The diagnostic lines and their read-backs (framegen_diag=1, or framegen_debug over 0): the head removal check, the
     // reactive mask's read-back and its bytes over the counted pixels, the glass mask's line, each stats window. Off by
     // default so a normal log stays short; the stats, reactive and stall lines stay.
@@ -645,6 +689,45 @@ inline float warp_fraction_game(int64_t slotPastN, int64_t gameInterval) {
                                          static_cast<double>(kWarpGameFractionMax)));
 }
 
+// A 5-sample median of the game's xrBeginFrame intervals (ns), rejecting non-positive values and long stalls (> 250 ms)
+// so a single irregular frame on split threads doesn't bounce the push fraction.
+struct WarpIntervalMedian {
+    static constexpr int kWindow = 5;
+    static constexpr int64_t kMaxValidNs = 250'000'000;
+    int64_t samples[kWindow] = {};
+    int count = 0;
+    int next = 0;
+
+    void reset() {
+        count = next = 0;
+    }
+    void push(int64_t ns) {
+        if (ns <= 0 || ns > kMaxValidNs)
+            return;
+        samples[next] = ns;
+        next = (next + 1) % kWindow;
+        if (count < kWindow)
+            ++count;
+    }
+    int64_t median() const {
+        if (count <= 0)
+            return 0;
+        int64_t tmp[kWindow];
+        for (int i = 0; i < count; ++i)
+            tmp[i] = samples[i];
+        std::nth_element(tmp, tmp + count / 2, tmp + count);
+        return tmp[count / 2];
+    }
+};
+
+// The simulation step (ns) that produced frame N's motion vectors: the mod's own frameTimeMs when valid (2-100 ms, e.g.
+// ACE's NGX FrameTimeDeltaInMsec), else the smoothed xrBeginFrame median.
+inline int64_t warp_game_interval_ns(float modFrameTimeMs, int64_t medianBeginNs) {
+    if (std::isfinite(modFrameTimeMs) && modFrameTimeMs >= 2.0f && modFrameTimeMs <= 100.0f)
+        return static_cast<int64_t>(static_cast<double>(modFrameTimeMs) * 1e6);
+    return medianBeginNs;
+}
+
 // The push's fraction of the vectors for a generated frame at `slotTime`: its time past real frame N over the time the
 // vectors span (N-1 -> N, their display times). 0.5 at half rate; a third after a frame that took three periods (the
 // vectors then span three periods, the slot is one on). Clamped to [0.2, 1]; 0.5 without both frames.
@@ -654,7 +737,7 @@ inline float warp_fraction(XrTime slotTime, XrTime realTime, XrTime previousReal
     const double f = static_cast<double>(slotTime - realTime) / static_cast<double>(realTime - previousRealTime);
     return static_cast<float>(std::clamp(f, 0.2, 1.0));
 }
-inline constexpr int kWarpIterations = 3;
+inline constexpr int kWarpIterations = 5;
 // A push this short: the pixel stays (the gather from q stays at q). A hundredth of a pixel: the read at q and at q
 // moved by this are the same, so there is no edge where it starts. (0.05 px with the colour check from 1 px drew an oval
 // about the point driven towards, where the far road and the sky move less than that: frame N's own pixels inside, the
@@ -742,21 +825,25 @@ inline float warp_smoothstep(float e0, float e1, float x) {
 
 // Soft suppression (the shader's): the unwarped pixel's share by how unsettled the gather is (a ramp around the
 // residual threshold) and by how disoccluded (motions apart around the motion threshold, times p farther than q
-// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends.
-inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t) {
+// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends. With `disocclusionBg`,
+// disoccluded pixels keep the farther background sample `p` instead of blending back to `q` (ghosting the foreground).
+inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t,
+                        bool disocclusionBg = false) {
     if (!t.on)
         return 0;
     const float unsettled = warp_smoothstep(t.residualPx * 0.5f, t.residualPx * 1.5f, residual);
     const float apart = warp_smoothstep(t.motionPx * 0.5f, t.motionPx * 1.5f, motionApart);
     const float farther = warp_smoothstep(1.0f + (t.depthRatio - 1.0f) * 0.5f, 1.0f + (t.depthRatio - 1.0f) * 1.5f,
                                           depthRatio);
-    return std::max(unsettled, apart * farther);
+    const float disocc = apart * farther;
+    return disocclusionBg ? unsettled * (1.0f - disocc) : std::max(unsettled, disocc);
 }
 
 // The gather for output pixel q (its centre), `push(p)` the push at p (the output's pixels) and `distance(p)` the
 // surface's distance there.
 template <class Push, class Distance>
-WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t) {
+WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t,
+                       bool disocclusionBg = false) {
     if (const Vec2 f0 = push(q); std::hypot(f0.x, f0.y) < kWarpStill) {  // still (the shader's early way out)
         WarpSample still;
         still.from = q;
@@ -775,7 +862,7 @@ WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const
     if (t.on) {
         const float apart = std::hypot(fp.x - fq.x, fp.y - fq.y);
         const float ratio = apart > t.motionPx * 0.5f ? distance(p) / std::max(distance(q), 1e-6f) : 1.0f;
-        s.blend = warp_blend(s.residual, apart, ratio, t);
+        s.blend = warp_blend(s.residual, apart, ratio, t, disocclusionBg);
         s.suppressed = s.blend >= 0.5f;
         if (s.suppressed)
             s.from = q;
@@ -913,6 +1000,24 @@ inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w,
 //   its luma at half size, kept by luma_ps), frame N's own pixel is held (soft): what depth's vectors can't move, a
 //   car's shadow over the road above all. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
 //   moved, at an edge, held by the colour check.
+// Constant buffer layout shared by kWarpShader (D3D11 in framegen.cpp and native D3D12 in framegen_d3d12.cpp).
+struct WarpConstants {
+    float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
+    float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
+    float jit[4];
+    float hist[4], hrot0[4], hrot1[4], hrot2[4];
+    float ui[4], uiOuter[4], uiFocus[4];
+    float hrel0[4], hrel1[4], hrel2[4], head[4];
+    float snap[4];
+    float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
+    float react[4];   // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
+    float react2[4];  // framegen_debug_reactive on
+    float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
+    float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
+    float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
+    float cnt[4];     // ps: x counted pixels' mask; y framegen_disocclusion_bg
+};
+
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
@@ -949,7 +1054,8 @@ cbuffer W : register(b0) {
     float4 hmVar;       // push_ps: head_vector's factor on x, y (framegen_head_removal); z: 1 subtracted, 0 not (off)
     float4 diag;        // diag_ps: x the image (0 the game's vectors, 1 head_vector, 2 the push), y the view (0 outer,
                         // 1 focus: only where its share is over a half)
-    float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th)
+    float4 cnt;         // x: the counted pixels' mask on x | y (0: 3, every 4th each way; trimCounts 15: every 16th);
+                        // y: framegen_disocclusion_bg (1: keep background read(p) on disocclusion; 0: blend to read(q))
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -1046,7 +1152,15 @@ float2 push(float2 q) {
     return f;
 }
 float distance_at(float2 q) {
-    float2 uv = outer_uv(tangents(q));
+    float2 t = tangents(q);
+    if (focus.x > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) >= 0.5) {
+            int2 ftexel = clamp(int2(fuv * focus.zw + jit.zw), int2(0, 0), int2(focus.zw) - 1);
+            return distance_of(focusDepthIn.Load(int3(ftexel, 0)));
+        }
+    }
+    float2 uv = outer_uv(t);
     if (!inside(uv))
         return 1e30;
     int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
@@ -1419,6 +1533,43 @@ float4 path_holds(float3 c, float2 a, float2 b) {
     c = lerp(c, float3(1, 0.9, 0), max(flags_at(a), flags_at(b)));
     return float4(c, 1);
 }
+// Search for a moving foreground object in N whose extrapolated N+0.5 position advances over background pixel q.
+// Single flat loop (8 directions x 2 radii = 16 taps, only when a nearer surface exists within ~24 px of q).
+bool extrap_find_car(float2 q, float dq0, out float2 pOut) {
+    pOut = q;
+    if (thr.z <= 1)
+        return false;
+    float dNear = dq0;
+    dNear = min(dNear, min(distance_at(q + float2(24, 0)), distance_at(q - float2(24, 0))));
+    dNear = min(dNear, min(distance_at(q + float2(0, 24)), distance_at(q - float2(0, 24))));
+    dNear = min(dNear, min(distance_at(q + float2(18, 18)), distance_at(q - float2(18, 18))));
+    dNear = min(dNear, min(distance_at(q + float2(18, -18)), distance_at(q - float2(18, -18))));
+    if (!(dq0 > dNear * thr.z))
+        return false;
+    const float2 offsets[16] = {
+        float2(12, 0), float2(-12, 0), float2(0, 12), float2(0, -12),
+        float2(9, 9), float2(-9, 9), float2(9, -9), float2(-9, -9),
+        float2(32, 0), float2(-32, 0), float2(0, 32), float2(0, -32),
+        float2(24, 24), float2(-24, 24), float2(24, -24), float2(-24, -24)
+    };
+    [loop] for (int i = 0; i < 16; ++i) {
+        float2 fs = push(q + offsets[i]);
+        if (length(fs) > 1.0) {
+            float2 pc = q - fs;
+            float2 fc = push(pc);
+            pc = q - fc;
+            fc = push(pc);
+            if (length(pc + fc - q) < max(thr.x * 2.0, 1.5)) {
+                float dc = min(distance_at(pc), 65000.0);
+                if (dc * thr.z < dq0) {
+                    pOut = pc;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
@@ -1457,7 +1608,25 @@ float4 shade(float4 pos) {
         }
     }
     float2 fq = push(q);
-    if (length(fq) < misc2.y) {  // still: the gather from q stays at q
+    bool wasStill = length(fq) < misc2.y;
+    float2 p = q - fq;
+    if (!wasStill) {
+        [unroll] for (int i = 1; i < 5; ++i)
+            p = q - push(p);
+    }
+    bool seededCar = false;
+    {
+        float dq0 = min(distance_at(q), 65000.0);
+        float dp0 = wasStill ? dq0 : min(distance_at(p), 65000.0);
+        if (wasStill || dp0 * thr.z >= dq0 || length(p + push(p) - q) > thr.x) {
+            float2 pc;
+            if (extrap_find_car(q, dq0, pc)) {
+                p = pc;
+                seededCar = true;
+            }
+        }
+    }
+    if (wasStill && !seededCar) {
         if (misc.z == 3)
             return float4(lerp(path_holds(float3(0.3, 0.3, 0.3), q, q).rgb, float3(1, 1, 1), uq), 1);
         float4 still = read(q);
@@ -1469,21 +1638,23 @@ float4 shade(float4 pos) {
         still = reactive_shown(still, qd, q, rq);
         return uq > 0 ? ui_shown(still, uq) : still;
     }
-    float2 p = q - fq;
-    [unroll] for (int i = 1; i < 3; ++i)
-        p = q - push(p);
     float2 fp = push(p);
     float residual = length(p + fp - q);
     bool moved = length(fp) > 0.1;
     float blend = 0;
-    if (thr.w > 0) {
+    if (thr.w > 0 && !seededCar) {
         float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
         float apartPx = length(fp - fq);
         float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, apartPx);
-        float farther = 0;
-        if (apart > 0)
-            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
-        blend = max(unsettled, apart * farther);
+        float farther = 0, nearer = 0;
+        if (apart > 0 || unsettled > 0) {
+            float dq = max(distance_at(q), 1e-6), dp = max(distance_at(p), 1e-6);
+            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
+            nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
+        }
+        float disocc = max(apart, unsettled) * farther;
+        float occ = apart * nearer;
+        blend = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, max(disocc, occ));
     }
     // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
     float held = max(mismatch(q, fq), mismatch(p, fp));
@@ -1497,10 +1668,17 @@ float4 shade(float4 pos) {
     if (misc.z == 3) {
         float motion = 0;  // the unsettled / apart part of the blend alone
         if (thr.w > 0) {
+            float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
             float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, length(fp - fq));
-            float farther = apart > 0 ? smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5,
-                                                   distance_at(p) / max(distance_at(q), 1e-6)) : 0;
-            motion = max(smoothstep(thr.x * 0.5, thr.x * 1.5, residual), apart * farther);
+            float farther = 0, nearer = 0;
+            if (apart > 0) {
+                float dq = max(distance_at(q), 1e-6), dp = max(distance_at(p), 1e-6);
+                farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dp / dq);
+                nearer = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, dq / dp);
+            }
+            float disocc = max(apart, unsettled) * farther;
+            float occ = apart * nearer;
+            motion = cnt.y > 0 ? unsettled * (1 - disocc) : max(unsettled, max(disocc, occ));
         }
         float3 pc = moved ? float3(0, 0.8, 0) : float3(0, 0.35, 0);
         pc = lerp(pc, float3(1, 0, 0), motion);
@@ -1631,6 +1809,458 @@ float4 diag_ps(float4 pos : SV_Position) : SV_Target0 {
     v *= misc.xy;  // the view's pixels -> the output's
     float near = z < 1.5 ? 1 : z > 20 ? 0 : 0.5;
     return float4(saturate(0.5 + v.x / 32), saturate(0.5 + v.y / 32), near, 1);
+}
+)";
+
+// Bidirectional interpolation shader (FramegenMode::Interpolate / Picture Perfect): separate HLSL unit sharing the
+// exact WarpConstants cbuffer and 15-SRV + 1-UAV root signature so t13/t14 can bind prevColorIn (float4) and
+// prevDistIn (float) without clashing with diag_ps's Texture2D<float2> declarations in kWarpShader.
+inline constexpr char kInterpShader[] = R"(
+cbuffer W : register(b0) {
+    float4 outTan, outerTan, size, src, dst, thr, misc, misc2, dsz;
+    float4 focusTan, rot0, rot1, rot2, focus;
+    float4 jit;
+    float4 hist, hrot0, hrot1, hrot2;
+    float4 ui, uiOuter, uiFocus;
+    float4 hrel0, hrel1, hrel2, head;
+    float4 snap;
+    float4 hm0, hm1, hm2, hmTan, hmPrev, hmSize, hmMisc;
+    float4 react, react2, glass, hmVar, diag, cnt;
+};
+Texture2D<float4> colorIn : register(t0);
+Texture2D<float2> pushIn : register(t1);
+Texture2D<float> depthIn : register(t2);
+Texture2D<float2> focusPushIn : register(t3);
+Texture2D<float> focusDepthIn : register(t4);
+Texture2D<float> histIn : register(t5);
+Texture2D<float> uiIn : register(t6);
+Texture2D<float> reactiveIn : register(t7);
+Texture2D<float> focusReactiveIn : register(t8);
+Texture2D<float4> glassOpaqueIn : register(t9);
+Texture2D<float4> glassComposedIn : register(t10);
+Texture2D<float4> focusGlassOpaqueIn : register(t11);
+Texture2D<float4> focusGlassComposedIn : register(t12);
+Texture2D<float4> prevColorIn : register(t13);
+Texture2D<float> prevDistIn : register(t14);
+SamplerState linearClamp : register(s0);
+RWByteAddressBuffer counts : register(u1);
+
+float distance_of(float d) {
+    float den = misc2.z > 0 ? d - misc.w : misc.w - d;
+    return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
+}
+float2 tangents(float2 q) {
+    return float2(outTan.x + q.x / size.x * (outTan.y - outTan.x), outTan.z - q.y / size.y * (outTan.z - outTan.w));
+}
+float2 outer_uv(float2 t) {
+    return float2((t.x - outerTan.x) / (outerTan.y - outerTan.x), (outerTan.z - t.y) / (outerTan.z - outerTan.w));
+}
+bool inside(float2 uv) { return all(uv >= 0) && all(uv <= 1); }
+float focus_weight(float2 t, out float2 fuv) {
+    fuv = float2(0, 0);
+    if (focus.x <= 0)
+        return 0;
+    float3 d = float3(t, -1);
+    float3 r = float3(dot(rot0.xyz, d), dot(rot1.xyz, d), dot(rot2.xyz, d));
+    float z = r.z < -1e-6 ? -r.z : 1e-6;
+    float2 ft = r.xy / z;
+    fuv = float2((ft.x - focusTan.x) / (focusTan.y - focusTan.x), (focusTan.z - ft.y) / (focusTan.z - focusTan.w));
+    float edge = min(min(fuv.x, 1 - fuv.x), min(fuv.y, 1 - fuv.y));
+    if (edge <= 0)
+        return 0;
+    return focus.y > 1e-4 ? saturate(edge / focus.y) : 1;
+}
+float2 push_at(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
+    float2 uv = tp / tsize;
+    float4 g = dm.GatherRed(linearClamp, uv);
+    float4 dist = float4(distance_of(g.x), distance_of(g.y), distance_of(g.z), distance_of(g.w));
+    float lo = min(min(dist.x, dist.y), min(dist.z, dist.w)), hi = max(max(dist.x, dist.y), max(dist.z, dist.w));
+    if (lo < 1e29 && hi > lo * 1.15)
+        return pm.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(tsize) - 1), 0));
+    return pm.SampleLevel(linearClamp, uv, 0);
+}
+float2 push(float2 q) {
+    float2 t = tangents(q);
+    float2 uv = outer_uv(t);
+    float2 f = inside(uv) ? push_at(pushIn, depthIn, uv * size.zw + jit.xy, size.zw) : float2(0, 0);
+    float2 fuv;
+    float w = focus_weight(t, fuv);
+    if (w > 0)
+        f = lerp(f, push_at(focusPushIn, focusDepthIn, fuv * focus.zw + jit.zw, focus.zw), w);
+    return f;
+}
+float distance_at(float2 q) {
+    float2 t = tangents(q);
+    if (focus.x > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) >= 0.5) {
+            int2 ftexel = clamp(int2(fuv * focus.zw + jit.zw), int2(0, 0), int2(focus.zw) - 1);
+            return distance_of(focusDepthIn.Load(int3(ftexel, 0)));
+        }
+    }
+    float2 uv = outer_uv(t);
+    if (!inside(uv))
+        return 1e30;
+    int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
+    return distance_of(depthIn.Load(int3(texel, 0)));
+}
+float4 read_tex(Texture2D<float4> tex, float2 p) {
+    float2 c = clamp(p, float2(0.5, 0.5), size.xy - 0.5);
+    return tex.SampleLevel(linearClamp, (src.xy + c) / src.zw, 0);
+}
+bool prev_uv_of(float2 pInN, out float2 uv) {
+    uv = float2(0, 0);
+    float3 d = float3(tangents(pInN), -1);
+    float3 r = float3(dot(hrot0.xyz, d), dot(hrot1.xyz, d), dot(hrot2.xyz, d));
+    if (r.z > -1e-6)
+        return false;
+    float2 t = r.xy / -r.z;
+    uv = float2((t.x - outTan.x) / (outTan.y - outTan.x), (outTan.z - t.y) / (outTan.z - outTan.w));
+    return inside(uv);
+}
+float prev_distance_min(float2 uv) {
+    // 4-tap minimum on quarter-res prevDistIn: detects any nearby foreground car in N-1 so trailing rear quarter
+    // panels never bleed a sliver of N-1's car onto N's road, while ensuring leading-edge car pixels (which have at
+    // least one car tap in the 2x2) never falsely trigger road bleed and true leading occlusions (all 4 taps road)
+    // still cleanly read N-1's background.
+    float4 g = max(prevDistIn.GatherRed(linearClamp, uv), float4(1e-4, 1e-4, 1e-4, 1e-4));
+    return min(min(g.x, g.y), min(g.z, g.w));
+}
+bool view_texel(int view, float2 q, out float2 tp) {
+    float2 t = tangents(q);
+    if (view == 1) {
+        float2 fuv;
+        if (focus_weight(t, fuv) <= 0) {
+            tp = float2(0, 0);
+            return false;
+        }
+        tp = fuv * focus.zw + jit.zw;
+        return true;
+    }
+    float2 uv = outer_uv(t);
+    tp = uv * size.zw + jit.xy;
+    return inside(uv);
+}
+struct InterpTaps {
+    float2 f[4];
+    float d[4];
+    float w[4];
+    int2 c[4];
+};
+InterpTaps view_taps(int view, float2 tp) {
+    float2 tsize = view == 1 ? focus.zw : size.zw;
+    float2 b = tp - 0.5;
+    float2 fr = b - floor(b);
+    int2 i = int2(floor(b));
+    int2 mx = int2(tsize) - 1;
+    InterpTaps t;
+    t.c[0] = clamp(i, int2(0, 0), mx);
+    t.c[1] = clamp(i + int2(1, 0), int2(0, 0), mx);
+    t.c[2] = clamp(i + int2(0, 1), int2(0, 0), mx);
+    t.c[3] = clamp(i + int2(1, 1), int2(0, 0), mx);
+    t.w[0] = (1 - fr.x) * (1 - fr.y);
+    t.w[1] = fr.x * (1 - fr.y);
+    t.w[2] = (1 - fr.x) * fr.y;
+    t.w[3] = fr.x * fr.y;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        t.f[k] = view == 1 ? focusPushIn.Load(int3(t.c[k], 0)) : pushIn.Load(int3(t.c[k], 0));
+        t.d[k] = distance_of(view == 1 ? focusDepthIn.Load(int3(t.c[k], 0)) : depthIn.Load(int3(t.c[k], 0)));
+    }
+    return t;
+}
+float colour_cover(float2 x, InterpTaps s, float split, float prior) {
+    float3 cn = float3(0, 0, 0), cf = float3(0, 0, 0);
+    float wn = 0, wf = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        float2 uv = (float2(s.c[k]) + 0.5 - jit.xy) / size.zw;
+        float2 t = float2(outerTan.x + uv.x * (outerTan.y - outerTan.x), outerTan.z - uv.y * (outerTan.z - outerTan.w));
+        float2 px = float2((t.x - outTan.x) / (outTan.y - outTan.x) * size.x, (outTan.z - t.y) / (outTan.z - outTan.w) * size.y);
+        float3 c = read_tex(colorIn, px).rgb;
+        if (s.d[k] < split) { cn += c; wn += 1; } else { cf += c; wf += 1; }
+    }
+    if (wn < 0.5 || wf < 0.5)
+        return prior;
+    cn /= wn;
+    cf /= wf;
+    float3 e = cn - cf;
+    float ee = dot(e, e);
+    if (ee < 1e-8)
+        return prior;
+    float t = saturate(dot(read_tex(colorIn, x).rgb - cf, e) / ee);
+    return lerp(prior, t, saturate(sqrt(ee) / 0.1));
+}
+// Two-layer silhouette edge compositing at midpoint N-0.5 (fixes quarter-panel fringing): foreground moved by +fNear,
+// background moved by +fFar (or sampled from N-1 where N's foreground now covers the background).
+bool interp_layered(int view, float2 q, out float4 c) {
+    c = float4(0, 0, 0, 0);
+    float2 tp;
+    if (thr.z <= 1 || !view_texel(view, q, tp))
+        return false;
+    InterpTaps t = view_taps(view, tp);
+    float dmin = 1e30, dmax = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        dmin = min(dmin, t.d[k]);
+        dmax = max(dmax, t.d[k]);
+    }
+    if (dmin >= 1e29 || dmax < dmin * thr.z)
+        return false;
+    float split = sqrt(dmin * min(dmax, dmin * 1e4));
+    float2 fNear = float2(0, 0), fFar = float2(0, 0);
+    float wn = 0, wf = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        if (t.d[k] < split) { fNear += t.f[k] * t.w[k]; wn += t.w[k]; }
+        else { fFar += t.f[k] * t.w[k]; wf += t.w[k]; }
+    }
+    if (wn < 1e-4 || wf < 1e-4)
+        return false;
+    fNear /= wn;
+    fFar /= wf;
+    // Frame N's depth edge at q only matches N-0.5's silhouette when relative motion is small (< 3 px). On fast
+    // passing cars (large speed difference), frame N's silhouette at q is far from N-0.5's edge and compositing
+    // there creates a ghost quarter-panel seam; let the bidirectional gather + wake search handle fast edges.
+    if (length(fNear - fFar) > 3.0)
+        return false;
+    float cover = 0;
+    float2 sp;
+    if (view_texel(view, q + fNear, sp)) {
+        InterpTaps s = view_taps(view, sp);
+        [unroll] for (int k = 0; k < 4; ++k)
+            cover += s.d[k] < split ? s.w[k] : 0;
+        if (view == 0 && cover > 0.02 && cover < 0.98)
+            cover = colour_cover(q + fNear, s, split, cover);
+    }
+    float4 cNear = read_tex(colorIn, q + fNear);
+    float4 cFar = read_tex(colorIn, q + fFar);
+    // If N's background tap at q + fFar is actually occluded by the foreground in N, read clean background from N-1
+    // only when N-1's 2x2 depth there is genuinely background (>= split).
+    if (distance_at(q + fFar) < split) {
+        float2 pPrevUv;
+        if (prev_uv_of(q - fFar, pPrevUv) && prev_distance_min(pPrevUv) >= split)
+            cFar = read_tex(prevColorIn, pPrevUv * size.xy);
+    }
+    c = lerp(cFar, cNear, cover);
+    return true;
+}
+uint mask_byte(Texture2D<float> m, int2 t, float2 tsize) {
+    t = clamp(t, int2(0, 0), int2(tsize) - 1);
+    return uint(round(saturate(m.Load(int3(t, 0))) * 255));
+}
+float bits_hold(Texture2D<float> m, float2 tp, float2 tsize, uint bits) {
+    float2 b = tp - 0.5;
+    float2 f = b - floor(b);
+    int2 i = int2(floor(b));
+    float h00 = (mask_byte(m, i, tsize) & bits) != 0 ? 1.0 : 0.0;
+    float h10 = (mask_byte(m, i + int2(1, 0), tsize) & bits) != 0 ? 1.0 : 0.0;
+    float h01 = (mask_byte(m, i + int2(0, 1), tsize) & bits) != 0 ? 1.0 : 0.0;
+    float h11 = (mask_byte(m, i + int2(1, 1), tsize) & bits) != 0 ? 1.0 : 0.0;
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+float reactive_at(float2 x) {
+    if (react.x <= 0 || react.w == 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    if (react.w > 0) {
+        uint bits = uint(react.w);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * size.zw + jit.xy, size.zw, bits) : 0;
+        if (react.y > 0) {
+            float2 fuv;
+            float fw = focus_weight(t, fuv);
+            if (fw > 0)
+                h = lerp(h, bits_hold(focusReactiveIn, fuv * focus.zw + jit.zw, focus.zw, bits), fw);
+        }
+        return h;
+    }
+    float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
+    if (react.y > 0) {
+        float2 fuv;
+        float fw = focus_weight(t, fuv);
+        if (fw > 0)
+            r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, (fuv * focus.zw + jit.zw) / focus.zw, 0), fw);
+    }
+    return r > react.z ? saturate(r) : 0;
+}
+float glass_texel(Texture2D<float4> o, Texture2D<float4> c, int2 t, float2 tsize) {
+    t = clamp(t, int2(0, 0), int2(tsize) - 1);
+    float3 a = max(o.Load(int3(t, 0)).rgb, 0), b = max(c.Load(int3(t, 0)).rgb, 0);
+    float3 d = abs(b - a);
+    return saturate(max(d.r, max(d.g, d.b)) / (max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) + 1e-3));
+}
+float glass_hold_sample(Texture2D<float4> o, Texture2D<float4> c, float2 tp, float2 tsize) {
+    float2 b = tp - 0.5;
+    float2 f = b - floor(b);
+    int2 i = int2(floor(b));
+    float v00 = glass_texel(o, c, i, tsize) > glass.z ? 1 : 0;
+    float v10 = glass_texel(o, c, i + int2(1, 0), tsize) > glass.z ? 1 : 0;
+    float v01 = glass_texel(o, c, i + int2(0, 1), tsize) > glass.z ? 1 : 0;
+    float v11 = glass_texel(o, c, i + int2(1, 1), tsize) > glass.z ? 1 : 0;
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
+float glass_at(float2 x) {
+    if (glass.w <= 0 || (glass.x <= 0 && glass.y <= 0))
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float g = glass.x > 0 && inside(uv) ? glass_hold_sample(glassOpaqueIn, glassComposedIn, uv * size.zw + jit.xy, size.zw) : 0;
+    if (glass.y > 0) {
+        float2 fuv;
+        float fw = focus_weight(t, fuv);
+        if (fw > 0)
+            g = lerp(g, glass_hold_sample(focusGlassOpaqueIn, focusGlassComposedIn, fuv * focus.zw + jit.zw, focus.zw), fw);
+    }
+    return g;
+}
+float interp_hold_at(float2 x) { return max(reactive_at(x), glass_at(x)); }
+float interp_weight(float dNow, float dPrev) {
+    if (thr.z <= 1 || dNow <= 0 || dPrev <= 0)
+        return 0.5;
+    float lo = 1 + (thr.z - 1) * 0.5;
+    float hi = 1 + (thr.z - 1) * 1.5;
+    float nowFarther = smoothstep(lo, hi, dNow / dPrev);
+    float prevFarther = smoothstep(lo, hi, dPrev / dNow);
+    return saturate(0.5 + 0.5 * nowFarther - 0.5 * prevFarther);
+}
+bool counted(float2 qd) {
+    int2 iq = int2(qd);
+    int m = cnt.x > 0 ? int(cnt.x) : 3;
+    return ((iq.x | iq.y) & m) == 0;
+}
+float dist_ps(float4 pos : SV_Position) : SV_Target0 {
+    return clamp(distance_at(pos.xy * size.xy / max(hist.yz, float2(1, 1))), 0.01, 65000.0);
+}
+)"
+R"(float4 interp_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 qd = pos.xy - dst.xy;
+    float2 q = qd * size.xy / dsz.xy;
+    float rq = interp_hold_at(q);
+    if (rq >= 0.999)
+        return read_tex(colorIn, q);
+
+    // Two-layer depth-edge compositing for crisp car quarter-panel silhouettes (no 1-texel fringing).
+    {
+        float2 fuv;
+        int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
+        float4 lc;
+        if (interp_layered(view, q, lc)) {
+            if (counted(qd)) {
+                counts.InterlockedAdd(0, 1);
+                counts.InterlockedAdd(12, 1);
+            }
+            return rq > 0 ? lerp(lc, read_tex(colorIn, q), rq) : lc;
+        }
+    }
+
+    float2 fq = push(q);
+    float2 pNow = q + fq;
+    [unroll] for (int i = 1; i < 5; ++i)
+        pNow = q + push(pNow);
+    float2 fNow = push(pNow);
+    float residual = length(pNow - fNow - q);
+
+    // Unsettled gather: only fall back to q / N-1 on a TRUE leading occlusion (dPrevQ > dNowQ * thr.z, where N has
+    // an approaching car and N-1 saw road) or a severely diverging gather (> 4 px). On a moving car interior with a
+    // small residual (0.5-3 px on curved panels/wheels), keep pNow instead of snapping back to unwarped q (which
+    // caused patches of moving cars to jump between N-0.5 and N at 36 Hz).
+    if (thr.w > 0 && residual > thr.x) {
+        float dNowQ = min(distance_at(q), 65000.0);
+        float dNowP = min(distance_at(pNow), 65000.0);
+        float2 qPrevUv;
+        if (prev_uv_of(q, qPrevUv)) {
+            float dPrevQ = prev_distance_min(qPrevUv);
+            if (dPrevQ > dNowQ * thr.z) {
+                float w = interp_weight(dNowQ, dPrevQ);
+                float4 c = lerp(read_tex(prevColorIn, qPrevUv * size.xy), read_tex(colorIn, q), w);
+                if (counted(qd)) {
+                    counts.InterlockedAdd(0, 1);
+                    counts.InterlockedAdd(4, 1);
+                }
+                return rq > 0 ? lerp(c, read_tex(colorIn, q), rq) : c;
+            }
+        }
+        // If the gather did not settle AND crossed a depth jump (e.g. road pixel oscillating onto a car's side during
+        // oversteer where fRoad > fCar) or diverged severely (> 4 px), never sample the oscillating foreground hit.
+        if (dNowP * thr.z < dNowQ || dNowQ * thr.z < dNowP || residual > max(thr.x * 4.0, 4.0)) {
+            if (counted(qd)) {
+                counts.InterlockedAdd(0, 1);
+                counts.InterlockedAdd(4, 1);
+            }
+            return read_tex(colorIn, q);
+        }
+    }
+
+    // Trailing / diagonal wake check: if a foreground car was at or near q in N-1 (within ~20 px in quarter-res
+    // prevDistIn, catching both trailing wakes and diagonal quarter-panel corners where N and N-1 both see road),
+    // search 8 directions across {6, 14, 28, 52} px for a foreground car whose midpoint N-0.5 covers q.
+    float2 pPrevInN = pNow - 2.0 * fNow;
+    float2 prevUv;
+    bool prevOk = prev_uv_of(pPrevInN, prevUv);
+    float dNow = min(distance_at(pNow), 65000.0);
+    float dPrev = prevOk ? prev_distance_min(prevUv) : dNow;
+    float dPrevNear = dPrev;
+    if (thr.w > 0 && prevOk && !(dNow > dPrev * thr.z)) {
+        float2 duv = 28.0 / max(size.xy, float2(1, 1));
+        dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv + float2(duv.x, 0))));
+        dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv - float2(duv.x, 0))));
+        dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv + float2(0, duv.y))));
+        dPrevNear = min(dPrevNear, prev_distance_min(saturate(prevUv - float2(0, duv.y))));
+    }
+    if (thr.w > 0 && prevOk && dNow > dPrevNear * thr.z) {
+        const float2 dirs[8] = {
+            float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071)
+        };
+        const float steps[4] = {6.0, 14.0, 28.0, 52.0};
+        bool found = false;
+        [loop] for (int si = 0; si < 4 && !found; ++si) {
+            [loop] for (int d = 0; d < 8 && !found; ++d) {
+                float2 seed = q + dirs[d] * steps[si];
+                float2 fs = push(seed);
+                if (length(fs) > 1.0) {
+                    float2 pc = q + fs;
+                    [unroll] for (int k = 0; k < 3; ++k)
+                        pc = q + push(pc);
+                    float2 fc = push(pc);
+                    if (length(pc - fc - q) < max(thr.x * 2.0, 1.5)) {
+                        float dc = min(distance_at(pc), 65000.0);
+                        if (dc * thr.z < dNow) {
+                            pNow = pc;
+                            fNow = fc;
+                            pPrevInN = pNow - 2.0 * fNow;
+                            prevOk = prev_uv_of(pPrevInN, prevUv);
+                            dNow = dc;
+                            dPrev = prevOk ? prev_distance_min(prevUv) : dNow;
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float4 cNow = read_tex(colorIn, pNow);
+    float4 c = cNow;
+    if (prevOk) {
+        float wNow = interp_weight(dNow, dPrev);
+        float4 cPrev = read_tex(prevColorIn, prevUv * size.xy);
+        // On matching-depth pixels (wNow near 0.5), if N-1 and N disagree in colour (1-2 px misalignment, specular
+        // shift, or fast-car edge), bias smoothly to single-source cNow so a 50/50 blend never creates a double edge,
+        // while keeping 100% cPrev on leading occlusions (wNow near 0) and 100% cNow on trailing disocclusions (1).
+        float interior = 1.0 - abs(wNow * 2.0 - 1.0);
+        float3 dc = abs(cNow.rgb - cPrev.rgb);
+        float diff = max(dc.r, max(dc.g, dc.b));
+        float disagree = smoothstep(0.05, 0.16, diff);
+        wNow = lerp(wNow, 1.0, interior * disagree);
+        c = lerp(cPrev, cNow, wNow);
+    }
+    float reactiveHere = max(rq, interp_hold_at(pNow));
+    if (reactiveHere > 0)
+        c = lerp(c, read_tex(colorIn, q), reactiveHere);
+    if (counted(qd)) {
+        counts.InterlockedAdd(0, 1);
+        if (length(fNow) > 0.1)
+            counts.InterlockedAdd(8, 1);
+    }
+    return c;
 }
 )";
 

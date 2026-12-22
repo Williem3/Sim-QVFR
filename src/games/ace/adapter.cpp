@@ -130,6 +130,7 @@ public:
         // The jitter as the content's shift in the vectors' texels (focus_ngx framegen_content_jitter).
         simqvfr::focus_ngx::framegen_content_jitter(eye, c.jitter, out.jitter);
         out.headRemoved = false;  // DLSS's vectors: the camera's motion, the head's with it
+        out.frameTimeMs = c.frameTime;  // ACE's NGX evaluation frame delta (ms): matches the velocity buffer's span
         out.fresh = c.sequence != handed_[view];
         handed_[view] = c.sequence;
         if (!said_[view]) {
@@ -261,6 +262,12 @@ private:
         out.jitter[0] = v.jitter[0];
         out.jitter[1] = v.jitter[1];
         out.reactiveBits = v.reactiveBits;
+        out.frameTimeMs = v.frameTimeMs;
+        if (out.frameTimeMs <= 0) {
+            simqvfr::focus_ngx::EyeEval ft;
+            if (simqvfr::focus_ngx::latest(view & 1, ft) && ft.hasFrameTime && ft.frameTime > 0)
+                out.frameTimeMs = ft.frameTime;
+        }
         if (!coreSaid_[view]) {
             coreSaid_[view] = true;
             const int eye = view & 1;

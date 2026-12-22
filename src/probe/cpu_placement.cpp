@@ -419,6 +419,10 @@ std::string kind_of_processor(const PROCESSOR_NUMBER& n) {
 
 }  // namespace
 
+int game_window_state() {
+    return window_state();
+}
+
 void cpu_placement_start() {
     {
         std::lock_guard guard(placement.mutex);

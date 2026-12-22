@@ -230,11 +230,61 @@ void launch_status_checks() {
           "launch status: an access violation is a crash");
     s.exitCode = 0xC000013A;
     check(launch_outcome(s, ace).state == LaunchState::Closed, "launch status: a closed console isn't a crash");
-    s.exitCode = 0;
+    s.exitCode = 1;  // Task Manager's
     s.hang = true;
-    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO stopped responding after 23 min. Report an issue",
-          "launch status: a hang dump: stopped responding");
+    check(launch_outcome(s, ace).text == L"Assetto Corsa EVO stopped responding after 23 min. Report an issue" &&
+              launch_crashed(s) && !launch_clean(s),
+          "launch status: a hang dump and nothing after it, terminated: stopped responding");
+    s.exitCode = 0xCFFFFFFF;
+    check(launch_outcome(s, ace).word == L"Not responding" && launch_crashed(s),
+          "launch status: a hang Windows closed: stopped responding");
+    for (const HangEnd end : {HangEnd::Recovered, HangEnd::SessionEnded, HangEnd::Exited}) {
+        s.exitCode = 1;
+        s.hangEnd = end;
+        o = launch_outcome(s, ace);
+        check(o.state == LaunchState::Closed && o.tone == 0 && !o.details && !launch_crashed(s) &&
+                  launch_clean(s) == (end != HangEnd::Exited),
+              "launch status: a pause the game got over, or a slow quit: closed (an exit alone leaves the streak be)");
+        s.exitCode = 0xC0000005;
+        check(launch_outcome(s, ace).word == L"Crashed" && launch_crashed(s) && !launch_clean(s),
+              "launch status: a crash after a hang it got over is still a crash");
+    }
+    s.hangEnd = HangEnd::None;
+    s.exitCode = 0;
+    check(launch_outcome(s, ace).state == LaunchState::Closed && !launch_crashed(s) && !launch_clean(s),
+          "launch status: a hang, then an exit with 0: the game ended itself, neither counted nor cleared");
     s.hang = false;
+
+    // What the log says after the last hang, on lines as the layer and its helper write them.
+    {
+        const std::string hang =
+            "18:09:37.411 [33276] hang watch: no xrEndFrame for 30 s mid-session; the game looks stuck\r\n"
+            "18:09:37.786 [5936] hang dump: E:\\logs\\hang-180937.dmp written from outside the game (980 KB, 0.3 s)\r\n"
+            "18:09:37.794 [33276] hang watch: minidump written (helper exit 0, 0.4 s)\r\n";
+        const std::string again = "18:10:34.100 [33276] hang watch: frames again after 86.8 s; not a hang\r\n";
+        const std::string down =
+            "18:14:21.634 [14172] hang watch: stands down: the session is ending (STOPPING), 0.1 s after the last "
+            "frame\r\n";
+        const std::string stopping = "18:14:21.634 [14172] session state: STOPPING\r\n";
+        const std::string destroyed = "18:14:21.637 [14172] xrDestroySession\r\n";
+        const std::string swapchain = "18:14:21.383 [14172] xrDestroySwapchain handle=00000001446E61E0\r\n";
+        const std::string ending = "18:14:25.000 [14172] process ending: the game exited by itself\r\n";
+        check(hang_end(hang + again) == HangEnd::Recovered &&
+                  hang_end(hang + again + destroyed + ending) == HangEnd::Recovered,
+              "hang end: frames again");
+        check(hang_end(hang + down) == HangEnd::SessionEnded && hang_end(hang + stopping) == HangEnd::SessionEnded &&
+                  hang_end(hang + destroyed) == HangEnd::SessionEnded &&
+                  hang_end(hang + destroyed + ending) == HangEnd::SessionEnded,
+              "hang end: the session ended after it");
+        check(hang_end(hang + ending) == HangEnd::Exited, "hang end: the game exited by itself");
+        check(hang_end(hang) == HangEnd::None && hang_end(hang + swapchain) == HangEnd::None &&
+                  hang_end("") == HangEnd::None && hang_end(ending) == HangEnd::None,
+              "hang end: nothing after it, or no hang in the log");
+        check(hang_end(destroyed + hang) == HangEnd::None && hang_end(hang + again + hang) == HangEnd::None,
+              "hang end: only what follows the last hang counts (an earlier session's end, an earlier pause don't)");
+        check(hang_end(hang.substr(hang.find("18:09:37.786")) + ending) == HangEnd::Exited,
+              "hang end: the layer's log was full: the helper's own line marks the hang");
+    }
     s.layerLoaded = false;
     s.crashReport = true;
     o = launch_outcome(s, ace);
@@ -343,6 +393,30 @@ void launch_status_checks() {
         check(pid != 0 && watch.outcome().state == LaunchState::Crashed, "launch watch: a new crash report folder means it crashed");
         watch.stop();
         check(!watch.active(), "launch watch: stopped, it follows nothing");
+        fs::remove_all(dir / "crashes", ec);
+    }
+    {
+        // A hang dump beside the run folder: stuck, unless the launch's log says the game went on.
+        const char* const hung =
+            "10:00:30.000 [7] hang watch: no xrEndFrame for 30 s mid-session; the game looks stuck\r\n";
+        write_file((dir / "logs" / "hang-100030.dmp").wstring(), "MDMP");
+        write_file(log, hung);
+        LaunchWatch stuck;
+        const DWORD pid = start(L"cmd.exe /c exit 1", stuck);
+        WritePrivateProfileStringW(L"runtime", L"live_pid", std::to_wstring(pid).c_str(), runtimeIni.c_str());
+        write_file((dir / "logs" / "hang-100030.dmp").wstring(), "MDMP");  // since the launch
+        settle(stuck);
+        check(pid != 0 && stuck.seen().hang && stuck.outcome().word == L"Not responding",
+              "launch watch: a hang dump and nothing after it in the log: stopped responding");
+        write_file(log, std::string(hung) + "10:01:57.000 [7] hang watch: frames again after 86.8 s; not a hang\r\n");
+        LaunchWatch paused;
+        const DWORD pid2 = start(L"cmd.exe /c exit 1", paused);
+        WritePrivateProfileStringW(L"runtime", L"live_pid", std::to_wstring(pid2).c_str(), runtimeIni.c_str());
+        write_file((dir / "logs" / "hang-100030.dmp").wstring(), "MDMP");
+        settle(paused);
+        check(pid2 != 0 && paused.seen().hang && paused.outcome().state == LaunchState::Closed &&
+                  launch_clean(paused.seen()),
+              "launch watch: a pause the game got over: closed");
     }
     fs::remove_all(dir, ec);
 

@@ -487,6 +487,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               log.find("10 removed") != std::string::npos &&
               log.find("implicit start: detailed logs ([launcher] debug_logs): every start logs in detail") != std::string::npos,
           "implicit: the log says what the pruning removed, and that detailed logs aren't counted down here");
+    const std::string last = "] process ending: the game exited by itself\r\n";  // DllMain's, the real DLL in a program
+    check(log.size() > last.size() && log.compare(log.size() - last.size(), last.size(), last) == 0,
+          "implicit: a game that exits by itself says so, as its log's last line");
     check(!fs::exists(layerDir / L"logs") && !fs::exists(pkg / L"logs"), "implicit: nothing logged beside the layer");
 
     fs::remove_all(dir, ec);
