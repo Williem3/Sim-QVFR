@@ -1297,7 +1297,9 @@ bool selftest_warp() {
         ++fv;
         if (FAILED(queue->Signal(fence.Get(), fv)))
             return false;
-        if (fence->GetCompletedValue() < fv) {
+        // Until done (a loaded PC's WARP can take seconds): the allocator is never reset under a list in flight.
+        while (fence->GetCompletedValue() < fv) {
+            if (dev->GetDeviceRemovedReason() != S_OK) return false;
             fence->SetEventOnCompletion(fv, ev);
             WaitForSingleObject(ev, 5000);
         }

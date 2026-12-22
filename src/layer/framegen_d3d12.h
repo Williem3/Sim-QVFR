@@ -107,6 +107,13 @@ bool framegen_d3d12_native_selftest();
 // (Lowest Latency) across symmetric VR driving scenarios and assert zero doubling, slivers, or clipping.
 bool framegen_d3d12_native_interp_warp_selftest();
 bool framegen_d3d12_native_extrap_warp_selftest();
+// The two gates' fence wait slice (5000 ms; 0: a GPU never done within one wait, as on a loaded PC) and how many of
+// their waits ran past a slice (they wait on until done, never reuse what is in flight).
+// wait_native_fence after a timed-out wait: `stale` the event left set by the earlier value, `waited` the next value
+// waited for to its own completion (not ended by that wake). False: the setup failed.
+bool framegen_d3d12_fence_wait_selftest(bool& stale, bool& waited);
+void framegen_d3d12_selftest_slice_ms(unsigned long ms);
+uint32_t framegen_d3d12_selftest_past_slice();
 
 // The guard's composedD3D12: replay compose on a D3D12 session, the D3D12/D3D11On12 backend made (made here at the
 // first call, its outcome logged once). False elsewhere (a D3D11 session, a test with no device).
