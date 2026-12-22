@@ -2728,6 +2728,9 @@ void masks_register(const Job& job, const MaskInfo& m);  // (focus screen masks:
 // eyes' implicit-LOD samples (6.z the focus views', 0) ----
 std::atomic<bool> mipTwins{false};  // the twins made and the lists recorded from now on carry it
 std::atomic<float> mipEyes{0.0f};   // the eyes' bias, written into each frame's constants
+// Focus quality (ace_multiview_focus_mip): the focus-flag and per-eye twins made from now on carry the bias for the
+// focus views' 6.z (their drawn size below the output's), whatever the periphery's opt-in.
+std::atomic<bool> mipFocusTwins{false};
 std::atomic<uint64_t> mipTwinsMade{0}, mipSamples{0}, mipWithout{0}, mipEyeDraws{0};
 void note_bias(const TwinShaders& t, const void* game, const char* which) {
     if (t.biased) {
@@ -2757,7 +2760,7 @@ std::atomic<uint64_t> flagTwinsMade{0}, flagTwinsRefused{0};
 std::atomic<bool> flagsEyesGame{true};
 void make_flag_twin(Job& job) {
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    const bool bias = mipTwins.load(std::memory_order_relaxed);
+    const bool bias = mipTwins.load(std::memory_order_relaxed) || mipFocusTwins.load(std::memory_order_relaxed);
     const TwinShaders f = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), false, job.masks, true, bias);
     if (bias && f.why.empty()) note_bias(f, job.game, "focus-flag");
     ID3D12PipelineState* pso = nullptr;
@@ -2807,10 +2810,12 @@ void make_twin_now(Job& job) {
                         flagsEyesGame.load(std::memory_order_relaxed) || opts.focusTextures))
         make_flag_twin(job);
     const D3D12_SHADER_BYTECODE vs{job.vs.data(), job.vs.size()}, ps{job.ps.data(), job.ps.size()};
-    // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased)
-    const bool bias = !job.perEye && mipTwins.load(std::memory_order_relaxed);
+    // (per-eye twins draw the focus views only: the eyes stay the game's pipeline, unbiased; biased for the focus views'
+    // texture detail at their drawn size, 6.z, with focus quality's)
+    const bool bias =
+        job.perEye ? mipFocusTwins.load(std::memory_order_relaxed) : mipTwins.load(std::memory_order_relaxed);
     const TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
-    if (bias && s.why.empty()) note_bias(s, job.game, "doubled");
+    if (bias && s.why.empty()) note_bias(s, job.game, job.perEye ? "per-eye" : "doubled");
     if (!s.why.empty()) {
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
@@ -21793,6 +21798,7 @@ bool hook_queue(ID3D12Device* d) {
                        &executeOriginal);
 }
 
+extern std::atomic<bool> focusUpscaleKey, focusJitterKey, focusMipKey;  // (focus quality's keys: below)
 uint32_t askedStages = 0;  // the stages the mod asked for at early (the tests switch opts.stages after)
 bool early(const Options& o) {
     if (hooked.load()) return true;
@@ -21813,6 +21819,13 @@ bool early(const Options& o) {
                    "lists draw their eyes by the focus-flag twin; per-eye draws stay the game's"
                  : "d3d12 multiview: periphery texture detail: off (no mod opt-in, or ace_multiview_periphery_mip=0): "
                    "the twins sample as the game");
+    // Focus quality's texture detail: the twins that draw focus views below their output size carry the bias.
+    mipFocusTwins.store(opts.focusTextures && focusMipKey.load(std::memory_order_relaxed));
+    if (mipFocusTwins.load())
+        log_line(
+            "d3d12 multiview: focus upscale: texture detail: the focus-flag and per-eye twins carry the per-view mip "
+            "bias (ace_multiview_focus_mip=1, focus textures on): cache files of their own, rewritten once on the "
+            "first launch with it (their lines say \"rewritten\"); 6.z stays 0 at DLAA");
     // Focus screen masks need the heap tail (stage post: our tables live there) and stage per eye (the producer's draw).
     const uint32_t maskStages = kStagePost | kStagePerEye;
     if (opts.screenMasks && ((opts.stages & maskStages) != maskStages || !opts.heapTail)) {
@@ -23387,6 +23400,31 @@ void focus_jitter_frame(Geometry& g, uint64_t n) {
         logf("d3d12 multiview: focus upscale: jitter: %s", jit.c_str());
     }
 }
+// Focus quality's texture detail per frame: row 6.z's levels for focus views drawn below their output size (0: none,
+// the constants as before).
+float focus_mip_frame(const Geometry& g) {
+    static std::string mipSaid = "none";
+    std::string line = "none";
+    float mip = 0.0f;
+    if (focus_below(g)) {
+        if (!focusMipKey.load(std::memory_order_relaxed)) {
+            line = "none: ace_multiview_focus_mip=0";
+        } else if (!mipFocusTwins.load(std::memory_order_relaxed)) {
+            line = "none: the twins were made without it (focus textures off at the start)";
+        } else {
+            mip = focus_mip_clamp(focus_mip_levels(g.focusW, g.focusH, g.outW, g.outH));
+            char t[160];
+            std::snprintf(t, sizeof(t), "focus %+.2f mip level(s) (drawn %ux%u of %ux%u), the eyes as set", mip,
+                          g.focusW, g.focusH, g.outW, g.outH);
+            line = t;
+        }
+    }
+    if (line != mipSaid) {
+        mipSaid = line;
+        logf("d3d12 multiview: focus upscale: texture detail: %s", line.c_str());
+    }
+    return mip;
+}
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
@@ -23488,6 +23526,7 @@ void frame(const Geometry& given) {
     if (!constantsMapped) return;
     comp_frame(g);
     focus_jitter_frame(g, n);                   // (focus quality: our shift into g)
+    const float focusMip = focus_mip_frame(g);  // (focus quality: row 6.z's levels)
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
     uint32_t maskValues[32];
     const uint64_t maskBits =
@@ -23499,6 +23538,7 @@ void frame(const Geometry& given) {
         comp_scale_rows(rows);
         periphery_mip_rows(rows, eyeMips, 0.0f);  // (row 6.y, z: the twins' per-view mip bias)
         if (focus) shift_pixel_rows(g, rows);     // (focus quality's shift: rows 2-5 with it)
+        if (focusMip != 0.0f) focus_mip_rows(rows, focusMip);
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
             mask_bits(rows, maskBits, maskValues);
@@ -23508,6 +23548,7 @@ void frame(const Geometry& given) {
     for (int e = 0; e < 2; ++e) {
         per_eye_rows(g, e, rows);  // (4, 5: as these, no slot resolved: the eye masks)
         shift_per_eye_rows(g, e, rows);
+        if (focusMip != 0.0f) focus_mip_rows(rows, focusMip);
         comp_scale_rows(rows);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
         for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
@@ -24898,6 +24939,9 @@ void set_periphery_mip(float eyeLevels) {
 }
 void set_periphery_mip_twins(bool on) {
     mipTwins.store(on);
+}
+void set_focus_mip_twins(bool on) {
+    mipFocusTwins.store(on);
 }
 PeripheryMipCounts periphery_mip_counts() {
     PeripheryMipCounts c;

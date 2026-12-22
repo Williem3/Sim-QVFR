@@ -527,6 +527,8 @@ void jitter_sequence_for_tests(uint64_t first, const float (*xy)[2], size_t peri
 // (the tests) focus quality's slot watch: images drawn with two slots so far, and whether the game's jitter is back
 // for the session; `reset` starts it again.
 void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset = false);
+// (the tests) the focus-flag and per-eye twins made from now on carry the focus views' mip bias (as early() decides).
+void set_focus_mip_twins(bool on);
 // (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
 // GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
 // ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,

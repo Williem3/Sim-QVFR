@@ -1605,6 +1605,213 @@ MipOutcome mip_bias_checks(Gpu& g, const wchar_t* sm) {
     return out;
 }
 
+// ---- focus quality's texture detail: the focus views drawn at half their size a level sharper (row 6.z -1) ----
+
+// A 16x16 chain over the square's 4 eye pixels: LOD 2 in an eye, 1 in a focus view at 2x, 0 with 6.z at -1.
+constexpr char kFocusMipPs[] = R"(
+Texture2D chain : register(t0); SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target { return chain.Sample(s, uv).rrrr; }
+)";
+// Its per-eye pass: one eye's square, no viewport written (the per-eye twin adds its focus view).
+constexpr char kFocusMipEyeVs[] = R"(
+struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD; };
+VOut main(float2 p : POSITION) { VOut o; o.pos = float4(p, 0.5, 1.0); o.uv = (p + 0.5) * 2.0; return o; }
+)";
+constexpr float kFocusMip[5] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f};  // mips 0-4 (16x16 .. 1x1)
+
+struct FocusMipOutcome {
+    bool ran = false, made = false;
+    int stereoFocusPx = 0, stereoFocusWrong = 0, eyePx = 0, eyeWrong = 0, perEyePx = 0, perEyeWrong = 0;
+    int ctrlStereoWrong = 0, ctrlPerEyeWrong = 0, biasedStereo = 0, biasedPerEye = 0, errors = 0;
+    std::string why;
+};
+
+// The drawn pixels of a slice (cleared to -1) against the chain's mip `mip`: how many drawn, how many read another.
+int focus_mip_wrong(const std::vector<float>& px, int mip, int& drawn) {
+    int bad = 0;
+    drawn = 0;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        if (px[i] == -1.0f) continue;
+        ++drawn;
+        if (std::fabs(px[i] - kFocusMip[mip]) > 1e-4f && bad++ < 2)
+            std::printf("     focus mip: pixel %zu reads %.3f, wants mip %d's %.3f\n", i / 4, px[i], mip,
+                        kFocusMip[mip]);
+    }
+    return bad;
+}
+
+FocusMipOutcome focus_mip_checks(Gpu& g) {
+    FocusMipOutcome out;
+    ID3D12Device* dev = g.device.Get();
+    const auto stereo = compile(kMipVs, L"vs_6_0", true), eyeVs = compile(kFocusMipEyeVs, L"vs_6_0", true),
+               pixel = compile(kFocusMipPs, L"ps_6_0", true);
+    // The stereo pair's focus-flag twin and the per-eye twin, as twin_shaders makes them, their PS with the bias.
+    dxil::Options o;
+    o.transform = dxil::Transform::kStereoToQuad;
+    o.arrayIndex = true;
+    o.viewOutput = true;
+    int vsIn = 0, vsOut = 0, psIn = 0, psOut = 0;
+    dxil::signature_free_rows(stereo.data(), stereo.size(), vsIn, vsOut);
+    dxil::signature_free_rows(pixel.data(), pixel.size(), psIn, psOut);
+    o.viewRow = std::max(vsOut, psIn);
+    const dxil::Result vs = dxil::rewrite(stereo.data(), stereo.size(), o);
+    dxil::Options fo = o;
+    fo.focusFromFlag = true;
+    const dxil::Result vsFlag = dxil::rewrite(stereo.data(), stereo.size(), fo);
+    dxil::Options po = o;
+    po.transform = dxil::Transform::kPixelFocusToEye;
+    po.linkedVs = vs.container.data();
+    po.linkedVsSize = vs.container.size();
+    po.mipBias = true;
+    const dxil::Result ps = dxil::rewrite(pixel.data(), pixel.size(), po);
+    dxil::Options eo;
+    eo.transform = dxil::Transform::kPerEyeToPair;
+    eo.focusFromFlag = eo.arrayIndex = eo.viewOutput = true;
+    dxil::signature_free_rows(eyeVs.data(), eyeVs.size(), vsIn, vsOut);
+    eo.viewRow = std::max(vsOut, psIn);
+    const dxil::Result vsEye = dxil::rewrite(eyeVs.data(), eyeVs.size(), eo);
+    dxil::Options epo = eo;
+    epo.transform = dxil::Transform::kPixelFocusToEye;
+    epo.firstFocusViewport = 1;
+    epo.linkedVs = vsEye.container.data();
+    epo.linkedVsSize = vsEye.container.size();
+    epo.mipBias = true;
+    const dxil::Result psEye = dxil::rewrite(pixel.data(), pixel.size(), epo);
+    out.biasedStereo = ps.mipBiased;
+    out.biasedPerEye = psEye.mipBiased;
+    if (vsFlag.container.empty() || ps.container.empty() || vsEye.container.empty() || psEye.container.empty()) {
+        out.why = vsFlag.error + ps.error + vsEye.error + psEye.error;
+        check(false, ("focus mip: the twins' shaders exist (" + out.why + ")").c_str());
+        return out;
+    }
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER params[3] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 4};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants = {dxil::kRemapRegister, dxil::kRemapSpace, dxil::kRemapRows * 4};
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable = {1, &range};
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd{3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ComPtr<ID3DBlob> blob, error;
+    ComPtr<ID3D12RootSignature> root;
+    if (SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
+        dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
+    D3D12_INPUT_ELEMENT_DESC el[1] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    const D3D12_INPUT_LAYOUT_DESC layout{el, 1};
+    ComPtr<ID3D12PipelineState> flagTwin, perEyeTwin;
+    if (root) {
+        flagTwin = make_vi_pso(dev, root.Get(), vsFlag.container, &ps.container, layout, 0,
+                               D3D12_VIEW_INSTANCING_FLAG_NONE, 1);
+        perEyeTwin = make_vi_pso(dev, root.Get(), vsEye.container, &psEye.container, layout, 0,
+                                 D3D12_VIEW_INSTANCING_FLAG_NONE, 1);
+    }
+    out.ran = true;
+    out.made = root && flagTwin && perEyeTwin;
+    check(out.made, "focus mip: the root signature and the twins' pipelines are made");
+    if (!out.made) return out;
+    // The chain: R32_FLOAT 16x16, 5 mips, each one value, uploaded.
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 16,
+                                 16,
+                                 1,
+                                 5,
+                                 DXGI_FORMAT_R32_FLOAT,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> chain, upload;
+    dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                 IID_PPV_ARGS(&chain));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[5];
+    UINT64 total = 0;
+    dev->GetCopyableFootprints(&td, 0, 5, 0, fp, nullptr, nullptr, &total);
+    const D3D12_RESOURCE_DESC ud{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                 IID_PPV_ARGS(&upload));
+    uint8_t* mapped = nullptr;
+    upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+    for (int s = 0; s < 5; ++s)
+        for (UINT y = 0; y < fp[s].Footprint.Height; ++y)
+            for (UINT x = 0; x < fp[s].Footprint.Width; ++x)
+                std::memcpy(mapped + fp[s].Offset + y * fp[s].Footprint.RowPitch + x * 4, &kFocusMip[s], 4);
+    upload->Unmap(0, nullptr);
+    ComPtr<ID3D12DescriptorHeap> heap;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    dev->CreateShaderResourceView(chain.Get(), nullptr, heap->GetCPUDescriptorHandleForHeapStart());
+    g.allocator->Reset();
+    g.list->Reset(g.allocator.Get(), nullptr);
+    for (UINT s = 0; s < 5; ++s) {
+        D3D12_TEXTURE_COPY_LOCATION dst{chain.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
+            src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        dst.SubresourceIndex = s;
+        src.PlacedFootprint = fp[s];
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    D3D12_RESOURCE_BARRIER tb{};
+    tb.Transition = {chain.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    g.list->ResourceBarrier(1, &tb);
+    g.run();
+    const auto bind = [&](ID3D12GraphicsCommandList* l) {
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        l->SetDescriptorHeaps(1, heaps);
+        l->SetGraphicsRootDescriptorTable(2, heap->GetGPUDescriptorHandleForHeapStart());
+    };
+    // The rows as the service writes them: the remap, 6.x the flag, 6.y the eyes' 0, 6.z the focus views' levels
+    // (focus_mip_rows at 50%: focus_mip_levels 48x48 of 96x96, -1; the control: the eyes' old clamp, 0).
+    const float levels = mv::focus_mip_levels(48, 48, 96, 96);
+    auto rows_of = [](float flag, float focus, bool oldClamp, float (&r)[dxil::kRemapRows* 4]) {
+        float full[mv::kRows * 4] = {kLeft.scale,  kLeft.scale,  kLeft.offset,  kLeft.offset,
+                                     kRight.scale, kRight.scale, kRight.offset, kRight.offset};
+        pixel_rows(full + 8, kLeft, 0, 0);
+        pixel_rows(full + 16, kRight, kView, kView);
+        mv::periphery_mip_rows(full, 0.0f, 0.0f);
+        if (oldClamp)
+            full[26] = mv::periphery_mip_clamp(focus);
+        else
+            mv::focus_mip_rows(full, focus);
+        full[24] = flag;
+        full[27] = 1;  // (the focus views in slice 1)
+        std::memcpy(r, full, sizeof(r));
+    };
+    float r[dxil::kRemapRows * 4];
+    debug_errors(dev, "before the focus mip draws");
+    // The stereo pair's focus views by the focus-flag twin (flag 1): mip 0 where the game's shader reads mip 1.
+    rows_of(1, levels, false, r);
+    Atlas a = draw_atlas(g, root.Get(), flagTwin.Get(), Submit::kDirect, -1, r, 2, false, 2, 0, nullptr, bind);
+    out.stereoFocusWrong = focus_mip_wrong(a.colour[1], 0, out.stereoFocusPx);
+    // Its eyes (flag 0) with the same rows: mip 2, the game's.
+    rows_of(0, levels, false, r);
+    a = draw_atlas(g, root.Get(), flagTwin.Get(), Submit::kDirect, -1, r, 2, false, 2, 0, nullptr, bind);
+    out.eyeWrong = focus_mip_wrong(a.colour[0], 2, out.eyePx);
+    // A per-eye pass's focus view by its per-eye twin (flag 1, viewport 1, slice 1): mip 0.
+    rows_of(1, levels, false, r);
+    a = draw_atlas(g, root.Get(), perEyeTwin.Get(), Submit::kDirect, -1, r, 2, false, 1, 0, nullptr, bind);
+    out.perEyeWrong = focus_mip_wrong(a.colour[1], 0, out.perEyePx);
+    // Controls: the old 0..4 clamp on 6.z: the focus views read mip 1 (not sharper).
+    int n = 0;
+    rows_of(1, levels, true, r);
+    a = draw_atlas(g, root.Get(), flagTwin.Get(), Submit::kDirect, -1, r, 2, false, 2, 0, nullptr, bind);
+    out.ctrlStereoWrong = focus_mip_wrong(a.colour[1], 0, n);
+    a = draw_atlas(g, root.Get(), perEyeTwin.Get(), Submit::kDirect, -1, r, 2, false, 1, 0, nullptr, bind);
+    out.ctrlPerEyeWrong = focus_mip_wrong(a.colour[1], 0, n);
+    out.errors = debug_errors(dev, "focus mip draws");
+    return out;
+}
+
 // ---- all or none: a depth prepass and its EQUAL pass from the two pipeline sets (the game's, the twins') ----
 
 // A stereo VS with real perspective (w varying per vertex) so depth isn't a constant; the prepass PS writes red, the
@@ -4495,6 +4702,36 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else {
             std::puts(
                 "note no D3D12 device with the viewport index from the vertex shader: the mip bias draws skipped");
+        }
+    }
+    {  // Focus quality's texture detail: focus views drawn at half their size one level sharper (6.z -1), the eyes
+        // the game's, by the stereo pair's focus-flag twin and by a per-eye twin.
+        FocusMipOutcome f;
+        if (device && gpu.viewportFromVs) f = focus_mip_checks(gpu);
+        if (f.ran) {
+            const bool pass = f.made && f.stereoFocusPx > 0 && f.stereoFocusWrong == 0 && f.eyePx > 0 &&
+                              f.eyeWrong == 0 && f.perEyePx > 0 && f.perEyeWrong == 0 && f.biasedStereo == 1 &&
+                              f.biasedPerEye == 1 && f.errors == 0;
+            std::printf(
+                "dxil gate focus-mip: device=%s levels=%.2f stereo focus px=%d wrong=%d (mip 0 for the game's 1); eyes "
+                "px=%d wrong=%d (mip 2, the game's); per-eye focus px=%d wrong=%d; biased %d/%d errors=%d -> %s\n",
+                hardware ? "hardware" : "WARP", mv::focus_mip_levels(48, 48, 96, 96), f.stereoFocusPx,
+                f.stereoFocusWrong, f.eyePx, f.eyeWrong, f.perEyePx, f.perEyeWrong, f.biasedStereo, f.biasedPerEye,
+                f.errors, pass ? "PASS" : "CHECK (see the lines above)");
+            const bool ctl = f.ctrlStereoWrong > 0 && f.ctrlPerEyeWrong > 0;
+            std::printf(
+                "dxil gate focus-mip control: the old 0..4 clamp on 6.z, focus not sharper stereo=%d/%d per-eye=%d/%d "
+                "-> %s\n",
+                f.ctrlStereoWrong, f.stereoFocusPx, f.ctrlPerEyeWrong, f.perEyePx,
+                ctl ? "FAIL as it must" : "CHECK (a control passed: the check can't tell)");
+            check(pass,
+                  "focus mip: focus views at 50% read one mip sharper (stereo and per-eye twins), eyes unchanged");
+            check(ctl, "focus mip: the old clamp leaves the focus views at the game's mip");
+        } else if (f.made || !f.why.empty()) {
+            check(false, "the focus mip draws ran");
+        } else {
+            std::puts(
+                "note no D3D12 device with the viewport index from the vertex shader: the focus mip draws skipped");
         }
     }
     if (device) {  // (a report: the RTX's answer is what the all-or-none rule rests on; WARP's is WARP's)

@@ -349,6 +349,21 @@ inline void periphery_mip_rows(float (&rows)[kRows * 4], float eyes, float focus
     rows[26] = periphery_mip_clamp(focus);
 }
 
+// Focus quality (ace_multiview_focus_mip): the focus views' texture detail for their drawn size, log2(drawn / output)
+// over both axes (-0.58, -0.79, -1 at 67, 58, 50%), clamped to -2..0 (a NaN: 0): sharper for the upscaler, never
+// coarser; the eyes keep periphery_mip_clamp's 0..4.
+inline float focus_mip_clamp(float levels) {
+    return std::isfinite(levels) ? std::clamp(levels, -2.0f, 0.0f) : 0.0f;
+}
+inline float focus_mip_levels(uint32_t drawnW, uint32_t drawnH, uint32_t outW, uint32_t outH) {
+    if (!drawnW || !drawnH || !outW || !outH) return 0.0f;
+    return static_cast<float>(0.5 *
+                              std::log2((static_cast<double>(drawnW) * drawnH) / (static_cast<double>(outW) * outH)));
+}
+inline void focus_mip_rows(float (&rows)[kRows * 4], float focus) {
+    rows[26] = focus_mip_clamp(focus);
+}
+
 // Row 7's resolved slots (z: 0-31, w: 32-63) as their bits (the pixel shader reads them as words).
 // Rows 8-15: each resolved slot's index value at uint (slot & 31).
 inline void mask_bits(float (&rows)[kRows * 4], uint64_t bits, const uint32_t (&values)[32]) {

@@ -792,7 +792,10 @@ pass and switches them in. What each side does:
   how much of it is the core's, so a check of `jitter` against your game's own skips while it isn't 0. Nothing to do on
   your side. Lines: `focus upscale: jitter: ours, N phases ...`, `focus upscale: jitter: the game's kept: <why>` (the key
   0, the game's jitter not predicted yet, or images drawn with two constant slots: past 8 the game's for the session),
-  `focus upscale: an image drawn with two constant slots ...`. Once your upscaler has done a focus view, FSR
+  `focus upscale: an image drawn with two constant slots ...`. The focus views drawn below DLAA also sample their
+  textures log2(drawn / asked) mip levels sharper (`ace_multiview_focus_mip`, live, on unless 0; the focus-flag and
+  per-eye twins carry the bias, the eyes keep theirs): `focus upscale: texture detail: focus -1.00 mip level(s) ...`.
+  Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a

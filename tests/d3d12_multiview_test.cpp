@@ -3076,6 +3076,24 @@ void focus_quality_jitter_checks() {
                     eight.fallback, !eight.fallback ? "FAIL as it must" : "CHECK");
         check(ok && !eight.fallback, "focus quality: two slots in one image counted, the game's jitter past 8");
     }
+    // Texture detail's levels: -0.58, -0.79, -1 at 67, 58, 50%, the focus clamp -2..0; the eyes' 0..4 (the control).
+    {
+        const float q = mv::focus_mip_levels(64, 64, 96, 96), b = mv::focus_mip_levels(56, 56, 96, 96),
+                    p = mv::focus_mip_levels(48, 48, 96, 96), deep = mv::focus_mip_clamp(-3.0f),
+                    up = mv::focus_mip_clamp(1.0f), nan = mv::focus_mip_clamp(std::nanf(""));
+        float rows[mv::kRows * 4] = {};
+        mv::periphery_mip_rows(rows, 1.5f, 0.0f);
+        mv::focus_mip_rows(rows, p);
+        const bool ok = std::fabs(q + 0.585f) < 0.01f && std::fabs(b + 0.778f) < 0.01f && p == -1.0f && deep == -2.0f &&
+                        up == 0.0f && nan == 0.0f && rows[26] == -1.0f && rows[25] == 1.5f;
+        std::printf(
+            "d3d12 multiview gate focus-quality mip levels: 67%% %.3f 58%% %.3f 50%% %.3f; clamp -3->%.0f 1->%.0f "
+            "NaN->%.0f; rows 6.y %.1f 6.z %.1f -> %s\n",
+            q, b, p, deep, up, nan, rows[25], rows[26], ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate focus-quality mip levels control: the eyes' clamp at 50%%: %.0f -> %s\n",
+                    mv::periphery_mip_clamp(p), mv::periphery_mip_clamp(p) == 0.0f ? "FAIL as it must" : "CHECK");
+        check(ok, "focus quality: the focus views' levels log2(drawn / output), clamped -2..0, the eyes' kept");
+    }
 }
 
 void focus_aa_jitter_checks() {
@@ -6536,6 +6554,7 @@ bool service_checks() {
                     mv::set_focus_quality_keys(true, keys, keys);
                     mv::set_focus_aa_for_tests(known, 0);
                     mv::jitter_sequence_for_tests(1, eyeJ, 1, known ? 16 : 0);
+                    mv::set_focus_mip_twins(keys);
                     mv::Geometry x = g;
                     x.renderScale = 1.0f;
                     mv::frame_from(x, 3.0, 0);
@@ -6573,6 +6592,7 @@ bool service_checks() {
                     if (std::fabs(f1[10] - wantX) > 1e-4 || std::fabs(f1[11] - wantY) > 1e-4 ||
                         std::fabs(p4[10] - wantX) > 1e-4 || std::fabs(p4[11] - wantY) > 1e-4)
                         ++rowsOff;
+                    if (f1[26] != -1.0f || e0[26] != -1.0f || p4[26] != -1.0f || f1[25] != 0.0f) ++mipOff;
                     ++frames;
                 }
                 const std::string jitLine = log_last_here("focus upscale: jitter: ours");
@@ -6587,11 +6607,12 @@ bool service_checks() {
                 mv::set_focus_quality_keys(true, true, true);
                 mv::set_focus_aa_for_tests(false, 0);
                 mv::jitter_sequence_for_tests(1, eyeJ, 1, 0);
+                mv::set_focus_mip_twins(false);
                 mv::frame_from(g, 1.0, 0);  // (back to slice 1 for the gates below)
                 const int jErr = errors("focus quality jitter and mip");
                 const bool jOk = dSame && !dg.coreShift && always && frames == 32 && shifts.size() == 32 &&
                                  rowsOff == 0 && mipOff == 0 && !jitLine.empty() &&
-                                 jitLine.find("32 phases") != std::string::npos && jErr == 0;
+                                 jitLine.find("32 phases") != std::string::npos && !mipLine.empty() && jErr == 0;
                 std::printf(
                     "d3d12 multiview gate focus quality service: DLAA bytes same=%d (shift %d); 50%% x 32 frames: "
                     "shifted=%d distinct shifts=%zu rows 2-5 off=%d 6.z off=%d; errors=%d -> %s\n",
