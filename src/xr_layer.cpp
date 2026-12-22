@@ -497,7 +497,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(PathToString)
 #undef SIMQVFR_LOAD
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
-    // The paced frame generator ([experiment] framegen_engine=paced): in the runtime's place for everything above.
+    // The paced frame generator ([experiment] framegen_engine): in the runtime's place for everything above.
     if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info()))
         framegen_paced::wrap_dispatch(d, read_live(live.ini.c_str()));
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)

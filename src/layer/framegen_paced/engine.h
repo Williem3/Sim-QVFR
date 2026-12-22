@@ -1,5 +1,5 @@
-// The paced frame generator ([experiment] framegen_engine=paced): a second engine beside layer/framegen.h's, for Direct3D
-// 11 games. Never both: a session that runs on this one has the other off.
+// The paced frame generator ([experiment] framegen_engine): Le Mans Ultimate's and Assetto Corsa's engine, beside
+// layer/framegen.h's. Never both: a session that runs on this one has the other off.
 //   2x         the game at half the headset's refresh, every other refresh a frame of ours: the game's last one moved on
 //              along its motion vectors (warp.h) to the moment it is shown, and drawn from where the eyes are then, so the
 //              near things (the cockpit) move with the head in every refresh. It keeps that frame's orientation: the

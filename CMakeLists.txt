@@ -1185,7 +1185,7 @@ sim_qvfr_test(framegen_test tests/framegen_test.cpp)
 target_include_directories(framegen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
-# The paced frame generator ([experiment] framegen_engine=paced, layer/framegen_paced/): its rules without a device
+# The paced frame generator ([experiment] framegen_engine, layer/framegen_paced/): its rules without a device
 # (tests/framegen_paced_test.cpp), its warp on a WARP device against the same math on the CPU
 # (tests/framegen_paced_warp_test.cpp), and the whole with its presenter and two devices against a fake runtime in real
 # time (tests/framegen_paced_presenter_test.cpp).
@@ -1195,6 +1195,7 @@ foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_prese
   target_compile_definitions(${_paced} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(${_paced} PRIVATE sim_qvfr_layer)
 endforeach()
+target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini")
 # Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
 # eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)

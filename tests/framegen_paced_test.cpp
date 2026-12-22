@@ -27,6 +27,7 @@
 #include "layer/framegen_paced/engine.h"
 #include "layer/framegen_paced/hooks.h"
 #include "layer/framegen_paced/pace.h"
+#include "log.h"
 #include "test_util.h"
 
 using namespace simqvfr::layer::framegen_paced;
@@ -416,21 +417,46 @@ void conditions() {
 void the_switch() {
     printf(" [experiment] framegen_engine\n");
     const std::wstring ini = temp_path(L"framegen_paced_test.ini");
-    auto chosen = [&](const wchar_t* value) {
+    simqvfr::log_line("framegen_engine");  // the log's own first line comes with it
+    // What the launch says of it: the lines written by the last call.
+    std::string said;
+    auto chosen = [&](const wchar_t* value, const simqvfr::games::GameInfo* info) {
         WritePrivateProfileStringW(L"experiment", L"framegen_engine", value, ini.c_str());
-        return selected(ini.c_str(), &lmu::kGame);
+        const size_t before = read_text(simqvfr::log_file()).size();
+        const bool paced = selected(ini.c_str(), info);
+        said = read_text(simqvfr::log_file()).substr(before);
+        return paced;
     };
-    check(!chosen(nullptr), "missing: core");
-    check(!chosen(L"core") && !chosen(L"other"), "core, or anything unknown: core");
-    check(chosen(L"paced") && chosen(L"Paced"), "paced, in Le Mans Ultimate");
-    check(selected(ini.c_str(), &ac::kGame), "paced, in Assetto Corsa");
+    const auto lines = [&] { return std::count(said.begin(), said.end(), '\n'); };
+    for (const simqvfr::games::GameInfo* info : {&lmu::kGame, &ac::kGame}) {
+        const std::string in = std::string(" in ") + info->id;
+        check(chosen(nullptr, info) && said.find("engine paced") != std::string::npos && lines() == 1,
+              "no key: paced" + in);
+        check(chosen(L"paced", info) && chosen(L"Paced", info), "paced" + in);
+        check(!chosen(L"core", info) && said.find("engine core") != std::string::npos && lines() == 1, "core" + in);
+        check(!chosen(L"Core", info), "... in any case");
+        check(chosen(L"other", info) && said.find("neither core nor paced") != std::string::npos,
+              "a value it doesn't know: the default, said" + in);
+    }
     simqvfr::games::GameInfo community = ac::kGame;
     community.id = "someones_mod";
-    for (const simqvfr::games::GameInfo* other :
+    for (const simqvfr::games::GameInfo* info :
          {&acc::kGame, &ace::kGame, &rf2::kGame, &ats::kGame, &ets2::kGame, &xplane::kGame,
-          static_cast<const simqvfr::games::GameInfo*>(&community)})
-        check(!selected(ini.c_str(), other), std::string("paced asked for in another game: core: ") + other->id);
-    check(!selected(ini.c_str(), nullptr), "... and where no game is known");
+          static_cast<const simqvfr::games::GameInfo*>(&community),
+          static_cast<const simqvfr::games::GameInfo*>(nullptr)}) {
+        bool core = true, plain = true;
+        for (const wchar_t* value : {static_cast<const wchar_t*>(nullptr), L"paced", L"core"}) {
+            core &= !chosen(value, info);
+            plain &= lines() == 1 && said.find("engine core") != std::string::npos &&
+                     said.find("refused") == std::string::npos;
+        }
+        check(core && plain,
+              std::string("core whatever the ini says, in one plain line: ") + (info ? info->id : "no game known"));
+    }
+    const std::wstring shipped = L"" SIM_QVFR_SHIPPED_INI;
+    check(selected(shipped.c_str(), &lmu::kGame) &&
+              GetPrivateProfileIntW(L"experiment", L"framegen", 0, shipped.c_str()) == 0,
+          "the shipped ini: paced, frame generation itself off");
     DeleteFileW(ini.c_str());
 }
 

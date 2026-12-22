@@ -159,7 +159,7 @@ void live_resolution(const LiveSettings& l) {
 // (IniSnapshot::framegenOnly).
 void live_apply_framegen(const LiveSettings& l) {
     framegen_note_ini_applied();
-    framegen_paced::live(l);  // (nothing with framegen_engine=core)
+    framegen_paced::live(l);  // (nothing where engine core runs)
     if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
         framegen_live_on(l.fgOn);
         framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);

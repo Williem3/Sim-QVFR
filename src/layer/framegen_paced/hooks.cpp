@@ -4,6 +4,7 @@
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #include "layer/framegen_paced/hooks.h"
 
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 
@@ -19,6 +20,7 @@ namespace {
 Dispatch real;  // the runtime's (the layers below)
 PFN_xrDestroyInstance realDestroyInstance = nullptr;
 bool wrapped = false;
+std::atomic<bool> sessionOurs{false};
 bool warps = true;  // the launch's framegen_mode is not copy: the game's mod makes the vectors
 
 // Why layer/framegen.h runs the session, null: this engine may.
@@ -38,6 +40,7 @@ XrResult XRAPI_CALL create_session_hook(XrInstance instance, const XrSessionCrea
     const char* why = refused_before_start(info);
     if (!why && create_session(instance, info, session, why)) {
         experiment.framegen = false;
+        sessionOurs = true;
         log_line(
             "framegen: engine paced runs this session, on a Direct3D 11 device and a thread of its own (lines "
             "'framegen paced:'); engine core is off");
@@ -49,6 +52,7 @@ XrResult XRAPI_CALL create_session_hook(XrInstance instance, const XrSessionCrea
 
 XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
     if (!owns(session)) return real.DestroySession(session);
+    sessionOurs = false;
     session_gone();
     const XrResult r = real.DestroySession(session);
     session_released();
@@ -56,6 +60,7 @@ XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
 }
 
 XrResult XRAPI_CALL destroy_instance_hook(XrInstance instance) {
+    sessionOurs = false;
     session_gone();
     const XrResult r = realDestroyInstance(instance);
     session_released();
@@ -137,27 +142,24 @@ XrResult XRAPI_CALL get_instance_proc_addr_hook(XrInstance instance, const char*
 
 // Le Mans Ultimate and Assetto Corsa: Direct3D 11, one thread for the game's frame calls and drawing, vectors without the
 // head's motion.
-bool supported(const games::GameInfo* running) {
-    return running && running->id && (std::strcmp(running->id, "lmu") == 0 || std::strcmp(running->id, "ac") == 0);
+bool supported(const games::GameInfo* info) {
+    return info && info->id && (std::strcmp(info->id, "lmu") == 0 || std::strcmp(info->id, "ac") == 0);
 }
 
 }  // namespace
 
-bool selected(const wchar_t* ini, const games::GameInfo* running) {
-    wchar_t engine[16] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_engine", L"core", engine, 16, ini);
-    const bool paced = _wcsicmp(engine, L"paced") == 0;
-    if (paced && !supported(running)) {
-        logf(
-            "experiment: framegen_engine=paced refused: it runs in Le Mans Ultimate and Assetto Corsa only, this is "
-            "%ls: engine core has it",
-            running && running->name ? running->name : L"another game");
+bool selected(const wchar_t* ini, const games::GameInfo* info) {
+    if (!supported(info)) {
+        log_line("experiment: framegen engine core (the paced one is for Le Mans Ultimate and Assetto Corsa)");
         return false;
     }
+    wchar_t engine[16] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_engine", L"paced", engine, 16, ini);
+    const bool core = _wcsicmp(engine, L"core") == 0;
     warps = !framegen_mode_copy(ini);
-    logf("experiment: framegen_engine=%s%s", paced ? "paced" : "core",
-         paced || _wcsicmp(engine, L"core") == 0 ? "" : " (the ini's is unknown: core or paced)");
-    return paced;
+    logf("experiment: framegen engine %s%s", core ? "core ([experiment] framegen_engine=core)" : "paced",
+         core || _wcsicmp(engine, L"paced") == 0 ? "" : " (framegen_engine is neither core nor paced: the default)");
+    return !core;
 }
 
 void wrap_dispatch(Dispatch& d, const LiveSettings& settings) {
@@ -193,6 +195,16 @@ void live(const LiveSettings& settings) {
     s.belowPercent = settings.fgAutoBelow;
     s.headroomPercent = settings.fgAutoHeadroom;
     set_settings(s);
+}
+
+bool has_session() {
+    return sessionOurs;
+}
+
+double refresh_hz() {
+    double generatedGpuMs = 0, refreshMs = 0;
+    timings(generatedGpuMs, refreshMs);
+    return refreshMs > 0 ? 1000.0 / refreshMs : 0.0;
 }
 
 bool osd(double& realFps, double& totalFps, double& generatedGpuMs, double& refreshMs) {

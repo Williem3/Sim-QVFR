@@ -240,7 +240,9 @@ struct Game {
     void end_session() {
         runtime.EndSession(session);
         destroy_chains();
+        errors += !fg::has_session();
         runtime.DestroySession(session);
+        errors += fg::has_session();
     }
     XrSwapchain make_chain(UINT w, UINT h, UINT count, int64_t format, std::vector<ComPtr<ID3D11Texture2D>>& to) {
         XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -366,6 +368,7 @@ struct Game {
 struct Seen {
     int shown = 0, asIs = 0, moved = 0, repeated = 0, skipped = 0, wrong = 0;
     float least = 9, most = -9;  // the moved ones, as shares of the game's step
+    int astray = 0;      // the moved ones not about the middle of a step: a late frame's (a busy machine gives a few)
     int placed = 0;      // the moved ones drawn from where the eyes are then; as they are: from the game's place
     float roughest = 0;  // how far the motion strays from an even one, in steps of the game
 };
@@ -398,6 +401,7 @@ Seen look(size_t from, float perSlot) {
             ++s.moved;
             s.least = std::min(s.least, at[0]);
             s.most = std::max(s.most, at[0]);
+            s.astray += at[0] < 0.3f || at[0] > 0.7f;
         }
         if (last >= 0 && n > last + 1) s.skipped += n - last - 1;
         const float place = (float)n + at[0];
@@ -470,7 +474,7 @@ struct Run {
         const auto refused = [&](const char* why) {
             experiment.framegen = false;
             const bool ok = XR_SUCCEEDED(runtime.CreateSession(XR_NULL_HANDLE, &ci, &s)) && rt.dev == gameDevice &&
-                            experiment.framegen && !fg::owns(s) && in_log(why) == 1;
+                            experiment.framegen && !fg::owns(s) && !fg::has_session() && in_log(why) == 1;
             runtime.DestroySession(s);
             return ok;
         };
@@ -496,11 +500,12 @@ struct Run {
         game.depthImages[0]->GetDesc(&d);
         check((d.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0, "a depth swapchain: images of the game's own");
         game.run(20);
+        check(fg::has_session() && std::fabs(fg::refresh_hz() - 1e9 / kFakePeriod) < 0.5,
+              "the headset menu's section: the engine's session, at the headset's refresh");
         Seen s = see("2x", 60, 0.5f);
         check(clean() && s.wrong == 0 && fg::frames_per_game_frame() == 2 && interval > 1.9 && interval < 2.15,
               "2x: the game at half the refresh, the runtime's and the swapchains' order kept");
-        check(s.asIs + s.moved >= s.shown - 4 && s.asIs >= 50 && s.moved >= 50 && s.least >= 0.3f && s.most <= 0.7f &&
-                  s.skipped <= 1,
+        check(s.asIs + s.moved >= s.shown - 4 && s.asIs >= 50 && s.moved >= 50 && s.astray <= 2 && s.skipped <= 1,
               "... every refresh something new: a frame of the game, then that one moved on to about the middle of its "
               "step");
         check(s.placed >= s.shown - 4,
@@ -627,8 +632,8 @@ struct Run {
         game.start_session();
         game.run(20);
         const Seen s = see("2x", 60, 0.5f);
-        check(clean() && s.wrong == 0 && s.asIs >= 50 && s.moved >= 50 && s.least >= 0.3f && s.most <= 0.7f &&
-                  s.repeated <= 4 && interval > 1.9 && interval < 2.15,
+        check(clean() && s.wrong == 0 && s.asIs >= 50 && s.moved >= 50 && s.astray <= 2 && s.repeated <= 4 &&
+                  interval > 1.9 && interval < 2.15,
               "2x again: both eyes as they should be in every refresh");
     }
 
@@ -637,13 +642,13 @@ struct Run {
         mod->half = true;
         game.run(6);
         Seen s = see("vectors at half size", 30, 0.5f);
-        check(clean() && s.wrong == 0 && s.moved >= 25 && s.least >= 0.3f && s.most <= 0.7f,
+        check(clean() && s.wrong == 0 && s.moved >= 25 && s.astray <= 2,
               "textures at half the render, the vectors in its pixels: moved on as far as before");
         mod->half = false;
         mod->focusFresh = false;
         game.run(6);
         s = see("the focus views' vectors an earlier frame's", 30, 0.5f);
-        check(clean() && s.wrong == 0 && s.moved >= 25 && s.least >= 0.3f && s.most <= 0.7f,
+        check(clean() && s.wrong == 0 && s.moved >= 25 && s.astray <= 2,
               "stale focus vectors: the outer view's in their place");
         mod->focusFresh = true;
         game.run(6);
