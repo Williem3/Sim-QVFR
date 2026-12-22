@@ -4898,12 +4898,16 @@ struct LiveBound {
     uint32_t n = 0;
 };
 void grp_param(ListState& s, UINT index, uint8_t kind, UINT64 v);  // (focus groups' record of root arguments: below)
+void live_unknown_draw(ListState& s);                              // (below)
 // Before an eye call (a draw into room targets, or a dispatch): each parameter the bound pipeline's plan patches given
 // our copy (root CBV) or the patched words (root constants). A plan that holds (a rule says so, or its cbuffer can't be
 // reached) holds the launch size from the next frame on.
 void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBound& b) {
     const LivePlan* plan = live_plan_of(s, compute);
-    if (!plan || !plan->known) return;
+    if (!plan || !plan->known) {
+        if (!compute) live_unknown_draw(s);
+        return;
+    }
     if (plan->hold) return live_hold_pass(LiveHold::kPass, plan->shader, plan->why.c_str());
     const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
     Own own;
@@ -5028,6 +5032,99 @@ void live_signature_sets(ListState& s, bool compute, const IndirectLayout& lay) 
             if ((lay.sets[i].what == kSetConsts || lay.sets[i].what == kSetCbv) && lay.sets[i].index == p.index)
                 return live_hold_pass(LiveHold::kPass, plan->shader,
                                       "an ExecuteIndirect's commands set a root argument its rules patch");
+}
+// ---- live eyes: the rest of the frame (dispatch sizes, rect clears, copies, passes with no rule) ----
+
+std::atomic<uint64_t> liveCutDispatches{0}, liveRectClears{0};
+// An eye dispatch of a pass the rules name: its groups cut to the region (each axis by the region's share of it). A
+// pass whose rules hold, or one with no rule while rules are given, is dispatched as the game gave it (the hold is set
+// where it is seen: live_bind, live_unknown_dispatch).
+void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
+    const LivePlan* plan = live_plan_of(s, true);
+    if (!plan || !plan->known || plan->hold) return;
+    uint32_t n[3] = {};
+    if (!threads_of(s.gamePso, n)) n[0] = n[1] = 0;  // (not known: by the share)
+    const UINT cx = live_groups(x, n[0], le.launchW, le.w, true), cy = live_groups(y, n[1], le.launchH, le.h, false);
+    if (cx != x || cy != y) liveCutDispatches.fetch_add(1, std::memory_order_relaxed);
+    x = cx;
+    y = cy;
+}
+unsigned long long cs_hash(const void* pso);  // (below)
+// After an eye dispatch post_after found writes a room (made again for the focus views, or kept single): with rules
+// given and none for its shader, the launch size from the next frame on (an unknown pass never gives a broken
+// picture).
+void live_unknown_dispatch(ListState& s, bool writesRoom) {
+    LiveEyes le;
+    if (!writesRoom || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
+    const LivePlan* plan = live_plan_of(s, true);
+    if (plan && plan->known) return;
+    uint64_t h = cs_hash(s.gamePso);
+    if (!h) {
+        AcquireSRWLockShared(&livePipesLock);
+        if (const auto it = livePipes.find(s.gamePso); it != livePipes.end() && it->second.n) h = it->second.sh[0].hash;
+        ReleaseSRWLockShared(&livePipesLock);
+    }
+    live_hold_pass(LiveHold::kPass, h, "a dispatch that writes a room texture has no rule");
+}
+// An indirect dispatch of a pass the rules name: its group count is on the GPU (not cut here).
+void live_indirect_dispatch(ListState& s) {
+    const LivePlan* plan = nullptr;
+    LiveEyes le;
+    if (!opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
+    plan = live_plan_of(s, true);
+    if (plan && plan->known && !plan->hold)
+        live_hold_pass(LiveHold::kPass, plan->shader, "an indirect dispatch's group count is the GPU's (not cut)");
+}
+// A draw into room targets whose pixel shader has no rule while rules are given (a draw without a pixel shader writes
+// depth only, by NDC: the scaled viewport serves it).
+void live_unknown_draw(ListState& s) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !s.roomTargets ||
+        !live_list(s, le))
+        return;
+    const LivePlan* plan = live_plan_of(s, false);
+    if (plan && plan->known) return;
+    uint64_t ps = 0;
+    bool any = false;
+    AcquireSRWLockShared(&livePipesLock);
+    if (const auto it = livePipes.find(s.gamePso); it != livePipes.end())
+        for (uint32_t i = 0; i < it->second.n; ++i)
+            if (it->second.sh[i].stage == kLiveStagePs) ps = it->second.sh[i].hash, any = true;
+    ReleaseSRWLockShared(&livePipesLock);
+    if (any) live_hold_pass(LiveHold::kPass, ps, "a draw into room textures has no rule for its pixel shader");
+}
+// A clear of a room's part (rects): the rects scaled into the region as the viewports are. `buf` holds them.
+const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, UINT n, const D3D12_RECT* r,
+                                   D3D12_RECT (&buf)[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]) {
+    LiveEyes le;
+    View v;
+    if (!opts.liveEyes || ownCalls || !n || !r || !live_list(s, le) || !view_of(h, v) || v.mip) return r;
+    const D3D12_RECT* out = live_rects(le, n, r, buf);
+    if (out != r) liveRectClears.fetch_add(1, std::memory_order_relaxed);
+    return out;
+}
+// A copy that names a part of a room (a box, or a place in it): its coordinates are the launch size's; not moved yet,
+// so the launch size from the next frame on. A whole copy carries the region with it.
+void live_copy_part(ListState& s, ID3D12Resource* dst, UINT x, UINT y, ID3D12Resource* src, const D3D12_BOX* box) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !live_list(s, le)) return;
+    const bool part = box || x || y;
+    if (part && (room_of(dst) || room_of(src)))
+        live_hold_pass(LiveHold::kPass, 0, "a copy names a part of a room texture (its box isn't moved yet)");
+}
+// A pass whose targets are rooms and textures that aren't: the scaled viewports would shrink the others too.
+void live_mixed_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single) {
+    LiveEyes le;
+    if (!opts.liveEyes || ownCalls || !s.roomTargets || n < 2 || !rts || !live_list(s, le)) return;
+    for (UINT i = 0; i < n; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = single ? rts[0] : rts[i];
+        if (single) h.ptr += static_cast<SIZE_T>(i) * rtvStep;
+        View v;
+        if (!view_of(h, v))
+            return live_hold_pass(LiveHold::kPass, 0, "a pass draws into room textures and others at once");
+    }
 }
 // At the list's Close: our buffer back to the common state (its next list, on any queue, starts from there).
 void live_close(List* l, ListState& s) {
@@ -6327,13 +6424,17 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     ListState& s = state_of(l);
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
-        live_call(l, s, true, [&] { dispatchOriginal(l, x, y, z); });  // (live eyes: an eye's dispatch, its constants)
+        UINT lx = x, ly = y;  // (live eyes: an eye's dispatch cut to the region, with its constants)
+        live_dispatch_groups(s, lx, ly);
+        live_call(l, s, true, [&] { dispatchOriginal(l, lx, ly, z); });
     }
     const UINT groups[3] = {x, y, z};
     if (aa_auto() && packingFound.load(std::memory_order_relaxed)) packing_capture(s);
     s.writesKnown = false;
-    post_after(l, s, true, 0, 0, groups,
-               [&](const PostPlan& plan) { dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]); });
+    const PostOutcome posted = post_after(l, s, true, 0, 0, groups, [&](const PostPlan& plan) {
+        dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]);
+    });
+    live_unknown_dispatch(s, posted != PostOutcome::kNotPost);  // (live eyes: a room written with no rule: held)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
@@ -6880,6 +6981,8 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     HookClock clock(kHookLists);
     grp_flush(l, kGrpCopy);
     if (!ownCalls) ei_cut(state_of(l), kEiCutWrite);
+    if (!ownCalls && dst && src && opts.liveEyes)  // (live eyes: a part of a room copied holds the launch size)
+        live_copy_part(state_of(l), dst->pResource, x, y, src->pResource, box);
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && dst && dst->pResource && mask_writers_on())
         mask_writer_seen(l, state_of(l), dst->pResource, "a copy (CopyTextureRegion)", nullptr, false);
@@ -7792,7 +7895,10 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     grp_flush(l, kGrpTargets);
     om_bind(l, n, rts, single, ds);
-    if (opts.liveEyes) live_bound(l, n, rts, single, ds);
+    if (opts.liveEyes) {
+        live_bound(l, n, rts, single, ds);
+        live_mixed_targets(state_of(l), n, rts, single);
+    }
     // A quarter-width pair set before its target was bound: widened now (its scissors too). Room targets bound as the
     // game bound them (a mixed pass) stay as before; a target that isn't a room is widened too.
     ListState& s = state_of(l);
@@ -7816,7 +7922,10 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
                                     const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     grp_flush(l, kGrpClear);
-    clearRtvOriginal(l, h, c, n, r);
+    {
+        D3D12_RECT liveRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];  // (live eyes: in the region)
+        clearRtvOriginal(l, h, c, n, live_clear_rects(state_of(l), h, n, r, liveRects));
+    }
     if (!ownCalls && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
         if (View gv; view_of(h, gv) && !gv.depth) {
             ghost_clear_seen(l, state_of(l), gv.resource, kClearRtv, n, r);
@@ -7858,7 +7967,10 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
                                     UINT8 stencil, UINT n, const D3D12_RECT* r) {
     HookClock clock(kHookLists);
     grp_flush(l, kGrpClear);
-    clearDsvOriginal(l, h, f, depth, stencil, n, r);
+    {
+        D3D12_RECT liveRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];  // (as clearRtvHook)
+        clearDsvOriginal(l, h, f, depth, stencil, n, live_clear_rects(state_of(l), h, n, r, liveRects));
+    }
     if (!ownCalls && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
         flags_dsv_clear(l, h, f, depth, stencil, n, r);
     if (!ownCalls && aa_auto())
@@ -8807,6 +8919,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
         IndirectLayout lay;
         const bool dispatch = signature_layout(sig, lay) && lay.kind == 3;
         if (lay.setN) live_signature_sets(s, dispatch, lay);
+        if (dispatch) live_indirect_dispatch(s);
         live_call(l, s, dispatch, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
     }
     note_draw(s, false);
@@ -23786,16 +23899,18 @@ void live_frame(Geometry& g) {
 }
 // Live eyes' constants, each second they ran: copies made (and their bytes), eye calls patched, root constant words.
 void live_consts_second() {
-    static uint64_t last[5] = {};
-    const uint64_t now[5] = {liveCopies.load(), liveCopyBytes.load(), liveBoundCalls.load(), liveConstWords.load(),
-                             liveRoomShort.load()};
+    static uint64_t last[7] = {};
+    const uint64_t now[7] = {liveCopies.load(),     liveCopyBytes.load(), liveBoundCalls.load(),
+                             liveConstWords.load(), liveRoomShort.load(), liveCutDispatches.load(),
+                             liveRectClears.load()};
     if (std::memcmp(now, last, sizeof(now)) == 0) return;
     logf(
         "d3d12 multiview: live eyes: constants last second: copies %llu (%llu KB), eye calls patched %llu, root "
-        "constant words %llu, copies refused for room %llu",
+        "constant words %llu, copies refused for room %llu; dispatches cut %llu, rect clears scaled %llu",
         static_cast<unsigned long long>(now[0] - last[0]), static_cast<unsigned long long>((now[1] - last[1]) / 1024),
         static_cast<unsigned long long>(now[2] - last[2]), static_cast<unsigned long long>(now[3] - last[3]),
-        static_cast<unsigned long long>(now[4] - last[4]));
+        static_cast<unsigned long long>(now[4] - last[4]), static_cast<unsigned long long>(now[5] - last[5]),
+        static_cast<unsigned long long>(now[6] - last[6]));
     std::memcpy(last, now, sizeof(now));
 }
 void live_second() {

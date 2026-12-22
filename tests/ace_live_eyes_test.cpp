@@ -267,6 +267,26 @@ void const_checks() {
     check(opsOk, "live constants: the operations give the region's values");
 }
 
+// The dispatch cut (live_groups): ACE's 8x8 pass over the 4152x1667 atlas (519x209 groups) at 50% (1024x832 an eye:
+// 2048 wide) covers 256x104 groups = 2048x832 exactly; a 16x16 pass over a half-size atlas (130x53 groups) its half
+// of the region (1024x416: 64x26); a per-eye 8x8 pass (260x209) 128x104; threads not known: by the share, rounded up;
+// one group stays one; 100% untouched. Control: the share alone at the atlas's 209 rows (105: a row past the region).
+void groups_checks() {
+    const uint32_t x = mv::live_groups(519, 8, 2076, 1024, true), y = mv::live_groups(209, 8, 1667, 832, false);
+    const uint32_t hx = mv::live_groups(130, 16, 2076, 1024, true), hy = mv::live_groups(53, 16, 1667, 832, false);
+    const uint32_t ex = mv::live_groups(260, 8, 2076, 1024, true), un = mv::live_groups(100, 0, 2000, 1000, true);
+    const bool ok = x == 256 && y == 104 && hx == 64 && hy == 26 && ex == 128 && un == 50 &&
+                    mv::live_groups(1, 8, 2076, 528, true) == 1 && mv::live_groups(519, 8, 2076, 2076, true) == 519;
+    std::printf(
+        "live-eyes gate groups: atlas 519x209 -> %ux%u, half 130x53 -> %ux%u, one eye 260 -> %u, unknown threads 100 "
+        "-> %u -> %s\n",
+        x, y, hx, hy, ex, un, ok ? "PASS" : "CHECK");
+    check(ok, "live eyes: a by-pixel dispatch cut to cover exactly the region's part of its texture");
+    const uint32_t share = static_cast<uint32_t>(std::ceil(209 * 832.0 / 1667));
+    std::printf("live-eyes gate groups control: by the share alone, %u rows of groups cover %u px (> 832) -> %s\n",
+                share, share * 8, share * 8 > 832 ? "FAIL as it must" : "CHECK");
+    check(share * 8 > 832, "live eyes: the control: the share alone runs a row of groups past the region");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -276,5 +296,6 @@ int SIM_QVFR_TEST_MAIN() {
     settle_checks();
     hold_checks();
     const_checks();
+    groups_checks();
     return test_result();
 }

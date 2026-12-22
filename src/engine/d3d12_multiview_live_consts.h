@@ -283,4 +283,26 @@ inline void live_apply(const std::vector<LiveOp>& ops, uint32_t* words, uint32_t
                 words[o.row * 4 + c] = live_apply_value(words[o.row * 4 + c], o.op, o.type, f);
 }
 
+// A by-pixel dispatch of the eyes cut to the region. Its grid (groups x threads, one pixel a thread) is matched to a
+// texture made from the targets: one eye or both side by side (x), at the launch size or 1/2, 1/4, 1/8 of it, covered
+// once (at most one group past its edge); then as few groups as cover the region's part of that texture. A grid that
+// matches none (or threads not known: 0): each axis's groups times the region's share, rounded up. z as it is; one
+// group never becomes none.
+inline uint32_t live_groups(uint32_t groups, uint32_t threads, uint32_t launchEye, uint32_t liveEye, bool xAxis) {
+    if (groups <= 1 || !launchEye || !liveEye || liveEye >= launchEye) return groups;
+    if (threads) {
+        const uint64_t cover = uint64_t{groups} * threads;
+        for (uint32_t n = xAxis ? 2 : 1; n >= 1; --n)
+            for (uint32_t k = 1; k <= 8; k *= 2) {
+                const uint64_t e = (uint64_t{launchEye} * n + k - 1) / k;
+                if (cover < e || cover >= e + threads) continue;
+                const uint64_t live = (uint64_t{liveEye} * n + k - 1) / k;
+                return static_cast<uint32_t>(std::clamp<uint64_t>((live + threads - 1) / threads, 1, groups));
+            }
+    }
+    const double share = static_cast<double>(liveEye) / launchEye;
+    const double cut = std::ceil(static_cast<double>(groups) * share - 1e-6);
+    return static_cast<uint32_t>(std::clamp(cut, 1.0, static_cast<double>(groups)));
+}
+
 }  // namespace simqvfr::mv12

@@ -6129,6 +6129,182 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
     (void)allOk;
 }
 
+// Live eyes' dispatches: a by-pixel compute pass over a room texture (8x8 threads, each writes (id + 0.5) x rcpSize,
+// its 1 / size from a root CBV the rules patch), at 100%, 75% and 50%: inside the region what a game of that eye size
+// writes, the groups cut (outside the region left as it was: the sentinel). Controls: the cut off (no rules: every
+// group runs, outside written over); a dispatch that writes a room with no rule holds the launch size.
+constexpr char kLiveCompute[] = R"(
+cbuffer Pass : register(b0) { float4 rcpSize; };
+RWTexture2D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) {
+    dst[id] = float4((id.x + 0.5) * rcpSize.x, (id.y + 0.5) * rcpSize.y, 0.0, 1.0);
+})";
+void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[0].Descriptor = {0, 0};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = {1, &range};
+    const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&root));
+    mv::live_eyes_for_tests(true);
+    std::string err;
+    const auto cs = dxil::compile_hlsl(kLiveCompute, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+    cd.pRootSignature = root.Get();
+    cd.CS = {cs.data(), cs.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    r.device->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 kAtlasW,
+                                 kEye,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> tex, cb;
+    r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      IID_PPV_ARGS(&tex));
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&cb));
+    ComPtr<ID3D12DescriptorHeap> heap, cpuHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    r.device->CreateUnorderedAccessView(tex.Get(), nullptr, &uv, heap->GetCPUDescriptorHandleForHeapStart());
+    r.device->CreateUnorderedAccessView(tex.Get(), nullptr, &uv, cpuHeap->GetCPUDescriptorHandleForHeapStart());
+    auto pass = [&]() {
+        float* mapped = nullptr;
+        cb->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), pso.Get());
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        r.list->SetDescriptorHeaps(1, heaps);
+        const float sentinel[4] = {-2, -2, -2, -2};
+        r.list->ClearUnorderedAccessViewFloat(heap->GetGPUDescriptorHandleForHeapStart(),
+                                              cpuHeap->GetCPUDescriptorHandleForHeapStart(), tex.Get(), sentinel, 0,
+                                              nullptr);
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = tex.Get();
+        r.list->ResourceBarrier(1, &ub);
+        r.list->SetComputeRootSignature(root.Get());
+        r.list->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+        r.list->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+        r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+        r.list->ResourceBarrier(1, &ub);
+        r.list->Close();
+        const float rcp[4] = {1.0f / kAtlasW, 1.0f / kEye, 0, 0};
+        std::memcpy(mapped, rcp, sizeof(rcp));
+        cb->Unmap(0, nullptr);
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    // Inside the region (2w x h): a game of eye size w x h; outside: the sentinel (not run) unless `outsideAny`.
+    auto wrong_at = [&](UINT w, UINT h, bool outsideAny) {
+        const std::vector<float> px = read_slice(r, tex.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x) {
+                const float* c = &px[(y * kAtlasW + x) * 4];
+                if (x >= 2 * w || y >= h) {
+                    wrong += outsideAny || c[0] == -2.0f ? 0 : 1;
+                    continue;
+                }
+                wrong += close_to(c[0], (x + 0.5) / (2.0 * w), 1e-5) && close_to(c[1], (y + 0.5) / h, 1e-5) ? 0 : 1;
+            }
+        return wrong;
+    };
+    mv::LiveRule rule;
+    rule.stage = mv::kLiveStageCs;
+    rule.shader = mv::live_hash(cs.data(), cs.size());
+    rule.rows = 1;
+    std::vector<mv::LiveRule> rules;
+    rule.components = 1, rule.op = mv::kLiveInvX;
+    rules.push_back(rule);
+    rule.components = 2, rule.op = mv::kLiveInvY;
+    rules.push_back(rule);
+    mv::set_live_constants(rules);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::live_eyes_settle(1);
+    for (const double share : {1.0, 0.75, 0.5}) {
+        const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
+        const UINT w = le.on() ? le.w : kEye, h = le.on() ? le.h : kEye;
+        mv::set_eye_region(share, share);
+        mv::frame_from(g, 3.0, 0);
+        uint64_t c0 = 0, b0 = 0, c1 = 0, b1 = 0;
+        mv::live_consts_counts(c0, b0);
+        pass();
+        mv::live_consts_counts(c1, b1);
+        const int wrong = wrong_at(w, h, false);
+        const int errs = errors("live dispatch");
+        const bool ok = wrong == 0 && errs == 0 && (share < 1.0 ? c1 - c0 == 1 : c1 == c0 && b1 == b0);
+        std::printf(
+            "d3d12 multiview gate live-dispatch %.0f%%: region %ux%u of each eye, wrong=%d (outside not run), "
+            "copies=%llu, "
+            "debug errors=%d -> %s\n",
+            share * 100, w, h, wrong, static_cast<unsigned long long>(c1 - c0), errs, ok ? "PASS" : "CHECK");
+        check(ok, "live dispatch: groups cut to the region, its constants the region's, outside untouched");
+    }
+    // Control: no rules at 50%: every group runs with the launch size's constants (outside written, inside wrong).
+    mv::set_live_constants({});
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    const int noRules = wrong_at(kEye / 2, kEye / 2, false);
+    std::printf("d3d12 multiview gate live-dispatch control: no rules at 50%%, wrong=%d -> %s\n", noRules,
+                noRules > 0 ? "FAIL as it must" : "CHECK");
+    check(noRules > 0, "live dispatch: the control: without rules the pass runs at the launch size");
+    // A rule for another shader only (the post stage on: it finds the room the dispatch writes): this pass has none,
+    // so the launch size from the next frame on (the composed frame's region back to 1).
+    rule.shader = 0x1234;
+    mv::set_live_constants({rule});
+    mv::set_stages(mv::kStagePost, true);
+    mv::set_eye_region(0.75, 0.75);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    ID3D12Resource* img = nullptr;
+    D3D12_RESOURCE_STATES ist{};
+    mv::frame_from(g, 3.0, 0);
+    mv::debug_image(img, ist);
+    float fx = 0, fy = 0;
+    const bool live = mv::drawn_eye_region(fx, fy);
+    const bool named = !log_last_here("a dispatch that writes a room texture has no rule").empty();
+    std::printf(
+        "d3d12 multiview gate live-dispatch unknown: a room written with no rule: named=%d, the composed region "
+        "live=%d "
+        "(%.2f) -> %s\n",
+        named ? 1 : 0, live ? 1 : 0, fx, !live && named ? "PASS" : "CHECK");
+    check(!live && named, "live dispatch: a pass with no rule that writes a room holds the launch size");
+    mv::set_stages(0, true);
+    errors("live dispatch controls");
+    mv::set_live_constants({});
+    mv::set_eye_region(1, 1);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    log_print("d3d12 multiview: live eyes: shader", 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -8692,6 +8868,7 @@ RWTexture2D<float4> dst : register(u0);
             uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;
             mv::twin_queue(h0, m0);
             live_consts_gate(r, colour.Get(), rtv, dsv, vb.Get(), g, errors);
+            live_dispatch_gate(r, g, errors);
             mv::twin_queue(h1, m1);
             grpTwins += mv::count(mv::kTwinsMade) - made0;
             grpHits += h1 - h0;

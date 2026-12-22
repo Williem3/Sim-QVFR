@@ -596,6 +596,15 @@ pass and switches them in. What each side does:
   (<reason>)`, `... pipeline P: root parameter N (a CBV its rules patch) not bound as one at an eye call`, and each
   second `... constants last second: copies N (K KB), eye calls patched N, root constant words N, copies refused for
   room N`. A core before the entry: hold the launch size (`set_eye_region`'s `hold` 1).
+  With rules given, the rest of the eyes' frame: a dispatch of a shader with rules is cut to the region (its grid,
+  one pixel a thread, matched to a texture of one eye or both at the launch size or 1/2, 1/4, 1/8 of it, then as few
+  groups as cover the region's part; a grid that matches none: each axis by the region's share, rounded up); rect
+  clears of a room are scaled as the viewports are. Held (the launch size from the next frame on, the shader or reason
+  named once): a dispatch that writes a room with no rule (found by the post stage), a draw into room textures whose
+  pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch of a pass with
+  rules (its group count is the GPU's), a copy that names a part of a room (box or place: not moved yet), a pass with
+  room and other targets at once. Log: `... live eyes: shader H: <why>: the launch size held from the next frame on`
+  and the second's line's `dispatches cut N, rect clears scaled N`.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
