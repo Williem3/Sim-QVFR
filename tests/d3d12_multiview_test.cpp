@@ -6236,10 +6236,8 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     mv::focus_textures_settle_ms(0);
     uint64_t scaled0 = 0, cleared0 = 0, scaled1 = 0, cleared1 = 0;
     const bool taken = mv::set_eye_region(0.5, 0.5);
-    mv::frame_from(g, 1.0, 0);  // (the focus fits slice 1: its focus textures made for the region, then live)
-    stereoPass();
     mv::live_eyes_counts(scaled0, cleared0);
-    mv::frame_from(g, 1.0, 0);
+    mv::frame_from(g, 1.0, 0);  // (the focus fits slice 1: its focus textures made for the region, live that frame)
     stereoPass();
     const std::vector<float> eyes = read_slice(r, colour, 0);
     const std::vector<float> focus = read_slice(r, colour, 1);
@@ -6665,6 +6663,47 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
             static_cast<unsigned long long>(b1 - b0), errs, ok ? "PASS" : "CHECK");
         check(ok, "live constants: the eyes drawn with the region's constants, the focus image unchanged");
     }
+    // A constant buffer made while live eyes were off (its allocation not known): our patch would read p.rows rows at
+    // its address with nothing to bound them, so the launch size holds, named. Control: the buffer seen made goes live
+    // (the hold is the unknown allocation's; the patch before read any address unbounded).
+    {
+        mv::live_eyes_for_tests(false);
+        ComPtr<ID3D12Resource> unseen;
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&unseen));
+        mv::live_eyes_for_tests(true);
+        ComPtr<ID3D12Resource> seen = cb;
+        cb = unseen;
+        mv::set_eye_region(0.75, 0.75);  // (a new share: earlier holds tried again)
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        const bool named = !log_last_here("its constant buffer's allocation isn't known").empty();
+        const int heldWrong = wrong_eyes(kEye, kEye, false);
+        mv::frame_from(g, 3.0, 0);
+        focus_image();
+        cb = seen;
+        mv::set_eye_region(0.5, 0.5);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        const int seenWrong = wrong_eyes(kEye / 2, kEye / 2, false);
+        mv::frame_from(g, 3.0, 0);
+        focus_image();
+        const bool bOk = named && heldWrong == 0;
+        std::printf(
+            "d3d12 multiview gate live-consts bounds: a buffer not seen made: held named=%d, eyes at the launch size "
+            "wrong=%d -> %s\n",
+            named ? 1 : 0, heldWrong, bOk ? "PASS" : "CHECK");
+        check(bOk, "live constants: a constant buffer whose allocation isn't known holds the launch size, named");
+        std::printf(
+            "d3d12 multiview gate live-consts bounds control: the buffer seen made, eyes live 32x32 wrong=%d -> %s\n",
+            seenWrong, seenWrong == 0 ? "FAIL as it must" : "CHECK");
+        check(seenWrong == 0, "live constants: the control: a known buffer is patched (the hold was the bound's)");
+        errors("live constants bounds");
+    }
     // Control 1: no rules at 50%: the eyes read the launch size's constants (uv over twice the width: wrong).
     mv::set_live_constants({});
     mv::frame_from(g, 3.0, 0);
@@ -6691,37 +6730,115 @@ void live_consts_gate(Run& r, ID3D12Resource* colour, D3D12_CPU_DESCRIPTOR_HANDL
     check(differs, "live constants: the control: the focus given the patched copy is no longer the launch size's");
     errors("live constants controls");
     // Density 1 (the focus views fit slice 1: without a set, eyes and focus views are one call, one constant buffer):
-    // the live region asks for the focus textures anyway; the frame before they are in use holds the launch size
-    // (named), the frames after draw the eyes live with their own constants. Control: that first frame's eyes miss
-    // the region's reference (held at the launch size, not drawn with the launch constants into the region).
-    mv::set_live_constants(rules);
-    mv::set_focus_textures(false);  // (the set dropped first: density 1 starts without one)
-    mv::frame_from(g, 1.0, 0);
-    pass();
-    mv::set_focus_textures(true);
-    mv::set_eye_region(0.75, 0.75);  // (a new share: a hold before is tried again)
-    mv::frame_from(g, 1.0, 0);
-    pass();
-    const int waitRegion = wrong_eyes(48, 48, true), waitLaunch = wrong_eyes(kEye, kEye, false);
-    const bool waitSaid = !log_last_here("focus textures are being made for the live region").empty();
-    int liveWrong = -1;
-    for (int i = 0; i < 4 && liveWrong != 0; ++i) {
+    // the live region asks for the focus textures anyway; the region is decided after comp_frame, so the frame that
+    // makes the set already draws the eyes live with their own constants. Control: the region decided before
+    // comp_frame (the order before) holds that first frame at the launch size (the region's reference wrong).
+    auto start_small = [&](bool oldOrder, int& firstWrong, int& firstLaunch, mv::Geometry& first) {
+        mv::live_order_old_for_tests(oldOrder);
+        mv::set_eye_region(1, 1);
+        mv::set_focus_textures(false);  // (the set dropped first: density 1 starts without one)
         mv::frame_from(g, 1.0, 0);
         pass();
-        liveWrong = wrong_eyes(48, 48, true);
+        mv::set_focus_textures(true);
+        mv::set_eye_region(0.75, 0.75);  // (a new share: a hold before is tried again)
+        mv::frame_from(g, 1.0, 0);
+        pass();
+        mv::geometry_latest(first);
+        firstWrong = wrong_eyes(48, 48, true), firstLaunch = wrong_eyes(kEye, kEye, false);
+    };
+    mv::set_live_constants(rules);
+    int firstWrong = -1, firstLaunch = -1;
+    mv::Geometry first;
+    start_small(false, firstWrong, firstLaunch, first);
+    int liveWrong = -1;
+    for (int i = 0; i < 4 && liveWrong != 0; ++i) {  // (outside: the pass's own full clear after the first frame)
+        mv::frame_from(g, 1.0, 0);
+        pass();
+        liveWrong = wrong_eyes(48, 48, false);
     }
     const bool asked = !log_last_here("focus textures asked for the live region").empty();
-    const bool smallOk = waitLaunch == 0 && waitSaid && liveWrong == 0 && asked;
+    const bool smallOk = firstWrong == 0 && first.liveW == 48 && first.companion && liveWrong == 0 && asked;
     std::printf(
-        "d3d12 multiview gate live-consts small focus: density 1, first frame held at the launch size wrong=%d "
-        "named=%d, then the eyes live 48x48 wrong=%d, set asked for the region=%d -> %s\n",
-        waitLaunch, waitSaid ? 1 : 0, liveWrong, asked ? 1 : 0, smallOk ? "PASS" : "CHECK");
-    check(smallOk, "live constants: a focus that fits slice 1 gets focus textures for the live region, then live");
+        "d3d12 multiview gate live-consts small focus: density 1, the frame that makes the set live %ux%u "
+        "companion=%d wrong=%d, the frames after wrong=%d, set asked for the region=%d -> %s\n",
+        first.liveW, first.liveH, first.companion ? 1 : 0, firstWrong, liveWrong, asked ? 1 : 0,
+        smallOk ? "PASS" : "CHECK");
+    check(smallOk, "live constants: a focus that fits slice 1 gets focus textures for the live region, live at once");
+    // The set in use refused (as a reader's refusal drops it in comp_frame): that frame's region is the launch size,
+    // never a live region without its set. Control: the order before gives that frame a live region with no set.
+    mv::focus_textures_refuse_for_tests("the tests' refusal");
+    mv::frame_from(g, 1.0, 0);
+    mv::Geometry dropped;
+    mv::geometry_latest(dropped);
+    pass();
+    const bool dropSaid =
+        !log_last_here("the focus textures for the live region aren't made: the tests' refusal").empty();
+    const bool dropOk = dropped.liveW == 0 && !dropped.companion && dropSaid && wrong_eyes(kEye, kEye, false) == 0;
     std::printf(
-        "d3d12 multiview gate live-consts small focus control: the frame before the set, the region's reference "
-        "wrong=%d -> %s\n",
-        waitRegion, waitRegion > 0 ? "FAIL as it must" : "CHECK");
-    check(waitRegion > 0, "live constants: the control: before the set is in use the eyes aren't drawn live");
+        "d3d12 multiview gate live-order drop: the set refused, that frame live %ux%u companion=%d, named=%d -> %s\n",
+        dropped.liveW, dropped.liveH, dropped.companion ? 1 : 0, dropSaid ? 1 : 0, dropOk ? "PASS" : "CHECK");
+    check(dropOk, "live eyes: a frame whose set comp_frame drops draws the eyes at the launch size");
+    int oldWrong = -1, oldLaunch = -1;
+    mv::Geometry oldFirst;
+    start_small(true, oldWrong, oldLaunch, oldFirst);
+    for (int i = 0; i < 4; ++i) {  // (the set in use again, live)
+        mv::frame_from(g, 1.0, 0);
+        pass();
+    }
+    mv::focus_textures_refuse_for_tests("the tests' refusal");
+    mv::frame_from(g, 1.0, 0);
+    mv::Geometry oldDrop;
+    mv::geometry_latest(oldDrop);
+    pass();
+    mv::live_order_old_for_tests(false);
+    const bool oldBroken =
+        oldFirst.liveW == 0 && oldWrong > 0 && oldLaunch == 0 && oldDrop.liveW != 0 && !oldDrop.companion;
+    std::printf(
+        "d3d12 multiview gate live-order control: the region before comp_frame: the set's first frame live %ux%u "
+        "(region wrong=%d), the refused frame live %ux%u companion=%d -> %s\n",
+        oldFirst.liveW, oldFirst.liveH, oldWrong, oldDrop.liveW, oldDrop.liveH, oldDrop.companion ? 1 : 0,
+        oldBroken ? "FAIL as it must" : "CHECK");
+    check(oldBroken, "live eyes: the control: the order before decides the region with last frame's set");
+    // Focus quality at a share too small for any mode (50% of a 24 focus: 12 px) with the live region asked: the set is
+    // still made for the region (the eyes live, the menu not stuck at "Starting"). Control: the need before (the live
+    // region left out) waits for a set that never comes.
+    mv::focus_upscale_gate_open_for_tests(true);
+    auto too_small = [&](bool old, mv::Geometry& now, int& hold) {
+        mv::focus_too_small_old_for_tests(old);
+        mv::set_eye_region(1, 1);
+        mv::set_focus_textures(false);
+        mv::frame_from(g, 1.0, 0);
+        pass();
+        mv::set_focus_textures(true);
+        mv::set_eye_region(0.75, 0.75);
+        mv::Geometry x = g;
+        x.renderScale = 0.5f;
+        for (int i = 0; i < 4; ++i) {
+            mv::frame_from(x, 0.75, 0);  // (density 0.75: a 24-pixel focus)
+            pass();
+        }
+        mv::geometry_latest(now);
+        hold = mv::live_eyes_state().hold;
+        mv::focus_too_small_old_for_tests(false);
+    };
+    mv::Geometry tiny, tinyOld;
+    int smallHold = -1, smallOldHold = -1;
+    too_small(false, tiny, smallHold);
+    const int smallEyes = wrong_eyes(48, 48, false);
+    too_small(true, tinyOld, smallOldHold);
+    mv::focus_upscale_gate_open_for_tests(false);
+    const bool tsOk = tiny.liveW == 48 && tiny.companion && smallHold == 0 && smallEyes == 0;
+    std::printf(
+        "d3d12 multiview gate live-quality too small: 50%% of a 24 focus (no mode takes it) + 75%% live: live %ux%u "
+        "companion=%d hold=%d eyes wrong=%d -> %s\n",
+        tiny.liveW, tiny.liveH, tiny.companion ? 1 : 0, smallHold, smallEyes, tsOk ? "PASS" : "CHECK");
+    check(tsOk, "live eyes: a too-small focus quality share still makes the set the live region wants");
+    const bool tsOld = tinyOld.liveW == 0 && smallOldHold == static_cast<int>(mv::LiveHold::kWaitSet);
+    std::printf(
+        "d3d12 multiview gate live-quality too small control: the need before, live %ux%u hold=%d (waiting for a "
+        "set) -> %s\n",
+        tinyOld.liveW, tinyOld.liveH, smallOldHold, tsOld ? "FAIL as it must" : "CHECK");
+    check(tsOld, "live eyes: the control: the need before leaves the live region waiting");
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);
     mv::frame_from(g, 3.0, 0);
@@ -7385,6 +7502,47 @@ void live_queue_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
     mv::set_focus_textures(true);
     mv::focus_textures_settle_ms(0);
     mv::live_eyes_settle(1);
+    {   // Before live is asked (the key off, or on with the mod holding, as ACE today): no ExecuteIndirect's signature
+        // looked up and no list latches a region. The first live request arms it (the control: the per-call work the
+        // path did on every call before).
+        mv::live_arm_for_tests(false);
+        uint64_t l0 = 0, i0 = 0, l1 = 0, i1 = 0, l2 = 0, i2 = 0, l3 = 0, i3 = 0;
+        mv::live_eyes_for_tests(false);
+        mv::live_work_counts(l0, i0);
+        mv::frame_from(g, 3.0, 0);
+        pass(true);
+        mv::live_work_counts(l1, i1);
+        mv::live_eyes_for_tests(true);
+        mv::set_eye_region(0.5, 0.5, true);  // (the mod holds: ACE until its passes are resized)
+        for (int k = 0; k < 3; ++k) {
+            mv::frame_from(g, 3.0, 0);
+            pass(true);
+            pass(false);
+        }
+        mv::live_work_counts(l2, i2);
+        const bool idle = i1 == i0 && l1 == l0 && i2 == i1 && l2 == l1;
+        std::printf(
+            "d3d12 multiview gate live-armed: key off: indirect lookups=%llu; on, the mod holding: lookups=%llu "
+            "latches=%llu -> %s\n",
+            static_cast<unsigned long long>(i1 - i0), static_cast<unsigned long long>(i2 - i1),
+            static_cast<unsigned long long>(l2 - l1), idle ? "PASS" : "CHECK");
+        check(idle, "live eyes: no per-call work before the first live request the mod doesn't hold");
+        mv::set_eye_region(0.75, 0.75);  // (arms)
+        mv::frame_from(g, 3.0, 0);
+        pass(true);
+        mv::live_work_counts(l3, i3);
+        const bool armed = i3 > i2 && l3 > l2 && !log_last_here("live eyes: armed by the first live request").empty();
+        std::printf(
+            "d3d12 multiview gate live-armed control: armed (the work every call did before): lookups=%llu "
+            "latches=%llu -> %s\n",
+            static_cast<unsigned long long>(i3 - i2), static_cast<unsigned long long>(l3 - l2),
+            armed ? "FAIL as it must" : "CHECK");
+        check(armed, "live eyes: the control: once armed the per-call work runs");
+        mv::set_eye_region(1, 1);
+        mv::frame_from(g, 3.0, 0);
+        pass(false);
+        errors("live armed");
+    }
     for (const double share : {0.75, 0.5}) {
         const mv::LiveEyes le = mv::live_eye_size(kEye, kEye, share, share);
         mv::set_eye_region(share, share);

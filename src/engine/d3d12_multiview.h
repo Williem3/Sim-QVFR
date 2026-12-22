@@ -233,6 +233,15 @@ LiveEyesState live_eyes_state();
 void live_eyes_settle(uint32_t frames);
 void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)
 void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
+// (the tests) live eyes' arming (set_eye_region's first live request the mod doesn't hold), and the work it gates:
+// lists that latched a region, ExecuteIndirects whose signature was looked up.
+void live_arm_for_tests(bool on);
+void live_work_counts(uint64_t& latches, uint64_t& indirectLooks);
+// (the tests' controls) the region decided before comp_frame (last frame's set), and the focus quality's too-small
+// share no longer making the set the live region wants; a refusal of the set in use, as a reader's.
+void live_order_old_for_tests(bool on);
+void focus_too_small_old_for_tests(bool on);
+void focus_textures_refuse_for_tests(const char* why);
 // Live eyes' constants (d3d12_multiview_live_consts.h): the mod's rules (replacing any before); the rules taken (each
 // one refused is logged with its reason).
 int32_t set_live_constants(const std::vector<LiveRule>& rules);

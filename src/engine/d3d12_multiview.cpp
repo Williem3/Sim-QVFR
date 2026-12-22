@@ -952,7 +952,11 @@ class Sentinel final : public IUnknown {
     void* key_;
     uint64_t generation_;
 };
-enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye, kKindCompPs };
+enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye, kKindCompPs, kKindLivePipe, kKindLiveBuf };
+// {c27f9b14-6a0d-4d3e-8b51-e4a2f7c91d36}: a buffer live eyes keep the GPU range of (forgotten with it)
+constexpr GUID kLiveBufGuid = {0xc27f9b14, 0x6a0d, 0x4d3e, {0x8b, 0x51, 0xe4, 0xa2, 0xf7, 0xc9, 0x1d, 0x36}};
+// {8d4e2a71-5c3b-4e9f-a1d6-3f7b9c0e2d84}: a pipeline live eyes noted (its record dropped with it)
+constexpr GUID kLivePipeGuid = {0x8d4e2a71, 0x5c3b, 0x4e9f, {0xa1, 0xd6, 0x3f, 0x7b, 0x9c, 0x0e, 0x2d, 0x84}};
 // {5e0a7c3d-41b2-4f86-8d19-c7a2e6f03b44}: a full-screen pipeline whose pixel shader the focus textures' guard keeps
 constexpr GUID kCompPsGuid = {0x5e0a7c3d, 0x41b2, 0x4f86, {0x8d, 0x19, 0xc7, 0xa2, 0xe6, 0xf0, 0x3b, 0x44}};
 
@@ -961,9 +965,11 @@ constexpr GUID kLiveGuid = {0x2b8f4c1a, 0x7d3e, 0x4a59, {0xb6, 0xe0, 0x9f, 0x1c,
 bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation) {
     auto* s = new Sentinel(kind, object, generation);
     // (it holds the sentinel from here)
-    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive     ? kLiveGuid
-                                                              : kind == kKindCompPs ? kCompPsGuid
-                                                                                    : kSentinelGuid,
+    const bool ok = SUCCEEDED(object->SetPrivateDataInterface(kind == kKindLive       ? kLiveGuid
+                                                              : kind == kKindCompPs   ? kCompPsGuid
+                                                              : kind == kKindLivePipe ? kLivePipeGuid
+                                                              : kind == kKindLiveBuf  ? kLiveBufGuid
+                                                                                      : kSentinelGuid,
                                                               s));
     s->Release();
     return ok;
@@ -1018,6 +1024,8 @@ void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation);
 void forget_live(ID3D12Resource* r);
 void erase_per_eye(ID3D12PipelineState* pso, uint64_t generation);
 void comp_ps_forget(const void* pso);
+void live_pipe_forget(const void* pso, uint64_t generation);  // (live eyes' record of a pipeline: below)
+void live_buffer_forget(const void* buffer, uint64_t va);     // (live eyes' record of a buffer: below)
 void dropped(int kind, void* key, uint64_t generation) {
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
@@ -1029,6 +1037,10 @@ void dropped(int kind, void* key, uint64_t generation) {
         erase_per_eye(static_cast<ID3D12PipelineState*>(key), generation);
     else if (kind == kKindCompPs)
         comp_ps_forget(key);
+    else if (kind == kKindLivePipe)
+        live_pipe_forget(key, generation);
+    else if (kind == kKindLiveBuf)
+        live_buffer_forget(key, generation);
     else
         forget_live(static_cast<ID3D12Resource*>(key));
 }
@@ -1509,6 +1521,7 @@ bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
 }
 
 void note_live(void* object);
+void live_buffer_made(void* out, const D3D12_RESOURCE_DESC* desc);  // (below)
 void forget_book_entry(const void* r);  // (focus_aa's book: below)
 // (focus_aa's triggers) each resource as it was made: its initial state, whether its state decays, and the submission
 // count then. A texture no followed list ever moved and no unfollowed list could have stays in its initial state.
@@ -1674,7 +1687,10 @@ HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed", [&](const D3D12_RESOURCE_DESC* x) {
             return clock.d3d12([&] { return committedOriginal(d, hp, hf, x, s, cv, riid, out); });
         });
-    if (SUCCEEDED(hr) && out && desc) note_created(*out, s, desc->Flags);
+    if (SUCCEEDED(hr) && out && desc) {
+        note_created(*out, s, desc->Flags);
+        live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -1687,7 +1703,10 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed1", [&](const D3D12_RESOURCE_DESC* x) {
             return clock.d3d12([&] { return committed1Original(d, hp, hf, x, s, cv, ps, riid, out); });
         });
-    if (SUCCEEDED(hr) && out && desc) note_created(*out, s, desc->Flags);
+    if (SUCCEEDED(hr) && out && desc) {
+        note_created(*out, s, desc->Flags);
+        live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -1700,7 +1719,10 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
         make_resource(d, desc, hf, _ReturnAddress(), out, "committed2", [&](const D3D12_RESOURCE_DESC1* x) {
             return clock.d3d12([&] { return committed2Original(d, hp, hf, x, s, cv, ps, riid, out); });
         });
-    if (SUCCEEDED(hr) && out && desc) note_created(*out, s, desc->Flags);
+    if (SUCCEEDED(hr) && out && desc) {
+        note_created(*out, s, desc->Flags);
+        live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
@@ -1718,7 +1740,10 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     HookClock clock(kHookResources);
     const HRESULT hr = clock.d3d12([&] { return placedOriginal(d, heap, offset, desc, s, cv, riid, out); });
     if (SUCCEEDED(hr) && out) forget_address(*out);
-    if (SUCCEEDED(hr) && out && desc) note_created(*out, s, desc->Flags);
+    if (SUCCEEDED(hr) && out && desc) {
+        note_created(*out, s, desc->Flags);
+        live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+    }
     if (SUCCEEDED(hr) && room_wanted(desc, D3D12_HEAP_FLAG_NONE, _ReturnAddress()) && say(kSayPlaced, 8))
         logf(
             "d3d12 multiview: an eye-atlas texture placed in a heap (%llux%u fmt %d): left as made (no room), its "
@@ -4180,6 +4205,7 @@ struct LiveConstsList {
     struct Use {
         D3D12_GPU_VIRTUAL_ADDRESS src = 0, dst = 0;
         const LiveParam* param = nullptr;
+        uint32_t rows = 0;  // (copied)
     };
     std::vector<Use> uses;
     std::vector<std::shared_ptr<const LivePlan>> plans;  // (the uses' parameters live in them)
@@ -4678,6 +4704,14 @@ std::atomic<uint32_t> liveSettleFrames{30};
 std::atomic<uint64_t> liveScaledPasses{0}, liveOutsideClears{0};
 SRWLOCK liveClearLock = SRWLOCK_INIT;
 std::unordered_map<const void*, LiveCleared> liveClearedRooms;  // room -> the generation and region last cleared
+// Rises each time the frames go back to the launch size (live_frame): they draw the outside again, so a region asked
+// after them is cleared again.
+std::atomic<uint64_t> liveClearEpoch{1};
+// Armed at the first live request the mod doesn't hold (set_eye_region): before it no list latches a region, no call
+// looks up its plan and no ExecuteIndirect its signature (a mod that always holds costs nothing per call). Pipelines
+// are noted from the start (live_pipe_note: none missed when it arms; plans are made at their first live use).
+std::atomic<bool> liveArmed{false};
+std::atomic<uint64_t> liveLatches{0}, liveIndirectLooks{0};  // (the tests: per-list and per-ExecuteIndirect work)
 
 // The region of a frame's geometry (0, 0: the launch size).
 LiveEyes live_of(const Geometry& g) {
@@ -4687,12 +4721,13 @@ LiveEyes live_of(const Geometry& g) {
 }
 // The one place a list reads its region: latched at its first use from the geometry its focus draws are made with.
 bool live_list(ListState& s, LiveEyes& le) {
-    if (!opts.liveEyes) return false;
+    if (!opts.liveEyes || !liveArmed.load(std::memory_order_relaxed)) return false;
     if (!s.liveLatched) {
         Geometry g;
         if (!list_geometry(s, g)) return false;
         s.live = live_of(g);
         s.liveLatched = true;
+        liveLatches.fetch_add(1, std::memory_order_relaxed);
     }
     le = s.live;
     return le.on();
@@ -4750,32 +4785,39 @@ void live_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, 
     if (ds) s.liveDs = *ds;
     s.liveClearDue = true;
 }
+void live_hold_pass(LiveHold why, uint64_t shader, const char* detail);  // (below)
 // Each room texture the pass draws into, once per region: what lies outside the region cleared (colour 0, depth 0) on
-// slice 0, so an edge tap past the region never reads what a larger region left there. A read-only depth is left (its
-// state is a read state).
+// slice 0, so an edge tap past the region never reads what a larger region left there; in each room's own pixels (a
+// half or quarter resolution room's region is its share of that room). A read-only depth is left (its state is a read
+// state). Not inside a render pass or off a direct list: the launch size held instead (the rooms can't be cleared).
 void live_clear(List* l, ListState& s) {
     s.liveClearDue = false;
     LiveEyes le;
     if (!live_pass(s, le)) return;
-    D3D12_RECT out[2];
-    const uint32_t n = live_outside(le, out);
+    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kTargetClear))
+        return live_hold_pass(LiveHold::kPass, 0, why);
     const uint64_t key = le.w | static_cast<uint64_t>(le.h) << 32;
-    auto due = [&](ID3D12Resource* room) {
+    const uint64_t epoch = liveClearEpoch.load(std::memory_order_relaxed);
+    D3D12_RECT out[2];
+    auto due = [&](ID3D12Resource* room, uint32_t& n) {
         Room made;
         if (!room_of(room, &made)) return false;
+        n = live_outside_room(le, made.width, made.height, 0, out);
+        if (!n) return false;
         AcquireSRWLockExclusive(&liveClearLock);
-        const bool d = live_clear_due(liveClearedRooms[room], made.generation, key);
+        const bool d = live_clear_due(liveClearedRooms[room], made.generation, key, epoch);
         ReleaseSRWLockExclusive(&liveClearLock);
         return d;
     };
     const FLOAT zero[4] = {};
-    for (UINT i = 0; i < s.liveRtN && n; ++i) {
+    uint32_t n = 0;
+    for (UINT i = 0; i < s.liveRtN; ++i) {
         View v;
-        if (!view_of(s.liveRt[i], v) || v.depth || v.mip || !due(v.resource)) continue;
+        if (!view_of(s.liveRt[i], v) || v.depth || v.mip || !due(v.resource, n)) continue;
         clearRtvOriginal(l, s.liveRt[i], zero, n, out);
         liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
     }
-    if (View v; s.liveDsSet && n && view_of(s.liveDs, v) && v.depth && !v.readOnlyDepth && !v.mip && due(v.resource)) {
+    if (View v; s.liveDsSet && view_of(s.liveDs, v) && v.depth && !v.readOnlyDepth && !v.mip && due(v.resource, n)) {
         clearDsvOriginal(l, s.liveDs, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, n, out);
         liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
     }
@@ -4793,25 +4835,38 @@ struct LivePipe {
     ID3D12RootSignature* planRoot = nullptr;
     uint64_t planGen = 0;
     std::shared_ptr<const LivePlan> plan;
-    // (a compute shader a DIVISOR rule names) its bytecode, and the eyes' twin made from it at the first live dispatch:
-    // made once (twinTried), for the root signature bound then
+    // (a compute shader a DIVISOR rule names) its bytecode, and the eyes' twins made from it at the first live dispatch
+    // with each root signature (tried once each, null kept for a refusal; a few roots at most)
     std::shared_ptr<const std::vector<uint8_t>> cs;
-    ComPtr<ID3D12PipelineState> twin;
-    ID3D12RootSignature* twinRoot = nullptr;
-    bool twinTried = false;
+    std::vector<std::pair<ID3D12RootSignature*, ComPtr<ID3D12PipelineState>>> twins;
+    uint64_t generation = 0;  // (its release sentinel's: a record made again at the address isn't dropped by the old)
 };
+constexpr size_t kLiveTwinRoots = 4;
 SRWLOCK livePipesLock = SRWLOCK_INIT;
 std::unordered_map<const void*, LivePipe> livePipes;
-// The copies of ours: one buffer a list type (direct, compute), kLiveRingFrames slices of kLiveSliceBytes, a slice a
-// frame (frames ago it was given out: done on the GPU, as the core's other frame rings).
-constexpr uint64_t kLiveRingFrames = 8, kLiveSliceBytes = 512 * 1024;
+std::atomic<uint64_t> livePipeGeneration{0}, livePipesDropped{0};
+void live_pipe_forget(const void* pso, uint64_t generation) {
+    AcquireSRWLockExclusive(&livePipesLock);
+    if (const auto it = livePipes.find(pso); it != livePipes.end() && it->second.generation == generation) {
+        livePipes.erase(it);
+        livePipesDropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&livePipesLock);
+}
+// The copies of ours: one buffer a list type (direct, compute) of 256-byte slots, a ring freed as the core's heap-tail
+// ring is (ring_take: taken while its list is recorded, stamped at its submission with our fence on that queue, or by
+// frames with ace_multiview_ring_by_frames=1, given back at a reset unsubmitted): a list submitted late or a GPU
+// frames behind never has its copies written over.
+constexpr uint64_t kLiveRingFrames = 8, kLiveSliceBytes = 512 * 1024;  // (the buffer: 4 MB, as the 8 slices were)
+constexpr uint32_t kLiveSlotBytes = 256;
+constexpr uint32_t kLiveRingSlots = static_cast<uint32_t>(kLiveRingFrames * kLiveSliceBytes / kLiveSlotBytes);
 constexpr UINT kLivePatchConsts = 8 + 2 * kLiveMaxOps;  // (the factors, rows, count; two words an op)
 std::mutex liveGpuLock;
 ComPtr<ID3D12Resource> livePatchBuf[2];
 ComPtr<ID3D12RootSignature> livePatchRoot;
 ComPtr<ID3D12PipelineState> livePatchPso;
 std::atomic<int> liveGpuState{0};  // 0 not tried, 1 ready, -1 refused (logged)
-std::atomic<uint64_t> liveSliceFrame{UINT64_MAX}, liveSliceAt[2] = {};
+std::shared_ptr<HeapRec> livePatchRing[2];  // (each buffer's slots: only its ring and lock are used)
 // Counters (each second's line), the sticky hold a pass the region can't serve sets (until the share is asked again),
 // the tests' control.
 std::atomic<uint64_t> liveCopies{0}, liveCopyBytes{0}, liveBoundCalls{0}, liveConstWords{0}, liveRoomShort{0};
@@ -4913,10 +4968,13 @@ bool live_gpu_ready(List* l) {
                                      {1, 0},
                                      D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-        for (int t = 0; t < 2 && !why; ++t)
+        for (int t = 0; t < 2 && !why; ++t) {
             if (FAILED(d->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                   IID_PPV_ARGS(&livePatchBuf[t]))))
                 why = "its buffers couldn't be made";
+            livePatchRing[t] = std::make_shared<HeapRec>();
+            livePatchRing[t]->ring.reset(kLiveRingSlots);
+        }
     }
     if (why) {
         logf("d3d12 multiview: live eyes: constants: our patch can't be made (%s): the launch size holds", why);
@@ -4924,9 +4982,10 @@ bool live_gpu_ready(List* l) {
         return false;
     }
     logf(
-        "d3d12 multiview: live eyes: constants: our patch ready (a copy a game address and list, %llu KB a frame and "
-        "list type)",
-        static_cast<unsigned long long>(kLiveSliceBytes / 1024));
+        "d3d12 multiview: live eyes: constants: our patch ready (a copy a game address and list, a ring of %llu KB a "
+        "list type freed %s)",
+        static_cast<unsigned long long>(kLiveRingFrames * kLiveSliceBytes / 1024),
+        opts.ringByFrames ? "8 frames after its submission" : "as our fence on the game's queue passes it");
     liveGpuState.store(1, std::memory_order_release);
     return true;
 }
@@ -4969,9 +5028,13 @@ void live_pipe_note(const void* pso, const D3D12_SHADER_BYTECODE& vs, const D3D1
         add(vs, kLiveStageVs);
         add(ps, kLiveStagePs);
     }
+    p.generation = livePipeGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t gen = p.generation;
     AcquireSRWLockExclusive(&livePipesLock);
     livePipes[pso] = std::move(p);
     ReleaseSRWLockExclusive(&livePipesLock);
+    // (dropped with the pipeline: the map holds the pipelines alive now, not every one ever made)
+    attach_sentinel(static_cast<ID3D12Object*>(const_cast<void*>(pso)), kKindLivePipe, gen);
 }
 std::shared_ptr<const RootShape> shape_of(ID3D12RootSignature* r);  // (below)
 // The plan of the pipeline bound in this list for the root signature bound (cached in the list and the pipeline).
@@ -5016,36 +5079,53 @@ const LivePlan* live_plan_of(ListState& s, bool compute) {
 }
 
 void restore_compute(List* l, const ListState& s);  // (below)
+bool ring_take(ListState& s, const std::shared_ptr<HeapRec>& heap, uint32_t n, uint32_t& at);  // (below)
+uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va);                                       // (below)
 // Our copy of `src` for this list and parameter (the patch recorded here, at the eyes' first call that reads it: on the
 // GPU at the same point the game's call reads the game's, so it sees the values the game's call sees, whenever and
-// however the game wrote them). 0: no room left in this frame's slice (counted; the launch size held next).
+// however the game wrote them). Reused for later eye calls of the list until a copy in it writes that buffer again
+// (live_written). 0: refused here (the hold set and named), or no room left in our ring (counted; the launch size
+// held next).
 D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_GPU_VIRTUAL_ADDRESS src,
                                     const LiveParam& p, const LiveEyes& le) {
     LiveConstsList& k = *s.liveK;
     for (const LiveConstsList::Use& u : k.uses)
         if (u.src == src && u.param == &p) return u.dst;
+    const uint64_t shader = k.plan ? k.plan->shader : 0;
+    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kPatch)) {
+        live_hold_pass(LiveHold::kPass, shader, why);
+        return 0;
+    }
+    // (the patch reads p.rows rows at src: never past the game's buffer; a shorter one patched as far as it goes when
+    // every row a rule names lies in it)
+    const uint64_t left = live_buffer_left(src);
+    uint32_t rows = static_cast<uint32_t>(std::min<uint64_t>(p.rows, left / 16));
+    for (const LiveOp& o : p.ops)
+        if (o.row >= rows || (live_op_reads_row(o.op) && o.srcRow >= rows)) rows = 0;
+    if (!rows) {
+        live_hold_pass(LiveHold::kPass, shader,
+                       left ? "its constant buffer is shorter than the rows its rules patch"
+                            : "its constant buffer's allocation isn't known (a buffer not seen made while live eyes "
+                              "were on): our patch would read past it");
+        return 0;
+    }
     if (!live_gpu_ready(l)) return 0;
     if (k.type < 0) k.type = l->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0;
-    const uint64_t f = frames.load(std::memory_order_relaxed);
-    if (uint64_t was = liveSliceFrame.load(); was != f && liveSliceFrame.compare_exchange_strong(was, f)) {
-        liveSliceAt[0].store(0);
-        liveSliceAt[1].store(0);
-    }
-    const uint64_t bytes = (uint64_t{p.rows} * 16 + 255) & ~uint64_t{255};
-    const uint64_t at = liveSliceAt[k.type].fetch_add(bytes);
-    if (at + bytes > kLiveSliceBytes) {
+    uint32_t at = 0;
+    const uint32_t slots = (rows * 16 + kLiveSlotBytes - 1) / kLiveSlotBytes;
+    if (!ring_take(s, livePatchRing[k.type], slots, at)) {
         liveRoomShort.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
     ID3D12Resource* buf = livePatchBuf[k.type].Get();
-    const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + (f % kLiveRingFrames) * kLiveSliceBytes + at;
+    const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + uint64_t{at} * kLiveSlotBytes;
     const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
     uint32_t c[kLivePatchConsts] = {};
     std::memcpy(c + 0, &fa.fx, 4);
     std::memcpy(c + 1, &fa.fy, 4);
     std::memcpy(c + 2, &fa.rx, 4);
     std::memcpy(c + 3, &fa.ry, 4);
-    c[4] = p.rows;
+    c[4] = rows;
     c[5] = static_cast<uint32_t>(std::min<size_t>(p.ops.size(), kLiveMaxOps));
     for (uint32_t i = 0; i < c[5]; ++i) {
         c[8 + 2 * i] = p.ops[i].packed();
@@ -5063,7 +5143,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         l->SetComputeRootConstantBufferView(0, src);
         l->SetComputeRoot32BitConstants(1, kLivePatchConsts, c, 0);
         l->SetComputeRootUnorderedAccessView(2, dst);
-        l->Dispatch((p.rows + 63) / 64, 1, 1);
+        l->Dispatch((rows + 63) / 64, 1, 1);
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
         l->ResourceBarrier(1, &b);
@@ -5072,10 +5152,64 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
     restore_compute(l, s);  // (the game's pipeline and compute arguments back)
     if (!compute && s.boundTwin) psoOriginal(l, s.boundTwin);
     if (k.plans.empty() || k.plans.back() != k.plan) k.plans.push_back(k.plan);
-    k.uses.push_back({src, dst, &p});
+    k.uses.push_back({src, dst, &p, rows});
     liveCopies.fetch_add(1, std::memory_order_relaxed);
-    liveCopyBytes.fetch_add(uint64_t{p.rows} * 16, std::memory_order_relaxed);
+    liveCopyBytes.fetch_add(uint64_t{rows} * 16, std::memory_order_relaxed);
     return dst;
+}
+// A copy in this list wrote [va, va + bytes) of a buffer: our copies made from it are made again at the next eye call
+// (one copy per address and list would give later eye calls the values from before the write). A compute shader's
+// UAV write into a constant buffer between two eye calls of one list isn't seen (none in ACE's passes).
+std::atomic<uint64_t> liveCopiesStale{0};
+void live_written(ListState& s, ID3D12Resource* dst, UINT64 offset, UINT64 bytes) {
+    if (!s.liveK || s.liveK->uses.empty() || !dst) return;
+    const D3D12_GPU_VIRTUAL_ADDRESS va = dst->GetGPUVirtualAddress();  // (0: a texture)
+    if (!va) return;
+    if (bytes == UINT64_MAX) bytes = dst->GetDesc().Width - std::min<UINT64>(offset, dst->GetDesc().Width);
+    const D3D12_GPU_VIRTUAL_ADDRESS lo = va + offset, hi = lo + bytes;
+    auto& uses = s.liveK->uses;
+    const size_t was = uses.size();
+    uses.erase(std::remove_if(uses.begin(), uses.end(),
+                              [&](const LiveConstsList::Use& u) { return u.src < hi && u.src + u.rows * 16ull > lo; }),
+               uses.end());
+    liveCopiesStale.fetch_add(was - uses.size(), std::memory_order_relaxed);
+}
+
+// The game's buffers as made while live eyes are on (committed and placed): start -> end of each GPU range, forgotten
+// when the buffer is released (its sentinel), a new one taking the place of any it overlaps (an aliased placed one).
+// How many bytes lie from `va` to its buffer's end; 0: not known.
+struct LiveBuf {
+    D3D12_GPU_VIRTUAL_ADDRESS end = 0;
+    const void* buffer = nullptr;
+};
+SRWLOCK liveBufLock = SRWLOCK_INIT;
+std::map<D3D12_GPU_VIRTUAL_ADDRESS, LiveBuf> liveBufs;  // (under liveBufLock)
+void live_buffer_forget(const void* buffer, uint64_t va) {
+    AcquireSRWLockExclusive(&liveBufLock);
+    if (const auto it = liveBufs.find(va); it != liveBufs.end() && it->second.buffer == buffer) liveBufs.erase(it);
+    ReleaseSRWLockExclusive(&liveBufLock);
+}
+void live_buffer_made(void* out, const D3D12_RESOURCE_DESC* desc) {
+    if (!opts.liveEyes || !out || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !desc->Width) return;
+    ComPtr<ID3D12Resource> r;
+    if (FAILED(static_cast<IUnknown*>(out)->QueryInterface(IID_PPV_ARGS(&r)))) return;
+    const D3D12_GPU_VIRTUAL_ADDRESS lo = r->GetGPUVirtualAddress(), hi = lo + desc->Width;
+    if (!lo) return;
+    AcquireSRWLockExclusive(&liveBufLock);
+    auto it = liveBufs.lower_bound(lo);
+    if (it != liveBufs.begin() && std::prev(it)->second.end > lo) --it;
+    while (it != liveBufs.end() && it->first < hi) it = liveBufs.erase(it);
+    liveBufs[lo] = {hi, r.Get()};
+    ReleaseSRWLockExclusive(&liveBufLock);
+    attach_sentinel(r.Get(), kKindLiveBuf, lo);
+}
+uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va) {
+    uint64_t left = 0;
+    AcquireSRWLockShared(&liveBufLock);
+    auto it = liveBufs.upper_bound(va);
+    if (it != liveBufs.begin() && (--it)->second.end > va) left = it->second.end - va;
+    ReleaseSRWLockShared(&liveBufLock);
+    return left;
 }
 
 std::atomic<uint64_t> liveTwinDispatches{0};
@@ -5087,15 +5221,18 @@ ID3D12PipelineState* live_twin(List* l, ListState& s, const LivePlan& plan, cons
     AcquireSRWLockShared(&livePipesLock);
     const auto it = livePipes.find(s.gamePso);
     if (it != livePipes.end()) {
-        if (it->second.twinTried && it->second.twinRoot == s.computeRoot) {
-            ID3D12PipelineState* t = it->second.twin.Get();
-            ReleaseSRWLockShared(&livePipesLock);
-            if (!t) why = "its twin couldn't be made (the line above)";
-            return t;
-        }
+        for (const auto& [root, made] : it->second.twins)
+            if (root == s.computeRoot) {  // (tried with this root signature: made or refused)
+                ID3D12PipelineState* t = made.Get();
+                ReleaseSRWLockShared(&livePipesLock);
+                if (!t) why = "its twin couldn't be made (the line above)";
+                return t;
+            }
         code = it->second.cs;
+        if (it->second.twins.size() >= kLiveTwinRoots) code = nullptr, why = "its twins: more root signatures than 4";
     }
     ReleaseSRWLockShared(&livePipesLock);
+    if (why) return nullptr;
     if (!code) {
         why = "its bytecode wasn't kept (made before the rules were given)";
         return nullptr;
@@ -5137,11 +5274,8 @@ ID3D12PipelineState* live_twin(List* l, ListState& s, const LivePlan& plan, cons
         logf("d3d12 multiview: live eyes: constants: pipeline %p (cs %016llx): its eyes' twin can't be made (%s)",
              static_cast<const void*>(s.gamePso), static_cast<unsigned long long>(plan.shader), err.c_str());
     AcquireSRWLockExclusive(&livePipesLock);
-    if (const auto at = livePipes.find(s.gamePso); at != livePipes.end()) {
-        at->second.twin = twin;
-        at->second.twinRoot = s.computeRoot;
-        at->second.twinTried = true;
-    }
+    if (const auto at = livePipes.find(s.gamePso); at != livePipes.end() && at->second.twins.size() < kLiveTwinRoots)
+        at->second.twins.emplace_back(s.computeRoot, twin);
     ReleaseSRWLockExclusive(&livePipesLock);
     if (!twin) why = "its twin couldn't be made (the line above)";
     return twin.Get();
@@ -5201,7 +5335,8 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
                 if (liveGpuState.load(std::memory_order_relaxed) < 0)
                     live_hold_pass(LiveHold::kPass, plan->shader, "our patch couldn't be made (the line above)");
                 else
-                    live_hold_pass(LiveHold::kConstRoom, plan->shader, "no room left for its patched copy this frame");
+                    live_hold_pass(LiveHold::kConstRoom, plan->shader,
+                                   "no room left in our ring for its patched copy (the GPU behind)");
                 continue;
             }
             if (compute)
@@ -5221,7 +5356,9 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         for (const LiveOp& op : p.ops)
             for (uint32_t c = 0; c < 4; ++c)
                 if (op.components >> c & 1) lo = std::min(lo, op.row * 4 + c), hi = std::max(hi, op.row * 4 + c + 1);
-        if (lo >= hi || hi > 64 || hi - lo > kLiveMaxOps * 4) continue;
+        if (lo >= hi || hi > 64 || hi - lo > kLiveMaxOps * 4)
+            return live_hold_pass(LiveHold::kPass, plan->shader,
+                                  "its patched root constants lie past 64 words, span more than 96, or name none");
         uint32_t words[64];
         std::memcpy(words, &set[p.index * 64], sizeof(words));
         for (uint32_t w = lo; w < hi; ++w)
@@ -5439,7 +5576,7 @@ struct LiveUavKeyHash {
 };
 std::unordered_map<LiveUavKey, LiveCleared, LiveUavKeyHash> liveUavCleared;  // (under liveClearLock)
 void live_uav_seen(ListState& s, ID3D12Resource* room, UINT mip) {
-    if (!opts.liveEyes || s.liveUavN >= 8) return;
+    if (!opts.liveEyes || !liveArmed.load(std::memory_order_relaxed) || s.liveUavN >= 8) return;
     s.liveUav[s.liveUavN] = room;
     s.liveUavMip[s.liveUavN++] = mip;
 }
@@ -5481,22 +5618,22 @@ void live_uav_clear(List* l, ListState& s) {
     const uint32_t n = std::exchange(s.liveUavN, 0u);
     LiveEyes le;
     if (!n || ownCalls || !live_list(s, le)) return;
+    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kUavClear))
+        return live_hold_pass(LiveHold::kPass, 0, why);
     const uint64_t region = le.w | static_cast<uint64_t>(le.h) << 32;
+    const uint64_t epoch = liveClearEpoch.load(std::memory_order_relaxed);
     for (uint32_t i = 0; i < n; ++i) {
         Room rm;
         if (!room_of(s.liveUav[i], &rm) || rm.samples > 1 || s.liveUavMip[i] >= std::max(1u, rm.mips)) continue;
         const UINT mip = s.liveUavMip[i];
+        D3D12_RECT out[2] = {};
+        if (!live_outside_room(le, rm.width, rm.height, mip, out)) continue;
         AcquireSRWLockExclusive(&liveClearLock);
-        const bool due = live_clear_due(liveUavCleared[{s.liveUav[i], mip}], rm.generation, region);
+        const bool due = live_clear_due(liveUavCleared[{s.liveUav[i], mip}], rm.generation, region, epoch);
         ReleaseSRWLockExclusive(&liveClearLock);
         if (!due) continue;
         if (!live_zero_ready(l)) return live_hold_pass(LiveHold::kPass, 0, "our buffer of zeros couldn't be made");
         const D3D12_RESOURCE_DESC rd = real_desc(s.liveUav[i]);
-        const uint32_t wm = std::max(1u, rm.width >> mip), hm = std::max(1u, rm.height >> mip);
-        const uint32_t rw = std::min(wm, (live_move_x(le, rm.width, rm.width) + (1u << mip) - 1) >> mip);
-        const uint32_t rh = std::min(hm, (live_move_y(le, rm.height, rm.height) + (1u << mip) - 1) >> mip);
-        const D3D12_RECT out[2] = {{static_cast<LONG>(rw), 0, static_cast<LONG>(wm), static_cast<LONG>(hm)},
-                                   {0, static_cast<LONG>(rh), static_cast<LONG>(rw), static_cast<LONG>(hm)}};
         ComPtr<ID3D12Device> d;
         if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
         Own own;
@@ -9398,8 +9535,12 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     }
     ei_cut(s, kEiCutOtherEi);  // (its commands may write what a later ExecuteIndirect of the run reads)
     game_pipeline(l, s);
-    {  // (live eyes: an eye's pass or an indirect dispatch, its constants; one whose signature sets a patched one held)
+    if (!opts.liveEyes || !liveArmed.load(std::memory_order_relaxed)) {  // (no signature looked up: live not asked)
+        indirectOriginal(l, sig, max, args, argOffset, count, countOffset);
+    } else {  // (live eyes: an eye's pass or an indirect dispatch, its constants; one whose signature sets a patched one
+              // held)
         IndirectLayout lay;
+        liveIndirectLooks.fetch_add(1, std::memory_order_relaxed);
         const bool dispatch = signature_layout(sig, lay) && lay.kind == 3;
         if (lay.setN) live_signature_sets(s, dispatch, lay);
         if (dispatch) live_indirect_dispatch(s);
@@ -9415,6 +9556,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (ownCalls) return copyResourceOriginal(l, dst, src);
     grp_flush(l, kGrpCopy);
     ei_cut(state_of(l), kEiCutWrite);
+    if (opts.liveEyes) live_written(state_of(l), dst, 0, UINT64_MAX);  // (a buffer: our copies of it made again)
     if (aa_auto()) note_any_write(state_of(l), dst);
     if (ghostProbeOn.load(std::memory_order_relaxed))
         ghost_clear_seen(l, state_of(l), dst, kClearCopyResource, 0, nullptr);
@@ -10598,6 +10740,7 @@ void STDMETHODCALLTYPE copyBufferHook(List* l, ID3D12Resource* dst, UINT64 dstOf
     copyBufferOriginal(l, dst, dstOffset, src, srcOffset, bytes);
     if (ownCalls) return;
     ei_cut(state_of(l), kEiCutWrite);  // (it may write a later ExecuteIndirect's arguments)
+    if (opts.liveEyes) live_written(state_of(l), dst, dstOffset, bytes);
     cull_copy(l, dst, dstOffset, src, srcOffset, bytes, false);
 }
 
@@ -24310,6 +24453,7 @@ const char* compRefused = nullptr;            // the refusal in force (comp_fram
 // comp_frame couldn't give them (null: given or coming).
 bool liveWantsSet = false;
 const char* liveSetWhy = nullptr;
+std::atomic<bool> compTooSmallOld{false}, liveOrderOld{false};  // (the tests' controls: the order and need before)
 uint32_t compRefusedW = 0, compRefusedH = 0;  // the refused set's focus size
 bool compRefusedSaid = false;
 uint32_t compNoHand = 0;                      // frames the upscaler took focus inputs from a set and handed none back
@@ -24552,9 +24696,9 @@ void comp_frame(Geometry& g) {
         focus_texture_size(aW, aH, outW, outH, limited);
         focus_drawn_size(outW, outH, share, w, h);
         tooSmall = focus_share_too_small(outW, outH, share);
-        if (tooSmall) {
+        if (tooSmall) {  // (the share no mode takes: DLAA's size; still made when the live region wants a set)
             w = outW, h = outH;
-            need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH);
+            need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH) || (liveWantsSet && !compTooSmallOld.load());
         }
     }
     uint32_t atlasRooms = 0;
@@ -24823,13 +24967,15 @@ void comp_second() {
                 : "none in use");
 }
 
-// Live eyes, each frame: the share asked once it has settled, held at the launch size for a reason the log names once,
-// into the geometry this frame's lists take (their region) and the focus image is tagged with (drawn_eye_region).
-void live_frame(Geometry& g) {
-    static LiveSettle settle;
-    static LiveEyes saidEyes{};
-    static LiveHold saidHold = LiveHold::kNone;
-    static const char* saidSetWhy = nullptr;
+// Live eyes, each frame, in two steps around comp_frame: live_ask (before) takes the share asked once it has settled and
+// the holds known then, and says whether the region wants focus textures (liveWantsSet, comp_frame's input); live_frame
+// (after) decides the region with the set comp_frame left in use this frame (one made or dropped this frame counts),
+// into the geometry this frame's lists take and the focus image is tagged with (drawn_eye_region).
+LiveSettle liveSettle;
+bool liveAskedNow = false;
+LiveHold liveHoldNow = LiveHold::kNone;
+void live_ask(const Geometry& g) {
+    LiveSettle& settle = liveSettle;
     settle.frames = std::max<uint32_t>(1, liveSettleFrames.load(std::memory_order_relaxed));
     float x = 1, y = 1;
     if (const uint64_t a = liveAsked.load(std::memory_order_relaxed)) {
@@ -24845,6 +24991,16 @@ void live_frame(Geometry& g) {
         hold = static_cast<LiveHold>(liveSticky.load(std::memory_order_relaxed));
     // (the focus fitting slice 1: the set comp_frame makes for the region, in use before the eyes are drawn live)
     liveWantsSet = live_wants_set(asked, hold);
+    liveAskedNow = asked;
+    liveHoldNow = hold;
+}
+void live_frame(Geometry& g) {
+    static LiveEyes saidEyes{};
+    static LiveHold saidHold = LiveHold::kNone;
+    static const char* saidSetWhy = nullptr;
+    const LiveSettle& settle = liveSettle;
+    const bool asked = liveAskedNow;
+    LiveHold hold = liveHoldNow;
     if (hold == LiveHold::kNone) hold = live_set_hold(liveWantsSet, compNow != nullptr, liveSetWhy);
     if (hold == LiveHold::kNoSet && liveSetWhy && liveSetWhy != saidSetWhy)
         logf("d3d12 multiview: live eyes: the focus textures for the live region aren't made: %s", liveSetWhy);
@@ -24853,6 +25009,11 @@ void live_frame(Geometry& g) {
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);
     g.liveW = le.w;
     g.liveH = le.h;
+    {  // (the frames back at the launch size draw the outside again: a region asked after them cleared again)
+        static bool wasOn = false;
+        if (wasOn && !le.on()) liveClearEpoch.fetch_add(1, std::memory_order_relaxed);
+        wasOn = le.on();
+    }
     {  // (the menu's and the launcher's: live_eyes_state)
         LiveEyesState st;
         st.offered = st.seen = true;
@@ -24880,19 +25041,18 @@ void live_frame(Geometry& g) {
 }
 // Live eyes' constants, each second they ran: copies made (and their bytes), eye calls patched, root constant words.
 void live_consts_second() {
-    static uint64_t last[8] = {};
-    const uint64_t now[8] = {liveCopies.load(),     liveCopyBytes.load(),     liveBoundCalls.load(),
-                             liveConstWords.load(), liveRoomShort.load(),     liveCutDispatches.load(),
-                             liveRectClears.load(), liveTwinDispatches.load()};
+    static uint64_t last[10] = {};
+    const uint64_t now[10] = {liveCopies.load(),      liveCopyBytes.load(),      liveBoundCalls.load(),
+                              liveConstWords.load(),  liveRoomShort.load(),      liveCutDispatches.load(),
+                              liveRectClears.load(),  liveTwinDispatches.load(), liveCopiesStale.load(),
+                              livePipesDropped.load()};
     if (std::memcmp(now, last, sizeof(now)) == 0) return;
+    const auto d = [&](int i) { return static_cast<unsigned long long>(now[i] - last[i]); };
     logf(
         "d3d12 multiview: live eyes: constants last second: copies %llu (%llu KB), eye calls patched %llu, root "
         "constant words %llu, copies refused for room %llu; dispatches cut %llu, rect clears scaled %llu, twin "
-        "dispatches %llu",
-        static_cast<unsigned long long>(now[0] - last[0]), static_cast<unsigned long long>((now[1] - last[1]) / 1024),
-        static_cast<unsigned long long>(now[2] - last[2]), static_cast<unsigned long long>(now[3] - last[3]),
-        static_cast<unsigned long long>(now[4] - last[4]), static_cast<unsigned long long>(now[5] - last[5]),
-        static_cast<unsigned long long>(now[6] - last[6]), static_cast<unsigned long long>(now[7] - last[7]));
+        "dispatches %llu; copies made again after a copy wrote their buffer %llu, released pipelines forgotten %llu",
+        d(0), d(1) / 1024, d(2), d(3), d(4), d(5), d(6), d(7), d(8), d(9));
     std::memcpy(last, now, sizeof(now));
 }
 void live_second() {
@@ -25098,8 +25258,11 @@ void frame(const Geometry& given) {
         return;
     }
     if (!constantsMapped) return;
-    if (opts.liveEyes) live_frame(g);
+    if (opts.liveEyes) live_ask(g);
+    const bool liveOld = liveOrderOld.load(std::memory_order_relaxed);
+    if (opts.liveEyes && liveOld) live_frame(g);  // (the tests' control: the region decided with last frame's set)
     comp_frame(g);
+    if (opts.liveEyes && !liveOld) live_frame(g);  // (the region with the set comp_frame left in use this frame)
     focus_jitter_frame(g, n);                   // (focus quality: our shift into g)
     const float focusMip = focus_mip_frame(g);  // (focus quality: row 6.z's levels)
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
@@ -25664,7 +25827,28 @@ bool set_eye_region(double shareX, double shareY, bool modHold) {
     std::memcpy(&hi, &y, sizeof(y));
     liveAsked.store(lo | static_cast<uint64_t>(hi) << 32, std::memory_order_relaxed);
     liveModHold.store(modHold, std::memory_order_relaxed);
+    if (!modHold && (x < kLiveEyeFullShare || y < kLiveEyeFullShare) && !liveArmed.exchange(true))
+        logf(
+            "d3d12 multiview: live eyes: armed by the first live request (%.0f%% x %.0f%%, not held by the mod): the "
+            "per-list and per-call work starts now (none ran before)",
+            x * 100.0, y * 100.0);
     return !modHold;
+}
+void live_arm_for_tests(bool on) {
+    liveArmed.store(on);
+}
+void live_work_counts(uint64_t& latches, uint64_t& indirectLooks) {
+    latches = liveLatches.load(std::memory_order_relaxed);
+    indirectLooks = liveIndirectLooks.load(std::memory_order_relaxed);
+}
+void live_order_old_for_tests(bool on) {
+    liveOrderOld.store(on);
+}
+void focus_too_small_old_for_tests(bool on) {
+    compTooSmallOld.store(on);
+}
+void focus_textures_refuse_for_tests(const char* why) {
+    comp_refuse(why, compNow.get());
 }
 LiveEyesState live_eyes_state() {
     AcquireSRWLockShared(&liveStateLock);
