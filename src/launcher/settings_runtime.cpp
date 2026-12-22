@@ -87,8 +87,9 @@ RuntimeInfo load_runtime_info(const std::wstring& path) {
     r.maxWidth = read_int(path, L"runtime", L"max_width", 0);
     r.maxHeight = read_int(path, L"runtime", L"max_height", 0);
     r.centerPpd = _wtof(read_string(path, L"runtime", L"native_center_ppd").c_str());
-    const int eye = read_int(path, L"runtime", L"eye_tracking", -1);
-    r.eyeTracker = eye == 1 ? EyeTracker::Detected : eye == 0 ? EyeTracker::Missing : EyeTracker::Unknown;
+    // Empty: not known, the layer clears it at each session's start (GetPrivateProfileInt reads an empty value as 0).
+    const std::wstring eye = read_string(path, L"runtime", L"eye_tracking");
+    r.eyeTracker = eye == L"1" ? EyeTracker::Detected : eye == L"0" ? EyeTracker::Missing : EyeTracker::Unknown;
     const std::wstring focus = read_string(path, L"runtime", L"session_focus");  // empty: not known (GetPrivateProfileInt reads 0)
     r.sessionFocus = focus == L"1" ? 1 : focus == L"0" ? 0 : -1;
     r.quadViews = read_string(path, L"runtime", L"quad_views");

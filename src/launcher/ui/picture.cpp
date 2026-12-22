@@ -328,12 +328,14 @@ void outline_color_row(Body& b) {
 Card foveation_card() {
     Card c{Tab::Picture, tr(L"Foveation"), Applies::Live};
     if (eye_warning())
-        c.chip = tr(L"Eye tracker not detected");
+        c.chip = tr(L"No eye tracking at the last launch");
     c.body = [](Body& b) {
         const Settings& s = app.s;
         b.segments(kMode, tr(L"Foveated mode"), items_of(kMode), s.eyeTracking ? 0 : 1);
         if (eye_warning())
-            b.note(tr(L"The focus region stays centred until a tracker connects."));
+            b.note(std::wstring(tr(L"The eye tracker sent nothing at the last launch, so the focus area stayed in "
+                                   L"the centre.")) +
+                   L" " + tr(L"Sim-QVFR checks again at every game start."));
         b.sliders({kWidth, tr(L"Focus width"), s.width}, {kHeight, tr(L"Focus height"), s.height});
         // A focus larger than the running game's launch renders at a lower density until the next launch.
         if (LaunchSizes launch; game_has(&games::GameFeatures::liveResolution) && running_launch(launch) &&

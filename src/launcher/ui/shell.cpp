@@ -271,7 +271,7 @@ StatusNow status_now() {
                     {{L"count", std::to_wstring(bad)}}),
                 checks_text(*b), kChecksBadge};
     if (eye_warning())
-        return {1, tr(L"No eye tracker"), tr(L"Eye tracker not detected")};
+        return {1, tr(L"No eye tracking last time"), tr(L"No eye tracking at the last launch")};
     if (app.runtime.known() && ro.overRuntimeLimit)
         return {1, tr(L"Too large"), tr(L"Larger than the runtime’s maximum image size")};
     if (const Check* w = first_with(app.checks, CheckTone::Warn))
