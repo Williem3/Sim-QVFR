@@ -521,6 +521,8 @@ struct WarpPass {
         bool adapter3Checked = false;
         int vramCooldown = 0;
         bool vramTripped = false;
+        bool loggedActive = false;
+        bool loggedSkip = false;
     } interp;
 };
 
@@ -2592,12 +2594,39 @@ bool d3d11_interp_vram_ok(ID3D11Device* device, uint64_t extraBytes) {
     return true;
 }
 
+DXGI_FORMAT d3d11_typeless_of(DXGI_FORMAT fmt) {
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    default: return fmt;
+    }
+}
+
+void d3d11_interp_log_skip(const char* why, HRESULT hr = S_OK) {
+    WarpPass::InterpHist& h = fg.warp.interp;
+    if (h.loggedSkip)
+        return;
+    h.loggedSkip = true;
+    logf("framegen: D3D11 interp: skipped (%s, hr=0x%08x): falling back to Lowest Latency", why,
+         static_cast<unsigned>(hr));
+}
+
 bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXGI_FORMAT viewFmt,
                               const unsigned (&distW)[2], const unsigned (&distH)[2], size_t eyeCount) {
     WarpPass::InterpHist& h = fg.warp.interp;
     D3D11_TEXTURE2D_DESC fd{};
     frameN->GetDesc(&fd);
-    const bool needColor = !h.color || h.colorW != fd.Width || h.colorH != fd.Height || h.colorFmt != fd.Format ||
+    const DXGI_FORMAT texFmt = d3d11_typeless_of(fd.Format);
+    const bool needColor = !h.color || h.colorW != fd.Width || h.colorH != fd.Height || h.colorFmt != texFmt ||
                            h.colorViewFmt != viewFmt;
     bool needDist[2] = {false, false};
     for (size_t i = 0; i < eyeCount; ++i)
@@ -2606,7 +2635,7 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
         return true;
     uint64_t extra = 0;
     const uint64_t bpp = (viewFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || viewFmt == DXGI_FORMAT_R16G16B16A16_UNORM ||
-                          fd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+                          texFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS)
                              ? 8
                              : 4;
     if (needColor)
@@ -2622,7 +2651,7 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
         h.valid = false;
         D3D11_TEXTURE2D_DESC cd{};
         cd.Width = fd.Width, cd.Height = fd.Height, cd.MipLevels = 1, cd.ArraySize = 1;
-        cd.Format = fd.Format;
+        cd.Format = texFmt;
         cd.SampleDesc.Count = 1;
         cd.Usage = D3D11_USAGE_DEFAULT;
         cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -2630,13 +2659,20 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
         sv.Format = viewFmt;
         sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sv.Texture2D.MipLevels = 1;
-        if (FAILED(device->CreateTexture2D(&cd, nullptr, &h.color)) ||
-            FAILED(device->CreateShaderResourceView(h.color.Get(), &sv, &h.colorSrv))) {
+        HRESULT hr = device->CreateTexture2D(&cd, nullptr, &h.color);
+        if (FAILED(hr)) {
+            d3d11_interp_log_skip("CreateTexture2D for hist.color failed", hr);
+            h.color.Reset();
+            return false;
+        }
+        hr = device->CreateShaderResourceView(h.color.Get(), &sv, &h.colorSrv);
+        if (FAILED(hr)) {
+            d3d11_interp_log_skip("CreateShaderResourceView for hist.color failed", hr);
             h.color.Reset();
             h.colorSrv.Reset();
             return false;
         }
-        h.colorW = fd.Width, h.colorH = fd.Height, h.colorFmt = fd.Format, h.colorViewFmt = viewFmt;
+        h.colorW = fd.Width, h.colorH = fd.Height, h.colorFmt = texFmt, h.colorViewFmt = viewFmt;
     }
     for (size_t i = 0; i < eyeCount; ++i) {
         if (!needDist[i])
@@ -2651,9 +2687,13 @@ bool d3d11_interp_ensure_hist(ID3D11Device* device, ID3D11Texture2D* frameN, DXG
         dd.SampleDesc.Count = 1;
         dd.Usage = D3D11_USAGE_DEFAULT;
         dd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(device->CreateTexture2D(&dd, nullptr, &h.dist[i])) ||
-            FAILED(device->CreateRenderTargetView(h.dist[i].Get(), nullptr, &h.distRtv[i])) ||
-            FAILED(device->CreateShaderResourceView(h.dist[i].Get(), nullptr, &h.distSrv[i]))) {
+        HRESULT hr = device->CreateTexture2D(&dd, nullptr, &h.dist[i]);
+        if (SUCCEEDED(hr))
+            hr = device->CreateRenderTargetView(h.dist[i].Get(), nullptr, &h.distRtv[i]);
+        if (SUCCEEDED(hr))
+            hr = device->CreateShaderResourceView(h.dist[i].Get(), nullptr, &h.distSrv[i]);
+        if (FAILED(hr)) {
+            d3d11_interp_log_skip("CreateTexture2D/RTV/SRV for hist.dist failed", hr);
             h.dist[i].Reset();
             h.distRtv[i].Reset();
             h.distSrv[i].Reset();
@@ -2679,10 +2719,14 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
     const XrSwapchain out = inPlace[0]->original.swapchain;
     ID3D11Texture2D* frameN = inPlace[0]->image.Get();
     for (const KeptFrame::Source* s : inPlace)
-        if (s->original.swapchain != out || s->image.Get() != frameN)
+        if (s->original.swapchain != out || s->image.Get() != frameN) {
+            d3d11_interp_log_skip("eyes do not share one composed output image");
             return false;
-    if (!warp_ready(device) || !fg.warp.distPs || !fg.warp.interpPs)
+        }
+    if (!warp_ready(device) || !fg.warp.distPs || !fg.warp.interpPs) {
+        d3d11_interp_log_skip("dist_ps or interp_ps shader not ready");
         return false;
+    }
     unsigned distW[2] = {1, 1}, distH[2] = {1, 1};
     for (size_t i = 0; i < inPlace.size(); ++i) {
         const int ei = inPlace[i]->view & 1;
@@ -2700,8 +2744,10 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
     ID3D11Texture2D* target = nullptr;
     if (prevValid) {
         target = v4d3d11_framegen_acquire(out);
-        if (!target)
+        if (!target) {
+            d3d11_interp_log_skip("v4d3d11_framegen_acquire returned null on real slot");
             return false;
+        }
     }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -2939,6 +2985,11 @@ bool d3d11_interp_present(KeptFrame& k, XrTime displayTime) {
     if (prevValid) {
         gpu_timing_end(fg.gpu, context.Get(), timing);
         v4d3d11_framegen_release(out);
+        if (!h.loggedActive) {
+            h.loggedActive = true;
+            logf("framegen: D3D11 interp: active (%ux%u, texFmt %u, viewFmt %u, dist %ux%u)", h.colorW, h.colorH,
+                 static_cast<unsigned>(h.colorFmt), static_cast<unsigned>(h.colorViewFmt), distW[0], distH[0]);
+        }
         return true;
     }
     return false;

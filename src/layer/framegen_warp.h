@@ -1537,7 +1537,7 @@ float4 path_holds(float3 c, float2 a, float2 b) {
 // Single flat loop (8 directions x 2 radii = 16 taps, only when a nearer surface exists within ~24 px of q).
 bool extrap_find_car(float2 q, float dq0, out float2 pOut) {
     pOut = q;
-    if (thr.z <= 1)
+    if (thr.z <= 1 || dq0 <= 2.0)
         return false;
     float dNear = dq0;
     dNear = min(dNear, min(distance_at(q + float2(24, 0)), distance_at(q - float2(24, 0))));
