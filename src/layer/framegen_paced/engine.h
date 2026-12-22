@@ -6,6 +6,9 @@
 //              runtime turns it with the head. The other layers are shown again as they are.
 //   automatic  2x only while the game cannot hold the full refresh (automatic.h), else nothing is generated.
 //   copy       pacing only, the generated frame is the last one again (framegen_mode=copy).
+//   picture perfect  (framegen_mode=interpolate, live) 2x with the generated frame between the game's last two instead of
+//              past the last one: each frame is shown first moved back half a step along its own vectors, then as it is
+//              a refresh later. Nothing is guessed ahead, at the price of one refresh.
 //
 // The session runs on a D3D11 device and a thread of ours. SteamVR holds the GPU work of a session's device until the last
 // frame sent is about to be shown, so with the game's own device the runtime has room for about one refresh of GPU work
@@ -54,6 +57,7 @@ struct Api {
 struct Settings {
     bool on = false;         // [experiment] framegen
     bool warps = true;       // framegen_mode is not copy
+    bool interpolate = false;  // framegen_mode=interpolate (Picture Perfect): see below
     bool automatic = false;  // framegen_automatic
     int belowPercent = 95, headroomPercent = 25;
     // The picture's parts, on in play: the optical flow, the sharp reads, the eyes' own move.

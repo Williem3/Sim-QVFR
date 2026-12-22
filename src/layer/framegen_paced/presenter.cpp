@@ -197,11 +197,11 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
         for (int i = 0; i < (int)s.pending.size(); ++i) {
             Frame& f = *s.pending[i];
             if (f.done > done) {
-                if (f.at.due <= slot) unfinished = f.done;
+                if (f.at.first() <= slot) unfinished = f.done;
                 continue;
             }
-            if (first && !f.ready && f.at.due > slot) f.ready = slot;
-            if (f.at.due <= slot) take = i;
+            if (first && !f.ready && f.at.first() > slot) f.ready = slot;
+            if (f.at.first() <= slot) take = i;
         }
         first = false;
         if (unfinished && clock_ns() < limitNs && s.dev.game_event(unfinished, s.done)) {
@@ -215,7 +215,7 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
         const Frame& f = *s.current;
         s.pace.shown(f.at, f.ready ? f.ready : slot);
         g.stats.unseen += (uint64_t)take;
-        g.stats.late += slot > f.at.due;
+        g.stats.late += slot > f.at.first();
         s.changed.notify_all();  // the frame before gave its images back
         return true;
     }
@@ -233,11 +233,15 @@ Drawn draw_slot(Session& s, const Api& api, Frame& f, bool taken, int64_t slot, 
     const bool moves = f.moves && wantsInputs && !broken;
     const int64_t past = slot - f.at.due;
     if (taken && moves) prepare_moves(s, f);
-    if (moves && past > 0) {
-        d.fraction = move_on(past, f.at.due - f.at.before, period, f.stepNs);
-        if (d.fraction > f.moved) {
+    if (moves && past != 0) {
+        // Past its slot: moved on. Before it (Picture Perfect): moved back, to between the frame before and this one.
+        d.fraction = move_on(std::abs(past), f.at.due - f.at.before, period, f.stepNs);
+        if (past < 0) d.fraction = -d.fraction;
+        if (d.fraction > f.moved || past < 0) {
             s.gpu.begin(s.dev.ours(), c);
             XrVector3f drift[2] = {};
+            // The eyes' place in the frame's own slot is not known yet then: asked for ahead.
+            if (past < 0) locate_eyes(s, api, f, f.at.due, time - past * period);
             drift_of(s, f, slot, drift);
             d.driftM = std::hypot(drift[0].x, drift[0].y, drift[0].z);
             d.fresh = d.moved = show_moved(s, api, f, d.fraction, drift);
@@ -261,6 +265,7 @@ void count(const Drawn& d, XrResult r, bool render, uint32_t layers) {
         ++st.empty;
     } else if (d.moved) {
         ++st.moved;
+        st.back += d.fraction < 0;
         st.fractions += d.fraction;
         st.drifts += d.driftM;
         st.driftMax = std::max(st.driftMax, d.driftM);

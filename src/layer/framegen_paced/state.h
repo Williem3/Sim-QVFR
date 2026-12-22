@@ -129,6 +129,7 @@ using FramePtr = std::shared_ptr<Frame>;
 struct Stats {
     uint64_t refreshes = 0, lost = 0, gaps = 0;                               // lost: the runtime passed over them
     uint64_t asIs = 0, moved = 0, again = 0, empty = 0, unseenRefreshes = 0;  // the last: the headset showed nothing
+    uint64_t back = 0;  // of `moved`: moved back, between two frames of the game (Picture Perfect)
     uint64_t game = 0, late = 0, unseen = 0;  // the game's frames; shown after their slot; never shown
     uint64_t endErrors = 0, discarded = 0;
     double fractions = 0, drifts = 0;  // of the moved ones; metres
@@ -237,6 +238,7 @@ struct State {
     int readyRow = 0, missingRow = 0;
     Input missing = Input::NoImage;
     bool ready = false, misfitLogged = false, layerLogged = false, formatLogged = false;
+    bool between = false;  // Picture Perfect as last logged
     // Automatic.
     Automatic automatic;
     int belowPercent = 0, headroomPercent = 0;

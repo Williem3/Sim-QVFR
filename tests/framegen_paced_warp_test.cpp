@@ -360,10 +360,11 @@ Vec2 bilinear(const std::vector<Vec2>& map, uint32_t w, uint32_t h, float tx, fl
     return {mix(a.x, b.x, c.x, d.x), mix(a.y, b.y, c.y, d.y)};
 }
 
-void against_cpu() {
-    printf(" the shader against the math\n");
+// `fraction` below 0: moved back, towards the frame before (Picture Perfect).
+void against_cpu(float fraction) {
+    printf(" the shader against the math, moved by %.2f of the vectors\n", fraction);
     const uint32_t w = 192, h = 128, vw = 96, vh = 80;
-    const float jitter[2] = {0.25f, -0.125f}, fraction = 0.42f;
+    const float jitter[2] = {0.25f, -0.125f};
     auto motion = [](float x, float y, float) {
         return Vec2{-7 + 3 * std::sin(x / 14), 4 + 2.5f * std::cos(y / 11 + x / 30)};
     };
@@ -829,7 +830,8 @@ int SIM_QVFR_TEST_MAIN() {
     head_motion();
     turned_focus();
     eye_drift();
-    against_cpu();
+    against_cpu(0.42f);
+    against_cpu(-0.5f);
     vector_unit();
     corner();
     box();

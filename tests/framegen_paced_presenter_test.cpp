@@ -64,16 +64,17 @@ float wave(float x, float shift) {
     return 255 * std::fabs(t / 16 - 1);
 }
 // How far the image moved on from the pattern at `shift`, as a share of `step` from 0 to 1 (-1: it is not the pattern).
-float moved_on(const Image& px, float shift, float step) {
+// `least`: the search's first step in 40ths (below -4: also for a frame moved back, Picture Perfect).
+float moved_on(const Image& px, float shift, float step, int least = -4) {
     float best = 1e9f, at = -1;
-    for (int k = -4; k <= 44; ++k) {
+    for (int k = least; k <= 44; ++k) {
         const float s = k / 40.0f;
         float sum = 0;
         for (UINT y = 8; y < kH - 8; y += 4)
             for (UINT x = 24; x < kW - 24; ++x) sum += std::fabs(px[y * kW + x] - wave(x + 0.5f, shift + s * step));
         if (sum < best) best = sum, at = s;
     }
-    return best / ((kH - 16) / 4 * (kW - 48)) < 8 ? at : -1;
+    return best / ((kH - 16) / 4 * (kW - 48)) < 8 ? at : -9;
 }
 
 constexpr int64_t kFakePeriod = 20'000'000;  // 50 Hz: WARP draws on the CPU
@@ -182,12 +183,14 @@ Dispatch fake_dispatch() {
     return d;
 }
 
-enum class Mode { Off, TwoX, Automatic, Copy };
+enum class Mode { Off, TwoX, Automatic, Copy, PicturePerfect };
+bool betweenExpected = false;  // Picture Perfect: generated frames are moved back, not on
 void set_mode(Mode m) {
     LiveSettings l;
     l.fgOn = m != Mode::Off;
     l.fgAutomatic = m == Mode::Automatic;
-    l.fgMode = m == Mode::Copy ? 0 : 1;
+    l.fgMode = m == Mode::Copy ? 0 : m == Mode::PicturePerfect ? 2 : 1;
+    betweenExpected = m == Mode::PicturePerfect;
     fg::live(l);
 }
 
@@ -367,6 +370,7 @@ struct Game {
 // The frames shown from `from` on: which frame of the game, how far it was moved on.
 struct Seen {
     int shown = 0, asIs = 0, moved = 0, repeated = 0, skipped = 0, wrong = 0;
+    int between = 0;  // moved back to about the middle of the step before (Picture Perfect)
     float least = 9, most = -9;  // the moved ones, as shares of the game's step
     int astray = 0;      // the moved ones not about the middle of a step: a late frame's (a busy machine gives a few)
     int placed = 0;      // the moved ones drawn from where the eyes are then; as they are: from the game's place
@@ -386,8 +390,10 @@ Seen look(size_t from, float perSlot) {
         }
         const int n = (int)std::lround((f.pose[0].position.y - kPoseBase) / kPoseStep);
         float at[2];
-        for (int e = 0; e < 2; ++e) at[e] = moved_on(f.eye[e], Game::shift(e, n), Game::step(e));
-        s.wrong += at[0] < -0.03f || std::fabs(at[0] - at[1]) > 0.06f;
+        for (int e = 0; e < 2; ++e)
+            at[e] = moved_on(f.eye[e], Game::shift(e, n), Game::step(e), betweenExpected ? -44 : -4);
+        const bool back = at[0] < -0.03f;
+        s.wrong += at[0] < -8 || (back && !betweenExpected) || std::fabs(at[0] - at[1]) > 0.06f;
         ++s.shown;
         const float expected = at[0] < 0.03f ? 0 : kFakeHeadMps * (float)kFakePeriod / 1e9f;
         s.placed += std::fabs(std::remainder(f.pose[0].position.x - expected, 2.0f)) < 2e-5f &&
@@ -395,6 +401,9 @@ Seen look(size_t from, float perSlot) {
         const bool same = n == last && std::fabs(at[0] - lastAt) < 0.03f;
         if (same) {
             ++s.repeated;
+        } else if (back) {
+            ++s.between;
+            s.astray += at[0] < -0.7f || at[0] > -0.3f;
         } else if (at[0] < 0.03f) {
             ++s.asIs;
         } else {
@@ -588,6 +597,24 @@ struct Run {
               "... a space of that frame too; one that no frame uses goes at once");
     }
 
+    void picture_perfect() {
+        set_mode(Mode::PicturePerfect);
+        game.run(12);
+        Seen s = see("picture perfect", 60, 0.5f);
+        check(clean() && s.wrong == 0 && fg::frames_per_game_frame() == 2 && interval > 1.9 && interval < 2.15 &&
+                  in_log("framegen paced: picture perfect (framegen_mode=interpolate)") == 1,
+              "framegen_mode=interpolate, live: still 2x, the order kept, one line in the log");
+        check(s.asIs + s.between + s.moved >= s.shown - 4 && s.asIs >= 50 && s.between >= 50 && s.moved <= 4 &&
+                  s.astray <= 2 && s.skipped <= 1 && s.roughest < 0.6f,
+              "... every refresh something new: a frame moved back to about the middle of the step before it (" +
+                  std::to_string(s.between) + "), then that frame as it is (" + std::to_string(s.asIs) + ")");
+        set_mode(Mode::TwoX);
+        game.run(12);
+        s = see("back to lowest latency", 40, 0.5f);
+        check(clean() && s.wrong == 0 && s.moved >= 32 && in_log("framegen paced: lowest latency") == 1,
+              "... and off again live: the frames moved on as before");
+    }
+
     void modes() {
         set_mode(Mode::Copy);
         game.run(5);
@@ -745,6 +772,7 @@ int SIM_QVFR_TEST_MAIN() {
     run.jumps();
     run.own_rate();
     run.made_again();
+    run.picture_perfect();
     run.modes();
     run.next_session(true, false);
     run.next_session(true, true);

@@ -469,7 +469,7 @@ float mismatch(float2 x, float2 f) {
     }
     float lf = length(f);
     if (lf < 0.5) return 0;
-    float2 uv = before_uv(x - f / max(pushInfo.x, 0.2));
+    float2 uv = before_uv(x - f / (pushInfo.x < 0 ? min(pushInfo.x, -0.2) : max(pushInfo.x, 0.2)));
     if (!inside(uv)) return 0;
     float2 ht = 1.0 / hist.yz;
     float b0 = histIn.SampleLevel(linearClamp, uv, 0);

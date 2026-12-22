@@ -38,6 +38,8 @@ class Pace {
         int64_t due = 0;
         int64_t before = 0;  // the due slot of the frame before it, 0 without
         int64_t time = 0;    // the display time of `due`
+        int64_t back = 0;    // 1: shown a slot before `due` first, moved back half a step (Picture Perfect)
+        int64_t first() const { return due - back; }  // the slot it is shown in first
     };
 
     // ---- the presenter
@@ -55,10 +57,10 @@ class Pace {
         slot_.time = time;
         return slot_;
     }
-    // A frame that is shown for the first time, `ready` the slot it was found finished in (its due slot or later: late).
+    // A frame that is shown for the first time, `ready` the slot it was found finished in (its first slot or later: late).
     void shown(const Frame& f, int64_t ready) {
         if (ready - f.slot > kStallSlots) return;
-        const bool late = ready > f.due;
+        const bool late = ready > f.first();
         late_ = late_ << 1 | (late ? 1u : 0u);
         if (late && std::popcount(late_) >= kLateFrames) {
             if (lead_ < 2 * every_) {
@@ -82,7 +84,9 @@ class Pace {
     // ---- the game
     // It may start its next frame, with `every` slots to a frame (1, or 2 at 2x).
     bool ready(int every) const { return slot_.index > 0 && (!started_ || slot_.index >= started_ + every); }
-    Frame start(int every) {
+    // `back` (2x only): the frame is due a slot later, and the slot before it shows it moved back half a step. It is
+    // finished by the same slot as without, so the lead's rules are the same.
+    Frame start(int every, bool back = false) {
         if (every != every_) {
             every_ = every;
             lead_ = kStartLead;
@@ -93,7 +97,8 @@ class Pace {
         }
         Frame f;
         f.slot = started_ = slot_.index;
-        f.due = std::max(slot_.index + lead_, due_ + 1);
+        f.back = back && every == 2 ? 1 : 0;
+        f.due = std::max(slot_.index + lead_ + f.back, due_ + 1);
         f.before = due_;
         f.time = slot_.time + (f.due - slot_.index) * period_;
         due_ = f.due;
