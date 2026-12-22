@@ -6058,6 +6058,190 @@ void live_eyes_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const
     mv::live_eyes_for_tests(false);
 }
 
+// Live eyes with focus quality (both on at once): a render share below 1 or a live share below 1 makes the focus
+// textures; the focus views' sizes and pixels come from the launch eye, the same at every live share; the core's focus
+// jitter and the texture detail rows don't move with the region; a change of both settles with one set made, and the
+// image held below DLAA doesn't hold the live eyes (nor they it).
+void live_quality_gate(Run& r, ID3D12Resource* colour, const mv::Geometry& g, const std::function<void()>& stereoPass,
+                       const std::function<int(const char*)>& errors) {
+    struct Shot {
+        mv::Geometry now;
+        std::vector<float> focus;  // the focus views as drawn, both side by side (2 x focusW by focusH)
+        std::vector<float> eyes;   // slice 0
+        bool texture = false;
+    };
+    auto settle = [&](float rs, double live, int n) {
+        mv::set_eye_region(live, live);
+        mv::Geometry x = g;
+        x.renderScale = rs;
+        for (int k = 0; k < n; ++k) {
+            mv::frame_from(x, 1.0, 0);
+            stereoPass();
+        }
+    };
+    auto shot = [&](float rs, double live) {
+        settle(rs, live, 4);
+        Shot s;
+        mv::geometry_latest(s.now);
+        const UINT fw = s.now.focusW, fh = s.now.focusH;
+        std::vector<float> all;
+        UINT w = kAtlasW, h = kEye;
+        if (ID3D12Resource* t = mv::focus_texture_of(colour)) {
+            s.texture = true;
+            const std::vector<uint8_t> b = read_sub0(r, t, D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+            all.resize(b.size() / 4);
+            std::memcpy(all.data(), b.data(), b.size());
+        } else {
+            all = read_slice(r, colour, 1);
+        }
+        for (UINT y = 0; y < fh && y < h; ++y)
+            for (UINT xx = 0; xx < 2 * fw && xx < w; ++xx)
+                for (int c = 0; c < 4; ++c) s.focus.push_back(all[(size_t(y) * w + xx) * 4 + c]);
+        s.eyes = read_slice(r, colour, 0);
+        return s;
+    };
+    auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    mv::live_eyes_for_tests(true);
+    mv::live_eyes_settle(1);
+    mv::set_focus_textures(true);
+    mv::focus_textures_settle_ms(0);
+    mv::focus_upscale_gate_open_for_tests(true);  // (no focus AA here: below DLAA by the sizes alone)
+    settle(1.0f, 1.0, 4);                         // (the launch size, the focus in slice 1: no set)
+
+    // 5: both settings changed at once settle with one set made; the image held below DLAA (no focus AA ran) doesn't
+    // keep the eyes at the launch size. Control: the same change in two steps makes two sets.
+    const uint64_t made0 = mv::count(mv::kFocusTexturesMade);
+    settle(0.5f, 0.5, 6);
+    mv::Geometry both;
+    mv::geometry_latest(both);
+    const uint64_t madeBoth = mv::count(mv::kFocusTexturesMade) - made0;
+    const std::string bothLive = log_last_here("live eyes: on");
+    settle(1.0f, 1.0, 4);
+    const uint64_t made1 = mv::count(mv::kFocusTexturesMade);
+    settle(1.0f, 0.5, 4);
+    settle(0.5f, 0.5, 4);
+    const uint64_t madeSteps = mv::count(mv::kFocusTexturesMade) - made1;
+    const int bErr = errors("live eyes with focus quality: both at once");
+    const bool bOk =
+        madeBoth == 1 && both.liveW == kEye / 2 && both.companion && both.focusW == 16 && both.outW == 32 && bErr == 0;
+    std::printf(
+        "d3d12 multiview gate live-quality settle: 50%% render + 50%% live at once: sets made=%llu, live %ux%u, "
+        "drawn %ux%u out %ux%u companion=%d, errors=%d -> %s\n",
+        static_cast<unsigned long long>(madeBoth), both.liveW, both.liveH, both.focusW, both.focusH, both.outW,
+        both.outH, both.companion ? 1 : 0, bErr, bOk ? "PASS" : "CHECK (see the numbers)");
+    std::printf("     log: %s\n", bothLive.c_str());
+    std::printf(
+        "d3d12 multiview gate live-quality settle control: the same change in two steps, sets made=%llu -> %s\n",
+        static_cast<unsigned long long>(madeSteps), madeSteps == 2 ? "FAIL as it must" : "CHECK");
+    check(bOk && madeSteps == 2,
+          "live eyes + focus quality: a change of both settles once (one set), the eyes live while the image is held");
+
+    // 1 and 2: the focus textures for a render share or a live share below 1, both; the focus views' sizes and
+    // pixels the same at 100/75/50% live eyes, at 100% and 50% render. Control: the eyes do change.
+    bool sizesSame = true, pixelsSame = true, needRight = true;
+    int focusWrong = 0;
+    std::string table;
+    std::vector<float> eyesFull, eyesLive;
+    for (const float rs : {1.0f, 0.5f}) {
+        Shot base;
+        for (const double live : {1.0, 0.75, 0.5}) {
+            const Shot s = shot(rs, live);
+            if (live == 1.0) base = s;
+            sizesSame = sizesSame && s.now.focusW == base.now.focusW && s.now.focusH == base.now.focusH &&
+                        s.now.outW == base.now.outW && s.now.outH == base.now.outH;
+            pixelsSame = pixelsSame && same(s.focus, base.focus);
+            needRight = needRight && s.now.companion == (rs < 1.0f || live < 1.0) && s.texture == s.now.companion;
+            mv::Geometry drawn = s.now;
+            focusWrong += wrong_focus_in(s.focus, 2 * drawn.focusW, drawn.focusH, drawn);
+            if (rs == 1.0f && live == 1.0) eyesFull = s.eyes;
+            if (rs == 1.0f && live == 0.75) eyesLive = s.eyes;
+            char t[160];
+            std::snprintf(t, sizeof(t), " [%.0f%%/%.0f%%: drawn %ux%u out %ux%u live %ux%u tex=%d]", rs * 100.0,
+                          live * 100.0, s.now.focusW, s.now.focusH, s.now.outW, s.now.outH, s.now.liveW, s.now.liveH,
+                          s.texture ? 1 : 0);
+            table += t;
+        }
+    }
+    const int sErr = errors("live eyes with focus quality: sizes");
+    const bool sOk = sizesSame && pixelsSame && needRight && focusWrong == 0 && sErr == 0;
+    std::printf(
+        "d3d12 multiview gate live-quality focus: sizes same=%d pixels byte-identical=%d textures as needed=%d "
+        "focus wrong=%d errors=%d -> %s\n     %s\n",
+        sizesSame, pixelsSame, needRight, focusWrong, sErr, sOk ? "PASS" : "CHECK (see the numbers)", table.c_str());
+    std::printf("d3d12 multiview gate live-quality focus control: the eyes at 75%% live vs 100%%, same=%d -> %s\n",
+                same(eyesFull, eyesLive),
+                !same(eyesFull, eyesLive) ? "FAIL as it must" : "CHECK (the region did nothing)");
+    check(sOk && !same(eyesFull, eyesLive),
+          "live eyes + focus quality: the focus views from the launch eye at every live share, textures for either");
+
+    // 3 and 4: at 50% render the core's jitter shifts (32 phases) the same with the eyes live, rows 2-5 moved with
+    // them; the texture detail rows (6.y eyes, 6.z focus) the same. Control: a jitter measured in live pixels (half)
+    // gives other shifts.
+    const float eyeJ[1][2] = {{0.2f, -0.1f}}, halfJ[1][2] = {{0.1f, -0.05f}};
+    mv::set_focus_aa_for_tests(true, 0);
+    mv::set_focus_mip_twins(true);
+    auto shifts = [&](double live, const float (*j)[2], int& rowsOff, std::vector<float>& mipRows) {
+        mv::jitter_sequence_for_tests(1, j, 1, 16);
+        settle(0.5f, live, 4);
+        std::set<std::pair<float, float>> out;
+        for (int k = 0; k < 32; ++k) {
+            settle(0.5f, live, 1);
+            mv::Geometry now;
+            mv::geometry_latest(now);
+            if (!now.coreShift) ++rowsOff;
+            out.insert({now.shift[0][0], now.shift[0][1]});
+            float f1[mv::kRows * 4], base[mv::kRows * 4];
+            if (!mv::slot_rows(1, f1)) ++rowsOff;
+            mv::Geometry plain = now;
+            plain.coreShift = false;
+            std::memset(plain.shift, 0, sizeof(plain.shift));
+            mv::remap_rows(plain, true, base);
+            if (std::fabs(f1[10] - (base[10] - now.shift[0][0] * base[12])) > 1e-4 ||
+                std::fabs(f1[11] - (base[11] - now.shift[0][1] * base[13])) > 1e-4)
+                ++rowsOff;
+            if (k == 0)
+                for (uint32_t v : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                    float rr[mv::kRows * 4];
+                    if (mv::slot_rows(v, rr)) mipRows.insert(mipRows.end(), rr + 24, rr + 28);
+                }
+        }
+        return out;
+    };
+    int offFull = 0, offLive = 0, offHalf = 0;
+    std::vector<float> mipFull, mipLive, mipHalf;
+    const auto sFull = shifts(1.0, eyeJ, offFull, mipFull), sLive = shifts(0.5, eyeJ, offLive, mipLive),
+               sHalf = shifts(1.0, halfJ, offHalf, mipHalf);
+    const int jErr = errors("live eyes with focus quality: jitter");
+    const bool jOk =
+        sFull.size() == 32 && sFull == sLive && offFull == 0 && offLive == 0 && same(mipFull, mipLive) && jErr == 0;
+    std::printf(
+        "d3d12 multiview gate live-quality jitter: shifts at 100%% live %zu, at 50%% live %zu, same=%d; rows 2-5 off "
+        "%d/%d; row 6 (texture detail) same=%d (%zu values); errors=%d -> %s\n",
+        sFull.size(), sLive.size(), sFull == sLive, offFull, offLive, same(mipFull, mipLive), mipFull.size(), jErr,
+        jOk ? "PASS" : "CHECK (see the numbers)");
+    std::printf(
+        "d3d12 multiview gate live-quality jitter control: the eyes' jitter taken in live pixels (half), shifts "
+        "same=%d -> %s\n",
+        sHalf == sFull, sHalf != sFull ? "FAIL as it must" : "CHECK (the jitter's scale didn't matter)");
+    check(jOk && sHalf != sFull,
+          "live eyes + focus quality: the core's focus jitter and texture detail don't move with the region");
+
+    mv::set_focus_aa_for_tests(false, 0);
+    mv::jitter_sequence_for_tests(1, eyeJ, 1, 0);
+    mv::set_focus_mip_twins(false);
+    settle(1.0f, 1.0, 4);
+    mv::focus_upscale_gate_open_for_tests(false);
+    ID3D12Resource* img = nullptr;
+    D3D12_RESOURCE_STATES ist{};
+    mv::debug_image(img, ist);  // (no pending image for the gates after this)
+    mv::set_focus_textures(false);
+    mv::frame_from(g, 1.0, 0);
+    mv::live_eyes_settle(30);
+    mv::live_eyes_for_tests(false);
+}
+
 // Live eyes' constants (d3d12_multiview_live_consts.h) through the real hooks: a stereo pass whose pixel shader turns
 // SV_Position into the eye's uv with a game's constants (b1, a root CBV: 1 / eye size at 0.zw, the eye's half width at
 // 1.x, 2.x a value no rule names), written into an upload buffer after the list is recorded (as a game may: the copy
@@ -7575,6 +7759,7 @@ bool service_checks() {
             // per-eye rows). Control: the key off at 50%, the game's jitter (no shift), and its line.
             {
                 const float eyeJ[1][2] = {{0.2f, -0.1f}};  // (a constant eye jitter: its prediction exact)
+                mv::focus_upscale_gate_open_for_tests(true);  // (no focus AA run here: below DLAA by the sizes alone)
                 auto rows_now = [&](uint32_t view) {
                     std::vector<float> v(mv::kRows * 4);
                     float rr[mv::kRows * 4];
@@ -7640,6 +7825,7 @@ bool service_checks() {
                 mv::jitter_sequence_for_tests(1, eyeJ, 1, 0);
                 mv::set_focus_mip_twins(false);
                 mv::frame_from(g, 1.0, 0);  // (back to slice 1 for the gates below)
+                mv::focus_upscale_gate_open_for_tests(false);
                 const int jErr = errors("focus quality jitter and mip");
                 const bool jOk = dSame && !dg.coreShift && always && frames == 32 && shifts.size() == 32 &&
                                  rowsOff == 0 && mipOff == 0 && !jitLine.empty() &&
@@ -9974,6 +10160,7 @@ RWTexture2D<float4> dst : register(u0);
         const uint64_t d0 = mv::count(mv::kDoubledDraws);
         focus_textures_gates();
         live_eyes_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
+        live_quality_gate(r, colour.Get(), g, [&]() { record(true); }, errors);
         {  // (its pipeline's twin and queue counts, as the focus group gates' twins: the absolute checks later are without)
             const uint64_t made0 = mv::count(mv::kTwinsMade);
             uint64_t h0 = 0, m0 = 0, h1 = 0, m1 = 0;

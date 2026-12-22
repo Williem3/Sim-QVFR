@@ -485,6 +485,29 @@ void groups_checks() {
                 share, share * 8, share * 8 > 832 ? "FAIL as it must" : "CHECK");
     check(share * 8 > 832, "live eyes: the control: the share alone runs a row of groups past the region");
 }
+// The eyes' jitter (renderPassData 99.xy, eye NDC) and ACE's mip bias (105.x) stay as written: the jitter keeps its
+// NDC meaning at any region (the core converts it by the launch eye), and the bias suits DLAA's render = output at
+// the live size as at launch. Control: a table with a rule on row 105 is caught.
+bool touches(const ace::LiveConstRule* rules, size_t n, uint32_t row) {
+    for (size_t i = 0; i < n; ++i)
+        if (rules[i].stage == ace::kRulePs && rules[i].shader == 0 && rules[i].reg == 1 && rules[i].row == row &&
+            rules[i].op != ace::kRuleKeep)
+            return true;
+    return false;
+}
+void jitter_bias_checks() {
+    const bool jitter = touches(ace::kLiveConstRules, ace::kLiveConstRuleCount, 99);
+    const bool bias = touches(ace::kLiveConstRules, ace::kLiveConstRuleCount, 105);
+    std::printf("live-eyes gate jitter and mip bias: rules on 99 (jitter)=%d on 105 (mip bias)=%d -> %s\n", jitter,
+                bias, !jitter && !bias ? "PASS" : "CHECK");
+    check(!jitter && !bias, "live eyes: ACE's NDC jitter and mip bias kept for the eyes at any region");
+    std::vector<ace::LiveConstRule> more(ace::kLiveConstRules, ace::kLiveConstRules + ace::kLiveConstRuleCount);
+    more.push_back({ace::kRulePs, 0, 1, 128, 105, 1, ace::kRuleX, ace::kRuleF, "a bias scaled"});
+    const bool caught = touches(more.data(), more.size(), 105);
+    std::printf("live-eyes gate jitter and mip bias control: a rule on 105 added, caught=%d -> %s\n", caught,
+                caught ? "FAIL as it must" : "CHECK");
+    check(caught, "live eyes: the control: a rule on the mip bias is seen");
+}
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -498,5 +521,6 @@ int SIM_QVFR_TEST_MAIN() {
     copy_checks();
     matrix_checks();
     groups_checks();
+    jitter_bias_checks();
     return test_result();
 }
