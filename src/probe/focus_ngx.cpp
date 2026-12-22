@@ -1,6 +1,7 @@
 #include "focus_ngx.h"
 
 #include <windows.h>
+#include <dxgi1_4.h>
 
 #include <atomic>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <cmath>
 #include <cwctype>
+#include <mutex>
 #include <algorithm>
 #include <utility>
 #include <string>
@@ -25,6 +27,77 @@
 #endif
 
 namespace simqvfr::focus_ngx {
+
+// ---- one budget for every NGX feature of ours in this process (ngx_budget.h) ----
+namespace {
+std::mutex budgetLock;
+CreationBudget budget;
+BudgetRules budgetRules;
+BudgetWait budgetSaid = BudgetWait::kNone;
+}  // namespace
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait, bool dlaa) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    const uint64_t now = GetTickCount64();
+    uint64_t freeAt = 0;
+    const BudgetWait w = budget.room(n, now, budgetRules, &freeAt, dlaa);
+    if (wait) *wait = w;
+    if (w == BudgetWait::kNone) {
+        if (charge) budget.charge(n, now);
+        if (charge) budgetSaid = BudgetWait::kNone;
+        return true;
+    }
+    if (budgetSaid != w) {
+        budgetSaid = w;
+        logf(
+            "focus dlss: budget: %u creation(s) for %s wait: %u made this minute (of %u), %u this session (of %u): %s "
+            "(one budget for every NGX feature of ours in this process; what runs stays drawn)",
+            n, who ? who : "?", budget.this_minute(now), budgetRules.perMinute, budget.made, budgetRules.perSession,
+            w == BudgetWait::kMinute ? "until the minute frees one" : "until the next launch");
+    }
+    (void)freeAt;
+    return false;
+}
+BudgetState budget_state() {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    BudgetState s;
+    s.made = budget.made;
+    s.thisMinute = budget.this_minute(GetTickCount64());
+    s.rules = budgetRules;
+    return s;
+}
+void budget_reset_for_tests(const BudgetRules& rules) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    budget = {};
+    budgetRules = rules;
+    budgetSaid = BudgetWait::kNone;
+}
+bool video_memory(ID3D12Device* device, uint64_t& usage, uint64_t& budgetBytes) {
+    usage = budgetBytes = 0;
+    if (!device) return false;
+    static std::mutex cacheLock;
+    static LUID cachedLuid{};
+    static IDXGIAdapter3* cached = nullptr;  // (kept for the process: one adapter)
+    const LUID luid = device->GetAdapterLuid();
+    std::lock_guard<std::mutex> hold(cacheLock);
+    if (!cached || cachedLuid.LowPart != luid.LowPart || cachedLuid.HighPart != luid.HighPart) {
+        IDXGIFactory4* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory)
+            return false;
+        IDXGIAdapter3* adapter = nullptr;
+        const HRESULT hr =
+            factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter));
+        factory->Release();
+        if (FAILED(hr) || !adapter) return false;
+        if (cached) cached->Release();
+        cached = adapter;
+        cachedLuid = luid;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (FAILED(cached->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) return false;
+    usage = m.CurrentUsage;
+    budgetBytes = m.Budget;
+    return true;
+}
 
 #if !defined(SIM_QVFR_NGX)
 
@@ -49,7 +122,12 @@ bool latest(int, EyeEval&) { return false; }
 CreateInfo create_info() { return {}; }
 uint64_t game_evaluations() { return 0; }
 struct Feature {};
-Feature* make(ID3D12GraphicsCommandList*, unsigned, unsigned, int, unsigned, unsigned) { return nullptr; }
+Feature* make(ID3D12GraphicsCommandList*, unsigned, unsigned, int, unsigned, unsigned, bool*) {
+    return nullptr;
+}
+uint64_t feature_bytes(const Feature*) {
+    return 0;
+}
 void release(Feature*) {}
 bool alive(const Feature*) { return false; }
 uint64_t lifetime() { return 0; }
@@ -566,6 +644,8 @@ const NVSDK_NGX_Handle* eye_feature(ID3D12GraphicsCommandList* l, const NVSDK_NG
     if (g.preset == want)
         return g.ours ? g.ours : h;
     NVSDK_NGX_Handle* created = nullptr;
+    if (want != g.basePreset && !creation_budget(1, "the eyes' preset", true))
+        return g.ours ? g.ours : h;  // (the one budget: tried again at a later evaluation, what runs stays)
     if (want != g.basePreset) {
         const LifeShared life;  // a shutdown on another thread must not free NGX under the create
         Bag* b = nullptr;
@@ -668,6 +748,8 @@ const NVSDK_NGX_Handle* live_feature(ID3D12GraphicsCommandList* l, const NVSDK_N
         return g.live;
     if (g.liveW == w && g.liveH == hgt && g.liveOutW == ow && g.liveOutH == oh && g.livePreset == want)
         return nullptr;  // refused at this size before: not tried again until it changes
+    if (!creation_budget(1, "the live periphery", true))
+        return nullptr;  // (the one budget: the game's own evaluation runs, tried again once there is room)
     NVSDK_NGX_Handle* created = nullptr;
     Bag* b = nullptr;
     life_enter();
@@ -1879,7 +1961,11 @@ struct Feature {
     NVSDK_NGX_Handle* handle = nullptr;
     Bag* bag = nullptr;
     uint64_t generation = 0;  // NGX's lifetime it was made in
+    uint64_t bytes = 0;       // about what its creation took (the adapter's usage before and after)
 };
+uint64_t feature_bytes(const Feature* f) {
+    return f ? f->bytes : 0;
+}
 
 bool installed() { return hooked.load(); }
 bool inside_evaluation() {
@@ -2053,7 +2139,8 @@ State state() {
 }
 
 Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags, unsigned outWidth,
-              unsigned outHeight) {
+              unsigned outHeight, bool* overBudget) {
+    if (overBudget) *overBudget = false;
     if (!outWidth || !outHeight) {
         outWidth = width;
         outHeight = height;
@@ -2075,7 +2162,15 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                                                             : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
     if (!hooked.load())
         return nullptr;
+    if (!creation_budget(1, "a focus feature", true, nullptr, pair == mv12::UpscalePair::kDlaa)) {  // (waits)
+        if (overBudget) *overBudget = true;
+        return nullptr;
+    }
     const CreateInfo c = create_info();
+    ID3D12Device* device = nullptr;
+    uint64_t usedBefore = 0, budgetBytes = 0;
+    if (list && SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && !video_memory(device, usedBefore, budgetBytes))
+        usedBefore = 0;
     auto* f = new Feature;
     life_enter();
     f->generation = generation.load();
@@ -2105,6 +2200,9 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                 b->Set(kPresetKeys[i], c.presets[i]);
         }
         r = createOriginal(list, NVSDK_NGX_Feature_SuperSampling, b, &f->handle);
+        uint64_t usedAfter = 0;
+        if (usedBefore && video_memory(device, usedAfter, budgetBytes) && usedAfter > usedBefore)
+            f->bytes = usedAfter - usedBefore;
         static std::atomic<int> refusedLogged{0};  // (a caller retrying a refused creation: the first few logged)
         const bool created = ok(r) && f->handle;
         if (created || refusedLogged.fetch_add(1) < 8)
@@ -2120,6 +2218,7 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
             logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
     }
     life_leave();
+    if (device) device->Release();
     if (!ok(r) || !f->handle) {
         release(f);
         return nullptr;

@@ -91,6 +91,13 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
     const double asked = askedPercent / 100.0;
     using O = mv12::UpscaleOff;
+    // The mode asked waits for the mod's budget on its DLSS creations (SqvfrFocusDlssState::focusWaitScale; 0 from a mod
+    // without it): the mode before still runs, the one asked follows once there is room.
+    if (d.focusWaitScale > 0 && std::fabs(d.focusWaitScale - asked) < 0.006) {
+        m.off = FocusModeOff::Waiting;
+        m.waitWhy = d.focusWaitWhy;
+        return m;
+    }
     // The mod couldn't make this mode's upscaler (SqvfrFocusDlssState::focusRefusedScale; 0 from a mod without it):
     // DLAA until another mode is asked, no timed retry.
     if (asked < 1.0 && d.focusRefusedScale > 0 && std::fabs(d.focusRefusedScale - asked) < 0.006) {
@@ -428,9 +435,16 @@ void menu_open(int64_t now) {
                 menu.model.dlssState = lang::tr(L"DLSS: off in the game: periphery and focus without DLSS");
             } else {
                 const bool dlaa = d.width == d.outWidth && d.height == d.outHeight;
-                const bool held = menu.model.launch.apiMultiView && menu.model.focusMode.off != FocusModeOff::None;
+                const MenuFocusMode& fm = menu.model.focusMode;
+                const bool held = menu.model.launch.apiMultiView && fm.off != FocusModeOff::None;
+                // (waiting: the mode before still runs, the nearest mode to what is drawn)
+                int inUse = 100;
+                if (fm.off == FocusModeOff::Waiting && fm.outW > 0 && fm.drawnW > 0)
+                    for (const int p : {67, 58, 50})
+                        if (std::abs(fm.drawnW * 100 / fm.outW - p) < std::abs(fm.drawnW * 100 / fm.outW - inUse))
+                            inUse = p;
                 const std::wstring focusMode =
-                    lang::tr(dlss_choice_name(kDlssFocusModes, held ? 100 : experiment.replayDlssFocusScale));
+                    lang::tr(dlss_choice_name(kDlssFocusModes, held ? inUse : experiment.replayDlssFocusScale));
                 if (!dlaa)  // the game renders its eyes smaller in its other modes, and the focus views with them
                     menu.model.dlssState = lang::trf(
                         L"Set the game's DLSS to DLAA (now {mode}): the focus mode is picked here", {{L"mode", mode}});
