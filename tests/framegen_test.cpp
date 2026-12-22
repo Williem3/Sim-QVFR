@@ -1762,5 +1762,36 @@ int SIM_QVFR_TEST_MAIN() {
               "framegen_d3d12_native_extrap_warp_selftest: pixel-level WARP gate (extrapolation VR driving scenarios)");
         std::fflush(stdout);
     }
+    {  // The native warp's fence wait after one that timed out: that value's late signal is left on the shared event; the
+        // next wait still waits to its own value (it ended at once before, a skipped frame on a loaded GPU).
+        bool stale = false, waited = false;
+        const bool setUp = framegen_d3d12_fence_wait_selftest(stale, waited);
+        std::printf("framegen gate fence wait: timed_out_first=%d stale_wake=%d next_waited=%d -> %s\n", setUp ? 1 : 0,
+                    stale ? 1 : 0, waited ? 1 : 0, setUp && stale && waited ? "PASS" : "CHECK");
+        std::printf("framegen gate fence wait control: the stale wake present=%d (the old wait ended on it) -> %s\n",
+                    stale ? 1 : 0, stale ? "FAIL as it must" : "CHECK (no stale wake: nothing tested)");
+        check(setUp && stale && waited,
+              "fence wait: a stale wake from a timed-out wait doesn't end the next wait early");
+    }
+    {  // A loaded PC: every fence wait of the two WARP gates shorter than the GPU's work (slice 0). Both still exact: they
+        // wait on. The old rule (one 5 s wait, then on) reset the allocator under the list in flight on such a PC (its
+        // first draw alone took 4.1 s): an access violation on WARP's thread.
+        const uint32_t past0 = framegen_d3d12_selftest_past_slice();
+        framegen_d3d12_selftest_slice_ms(0);
+        const bool interp = framegen_d3d12_native_interp_warp_selftest();
+        const bool extrap = framegen_d3d12_native_extrap_warp_selftest();
+        framegen_d3d12_selftest_slice_ms(5000);
+        const uint32_t past = framegen_d3d12_selftest_past_slice() - past0;
+        std::printf("framegen gate selftest slow gpu: slice_ms=0 interp=%d extrap=%d waits_past_slice=%u -> %s\n",
+                    interp ? 1 : 0, extrap ? 1 : 0, past, interp && extrap && past > 0 ? "PASS" : "CHECK");
+        std::printf(
+            "framegen gate selftest slow gpu control: waits the old rule would have gone on from with the list in "
+            "flight=%u -> %s\n",
+            past, past > 0 ? "FAIL as it must" : "CHECK (the slow path not taken)");
+        check(interp && extrap && past > 0,
+              "WARP gates on a slow GPU: every wait past its slice waited on, both gates exact, nothing reused in "
+              "flight");
+        std::fflush(stdout);
+    }
     return test_result();
 }
