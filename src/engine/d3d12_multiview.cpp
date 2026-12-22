@@ -8587,6 +8587,7 @@ void debug_copy(List* l, ID3D12Resource* target, const Room& room, D3D12_RESOURC
             focus_make_ok(kMakeCopy, d.Width, d.Height);
             bury(std::move(debug.raw));  // (a list recorded before may still copy into it)
             debug.raw = made;
+            debug.raw->SetName(L"sim-qvfr focus image copy");  // (named for the debug layer's messages)
             debug.rawFormat = room.format;
             debug.rawW = rawW;
             debug.rawH = rawH;
@@ -21472,6 +21473,9 @@ bool debug_setup() {
                                          IID_PPV_ARGS(&debug.list))))
         return false;
     debug.list->Close();
+    debug.list->SetName(L"sim-qvfr focus image list");
+    debug.heap->SetName(L"sim-qvfr focus image heap");
+    debug.pso->SetName(L"sim-qvfr focus image tonemap");
     return true;
 }
 
@@ -23952,6 +23956,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         }
         bury(std::move(debug.image));  // (the compositor may still read it this frame)
         debug.image = std::move(made);
+        debug.image->SetName(L"sim-qvfr focus image");
         log_line(fromFinal ? "d3d12 multiview: post: composing the focus views from the game's final output (slice 1, "
                              "after its post: as it is)"
                            : "d3d12 multiview: debug: composing the focus views from the game's scene colour (slice 1, "
@@ -23970,6 +23975,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         focus_make_ok(kMakeStage, w, h);
         bury(std::move(debug.stage));
         debug.stage = std::move(made);
+        debug.stage->SetName(L"sim-qvfr focus image stage");
     }
     ID3D12CommandAllocator* a = debug.allocators[n % 3].Get();
     a->Reset();
