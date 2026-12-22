@@ -618,7 +618,10 @@ pass and switches them in. What each side does:
   once. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
   its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
   eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
-  clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N, copies moved N`.
+  clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N (compute rooms N), copies moved
+  N`. A room a dispatch writes through a UAV (found by the post stage) is cleared outside the region at that mip once
+  per region and room, right after the first eye dispatch that writes it there (a copy from 4 MB of zeros of the
+  core's: `... compute rooms' outside clear ready`): a filter's taps past the region's edge read 0 there.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded

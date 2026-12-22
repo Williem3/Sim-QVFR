@@ -6305,6 +6305,51 @@ void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(c
         "(%.2f) -> %s\n",
         named ? 1 : 0, live ? 1 : 0, fx, !live && named ? "PASS" : "CHECK");
     check(!live && named, "live dispatch: a pass with no rule that writes a room holds the launch size");
+    // A room written by compute, cleared outside the region (the post stage finds the rooms a dispatch writes): the
+    // first live frame at 50% leaves 0 outside (the sentinel the pass starts from wiped), the next frame at the same
+    // region leaves the sentinel (cleared once per region). Control: that second frame's outside isn't 0.
+    rules.pop_back();  // (the rule for another shader gone: this pass's own rules back)
+    rule.shader = mv::live_hash(cs.data(), cs.size());
+    rule.components = 1, rule.op = mv::kLiveInvX;
+    std::vector<mv::LiveRule> own{rule};
+    rule.components = 2, rule.op = mv::kLiveInvY;
+    own.push_back(rule);
+    mv::set_live_constants(own);
+    mv::set_eye_region(0.5, 0.5);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    auto outside = [&](float want) {
+        const std::vector<float> px = read_slice(r, tex.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        int wrong = 0;
+        for (UINT y = 0; y < kEye; ++y)
+            for (UINT x = 0; x < kAtlasW; ++x)
+                if (x >= kEye || y >= kEye / 2) wrong += px[(y * kAtlasW + x) * 4] == want ? 0 : 1;
+        return wrong;
+    };
+    for (int i = 0; i < 3 && outside(0.0f) != 0; ++i) {  // (a new region: the first frame it runs live)
+        mv::set_eye_region(0.75, 0.75);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+        mv::set_eye_region(0.5, 0.5);
+        mv::frame_from(g, 3.0, 0);
+        pass();
+    }
+    const int firstOutside = outside(0.0f), firstInside = wrong_at(kEye / 2, kEye / 2, true);
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    const int againSentinel = outside(-2.0f);
+    const int uavErrs = errors("live compute clear");
+    const bool cleared = firstOutside == 0 && firstInside == 0 && againSentinel == 0 && uavErrs == 0;
+    std::printf(
+        "d3d12 multiview gate live-uav clear: first frame at 50%%, outside not 0=%d, inside wrong=%d, debug "
+        "errors=%d -> %s\n",
+        firstOutside, firstInside, uavErrs, cleared ? "PASS" : "CHECK");
+    check(cleared, "live dispatch: a room written by compute cleared outside the region once per region");
+    std::printf(
+        "d3d12 multiview gate live-uav clear control: the next frame at the same region, outside 0 (cleared "
+        "again)=%d -> %s\n",
+        againSentinel == 0 ? 0 : 1, againSentinel == 0 ? "FAIL as it must" : "CHECK");
+    check(againSentinel == 0, "live dispatch: the control: the same region isn't cleared again");
     mv::set_stages(0, true);
     errors("live dispatch controls");
     mv::set_live_constants({});

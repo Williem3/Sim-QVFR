@@ -4319,6 +4319,10 @@ struct ListState {
     D3D12_CPU_DESCRIPTOR_HANDLE liveRt[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {}, liveDs{};
     bool liveDsSet = false;
     std::unique_ptr<LiveConstsList> liveK;  // (live eyes' constants: made at the list's first patched call)
+    // (live eyes) the rooms the dispatch now running writes through its UAVs, and each one's mip (post_prepare)
+    ID3D12Resource* liveUav[8] = {};
+    UINT liveUavMip[8] = {};
+    uint32_t liveUavN = 0;
 };
 enum CullEventKind : uint8_t { kEvWhole, kEvNotWhole, kEvUse };
 SRWLOCK listLock = SRWLOCK_INIT;
@@ -5269,6 +5273,118 @@ void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& 
     x = ox, y = oy, box = &moved;
     liveMovedCopies.fetch_add(1, std::memory_order_relaxed);
 }
+// ---- live eyes: rooms written by compute, cleared outside the region ----
+// A compute pass's room is cleared outside the region (mip by mip) once per region, room as made and mip, right after
+// the first eye dispatch that writes it in that region: then it is in the UAV state and only the region was written.
+// No descriptor of ours: a copy from a buffer of zeros (footprints of the outside rects, in chunks of rows), the
+// subresource moved to COPY_DEST and back. (ClearUnorderedAccessView with rects would need a descriptor of the room
+// in the game's bound shader-visible heap besides one in a heap of ours: the heap's tail exists only with the post
+// stage's growth, and the game's own descriptor can't be copied out of a shader-visible heap.)
+constexpr uint64_t kLiveZeroBytes = 4ull << 20;
+std::mutex liveZeroLock;
+ComPtr<ID3D12Resource> liveZero;
+std::atomic<int> liveZeroState{0};  // 0 not tried, 1 ready, -1 refused (logged)
+std::atomic<uint64_t> liveUavClears{0};
+struct LiveUavKey {
+    const void* room;
+    UINT mip;
+    bool operator==(const LiveUavKey& o) const { return room == o.room && mip == o.mip; }
+};
+struct LiveUavKeyHash {
+    size_t operator()(const LiveUavKey& k) const { return std::hash<const void*>()(k.room) ^ (size_t{k.mip} << 1); }
+};
+std::unordered_map<LiveUavKey, LiveCleared, LiveUavKeyHash> liveUavCleared;  // (under liveClearLock)
+void live_uav_seen(ListState& s, ID3D12Resource* room, UINT mip) {
+    if (!opts.liveEyes || s.liveUavN >= 8) return;
+    s.liveUav[s.liveUavN] = room;
+    s.liveUavMip[s.liveUavN++] = mip;
+}
+bool live_zero_ready(List* l) {
+    const int st = liveZeroState.load(std::memory_order_acquire);
+    if (st) return st > 0;
+    std::lock_guard<std::mutex> lock(liveZeroLock);
+    if (liveZeroState.load()) return liveZeroState.load() > 0;
+    ComPtr<ID3D12Device> d;
+    const D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                 0,
+                                 kLiveZeroBytes,
+                                 1,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_UNKNOWN,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                 D3D12_RESOURCE_FLAG_NONE};
+    void* mapped = nullptr;
+    Own own;
+    const bool ok =
+        SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&d))) &&
+        SUCCEEDED(d->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                             IID_PPV_ARGS(&liveZero))) &&
+        SUCCEEDED(liveZero->Map(0, nullptr, &mapped));
+    if (ok) {
+        std::memset(mapped, 0, kLiveZeroBytes);
+        liveZero->Unmap(0, nullptr);
+    }
+    logf("d3d12 multiview: live eyes: compute rooms' outside clear %s",
+         ok ? "ready (4 MB of zeros of ours)" : "can't be made: the launch size holds");
+    liveZeroState.store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+// After an eye dispatch: each room it wrote, cleared outside the region at that mip once per region.
+void live_uav_clear(List* l, ListState& s) {
+    const uint32_t n = std::exchange(s.liveUavN, 0u);
+    LiveEyes le;
+    if (!n || ownCalls || !live_list(s, le)) return;
+    const uint64_t region = le.w | static_cast<uint64_t>(le.h) << 32;
+    for (uint32_t i = 0; i < n; ++i) {
+        Room rm;
+        if (!room_of(s.liveUav[i], &rm) || rm.samples > 1 || s.liveUavMip[i] >= std::max(1u, rm.mips)) continue;
+        const UINT mip = s.liveUavMip[i];
+        AcquireSRWLockExclusive(&liveClearLock);
+        const bool due = live_clear_due(liveUavCleared[{s.liveUav[i], mip}], rm.generation, region);
+        ReleaseSRWLockExclusive(&liveClearLock);
+        if (!due) continue;
+        if (!live_zero_ready(l)) return live_hold_pass(LiveHold::kPass, 0, "our buffer of zeros couldn't be made");
+        const D3D12_RESOURCE_DESC rd = real_desc(s.liveUav[i]);
+        const uint32_t wm = std::max(1u, rm.width >> mip), hm = std::max(1u, rm.height >> mip);
+        const uint32_t rw = std::min(wm, (live_move_x(le, rm.width, rm.width) + (1u << mip) - 1) >> mip);
+        const uint32_t rh = std::min(hm, (live_move_y(le, rm.height, rm.height) + (1u << mip) - 1) >> mip);
+        const D3D12_RECT out[2] = {{static_cast<LONG>(rw), 0, static_cast<LONG>(wm), static_cast<LONG>(hm)},
+                                   {0, static_cast<LONG>(rh), static_cast<LONG>(rw), static_cast<LONG>(hm)}};
+        ComPtr<ID3D12Device> d;
+        if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
+        Own own;
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b[0].UAV.pResource = s.liveUav[i];
+        b[1].Transition = {s.liveUav[i], mip, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        barrierOriginal(l, 2, b);
+        for (const D3D12_RECT& r : out) {
+            const UINT w = static_cast<UINT>(r.right - r.left), h = static_cast<UINT>(r.bottom - r.top);
+            if (!w || !h) continue;
+            D3D12_RESOURCE_DESC one = rd;
+            one.Width = w, one.Height = 1, one.MipLevels = 1, one.DepthOrArraySize = 1;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT64 total = 0;
+            d->GetCopyableFootprints(&one, 0, 1, 0, &fp, nullptr, nullptr, &total);
+            const UINT pitch = fp.Footprint.RowPitch;
+            const UINT rows = pitch ? static_cast<UINT>(std::min<uint64_t>(h, kLiveZeroBytes / pitch)) : 0;
+            for (UINT y = 0; rows && y < h; y += rows) {
+                D3D12_TEXTURE_COPY_LOCATION dst{s.liveUav[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                dst.SubresourceIndex = mip;
+                D3D12_TEXTURE_COPY_LOCATION src{liveZero.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                src.PlacedFootprint = {0, {rd.Format, w, std::min(rows, h - y), 1, pitch}};
+                copyRegionOriginal(l, &dst, static_cast<UINT>(r.left), static_cast<UINT>(r.top) + y, 0, &src, nullptr);
+            }
+        }
+        std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
+        barrierOriginal(l, 1, &b[1]);
+        liveUavClears.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // A pass whose targets are rooms and textures that aren't: the scaled viewports would shrink the others too.
 void live_mixed_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single) {
     LiveEyes le;
@@ -6590,6 +6706,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]);
     });
     live_unknown_dispatch(s, posted != PostOutcome::kNotPost);  // (live eyes: a room written with no rule: held)
+    if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
@@ -19363,6 +19480,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                                            ? rec.uav.Texture2D.MipSlice
                                            : 0;
                 roomUavs[nRoomUav++] = rec.resource;
+                if (dispatch) live_uav_seen(s, rec.resource, roomUavMip[nRoomUav - 1]);  // (live eyes' clear)
             }
             if (rec.kind == 1 && rec.resource && nReads < 16 &&
                 std::find(reads, reads + nReads, rec.resource) == reads + nReads)
@@ -24105,12 +24223,15 @@ void live_second() {
     static uint64_t lastScaled = 0, lastCleared = 0;
     const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),
                    cl = liveOutsideClears.load(std::memory_order_relaxed);
-    static uint64_t lastMoved = 0;
-    const uint64_t mo = liveMovedCopies.load(std::memory_order_relaxed);
-    if (sc == lastScaled && cl == lastCleared && mo == lastMoved) return;
-    logf("d3d12 multiview: live eyes: last second: passes scaled %llu, outside clears %llu, copies moved %llu",
-         static_cast<unsigned long long>(sc - lastScaled), static_cast<unsigned long long>(cl - lastCleared),
-         static_cast<unsigned long long>(mo - lastMoved));
+    static uint64_t lastMoved = 0, lastUav = 0;
+    const uint64_t mo = liveMovedCopies.load(std::memory_order_relaxed), uc = liveUavClears.load();
+    if (sc == lastScaled && cl == lastCleared && mo == lastMoved && uc == lastUav) return;
+    logf(
+        "d3d12 multiview: live eyes: last second: passes scaled %llu, outside clears %llu (compute rooms %llu), copies "
+        "moved %llu",
+        static_cast<unsigned long long>(sc - lastScaled), static_cast<unsigned long long>(cl - lastCleared),
+        static_cast<unsigned long long>(uc - lastUav), static_cast<unsigned long long>(mo - lastMoved));
+    lastUav = uc;
     lastScaled = sc;
     lastCleared = cl;
     lastMoved = mo;
