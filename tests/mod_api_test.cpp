@@ -2963,6 +2963,7 @@ void framegen_through_the_tables() {
             out.glassComposed12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
             out.glassState = 0x40;
             out.reactiveBits = 0xff;
+            out.frameTimeMs = 16.25f;
             out.width = 1297;
             return true;
         }
@@ -2980,8 +2981,10 @@ void framegen_through_the_tables() {
               v.glassOpaque == nullptr && v.glassComposed == nullptr,
           "framegen: a first-party D3D12 adapter's glass inputs cross with their state");
     check(v.reactiveBits == 0xff, "framegen: a first-party adapter's reactive default (ACE's 0xff) crosses");
-    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr && v.reactiveBits == 0,
-          "framegen: a mod that sets no reactive mask: none (nothing changes), no reactive default said");
+    check(std::fabs(v.frameTimeMs - 16.25f) < 1e-5f, "framegen: a first-party adapter's frameTimeMs crosses");
+    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr && v.reactiveBits == 0 &&
+              v.frameTimeMs == 0.0f,
+          "framegen: a mod that sets no reactive mask or frameTimeMs: defaults (0)");
     check(v.glassOpaque12 == nullptr && v.glassComposed12 == nullptr && v.glassOpaque == nullptr,
           "framegen: a mod that sets no glass inputs: none");
     // A core built before the reactive mask passes a shorter struct: the mod writes nothing past it.
@@ -3005,6 +3008,15 @@ void framegen_through_the_tables() {
         untouched2 = untouched2 && tail2[i] == 0xab;
     check(answered2 && untouched2 && shortView.v.reactiveState == 0xc0,
           "framegen: a core's view struct from before the glass inputs: the reactive mask written, the glass not past it");
+    std::memset(&shortView, 0xab, sizeof(shortView));
+    shortView.v.size = static_cast<uint32_t>(offsetof(SqvfrFramegenView, frameTimeMs));
+    const bool answered3 = at.framegen_view && at.framegen_view(at.self, 0, &shortView.v) != 0;
+    const unsigned char* tail3 = reinterpret_cast<const unsigned char*>(&shortView.v) + offsetof(SqvfrFramegenView, frameTimeMs);
+    bool untouched3 = true;
+    for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, frameTimeMs); ++i)
+        untouched3 = untouched3 && tail3[i] == 0xab;
+    check(answered3 && untouched3 && shortView.v.reactiveBits == 0xff,
+          "framegen: a core's view struct from before frameTimeMs: reactiveBits written, frameTimeMs not written past it");
 }
 
 // The appended copy entries (SQVFR_D3D11_COPY_*: copy / copy_after) and resolve_replace, through the host with a mod's
@@ -3885,6 +3897,27 @@ void host_vectors_older_mod() {
     check(made == 1 && padded.out.size == offsetof(SqvfrVectorsOut, headBox) && padded.out.width == W &&
               padded.out.fresh == 1 && untouched,
           "vectors_make: an out struct cut short is written only as far as its size");
+
+    // ABI 1 append (2026-12-21): an older mod's SqvfrVectorsView (cut before depthState) and SqvfrVectorsOut
+    // (cut before flowBackend) still succeed with identical D3D11 behaviour and zero out-of-bounds writes.
+    {
+        SqvfrVectorsView preFlowIn = in;
+        preFlowIn.size = static_cast<uint32_t>(offsetof(SqvfrVectorsView, depthState));
+        struct PaddedFlow {
+            SqvfrVectorsOut out;
+            unsigned char guard[8];
+        } pf;
+        std::memset(&pf, 0xCD, sizeof(pf));
+        pf.out.size = static_cast<uint32_t>(offsetof(SqvfrVectorsOut, flowBackend));
+        const int32_t okFlow = h.vectors_make(&h, context.Get(), &preFlowIn, &pf.out);
+        const auto* fbytes = reinterpret_cast<const unsigned char*>(&pf.out);
+        bool fUntouched = true;
+        for (size_t i = offsetof(SqvfrVectorsOut, flowBackend); i < sizeof(pf); ++i)
+            fUntouched = fUntouched && fbytes[i] == 0xCD;
+        check(okFlow == 1 && pf.out.size == offsetof(SqvfrVectorsOut, flowBackend) && pf.out.width == W &&
+                  pf.out.fresh == 1 && fUntouched,
+              "vectors_make: ABI 1 compat (2026-12-21): view/out cut before D3D12 flow fields still work and leave tail untouched");
+    }
 
     // framegen_view_from: frame generation's fields, the rest as it was.
     SqvfrFramegenView fv = sqvfr::sized<SqvfrFramegenView>();

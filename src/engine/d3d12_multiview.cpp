@@ -10,6 +10,7 @@
 //  - slice 1 follows slice 0's states: each game barrier on one subresource of a room texture is mirrored to slice
 //    1's; enhanced barriers or render passes on a room texture make the service fail safe (it can't follow those).
 #include "engine/d3d12_multiview.h"
+#include "engine/d3d12_vectors.h"
 
 #include <windows.h>
 #include <d3dcompiler.h>
@@ -20690,6 +20691,7 @@ bool debug_image(ID3D12Resource*& image, D3D12_RESOURCE_STATES& state) {
         debug.imageSerial = serial;
     }
     if (++debug.composed == 1) logf("d3d12 multiview: debug: first focus image composed (%ux%u)", w, h);
+    d3d12_vectors::set_queue(queue.Get());
     fg_image(gameFrame);
     return true;
 }
@@ -22173,6 +22175,8 @@ bool fg_shed_check() {
             vram_unmade(kVramFramegen, b);
             bury(std::move(fg.stage));
         }
+        bytes += d3d12_vectors::vram_bytes();
+        d3d12_vectors::shed_memory();
         ++fg.sheds;
         logf(
             "d3d12 multiview: framegen: the memory guard sheds: frame generation's rings let go (%llu MB); no copies "

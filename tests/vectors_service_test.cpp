@@ -41,8 +41,16 @@ static_assert(offsetof(SqvfrVectorsView, volumeCount) == 904 && offsetof(SqvfrVe
                   offsetof(SqvfrVectorsView, volumeBufferBefore) == 944 &&
                   offsetof(SqvfrVectorsView, volumeOffset) == 952 && offsetof(SqvfrVectorsView, volumeStride) == 956 &&
                   offsetof(SqvfrVectorsView, volumeMatrixCount) == 960 &&
-                  offsetof(SqvfrVectorsView, volumeReserved) == 964 && sizeof(SqvfrVectorsView) == 968,
-              "SqvfrVectorsView's volume fields");
+                  offsetof(SqvfrVectorsView, volumeReserved) == 964 &&
+                  offsetof(SqvfrVectorsView, depthState) == 968 &&
+                  offsetof(SqvfrVectorsView, flowColourState) == 972 &&
+                  offsetof(SqvfrVectorsView, flowColour) == 976 &&
+                  offsetof(SqvfrVectorsView, flowRect) == 984 &&
+                  offsetof(SqvfrVectorsView, flowFlags) == 1000 &&
+                  offsetof(SqvfrVectorsView, flowThresholdPx) == 1004 &&
+                  offsetof(SqvfrVectorsView, flowNearM) == 1008 &&
+                  offsetof(SqvfrVectorsView, flowFarM) == 1012 && sizeof(SqvfrVectorsView) == 1016,
+              "SqvfrVectorsView's volume and D3D12 flow fields");
 static_assert(offsetof(SqvfrVectorsOut, depthTexture) == 88 && offsetof(SqvfrVectorsOut, volumesTaken) == 96 &&
                   offsetof(SqvfrVectorsOut, volumesSkipped) == 100 &&
                   offsetof(SqvfrVectorsOut, volumesWithBefore) == 104 &&
@@ -51,8 +59,12 @@ static_assert(offsetof(SqvfrVectorsOut, depthTexture) == 88 && offsetof(SqvfrVec
                   offsetof(SqvfrVectorsOut, volumesNoInverse) == 120 &&
                   offsetof(SqvfrVectorsOut, volumesLateCalls) == 124 &&
                   offsetof(SqvfrVectorsOut, volumesGeneral) == 128 &&
-                  offsetof(SqvfrVectorsOut, volumesThroughParent) == 132 && sizeof(SqvfrVectorsOut) == 136,
-              "SqvfrVectorsOut's volume counts");
+                  offsetof(SqvfrVectorsOut, volumesThroughParent) == 132 &&
+                  offsetof(SqvfrVectorsOut, flowBackend) == 136 &&
+                  offsetof(SqvfrVectorsOut, flowActive) == 140 &&
+                  offsetof(SqvfrVectorsOut, flowReplacedPct) == 144 &&
+                  offsetof(SqvfrVectorsOut, flowReserved) == 148 && sizeof(SqvfrVectorsOut) == 152,
+              "SqvfrVectorsOut's volume and D3D12 flow counts");
 static_assert(offsetof(SqvfrVectorsVolume, shape) == 4 && offsetof(SqvfrVectorsVolume, group) == 8 &&
                   offsetof(SqvfrVectorsVolume, flags) == 12 && offsetof(SqvfrVectorsVolume, centre) == 16 &&
                   offsetof(SqvfrVectorsVolume, extents) == 28 && offsetof(SqvfrVectorsVolume, axis) == 40 &&
@@ -3771,6 +3783,8 @@ int SIM_QVFR_TEST_MAIN() {
         in = view_in(unreadable.Get(), revA, revB, c, c, 0, 0, SQVFR_VECTORS_UPSCALER, 1);
         const bool unreadableRefused = unreadable && h.vectors_make(&h, rig.context.Get(), &in, &out) == 0;
         in.api = 1;
+        const bool d3d11OnD3d12Refused = h.vectors_make(&h, rig.context.Get(), &in, &out) == 0;
+        in.api = 2;
         const bool apiRefused = h.vectors_make(&h, rig.context.Get(), &in, &out) == 0;
         check(msRefused && log_has(log,
                                    "vectors: a mod: view 1 (frame generation): refused: the depth can't be read: "
@@ -3780,7 +3794,8 @@ int SIM_QVFR_TEST_MAIN() {
                                            "vectors: a mod: view 1 (upscaler): refused: the depth can't be read: "
                                            "D32_FLOAT, 1 sample(s), bind flags 0x40"),
               "vectors: a depth no shader can read refused, the log names its format and bind flags");
-        check(apiRefused && log_has(log, "refused: api 1 isn't offered"), "vectors: api 1 refused with its line");
+        check(d3d11OnD3d12Refused && apiRefused && log_has(log, "refused: api 2 isn't offered"),
+              "vectors: api 1 with D3D11 context refused cleanly, and api 2 refused with its line");
         std::vector<float> zBox(kW * kH, 5.0f);
         const ComPtr<ID3D11Texture2D> boxDepth = depth_texture(rig, zBox, revA, revB);
         in = view_in(boxDepth.Get(), revA, revB, c, c, 0, 0, SQVFR_VECTORS_UPSCALER, 3);

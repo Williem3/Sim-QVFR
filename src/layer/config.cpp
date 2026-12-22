@@ -10,6 +10,7 @@
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
+#include "engine/d3d12_vectors.h"
 #include "engine/flow_cars.h"
 #include "engine/periphery_mip.h"
 #include "engine/shader_dump.h"
@@ -119,6 +120,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.fgGlassThreshold = framegen_glass_threshold_ini(ini);
     l.fgHeadRemoval = framegen_head_removal_ini(ini);
     l.fgSoftBlend = framegen_soft_blend_ini(ini);
+    l.fgDisocclusionBg = framegen_disocclusion_bg_ini(ini);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);
@@ -632,6 +634,15 @@ void load_experiment() {
     experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
     // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
+    {
+        wchar_t fb[32] = {};
+        GetPrivateProfileStringW(L"experiment", L"vectors_flow_backend", L"auto", fb, 32, ini.c_str());
+        const auto backend = simqvfr::d3d12_vectors::parse_flow_backend(fb);
+        simqvfr::d3d12_vectors::configure_flow_backend(backend);
+        if (experiment.framegen || backend != simqvfr::d3d12_vectors::FlowBackend::Auto)
+            logf("experiment: vectors_flow_backend=%s (D3D12 hybrid optical flow)",
+                 simqvfr::d3d12_vectors::flow_backend_name(backend));
+    }
     if (experiment.framegen)
         framegen_configure(ini.c_str());
     // focus_layer: frame generation warps the composed output image, which focus_layer doesn't make (its own layers

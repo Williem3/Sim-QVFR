@@ -977,6 +977,10 @@ typedef struct SqvfrFramegenView {
      * held fully where its byte has one of these bits, -1 by its value over framegen_reactive_threshold, 0 nothing said
      * (the core's default: the mask off). */
     int32_t reactiveBits;
+    /* Appended to ABI 1 (2026-12-20; a core or mod built before passes a `size` without it, read as 0): the simulation
+     * frame delta in milliseconds that produced `motion` (e.g. an upscaler's FrameTimeDeltaInMsec). 0: not supplied (the
+     * core uses a smoothed median of the game's xrBeginFrame intervals instead). */
+    float frameTimeMs;
 } SqvfrFramegenView;
 
 /* The vector helper (appended to ABI 1, 2026-12-12; SqvfrHost::vectors_make): a view's motion vectors made by the core
@@ -1083,9 +1087,24 @@ typedef struct SqvfrVectorsVolume {
     uint32_t parent;
 } SqvfrVectorsVolume;
 
+/* Optical flow flags for SqvfrVectorsView::flowFlags (appended to ABI 1, 2026-12-21). */
+enum SqvfrVectorsFlowFlags {
+    SQVFR_VECTORS_FLOW_OFF = 0,
+    SQVFR_VECTORS_FLOW_HYBRID = 1,
+    SQVFR_VECTORS_FLOW_ONLY = 2
+};
+/* Which optical flow backend ran (SqvfrVectorsOut::flowBackend). */
+enum SqvfrVectorsFlowBackend {
+    SQVFR_VECTORS_FLOW_BACKEND_NONE = 0,
+    SQVFR_VECTORS_FLOW_BACKEND_NVOFA = 1,
+    SQVFR_VECTORS_FLOW_BACKEND_COMPUTE = 2
+};
+
 typedef struct SqvfrVectorsView {
     uint32_t size;
-    /* 0: D3D11 (`context` an ID3D11DeviceContext*, `depth` an ID3D11Texture2D*); anything else is refused */
+    /* 0: D3D11 (`context` an ID3D11DeviceContext*, `depth` an ID3D11Texture2D*);
+     * 1: D3D12 (appended 2026-12-21: `context` an ID3D12GraphicsCommandList*, `depth` an ID3D12Resource*,
+     *    `depthState` its D3D12_RESOURCE_STATES); anything else is refused. */
     int32_t api;
     int32_t view;    /* 0-1 the eyes, 2-3 their focus views */
     int32_t purpose; /* SQVFR_VECTORS_*: the core keeps one result per view and purpose */
@@ -1165,6 +1184,22 @@ typedef struct SqvfrVectorsView {
     /* Reserved: 0 (a value that isn't is ignored, logged once); it keeps the struct's size a multiple of 8, so the next
      * appended field starts past this version's `size`. */
     uint32_t volumeReserved;
+    /* Appended to ABI 1 (2026-12-21): D3D12 native vectors (`api` = 1) and hybrid optical flow.
+     * `depthState`: D3D12_RESOURCE_STATES of `depth` (ignored when `api` = 0; 0 defaults to NON_PIXEL_SHADER_RESOURCE).
+     * `flowColour`: optional ID3D12Resource* resolved scene colour for hybrid optical flow (null: geometric only).
+     * `flowColourState`: D3D12_RESOURCE_STATES of `flowColour` (0 defaults to NON_PIXEL_SHADER_RESOURCE).
+     * `flowRect`: x, y, width, height of the view in `flowColour` (all 0: same as `rect`).
+     * `flowFlags`: SQVFR_VECTORS_FLOW_* (0 off, 1 hybrid, 2 flow-only).
+     * `flowThresholdPx`: hybrid override threshold in view pixels (<= 0: default 1.5).
+     * `flowNearM`, `flowFarM`: hybrid distance gates in metres (<= 0: defaults 2.5 m and 1000 m). */
+    int32_t depthState;
+    int32_t flowColourState;
+    void* flowColour;
+    int32_t flowRect[4];
+    uint32_t flowFlags;
+    float flowThresholdPx;
+    float flowNearM;
+    float flowFarM;
 } SqvfrVectorsView;
 
 /* What vectors_make made (an out struct: its `size` set by the mod). `motion` an ID3D11ShaderResourceView* of the
@@ -1210,6 +1245,15 @@ typedef struct SqvfrVectorsOut {
     int32_t volumesLateCalls;
     int32_t volumesGeneral;
     int32_t volumesThroughParent;
+    /* Appended to ABI 1 (2026-12-21): hybrid optical flow status (0 when off or on an older core).
+     * `flowBackend`: SQVFR_VECTORS_FLOW_BACKEND_* (0 none, 1 NVOFA D3D12, 2 D3D12 compute fallback).
+     * `flowActive`: 1 when optical flow ran and merged into `motion` this frame, 0 when geometric vectors alone.
+     * `flowReplacedPct`: 0-100 share of pixels overridden by flow (-1 if not read back yet).
+     * `flowReserved`: 0 (keeps struct size a multiple of 8). */
+    int32_t flowBackend;
+    int32_t flowActive;
+    int32_t flowReplacedPct;
+    int32_t flowReserved;
 } SqvfrVectorsOut;
 
 /* The upscaler service (appended to ABI 1, 2026-12-16; SqvfrHost::upscale_*): a view's colour, depth, motion vectors and

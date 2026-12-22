@@ -19,6 +19,7 @@
 
 #include "layer/framegen.h"
 #include "layer/framegen_d3d12.h"
+#include "engine/d3d12_vectors.h"
 #include "layer/framegen_warp.h"
 #include "layer/ini_diff.h"
 #include "engine/dlss_views_shaders.h"
@@ -355,6 +356,31 @@ int SIM_QVFR_TEST_MAIN() {
         check(run.rt.violations == 0 && run.gameErrors == 0 && increasing && s.generated + s.missed == 100 &&
                   s.splitHandoffs == s.missed,
               "split, some frames past two periods: the order kept, display times only move on, misses handed over");
+    }
+    {  // Split threads, late-frame cover (ACE on Pimax: skippedReturnsAtCall = true): a 1.6-period spike generates a
+       // cover frame on the ending thread instead of missing and starving the next frame to one period.
+        Run run(true);
+        run.rt.skippedReturnsAtCall = true;
+        run.pacer.cover = true;
+        for (int i = 0; i < 200; ++i)
+            run.split_frame(kPeriod * 3 / 10, true, i >= 10 && i % 10 == 5 ? kPeriod * 16 / 10 : 0);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        bool increasing = true;
+        for (size_t i = 1; i < run.rt.shown.size(); ++i)
+            increasing &= run.rt.shown[i] > run.rt.shown[i - 1];
+        check(run.rt.violations == 0 && run.gameErrors == 0 && increasing,
+              "split cover: the runtime's order kept, no errors, display times only move on");
+        check(s.missed == 0 && s.covered >= 15 && s.generated == 200 && s.splitHandoffs == 0,
+              "split cover: every refresh-late frame covered on the ending thread, zero missed slots");
+    }
+    {  // Split threads, a stall past kCoverPeriods (3.6 periods): still missed and handed over, never covered.
+        Run run(false);
+        run.pacer.cover = true;
+        for (int i = 0; i < 50; ++i)
+            run.split_frame(i % 10 == 5 ? kPeriod * 36 / 10 : kPeriod * 13 / 10);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        check(run.rt.violations == 0 && run.gameErrors == 0 && s.covered == 0 && s.missed == 5 && s.splitHandoffs == 5,
+              "split cover: a stall past 2.5 periods still misses and hands over");
     }
     {  // Split threads, a runtime that hands a skipped slot's state back at once: the game held to its wake-up on its
        // own thread (split_wait), not the ending thread.
@@ -752,6 +778,36 @@ int SIM_QVFR_TEST_MAIN() {
               "settled on a far pixel of another motion than q's near one: disoccluded, suppressed");
         const WarpSample kept = warp_gather({55, 0}, push, distance, warp_thresholds(0));
         check(!kept.suppressed && close_to(kept.from.x, 40, 1e-6), "suppression off: the far pixel read");
+        // Background-preferred disocclusion (framegen_disocclusion_bg=1): keeps the farther background pixel read(p)
+        // instead of blending back to read(q) (ghosting the departed foreground).
+        const WarpSample bgFill = warp_gather({55, 0}, push, distance, warp_thresholds(90), true);
+        check(!bgFill.suppressed && close_to(bgFill.from.x, 40, 1e-6) && bgFill.blend < 0.01f,
+              "disocclusionBg: settled far background kept instead of ghosting foreground q");
+        // Unsettled same-depth gather still suppresses back to q even with disocclusionBg=true.
+        const WarpThresholds t90 = warp_thresholds(90);
+        check(warp_blend(t90.residualPx * 2.0f, 0.0f, 1.0f, t90, true) == 1.0f &&
+                  warp_blend(0.0f, t90.motionPx * 2.0f, t90.depthRatio * 2.0f, t90, true) == 0.0f,
+              "disocclusionBg: unsettled same-depth still blends to q, disoccluded far background keeps p");
+    }
+    {  // 5-sample median for gameInterval + mod frameTimeMs override (warp_game_interval_ns).
+        WarpIntervalMedian m;
+        check(m.median() == 0, "interval median: empty is 0");
+        m.push(22'222'222);
+        m.push(22'222'222);
+        m.push(65'000'000);  // single-frame hitch rejected by median
+        m.push(22'222'222);
+        m.push(22'222'222);
+        check(m.median() == 22'222'222, "interval median: single-frame spike rejected");
+        m.push(500'000'000);  // > 250 ms stall ignored
+        check(m.median() == 22'222'222, "interval median: long stall ignored");
+        check(warp_game_interval_ns(16.5f, 22'222'222) == 16'500'000,
+              "game interval: valid mod frameTimeMs overrides beginNs median");
+        check(warp_game_interval_ns(0.0f, 22'222'222) == 22'222'222 &&
+                  warp_game_interval_ns(200.0f, 22'222'222) == 22'222'222,
+              "game interval: 0 or out-of-range mod frameTimeMs falls back to median");
+    }
+    {  // Native D3D12 warp selftest: kWarpShader entry points compile and PSR barrier logic skips redundant transitions.
+        check(framegen_d3d12_native_selftest(), "D3D12 native warp: shaders compile and barrier logic passes");
     }
     {  // The shaders compile (the warp's, and frame generation's vectors in engine/dlss_views_shaders.h).
         const auto compiles = [](const char* source, size_t size, const char* entry, const char* profile) {
@@ -1677,5 +1733,9 @@ int SIM_QVFR_TEST_MAIN() {
         blackContext = nullptr;
         framegen_copy_for_runtime("", false);
     }
+    // Native D3D12 geometric vectors + hybrid optical flow offline WARP gate: verifies 10 km static background,
+    // cockpit headBox protection (0 px error), and moving textured car picked up by hybrid flow.
+    check(simqvfr::d3d12_vectors::selftest_warp(),
+          "d3d12_vectors WARP gate: 10 km background, cockpit headBox (0 px), and moving textured car hybrid flow");
     return test_result();
 }
