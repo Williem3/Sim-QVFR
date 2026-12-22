@@ -6740,6 +6740,299 @@ RWTexture2D<float4> dst : register(u0);
         focus_textures_gates();
         ftDoubled += mv::count(mv::kDoubledDraws) - d0;
     }
+    // Focus textures: two render targets, overlapping draws at different depths, then a read-only depth pass; the eyes
+    // and both focus textures compared with a reference worked out at the focus views' own size (run near the end: its
+    // pipelines and room would move the absolute counts checked before then).
+    auto focus_textures_cases = [&]() {
+        const uint64_t d0 = mv::count(mv::kDoubledDraws);
+        constexpr char kDepthVs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct VOut { float4 pos : SV_Position; nointerpolation uint inst : INSTANCE_INDEX; uint vp : SV_ViewportArrayIndex; };
+VOut main(float2 p : POSITION, uint id : SV_InstanceID) {
+    VOut o;
+    o.pos = float4(p + shift.xy, shift.z, 1.0);
+    o.inst = id >> 1;
+    o.vp = id & 1;
+    return o;
+})";
+        constexpr char kTwoPs[] = R"(
+cbuffer Game : register(b0) { float4 shift; };
+struct POut { float4 a : SV_Target0; float4 b : SV_Target1; };
+POut main(float4 pos : SV_Position) {
+    POut o;
+    o.a = float4(pos.xy, shift.w, 1.0);
+    o.b = float4(pos.yx, shift.w, 2.0);
+    return o;
+})";
+        mv::set_focus_textures(true);
+        mv::focus_textures_settle_ms(0);
+        const auto dvs = dxil::compile_hlsl(kDepthVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        const auto tps = dxil::compile_hlsl(kTwoPs, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC two = pd;
+        two.VS = {dvs.data(), dvs.size()};
+        two.PS = {tps.data(), tps.size()};
+        two.NumRenderTargets = 2;
+        two.RTVFormats[1] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        two.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC ro = two;  // (the read-only depth pass: tested, not written)
+        ro.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        const uint64_t twins0 = mv::count(mv::kTwinsMade), flags0 = mv::focus_cull_counts().flagTwins;
+        ComPtr<ID3D12PipelineState> twoPso, roPso;
+        r.device->CreateGraphicsPipelineState(&two, IID_PPV_ARGS(&twoPso));
+        r.device->CreateGraphicsPipelineState(&ro, IID_PPV_ARGS(&roPso));
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while ((mv::count(mv::kTwinsMade) < twins0 + 2 || mv::focus_cull_counts().flagTwins < flags0 + 2) &&
+               std::chrono::steady_clock::now() < by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool twinsMade =
+            mv::count(mv::kTwinsMade) >= twins0 + 2 && mv::focus_cull_counts().flagTwins >= flags0 + 2;
+        // The second target: another room of the atlas's size; its focus texture made with the set.
+        D3D12_RESOURCE_DESC bdesc = colour->GetDesc();
+        ComPtr<ID3D12Resource> colourB;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&colourB));
+        ComPtr<ID3D12DescriptorHeap> rh, dh;
+        D3D12_DESCRIPTOR_HEAP_DESC hd2{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+        r.device->CreateDescriptorHeap(&hd2, IID_PPV_ARGS(&rh));
+        hd2.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        r.device->CreateDescriptorHeap(&hd2, IID_PPV_ARGS(&dh));
+        const UINT rstep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                   dstep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rts[2] = {rh->GetCPUDescriptorHandleForHeapStart(),
+                                              rh->GetCPUDescriptorHandleForHeapStart()};
+        rts[1].ptr += rstep;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvW = dh->GetCPUDescriptorHandleForHeapStart(), dsvR = dsvW;
+        dsvR.ptr += dstep;
+        D3D12_RENDER_TARGET_VIEW_DESC rv2{};
+        rv2.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        rv2.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        r.device->CreateRenderTargetView(colour.Get(), &rv2, rts[0]);
+        r.device->CreateRenderTargetView(colourB.Get(), &rv2, rts[1]);
+        D3D12_DEPTH_STENCIL_VIEW_DESC dv2{};
+        dv2.Format = DXGI_FORMAT_D32_FLOAT;
+        dv2.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        r.device->CreateDepthStencilView(depth.Get(), &dv2, dsvW);
+        dv2.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        r.device->CreateDepthStencilView(depth.Get(), &dv2, dsvR);
+        // The squares (clip -0.5..0 moved by dx, dy) at depth z, their pixels tagged `tag`; the last one drawn by the
+        // read-only pass.
+        struct Sq {
+            float dx, dy, z, tag;
+        };
+        const Sq sq[4] = {{0, 0, 0.6f, 1}, {0.2f, 0.2f, 0.4f, 2}, {-0.2f, 0.15f, 0.8f, 3}, {0.1f, -0.2f, 0.7f, 4}};
+        auto pass = [&](bool readOnly) {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), twoPso.Get());
+            const float clear[4] = {-1, -1, -1, -1};
+            r.list->OMSetRenderTargets(2, rts, FALSE, &dsvW);
+            r.list->ClearRenderTargetView(rts[0], clear, 0, nullptr);
+            r.list->ClearRenderTargetView(rts[1], clear, 0, nullptr);
+            r.list->ClearDepthStencilView(dsvW, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            r.list->SetGraphicsRootSignature(root.Get());
+            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+            r.list->RSSetScissorRects(2, sc);
+            r.list->RSSetViewports(2, v);
+            r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+            r.list->IASetVertexBuffers(0, 1, &vbv);
+            for (int i = 0; i < 3; ++i) {
+                r.list->SetGraphicsRoot32BitConstants(0, 4, &sq[i], 0);
+                r.list->DrawInstanced(4, 2, 0, 0);
+            }
+            if (readOnly) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Transition = {depth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                D3D12_RESOURCE_STATE_DEPTH_READ};
+                r.list->ResourceBarrier(1, &b);
+                r.list->OMSetRenderTargets(2, rts, FALSE, &dsvR);
+                r.list->SetPipelineState(roPso.Get());
+                r.list->SetGraphicsRoot32BitConstants(0, 4, &sq[3], 0);
+                r.list->DrawInstanced(4, 2, 0, 0);
+                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                r.list->ResourceBarrier(1, &b);
+            }
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        // The reference at a pixel of eye NDC (nx, ny): the tag and depth left by the draws (the read-only one tested,
+        // never written; `noTest`: the control, the depth test left out).
+        auto expect = [&](double nx, double ny, bool readOnly, bool noTest, float& depthOut) {
+            float tag = -1, z = 1;
+            for (int i = 0; i < (readOnly ? 4 : 3); ++i) {
+                const bool in = nx > -0.5 + sq[i].dx && nx < sq[i].dx && ny > -0.5 + sq[i].dy && ny < sq[i].dy;
+                if (!in || (!noTest && !(sq[i].z < z))) continue;
+                tag = sq[i].tag;
+                if (i < 3) z = sq[i].z;
+            }
+            depthOut = z;
+            return tag;
+        };
+        // Wrong pixels of target `t` (0: pos.xy; 1: pos.yx) in an eye atlas slice (focus null) or a focus texture.
+        auto wrong_in = [&](const std::vector<float>& px, UINT w, UINT h, const mv::Geometry* f, int t, bool readOnly,
+                            bool noTest) {
+            int wrong = 0;
+            for (UINT y = 0; y < h; ++y)
+                for (UINT x = 0; x < w; ++x) {
+                    double nx, ny, ex, ey;
+                    if (f) {
+                        const int e = x < f->focusW ? 0 : x < 2 * f->focusW ? 1 : -1;
+                        if (e < 0 || y >= f->focusH) continue;
+                        const double fx = (x - e * f->focusW + 0.5) / f->focusW * 2 - 1,
+                                     fy = 1 - (y + 0.5) / f->focusH * 2;
+                        nx = f->centre[e][0] + f->box * fx, ny = f->centre[e][1] + f->box * fy;
+                        ex = e * kEye + (nx + 1) * kEye / 2, ey = (1 - ny) * kEye / 2;
+                    } else {
+                        const UINT e = x / kEye;
+                        nx = (x - e * kEye + 0.5) / kEye * 2 - 1, ny = 1 - (y + 0.5) / kEye * 2;
+                        ex = x + 0.5, ey = y + 0.5;
+                    }
+                    float z = 1;
+                    const float tag = expect(nx, ny, readOnly, noTest, z);
+                    const float* c = &px[(size_t(y) * w + x) * 4];
+                    const double a = t ? ey : ex, b = t ? ex : ey;
+                    const bool ok = tag < 0 ? c[0] == -1.0f
+                                            : close_to(c[0], a, 1e-2) && close_to(c[1], b, 1e-2) && c[2] == tag &&
+                                                  c[3] == float(t + 1);
+                    wrong += ok ? 0 : 1;
+                }
+            return wrong;
+        };
+        mv::Geometry big = g;
+        big.eyeW = big.eyeH = kEye;
+        mv::focus_size(big, 3.0, 0);
+        mv::Geometry capped = big;
+        mv::frame_from(g, 3.0, 0);
+        uint32_t fw = 0, fh = 0;
+        mv::focus_textures_size(fw, fh);
+        big.focusW = fw, big.focusH = fh, big.capped = false;
+        ComPtr<ID3D12Resource> ta = mv::focus_texture_of(colour.Get()), tb = mv::focus_texture_of(colourB.Get()),
+                               td2 = mv::focus_texture_of(depth.Get());
+        int wrong[2][3] = {{-1, -1, -1}, {-1, -1, -1}}, eyes[2][2] = {{-1, -1}, {-1, -1}}, errs[2] = {-1, -1};
+        int ctlCapped = 0, ctlNoTest = 0, ctlReadOnlyIgnored = 0;
+        for (int ro2 = 0; ro2 < 2 && ta && tb && td2 && twinsMade; ++ro2) {
+            pass(ro2 != 0);
+            pass(ro2 != 0);  // (the second recording: every twin bound since the first)
+            UINT w = 0, h = 0;
+            auto floats = [&](ID3D12Resource* t2, UINT bpp) {
+                const std::vector<uint8_t> b = read_sub0(r, t2, D3D12_RESOURCE_STATE_COMMON, bpp, w, h);
+                std::vector<float> f(b.size() / 4);
+                std::memcpy(f.data(), b.data(), b.size());
+                return f;
+            };
+            const std::vector<float> pa = floats(ta.Get(), 16), pb = floats(tb.Get(), 16), pz = floats(td2.Get(), 4);
+            wrong[ro2][0] = wrong_in(pa, w, h, &big, 0, ro2 != 0, false);
+            wrong[ro2][1] = wrong_in(pb, w, h, &big, 1, ro2 != 0, false);
+            int zWrong = 0;  // (the depth texture: the three written draws' depth, never the read-only one's)
+            for (UINT y = 0; y < fh; ++y)
+                for (UINT x = 0; x < 2 * fw; ++x) {
+                    const int e = x < fw ? 0 : 1;
+                    const double fx = (x - e * fw + 0.5) / fw * 2 - 1, fy = 1 - (y + 0.5) / fh * 2;
+                    float z = 1;
+                    expect(big.centre[e][0] + big.box * fx, big.centre[e][1] + big.box * fy, ro2 != 0, false, z);
+                    zWrong += pz[size_t(y) * w + x] == z ? 0 : 1;
+                }
+            wrong[ro2][2] = zWrong;
+            eyes[ro2][0] = wrong_in(read_slice(r, colour.Get(), 0), kAtlasW, kEye, nullptr, 0, ro2 != 0, false);
+            eyes[ro2][1] = wrong_in(read_slice(r, colourB.Get(), 0), kAtlasW, kEye, nullptr, 1, ro2 != 0, false);
+            errs[ro2] = errors(ro2 ? "focus textures: read-only depth" : "focus textures: two targets, depth test");
+            if (ro2) {
+                ctlCapped = wrong_in(pa, w, h, &capped, 0, true, false);
+                ctlNoTest = wrong_in(pa, w, h, &big, 0, true, true);
+                ctlReadOnlyIgnored = wrong_in(pa, w, h, &big, 0, false, false);  // (as if the last draw were left out)
+            }
+        }
+        const bool depthOk = twinsMade && wrong[0][0] == 0 && wrong[0][1] == 0 && wrong[0][2] == 0 && eyes[0][0] == 0 &&
+                             eyes[0][1] == 0 && errs[0] == 0;
+        const bool roOk = wrong[1][0] == 0 && wrong[1][1] == 0 && wrong[1][2] == 0 && eyes[1][0] == 0 &&
+                          eyes[1][1] == 0 && errs[1] == 0;
+        std::printf(
+            "d3d12 multiview gate focus-textures targets-depth: twins=%d size=%ux%u target0/target1/depth wrong "
+            "%d/%d/%d eyes %d/%d errors=%d -> %s\n",
+            twinsMade, fw, fh, wrong[0][0], wrong[0][1], wrong[0][2], eyes[0][0], eyes[0][1], errs[0],
+            depthOk ? "PASS" : "CHECK (see the numbers)");
+        std::printf(
+            "d3d12 multiview gate focus-textures read-only-depth: target0/target1/depth wrong %d/%d/%d eyes %d/%d "
+            "errors=%d -> %s\n",
+            wrong[1][0], wrong[1][1], wrong[1][2], eyes[1][0], eyes[1][1], errs[1], roOk ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate focus-textures targets-depth control: the capped size %d, no depth test %d, the "
+            "read-only draw left out %d wrong -> %s\n",
+            ctlCapped, ctlNoTest, ctlReadOnlyIgnored,
+            ctlCapped > 0 && ctlNoTest > 0 && ctlReadOnlyIgnored > 0 ? "FAIL as it must" : "CHECK (one matched)");
+        check(depthOk && roOk && ctlCapped > 0 && ctlNoTest > 0 && ctlReadOnlyIgnored > 0,
+              "focus textures: two render targets, overlapping draws' depth test and a read-only depth pass drawn "
+              "into the focus textures at their size, exact; the eyes as drawn");
+        {  // Per-eye draws (stage 2): each eye's draw made again into its focus view, in the focus texture.
+            mv::set_stages(mv::kStagePost | mv::kStagePerEye, true);
+            const auto vs1 =
+                dxil::compile_hlsl(kOneViewVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC one = pd;
+            one.VS = {vs1.data(), vs1.size()};
+            ComPtr<ID3D12PipelineState> eyePso;
+            r.device->CreateGraphicsPipelineState(&one, IID_PPV_ARGS(&eyePso));
+            auto eyes_pass = [&]() {
+                r.allocator->Reset();
+                r.list->Reset(r.allocator.Get(), eyePso.Get());
+                const float clear[4] = {-1, -1, -1, -1};
+                r.list->OMSetRenderTargets(1, &rts[0], FALSE, &dsvW);
+                r.list->ClearRenderTargetView(rts[0], clear, 0, nullptr);
+                r.list->ClearDepthStencilView(dsvW, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                r.list->SetGraphicsRootSignature(root.Get());
+                const float shift[4] = {};
+                r.list->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+                r.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+                r.list->IASetVertexBuffers(0, 1, &vbv);
+                for (int e = 0; e < 2; ++e) {
+                    const D3D12_VIEWPORT v{float(e * kEye), 0, float(kEye), float(kEye), 0, 1};
+                    const D3D12_RECT sc{LONG(e * kEye), 0, LONG((e + 1) * kEye), LONG(kEye)};
+                    r.list->RSSetViewports(1, &v);
+                    r.list->RSSetScissorRects(1, &sc);
+                    r.list->DrawInstanced(4, 1, 0, 0);
+                }
+                r.list->Close();
+                ID3D12CommandList* lists[] = {r.list.Get()};
+                r.queue->ExecuteCommandLists(1, lists);
+                r.wait();
+            };
+            const uint64_t pe0 = mv::count(mv::kPerEyeDoubled);
+            for (int f = 0; f < 60 && mv::count(mv::kPerEyeDoubled) == pe0; ++f) {
+                eyes_pass();
+                mv::frame_from(g, 3.0, 0);
+                if (mv::count(mv::kPerEyeDoubled) == pe0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            const uint64_t pe1 = mv::count(mv::kPerEyeDoubled);
+            eyes_pass();
+            const bool doubled = mv::count(mv::kPerEyeDoubled) == pe1 + 2 && pe1 > pe0;
+            UINT w = 0, h = 0;
+            int peWrong = -1, peCtl = 0;
+            if (ComPtr<ID3D12Resource> t = mv::focus_texture_of(colour.Get())) {
+                const std::vector<uint8_t> b = read_sub0(r, t.Get(), D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+                std::vector<float> f(b.size() / 4);
+                std::memcpy(f.data(), b.data(), b.size());
+                peWrong = wrong_focus_in(f, w, h, big);
+                peCtl = wrong_focus_in(f, w, h, capped);
+            }
+            const int peErr = errors("focus textures: per-eye draws");
+            const bool peOk = doubled && peWrong == 0 && peErr == 0;
+            std::printf(
+                "d3d12 multiview gate focus-textures per-eye: made again=%llu focus wrong=%d (%ux%u) errors=%d -> %s\n",
+                static_cast<unsigned long long>(mv::count(mv::kPerEyeDoubled) - pe1), peWrong, w, h, peErr,
+                peOk ? "PASS" : "CHECK (see the numbers)");
+            std::printf("d3d12 multiview gate focus-textures per-eye control: the capped size, %d wrong -> %s\n", peCtl,
+                        peCtl > 0 ? "FAIL as it must" : "CHECK (it matched)");
+            check(peOk && peCtl > 0, "focus textures: per-eye draws made again into the focus texture at its size");
+            mv::set_stages(0, true);
+        }
+        mv::set_focus_textures(false);
+        mv::focus_textures_settle_ms(500);
+        mv::frame_from(g, 1.0, 0);
+        ftDoubled += mv::count(mv::kDoubledDraws) - d0;
+    };
 
     // The disk cache: the same shaders again come from it.
     const mv::TwinShaders t = mv::twin_shaders(pd.VS, pd.PS, 999, 0, cache);
@@ -7695,12 +7988,13 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                 std::vector<float> s0, s1;
                 int errors;
             };
+            double picDensity = 1.0;  // (the focus textures' case: 3, past what the eye holds)
             auto picture = [&](uint32_t mode, uint32_t proof, const mv::FocusCullTest& t, const char* what) {
                 mv::set_focus_cull(mode, proof, t);
                 for (int frame = 0; frame < 2; ++frame) {  // (a second frame: the first may still learn)
                     visibility(false);                     // (one frame: its culling, then its draws)
                     draws();
-                    mv::frame_from(g, 1.0, 0);
+                    mv::frame_from(g, picDensity, 0);
                 }
                 return Picture{read_slice(r, colour.Get(), 0), read_slice(r, colour.Get(), 1), errors(what)};
             };
@@ -8147,6 +8441,59 @@ VOut main(float2 p : POSITION, float2 centre : CENTRE, uint id : SV_InstanceID) 
                         ld1 > 0 && ld0 == 0 ? "FAIL as it must" : "CHECK (the straddler survived half a box)");
             check(ld1 > 0 && ld0 == 0,
                   "focus cull stage 3 control: half a box loses the straddler from the focus views");
+            {  // Focus textures (a size past the eye) with focus culling: split lists (mode 2) and the focus
+                // ExecuteIndirects from our culled commands (mode 1) into the textures, against the same frame drawn
+                // with culling off (every stereo draw split by the textures' own route) at that size.
+                mv::set_focus_textures(true);
+                mv::focus_textures_settle_ms(0);
+                picDensity = 3.0;
+                auto tex = [&]() {
+                    std::vector<float> f;
+                    if (ComPtr<ID3D12Resource> t = mv::focus_texture_of(colour.Get())) {
+                        UINT w = 0, h = 0;
+                        const std::vector<uint8_t> b = read_sub0(r, t.Get(), D3D12_RESOURCE_STATE_COMMON, 16, w, h);
+                        f.resize(b.size() / 4);
+                        std::memcpy(f.data(), b.data(), b.size());
+                    }
+                    return f;
+                };
+                picture(0, 0, plain, "focus textures, cull: warm-up");
+                const Picture refPic = picture(0, 0, plain, "focus textures, cull: off");
+                const std::vector<float> ref = tex();
+                const mv::FocusCullCounts f0 = mv::focus_cull_counts();
+                const Picture splitPic = picture(2, 0, plain, "focus textures, cull: split");
+                const std::vector<float> splitTex = tex();
+                const mv::FocusCullCounts f1 = mv::focus_cull_counts();
+                const Picture culledPic = picture(1, 2, plain, "focus textures, cull: culled");
+                const std::vector<float> culledTex = tex();
+                const mv::FocusCullCounts f2 = mv::focus_cull_counts(true);
+                const Picture lostPic = picture(1, 2, narrowTest, "focus textures, cull: margin 0.5 (control)");
+                const std::vector<float> lostTex = tex();
+                uint32_t fw = 0, fh = 0;
+                mv::focus_textures_size(fw, fh);
+                const int sDiff = differ(ref, splitTex), cDiff = differ(ref, culledTex), lDiff = differ(ref, lostTex);
+                const int e0 = differ(doubledRoute.s0, refPic.s0) + differ(doubledRoute.s0, splitPic.s0) +
+                               differ(doubledRoute.s0, culledPic.s0);
+                const int errs = refPic.errors + splitPic.errors + culledPic.errors + lostPic.errors;
+                const uint64_t splitN = f1.splitIndirect - f0.splitIndirect, culledN = f2.splitCulled - f1.splitCulled;
+                const bool ftOk = fw == 96 && !ref.empty() && drawn(ref) > 0 && sDiff == 0 && cDiff == 0 && e0 == 0 &&
+                                  splitN == 8 && culledN == 8 && errs == 0;
+                std::printf(
+                    "d3d12 multiview gate focus-textures cull: size=%ux%u drawn=%d px; split differs %d, culled "
+                    "differs %d from culling off; eyes differ %d; split ExecuteIndirects=%llu culled=%llu errors=%d -> %s\n",
+                    fw, fh, drawn(ref), sDiff, cDiff, e0, static_cast<unsigned long long>(splitN),
+                    static_cast<unsigned long long>(culledN), errs, ftOk ? "PASS" : "CHECK (see the numbers)");
+                std::printf(
+                    "d3d12 multiview gate focus-textures cull control: margin 0.5, the texture differs %d -> %s\n",
+                    lDiff, lDiff > 0 ? "FAIL as it must" : "CHECK (the straddler survived half a box)");
+                check(ftOk && lDiff > 0,
+                      "focus textures with focus culling: split lists and culled ExecuteIndirects draw the focus "
+                      "textures as culling off does, the eyes as the doubled route");
+                picDensity = 1.0;
+                mv::set_focus_textures(false);
+                mv::focus_textures_settle_ms(500);
+                picture(1, 2, plain, "focus textures, cull: off again");
+            }
             for (const char* needle : {"focus-flag twin", "the first focus ExecuteIndirect drawn from our culled",
                                        "focus cull split on: last second"})
                 std::printf("     log: %s\n", log_last(needle).c_str());
@@ -14337,6 +14684,7 @@ float4 main(float4 pos : SV_Position) : SV_Target { return float4(0.271828, 0.31
                                               IID_PPV_ARGS(&depth));
             r.device->CreateDepthStencilView(depth.Get(), &dv, dsv);
         }
+        focus_textures_cases();
         const auto settle = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::doubling_counts().pending > 0 && std::chrono::steady_clock::now() < settle)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));  // (the launch-cost pipelines' twins)
