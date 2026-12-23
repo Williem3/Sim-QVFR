@@ -1129,7 +1129,8 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
         f.jitter[c] = std::isfinite(a.jitter[c]) ? a.jitter[c] : 0.0f;
         f.motionScale[c] = std::isfinite(a.motionScale[c]) ? a.motionScale[c] : 0.0f;
     }
-    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET);
+    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET |
+                         SQVFR_FOCUS_AA_GAME_FSR);  // (_GAME_FSR appended 2026-12-22: never set by an older mod)
     auto pos = [](float v) { return std::isfinite(v) && v > 0 ? v : 0.0f; };
     f.frameMs = pos(a.frameMs);
     f.cameraNear = pos(a.cameraNear);
@@ -1217,13 +1218,15 @@ static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
                   int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
                   int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
                   int{SQVFR_FOCUS_AA_AUTO} == int{mv12::kFocusAaAuto} &&
+                  int{SQVFR_FOCUS_AA_GAME_FSR} == int{mv12::kFocusAaGameFsr} &&
                   int{SQVFR_MV12_FOCUS_AA} == int{mv12::kFocusAa} &&
                   int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets},
               "the ABI's focus AA flags and counters are mv12's");
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{mv12::kFocusFsrPastGuard} &&
                   int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
                   int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
@@ -1344,6 +1347,14 @@ int32_t mv12_focus_upscale_wait(int32_t eye, int32_t why) {
     }
     return 1;
 }
+static int32_t mv12_focus_aa_restart() {
+    try {
+        mv12::focus_aa_restart();
+    } catch (...) {
+        return 0;
+    }
+    return 1;
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1380,7 +1391,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_drawn_eye_region,
                                               mv12_set_live_constants,
                                               mv12_list_eye_region,
-                                              mv12_focus_upscale_wait};
+                                              mv12_focus_upscale_wait,
+                                              mv12_focus_aa_restart};
     return &table;
 }
 

@@ -3964,7 +3964,7 @@ void d3d12_multiview_append() {
         const bool olderReaches =
             offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) <= olderCore.size;
         const bool appended = offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) ==
-                              sizeof(SqvfrD3D12MultiView);
+                              offsetof(SqvfrD3D12MultiView, focus_aa_restart);  // (the next append follows it)
         const int32_t good = t->focus_upscale_wait ? t->focus_upscale_wait(0, SQVFR_FOCUS_WAIT_BUDGET) : -1;
         const int32_t badEye = t->focus_upscale_wait ? t->focus_upscale_wait(2, SQVFR_FOCUS_WAIT_BUDGET) : -1;
         const int32_t badWhy = t->focus_upscale_wait ? t->focus_upscale_wait(1, 9) : -1;
@@ -3982,6 +3982,51 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate focus-upscale-wait control: the table read at this core's size reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_upscale_wait");
+    }
+    {  // The game's FSR handed over (appended 2026-12-22): focus_aa_restart after focus_upscale_wait, the table's new
+        // end; SQVFR_FOCUS_AA_GAME_FSR (32) kept by this core's reading of the inputs, never set by an older mod (its
+        // struct, cut before `flags` or with the flags it knew, reads as before: no bit, the start's vector scale);
+        // the FSR past-guard counter after the MSAA resolves; the menu's FSR words 4 and 5 after FSR.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa_restart));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) ==
+                              sizeof(SqvfrD3D12MultiView);
+        const int32_t restarted = t->focus_aa_restart ? t->focus_aa_restart() : -1;
+        SqvfrFocusAaInputs fsrIn{sizeof(SqvfrFocusAaInputs)};
+        fsrIn.eye = 1;
+        fsrIn.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_GAME_FSR;
+        fsrIn.motionScale[0] = 1816.0f, fsrIn.motionScale[1] = 1458.0f;
+        SqvfrFocusAaInputs olderMod = fsrIn;  // (what a mod built before it sends: the flags it knew)
+        olderMod.flags = SQVFR_FOCUS_AA_HDR;
+        const auto readFsr = simqvfr::mod_api::mv12_focus_aa_args(&fsrIn);
+        const auto readOlder = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        const bool flag = (readFsr.flags & simqvfr::mv12::kFocusAaGameFsr) != 0 &&
+                          (readOlder.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 && readFsr.motionScale[0] == 1816.0f;
+        const bool counter = int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 &&
+                             t->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) == 0;
+        SqvfrFocusDlssState native = sqvfr::sized<SqvfrFocusDlssState>(), below = native, junk = native;
+        native.gameAa = SQVFR_GAME_AA_FSR_NATIVE, below.gameAa = SQVFR_GAME_AA_FSR_BELOW, junk.gameAa = 6;
+        const bool words = SQVFR_GAME_AA_FSR_NATIVE == SQVFR_GAME_AA_FSR + 1 &&
+                           SQVFR_GAME_AA_FSR_BELOW == SQVFR_GAME_AA_FSR_NATIVE + 1 &&
+                           simqvfr::mod_api::from_c(native).gameAa == SQVFR_GAME_AA_FSR_NATIVE &&
+                           simqvfr::mod_api::from_c(below).gameAa == SQVFR_GAME_AA_FSR_BELOW &&
+                           simqvfr::mod_api::from_c(junk).gameAa == SQVFR_GAME_AA_UNKNOWN;
+        const bool ok = !olderReaches && appended && restarted == 1 && flag && counter && words;
+        std::printf(
+            "mod_api gate focus-aa-restart: older core reaches=%d; appended=%d; restart=%d; game fsr flag kept=%d "
+            "(older mod's read without it); past-guard counter 60=%d; menu words 4,5=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, restarted, flag ? 1 : 0, counter ? 1 : 0, words ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: focus_aa_restart appended after focus_upscale_wait; an older core doesn't reach it; "
+              "the game FSR flag read only when set (an older mod's inputs as before); the counter and words appended");
+        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) <=
+                                  static_cast<size_t>(t->size);
+        std::printf("mod_api gate focus-aa-restart control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_aa_restart");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

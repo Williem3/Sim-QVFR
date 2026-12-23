@@ -396,6 +396,8 @@ struct ListState {
         float told[2] = {};             // the jitter the mod told (eye render px), when `hasTold`
         bool hasTold = false;
         ID3D12Resource* exposure = nullptr;  // the game's exposure texture (the mod's), if any
+        bool gameFsr = false;  // the game's own FSR dispatch (kFocusAaGameFsr): its told vector scale below
+        float scale[2] = {1, 1};
     } aaArm[2];
     bool aaRan[2] = {};
     uint64_t projFrame = 0;        // the frame (+1) this list's stereo draws were recorded in (focus_aa's jitter)

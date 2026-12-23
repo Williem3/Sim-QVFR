@@ -166,6 +166,30 @@
                                 liveWorking += mv::focus_aa_fsr_for_tests(0, fsrOn) + mv::focus_aa_fsr_for_tests(1, fsrOn);
                             }
                             const int lateWrong = notAa();
+                            {  // The game's upscaler changed (focus_aa_restart): the rule and both histories start over.
+                                bool histBefore[2] = {}, histAfter[2] = {};
+                                const bool workedBefore = mv::focus_aa_mod_worked_for_tests(0, histBefore[0]) &&
+                                                          mv::focus_aa_mod_worked_for_tests(1, histBefore[1]);
+                                mv::focus_aa_restart();
+                                const bool workedAfter = mv::focus_aa_mod_worked_for_tests(0, histAfter[0]) ||
+                                                         mv::focus_aa_mod_worked_for_tests(1, histAfter[1]);
+                                const bool restarted = workedBefore && histBefore[0] && histBefore[1] && !workedAfter &&
+                                                       !histAfter[0] && !histAfter[1];
+                                std::printf(
+                                    "d3d12 multiview gate focus aa restart (service): the mod's upscaler worked "
+                                    "before=%d (histories %d,%d); after the restart worked=%d histories %d,%d -> %s\n",
+                                    workedBefore ? 1 : 0, histBefore[0] ? 1 : 0, histBefore[1] ? 1 : 0,
+                                    workedAfter ? 1 : 0, histAfter[0] ? 1 : 0, histAfter[1] ? 1 : 0,
+                                    restarted ? "PASS" : "CHECK");
+                                std::printf(
+                                    "d3d12 multiview gate focus aa restart (service) control: before it, FSR "
+                                    "refused there=%d -> %s\n",
+                                    workedBefore ? 1 : 0, workedBefore ? "FAIL as it must" : "CHECK");
+                                check(restarted && workedBefore,
+                                      "focus aa restart: the no-FSR-after-the-mod rule and both histories start over");
+                                late.worked[0] = late.worked[1] = false;  // (its reset told after a restart: due)
+                                frame(densities[1], acePso.Get(), true);  // (the mod's upscaler works again)
+                            }
                             mv::set_focus_upscaler(nullptr, nullptr);  // (FSR wanted again: made again)
                             if (fsrSteps) frame(densities[1], acePso.Get(), true);
                             const int liveRemoved =

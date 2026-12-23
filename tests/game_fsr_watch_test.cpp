@@ -248,6 +248,26 @@ void pure_jitter_and_ours() {
           "the per-second line counts the game's per context and ours skipped");
 }
 
+// The observer's record: what it was told, and that each call came after the stub (AMD's function) had run.
+int seenCreates = 0, seenDispatches = 0, seenDispatchKnown = 0, seenDestroys = 0;
+unsigned seenMaxRender = 0, seenRender = 0;
+bool seenCreateKnown = false, seenAfterReturn = true;
+void observed(const Seen& seen) {
+    if (seen.kind == Seen::kCreate) {
+        ++seenCreates;
+        seenCreateKnown = seen.createKnown, seenMaxRender = seen.maxRender.width;
+        seenAfterReturn = seenAfterReturn && stubCreate.calls == 1;
+    } else if (seen.kind == Seen::kDispatch) {
+        ++seenDispatches;
+        seenDispatchKnown += seen.createKnown && seen.maxUpscale.width == 128 ? 1 : 0;
+        seenRender = seen.dispatch ? seen.dispatch->render.width : 0;
+        seenAfterReturn = seenAfterReturn && stubDispatch.calls == seenDispatches;
+    } else {
+        ++seenDestroys;
+        seenAfterReturn = seenAfterReturn && stubDestroy.calls == 1;
+    }
+}
+
 void detours() {
     using Create = uint32_t (*)(void**, const Header*, const void*);
     using Destroy = uint32_t (*)(void**, const void*);
@@ -261,6 +281,7 @@ void detours() {
     set_our_ranges(nullptr, 0);  // (this program's calls stand for the game's)
     check(watch_module(self, "the test's own exports"), "the stub exports are hooked");
     const Totals before = totals();
+    set_observer(&observed);  // (the after-dispatch observer: told each call after AMD's function returned)
 
     CreateUpscale up{};
     up.header.type = kTypeCreateUpscale, up.maxRenderSize = {64, 64}, up.maxUpscaleSize = {128, 128};
@@ -287,7 +308,17 @@ void detours() {
     check(destroy(&context, &cb) == 7u && stubDestroy.context == &context && stubDestroy.memCb == &cb,
           "destroy: the stub's own result and the game's arguments passed through");
 
+    set_observer(nullptr);
+    const bool observedOk = seenCreates == 1 && seenCreateKnown && seenMaxRender == 64 && seenDispatches == 5 &&
+                            seenDispatchKnown == 5 && seenRender == 64 && seenDestroys == 1 && seenAfterReturn;
+    std::printf(
+        "ace gate fsr-observer: creates %d (made for %u, known %d), dispatches %d (%d with the creation known, "
+        "renderSize %u), destroys %d, each after the original returned=%d -> %s\n",
+        seenCreates, seenMaxRender, seenCreateKnown ? 1 : 0, seenDispatches, seenDispatchKnown, seenRender,
+        seenDestroys, seenAfterReturn ? 1 : 0, observedOk ? "PASS" : "CHECK");
+    check(observedOk, "observer: every game call told after the original returned, with its context's creation");
     const Totals game = totals();
+    check(game.gameUpscales - before.gameUpscales == 5, "the game's upscale dispatches counted (its FSR running)");
     check(game.gameCreates - before.gameCreates == 1 && game.gameDispatches - before.gameDispatches == 5 &&
               game.gameDestroys - before.gameDestroys == 1 && game.ours == before.ours,
           "the game's calls counted as the game's");

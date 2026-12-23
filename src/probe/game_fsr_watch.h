@@ -357,6 +357,10 @@ struct ContextWatch {
     bool jitterSaid = false;
     uint32_t changeLines = 0, changeLinesSecond = 0;
     uint64_t changesUnlogged = 0;  // this second
+    // Its creation as seen (false: made before the watch was on), for an observer (game_fsr.h set_observer).
+    bool createKnown = false;
+    Dimensions maxRender{}, maxUpscale{};
+    uint32_t createFlags = 0;
 };
 
 struct Decision {

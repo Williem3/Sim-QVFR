@@ -281,6 +281,13 @@ inline bool focus_fsr_let_go(bool strict, bool upscaled, bool haveContext) {
     return strict && upscaled && haveContext;
 }
 
+// An FSR context's bytes for the memory guard: AMD's own answer when it gave one, else about what a context took when
+// measured (178 MB at 1866 x 1498 out: ~64 bytes an output pixel), rounded up.
+inline constexpr uint64_t kFsrBytesPerOutputPixel = 68;
+inline uint64_t fsr_context_bytes(bool asked, uint64_t queried, uint32_t outW, uint32_t outH) {
+    return asked && queried ? queried : kFsrBytesPerOutputPixel * outW * outH;
+}
+
 // Why a focus view's history goes (FSR's reset), or kAaKeep. The box's move since the last evaluation, in focus pixels
 // (`shift`: what a still point moved, added to every motion vector: (origin now - origin then) x density).
 enum FocusAaReset : int { kAaKeep = 0, kAaFirst, kAaSize, kAaDensity, kAaJump, kAaGame, kAaResets };
@@ -290,6 +297,12 @@ struct FocusAaHistory {
     bool have = false;
     FocusPlace last;
 };
+// The game's upscaler changed (the mod's focus_aa_restart): a view's history goes, and the rule of focus_fsr_wanted (no
+// FSR once the mod's upscaler worked there) starts over: FSR runs where the mod's declines until it works again.
+inline void focus_aa_start_again(bool& modWorked, FocusAaHistory& history) {
+    modWorked = false;
+    history = {};
+}
 // `jumpShare`: a box move over this share of the focus view's width (or height) resets instead of reprojecting.
 inline int focus_aa_reset(const FocusAaHistory& h, const FocusPlace& now, bool gameReset, double jumpShare,
                           float (&shift)[2]) {
