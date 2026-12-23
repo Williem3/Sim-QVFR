@@ -527,8 +527,7 @@ bool game_picker_press(Ctl id, int) {
 }
 
 void more_games_group(Body& b) {
-    if (app.gamesIndex == 0 && b.drawing())
-        read_games_index();
+    if (app.gamesIndex == 0 && b.drawing() && !app.searchIndexing) read_games_index();
     b.boxed(tr(L"More games from Sim-QVFR"), [](Body& in) {  // a panel section: its rows in a card
         if (test_releases_on())
             in.note(tr(L"TEST BUILD: games come from a local test folder, not GitHub, and aren’t signed."));

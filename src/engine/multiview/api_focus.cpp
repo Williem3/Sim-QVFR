@@ -762,6 +762,13 @@ void mask_test_name(ID3D12Resource* r) {
     maskNamed.insert(r);
     mask_note_named(r);
 }
+void mask_test_hold(ID3D12Resource* r) {
+    if (!r) return;
+    std::lock_guard<std::mutex> lock(maskLock);
+    Produced& p = maskProduced[r];
+    p.ref = r;
+    p.frame = p.held = frames.load(std::memory_order_relaxed) + 1;
+}
 bool mask_test_named(ID3D12Resource* r) {
     std::lock_guard<std::mutex> lock(maskLock);
     mask_forget_drain();

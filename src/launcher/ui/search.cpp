@@ -67,10 +67,22 @@ void match() {
 // Where a result is: "Picture › Resolution · Field of view crop".
 std::wstring where(const SearchEntry& e) {
     std::wstring s = std::wstring(tab_label(tab_of(e.pane)));
-    if (e.panel != PanelKind::None)
+    if (e.panel == PanelKind::Settings && e.settingsTab >= 0) {
+        std::vector<std::wstring> tabs;
+        settings_tab_items(tabs);
+        s = panel_title(e.panel);
+        const std::wstring tabName =
+            e.settingsTab < static_cast<int>(tabs.size()) ? tabs[static_cast<size_t>(e.settingsTab)] : std::wstring();
+        if (!tabName.empty()) s += L" › " + tabName;
+        if (!e.section.empty() && e.section != e.label && e.section != tabName) s += L" › " + e.section;
+        if (!e.hiddenBy.empty()) s += L", " + trf(L"shows with {setting}", {{L"setting", e.hiddenBy}});
+        return s;
+    }
+    if (e.panel != PanelKind::None) {
         s += L" › " + panel_title(e.panel);
-    else if (tab_pages(tab_of(e.pane)).size() > 1)
+    } else if (tab_pages(tab_of(e.pane)).size() > 1) {
         s += std::wstring(L" › ") + pane_label(static_cast<int>(e.pane));
+    }
     if (!e.section.empty() && e.section != e.label)
         s += L" › " + e.section;
     if (!e.hiddenBy.empty())
@@ -132,7 +144,7 @@ void search_index_pages(float x, float w) {
                     app.searchIndex.push_back({d.label, d.section, p, d.hiddenBy, d.more});
             }
         }
-    // Manage profiles, About and Streaming: their labels open them (Overview's panels; Streaming's from Settings).
+    // Manage profiles, About, Streaming and Settings' four tabs: their labels open them directly.
     for (const PanelKind kind : {PanelKind::Profiles, PanelKind::About, PanelKind::Streaming}) {
         app.drawnLabels.clear();
         app.drawingSection = panel_title(kind);
@@ -142,6 +154,25 @@ void search_index_pages(float x, float w) {
             if (!d.label.empty())
                 app.searchIndex.push_back({d.label, d.section, Pane::Overview, d.hiddenBy, d.more, kind});
     }
+    const int savedSettingsTab = app.settingsTab;
+    app.searchIndexing = true;
+    for (int st = 0; st < 4; ++st) {
+        app.settingsTab = st;
+        app.drawnLabels.clear();
+        app.drawingSection = panel_title(PanelKind::Settings);
+        panel_content(PanelKind::Settings, x, -100000, std::min(w, 672.0f), true);
+        for (const DrawnLabel& d : app.drawnLabels) {
+            const bool known = std::any_of(app.searchIndex.begin(), app.searchIndex.end(), [&](const SearchEntry& e) {
+                return e.panel == PanelKind::Settings && e.settingsTab == st && e.label == d.label &&
+                       e.section == d.section;
+            });
+            if (!d.label.empty() && !known)
+                app.searchIndex.push_back(
+                    {d.label, d.section, Pane::Overview, d.hiddenBy, d.more, PanelKind::Settings, st});
+        }
+    }
+    app.searchIndexing = false;
+    app.settingsTab = savedSettingsTab;
     app.drawingSection.clear();
     app.canvas.pop_clip();
     app.pane = shown;
@@ -203,8 +234,10 @@ void search_card() {
 void jump_to(const SearchEntry& entry) {
     close_search();
     show_page(entry.pane);
-    if (entry.panel != PanelKind::None) {  // in a panel: it opens
+    if (entry.panel != PanelKind::None) {  // in a panel: it opens (on the matching Settings tab when set)
+        if (entry.panel == PanelKind::Settings && entry.settingsTab >= 0) app.settingsTab = entry.settingsTab;
         open_panel(entry.panel);
+        app.panelParent = PanelKind::None;  // opened via search, not nested under Settings
         return;
     }
     if (!entry.more.empty())  // inside a closed More: opened

@@ -521,6 +521,7 @@ void start_mods_update_all(std::function<void()> then) {
 }
 
 void start_mod_add(const std::wstring& zip) {
+    app.settingsTab = 0;  // Mods tab shows staging and result status
     if (app.panel != PanelKind::Settings)
         open_panel(PanelKind::Settings);
     if (app.modsBusy)

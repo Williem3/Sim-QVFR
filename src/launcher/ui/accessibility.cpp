@@ -263,6 +263,8 @@ bool has_focus(const Key& k) {
         return menu_open() && app.popup.hover == k.option;
     if (menu_open())
         return false;
+    if (k.id == kSettingsTab && app.focus == kSettingsTab && app.focusOption < 0)
+        return k.option == std::clamp(app.settingsTab, 0, 3);
     return app.focus == k.id && !counted(k.id) && (k.option < 0 || app.focusOption == k.option);
 }
 
@@ -389,7 +391,12 @@ public:
             const Rect& a = app.panel != PanelKind::None ? app.panelBody : app.scrollArea;
             const bool inPage = info.r.bottom() > a.y && info.r.y < a.bottom();
             const bool chrome = info.r.y < t::kTopbarHeight || info.r.x < rail_width();  // the top bar and the rail
-            set_bool(ret, !(inPage || chrome || app.sheet.open || key_.id == kMenuItem));
+            const Rect& card = app.modDetail >= 0 ? app.modDetailCard : app.panelCard;
+            const bool panelChrome =
+                app.panel != PanelKind::None && info.r.bottom() > card.y && info.r.y < card.bottom() &&
+                (key_.id == kSettingsTab || key_.id == kPanelClose || key_.id == kModDetailClose ||
+                 key_.id == kModDetailRemove || key_.id == kModDetailApprove || key_.id == kModDetailSource);
+            set_bool(ret, !(inPage || chrome || panelChrome || app.sheet.open || key_.id == kMenuItem));
             break;
         }
         case kHeadingLevelProperty:

@@ -146,7 +146,6 @@ float card_grid(const std::vector<Card>& cards, float x, float y, float w, bool 
 Card checks_card();
 Card diagnostics_card();
 Card help_card();
-Card games_card();
 Card online_card();  // racing online: offline only, or LMU's anti-cheat switch and its risk
 Card layers_card();
 // Sim-QVFR's own cards by their ids (core_cards.h): false when `id` isn't one of that tab's, or its game hasn't the

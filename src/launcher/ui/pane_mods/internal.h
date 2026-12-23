@@ -38,10 +38,16 @@ void allow_online(size_t i);
 // The list's and the Details' icons (list.cpp, details.cpp).
 constexpr const char* kIconCheck = "M3.5 8.25l3 3 6-6.5";
 constexpr const char* kIconWarn = "M8 2l6.5 11.5h-13zM8 6.5v3";
+constexpr const char* kIconShield =
+    "M8 1.75L2.75 3.9v3.8c0 3.35 2.25 5.65 5.25 6.55 3-.9 5.25-3.2 5.25-6.55V3.9zM8 5.6v3.1";
+constexpr float kModCardRadius = 6;
 
 // list.cpp
+std::wstring clean_mod_title(const ModEntry& m, bool& experimental);
 std::wstring mod_game_name(const std::wstring& id);
-float pill(float x, float y, int tone, const std::wstring& text, const char* icon, bool bare, bool draw);
+std::wstring games_line(const ModEntry& m);  // every game it covers, by name
+float pill(float x, float y, int tone, const std::wstring& text, const char* icon, bool bare, bool draw,
+           bool outline = false);
 
 // details.cpp
 bool details_press(Ctl id);

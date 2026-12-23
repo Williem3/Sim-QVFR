@@ -186,7 +186,29 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     forget_records(r, "released (a room texture)");
     bump(kRoomsDropped);
 }
+// At the process's end (log.h module_ending: DllMain, right before the CRT destroys this module's globals) a sentinel
+// can still fire: a global's destructor letting go of a game texture's last reference (maskProduced), or a module
+// unloaded after ours. The tables it would clear may be destroyed by then, and a thread that ended may hold their
+// locks: nothing touched, nothing locked; once, a line says so. (recon: ace/multiview-exit-crash)
+std::atomic<bool> exitIgnoredSaid{false};
+bool exit_ignored(int kind, const void* key) {
+    if (!module_ending()) return false;
+    if (!exitIgnoredSaid.exchange(true)) {
+        static const char* const kNames[] = {"pipeline",         "room texture",     "descriptor heap", "resource",
+                                             "per-eye pipeline", "compose pipeline", "live pipeline",   "live buffer"};
+        static_assert(std::size(kNames) == kKindLiveBuf + 1, "a name per sentinel kind");
+        char text[256];
+        std::snprintf(text, sizeof(text),
+                      "d3d12 multiview: at exit: a %s (%p) released after the process began to end: ignored, as every "
+                      "later one (our records of it may be destroyed already)",
+                      kind >= 0 && kind < static_cast<int>(std::size(kNames)) ? kNames[kind] : "texture's records",
+                      key);
+        log_at_exit(text);
+    }
+    return true;
+}
 void dropped(int kind, void* key, uint64_t generation) {
+    if (exit_ignored(kind, key)) return;
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
     else if (kind == kKindRoom)

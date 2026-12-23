@@ -409,7 +409,7 @@ SRWLOCK lineageLock = SRWLOCK_INIT;
 // A resource released, or another made at its address (forget_address): the records naming it by address alone go,
 // so the new one is never taken for it. The mask values are queued (their lock may be held by whoever released it).
 void forget_records(ID3D12Resource* r, const char* why) {
-    if (!r || !recordsForget.load(std::memory_order_relaxed)) return;
+    if (!r || !recordsForget.load(std::memory_order_relaxed) || exit_ignored(-1, r)) return;
     mask_forget_address(r, why);
     uint32_t traced = 0;
     AcquireSRWLockExclusive(&lineageLock);
