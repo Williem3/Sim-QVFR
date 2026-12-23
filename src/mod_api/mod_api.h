@@ -921,7 +921,12 @@ enum {
     /* Appended to ABI 1 (2026-12-22): the game's own MSAA resolve dispatches seen (stage SQVFR_MV12_STAGE_POST finds
      * them: a dispatch that reads a multisampled room texture and writes another texture). Rising: the game's MSAA
      * runs now. 0 from a core before it. */
-    SQVFR_MV12_GAME_MSAA_RESOLVES = 59
+    SQVFR_MV12_GAME_MSAA_RESOLVES = 59,
+    /* Appended to ABI 1 (2026-12-22): not a count but a state: 1 while this core draws live eyes (set_eye_region) into
+     * multisampled room textures (the game's MSAA: the eyes into the region by their own call, the focus views in slice
+     * 1), so a mod may drop its own MSAA hold; 0 with the player's [experiment] ace_multiview_live_slice1_msaa=0, and
+     * from a core before it (keep holding the launch size under MSAA). */
+    SQVFR_MV12_LIVE_MSAA_OFFERED = 60
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

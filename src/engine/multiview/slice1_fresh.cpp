@@ -142,15 +142,23 @@ bool fill_slice1(List* l, ListState& s, ID3D12Resource* r, const SliceWrites& w,
     if (s.comp) {  // (focus textures: the room's texture filled from its source's, whole; their states are ours)
         Companion *ct = comp_of(s, r), *cf = comp_of(s, from);
         if (!ct || !cf) return comp_skip(kCompSkipNoTexture), why = "a room without its focus texture", false;
-        if (how != SliceFill::kCopy) return why = "a resolve between focus textures (not made for MSAA)", false;
+        if (ct->w != cf->w || ct->h != cf->h) return why = "its focus texture and its source's differ in size", false;
         D3D12_TEXTURE_COPY_LOCATION dl{ct->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
             sl{cf->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        if (!safe_copy(kSiteSliceFill, dl, 0, 0, 0, sl, nullptr)) return why = "safe validation refused it", false;
-        comp_need(l, s, *cf, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        comp_need(l, s, *ct, D3D12_RESOURCE_STATE_COPY_DEST);
+        // (a multisampled source's focus texture resolved into the room's, whole: recon: ace/multiview-msaa)
+        const bool resolve = how == SliceFill::kResolve;
+        const DXGI_FORMAT f = readable(to.format);
+        if (resolve ? !safe_resolve(kSiteSliceFill, ct->tex.Get(), 0, cf->tex.Get(), 0, f)
+                    : !safe_copy(kSiteSliceFill, dl, 0, 0, 0, sl, nullptr))
+            return why = "safe validation refused it", false;
+        comp_need(l, s, *cf, resolve ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE);
+        comp_need(l, s, *ct, resolve ? D3D12_RESOURCE_STATE_RESOLVE_DEST : D3D12_RESOURCE_STATE_COPY_DEST);
         {
             Own own;
-            copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
+            if (resolve)
+                resolveOriginal(l, ct->tex.Get(), 0, cf->tex.Get(), 0, f);
+            else
+                copyRegionOriginal(l, &dl, 0, 0, 0, &sl, nullptr);
         }
         compCopies.fetch_add(1, std::memory_order_relaxed);
     } else if (!fill_slice1_now(l, s, r, to, from, fr, how, why)) {

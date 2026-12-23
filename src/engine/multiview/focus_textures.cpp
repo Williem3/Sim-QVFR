@@ -72,10 +72,10 @@ bool comp_view(Companion& c, DXGI_FORMAT format, D3D12_DSV_FLAGS flags, D3D12_CP
         c.tex->GetDevice(IID_PPV_ARGS(&d));
         Own own;
         if (c.depth) {
-            const D3D12_DEPTH_STENCIL_VIEW_DESC v = focus_dsv({0, 1, 1}, format, 1, 0, flags);
+            const D3D12_DEPTH_STENCIL_VIEW_DESC v = focus_dsv({0, 1, 1}, format, c.samples, 0, flags);
             dsvOriginal(d.Get(), c.tex.Get(), &v, out);
         } else {
-            const D3D12_RENDER_TARGET_VIEW_DESC v = focus_rtv({0, 1, 1}, format, 1, 0);
+            const D3D12_RENDER_TARGET_VIEW_DESC v = focus_rtv({0, 1, 1}, format, c.samples, 0);
             rtvOriginal(d.Get(), c.tex.Get(), &v, out);
         }
         c.views.push_back({format, flags, at});
