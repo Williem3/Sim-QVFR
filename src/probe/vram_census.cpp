@@ -32,6 +32,7 @@ std::mutex mutex;
 std::unordered_map<uint64_t, Texture> live;  // by tracker id
 uint64_t nextId = 1;
 bool started = false;
+std::atomic<bool> exitSaid{false};  // (Tracker::Release at the process's end: said once)
 
 // Destroyed with the texture (D3D12 releases private-data interfaces with their object): takes it off.
 class Tracker final : public IUnknown {
@@ -52,9 +53,15 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG n = --refs_;
         if (n == 0) {
-            {
+            // At the process's end (log.h module_ending) `live` may be destroyed and `mutex` held by a thread that
+            // ended: left alone. (recon: ace/multiview-exit-crash)
+            if (!module_ending()) {
                 std::lock_guard guard(mutex);
                 live.erase(id_);
+            } else if (!exitSaid.exchange(true)) {
+                log_at_exit(
+                    "vram census: at exit: a tracked texture released after the process began to end: "
+                    "ignored, as every later one (the census may be destroyed already)");
             }
             delete this;
         }

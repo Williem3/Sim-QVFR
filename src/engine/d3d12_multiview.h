@@ -539,6 +539,8 @@ void set_records_forget(bool on);
 uint64_t mask_records_forgotten();
 void mask_test_name(ID3D12Resource* r);
 bool mask_test_named(ID3D12Resource* r);
+// The tests: `r` held as a mask our producer wrote is (a reference in maskProduced, let go only by the frames' trim).
+void mask_test_hold(ID3D12Resource* r);
 // Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
 // frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
 // made and the lists recorded from now on (the tests).

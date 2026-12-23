@@ -41,5 +41,16 @@ void log_async(bool on);
 // free. Windows calls it when a program exits by itself, not when it is terminated (Task Manager, a crash), so the
 // launcher tells a slow quit from a stuck game by it (launch_watch.h hang_end).
 void log_process_ending();
+// DllMain at DLL_PROCESS_DETACH while the process lives (FreeLibrary; never in a game process, where the layer is
+// pinned: xr_layer.cpp): "module unloading: ..." if the log is free, and module_ending from here on.
+void log_module_unloading();
+// True from log_process_ending or log_module_unloading on: this module's globals are being destroyed, or are gone. A
+// callback that can still run then (a D3D12 object's private data released by a global's destructor, or by a module
+// unloaded after ours) leaves its records alone and locks nothing.
+bool module_ending();
+// Once module_ending only: `message` written to the log at once, with nothing locked, allocated or waited for (at a
+// process's end the loader's thread is the only one left), past the size limit too. Safe after this file's globals
+// are destroyed. Before that: nothing is written.
+void log_at_exit(const char* message);
 
 }  // namespace simqvfr

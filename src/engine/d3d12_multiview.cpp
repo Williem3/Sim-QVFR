@@ -888,7 +888,28 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
 void forget_heap(ID3D12DescriptorHeap* heap, uint64_t generation);
 void forget_live(ID3D12Resource* r);
 void erase_per_eye(ID3D12PipelineState* pso, uint64_t generation);
+// At the process's end (log.h module_ending: DllMain, right before the CRT destroys this file's globals) a sentinel
+// can still fire: a global's destructor letting go of a game texture's last reference (maskProduced), or a module
+// unloaded after ours. The tables it would clear may be destroyed by then, and a thread that ended may hold their
+// locks: nothing touched, nothing locked; once, a line says so. (recon: ace/multiview-exit-crash)
+std::atomic<bool> exitIgnoredSaid{false};
+bool exit_ignored(int kind, const void* key) {
+    if (!module_ending()) return false;
+    if (!exitIgnoredSaid.exchange(true)) {
+        static const char* const kNames[] = {"pipeline", "room texture", "descriptor heap", "resource",
+                                             "per-eye pipeline"};
+        char text[256];
+        std::snprintf(text, sizeof(text),
+                      "d3d12 multiview: at exit: a %s (%p) released after the process began to end: ignored, as every "
+                      "later one (our records of it may be destroyed already)",
+                      kind >= 0 && kind < static_cast<int>(std::size(kNames)) ? kNames[kind] : "texture's records",
+                      key);
+        log_at_exit(text);
+    }
+    return true;
+}
 void dropped(int kind, void* key, uint64_t generation) {
+    if (exit_ignored(kind, key)) return;
     if (kind == kKindPipeline)
         erase_twin(static_cast<ID3D12PipelineState*>(key), generation);
     else if (kind == kKindRoom)
@@ -15209,7 +15230,7 @@ void note_lineage(ID3D12Resource* made, ID3D12Resource* room, int how) {
 // A resource released, or another made at its address (forget_address): the records naming it by address alone go,
 // so the new one is never taken for it. The mask values are queued (their lock may be held by whoever released it).
 void forget_records(ID3D12Resource* r, const char* why) {
-    if (!r || !recordsForget.load(std::memory_order_relaxed)) return;
+    if (!r || !recordsForget.load(std::memory_order_relaxed) || exit_ignored(-1, r)) return;
     mask_forget_address(r, why);
     uint32_t traced = 0;
     AcquireSRWLockExclusive(&lineageLock);
@@ -21471,6 +21492,13 @@ void mask_test_name(ID3D12Resource* r) {
     std::lock_guard<std::mutex> lock(maskLock);
     maskNamed.insert(r);
     mask_note_named(r);
+}
+void mask_test_hold(ID3D12Resource* r) {
+    if (!r) return;
+    std::lock_guard<std::mutex> lock(maskLock);
+    Produced& p = maskProduced[r];
+    p.ref = r;
+    p.frame = p.held = frames.load(std::memory_order_relaxed) + 1;
 }
 bool mask_test_named(ID3D12Resource* r) {
     std::lock_guard<std::mutex> lock(maskLock);

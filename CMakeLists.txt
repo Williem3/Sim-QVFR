@@ -744,6 +744,13 @@ target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(d3d12_multiview_test PRIVATE sim_qvfr_core d3d12 dxgi)
+# The multi-view at a process's end: children that exit holding a game texture in its globals (recon:
+# ace/multiview-exit-crash; tests/d3d12_multiview_exit_test.cpp).
+sim_qvfr_test(d3d12_multiview_exit_test tests/d3d12_multiview_exit_test.cpp)
+target_include_directories(d3d12_multiview_exit_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(d3d12_multiview_exit_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d12_multiview_exit_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d12_multiview_exit_test PRIVATE sim_qvfr_core d3d12 dxgi)
 # The multi-view service's GPU profile (mv12_gpu_profile): its phase cycle and filters, its timestamps read on WARP
 # (tests/d3d12_multiview_gpu_profile_test.cpp).
 sim_qvfr_test(d3d12_multiview_gpu_profile_test tests/d3d12_multiview_gpu_profile_test.cpp)
@@ -2374,7 +2381,7 @@ set_tests_properties(load_test turbo_test framegen_paced_presenter_test PROPERTI
 set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
-  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
