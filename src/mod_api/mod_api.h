@@ -661,7 +661,10 @@ enum {
      * SqvfrD3D12MultiViewStart::focusAaMotionScale; `jitter` in eye render pixels as the eye draws it (the game's
      * told FSR jitter in that convention: mind its sign); the core's FSR does the focus view (the mod's upscaler, if
      * set, is still asked first), its context sized by AMD's memory query and under the core's memory guard. Without
-     * it (and a mod built before it): the start's scale, as before. */
+     * it (and a mod built before it): the start's scale, as before. Its meaning carried to frame generation
+     * (2026-12-23, with SqvfrD3D12MultiViewStart::framegen): such an arm's eye vectors are also converted by the told
+     * `motionScale` into render pixels for SqvfrD3D12MultiView::framegen_view, and its `frameMs` (between 2 and 100 ms)
+     * handed as SqvfrFramegenView::frameTimeMs; without it, the plain copy and no frame delta, as before. */
     SQVFR_FOCUS_AA_GAME_FSR = 32
 };
 

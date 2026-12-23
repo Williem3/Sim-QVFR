@@ -253,6 +253,33 @@
                     const D3D12_DESCRIPTOR_HEAP_DESC fhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
                                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
                     r.device->CreateDescriptorHeap(&fhd, IID_PPV_ARGS(&fsrHeap));
+                    // The game's compute state as FSR's dispatch leaves it (a root signature: b0 one constant, u0 a
+                    // table; a pipeline writing that constant into u0): the scale pass puts it back after itself.
+                    ComPtr<ID3D12RootSignature> gameRoot;
+                    ComPtr<ID3D12PipelineState> gamePso;
+                    {
+                        D3D12_DESCRIPTOR_RANGE fgRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+                        D3D12_ROOT_PARAMETER fgRp[2] = {};
+                        fgRp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                        fgRp[0].Constants = {0, 0, 1};
+                        fgRp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                        fgRp[1].DescriptorTable = {1, &fgRange};
+                        const D3D12_ROOT_SIGNATURE_DESC fgRd{2, fgRp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+                        ComPtr<ID3DBlob> fgBlob, fgErr, fgCode;
+                        D3D12SerializeRootSignature(&fgRd, D3D_ROOT_SIGNATURE_VERSION_1, &fgBlob, &fgErr);
+                        r.device->CreateRootSignature(0, fgBlob->GetBufferPointer(), fgBlob->GetBufferSize(),
+                                                      IID_PPV_ARGS(&gameRoot));
+                        static const char kGameCs[] =
+                            "cbuffer c : register(b0) { uint v; }; RWBuffer<uint> u : register(u0);\n"
+                            "[numthreads(1, 1, 1)] void main() { u[0] = v; }\n";
+                        D3DCompile(kGameCs, sizeof(kGameCs) - 1, "game_cs", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                                   &fgCode, &fgErr);
+                        D3D12_COMPUTE_PIPELINE_STATE_DESC fgPd{};
+                        fgPd.pRootSignature = gameRoot.Get();
+                        if (fgCode) fgPd.CS = {fgCode->GetBufferPointer(), fgCode->GetBufferSize()};
+                        if (fgCode) r.device->CreateComputePipelineState(&fgPd, IID_PPV_ARGS(&gamePso));
+                    }
+                    mv::framegen_session_for_tests(r.device.Get());  // (the scale pass made at the session)
                     const auto armFsr = [&](bool flag, bool heaps, float frameMs) {
                         r.allocator->Reset();
                         r.list->Reset(r.allocator.Get(), nullptr);
@@ -260,6 +287,8 @@
                             ID3D12DescriptorHeap* h[] = {fsrHeap.Get()};
                             r.list->SetDescriptorHeaps(1, h);
                         }
+                        r.list->SetComputeRootSignature(gameRoot.Get());
+                        r.list->SetPipelineState(gamePso.Get());
                         D3D12_RESOURCE_BARRIER fsB[2] = {};
                         fsB[0].Transition = {mot.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
@@ -361,6 +390,201 @@
                         static_cast<int>(pf), float(kEye), float(kEye) * 0.5f,
                         controlScaled ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
                     check(controlScaled, "framegen control: the plain copy isn't render px for a told scale");
+                    // 2e: the game's state is back after the scale pass: heaps A with a graphics table (the game's),
+                    // then heaps B with the compute state (as FSR's dispatch leaves it: its own heap); our pass; then a
+                    // game dispatch recorded with nothing set again writes its constant through its table (its
+                    // pipeline, root signature, constant and table put back), and the graphics table of heap A isn't
+                    // put back while B is bound (stale). Control: every record put back, as before.
+                    ComPtr<ID3D12DescriptorHeap> heapA;
+                    r.device->CreateDescriptorHeap(&fhd, IID_PPV_ARGS(&heapA));
+                    ComPtr<ID3D12RootSignature> gfxRoot;
+                    {
+                        D3D12_DESCRIPTOR_RANGE fgRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+                        D3D12_ROOT_PARAMETER fgRp{};
+                        fgRp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                        fgRp.DescriptorTable = {1, &fgRange};
+                        const D3D12_ROOT_SIGNATURE_DESC fgRd{1, &fgRp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+                        ComPtr<ID3DBlob> fgBlob, fgErr;
+                        D3D12SerializeRootSignature(&fgRd, D3D_ROOT_SIGNATURE_VERSION_1, &fgBlob, &fgErr);
+                        r.device->CreateRootSignature(0, fgBlob->GetBufferPointer(), fgBlob->GetBufferSize(),
+                                                      IID_PPV_ARGS(&gfxRoot));
+                    }
+                    ComPtr<ID3D12Resource> outBuf, outRead;
+                    {
+                        const D3D12_HEAP_PROPERTIES fgHp{D3D12_HEAP_TYPE_DEFAULT}, fgHr{D3D12_HEAP_TYPE_READBACK};
+                        D3D12_RESOURCE_DESC fgBd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+                                               {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                        r.device->CreateCommittedResource(&fgHp, D3D12_HEAP_FLAG_NONE, &fgBd,
+                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                          IID_PPV_ARGS(&outBuf));
+                        fgBd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        r.device->CreateCommittedResource(&fgHr, D3D12_HEAP_FLAG_NONE, &fgBd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                          nullptr, IID_PPV_ARGS(&outRead));
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC fgUd{};
+                        fgUd.Format = DXGI_FORMAT_R32_UINT;
+                        fgUd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                        fgUd.Buffer.NumElements = 64;
+                        r.device->CreateUnorderedAccessView(outBuf.Get(), nullptr, &fgUd,
+                                                            fsrHeap->GetCPUDescriptorHandleForHeapStart());
+                    }
+                    const auto backCase = [&](uint32_t& written, uint64_t& skipped, int& errs, bool& copied) {
+                        const uint64_t skipped0 = mv::stale_tables_skipped_for_tests();
+                        const mv::FramegenCounts b0 = mv::framegen_counts();
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        ID3D12DescriptorHeap* fgHa[] = {heapA.Get()};
+                        r.list->SetDescriptorHeaps(1, fgHa);
+                        r.list->SetGraphicsRootSignature(gfxRoot.Get());
+                        r.list->SetGraphicsRootDescriptorTable(0, heapA->GetGPUDescriptorHandleForHeapStart());
+                        ID3D12DescriptorHeap* fgHb[] = {fsrHeap.Get()};  // (FSR's own heap)
+                        r.list->SetDescriptorHeaps(1, fgHb);
+                        r.list->SetComputeRootSignature(gameRoot.Get());
+                        r.list->SetPipelineState(gamePso.Get());
+                        r.list->SetComputeRoot32BitConstant(0, 0xC0FFEEu, 0);
+                        r.list->SetComputeRootDescriptorTable(1, fsrHeap->GetGPUDescriptorHandleForHeapStart());
+                        D3D12_RESOURCE_BARRIER fb[2] = {};
+                        fb[0].Transition = {mot.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        fb[1].Transition = {dep.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(2, fb);
+                        mv::FocusAaInputs in;
+                        in.list = r.list.Get();
+                        in.eye = 1;
+                        in.colour = in.motion = mot.Get();
+                        in.depth = dep.Get();
+                        in.gameOutput = mot.Get();
+                        for (auto& base : in.inputBase) base[0] = kEye, base[1] = 0;
+                        in.basesGiven = true;
+                        in.inputSize[0] = 48, in.inputSize[1] = 40;
+                        in.sizeGiven = true;
+                        in.motionScale[0] = 0.5f, in.motionScale[1] = 0.25f;
+                        in.flags = mv::kFocusAaGameFsr;
+                        mv::focus_aa_arm(in);
+                        r.list->Dispatch(1, 1, 1);  // (the game's next work: nothing of its state set again)
+                        for (D3D12_RESOURCE_BARRIER& fx : fb)
+                            fx.Transition = {fx.Transition.pResource, 0, fx.Transition.StateAfter,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        r.list->ResourceBarrier(2, fb);
+                        D3D12_RESOURCE_BARRIER ob{};
+                        ob.Transition = {outBuf.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                         D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        r.list->ResourceBarrier(1, &ob);
+                        r.list->CopyBufferRegion(outRead.Get(), 0, outBuf.Get(), 0, 4);
+                        std::swap(ob.Transition.StateBefore, ob.Transition.StateAfter);
+                        r.list->ResourceBarrier(1, &ob);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                        errs = errors("framegen scale pass: the game's state back");
+                        copied = mv::framegen_counts().eyeCopies == b0.eyeCopies + 1;
+                        void* p = nullptr;
+                        written = 0;
+                        if (SUCCEEDED(outRead->Map(0, nullptr, &p))) {
+                            std::memcpy(&written, p, 4);
+                            const D3D12_RANGE none{0, 0};
+                            outRead->Unmap(0, &none);
+                        }
+                        skipped = mv::stale_tables_skipped_for_tests() - skipped0;
+                    };
+                    uint32_t wroteNew = 0, wroteOld = 0;
+                    uint64_t skippedNew = 0, skippedOld = 0;
+                    int errNew = -1, errOld = -1;
+                    bool copiedNew = false, copiedOld = false;
+                    backCase(wroteNew, skippedNew, errNew, copiedNew);
+                    const bool backOk = copiedNew && wroteNew == 0xC0FFEEu && skippedNew >= 1 && errNew == 0;
+                    std::printf(
+                        "ace gate p1-scale-pass-state: after our pass a game dispatch with nothing set again wrote "
+                        "0x%x (want 0xc0ffee: its pipeline, root signature, constant and table back); stale tables "
+                        "not put back %llu (heap A's graphics table while B is bound); copied=%d; debug errors %d -> "
+                        "%s\n",
+                        wroteNew, static_cast<unsigned long long>(skippedNew), copiedNew ? 1 : 0, errNew,
+                        backOk ? "PASS" : "CHECK (the game's state not back, or a stale table put back)");
+                    check(backOk, "framegen: the game's compute state back after the scale pass, stale tables not");
+                    mv::set_stale_tables_for_tests(true);
+                    backCase(wroteOld, skippedOld, errOld, copiedOld);
+                    mv::set_stale_tables_for_tests(false);
+                    const bool oldStale = skippedOld == 0;  // (heap A's table put back under heap B)
+                    std::printf(
+                        "ace gate p1-scale-pass-state control: every record put back (before the heap generations): "
+                        "stale tables not put back %llu, debug errors %d -> %s\n",
+                        static_cast<unsigned long long>(skippedOld), errOld,
+                        oldStale ? "FAIL as it must (heap A's graphics table set while heap B is bound)"
+                                 : "PASS (CHECK: the control should fail)");
+                    check(oldStale, "framegen control: the old restore puts heap A's table back under heap B");
+                    // No pipeline or compute root signature known on the list (heaps set): the scale pass couldn't put
+                    // them back: refused, nothing copied.
+                    {
+                        const mv::FramegenCounts q0 = mv::framegen_counts();
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        ID3D12DescriptorHeap* fgHb[] = {fsrHeap.Get()};
+                        r.list->SetDescriptorHeaps(1, fgHb);
+                        D3D12_RESOURCE_BARRIER fb[2] = {};
+                        fb[0].Transition = {mot.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        fb[1].Transition = {dep.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(2, fb);
+                        mv::FocusAaInputs in;
+                        in.list = r.list.Get();
+                        in.eye = 1;
+                        in.colour = in.motion = mot.Get();
+                        in.depth = dep.Get();
+                        in.gameOutput = mot.Get();
+                        for (auto& base : in.inputBase) base[0] = kEye, base[1] = 0;
+                        in.basesGiven = true;
+                        in.inputSize[0] = 48, in.inputSize[1] = 40;
+                        in.sizeGiven = true;
+                        in.motionScale[0] = 0.5f, in.motionScale[1] = 0.25f;
+                        in.flags = mv::kFocusAaGameFsr;
+                        mv::focus_aa_arm(in);
+                        for (D3D12_RESOURCE_BARRIER& fx : fb)
+                            fx.Transition = {fx.Transition.pResource, 0, fx.Transition.StateAfter,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        r.list->ResourceBarrier(2, fb);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                        const int errQ = errors("framegen scale pass: no pipeline known");
+                        const mv::FramegenCounts q1 = mv::framegen_counts();
+                        const bool noPsoOk =
+                            q1.refusedOther == q0.refusedOther + 1 && q1.eyeCopies == q0.eyeCopies && errQ == 0;
+                        std::printf(
+                            "ace gate p1-scale-pass-no-pipeline: heaps known, no pipeline or compute root signature: "
+                            "refused=%d, copies +%llu, debug errors %d -> %s\n",
+                            noPsoOk ? 1 : 0, static_cast<unsigned long long>(q1.eyeCopies - q0.eyeCopies), errQ,
+                            noPsoOk ? "PASS" : "CHECK (recorded with nothing to put back)");
+                        check(noPsoOk, "framegen: no pipeline or root signature known: the scale pass refuses");
+                    }
+                    // A session on another device: the scale pass's objects made again for that device, never the
+                    // old one's. (D3D12 gives one device per adapter, so a second WARP device is this one: the other
+                    // session here is one with no device, after which nothing is made; then back on this one, made
+                    // again.) Control: the latch before (made once, never again) would still answer this device's
+                    // objects for the other session.
+                    {
+                        const void* first = mv::framegen_scale_device_for_tests();
+                        mv::framegen_session_for_tests(nullptr);
+                        const void* other = mv::framegen_scale_device_for_tests();
+                        mv::framegen_session_for_tests(r.device.Get());
+                        const void* back = mv::framegen_scale_device_for_tests();
+                        const bool devOk = first == r.device.Get() && other == nullptr && back == r.device.Get();
+                        std::printf(
+                            "ace gate p1-scale-pass-device: made for this device=%d, none kept for another session's "
+                            "(no device)=%d, made again back on this one=%d -> %s\n",
+                            first == r.device.Get() ? 1 : 0, other == nullptr ? 1 : 0, back == r.device.Get() ? 1 : 0,
+                            devOk ? "PASS" : "CHECK");
+                        check(devOk, "framegen: the scale pass's objects belong to the session's device");
+                        const bool latchStale = other != first;  // (the latch before would answer `first`)
+                        std::printf(
+                            "ace gate p1-scale-pass-device control: the latch before (made once) answers the first "
+                            "device's objects for the other session, which differs from what it gets now=%d -> %s\n",
+                            latchStale ? 1 : 0, latchStale ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+                        check(latchStale, "framegen control: a made-once latch keeps the first device's objects");
+                    }
                     mv::set_framegen_for_tests(false);
                 }
                 // 3: the work queued in A, submitted in an earlier call than B's final pass

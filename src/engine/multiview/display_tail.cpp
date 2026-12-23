@@ -372,13 +372,16 @@ bool probe_setup() {
 }
 
 // The game's compute arguments back after our own dispatch (the pipeline too: it is shared with graphics).
+std::atomic<bool> staleTablesForTests{false};
+std::atomic<uint64_t> staleTablesSkipped{0};
+
 void restore_compute(List* l, const ListState& s) {
     if (s.gamePso) psoOriginal(l, s.gamePso);
     if (!s.computeRoot) return;
     computeRootSigOriginal(l, s.computeRoot);
     for (UINT i = 0; i < 64; ++i) switch (s.computeKind[i]) {
-            case 1:
-                computeTableOriginal(l, i, {s.computeTables[i]});
+            case 1:  // (a table set under the heaps bound now; one of earlier heaps is stale: not put back)
+                if (table_current(s, s.computeTableGen[i])) computeTableOriginal(l, i, {s.computeTables[i]});
                 break;
             case 2:
                 for (UINT at = 0; at < 64 && s.consts;) {
@@ -407,4 +410,12 @@ void restore_compute(List* l, const ListState& s) {
 }
 
 }  // namespace impl
+
+void set_stale_tables_for_tests(bool on) {
+    impl::staleTablesForTests.store(on, std::memory_order_relaxed);
+}
+uint64_t stale_tables_skipped_for_tests() {
+    return impl::staleTablesSkipped.load(std::memory_order_relaxed);
+}
+
 }  // namespace simqvfr::mv12

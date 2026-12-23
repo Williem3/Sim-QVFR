@@ -511,6 +511,7 @@ void aa_deferred_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* c
         }
     q->Signal(r->fence.Get(), ++r->counter);
     r->value[slot] = r->counter;
+    fg_check_submitted(l, r->fence.Get(), r->counter);  // (the vector check's patches recorded in it, if any)
     ++r->next;
     {
         std::lock_guard<std::mutex> lock(deferredLastLock);

@@ -146,12 +146,11 @@ void fg_copy(List* l, ID3D12Resource* to, D3D12_RESOURCE_STATES rest, ID3D12Reso
     barrierOriginal(l, n, b);
 }
 
-// The eyes' scale pass's pipeline (kFgEyeScaleCs), made once a device. (under fg.lock) False: not made (`why`).
-bool fg_scale_setup() {
+// The eyes' scale pass's pipeline (kFgEyeScaleCs) on `d`, made at the session (never on a game's render thread). (under
+// fg.lock) False: not made (`why`).
+bool fg_scale_setup(ID3D12Device* d) {
     FgScalePass& p = fg.scalePass;
-    if (p.ready || p.tried) return p.ready;
-    p.tried = true;
-    if (!device) return p.why = "no device", false;
+    if (!d) return p.why = "no device", false;
     Own own;
     ComPtr<ID3DBlob> code, errors, blob;
     if (FAILED(D3DCompile(kFgEyeScaleCs, sizeof(kFgEyeScaleCs) - 1, "mv12_fg_eye_scale", nullptr, nullptr, "main",
@@ -168,19 +167,62 @@ bool fg_scale_setup() {
     rp[2].DescriptorTable = {1, &ranges[1]};
     const D3D12_ROOT_SIGNATURE_DESC rd{3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-        FAILED(rootOriginal(device.Get(), 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p.root))))
+        FAILED(rootOriginal(d, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p.root))))
         return p.why = "its root signature", false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = p.root.Get();
     pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
     const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kFgScaleDescs,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p.pso))) ||
-        FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.heap))))
+    if (FAILED(d->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p.pso))) ||
+        FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.heap))))
         return p.why = "its pipeline or descriptor heap", false;
-    p.step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    p.step = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     p.ready = true;
     return true;
+}
+
+// Why the scale pass can't run on this list now (null: it can): what it needs to put the list back after it (the
+// heaps, compute root signature and pipeline the game's calls left, as the state hooks recorded them), a format it
+// reads, and its objects made at the session.
+const char* fg_scale_refusal(const ListState& s, DXGI_FORMAT srvFormat) {
+    if (srvFormat != DXGI_FORMAT_R16G16_FLOAT && srvFormat != DXGI_FORMAT_R32G32_FLOAT)
+        return "its vectors' format isn't one the scale pass reads (RG16F, RG32F)";
+    if (!s.heapN) return "the list's descriptor heaps aren't known (they couldn't be put back after the scale pass)";
+    if (!s.gamePso || !s.computeRoot)
+        return "the list's pipeline or compute root signature isn't known (they couldn't be put back after the scale "
+               "pass)";
+    if (!fg.scalePass.ready) return fg.scalePass.why.c_str();
+    return nullptr;
+}
+
+// A session's start on `d` (start.cpp session): the scale pass's objects (and the vector check's read-back buffer)
+// belong to a device: made again for a new one, its failure said once.
+void fg_session(ID3D12Device* d) {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgScalePass& p = fg.scalePass;
+    if (p.device != d || !p.ready) {
+        p.root.Reset(), p.pso.Reset(), p.heap.Reset();
+        p.ready = false;
+        p.device = d;
+        std::fill(std::begin(p.usedFrame), std::end(p.usedFrame), 0);
+        if (fg_scale_setup(d))
+            log_line(
+                "d3d12 multiview: framegen: the eyes' scale pass made at the session (for the game's FSR told vector "
+                "scale)");
+        else
+            logf(
+                "d3d12 multiview: framegen: the eyes' scale pass NOT made at the session (%s): an eye of the game's "
+                "FSR gets no frame generation inputs this session (its frame generation notice says so)",
+                p.why.c_str());
+    }
+    FgCheck& c = fg.check;
+    if (c.device != d) {
+        c.readback.Reset();
+        c.mapped = nullptr;
+        for (FgCheck::Slot& sl : c.slots) sl = FgCheck::Slot{};
+        c.device = d;
+    }
 }
 
 // The eye's region of the game's vectors (`from` at `base`, in `was`, read as `srvFormat`) times `scale` into `to`
@@ -191,13 +233,18 @@ bool fg_scale_setup() {
 const char* fg_scale_record(List* l, ListState& s, ID3D12Resource* to, ID3D12Resource* from, D3D12_RESOURCE_STATES was,
                             DXGI_FORMAT srvFormat, const uint32_t (&base)[2], uint32_t w, uint32_t h,
                             const float (&scale)[2]) {
-    if (srvFormat != DXGI_FORMAT_R16G16_FLOAT && srvFormat != DXGI_FORMAT_R32G32_FLOAT)
-        return "its vectors' format isn't one the scale pass reads (RG16F, RG32F)";
-    // (the game's heaps as its calls left them: without them the list couldn't be put back)
-    if (!s.heapN) return "the list's descriptor heaps aren't known (they couldn't be put back after the scale pass)";
-    if (!fg_scale_setup()) return fg.scalePass.why.c_str();
+    if (const char* no = fg_scale_refusal(s, srvFormat)) return no;
     FgScalePass& p = fg.scalePass;
-    const UINT slot = (p.next++ % (kFgScaleDescs / 2)) * 2;
+    // A ring of descriptor pairs, no fence: one pass an eye a frame comes back to a pair 16 frames on, past any list
+    // of the game's still in flight (the runtime holds a few frames at most); a pair written sooner is said once.
+    const UINT pair = p.next++ % (kFgScaleDescs / 2), slot = pair * 2;
+    const uint64_t nowFrame = frames.load(std::memory_order_relaxed) + 1;
+    if (p.usedFrame[pair] && nowFrame - p.usedFrame[pair] < kFgScaleReuseFrames && !std::exchange(p.reuseSaid, true))
+        logf(
+            "d3d12 multiview: framegen: the scale pass's descriptor pair %u written again %llu frame(s) after its last "
+            "use (more passes a frame than expected): a list of the game's that used it may still be in flight",
+            pair, static_cast<unsigned long long>(nowFrame - p.usedFrame[pair]));
+    p.usedFrame[pair] = nowFrame;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = p.heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = p.heap->GetGPUDescriptorHandleForHeapStart();
     cpu.ptr += static_cast<SIZE_T>(slot) * p.step;
@@ -352,13 +399,7 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     const bool gameFsr = (in.flags & kFocusAaGameFsr) != 0;
     const FgEyeScale sc = fg_eye_scale(gameFsr, in.motionScale);
     if (sc.convert) {
-        const char* no = ours[1] != DXGI_FORMAT_R16G16_FLOAT && ours[1] != DXGI_FORMAT_R32G32_FLOAT
-                             ? "its vectors' format isn't one the scale pass reads (RG16F, RG32F)"
-                         : !s.heapN ? "the list's descriptor heaps aren't known (they couldn't be put back after the "
-                                      "scale pass)"
-                         : !fg_scale_setup() ? fg.scalePass.why.c_str()
-                                             : nullptr;
-        if (no) {
+        if (const char* no = fg_scale_refusal(s, ours[1])) {
             ++fg.scalePass.refused;
             char text[200];
             std::snprintf(text, sizeof(text), "its vectors (the game's FSR, told scale %g,%g) not made render px: %s",
@@ -495,8 +536,14 @@ void fg_check_read(uint64_t now) {
     if (!c.mapped) return;
     for (uint32_t i = 0; i < kFgCheckSlots; ++i) {
         FgCheck::Slot& sl = c.slots[i];
-        if (!sl.pending || now < sl.frame + 8) continue;  // (our deferred list long done by then)
+        if (!sl.pending) continue;
+        // (only once our deferred list that recorded it is done on the GPU: never a guess by frames)
+        if (!sl.fence || sl.fence->GetCompletedValue() < sl.value) {
+            if (now > sl.frame + 600) sl = FgCheck::Slot{}, ++c.dropped;  // (never submitted: let go)
+            continue;
+        }
         sl.pending = false;
+        sl.fence.Reset();
         const uint8_t* base = c.mapped + static_cast<size_t>(i) * 2 * kFgCheckPatchBytes;
         float ev[2], fv[2];
         if (!fg_check_median(base, sl.format[0], ev) || !fg_check_median(base + kFgCheckPatchBytes, sl.format[1], fv))
@@ -506,7 +553,12 @@ void fg_check_read(uint64_t now) {
         float ratio = 0;
         const FgVectorVerdict verdict = fg_vector_verdict(ev, focusEye, ratio);
         ++(verdict == FgVectorVerdict::kPass ? c.pass : verdict == FgVectorVerdict::kCheck ? c.check : c.still);
-        if (c.lines++ >= 240) continue;
+        if (c.lines >= 240) {
+            if (!std::exchange(c.linesClosed, true))
+                log_line("d3d12 multiview: framegen: vector check: 240 lines said: further lines not logged");
+            continue;
+        }
+        ++c.lines;
         const FgEntry* eyeEntry = nullptr;
         for (const FgEntry& e : fg.views[sl.eye].ring)
             if (e.tag.made && e.tag.frame == sl.frame) eyeEntry = &e;
@@ -516,19 +568,28 @@ void fg_check_read(uint64_t now) {
         else
             std::snprintf(how, sizeof(how), "copied as the game gives them");
         logf(
-            "d3d12 multiview: framegen: vector check (mv12_framegen_vector_check=1): eye %d, frame %llu: its vectors "
-            "at its focus box's centre x %.2f y %.2f px (%s); its focus view's there, less the box's move %.2f,%.2f "
-            "and over the density %.3f,%.3f: x %.2f y %.2f eye px; |eye| / |focus| %.3f -> %s (so far %llu PASS, "
-            "%llu CHECK, %llu still)",
+            "d3d12 multiview: framegen: vector check (mv12_framegen_vector_check=1): eye %d, frame %llu, one 16x16 "
+            "patch at its focus box's centre: its vectors x %.2f y %.2f px (%s); its focus view's there, less the "
+            "box's move %.2f,%.2f and over the density %.3f,%.3f: x %.2f y %.2f eye px; |eye| / |focus| %.3f, each "
+            "moving axis's sign compared on its own -> %s (so far %llu PASS, %llu CHECK, %llu still)",
             sl.eye, static_cast<unsigned long long>(sl.frame), ev[0], ev[1], how, sl.shift[0], sl.shift[1],
             sl.density[0], sl.density[1], focusEye[0], focusEye[1], ratio,
             verdict == FgVectorVerdict::kPass    ? "PASS"
             : verdict == FgVectorVerdict::kCheck ? "CHECK (they disagree: the eye's vectors aren't render px towards "
-                                                   "the frame before, or they point the other way)"
+                                                   "the frame before, or an axis points the other way)"
                                                  : "still (both under 0.25 px: nothing to compare)",
             static_cast<unsigned long long>(c.pass), static_cast<unsigned long long>(c.check),
             static_cast<unsigned long long>(c.still));
     }
+}
+
+// Our deferred list `list` was submitted, its fence to reach `value`: the check's slots it recorded are read once it
+// has (deferred_submit, after its signal).
+void fg_check_submitted(const void* list, ID3D12Fence* fence, uint64_t value) {
+    if (!opts.framegen || !opts.framegenVectorCheck || !list || !fence) return;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    for (FgCheck::Slot& sl : fg.check.slots)
+        if (sl.pending && sl.list == list && !sl.fence) sl.fence = fence, sl.value = value;
 }
 
 // One patch of `t` (ours, resting in NON_PIXEL_SHADER_RESOURCE) at x, y into the read-back buffer at `offset`.
@@ -608,6 +669,8 @@ void fg_check_record(List* l, int eye, uint64_t frame, const FgEntry& focus, con
         fg_check_copy(l, focus.motion.Get(), ff, fx, fy, offset + kFgCheckPatchBytes);
     }
     sl.pending = true;
+    sl.list = l;
+    sl.fence.Reset(), sl.value = 0;  // (fg_check_submitted, once our deferred list is submitted)
     sl.frame = frame;
     sl.eye = eye;
     sl.format[0] = ef, sl.format[1] = ff;
@@ -906,6 +969,14 @@ bool framegen_entry_for_tests(int view, FramegenView& out) {
     out.reactiveBits = e.reactiveBits;
     out.frameTimeMs = e.frameMs;
     return true;
+}
+
+const void* framegen_scale_device_for_tests() {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    return fg.scalePass.ready ? fg.scalePass.device : nullptr;
+}
+void framegen_session_for_tests(ID3D12Device* d) {
+    fg_session(d);
 }
 
 uint64_t framegen_image_frame() {

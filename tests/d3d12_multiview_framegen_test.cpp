@@ -154,7 +154,8 @@ void scale_checks() {
     check(pass, "eye scale: the game's FSR told scale converts its vectors, every other arm a plain copy");
     const mv::FgEyeScale before = mv::fg_eye_scale_before(true, told);
     std::printf(
-        "multiview gate framegen-eye-scale control: the rule before, game FSR told 1816,1458: convert=%d -> %s\n",
+        "multiview gate framegen-eye-scale control: the rule before (kept as documentation), game FSR told "
+        "1816,1458: convert=%d -> %s\n",
         before.convert ? 1 : 0, before.convert ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
     check(!before.convert, "eye scale control: the rule before copied UV vectors as pixels");
     // Its frame delta: only the game's FSR's, and only 2-100 ms.
@@ -179,21 +180,31 @@ void vector_check_checks() {
     const float uvRatio = r;
     const bool flipCheck = mv::fg_vector_verdict(flipped, same, r) == mv::FgVectorVerdict::kCheck;
     const bool still = mv::fg_vector_verdict(tiny, tiny2, r) == mv::FgVectorVerdict::kStill;
+    // (a y sign error under a larger x motion: the dot product still agrees, each axis on its own doesn't)
+    const float yFlipEye[2] = {6.0f, 1.0f}, yFlipFocus[2] = {6.0f, -1.0f};
+    const bool yFlip = mv::fg_vector_verdict(yFlipEye, yFlipFocus, r) == mv::FgVectorVerdict::kCheck;
     // (a half float's decode, as the read-back has it: 1.0, -2.5, 0.000061 subnormal-ish)
     const bool half = mv::fg_half(0x3c00) == 1.0f && mv::fg_half(0xc100) == -2.5f &&
                       std::fabs(mv::fg_half(0x0400) - 6.1035e-5f) < 1e-8f && mv::fg_half(0) == 0.0f;
-    const bool ok = pass && uvCheck && flipCheck && still && half;
+    const bool ok = pass && uvCheck && flipCheck && still && half && yFlip;
     std::printf(
         "multiview gate framegen-vector-check: eye 6,-2 vs focus 6.3,-1.9 PASS=%d (ratio %.3f); eye as UV CHECK=%d "
-        "(ratio %.4f); flipped CHECK=%d; both under 0.25 px still=%d; half decode=%d -> %s\n",
-        pass ? 1 : 0, passRatio, uvCheck ? 1 : 0, uvRatio, flipCheck ? 1 : 0, still ? 1 : 0, half ? 1 : 0,
-        ok ? "PASS" : "CHECK");
+        "(ratio %.4f); flipped CHECK=%d; y flipped under x motion CHECK=%d; both under 0.25 px still=%d; half "
+        "decode=%d -> %s\n",
+        pass ? 1 : 0, passRatio, uvCheck ? 1 : 0, uvRatio, flipCheck ? 1 : 0, yFlip ? 1 : 0, still ? 1 : 0,
+        half ? 1 : 0, ok ? "PASS" : "CHECK");
     check(ok, "vector check: render px agree, UV or a flipped sign disagree");
     // Control: a rule that only asks for the same direction (no ratio) takes UV vectors for good ones.
     const bool sameWay = uv[0] * same[0] + uv[1] * same[1] > 0;
     std::printf("multiview gate framegen-vector-check control: direction only, eye as UV accepted=%d -> %s\n",
                 sameWay ? 1 : 0, sameWay ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
     check(sameWay, "vector check control: a direction-only rule accepts UV vectors (the ratio is what catches them)");
+    const bool dotPasses = mv::fg_vector_verdict_dot(yFlipEye, yFlipFocus, r) == mv::FgVectorVerdict::kPass;
+    std::printf(
+        "multiview gate framegen-vector-check y-sign control: the dot-product rule on a y flip under x motion: "
+        "PASS=%d -> %s\n",
+        dotPasses ? 1 : 0, dotPasses ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+    check(dotPasses, "vector check control: the dot-product rule hides a y sign error under x motion");
 }
 
 }  // namespace

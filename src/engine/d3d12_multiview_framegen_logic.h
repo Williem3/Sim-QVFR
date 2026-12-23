@@ -93,9 +93,11 @@ inline float fg_frame_ms(bool gameFsr, float ms) {
     return gameFsr && std::isfinite(ms) && ms >= 2.0f && ms <= 100.0f ? ms : 0.0f;
 }
 
-// The vector check ([experiment] mv12_framegen_vector_check): the median vector of a patch of an eye's ring at its
-// focus box's centre against the focus view's (less the box's move, over the density: eye pixels) at its centre. Both
-// see the same scene there, so the two agree when the eye's vectors are in render pixels the right way round.
+// The vector check ([experiment] mv12_framegen_vector_check): the median vector of one 16x16 patch of an eye's ring at
+// its focus box's centre against the focus view's (less the box's move, over the density: eye pixels) at its centre.
+// Both see the same scene there, so the two agree when the eye's vectors are in render pixels the right way round: their
+// lengths within 0.8 to 1.25 of each other, and each axis whose motion is over the "still" threshold the same sign on
+// its own (so a y sign error isn't hidden by a larger x motion).
 enum class FgVectorVerdict { kStill, kPass, kCheck };
 inline constexpr float kFgVectorStillPx = 0.25f;  // both under this: nothing to compare (standing still)
 inline FgVectorVerdict fg_vector_verdict(const float (&eye)[2], const float (&focus)[2], float& ratio) {
@@ -103,6 +105,16 @@ inline FgVectorVerdict fg_vector_verdict(const float (&eye)[2], const float (&fo
     const float lf = std::sqrt(focus[0] * focus[0] + focus[1] * focus[1]);
     ratio = lf > 1e-6f ? le / lf : 0.0f;
     if (!std::isfinite(le) || !std::isfinite(lf)) return FgVectorVerdict::kCheck;
+    if (le < kFgVectorStillPx && lf < kFgVectorStillPx) return FgVectorVerdict::kStill;
+    for (int c = 0; c < 2; ++c)
+        if (std::fabs(focus[c]) >= kFgVectorStillPx && !(eye[c] * focus[c] > 0)) return FgVectorVerdict::kCheck;
+    return ratio >= 0.8f && ratio <= 1.25f ? FgVectorVerdict::kPass : FgVectorVerdict::kCheck;
+}
+// ... the rule before it (the tests' control): the two vectors' dot product only.
+inline FgVectorVerdict fg_vector_verdict_dot(const float (&eye)[2], const float (&focus)[2], float& ratio) {
+    const float le = std::sqrt(eye[0] * eye[0] + eye[1] * eye[1]);
+    const float lf = std::sqrt(focus[0] * focus[0] + focus[1] * focus[1]);
+    ratio = lf > 1e-6f ? le / lf : 0.0f;
     if (le < kFgVectorStillPx && lf < kFgVectorStillPx) return FgVectorVerdict::kStill;
     const bool sameWay = eye[0] * focus[0] + eye[1] * focus[1] > 0;
     return sameWay && ratio >= 0.8f && ratio <= 1.25f ? FgVectorVerdict::kPass : FgVectorVerdict::kCheck;

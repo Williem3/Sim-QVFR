@@ -408,7 +408,11 @@ void STDMETHODCALLTYPE heapsHook(List* l, UINT n, ID3D12DescriptorHeap* const* h
     grp_flush(l, kGrpHeaps);
     if (!ownCalls && h) {
         ListState& s = state_of(l);
-        s.heapN = std::min<UINT>(n, 2);
+        const UINT heapN = std::min<UINT>(n, 2);
+        bool changed = heapN != s.heapN;
+        for (UINT i = 0; i < heapN; ++i) changed = changed || s.heaps[i] != h[i];
+        if (changed) ++s.heapGen;  // (the tables set before go stale: restore_compute / restore_after_ours skip them)
+        s.heapN = heapN;
         for (UINT i = 0; i < s.heapN; ++i) s.heaps[i] = h[i];
         s.maskTable = 0;  // (focus screen masks: our table set again in the heap now set)
         s.maskHeapGpu = 0;

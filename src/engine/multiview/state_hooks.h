@@ -28,6 +28,7 @@ inline void STDMETHODCALLTYPE gfxTableHook(List* l, UINT index, D3D12_GPU_DESCRI
     if (!ownCalls && index < 64) {
         ListState& s = state_of(l);
         s.gfxTables[index] = h.ptr;
+        s.gfxTableGen[index] = s.heapGen;
         grp_param(s, index, kParamTable, h.ptr);
     }
     gfxTableOriginal(l, index, h);
@@ -37,6 +38,7 @@ inline void STDMETHODCALLTYPE computeTableHook(List* l, UINT index, D3D12_GPU_DE
     if (!ownCalls && index < 64) {
         ListState& s = state_of(l);
         s.computeTables[index] = h.ptr;
+        s.computeTableGen[index] = s.heapGen;
         s.computeKind[index] = 1;
     }
     computeTableOriginal(l, index, h);

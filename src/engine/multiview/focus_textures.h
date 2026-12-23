@@ -322,6 +322,10 @@ struct ListState {
     ID3D12RootSignature* gfxRoot = nullptr;
     ID3D12RootSignature* computeRoot = nullptr;
     UINT64 gfxTables[64] = {}, computeTables[64] = {};
+    // ... each table's heap generation (heapGen when it was set): a heap change leaves the tables set before it stale
+    // (D3D12 drops a list's tables when its heaps change), so only those of the heaps bound now are put back.
+    uint32_t gfxTableGen[64] = {}, computeTableGen[64] = {};
+    uint32_t heapGen = 0;  // grows when the list's descriptor heaps change (heapsHook)
     uint8_t otherRts = 0;  // render targets bound that aren't room textures
     // F1b stage 1 (post): what a focus pass changes and then puts back. The game's own viewports and scissors (a
     // stereo pass's two, as it set them); the room targets as bound (both-slice views) and their slice-1 views.
@@ -584,6 +588,15 @@ struct ListState {
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };
+// A table record set under the list's heaps bound now (its generation the list's): one of earlier heaps is stale. The
+// tests' switch puts back every record, as before.
+extern std::atomic<bool> staleTablesForTests;
+extern std::atomic<uint64_t> staleTablesSkipped;  // (the tests': records not put back as stale)
+inline bool table_current(const ListState& s, uint32_t gen) {
+    if (gen == s.heapGen || staleTablesForTests.load(std::memory_order_relaxed)) return true;
+    staleTablesSkipped.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
 // A focus draw's slot, kept by its list (counted for an image once the list is submitted: note_submitted).
 inline void shift_slot_used(ListState& s, uint32_t slot) {
     if (!shiftWatchOn.load(std::memory_order_relaxed) || slot >= kFrames) return;

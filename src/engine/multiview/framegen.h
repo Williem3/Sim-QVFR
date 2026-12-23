@@ -44,15 +44,21 @@ struct FgNote {  // focus_aa's last output for an eye (under fg.lock)
 // The eyes' scale pass (fg_eye_scale): its pipeline and a ring of descriptors of its own (under fg.lock).
 constexpr uint32_t kFgScaleDescs = 64;  // 2 a pass: 32 passes before a slot is written again
 struct FgScalePass {
-    bool tried = false, ready = false;
-    std::string why;
+    ID3D12Device* device = nullptr;  // (identity: the session's device its objects were made on, fg_session)
+    bool ready = false;
+    std::string why = "not made yet (no session)";
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT step = 0, next = 0;
     uint64_t passes = 0, refused = 0;
     bool said[2] = {};
+    // Each descriptor pair's last use (the frame +1): a pair written again within kFgScaleReuseFrames of it could
+    // still be read by a list of the game's in flight (said once; with one pass an eye a frame, 16 frames apart).
+    uint64_t usedFrame[kFgScaleDescs / 2] = {};
+    bool reuseSaid = false;
 };
+constexpr uint64_t kFgScaleReuseFrames = 8;
 // The vector check ([experiment] mv12_framegen_vector_check, a diagnostic): a patch of an eye's ring and of its focus
 // view's, copied in our deferred list into a read-back buffer of ours, read a few frames later (under fg.lock).
 constexpr uint32_t kFgCheckSlots = 4, kFgCheckPatch = 16, kFgCheckPitch = 256,
@@ -62,6 +68,11 @@ struct FgCheck {
     uint8_t* mapped = nullptr;
     struct Slot {
         bool pending = false;
+        // Our deferred list that recorded it, and the fence value it was submitted with (fg_check_submitted): read
+        // only once the fence passed it (never before: a stale read-back would give a wrong verdict).
+        const void* list = nullptr;
+        ComPtr<ID3D12Fence> fence;
+        uint64_t value = 0;
         uint64_t frame = 0;  // the frame (+1) it was recorded in
         int eye = 0;
         DXGI_FORMAT format[2] = {};  // the eye ring's and the focus ring's vectors
@@ -69,8 +80,9 @@ struct FgCheck {
     } slots[kFgCheckSlots];
     uint32_t next = 0;
     ULONGLONG lastMs = 0;
-    uint64_t lines = 0, pass = 0, check = 0, still = 0;
-    bool failedSaid = false;
+    uint64_t lines = 0, pass = 0, check = 0, still = 0, dropped = 0;
+    bool failedSaid = false, linesClosed = false;
+    ID3D12Device* device = nullptr;  // (the read-back buffer's)
 };
 struct Fg {
     std::mutex lock;

@@ -635,6 +635,7 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
+    if (opts.framegen) fg_session(d);  // (the eyes' scale pass compiled here, at the session: a device's objects)
     if (opts.screenMasks) {  // (the indices' copy compiled here, at the session: never on a game's render thread)
         std::lock_guard<std::mutex> lock(mcap.lock);
         mask_setup();
