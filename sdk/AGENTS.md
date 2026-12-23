@@ -1088,6 +1088,37 @@ pass and switches them in. What each side does:
   set's first use. Lines: `focus textures: set WxH handed back N ms after its first use; M ms of it allowed for the
   mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
   entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
+  **Handing over the game's own FSR** (appended to ABI 1 2026-12-22): a game that runs AMD's FSR (ffx-api) at its
+  native size can have the core's FSR anti-alias and upscale each focus view the same way as after its DLSS. The
+  ffx-api hook is not an SDK service: your mod brings its own observer of the game's `ffxDispatch` (after AMD's
+  function returned, every argument and result passed through untouched, Sim-QVFR's own FSR calls told apart and
+  skipped), and hands each dispatch over through the public entry: for each upscale dispatch call `focus_aa_after_upscaler`
+  on its command list with `colour`, `depth`, `motion` and `gameOutput` as the dispatch names them, `flags` with
+  `SQVFR_FOCUS_AA_GAME_FSR` (that entry only: the direct `focus_aa` drops it; every other bit of `flags` is reserved:
+  set 0), `motionScale` the `motionVectorScale` the game told FSR (FSR's convention is the core's:
+  texel x scale = render pixels towards the frame before; a game that hands UV vectors tells the render size), and
+  `jitter` in the core's convention (eye render pixels as the eye draws it, as an NGX evaluation is told): mind the
+  sign and any share your game doesn't draw. ACE tells FSR the negation of what it tells NGX (each phase of the same
+  Halton set negated) and draws half of x, so its mod hands `-x * 0.5, -y`; the core's `focus aa: focus view E
+  jitter: told ... measured ...` line (every 600th) checks it against the drawn projections. Tell which eye a game
+  context serves from evidence (its textures' debug names in ACE, `_view0` / `_view1`), never from the order the
+  contexts were made; one you can't tell is not handed, and two live contexts claiming one eye hand neither (decide
+  again when one is destroyed: a game may make its new context before it destroys the old one). Hand nothing while the game's FSR renders below its output
+  (its `maxRenderSize` below `maxUpscaleSize`, or `renderSize` below the output): the focus views have no render-size
+  targets there; say so to the player. With the flag the core asks AMD's runtime what the context will take
+  (`FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2`, about 68 bytes an output pixel when it gives no answer),
+  books it with the memory guard (made past it all the same: `SQVFR_MV12_FOCUS_FSR_PAST_GUARD` counts those, for your
+  notice) and releases the booking with the context. When the game's upscaler changes in a session (its DLSS to its
+  FSR or back), call `focus_aa_restart()` (appended 2026-12-22) once: both focus views' histories reset and the
+  rule that FSR never takes over a view once your upscaler worked there starts over (your upscaler stays set and is
+  still asked first: decline it while the game's FSR runs). A core before it: check the table's `size` (no restart:
+  FSR stays off after your upscaler worked). Your own NGX budget isn't needed for focus sizes or modes while FSR does
+  the work. The menu: `SqvfrFocusDlssState::gameAa` `SQVFR_GAME_AA_FSR_NATIVE` (the Focus views notes and row say FSR
+  and Native AA) or `SQVFR_GAME_AA_FSR_BELOW` (the note asks for Native AA). Lines: `d3d12 multiview: focus aa: focus
+  view E: FSR context WxH -> OxP: AMD's memory query says N MB, booked with the memory guard (...)`, `focus aa: focus
+  view E's trigger is the game's own FSR dispatch: its vectors x X,Y ...`, `focus aa: the mod says the game's upscaler
+  changed: ...`. ACE's mod: `[experiment] ace_focus_fsr=1` (off by default; `ace_focus_fsr_jitter_flip=0` keeps the
+  told sign), lines `ace focus fsr: ...`.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a

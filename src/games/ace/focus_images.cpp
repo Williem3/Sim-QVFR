@@ -35,6 +35,7 @@ static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_
 #include "../../probe/focus_ngx.h"
 #include "../../probe/framegen_copy.h"
 #include "../../probe/game_fsr.h"
+#include "../../probe/game_fsr_focus.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #else
@@ -43,6 +44,7 @@ static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_
 #include "../game_notice.h"
 #include "dlaa_notice.h"
 #include "framegen_notice.h"
+#include "fsr_focus.h"
 #include "game_aa.h"
 #include "focus_textures_notice.h"
 #include "fingerprint_gate.h"
@@ -77,11 +79,7 @@ const SqvfrD3D12MultiView* multiview_table() {
 }
 template <class T>
 bool reaches(const SqvfrD3D12MultiView* t, T SqvfrD3D12MultiView::* field) {
-    return t &&
-           static_cast<size_t>(reinterpret_cast<const char*>(&(t->*field)) - reinterpret_cast<const char*>(t)) +
-                   sizeof(T) <=
-               t->size &&
-           t->*field;
+    return sqvfr::reaches(t, field);  // (mod.hpp: read as far as the core's table's size)
 }
 
 struct Multiview {
@@ -418,6 +416,29 @@ struct StrictDlss {
 StrictDlss sd;
 constexpr uint64_t kRetryEvaluations = 600;  // a refused creation tried again ~5 s later (or after an NGX shutdown)
 
+// [experiment] ace_focus_fsr=1 (fsr_focus.h): ACE's own FSR upscale dispatches, as the FSR hook's observer reads them
+// after AMD's call returned, handed to the core's focus AA (its FSR on that eye's focus view) while ACE's FSR is at
+// Native AA. The dispatches come on ACE's render threads; the menu's and notice's reads a few times a second.
+struct FsrFocusHand {
+    bool on = false;
+    float drawnX = 0.5f;  // the share of ACE's x jitter it draws (ace_multiview_dlss_jitter_x_percent, as for DLSS)
+    float sign = -1.0f;   // ace_focus_fsr_jitter_flip (1): ACE tells FSR the negation of the jitter it draws
+    std::mutex lock;      // the eye book
+    simqvfr::game_fsr::EyeBook book;
+    std::atomic<uint64_t> upscales{0}, handed{0};
+    std::atomic<bool> lastBelow{false};              // the last dispatch ran below Native AA
+    std::atomic<uint8_t> said[3] = {255, 255, 255};  // the last decision logged, per eye (2: no eye)
+    std::atomic<uint32_t> lines{0};
+    uint32_t eyeLines = 0;  // the eye lines of a session (under `lock`)
+};
+FsrFocusHand ff;
+// ACE's FSR is the focus views' upscaler now (its dispatches handed at Native AA, no DLSS of ACE's evaluating), and
+// the handover's state for the menu (game_aa.h FsrFocus), both from no_dlss_check.
+std::atomic<bool> fsrUpscales{false};
+std::atomic<uint8_t> fsrFocusNow{static_cast<uint8_t>(ace::FsrFocus::kOff)};
+constexpr uint32_t kFsrDecisionLines = 40,
+                   kFsrEyeLines = 24;  // the decision lines of a session (each once it changes, per eye)
+
 void strict_once(int which, const char* line) {
     static bool said[16] = {};
     if (which >= 0 && which < 16 && !said[which]) {
@@ -557,6 +578,89 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
                       armed ? "armed for ACE's next draw on that list" : "NOT armed (done already, or off)");
 }
 
+// The FSR hook's observer ([experiment] ace_focus_fsr=1): each of ACE's own FSR calls after AMD's function returned,
+// on the thread recording ACE's list. A dispatch at Native AA whose context's eye its textures' names tell arms the
+// core's focus AA for that eye on that list, as strict_after_eval does after ACE's DLSS. Nothing of ACE's call changes.
+void fsr_observe(const simqvfr::game_fsr::Seen& s) {
+    namespace gf = simqvfr::game_fsr;
+    if (!ff.on || !mv.table) return;
+    if (s.kind == gf::Seen::kDestroy) {
+        std::lock_guard<std::mutex> hold(ff.lock);
+        ff.book.forget(s.context);
+        return;
+    }
+    if (s.kind == gf::Seen::kCreate) {
+        const bool below = gf::below_native(true, s.maxRender, s.maxUpscale, {}, {}, {});
+        simqvfr::logf("ace focus fsr: ACE's FSR context %p made to render up to %ux%u for %ux%u: %s", s.context,
+                      s.maxRender.width, s.maxRender.height, s.maxUpscale.width, s.maxUpscale.height,
+                      below ? "below Native AA (the focus views stop while it runs)"
+                            : "Native AA (its dispatches handed to the core's focus AA)");
+        return;
+    }
+    if (!s.dispatch) return;
+    const gf::DispatchSnap& d = *s.dispatch;
+    ff.upscales.fetch_add(1, std::memory_order_relaxed);
+    const gf::Dimensions out{d.resources[6].width, d.resources[6].height};
+    const bool below = gf::below_native(s.createKnown, s.maxRender, s.maxUpscale, d.render, d.upscaleSize, out);
+    ff.lastBelow.store(below, std::memory_order_relaxed);
+    // Which eye: from the textures' own names, decided again only when the context's textures change.
+    int eye = -1;
+    const void* const tex[gf::kNamedResources] = {d.resources[0].pointer, d.resources[1].pointer,
+                                                  d.resources[2].pointer, d.resources[6].pointer};
+    const auto name = [&](int i) { return gf::name_of(const_cast<void*>(tex[i])); };
+    if (!below) {
+        bool fresh = false, sayEye = false;
+        const char* why = "the book of ACE's FSR contexts is full";
+        const void* clash = nullptr;
+        uint64_t reads = 0, hits = 0;
+        {
+            std::lock_guard<std::mutex> hold(ff.lock);
+            if (gf::EyeBook::Entry* e = ff.book.decide(s.context, tex, name, fresh)) {
+                eye = e->eye, why = e->why, clash = e->clashWith;
+                // (a line when its decision changes, never for a remembered texture set: bounded for the session)
+                sayEye = (e->loggedEye != eye || e->loggedClash != clash) && ff.eyeLines < kFsrEyeLines;
+                if (sayEye) e->loggedEye = eye, e->loggedClash = clash, ++ff.eyeLines;
+            }
+            reads = ff.book.nameReads, hits = ff.book.setHits;
+        }
+        if (sayEye) {
+            char eyeText[96];
+            if (eye >= 0)
+                std::snprintf(eyeText, sizeof(eyeText), "serves eye %d", eye);
+            else if (clash)
+                std::snprintf(eyeText, sizeof(eyeText), "serves no eye: it and context %p claim the same one", clash);
+            else
+                std::snprintf(eyeText, sizeof(eyeText), "serves no eye: which one can't be told");
+            simqvfr::logf(
+                "ace focus fsr: ACE's FSR context %p %s (%s: colour \"%s\", depth \"%s\", vectors \"%s\", output "
+                "\"%s\")%s; texture sets named %llu, found again %llu",
+                s.context, eyeText, why, name(0).c_str(), name(1).c_str(), name(2).c_str(), name(3).c_str(),
+                eye >= 0 ? "" : "; its dispatches are not handed to the core", static_cast<unsigned long long>(reads),
+                static_cast<unsigned long long>(hits));
+        }
+    }
+    gf::CoreTold told;
+    const bool valuesOk = gf::to_core(d.jitter, d.mvScale, ff.sign, ff.drawnX, told);
+    ace::FsrHand h = ace::fsr_hand(below, mv.framegen, eye, valuesOk);
+    if (h == ace::FsrHand::kHanded) {
+        const SqvfrFocusAaInputs in = ace::fsr_focus_inputs(d, eye, told);
+        if (mv.table->focus_aa_after_upscaler(&in))
+            ff.handed.fetch_add(1, std::memory_order_relaxed);
+        else
+            h = ace::FsrHand::kNotArmed;
+    }
+    // One line when an eye's decision changes (bounded for the session).
+    const int slot = eye >= 0 ? eye : 2;
+    if (ff.said[slot].exchange(static_cast<uint8_t>(h)) != static_cast<uint8_t>(h) &&
+        ff.lines.fetch_add(1) < kFsrDecisionLines)
+        simqvfr::logf(
+            "ace focus fsr: ACE's FSR dispatch (ctx %p, eye %d, render %ux%u, output %ux%u, jitter told FSR "
+            "%.4f,%.4f -> %.4f,%.4f eye px, vectors x %.3f,%.3f, %llu handed so far): %s",
+            s.context, eye, d.render.width, d.render.height, out.width, out.height, d.jitter.x, d.jitter.y,
+            told.jitter[0], told.jitter[1], told.motionScale[0], told.motionScale[1],
+            static_cast<unsigned long long>(ff.handed.load()), ace::fsr_hand_name(h));
+}
+
 // The core's own shift is in the jitter it tells (focus quality below DLAA): ACE's alone no longer matches it.
 bool core_shifted(const SqvfrFocusUpscale* in) {
     return in->size >= offsetof(SqvfrFocusUpscale, shift) + sizeof(in->shift) &&
@@ -605,6 +709,9 @@ void optimal_probe(simqvfr::focus_ngx::Feature* f, unsigned ow, unsigned oh) {
 int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     // (read as far as its size: gameList, appended later, only when the core's struct holds it)
     if (!in || in->size < offsetof(SqvfrFocusUpscale, gameList) || in->eye < 0 || in->eye > 1 || !in->list) return 0;
+    // (ACE's FSR the upscaler now: the core's FSR does the focus views, our DLSS isn't asked to)
+    if (fsrUpscales.load(std::memory_order_relaxed))
+        return strict_decline("ACE's FSR is the focus views' upscaler now: the core's FSR does them", in->eye), 0;
     std::lock_guard<std::mutex> hold(sd.lock);
     auto* l = static_cast<ID3D12GraphicsCommandList*>(in->list);
     simqvfr::focus_ngx::EyeEval e;
@@ -940,19 +1047,25 @@ float focus_mode_now() {
         std::lock_guard<std::mutex> hold(mv.modeLock);
         pending = mv.mode.pending, sent = mv.mode.sent, since = mv.mode.since;
     }
+    const bool fsrUp = fsrUpscales.load(std::memory_order_relaxed);
     // (a size that moves the output asked too: focus_size_now decides both together, one pair for both)
     if (sd.on && mv.sentSeen && pending != sent && ace::size_moves_output(mv.sent, mv.size))
-        return ace::frames_share(sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
+        return fsrUp ? sent : ace::frames_share(sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
     int why = 0;
     unsigned need = 0;
     const bool due = pending != sent && nowMs >= since + ace::kFocusModeSettleMs;
-    const bool afford = !due || !sd.on || mode_affordable(pending, why, need);
+    const bool afford = !due || !ace::ngx_budget_needed(sd.on, fsrUp) || mode_affordable(pending, why, need);
     std::lock_guard<std::mutex> hold(mv.modeLock);
     if (afford) {
         if (ace::focus_mode_step(mv.mode, nowMs))
             simqvfr::logf(
                 "ace multiview: focus quality: the focus views' render scale %.0f%% sent (%s, rested %llu ms%s)",
-                mv.mode.sent * 100.0, mv.mode.sent < 1.0f ? "upscaled by our DLSS to the size asked" : "DLAA",
+                mv.mode.sent * 100.0,
+                mv.mode.sent < 1.0f
+                    ? (fsrUp ? "upscaled by FSR to the size asked (ACE's FSR handed over: no NGX budget)"
+                             : "upscaled by our DLSS to the size asked")
+                : fsrUp ? "Native AA by FSR"
+                        : "DLAA",
                 static_cast<unsigned long long>(ace::kFocusModeSettleMs),
                 sd.waitShare.load() > 0 ? "; it waited for the one NGX budget" : "");
         if ((!due || mv.mode.sent == pending) && sd.sessionHeldShare.load() <= 0)  // (a session's hold says so)
@@ -967,7 +1080,8 @@ float focus_mode_now() {
             pending * 100.0, need, why == 1 ? "made often this minute" : "made many times this session",
             mv.mode.sent * 100.0);
     }
-    return ace::frames_share(mv.mode.sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
+    // (NGX's refusals and session limit are our DLSS's: under ACE's FSR handed over they hold no mode)
+    return fsrUp ? mv.mode.sent : ace::frames_share(mv.mode.sent, sd.refusedShare.load(), sd.sessionHeldShare.load());
 }
 
 // Each frame: the live focus size the frames carry. One that changes the focus views' output needs both eyes' features
@@ -988,6 +1102,21 @@ void focus_size_now() {
     const uint64_t nowMs = GetTickCount64();
     const uint64_t restMs = ace::size_rest_ms(mv.sent, asked);  // (a shrink shown by the crop rests longer)
     const bool sizeRested = ace::size_rested(mv.sizeRest, asked, nowMs, restMs);
+    if (!ace::ngx_budget_needed(true, fsrUpscales.load(std::memory_order_relaxed))) {
+        // (ACE's FSR handed over: the core's FSR contexts made again for it, no NGX feature: the rest alone)
+        if (!sizeRested) return;
+        mv.sent = asked;
+        mv.sizeRest = {};
+        mv.sizeSentMs = nowMs;
+        sd.sizeWaitWhy.store(0);
+        sd.jointWait.store(false);
+        simqvfr::logf(
+            "ace multiview: live focus size: %.1f%% x %.1f%% of the eye sent after it stood %llu ms (FSR upscales the "
+            "focus views: no NGX budget)",
+            asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100,
+            static_cast<unsigned long long>(restMs));
+        return;
+    }
     float sent = 1.0f, pending = 1.0f;
     uint64_t since = 0;
     {
@@ -1126,7 +1255,8 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     // (the game's AA as game_aa_of maps it: an MSAA session never held by the weak FSR module check)
     const int32_t gameAa =
         ace::game_aa_of(in.msaa, in.dlssSeen, static_cast<ace::NoDlss>(noDlssNow.load(std::memory_order_relaxed)),
-                        gameFsrCalls.load(std::memory_order_relaxed));
+                        gameFsrCalls.load(std::memory_order_relaxed),
+                        static_cast<ace::FsrFocus>(fsrFocusNow.load(std::memory_order_relaxed)));
     in.fsr = ace::live_fsr_of(gameAa, GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr);
     const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
     in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
@@ -1251,6 +1381,69 @@ void dlaa_notice_check() {
 // ACE's anti-aliasing (dlss_state) and frame generation's notice (framegen_notice.h) read it. The notice when no DLSS of
 // ACE's evaluated for kNoDlssHoldMs with the multi-view drawing at every check, again only after it cleared and came
 // back; MSAA named only while its resolves are counted, FSR only from the FSR watch's own count of ACE's calls.
+// ACE's FSR handover each check (no_dlss_check): whether its FSR is the focus views' upscaler, the menu's state, the
+// core told when ACE's upscaler changed (DLSS to FSR or back), and the headset notice while it runs below Native AA.
+void fsr_focus_step(ULONGLONG now) {
+    static ace::LiveSeen dlssEvals, fsrDispatches;
+    static ace::UpscalerWatch watch;
+    static ace::FsrNoticeState notice;
+    const bool dlss = ace::live_running(dlssEvals, simqvfr::focus_ngx::game_evaluations(), now);
+    const bool fsr = ff.on && ace::live_running(fsrDispatches, ff.upscales.load(), now);
+    const bool below = fsr && !dlss && ff.lastBelow.load(std::memory_order_relaxed);
+    fsrUpscales.store(fsr && !dlss && !below, std::memory_order_relaxed);
+    fsrFocusNow.store(static_cast<uint8_t>(ace::fsr_focus_state(ff.on, fsr && !dlss, below)),
+                      std::memory_order_relaxed);
+    if (!ff.on) return;
+    if (ace::upscaler_changed(watch, ace::upscaler_now(dlss, fsr))) {
+        const bool told = reaches(mv.table, &SqvfrD3D12MultiView::focus_aa_restart) && mv.table->focus_aa_restart();
+        simqvfr::logf(
+            "ace focus fsr: ACE's upscaler changed to its %s (change %llu this session): %s",
+            watch.last == ace::GameUpscaler::kFsr ? "FSR" : "DLSS", static_cast<unsigned long long>(watch.changes),
+            told ? "the core's focus AA told (both focus views' histories reset, FSR allowed again where our DLSS "
+                   "declines)"
+                 : "this core has no focus_aa_restart: FSR stays off where our DLSS worked, until the next launch");
+    }
+    switch (ace::fsr_notice_step(notice, fsr && !dlss, below, now)) {
+        case ace::FsrNoticeEvent::kFire:
+            if (notice.lines++ < ace::kFsrNoticeLines)
+                simqvfr::logf(
+                    "ace focus fsr: notice: ACE's FSR renders below its output (not Native AA) for %.0f s: its "
+                    "render-size targets get no focus views on this path, so the focus view stops; the headset notice "
+                    "asks for Native AA (shown %llu time(s) this session)",
+                    ace::kFsrNoticeHoldMs / 1000.0, static_cast<unsigned long long>(notice.fired));
+            [[fallthrough]];
+        case ace::FsrNoticeEvent::kRepeat:
+            simqvfr::games::game_notice(utf8_of(ace::kNoticeFsrTitle).c_str(),
+                                        (utf8_of(ace::kNoticeFsrLine1) + "\n" + utf8_of(ace::kNoticeFsrLine2)).c_str(),
+                                        12000);
+            break;
+        case ace::FsrNoticeEvent::kClear:
+            if (notice.lines++ < ace::kFsrNoticeLines)
+                simqvfr::logf("ace focus fsr: notice: cleared: ACE's FSR at Native AA again for %.0f s",
+                              ace::kFsrNoticeClearMs / 1000.0);
+            simqvfr::games::game_notice(utf8_of(ace::kNoticeFsrBackTitle).c_str(),
+                                        utf8_of(ace::kNoticeFsrBackLine).c_str(), 3000);
+            break;
+        default:
+            break;
+    }
+    // Texture sets named again and again (textures that change every frame): said every 30 s at most while it rises.
+    static uint64_t readsSaid = 0, saidAt = 0;
+    if (now - saidAt >= 30000) {
+        uint64_t reads = 0, hits = 0;
+        {
+            std::lock_guard<std::mutex> hold(ff.lock);
+            reads = ff.book.nameReads, hits = ff.book.setHits;
+        }
+        if (reads > readsSaid + 8)
+            simqvfr::logf(
+                "ace focus fsr: ACE's FSR texture sets named %llu times so far (%llu since the last line; found again "
+                "among a context's remembered sets %llu): its textures keep changing",
+                static_cast<unsigned long long>(reads), static_cast<unsigned long long>(reads - readsSaid),
+                static_cast<unsigned long long>(hits));
+        readsSaid = reads, saidAt = now;
+    }
+}
 void no_dlss_check() {
     static ace::NoDlssWatch watch;
     static ace::FramegenNoticeState state;
@@ -1262,8 +1455,9 @@ void no_dlss_check() {
     const ace::NoDlss n = ace::no_dlss_step(watch, mv.table->count(SQVFR_MV12_DOUBLED_DRAWS),
                                             simqvfr::focus_ngx::game_evaluations(), now);
     noDlssNow.store(static_cast<uint8_t>(n), std::memory_order_relaxed);
-    gameFsrCalls.store(ace::live_running(fsrCalls, simqvfr::game_fsr::totals().gameDispatches, now),
+    gameFsrCalls.store(ace::live_running(fsrCalls, simqvfr::game_fsr::totals().gameUpscales, now),
                        std::memory_order_relaxed);
+    fsr_focus_step(now);
     switch (ace::framegen_notice_step(state, mv.framegen, n)) {
         case ace::FramegenNoticeEvent::kFire: {
             ace::LiveEyesInputs in;
@@ -1295,7 +1489,9 @@ void focus_textures_notice_check() {
     const ULONGLONG now = GetTickCount64();
     if (now - checkedAt < 250 || !mv.table || !reaches(mv.table, &SqvfrD3D12MultiView::count)) return;
     checkedAt = now;
-    const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD),
+    // (focus AA's FSR contexts past the guard too, ACE's FSR handed over: the same cost of the focus size)
+    const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD) +
+                          (ff.on ? mv.table->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) : 0),
                    failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
     // (the memory notice speaks of the focus size: shown when a size was just sent, or at DLAA where the focus textures
     // exist only for the size; a mode below DLAA makes its own set, which isn't the focus size's doing)
@@ -1596,6 +1792,36 @@ public:
                         "ace framegen: multi-view: the core supplies frame generation's inputs (ACE's DLSS vectors, "
                         "depth and bias mask copied at its call; the focus views' from focus_aa)");
                 }
+                // [experiment] ace_focus_fsr=1 (off by default): ACE's own FSR at Native AA handed to the core's focus
+                // AA through the FSR hook's observer (fsr_focus.h).
+                if (read_uint(ini, L"ace_focus_fsr", 0) != 0) {
+                    const char* no = !focusAa ? "focus_aa=0 (the core's focus AA is what ACE's FSR is handed to)"
+                                     : !reaches(t, &SqvfrD3D12MultiView::focus_aa_after_upscaler)
+                                         ? "this core has no focus_aa_after_upscaler"
+                                         : nullptr;
+                    if (no) {
+                        simqvfr::logf("ace focus fsr: ace_focus_fsr=1 but off: %s", no);
+                    } else {
+                        ff.on = true;
+                        ff.drawnX =
+                            std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
+                        ff.sign = read_uint(ini, L"ace_focus_fsr_jitter_flip", 1) ? -1.0f : 1.0f;
+                        simqvfr::game_fsr::set_observer(&fsr_observe);
+                        simqvfr::game_fsr::start("ACE (ace_focus_fsr=1)",
+                                                 simqvfr::ace_fingerprints_closed()
+                                                     ? "ACE's fingerprints are closed (pass-through)"
+                                                     : nullptr,
+                                                 read_uint(ini, L"ace_fsr_watch", 0) != 0);
+                        simqvfr::logf(
+                            "ace focus fsr: on (ace_focus_fsr=1): ACE's own FSR upscale dispatches at Native AA handed "
+                            "to the core's focus AA (its FSR on each focus view, the Focus views mode the player's); "
+                            "below Native AA the focus views stop with a notice; jitter told FSR x %.2f in x (%.0f%% "
+                            "drawn), x %.2f in y; the restart entry %s",
+                            ff.sign * ff.drawnX, ff.drawnX * 100, ff.sign,
+                            reaches(t, &SqvfrD3D12MultiView::focus_aa_restart) ? "offered"
+                                                                               : "NOT offered (an older core)");
+                    }
+                }
                 if (focusAa) {
                     simqvfr::logf(
                         "ace multiview: focus aa: on (focus_aa=1): the core anti-aliases each focus view (FSR) where "
@@ -1639,6 +1865,10 @@ public:
                     (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
             }
         }
+        if (!mv.table && read_uint(ini, L"ace_focus_fsr", 0) != 0)
+            simqvfr::log_line(
+                "ace focus fsr: ace_focus_fsr=1 ignored: it needs ACE's multi-view path running (the lines above say "
+                "why it isn't)");
         if (focusAa && !mv.table && !aaSet) {  // (a default of the multi-view path, which didn't start: dropped)
             focusAa = focusDlss = false;
             simqvfr::log_line(
@@ -1958,7 +2188,8 @@ public:
         out.eyePreset = d.eyePreset;
         out.focusPreset = d.focusPreset;
         out.focusRunning = d.focusRunning;
-        out.focusRefusedScale = sd.refusedShare.load();  // (the mode NGX refused: DLAA until another is asked)
+        // (the mode NGX refused: DLAA until another is asked; none under ACE's FSR handed over, which needs no NGX)
+        out.focusRefusedScale = fsrUpscales.load(std::memory_order_relaxed) ? 0.0f : sd.refusedShare.load();
         if (mv.table && mv.liveEyes)  // why the eyes keep their launch size (set_eye_scale's hold), the menu's words
             out.liveHold = ace::live_eyes_hold_code(live_inputs_now());
         if (mv.table) {  // the game's anti-aliasing as ACE runs it, for the menu's Focus views words
@@ -1966,7 +2197,8 @@ public:
             live_inputs_now(&raw);
             out.gameAa = ace::game_aa_of(raw.msaa, raw.dlssSeen,
                                          static_cast<ace::NoDlss>(noDlssNow.load(std::memory_order_relaxed)),
-                                         gameFsrCalls.load(std::memory_order_relaxed));
+                                         gameFsrCalls.load(std::memory_order_relaxed),
+                                         static_cast<ace::FsrFocus>(fsrFocusNow.load(std::memory_order_relaxed)));
         }
         out.focusWaitScale = sd.waitShare.load();        // (the mode asked that waits for the one NGX budget)
         out.focusWaitWhy = sd.waitWhy.load();

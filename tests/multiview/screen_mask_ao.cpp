@@ -311,6 +311,40 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
     ftc.focusTextures = true;
     ftc.density = 6.0;
     const MaskRun ftOn = screen_mask_run(r, errors, ftc);
+    // Live eyes (ACE's deferredShadows path): the producer's uvScaleAndOffset ruled, the eyes drawn into the region,
+    // its focus views drawn again by its per-eye twin: every focus pixel the launch size's analytic mask, in both homes
+    // (slice 1, focus textures), at two shares and two focus sizes; wrong pixels by quadrant (a top-left-only mask shows).
+    {
+        int liveBad = 0;
+        bool liveAll = true;
+        // (slice 1: density 4 and 2, a view no larger than the eye; focus textures: 6 and 3; the material per eye and
+        // stereo, as ACE's scene draws)
+        for (const bool home : {false, true})
+            for (const double share : {0.86, 0.43})
+                for (const double density : {4.0, 2.0}) {
+                    MaskCase lc;
+                    lc.focusTextures = true;
+                    lc.density = home ? density * 1.5 : density;
+                    lc.live = share;
+                    lc.stereo = share < 0.5;
+                    lc.normals = !lc.stereo;  // (ACE's: the producer reads normals at the eye-atlas UV too)
+                    const MaskRun m = screen_mask_run(r, errors, lc);
+                    std::printf(
+                        "     live mask: %s, share %.0f%%, density %.1f, material %s: live=%d, focus wrong=%d of %u "
+                        "(quadrants %d %d / %d %d), errors=%d\n",
+                        home ? "focus textures" : "slice 1", share * 100, lc.density, lc.stereo ? "stereo" : "per eye",
+                        m.liveOn ? 1 : 0, m.focusWrong, m.pixels, m.quadWrong[0], m.quadWrong[1], m.quadWrong[2],
+                        m.quadWrong[3], m.errors);
+                    liveBad += m.focusWrong < 0 ? 1 : m.focusWrong;
+                    liveAll = liveAll && m.liveOn && m.pixels > 0 && m.errors == 0;
+                }
+        const bool liveOk = liveAll && liveBad == 0;
+        std::printf(
+            "d3d12 multiview gate screen masks live: the producer's focus views at the launch size's mask while the "
+            "eyes are live, both homes, 2 shares, 2 focus sizes: wrong=%d, all live=%d -> %s\n",
+            liveBad, liveAll ? 1 : 0, liveOk ? "PASS" : "CHECK");
+        check(liveOk, "screen masks: the producer's focus views equal the launch size's while the eyes are live");
+    }
     MaskCase ftHalfCase = ftc;
     ftHalfCase.halfRes = true;
     const MaskRun ftHalf = screen_mask_run(r, errors, ftHalfCase);

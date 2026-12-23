@@ -245,6 +245,11 @@ bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t&
 void focus_upscale_wait(int eye, int why);
 // (the tests' control) the mod's waits not allowed for: the hand-back clock as before.
 void focus_upscale_wait_off_for_tests(bool off);
+// The mod says the game's upscaler changed (its DLSS to its FSR, or back): both focus views' histories reset and the
+// "no FSR once the mod's upscaler worked" rule starts over (logged).
+void focus_aa_restart();
+// (the tests) the mod's upscaler worked on focus view `eye` (no FSR in its place while it is asked), and its history.
+bool focus_aa_mod_worked_for_tests(int eye, bool& history);
 // (the tests) the control: copies between a room and a texture of one of its eyes left as the game gave them; and the
 // counts of those moved and of eye textures cleared outside the region.
 void live_eye_copy_old_for_tests(bool on);
@@ -381,7 +386,9 @@ enum : int32_t {
     kFocusAaDepthInverted = 2,
     kFocusAaReset = 4,
     kFocusAaAuto = 8,
-    kFocusAaModUpscaler = 16
+    kFocusAaModUpscaler = 16,
+    // the trigger is the game's own FSR dispatch: its told vector scale, the context's memory asked
+    kFocusAaGameFsr = 32
 };
 // One focus view for the mod's upscaler, recorded on `list` under the core's own-calls scope and focus_aa's lock: inputs
 // ours in NON_PIXEL_SHADER_RESOURCE (vectors RG16F in focus pixels, the box's move in), output ours in
@@ -841,6 +848,10 @@ void set_live_slice1_msaa(bool on);
 // textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the
 // focus image by our box resolve); 0 keeps the focus views in slice 1 at its capped size, as before. Logged on a change.
 void set_focus_textures_msaa(bool on);
+// [experiment] ace_multiview_shadow_dump (live, 0 by default): a diagnostic. Twice a session, a mask producer's mask,
+// the depth and normals its focus redraw reads (each eye's and the focus views' versions) read back on our own list
+// after the frame and written into logs\captures (shadow_dump.cpp).
+void set_shadow_dump(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
@@ -1009,8 +1020,9 @@ enum Count : uint32_t {
     kFocusTexturesMade,
     kFocusTexturesPastGuard,
     kFocusTexturesFailed,
-    kFocusUpscaled,     // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
-    kGameMsaaResolves,  // the game's own MSAA resolve dispatches seen (msaa_resolve_seen: its MSAA running now)
+    kFocusUpscaled,      // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
+    kGameMsaaResolves,   // the game's own MSAA resolve dispatches seen (msaa_resolve_seen: its MSAA running now)
+    kFocusFsrPastGuard,  // focus AA's FSR contexts made past the memory guard (AMD's query over what it allows)
     kCounts
 };
 uint64_t count(Count which);

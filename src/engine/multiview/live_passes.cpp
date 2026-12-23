@@ -211,6 +211,24 @@ void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     live_unruled_dispatch_say(s, v.shader, groups, v.why);
     live_hold_pass(LiveHold::kPass, v.shader, v.why, true);
 }
+void live_producer_redraw_said(const ListState& s, const Geometry& g, const D3D12_VIEWPORT (&v)[2],
+                               const D3D12_RECT (&r)[2]) {
+    LiveEyes le;
+    if (!opts.liveEyes || !live_list(const_cast<ListState&>(s), le)) return;
+    static std::atomic<bool> redrawSaid{false};
+    if (redrawSaid.exchange(true)) return;
+    logf(
+        "d3d12 multiview: live eyes: screen masks: pipeline %s, a mask producer's focus redraw while live (launch "
+        "%ux%u "
+        "-> live %ux%u): eye viewport %.0f,%.0f %.0fx%.0f, focus viewport %.0f,%.0f %.0fx%.0f, scissors "
+        "%ld,%ld-%ld,%ld "
+        "and %ld,%ld-%ld,%ld; the focus view %ux%u in %s; the game's own root arguments bound (our patched copy put "
+        "back after the eye's draw) (said once a session)",
+        pipeline_text(s.gamePso).c_str(), le.launchW, le.launchH, le.w, le.h, v[0].TopLeftX, v[0].TopLeftY, v[0].Width,
+        v[0].Height, v[1].TopLeftX, v[1].TopLeftY, v[1].Width, v[1].Height, r[0].left, r[0].top, r[0].right,
+        r[0].bottom, r[1].left, r[1].top, r[1].right, r[1].bottom, g.focusW, g.focusH,
+        s.comp ? "a focus texture" : "slice 1");
+}
 // The census ([experiment] ace_multiview_live_census, off unless 1): the same verdicts on every dispatch and every
 // draw into room textures, at any size, live periphery asked or not, nothing drawn changed and no hold set: each
 // shader that would hold named once a session (one drive gives the whole list).

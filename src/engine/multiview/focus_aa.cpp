@@ -180,6 +180,7 @@ int aa_refuse(const char* why, int eye) {  // (under aa.lock)
 // ---- FSR's contexts: each one's size as measured when made and when let go (the process's usage before and after:
 // approximate, other threads allocate too) ----
 std::atomic<int64_t> aaFsrLive{0}, aaFsrBytes{0};
+FsrBookings aaFsrBookings;  // (under aa.lock) the memory guard's bookings of contexts let go, given back when destroyed
 uint64_t aa_usage(ID3D12Device* d) {
     DXGI_QUERY_VIDEO_MEMORY_INFO m{};
     return memory_info(d, m) ? m.CurrentUsage : 0;
@@ -205,6 +206,10 @@ void aa_fsr_let_go(FocusAa::Eye& me, int eye, const char* why) {
     if (!me.view) return;
     fsr::release12(me.view, frames.load());
     me.view = nullptr;
+    // (the guard's booking given back once the context is really destroyed, kRetireFrames12 on: aa_fsr_collect)
+    if (me.fsrBooked && !aaFsrBookings.add(frames.load() + fsr::kRetireFrames12, me.fsrBooked))
+        vram_unmade(kVramAa, me.fsrBooked);
+    me.fsrBooked = 0;
     aaFsrLive.fetch_sub(1);
     aaFsrBytes.fetch_sub(me.fsrBytes);
     static std::atomic<uint32_t> lines{0};
@@ -221,6 +226,7 @@ void aa_fsr_collect(ID3D12Device* d) {  // (the given-up ones whose frames are t
     const unsigned due = fsr::due12(now);
     const uint64_t before = due ? aa_usage(d) : 0;
     fsr::collect12(now);
+    if (const uint64_t given = aaFsrBookings.take_due(now)) vram_unmade(kVramAa, given);  // (now really gone)
     if (!due) return;
     const uint64_t after = aa_usage(d);
     static std::atomic<uint32_t> lines{0};
@@ -323,6 +329,26 @@ void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refuse
     deferredLists = aaDeferredLists.load();
     finals = aaFinalsDone.load();
     refused = aaFinalsRefused.load();
+}
+
+void focus_aa_restart() {
+    std::lock_guard<std::mutex> lock(aa.lock);
+    bool worked[2] = {};
+    for (int e = 0; e < 2; ++e) {
+        FocusAa::Eye& me = aa.eyes[e];
+        worked[e] = me.modWorked;
+        focus_aa_start_again(me.modWorked, me.history);
+        me.said = me.saidMod = false;  // (the first lines of the new upscaler said again)
+    }
+    logf(
+        "d3d12 multiview: focus aa: the mod says the game's upscaler changed: both focus views' histories reset, FSR "
+        "allowed again where the mod's upscaler declines until it works (it had worked: left %d, right %d)",
+        worked[0] ? 1 : 0, worked[1] ? 1 : 0);
+}
+bool focus_aa_mod_worked_for_tests(int eye, bool& history) {
+    std::lock_guard<std::mutex> lock(aa.lock);
+    history = aa.eyes[eye & 1].history.have;
+    return aa.eyes[eye & 1].modWorked;
 }
 
 void set_focus_upscaler(FocusUpscaleFn fn, void* context) {
@@ -470,11 +496,41 @@ int focus_aa(const FocusAaInputs& in) {
     const auto fsr_view = [&]() {
         if (!aa.fsrOk) return false;
         if (!me.view) {
+            const bool depthInverted = (in.flags & kFocusAaDepthInverted) != 0, hdr = (in.flags & kFocusAaHdr) != 0;
+            // The game's FSR handed over: AMD's own answer of the context's size first, under the memory guard (the
+            // focus views' own: made past it all the same, counted for the mod's notice).
+            uint64_t booked = 0;
+            if (in.flags & kFocusAaGameFsr) {
+                uint64_t bytes = 0;
+                unsigned queried = 0;
+                const bool asked = fsr::memory12(d.Get(), w, h, ow, oh, depthInverted, hdr, bytes, queried);
+                const uint64_t size = fsr_context_bytes(asked, bytes, ow, oh);
+                bool past = false;
+                const uint32_t guard = opts.vramGuardPercent;  // (0: the guard off, nothing booked)
+                if (!vram_room_for(d.Get(), size, kVramAa, &past)) {
+                    fsrResult = 0;
+                    return false;
+                }
+                booked = fsr_booked(guard, true, size);
+                if (past) bump(kFocusFsrPastGuard);
+                static std::atomic<uint32_t> lines{0};
+                if (lines.fetch_add(1) < 32)
+                    logf("d3d12 multiview: focus aa: focus view %d: FSR context %ux%u -> %ux%u: %s %lld MB, %s", in.eye,
+                         w, h, ow, oh, asked ? "AMD's memory query says" : "no answer from AMD's memory query, about",
+                         aa_mb(static_cast<int64_t>(size)),
+                         !guard ? "the memory guard off (nothing booked)"
+                         : past ? "booked with the memory guard (made PAST it: the focus views need it)"
+                                : "booked with the memory guard (within it)");
+            }
             const uint64_t before = aa_usage(d.Get());
             Own own;
-            me.view = fsr::create12(d.Get(), w, h, ow, oh, (in.flags & kFocusAaDepthInverted) != 0,
-                                    (in.flags & kFocusAaHdr) != 0, fsrResult);
-            if (me.view) aa_fsr_made(me, in.eye, before, d.Get());
+            me.view = fsr::create12(d.Get(), w, h, ow, oh, depthInverted, hdr, fsrResult);
+            if (me.view) {
+                me.fsrBooked = booked;
+                aa_fsr_made(me, in.eye, before, d.Get());
+            } else if (booked) {
+                vram_unmade(kVramAa, booked);
+            }
         }
         return me.view != nullptr;
     };
@@ -694,6 +750,11 @@ int focus_aa(const FocusAaInputs& in) {
             : handed == 1 ? "put into slice 1 of the game's output's room texture"
                           : "pending: read in place of the game's output by its next pass made again on slice 1",
             strict ? "; exact states only (the mod's upscaler asked for)" : "");
+        if (in.flags & kFocusAaGameFsr)
+            logf(
+                "d3d12 multiview: focus aa: focus view %d's trigger is the game's own FSR dispatch: its vectors x "
+                "%.3f,%.3f as it told FSR (then x density), its jitter as the mod told it (%.4f,%.4f eye px)",
+                in.eye, in.motionScale[0], in.motionScale[1], in.jitter[0], in.jitter[1]);
     }
     if (asked && !upscaled && say(kSayFocusAaDecline, 12))
         logf(

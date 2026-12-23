@@ -30,6 +30,7 @@ struct FocusAa {
         uint64_t lastFrame = 0;  // frames when it last ran (a gap: the history reset)
         uint32_t ow = 0, oh = 0;  // focus quality: the output's size as made (w x h at DLAA)
         int64_t fsrBytes = 0;     // its FSR context's size as measured when made (approximate)
+        uint64_t fsrBooked = 0;   // ... as AMD's query told it, booked with the memory guard (the game's FSR trigger)
     } eyes[2];
     uint64_t slot = 0;  // the ring's next pair
     // The last second's tally (one line a second while it runs).

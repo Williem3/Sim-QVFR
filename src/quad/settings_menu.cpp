@@ -196,6 +196,14 @@ bool focus_game_msaa(const SettingsMenu& menu) {
     return menu.launch.apiMultiView && menu.launch.apiDlss &&
            (menu.focusMode.gameAa == MenuFocusMode::GameAa::Msaa || menu.focusMode.off == FocusModeOff::Msaa);
 }
+// ... the game's FSR handed to the core's focus AA: at Native AA FSR upscales the focus views (the notes and row say FSR
+// and Native AA, never DLAA); below it the focus views stop.
+bool focus_fsr_native(const SettingsMenu& menu) {
+    return menu.launch.apiMultiView && menu.launch.apiDlss && menu.focusMode.gameAa == MenuFocusMode::GameAa::FsrNative;
+}
+bool focus_fsr_below(const SettingsMenu& menu) {
+    return menu.launch.apiMultiView && menu.launch.apiDlss && menu.focusMode.gameAa == MenuFocusMode::GameAa::FsrBelow;
+}
 // ... the core draws the focus views smaller than asked (no focus textures: at most the eye's own size).
 bool focus_core_capped(const SettingsMenu& menu) {
     const MenuFocusMode& f = menu.focusMode;
@@ -1245,6 +1253,13 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
                           {{L"size", size(f.drawnW, f.drawnH)}}));
         return;
     }
+    if (focus_fsr_below(menu)) {  // (the focus views stop: what to set in the game)
+        notes.push_back(lang::tr(
+            L"Focus views off: the game's FSR isn't at Native AA. Set it to Native AA: the Focus views setting then "
+            L"sets the focus views' own performance."));
+        return;
+    }
+    const bool fsr = focus_fsr_native(menu);  // (FSR upscales the focus views: its words, never DLAA)
     if (f.off == FocusModeOff::Waiting) {  // (any mode asked, DLAA too: the one before still runs)
         const bool session = (f.waitWhy & 3) == 2, focusSize = (f.waitWhy & 4) != 0;
         const wchar_t* why =
@@ -1271,14 +1286,19 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
                           L"why). Drawn at {size}.",
                           {{L"size", size(f.drawnW, f.drawnH)}}));
         else if (sized)
-            notes.push_back(
-                lang::trf(L"DLAA: each focus view drawn at the size asked, {size}", {{L"size", size(f.outW, f.outH)}}));
+            notes.push_back(fsr ? lang::trf(L"Native AA by FSR: each focus view drawn at the size asked, {size}",
+                                            {{L"size", size(f.outW, f.outH)}})
+                                : lang::trf(L"DLAA: each focus view drawn at the size asked, {size}",
+                                            {{L"size", size(f.outW, f.outH)}}));
         return;
     }
     if (f.off == FocusModeOff::None) {
         if (sized && f.drawnW > 0 && f.drawnH > 0)
-            notes.push_back(lang::trf(L"Each focus view drawn at {drawn}, upscaled by DLSS to the size asked, {size}",
-                                      {{L"drawn", size(f.drawnW, f.drawnH)}, {L"size", size(f.outW, f.outH)}}));
+            notes.push_back(
+                fsr ? lang::trf(L"Each focus view drawn at {drawn}, upscaled by FSR to the size asked, {size}",
+                                {{L"drawn", size(f.drawnW, f.drawnH)}, {L"size", size(f.outW, f.outH)}})
+                    : lang::trf(L"Each focus view drawn at {drawn}, upscaled by DLSS to the size asked, {size}",
+                                {{L"drawn", size(f.drawnW, f.drawnH)}, {L"size", size(f.outW, f.outH)}}));
         return;
     }
     const wchar_t* why = nullptr;
@@ -1316,6 +1336,26 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
             break;
         default:
             return;  // (None, Unknown, Msaa: above)
+    }
+    if (fsr) {  // (the reasons that name DLSS said for FSR; the views drawn at Native AA meanwhile)
+        if (f.off == FocusModeOff::NoFocusAa)
+            why = I18N(
+                L"FSR isn't running on the focus views yet (the game's FSR dispatches not handed over: the "
+                L"log says why)");
+        else if (f.off == FocusModeOff::Settling)
+            why = I18N(L"Starting the lower mode: FSR must run on both focus views first");
+        else if (f.off == FocusModeOff::Backoff)
+            why = I18N(L"FSR on the focus views stopped and came back: waiting before the lower mode again");
+        else if (f.off == FocusModeOff::Capped)
+            why = I18N(L"The lower mode stopped too often: Native AA for now");
+        else if (f.off == FocusModeOff::Refused)
+            why = I18N(
+                L"This mode was refused (its upscaler couldn't be made): it stays refused until you pick another "
+                L"mode");
+        notes.push_back(lang::tr(why));
+        notes.push_back(sized ? lang::trf(L"Drawn at Native AA for now: {size} each", {{L"size", size(f.outW, f.outH)}})
+                              : std::wstring(lang::tr(L"Drawn at Native AA for now")));
+        return;
     }
     if (f.gameAa == MenuFocusMode::GameAa::Fsr) {  // (no DLAA under the game's FSR: what is drawn instead)
         if (f.off == FocusModeOff::NoFocusAa) {    // (the core's focus AA hasn't run: the focus views drawn plain)
@@ -1718,14 +1758,17 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::DlssFocusMode && focus_game_msaa(menu)) {  // (fixed: the note says why)
             line.value = w.t(I18N(L"MSAA (the game's)"));
             line.disabled = true;
-        } else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
+        } else if (items[i] == MenuItem::DlssFocusMode &&
+                   (fsr_runs(menu) || focus_fsr_native(menu) || focus_fsr_below(menu)) && v.dlss.focusScale >= 100)
             line.value = w.t(I18N(L"Native AA"));
         else if (items[i] == MenuItem::DlssFocusMode) {
             line.value = std::wstring(w.t(dlss_choice_name(kDlssFocusModes, v.dlss.focusScale))) +
                          (v.dlss.focusScale < 100 ? L" (" + std::to_wstring(v.dlss.focusScale) + L"%)" : L"");
             if (focus_mode_held(menu)) {  // ACE's Four views: a lower mode that can't run now (the note says why)
                 line.capped = true;
-                line.value += L"  " + std::wstring(w.t(I18N(L"(DLAA now)")));
+                line.value += L"  " + std::wstring(w.t(focus_fsr_below(menu)    ? I18N(L"(off now)")
+                                                       : focus_fsr_native(menu) ? I18N(L"(Native AA now)")
+                                                                                : I18N(L"(DLAA now)")));
             } else if (focus_mode_waits(menu)) {  // (the mod's budget: the mode before still runs)
                 line.capped = true;
                 line.value += L"  " + std::wstring(w.t(I18N(L"(waits)")));

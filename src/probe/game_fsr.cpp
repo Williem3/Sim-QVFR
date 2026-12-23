@@ -56,6 +56,8 @@ bool oursSaid = false;
 Totals sums;
 
 std::atomic<bool> started{false};
+std::atomic<bool> verboseOn{true};        // the watch's dispatch and per-second lines (start's `verbose`)
+std::atomic<Observer> observer{nullptr};  // set_observer
 Range ours[kMaxOurRanges];
 std::atomic<int> oursCount{0};
 
@@ -64,6 +66,14 @@ void say(const std::string& line) {
     AcquireSRWLockExclusive(&lock);
     ++sums.lines;
     ReleaseSRWLockExclusive(&lock);
+}
+bool verbose() {
+    return verboseOn.load(std::memory_order_relaxed);
+}
+
+// The observer's call (outside the lock, after AMD's function returned).
+void observe(const Seen& seen) {
+    if (const Observer o = observer.load(std::memory_order_acquire)) o(seen);
 }
 
 Range range_of(HMODULE m) {
@@ -110,6 +120,19 @@ void guarded_resource(ResourceSnap& r) {
         r.realWidth = static_cast<uint32_t>(d.Width), r.realHeight = d.Height;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         r.dxgi = -1;
+    }
+}
+
+// The debug name's UTF-16 copied out (false: none, or a fault).
+bool guarded_name(void* resource, wchar_t (&name)[128]) {
+    __try {
+        UINT size = sizeof(name) - sizeof(wchar_t);
+        if (FAILED(static_cast<ID3D12Resource*>(resource)->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)))
+            return false;
+        name[(std::min)(static_cast<size_t>(size / sizeof(wchar_t)), std::size(name) - 1)] = 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -199,7 +222,7 @@ void count_ours(Call call, uintptr_t from) {
     if (first)
         say("game fsr: a call from Sim-QVFR's own FSR (return address " + where(from) +
             ") skipped: not logged as the game's; ours are counted in the per-second line");
-    after_summary();
+    if (verbose()) after_summary();
 }
 
 // ---- the detours' work ----
@@ -235,14 +258,26 @@ uint32_t on_create(const Slot& s, uintptr_t from, void** context, const Header* 
     void* const made = r == kReturnOk ? guarded_context(context) : nullptr;
     AcquireSRWLockExclusive(&lock);
     ++sums.gameCreates, ++second.creates;
-    if (made && !find_context(made) && !add_context(made)) ++second.untracked;
+    ContextWatch* w = made ? find_context(made) : nullptr;
+    if (made && !w && !(w = add_context(made))) ++second.untracked;
+    if (w && read && snap.upscale)
+        w->createKnown = true, w->maxRender = snap.maxRender, w->maxUpscale = snap.maxUpscale,
+        w->createFlags = snap.flags;
     const int live = contextCount;
     ReleaseSRWLockExclusive(&lock);
     say(read ? create_line(snap, r, made, GetCurrentThreadId(), live)
              : "game fsr: ffxCreateContext by the game: its descs couldn't be read (a fault, caught); returned " +
                    std::to_string(r) + ", context " + pointer_text(made));
     if (made) provider_line(s, made);
-    after_summary();
+    if (made && read && snap.upscale) {
+        Seen seen;
+        seen.kind = Seen::kCreate;
+        seen.context = made;
+        seen.createKnown = true;
+        seen.maxRender = snap.maxRender, seen.maxUpscale = snap.maxUpscale, seen.createFlags = snap.flags;
+        observe(seen);
+    }
+    if (verbose()) after_summary();
     return r;
 }
 
@@ -267,14 +302,21 @@ uint32_t on_game_dispatch(const Slot& s, uintptr_t from, void** context, const H
     std::string jitter, summary;
     uint64_t number = 0;
     bool fresh = false;
+    Seen seen;
+    seen.kind = Seen::kDispatch;
+    seen.context = c;
+    seen.dispatch = &snap;
     AcquireSRWLockExclusive(&lock);
     ++sums.gameDispatches;
+    sums.gameUpscales += snap.upscale ? 1 : 0;
     ContextWatch* w = find_context(c);
     if (!w && (w = add_context(c)) != nullptr) fresh = true;  // (made before the watch was on)
     if (w) {
         decision = game_fsr::on_dispatch(*w, snap);
         number = w->dispatches;
         if (decision.jitterLine) jitter = jitter_line(*w);
+        seen.createKnown = w->createKnown, seen.maxRender = w->maxRender, seen.maxUpscale = w->maxUpscale;
+        seen.createFlags = w->createFlags;
     } else {
         ++second.untracked;
     }
@@ -282,6 +324,8 @@ uint32_t on_game_dispatch(const Slot& s, uintptr_t from, void** context, const H
     second.lastPreExposure = snap.preExposure;
     summary = take_summary();
     ReleaseSRWLockExclusive(&lock);
+    if (snap.upscale) observe(seen);  // (AMD's function has returned: the game's call is done as it made it)
+    if (!verbose()) return r;
     if (fresh) say("game fsr: ctx " + pointer_text(c) + " first seen at a dispatch (made before the watch was on)");
     if (decision.log) {
         fill_logged(snap);
@@ -315,7 +359,11 @@ uint32_t on_destroy(const Slot& s, uintptr_t from, void** context, const void* m
                   "game contexts live %d",
                   c, r, GetCurrentThreadId(), static_cast<unsigned long long>(seen), live);
     say(b);
-    after_summary();
+    Seen gone;
+    gone.kind = Seen::kDestroy;
+    gone.context = c;
+    observe(gone);
+    if (verbose()) after_summary();
     return r;
 }
 
@@ -446,6 +494,18 @@ int watch_loaded() {
 
 }  // namespace
 
+void set_observer(Observer o) {
+    observer.store(o, std::memory_order_release);
+}
+
+std::string name_of(void* resource) {
+    wchar_t name[128] = {};
+    if (!resource || !guarded_name(resource, name) || !name[0]) return {};
+    char out[384];
+    const int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, out, sizeof(out), nullptr, nullptr);
+    return n > 1 ? std::string(out, static_cast<size_t>(n - 1)) : std::string();
+}
+
 void set_our_ranges(const Range* ranges, int count) {
     count = (std::max)(0, (std::min)(count, kMaxOurRanges));
     for (int i = 0; i < count; ++i) ours[i] = ranges[i];
@@ -509,8 +569,9 @@ bool watch_module(void* module, const char* how) {
     return true;
 }
 
-void start(const char* game, const char* refusal) {
+void start(const char* game, const char* refusal, bool verbose) {
     if (started.exchange(true)) return;
+    verboseOn.store(verbose, std::memory_order_relaxed);
     if (refusal) {
         logf("game fsr: watch asked for by %s but not installed: %s", game, refusal);
         return;
@@ -523,9 +584,10 @@ void start(const char* game, const char* refusal) {
     // The notification first, so a loader loaded meanwhile is seen by one of the two (a second sight is a no-op).
     const bool notified = watch_loads();
     logf(
-        "game fsr: watch on (%s): AMD's ffx-api loader calls of the game logged, never changed; ours told by their "
+        "game fsr: watch on (%s): AMD's ffx-api loader calls of the game %s, never changed; ours told by their "
         "return address (in this module%s); loads after now %s",
-        game, count > 1 ? " or sim-qvfr.dll" : "",
+        game, verbose ? "logged" : "seen (its dispatch and per-second lines off: not the watch's diagnostic)",
+        count > 1 ? " or sim-qvfr.dll" : "",
         notified ? "seen through a DLL load notification" : "NOT seen (LdrRegisterDllNotification failed)");
     if (watch_loaded() == 0)
         say(notified ? "game fsr: no ffx-api loader (amd_fidelityfx_loader_dx12.dll or amd_fidelityfx_dx12.dll) loaded "

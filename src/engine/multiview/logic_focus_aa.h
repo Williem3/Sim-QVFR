@@ -281,6 +281,49 @@ inline bool focus_fsr_let_go(bool strict, bool upscaled, bool haveContext) {
     return strict && upscaled && haveContext;
 }
 
+// An FSR context's bytes for the memory guard: AMD's own answer when it gave one, else about what a context took when
+// measured (178 MB at 1866 x 1498 out: ~64 bytes an output pixel), rounded up.
+inline constexpr uint64_t kFsrBytesPerOutputPixel = 68;
+inline uint64_t fsr_context_bytes(bool asked, uint64_t queried, uint32_t outW, uint32_t outH) {
+    return asked && queried ? queried : kFsrBytesPerOutputPixel * outW * outH;
+}
+// The vector scale an eye's focus AA uses: the game's FSR trigger's told one (SQVFR_FOCUS_AA_GAME_FSR), else the
+// start's (focusAaMotionScale), as before it.
+inline void focus_aa_scale(bool gameFsr, const float (&told)[2], const float (&start)[2], float (&out)[2]) {
+    for (int c = 0; c < 2; ++c) out[c] = gameFsr ? told[c] : start[c];
+}
+// What the memory guard really booked for a context: vram_room_for books nothing with the guard off (0%).
+inline uint64_t fsr_booked(uint32_t guardPercent, bool made, uint64_t bytes) {
+    return guardPercent && made ? bytes : 0;
+}
+// Bookings of contexts let go, given back once the context is really destroyed (fsr::collect12, kRetireFrames12 frames
+// after its release): each with the frame it is due at.
+struct FsrBookings {
+    struct Due {
+        uint64_t frame = 0, bytes = 0;
+    };
+    Due due[64];
+    int count = 0;
+    uint64_t lost = 0;  // bookings that found the list full: given back at once (the count stays right, early)
+    // False: the list is full (give it back now).
+    bool add(uint64_t frame, uint64_t bytes) {
+        if (!bytes) return true;
+        if (count == 64) return ++lost, false;
+        due[count++] = {frame, bytes};
+        return true;
+    }
+    // The bytes due by `frame` (taken out of the list).
+    uint64_t take_due(uint64_t frame) {
+        uint64_t bytes = 0;
+        for (int i = 0; i < count;)
+            if (due[i].frame <= frame)
+                bytes += due[i].bytes, due[i] = due[--count];
+            else
+                ++i;
+        return bytes;
+    }
+};
+
 // Why a focus view's history goes (FSR's reset), or kAaKeep. The box's move since the last evaluation, in focus pixels
 // (`shift`: what a still point moved, added to every motion vector: (origin now - origin then) x density).
 enum FocusAaReset : int { kAaKeep = 0, kAaFirst, kAaSize, kAaDensity, kAaJump, kAaGame, kAaResets };
@@ -290,6 +333,12 @@ struct FocusAaHistory {
     bool have = false;
     FocusPlace last;
 };
+// The game's upscaler changed (the mod's focus_aa_restart): a view's history goes, and the rule of focus_fsr_wanted (no
+// FSR once the mod's upscaler worked there) starts over: FSR runs where the mod's declines until it works again.
+inline void focus_aa_start_again(bool& modWorked, FocusAaHistory& history) {
+    modWorked = false;
+    history = {};
+}
 // `jumpShare`: a box move over this share of the focus view's width (or height) resets instead of reprojecting.
 inline int focus_aa_reset(const FocusAaHistory& h, const FocusPlace& now, bool gameReset, double jumpShare,
                           float (&shift)[2]) {
