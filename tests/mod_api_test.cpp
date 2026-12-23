@@ -3989,8 +3989,8 @@ void d3d12_multiview_append() {
         // the FSR past-guard counter after the MSAA resolves; the menu's FSR words 4 and 5 after FSR.
         SqvfrD3D12MultiView olderCore = *t;
         olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa_restart));
-        const bool olderReaches =
-            offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) <= olderCore.size;
+        // (the mod's own reader, mod.hpp's reaches: what ACE's mod checks before it calls the entry)
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::focus_aa_restart);
         const bool appended = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) ==
                               sizeof(SqvfrD3D12MultiView);
         const int32_t restarted = t->focus_aa_restart ? t->focus_aa_restart() : -1;
@@ -4002,8 +4002,12 @@ void d3d12_multiview_append() {
         olderMod.flags = SQVFR_FOCUS_AA_HDR;
         const auto readFsr = simqvfr::mod_api::mv12_focus_aa_args(&fsrIn);
         const auto readOlder = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        // (the direct focus_aa entry drops it: the flag is focus_aa_after_upscaler's)
+        const auto readDirect = simqvfr::mod_api::mv12_focus_aa_direct_args(&fsrIn);
         const bool flag = (readFsr.flags & simqvfr::mv12::kFocusAaGameFsr) != 0 &&
-                          (readOlder.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 && readFsr.motionScale[0] == 1816.0f;
+                          (readOlder.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
+                          (readDirect.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
+                          (readDirect.flags & simqvfr::mv12::kFocusAaHdr) != 0 && readFsr.motionScale[0] == 1816.0f;
         const bool counter = int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 &&
                              t->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) == 0;
         SqvfrFocusDlssState native = sqvfr::sized<SqvfrFocusDlssState>(), below = native, junk = native;
@@ -4015,16 +4019,17 @@ void d3d12_multiview_append() {
                            simqvfr::mod_api::from_c(junk).gameAa == SQVFR_GAME_AA_UNKNOWN;
         const bool ok = !olderReaches && appended && restarted == 1 && flag && counter && words;
         std::printf(
-            "mod_api gate focus-aa-restart: older core reaches=%d; appended=%d; restart=%d; game fsr flag kept=%d "
-            "(older mod's read without it); past-guard counter 60=%d; menu words 4,5=%d -> %s\n",
+            "mod_api gate focus-aa-restart: older core reaches=%d (the mod's reader); appended=%d; restart=%d; game "
+            "fsr flag kept=%d (an older mod's read without it, the direct focus_aa drops it); past-guard counter "
+            "60=%d; "
+            "menu words 4,5=%d -> %s\n",
             olderReaches ? 1 : 0, appended ? 1 : 0, restarted, flag ? 1 : 0, counter ? 1 : 0, words ? 1 : 0,
             ok ? "PASS" : "CHECK");
         check(ok,
               "d3d12_multiview: focus_aa_restart appended after focus_upscale_wait; an older core doesn't reach it; "
               "the game FSR flag read only when set (an older mod's inputs as before); the counter and words appended");
-        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) <=
-                                  static_cast<size_t>(t->size);
-        std::printf("mod_api gate focus-aa-restart control: the table read at this core's size reaches=%d -> %s\n",
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::focus_aa_restart);
+        std::printf("mod_api gate focus-aa-restart control: the mod's reader on this core's table reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_aa_restart");
     }

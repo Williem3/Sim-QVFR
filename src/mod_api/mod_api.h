@@ -622,7 +622,7 @@ typedef struct SqvfrFocusAaInputs {
     void* gameOutput; /* where the game's AA output for that eye goes (focus_hand_back's gameOutput) */
     float jitter[2];  /* the eye's projection jitter this frame, in eye render pixels (0, 0: none) */
     float motionScale[2]; /* the game's vectors times this are eye render pixels to where the texel was (0: 1) */
-    int32_t flags;        /* SQVFR_FOCUS_AA_* */
+    int32_t flags;        /* SQVFR_FOCUS_AA_* (other bits reserved: set 0) */
     float frameMs;        /* since the last frame (0: 11.1) */
     float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
     /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
@@ -649,7 +649,8 @@ enum {
      * in place of FSR, FSR its fallback; exact states only: a room texture's state carried from a closed list, or a
      * hand-back that would wait for a later list, is refused (the log says so). */
     SQVFR_FOCUS_AA_MOD_UPSCALER = 16,
-    /* Appended to ABI 1 (2026-12-22), focus_aa_after_upscaler only: the trigger is the game's own FSR upscale dispatch
+    /* Appended to ABI 1 (2026-12-22), focus_aa_after_upscaler only (the direct focus_aa drops it): the trigger is the
+     * game's own FSR upscale dispatch
      * (an observer of its ffxDispatch, after AMD's call returned): `motionScale` is the vector scale the game told FSR
      * (FSR's convention, the core's: render pixels towards the frame before) and is used for this eye in place of
      * SqvfrD3D12MultiViewStart::focusAaMotionScale; `jitter` in eye render pixels as the eye draws it (the game's

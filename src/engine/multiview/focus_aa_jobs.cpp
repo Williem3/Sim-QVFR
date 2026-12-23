@@ -142,11 +142,11 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
                 eye, static_cast<void*>(out), static_cast<void*>(cs.key), kAaSiteNames[site]);
     }
     a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
-    a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
-    if (arm && arm->gameFsr) {  // (the game's own FSR dispatch: the scale it told FSR)
-        a.flags |= kFocusAaGameFsr;
-        a.motionScale[0] = arm->scale[0], a.motionScale[1] = arm->scale[1];
-    }
+    // (the game's own FSR dispatch: the scale it told FSR; else the start's)
+    const bool gameFsr = arm && arm->gameFsr;
+    const float toldScale[2] = {gameFsr ? arm->scale[0] : 1.0f, gameFsr ? arm->scale[1] : 1.0f};
+    focus_aa_scale(gameFsr, toldScale, opts.focusAaMotionScale, a.motionScale);
+    if (gameFsr) a.flags |= kFocusAaGameFsr;
     a.exactOnly = site == kAaSiteFinalPass;  // (its inputs are moved by other lists: exact states only)
     bool cut = false;
     std::string jwhy;

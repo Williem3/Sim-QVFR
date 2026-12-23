@@ -1037,14 +1037,19 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 notes_of(fsrBelow);
                 const bool belowNote = noted(fsrBelow, L"the game's FSR isn't at Native AA. Set it to Native AA") &&
                                        !noted(fsrBelow, L"Drawn at DLAA");
-                const bool fsrOk = runsNote && runsKey && nativeRow == L"Native AA" && nativeNote &&
+                SettingsMenu fsrRefused = state(A::FsrNative, FocusModeOff::Refused, 67, false);
+                notes_of(fsrRefused);
+                const bool refusedNote =
+                    noted(fsrRefused, L"its upscaler couldn't be made") && !noted(fsrRefused, L"NVIDIA DLSS refused");
+                const bool fsrOk = refusedNote && runsNote && runsKey && nativeRow == L"Native AA" && nativeNote &&
                                    heldRow == L"Quality (67%)  (Native AA now)" && heldNote &&
                                    belowRow == L"Quality (67%)  (off now)" && belowNote;
                 std::printf(
                     "settings menu gate four views game fsr handed: runs note=%d key=%d; Native AA row '%ls' note=%d; "
-                    "held row '%ls' note=%d; below row '%ls' note=%d -> %s\n",
+                    "held row '%ls' note=%d; below row '%ls' note=%d; refused note=%d -> %s\n",
                     runsNote ? 1 : 0, runsKey ? 1 : 0, nativeRow.c_str(), nativeNote ? 1 : 0, heldRow.c_str(),
-                    heldNote ? 1 : 0, belowRow.c_str(), belowNote ? 1 : 0, fsrOk ? "PASS" : "CHECK");
+                    heldNote ? 1 : 0, belowRow.c_str(), belowNote ? 1 : 0, refusedNote ? 1 : 0,
+                    fsrOk ? "PASS" : "CHECK");
                 check(fsrOk, "four views: the game's FSR handed over said as FSR and Native AA, never DLAA");
                 SettingsMenu plainHeld = state(A::Fsr, FocusModeOff::Settling, 67, false);
                 const std::wstring plainRow = row_of(plainHeld);

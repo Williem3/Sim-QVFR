@@ -31,6 +31,8 @@ std::wstring mods_ini();
 // The player's keys from the launch's ini (iniOverride: the tests' ini in its place).
 mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wchar_t* iniOverride = nullptr);
 mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in);  // (as far as its size)
+// ... for the direct focus_aa entry: SQVFR_FOCUS_AA_GAME_FSR dropped (it is focus_aa_after_upscaler's).
+mv12::FocusAaInputs mv12_focus_aa_direct_args(const SqvfrFocusAaInputs* in);
 // The mod's upscaler (set_focus_upscaler) called with the core's FocusUpscale as the ABI's struct, under the mod's
 // guard: true only when it answered 1 (for the tests: the marshalling and the decline mapping).
 bool mv12_upscale(void* context, const mv12::FocusUpscale& u);

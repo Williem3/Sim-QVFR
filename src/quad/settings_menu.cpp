@@ -1341,6 +1341,10 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
             why = I18N(L"FSR on the focus views stopped and came back: waiting before the lower mode again");
         else if (f.off == FocusModeOff::Capped)
             why = I18N(L"The lower mode stopped too often: Native AA for now");
+        else if (f.off == FocusModeOff::Refused)
+            why = I18N(
+                L"This mode was refused (its upscaler couldn't be made): it stays refused until you pick another "
+                L"mode");
         notes.push_back(lang::tr(why));
         notes.push_back(sized ? lang::trf(L"Drawn at Native AA for now: {size} each", {{L"size", size(f.outW, f.outH)}})
                               : std::wstring(lang::tr(L"Drawn at Native AA for now")));

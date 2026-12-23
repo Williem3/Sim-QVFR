@@ -6,11 +6,14 @@
 // are the decisions around it. Each rung prints its verdict line, and its control (the rule before, or the wrong
 // input) fails as it must.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "engine/d3d12_multiview_logic.h"
+#include "engine/fsr_upscale.h"
 #include "games/ace/dlaa_notice.h"
 #include "games/ace/fsr_focus.h"
 #include "games/ace/game_aa.h"
@@ -27,6 +30,28 @@ bool close_to(float a, float b) {
 }
 
 // ---- which eye a context serves ----
+// The rule before (the first claimant of an eye keeps it, a later one refused; its refusal cached for good): what
+// creation order decides. Each call: the eye the context gets, given the claims seen so far in order.
+struct FirstClaimant {
+    struct E {
+        const void* c;
+        int claim, eye;
+    } e[8];
+    int n = 0;
+    int decide(const void* c, int claim) {
+        for (int i = 0; i < n; ++i)
+            if (e[i].c == c) return e[i].eye;  // (cached: never decided again)
+        int eye = claim;
+        for (int i = 0; i < n; ++i)
+            if (e[i].eye == claim) eye = -1;
+        e[n++] = {c, claim, eye};
+        return eye;
+    }
+    void forget(const void* c) {
+        for (int i = 0; i < n; ++i)
+            if (e[i].c == c) e[i] = e[--n];
+    }
+};
 void eye_checks() {
     // ACE 0.10's per-view textures (the names its DLSS inputs carry, as the focus dlss lines log them).
     const std::string left[4] = {"dlss_color_view0", "dlss_depth_view0", "dlss_velocity_view0", "dlss_output_view0"};
@@ -36,40 +61,61 @@ void eye_checks() {
     const gf::EyeEvidence l = gf::eye_from_names(left), r = gf::eye_from_names(right), m = gf::eye_from_names(mixed),
                           n = gf::eye_from_names(none);
     const bool names = l.eye == 0 && r.eye == 1 && m.eye < 0 && n.eye < 0 && gf::eye_of_name("a_view0_view1") < 0;
-    // The book: two contexts, each its eye; the same textures again: no new read; a second context claiming eye 0
-    // while the first serves it: can't tell; textures changed (a resize): read again.
     gf::EyeBook book;
     int reads = 0;
-    const void* const texL[4] = {&left[0], &left[1], &left[2], &left[3]};
-    const void* const texR[4] = {&right[0], &right[1], nullptr, &right[3]};
     const std::string* namesOf = left;
     const auto nameOf = [&](int i) { return ++reads, namesOf[i]; };
+    const auto ctx = [](int i) { return reinterpret_cast<const void*>(static_cast<uintptr_t>(i)); };
+    const void* const texL[4] = {&left[0], &left[1], &left[2], &left[3]};
+    const void* const texL2[4] = {&left[1], &left[0], &left[2], &left[3]};  // (other textures of the left eye)
+    const void* const texR[4] = {&right[0], &right[1], nullptr, &right[3]};
+    const void* const texR2[4] = {&right[1], &right[0], nullptr, &right[3]};  // (other textures of the right eye)
     bool fresh = false;
-    int a = 0, b = 0;
-    a = book.decide(reinterpret_cast<void*>(1), texL, nameOf, fresh)->eye;
-    const bool firstFresh = fresh;
-    namesOf = right;
-    b = book.decide(reinterpret_cast<void*>(2), texR, nameOf, fresh)->eye;
+    const auto eyeOf = [&](int c, const void* const(&t)[4], const std::string* nm) {
+        namesOf = nm;
+        return book.decide(ctx(c), t, nameOf, fresh)->eye;
+    };
+    const auto served = [&](int c) { return book.find(ctx(c)) ? book.find(ctx(c))->eye : -9; };
+    // 1 left, 2 right; 1 again: no name read.
+    const int a = eyeOf(1, texL, left), b = eyeOf(2, texR, right);
     const int readsTwo = reads;
-    namesOf = left;
-    const int again = book.decide(reinterpret_cast<void*>(1), texL, nameOf, fresh)->eye;
-    const bool againCached = !fresh && reads == readsTwo;
-    const int clash = book.decide(reinterpret_cast<void*>(3), texL, nameOf, fresh)->eye;  // (claims eye 0 too)
-    book.forget(reinterpret_cast<void*>(3));
-    const void* const texL2[4] = {&left[1], &left[0], &left[2], &left[3]};  // (other textures: read again)
-    book.decide(reinterpret_cast<void*>(1), texL2, nameOf, fresh);
-    const bool reread = fresh && book.count == 2;
-    const bool pass = names && a == 0 && b == 1 && firstFresh && again == 0 && againCached && clash < 0 && reread;
+    const int again = eyeOf(1, texL, left);
+    const bool cached = !fresh && reads == readsTwo;
+    // 3 claims the left eye while 1 serves it: BOTH refused, one line naming the other.
+    const int third = eyeOf(3, texL2, left);
+    const bool clashBoth = third < 0 && served(1) < 0 && book.find(ctx(1))->clashWith == ctx(3) &&
+                           book.find(ctx(3))->clashWith == ctx(1) && served(2) == 1;
+    // ACE makes its new left context (3) before destroying the old one (1): once 1 is gone, 3 serves the left eye.
+    book.forget(ctx(1));
+    const bool createBeforeDestroy = served(3) == 0 && eyeOf(3, texL2, left) == 0;
+    // Textures that alternate between two sets: each named once, then found again.
+    const uint64_t namedBefore = book.nameReads;
+    bool stillRight = true;
+    for (int i = 0; i < 20; ++i) stillRight = eyeOf(2, i % 2 ? texR : texR2, right) == 1 && stillRight;
+    const bool alternating = book.nameReads - namedBefore == 1 && book.setHits >= 19 && stillRight;
+    const bool pass =
+        names && a == 0 && b == 1 && again == 0 && cached && clashBoth && createBeforeDestroy && alternating;
     std::printf(
-        "ace fsr-focus gate eye: names left=%d right=%d mixed=%d none=%d; book %d,%d, cached=%d, a second claimant "
-        "of eye 0=%d, re-read on new textures=%d -> %s\n",
-        l.eye, r.eye, m.eye, n.eye, a, b, againCached ? 1 : 0, clash, reread ? 1 : 0, pass ? "PASS" : "CHECK");
-    check(pass, "fsr eye: told from the textures' names, kept per context, a contradiction or no name can't tell");
-    // Control: creation order (the first context made is the left eye) says eye 0 for a right-eye context made first.
-    const int byOrder = 0, byNames = gf::eye_from_names(right).eye;
-    std::printf("ace fsr-focus gate eye control: creation order says %d for the right eye's context -> %s\n", byOrder,
-                byOrder != byNames ? "FAIL as it must" : "CHECK");
-    check(byOrder != byNames, "fsr eye control: creation order isn't evidence");
+        "ace fsr-focus gate eye: names left=%d right=%d mixed=%d none=%d; book %d,%d, cached=%d; a clash refuses "
+        "both=%d; "
+        "made before the old one went, then served=%d; alternating sets named %llu (found again %llu) -> %s\n",
+        l.eye, r.eye, m.eye, n.eye, a, b, cached ? 1 : 0, clashBoth ? 1 : 0, createBeforeDestroy ? 1 : 0,
+        static_cast<unsigned long long>(book.nameReads - namedBefore), static_cast<unsigned long long>(book.setHits),
+        pass ? "PASS" : "CHECK");
+    check(pass, "fsr eye: from names; a clash refuses both; decided again when a context goes; sets cached");
+    // Control: the rule before on the same contexts and claims: during the clash the first-made context is handed,
+    // and after it goes the newer one stays refused (its refusal cached).
+    FirstClaimant old;
+    old.decide(ctx(1), 0), old.decide(ctx(2), 1);
+    const int oldFirst = old.decide(ctx(1), 0), oldThird = old.decide(ctx(3), 0);
+    old.forget(ctx(1));
+    const int oldAfter = old.decide(ctx(3), 0);
+    const bool orderDecides = oldFirst == 0 && oldThird < 0 && oldAfter < 0;
+    std::printf(
+        "ace fsr-focus gate eye control: the first-claimant rule hands the first-made context %d during the clash and "
+        "keeps the newer one refused after the old one went (%d) -> %s\n",
+        oldFirst, oldAfter, orderDecides ? "FAIL as it must" : "CHECK");
+    check(orderDecides, "fsr eye control: the rule before let creation order decide");
 }
 
 // ---- the conversion: ACE's FSR values (the drive's log) made the core's ----
@@ -84,8 +130,11 @@ void conversion_checks() {
     gf::CoreTold bad;
     const bool refused =
         !gf::to_core({std::nanf(""), 0}, {1, 1}, -1, 0.5f, bad) && !gf::to_core({0.1f, 0.1f}, {0, 1458}, -1, 0.5f, bad);
-    // A vector of 0.01 UV over 1816 px: 18.16 render px, then x density in the core (2 here): 36.32 focus px.
-    const float focusPx = 0.01f * c.motionScale[0] * 2.0f;
+    // A vector of 0.01 UV: the core's scale (aa_run's focus_aa_scale: the told one with the flag) x density (2 here).
+    const float start[2] = {1, 1};
+    float scale[2];
+    mv::focus_aa_scale(true, c.motionScale, start, scale);
+    const float focusPx = 0.01f * scale[0] * 2.0f;
     const bool pass = same && refused && close_to(focusPx, 36.32f);
     std::printf(
         "ace fsr-focus gate conversion: told FSR -0.2500,0.3889 -> %.4f,%.4f eye px (NGX's as the core takes it "
@@ -93,8 +142,10 @@ void conversion_checks() {
         c.jitter[0], c.jitter[1], ngxAsCore[0], ngxAsCore[1], c.motionScale[0], c.motionScale[1], focusPx,
         refused ? 1 : 0, pass ? "PASS" : "CHECK");
     check(pass, "fsr conversion: ACE's FSR jitter negated (x drawn half), its UV vector scale as told");
-    // Control: the start's scale (1,1) as the core read it before: a UV vector of 0.01 is 0.02 focus px, ~1800x short.
-    const float before = 0.01f * 1.0f * 2.0f;
+    // Control: the rule before (the start's scale, flag or not) on the same inputs: ~1800x short; the told sign kept.
+    float oldScale[2];
+    mv::focus_aa_scale(false, c.motionScale, start, oldScale);
+    const float before = 0.01f * oldScale[0] * 2.0f;
     gf::CoreTold asTold;
     gf::to_core({-0.25f, 0.3889f}, {1816, 1458}, 1.0f, 0.5f, asTold);
     const bool wrong = std::fabs(before - focusPx) > 1.0f && !close_to(asTold.jitter[1], ngxAsCore[1]);
@@ -141,13 +192,19 @@ void gate_checks() {
         nativeOk ? 0 : 1, createBelow ? 1 : 0, dispatchBelow ? 1 : 0, unknownNot ? 0 : 1, hands ? 1 : 0, openAt ? 1 : 0,
         closedAfter ? 1 : 0, pass ? "PASS" : "CHECK");
     check(pass, "fsr gate: opens with ACE's FSR at Native AA handed, closes when it goes below");
-    // Control: the module-name rule (an FSR DLL loaded: "FSR runs") with nothing handed never opens the gate.
+    // Control: the rule before (no handover: fsr_hand_before) on the same native dispatches never opens the gate.
     mv::UpscaleGate c;
     uint64_t cMs[2] = {}, cFrame[2] = {};
     bool cOpen = false;
-    for (int i = 0; i < 300; ++i) cOpen = mv::upscale_gate(c, 1000 + 11 * i, 1 + i, cMs, cFrame, why) || cOpen;
-    std::printf("ace fsr-focus gate below-native control: FSR loaded but nothing handed: gate opened=%d -> %s\n",
-                cOpen ? 1 : 0, !cOpen ? "FAIL as it must" : "CHECK");
+    for (int i = 0; i < 300; ++i) {
+        for (int e = 0; e < 2; ++e)
+            if (ace::fsr_hand_before(false, false, e, true) == H::kHanded) cMs[e] = 1000 + 11 * i, cFrame[e] = 1 + i;
+        cOpen = mv::upscale_gate(c, 1000 + 11 * i, 1 + i, cMs, cFrame, why) || cOpen;
+    }
+    std::printf(
+        "ace fsr-focus gate below-native control: the rule before on the same native dispatches: gate "
+        "opened=%d -> %s\n",
+        cOpen ? 1 : 0, !cOpen ? "FAIL as it must" : "CHECK");
     check(!cOpen, "fsr gate control: without the handover the modes stay held");
 }
 
@@ -230,29 +287,118 @@ void misc_checks() {
                        ace::game_aa_of(false, false, N::kHeld, true) == SQVFR_GAME_AA_FSR &&
                        ace::game_aa_of(false, true, N::kDlss, true, F::kNative) == SQVFR_GAME_AA_DLSS &&
                        ace::game_aa_of(false, false, N::kWaiting, true, F::kNative) == SQVFR_GAME_AA_UNKNOWN;
-    // The notice (dlaa_notice.h's state machine, FSR words): fires once below, repeats a minute on, clears, again.
-    ace::DlaaNoticeState s;
-    using E = ace::DlaaNoticeEvent;
-    const E e[6] = {ace::dlaa_notice_step(s, false, 1000),  ace::dlaa_notice_step(s, true, 2000),
-                    ace::dlaa_notice_step(s, true, 3000),   ace::dlaa_notice_step(s, true, 62000),
-                    ace::dlaa_notice_step(s, false, 63000), ace::dlaa_notice_step(s, true, 64000)};
-    const bool notice = e[0] == E::kNone && e[1] == E::kFire && e[2] == E::kNone && e[3] == E::kRepeat &&
-                        e[4] == E::kClear && e[5] == E::kFire && s.fired == 2;
     const std::wstring title = ace::kNoticeFsrTitle;
     const bool text = title.find(L"FSR") != std::wstring::npos && title.find(L"DLAA") == std::wstring::npos;
-    const bool pass = budget && bytes && fits && past && state && words && notice && text;
+    // What the memory guard booked, given back once the context is really destroyed (kRetireFrames12 on).
+    mv::FsrBookings books;
+    const uint64_t booked = mv::fsr_booked(90, true, guess), offBooked = mv::fsr_booked(0, true, guess);
+    books.add(100 + simqvfr::fsr::kRetireFrames12, booked);  // (let go at frame 100)
+    const uint64_t early = books.take_due(100 + simqvfr::fsr::kRetireFrames12 - 1);
+    const uint64_t onTime = books.take_due(100 + simqvfr::fsr::kRetireFrames12);
+    const bool booking = booked == guess && offBooked == 0 && early == 0 && onTime == booked && books.count == 0;
+    const bool pass = budget && bytes && fits && past && state && words && text && booking;
     std::printf(
         "ace fsr-focus gate misc: NGX budget skipped under FSR=%d; FSR bytes asked %llu MB, guessed %llu MB; guard "
-        "fits=%d past=%d; menu state=%d words=%d; notice fire/repeat/clear/fire=%d (fired %llu), FSR words=%d -> %s\n",
+        "fits=%d past=%d; menu state=%d words=%d; FSR words=%d; booking %llu MB (guard off %llu), given back at the "
+        "destroy frame %llu MB, before it %llu -> %s\n",
         budget ? 1 : 0, static_cast<unsigned long long>(asked >> 20), static_cast<unsigned long long>(guess >> 20),
-        fits ? 1 : 0, past ? 1 : 0, state ? 1 : 0, words ? 1 : 0, notice ? 1 : 0,
-        static_cast<unsigned long long>(s.fired), text ? 1 : 0, pass ? "PASS" : "CHECK");
-    check(pass, "fsr misc: budget skipped, memory booked from AMD's answer, menu words, the notice fires once a time");
-    // Control: the rule before reserved the NGX budget for every size and mode while our DLSS was on.
-    const bool oldReserves = true;  // (focus_size_now / focus_mode_now: `sd.on` alone)
-    std::printf("ace fsr-focus gate misc control: the rule before reserves under FSR=%d -> %s\n", oldReserves ? 1 : 0,
-                oldReserves != ace::ngx_budget_needed(true, true) ? "FAIL as it must" : "CHECK");
-    check(oldReserves != ace::ngx_budget_needed(true, true), "fsr misc control: the old rule reserved under FSR");
+        fits ? 1 : 0, past ? 1 : 0, state ? 1 : 0, words ? 1 : 0, text ? 1 : 0,
+        static_cast<unsigned long long>(booked >> 20), static_cast<unsigned long long>(offBooked),
+        static_cast<unsigned long long>(onTime >> 20), static_cast<unsigned long long>(early), pass ? "PASS" : "CHECK");
+    check(pass, "fsr misc: budget skipped, memory booked from AMD's answer and given back when really gone, words");
+    // Control: the rules before on the same inputs: the budget reserved under FSR; the booking given back at the
+    // release (8 frames before the context is gone); and the booking taken out with the guard off (never booked).
+    const bool oldReserves = ace::ngx_budget_needed_before(true, true);
+    // (the old aa_fsr_let_go: me.fsrBooked given back at the release frame; the old booking: set whatever the guard)
+    const auto oldBooked = [](uint32_t, bool made, uint64_t b) { return made ? b : 0; };
+    mv::FsrBookings oldBooks;
+    oldBooks.add(100, oldBooked(90, true, guess));
+    const uint64_t oldGivenAtRelease = oldBooks.take_due(100 + simqvfr::fsr::kRetireFrames12 - 1);
+    const uint64_t oldTakenGuardOff = oldBooked(0, true, guess);
+    const bool oldWrong = oldReserves && oldGivenAtRelease != early && oldTakenGuardOff != offBooked;
+    std::printf(
+        "ace fsr-focus gate misc control: the rules before: reserve under FSR=%d; given back at the release %llu MB "
+        "(now %llu); taken out with the guard off %llu MB (now %llu) -> %s\n",
+        oldReserves ? 1 : 0, static_cast<unsigned long long>(oldGivenAtRelease >> 20),
+        static_cast<unsigned long long>(early >> 20), static_cast<unsigned long long>(oldTakenGuardOff >> 20),
+        static_cast<unsigned long long>(offBooked >> 20), oldWrong ? "FAIL as it must" : "CHECK");
+    check(oldWrong, "fsr misc control: the rules before reserved under FSR and booked out of step");
+}
+
+// ---- the below-Native-AA notice: a hold before it fires, cleared only by Native AA standing ----
+void notice_checks() {
+    // Menu-to-track cycles below Native AA: 3 s on track (below), 5 s in a menu (no dispatches), five times.
+    struct Step {
+        uint64_t ms;
+        bool running, below;
+    };
+    std::vector<Step> flap;
+    uint64_t t = 1000;
+    for (int k = 0; k < 5; ++k) {
+        for (int i = 0; i < 12; ++i, t += 250) flap.push_back({t, true, true});
+        for (int i = 0; i < 20; ++i, t += 250) flap.push_back({t, false, false});
+    }
+    const auto run = [](const std::vector<Step>& steps, bool oldRule) {
+        ace::FsrNoticeState s;
+        ace::DlaaNoticeState d;
+        int fires = 0, clears = 0;
+        for (const Step& st : steps) {
+            if (oldRule) {  // (the DLAA notice's rule, as the FSR one used: `below` from the last check alone)
+                const ace::DlaaNoticeEvent e = ace::dlaa_notice_step(d, st.running && st.below, st.ms);
+                fires += e == ace::DlaaNoticeEvent::kFire, clears += e == ace::DlaaNoticeEvent::kClear;
+            } else {
+                const ace::FsrNoticeEvent e = ace::fsr_notice_step(s, st.running, st.below, st.ms);
+                fires += e == ace::FsrNoticeEvent::kFire, clears += e == ace::FsrNoticeEvent::kClear;
+            }
+        }
+        return std::make_pair(fires, clears);
+    };
+    const auto [flapFires, flapClears] = run(flap, false);
+    // Below 7 s: fires once; a menu: nothing; Native AA 1 s: not cleared; 2.5 s: cleared; below again 7 s: fires.
+    std::vector<Step> steady;
+    t = 1000;
+    for (int i = 0; i < 28; ++i, t += 250) steady.push_back({t, true, true});
+    for (int i = 0; i < 20; ++i, t += 250) steady.push_back({t, false, false});
+    for (int i = 0; i < 4; ++i, t += 250) steady.push_back({t, true, false});
+    for (int i = 0; i < 4; ++i, t += 250) steady.push_back({t, true, true});
+    for (int i = 0; i < 12; ++i, t += 250) steady.push_back({t, true, false});
+    for (int i = 0; i < 28; ++i, t += 250) steady.push_back({t, true, true});
+    const auto [steadyFires, steadyClears] = run(steady, false);
+    const bool pass = flapFires == 0 && flapClears == 0 && steadyFires == 2 && steadyClears == 1;
+    std::printf(
+        "ace fsr-focus gate notice: menu-to-track cycles (3 s below each) fire %d, clear %d; held below fires %d, "
+        "Native AA standing clears %d -> %s\n",
+        flapFires, flapClears, steadyFires, steadyClears, pass ? "PASS" : "CHECK");
+    check(pass, "fsr notice: fires after its hold, a menu neither fires nor clears, Native AA standing clears");
+    const auto [oldFires, oldClears] = run(flap, true);
+    std::printf(
+        "ace fsr-focus gate notice control: the rule before (the DLAA notice's) on the same cycles: fires %d, clears "
+        "%d -> %s\n",
+        oldFires, oldClears, oldFires >= 5 ? "FAIL as it must" : "CHECK");
+    check(oldFires >= 5, "fsr notice control: the rule before flaps with each menu-to-track cycle");
+}
+
+// ---- fsr_observe's glue: a dispatch as the core's inputs ----
+void inputs_checks() {
+    gf::DispatchSnap d;
+    int c = 0, dp = 0, mvTex = 0, out = 0, list = 0;
+    d.resources[0].pointer = &c, d.resources[1].pointer = &dp, d.resources[2].pointer = &mvTex;
+    d.resources[6].pointer = &out;
+    d.commandList = &list;
+    d.render = {1816, 1458};
+    d.frameTimeDelta = 11.1f, d.cameraNear = 0.1f, d.cameraFar = 5000, d.fov = 1.6f;
+    gf::CoreTold told;
+    gf::to_core({-0.25f, 0.3889f}, {1816, 1458}, -1, 0.5f, told);
+    const SqvfrFocusAaInputs in = ace::fsr_focus_inputs(d, 1, told);
+    const bool ok = in.size == sizeof(SqvfrFocusAaInputs) && in.list == &list && in.eye == 1 && in.colour == &c &&
+                    in.depth == &dp && in.motion == &mvTex && in.gameOutput == &out &&
+                    in.flags == (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_GAME_FSR) &&
+                    close_to(in.jitter[0], 0.125f) && close_to(in.jitter[1], -0.3889f) && in.motionScale[0] == 1816 &&
+                    in.motionScale[1] == 1458 && in.inputSize[0] == 1816 && in.inputSize[1] == 1458 &&
+                    in.frameMs == 11.1f && in.fovY == 1.6f && !in.reactive && !in.exposure;
+    std::printf("ace fsr-focus gate inputs: a dispatch as the core's focus_aa_after_upscaler inputs=%d -> %s\n",
+                ok ? 1 : 0, ok ? "PASS" : "CHECK");
+    check(ok, "fsr inputs: the dispatch's textures, the told values made the core's, the flag, its render size");
 }
 
 }  // namespace
@@ -263,5 +409,7 @@ int SIM_QVFR_TEST_MAIN() {
     gate_checks();
     switch_checks();
     misc_checks();
+    notice_checks();
+    inputs_checks();
     return test_result();
 }

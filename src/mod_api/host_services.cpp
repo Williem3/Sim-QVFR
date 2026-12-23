@@ -1147,10 +1147,15 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
     if (f.sizeGiven) std::memcpy(f.inputSize, a.inputSize, sizeof(f.inputSize));
     return f;
 }
+mv12::FocusAaInputs mv12_focus_aa_direct_args(const SqvfrFocusAaInputs* in) {
+    mv12::FocusAaInputs f = mv12_focus_aa_args(in);
+    f.flags &= ~SQVFR_FOCUS_AA_GAME_FSR;  // (a trigger's flag: focus_aa_after_upscaler only)
+    return f;
+}
 int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
     if (!in) return 0;
     try {
-        return mv12::focus_aa(mv12_focus_aa_args(in));
+        return mv12::focus_aa(mv12_focus_aa_direct_args(in));
     } catch (...) {
         return 0;
     }

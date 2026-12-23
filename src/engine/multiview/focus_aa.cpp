@@ -180,6 +180,7 @@ int aa_refuse(const char* why, int eye) {  // (under aa.lock)
 // ---- FSR's contexts: each one's size as measured when made and when let go (the process's usage before and after:
 // approximate, other threads allocate too) ----
 std::atomic<int64_t> aaFsrLive{0}, aaFsrBytes{0};
+FsrBookings aaFsrBookings;  // (under aa.lock) the memory guard's bookings of contexts let go, given back when destroyed
 uint64_t aa_usage(ID3D12Device* d) {
     DXGI_QUERY_VIDEO_MEMORY_INFO m{};
     return memory_info(d, m) ? m.CurrentUsage : 0;
@@ -205,7 +206,10 @@ void aa_fsr_let_go(FocusAa::Eye& me, int eye, const char* why) {
     if (!me.view) return;
     fsr::release12(me.view, frames.load());
     me.view = nullptr;
-    if (me.fsrBooked) vram_unmade(kVramAa, me.fsrBooked), me.fsrBooked = 0;  // (the guard's booking let go with it)
+    // (the guard's booking given back once the context is really destroyed, kRetireFrames12 on: aa_fsr_collect)
+    if (me.fsrBooked && !aaFsrBookings.add(frames.load() + fsr::kRetireFrames12, me.fsrBooked))
+        vram_unmade(kVramAa, me.fsrBooked);
+    me.fsrBooked = 0;
     aaFsrLive.fetch_sub(1);
     aaFsrBytes.fetch_sub(me.fsrBytes);
     static std::atomic<uint32_t> lines{0};
@@ -222,6 +226,7 @@ void aa_fsr_collect(ID3D12Device* d) {  // (the given-up ones whose frames are t
     const unsigned due = fsr::due12(now);
     const uint64_t before = due ? aa_usage(d) : 0;
     fsr::collect12(now);
+    if (const uint64_t given = aaFsrBookings.take_due(now)) vram_unmade(kVramAa, given);  // (now really gone)
     if (!due) return;
     const uint64_t after = aa_usage(d);
     static std::atomic<uint32_t> lines{0};
@@ -499,22 +504,23 @@ int focus_aa(const FocusAaInputs& in) {
                 uint64_t bytes = 0;
                 unsigned queried = 0;
                 const bool asked = fsr::memory12(d.Get(), w, h, ow, oh, depthInverted, hdr, bytes, queried);
-                booked = fsr_context_bytes(asked, bytes, ow, oh);
+                const uint64_t size = fsr_context_bytes(asked, bytes, ow, oh);
                 bool past = false;
-                if (!vram_room_for(d.Get(), booked, kVramAa, &past)) {
+                const uint32_t guard = opts.vramGuardPercent;  // (0: the guard off, nothing booked)
+                if (!vram_room_for(d.Get(), size, kVramAa, &past)) {
                     fsrResult = 0;
                     return false;
                 }
+                booked = fsr_booked(guard, true, size);
                 if (past) bump(kFocusFsrPastGuard);
                 static std::atomic<uint32_t> lines{0};
                 if (lines.fetch_add(1) < 32)
-                    logf(
-                        "d3d12 multiview: focus aa: focus view %d: FSR context %ux%u -> %ux%u: %s %lld MB, booked with "
-                        "the memory guard (%s)",
-                        in.eye, w, h, ow, oh,
-                        asked ? "AMD's memory query says" : "no answer from AMD's memory query, about",
-                        aa_mb(static_cast<int64_t>(booked)),
-                        past ? "made PAST the guard: the focus views need it" : "within the guard");
+                    logf("d3d12 multiview: focus aa: focus view %d: FSR context %ux%u -> %ux%u: %s %lld MB, %s", in.eye,
+                         w, h, ow, oh, asked ? "AMD's memory query says" : "no answer from AMD's memory query, about",
+                         aa_mb(static_cast<int64_t>(size)),
+                         !guard ? "the memory guard off (nothing booked)"
+                         : past ? "booked with the memory guard (made PAST it: the focus views need it)"
+                                : "booked with the memory guard (within it)");
             }
             const uint64_t before = aa_usage(d.Get());
             Own own;

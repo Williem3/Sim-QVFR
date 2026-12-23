@@ -1,7 +1,7 @@
 // The game's own FSR handed to the core's focus AA (probe/game_fsr.h's after-dispatch observer): which eye a game
 // context serves, from its textures' own names; what the game tells FSR (its jitter, its vector scale) made what the
 // core's focus_aa_after_upscaler takes; whether the game's FSR renders below its output. Game-agnostic and pure (no
-// Windows): a game's mod decides with these and hands the dispatch over. Tested offline (tests/game_fsr_focus_test.cpp).
+// Windows): a game's mod decides with these and hands the dispatch over. Tested offline (tests/ace_fsr_focus_test.cpp).
 #pragma once
 
 #include <cmath>
@@ -40,62 +40,101 @@ inline EyeEvidence eye_from_names(const std::string (&names)[kNamedResources]) {
     return {eye, said == kNamedResources ? "all four of its textures' names" : "its textures' names that name a view"};
 }
 
-// Each game context's eye, established from its textures' names and kept while its textures stay the same ones; a
-// context whose eye another live context already serves can't be told either (the evidence contradicts itself).
+// Each game context's eye. A context claims the eye its textures' names say; it serves it only while no other live
+// context claims the same one (two claimants: neither is handed, whichever was made first). The claim is kept per set
+// of texture pointers the context was seen with (a few sets: textures that alternate between frames are named once
+// each), and every context's eye is decided again from the claims whenever one changes or a context goes.
+constexpr int kTextureSets = 4;  // texture sets remembered per context (more: the oldest one replaced)
 struct EyeBook {
+    struct Set {
+        const void* textures[kNamedResources] = {};
+        int claim = -1;        // the eye its names claim (-1: none)
+        const char* why = "";  // ... how it was told, or why not
+    };
     struct Entry {
         const void* context = nullptr;
-        const void* textures[kNamedResources] = {};
-        int eye = -1;
-        const char* why = "";
-        bool said = false;  // its decision logged (once per decision)
+        Set sets[kTextureSets];
+        int setCount = 0, current = 0, nextSlot = 0;
+        int eye = -1;                     // the eye it serves now (-1: none)
+        const char* why = "";             // ... how it was told, or why not
+        const void* clashWith = nullptr;  // another live context claiming the same eye (why it serves none)
+        int loggedEye = -2;               // the decision last logged (-2: none yet)
+        const void* loggedClash = nullptr;
+        int claim() const { return sets[current].claim; }
     };
     Entry entries[kMaxContexts];
     int count = 0;
+    uint64_t nameReads = 0;  // texture sets named (new to their context): each four name reads
+    uint64_t setHits = 0;    // texture sets found among the context's remembered ones (no name read)
 
     Entry* find(const void* context) {
         for (int i = 0; i < count; ++i)
             if (entries[i].context == context) return &entries[i];
         return nullptr;
     }
+    // Every context's eye from the claims (a clash refuses both claimants).
+    void settle() {
+        for (int i = 0; i < count; ++i) {
+            Entry& e = entries[i];
+            e.eye = e.claim(), e.why = e.sets[e.current].why, e.clashWith = nullptr;
+            for (int j = 0; e.eye >= 0 && j < count; ++j)
+                if (j != i && entries[j].claim() == e.eye) {
+                    e.clashWith = entries[j].context;
+                    e.eye = -1;
+                    e.why = "another live context of the game's claims the same eye";
+                }
+        }
+    }
+    // A context gone (its destroy): the others decided again (a refusal by clash with it lifted).
     void forget(const void* context) {
         for (int i = 0; i < count; ++i)
             if (entries[i].context == context) {
                 entries[i] = entries[--count];
+                settle();
                 return;
             }
     }
-    // The context's entry for these textures: decided again only when they changed (`names` then read: a callable
-    // giving texture i's name). Null when the book is full. `fresh` true when it was decided now.
+    // The context's entry for these textures: a set of pointers new to it is named (`name_of(i)` gives texture i's
+    // name), a remembered one isn't. Null when the book is full. `fresh`: a set was named now.
     template <class NameOf>
     Entry* decide(const void* context, const void* const (&textures)[kNamedResources], NameOf&& name_of, bool& fresh) {
         fresh = false;
         Entry* e = find(context);
-        if (e) {
-            bool same = true;
-            for (int i = 0; i < kNamedResources; ++i) same = same && e->textures[i] == textures[i];
-            if (same) return e;
-        } else if (count == kMaxContexts) {
-            return nullptr;
-        } else {
+        if (!e) {
+            if (count == kMaxContexts) return nullptr;
             e = &entries[count++];
             *e = {};
             e->context = context;
         }
-        fresh = true;
-        e->said = false;
-        std::string names[kNamedResources];
-        for (int i = 0; i < kNamedResources; ++i) {
-            e->textures[i] = textures[i];
-            names[i] = textures[i] ? name_of(i) : std::string();
-        }
-        const EyeEvidence ev = eye_from_names(names);
-        e->eye = ev.eye, e->why = ev.why;
-        for (int i = 0; e->eye >= 0 && i < count; ++i)
-            if (&entries[i] != e && entries[i].eye == e->eye) {
-                e->eye = -1;
-                e->why = "another live context of the game's already serves that eye";
+        const auto same = [&](const Set& set) {
+            for (int i = 0; i < kNamedResources; ++i)
+                if (set.textures[i] != textures[i]) return false;
+            return true;
+        };
+        if (e->setCount && same(e->sets[e->current])) return e;  // (the common case: nothing to do)
+        const int before = e->claim();
+        int found = -1;
+        for (int k = 0; k < e->setCount && found < 0; ++k)
+            if (same(e->sets[k])) found = k;
+        if (found >= 0) {
+            ++setHits;
+            e->current = found;
+        } else {
+            ++nameReads;
+            fresh = true;
+            const int slot = e->setCount < kTextureSets ? e->setCount++ : e->nextSlot;
+            e->nextSlot = (slot + 1) % kTextureSets;
+            Set& set = e->sets[slot];
+            std::string names[kNamedResources];
+            for (int i = 0; i < kNamedResources; ++i) {
+                set.textures[i] = textures[i];
+                names[i] = textures[i] ? name_of(i) : std::string();
             }
+            const EyeEvidence ev = eye_from_names(names);
+            set.claim = ev.eye, set.why = ev.why;
+            e->current = slot;
+        }
+        if (fresh || e->claim() != before) settle();
         return e;
     }
 };

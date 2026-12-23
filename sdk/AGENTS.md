@@ -1066,19 +1066,21 @@ pass and switches them in. What each side does:
   mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
   entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
   **Handing over the game's own FSR** (appended to ABI 1 2026-12-22): a game that runs AMD's FSR (ffx-api) at its
-  native size can have the core's FSR anti-alias and upscale each focus view the same way as after its DLSS. Observe
-  the game's `ffxDispatch` (Sim-QVFR's `probe/game_fsr.h` does it game-agnostically: detours on AMD's loader exports,
-  every argument and result passed through untouched, the core's own calls told apart by their return address, and
-  `set_observer` called after AMD's function returned), and for each upscale dispatch call `focus_aa_after_upscaler`
+  native size can have the core's FSR anti-alias and upscale each focus view the same way as after its DLSS. The
+  ffx-api hook is not an SDK service: your mod brings its own observer of the game's `ffxDispatch` (after AMD's
+  function returned, every argument and result passed through untouched, Sim-QVFR's own FSR calls told apart and
+  skipped), and hands each dispatch over through the public entry: for each upscale dispatch call `focus_aa_after_upscaler`
   on its command list with `colour`, `depth`, `motion` and `gameOutput` as the dispatch names them, `flags` with
-  `SQVFR_FOCUS_AA_GAME_FSR`, `motionScale` the `motionVectorScale` the game told FSR (FSR's convention is the core's:
+  `SQVFR_FOCUS_AA_GAME_FSR` (that entry only: the direct `focus_aa` drops it; every other bit of `flags` is reserved:
+  set 0), `motionScale` the `motionVectorScale` the game told FSR (FSR's convention is the core's:
   texel x scale = render pixels towards the frame before; a game that hands UV vectors tells the render size), and
   `jitter` in the core's convention (eye render pixels as the eye draws it, as an NGX evaluation is told): mind the
   sign and any share your game doesn't draw. ACE tells FSR the negation of what it tells NGX (each phase of the same
   Halton set negated) and draws half of x, so its mod hands `-x * 0.5, -y`; the core's `focus aa: focus view E
   jitter: told ... measured ...` line (every 600th) checks it against the drawn projections. Tell which eye a game
   context serves from evidence (its textures' debug names in ACE, `_view0` / `_view1`), never from the order the
-  contexts were made; one you can't tell is not handed. Hand nothing while the game's FSR renders below its output
+  contexts were made; one you can't tell is not handed, and two live contexts claiming one eye hand neither (decide
+  again when one is destroyed: a game may make its new context before it destroys the old one). Hand nothing while the game's FSR renders below its output
   (its `maxRenderSize` below `maxUpscaleSize`, or `renderSize` below the output): the focus views have no render-size
   targets there; say so to the player. With the flag the core asks AMD's runtime what the context will take
   (`FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2`, about 68 bytes an output pixel when it gives no answer),
