@@ -178,13 +178,8 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
     std::lock_guard guard(gaze.mutex);
     if (!gaze.attached)
         return false;
-    if (gaze.appSyncs == 0) {  // ACE never syncs actions: sync the layer's set alone
-        const XrActiveActionSet active{gaze.set, XR_NULL_PATH};
-        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
-        sync.countActiveActionSets = 1;
-        sync.activeActionSets = &active;
-        next.SyncActions(session, &sync);
-    }
+    if (layer_syncs_actions(qpc_now()))
+        sync_actions(session);
     if (!gaze.space) {
         XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         spaceInfo.action = gaze.action;
@@ -274,10 +269,11 @@ void gaze_untracked_check(XrSession session, bool ok, XrResult located, XrSpaceL
                                      : gaze.everFocused                              ? "not focused now"
                                                                                      : "not yet focused";
     logf("gaze: no tracked sample in %llu lookups%s (xrLocateSpace %d, flags 0x%llx; the layer's gaze action %s, the "
-         "game's %s; %llu game syncs; /user/eyes_ext profile %s; session %s)",
+         "game's %s; %llu game syncs, %llu by the layer since; /user/eyes_ext profile %s; session %s)",
          static_cast<unsigned long long>(kGazeUntrackedLookups), afterFocus && !early ? " since FOCUSED" : "", located,
          static_cast<unsigned long long>(flags), active(gaze.action).c_str(), active(gaze.gameAction).c_str(),
-         static_cast<unsigned long long>(gaze.appSyncs), eyesProfile.c_str(), sessionState);
+         static_cast<unsigned long long>(gaze.appSyncs), static_cast<unsigned long long>(gaze.lapseSyncs),
+         eyesProfile.c_str(), sessionState);
     if (gaze.gameAction && !gaze.gameSpace) {
         XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         spaceInfo.action = gaze.gameAction;
@@ -309,14 +305,10 @@ void gaze_thread_run() {
         XrSpace space = XR_NULL_HANDLE;
         {
             std::lock_guard guard(gaze.mutex);
-            // Attached alone (the game syncs nothing): the set synced here, off the game's thread (under the mutex, as
-            // the settings menu's own sync).
-            if (gaze.attached && gaze.syncsOwn && gaze.appSyncs == 0 && session) {
-                const XrActiveActionSet active{gaze.set, XR_NULL_PATH};
-                XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
-                sync.countActiveActionSets = 1;
-                sync.activeActionSets = &active;
-                next.SyncActions(session, &sync);
+            // Attached alone (the game syncs nothing), or the game stopped syncing: synced here, off the game's
+            // thread (under the mutex, as the settings menu's own sync).
+            if (gaze.attached && (gaze.syncsOwn || gaze.appSyncs > 0) && session && layer_syncs_actions(qpc_now())) {
+                sync_actions(session);
                 gaze.threadSyncQpc = qpc_now();
             }
             if (gaze.attached && !gaze.space) {

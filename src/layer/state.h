@@ -68,6 +68,7 @@ struct Dispatch {
     PFN_xrReleaseSwapchainImage ReleaseSwapchainImage = nullptr;
     PFN_xrStringToPath StringToPath = nullptr;
     PFN_xrCreateActionSet CreateActionSet = nullptr;
+    PFN_xrDestroyActionSet DestroyActionSet = nullptr;
     PFN_xrCreateAction CreateAction = nullptr;
     PFN_xrSuggestInteractionProfileBindings SuggestInteractionProfileBindings = nullptr;
     PFN_xrAttachSessionActionSets AttachSessionActionSets = nullptr;
@@ -425,10 +426,16 @@ struct Gaze {
     // Attached alone (a game with no OpenXR input, gaze_attach_alone): nobody else syncs the set, so the gaze thread
     // syncs it itself before each lookup (and the settings menu before reading its controllers).
     bool syncsOwn = false;
-    uint64_t appSyncs = 0;
-    // Attached alone: when the gaze thread last synced the set, and the settings menu (qpc_now; 0: never). The menu
-    // reads its controllers from the thread's sync while it is recent; it syncs at most every kMenuSyncMs itself (a
-    // runtime call of ~0.45 ms on the game's thread with Pimax's runtime, when it ran every frame).
+    // The game's xrSyncActions this session: how many, when the last one came (qpc_now) and the sets it named. A game
+    // may sync for a while and then stop (OpenComposite in a game that reads no input syncs only until it finds a
+    // controller), which would leave the gaze action in the state of that last sync. layer_syncs_actions says when the
+    // layer syncs in its place, sync_actions does it, with the game's sets so that they stay active.
+    uint64_t appSyncs = 0, lapseSyncs = 0;
+    int64_t appSyncQpc = 0;
+    std::vector<XrActiveActionSet> appSets;
+    // The layer syncing itself: when the gaze thread last synced the set, and the settings menu (qpc_now; 0: never).
+    // The menu reads its controllers from the thread's sync while it is recent; it syncs at most every kMenuSyncMs
+    // itself (a runtime call of ~0.45 ms on the game's thread with Pimax's runtime, when it ran every frame).
     int64_t threadSyncQpc = 0, menuSyncQpc = 0;
     XrSpace space = XR_NULL_HANDLE;
     XrVector3f direction{0, 0, -1};  // last tracked gaze, in the space ACE locates its views in
@@ -479,8 +486,9 @@ extern std::atomic<bool> processTerminating;
 // thread looks it up (xrLocateSpace on the gaze action's space) at gaze_poll_hz, at the display time ACE last
 // located its views for, in the space it located them in. The lookup can be slow (~1.5 ms on the Pimax
 // runtime) and now costs ACE's render thread nothing; the gaze it gets is at most a poll period plus a
-// lookup old. It runs only while ACE syncs actions itself (it does: it binds eye gaze too), so the layer
-// never syncs from two threads; otherwise, or with gaze_thread=0, xrLocateViews looks the gaze up itself.
+// lookup old. It runs once ACE has synced actions itself (it does: it binds eye gaze too), or with the layer's
+// set attached alone; otherwise, or with gaze_thread=0, xrLocateViews looks the gaze up itself. When the game stops
+// syncing, the thread syncs (layer_syncs_actions), under gaze.mutex as every sync, so two never overlap.
 // The lookup runs outside gaze.mutex, so ACE's xrSyncActions never waits for it.
 struct GazeThread {
     std::mutex mutex;

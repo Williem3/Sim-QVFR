@@ -42,6 +42,11 @@ void profile_events_session_created(XrSession session);
 void profile_events_session_destroyed(XrSession session);
 void profile_events_attached(XrSession session);
 XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo* info);
+XrResult XRAPI_CALL layerDestroyActionSet(XrActionSet set);
+// Whether the layer has to sync actions itself at `now` (qpc_now): the game never did this session, or it stopped.
+// sync_actions: that sync. Both under gaze.mutex.
+bool layer_syncs_actions(int64_t now);
+void sync_actions(XrSession session);
 
 // gaze.cpp
 bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& direction);

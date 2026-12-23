@@ -87,6 +87,8 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
         SIMQVFR_INTERCEPT(SuggestInteractionProfileBindings)
         SIMQVFR_INTERCEPT(AttachSessionActionSets)
         SIMQVFR_INTERCEPT(SyncActions)
+        if (next.DestroyActionSet)
+            SIMQVFR_INTERCEPT(DestroyActionSet)
         SIMQVFR_INTERCEPT(PollEvent)
         if (next.GetVisibilityMaskKHR)
             SIMQVFR_INTERCEPT(GetVisibilityMaskKHR)
@@ -496,6 +498,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(GetCurrentInteractionProfile)
     SIMQVFR_LOAD(PathToString)
 #undef SIMQVFR_LOAD
+    gipa(*instance, "xrDestroyActionSet", reinterpret_cast<PFN_xrVoidFunction*>(&d.DestroyActionSet));
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
     // The paced frame generator ([experiment] framegen_engine): in the runtime's place for everything above.
     if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info()))

@@ -168,7 +168,9 @@ void gaze_init(XrInstance instance, bool extensionEnabled) {
         gaze.profileSuggested.clear();
         gaze.suggested = gaze.attached = gaze.syncsOwn = false;
         attachedAlone = false;
-        gaze.appSyncs = 0;
+        gaze.appSyncs = gaze.lapseSyncs = 0;
+        gaze.appSyncQpc = 0;
+        gaze.appSets.clear();
         gaze.space = XR_NULL_HANDLE;
         gaze.extensionEnabled = extensionEnabled;
     }
@@ -533,11 +535,54 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
     return r;
 }
 
+namespace {
+
+// The game's last xrSyncActions this long ago: it has stopped. Well over a slow frame or a hitch, as a sync by the
+// layer takes the "changed since the last sync" flags of the game's own actions.
+constexpr int64_t kGameSyncLapseMs = 250;
+
+}  // namespace
+
+bool layer_syncs_actions(int64_t now) {
+    if (gaze.appSyncs == 0)
+        return true;
+    // Not FOCUSED: every action is inactive whoever syncs, and many games don't sync then.
+    return gaze.sessionState == XR_SESSION_STATE_FOCUSED && now - gaze.appSyncQpc >= qpc_ms(kGameSyncLapseMs);
+}
+
+void sync_actions(XrSession session) {
+    if (gaze.appSyncs > 0 && gaze.lapseSyncs++ == 0)
+        logf("gaze: the game stopped syncing its actions (%llu syncs, none for %lld ms): the layer syncs them itself, "
+             "its own set with the game's %zu",
+             static_cast<unsigned long long>(gaze.appSyncs), static_cast<long long>(kGameSyncLapseMs),
+             gaze.appSets.size());
+    std::vector<XrActiveActionSet> sets = gaze.appSets;
+    sets.push_back({gaze.set, XR_NULL_PATH});
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync.countActiveActionSets = static_cast<uint32_t>(sets.size());
+    sync.activeActionSets = sets.data();
+    if (XR_FAILED(next.SyncActions(session, &sync)) && !gaze.appSets.empty()) {
+        gaze.appSets.clear();  // until the game syncs again
+        sync.countActiveActionSets = 1;
+        sync.activeActionSets = &sets.back();
+        next.SyncActions(session, &sync);
+    }
+}
+
+// A set the game destroys is not synced any more by sync_actions.
+XrResult XRAPI_CALL layerDestroyActionSet(XrActionSet set) {
+    std::lock_guard guard(gaze.mutex);
+    std::erase_if(gaze.appSets, [set](const XrActiveActionSet& a) { return a.actionSet == set; });
+    return next.DestroyActionSet(set);
+}
+
 XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo* info) {
     std::lock_guard guard(gaze.mutex);
     if (!gaze.attached || !info)
         return next.SyncActions(session, info);
     ++gaze.appSyncs;
+    gaze.appSyncQpc = qpc_now();
+    gaze.appSets.assign(info->activeActionSets, info->activeActionSets + info->countActiveActionSets);
     if (!gaze.syncLogged) {  // what the game syncs: a subaction path other than null leaves that set's other actions out
         gaze.syncLogged = true;
         std::string list;

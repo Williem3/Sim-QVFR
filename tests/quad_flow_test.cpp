@@ -1152,6 +1152,55 @@ int SIM_QVFR_TEST_MAIN() {
               "gaze thread: the thread looks up at its own rate meanwhile, not the calls'");
         gaze_thread_stop();
         check(!gazeThread.thread.joinable(), "gaze thread: stops with the session");
+        {  // A game that syncs for a moment and then stops for good (OpenComposite once it has found a controller).
+            const XrSession session = reinterpret_cast<XrSession>(static_cast<uintptr_t>(0x5e5));
+            const auto counts = [] {
+                std::lock_guard guard(gaze.mutex);
+                return std::pair{input.syncs, input.syncedSets};
+            };
+            const auto last_game_sync = [](int64_t msAgo, XrSessionState state) {
+                std::lock_guard guard(gaze.mutex);
+                gaze.appSyncQpc = qpc_now() - qpc_ms(msAgo);
+                gaze.sessionState = state;
+            };
+            const XrActiveActionSet hands[2] = {{kGameSet, 1}, {kGameSet, 2}};
+            XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+            sync.countActiveActionSets = 2;
+            sync.activeActionSets = hands;
+            layerSyncActions(session, &sync);
+            last_game_sync(-60'000, XR_SESSION_STATE_FOCUSED);  // as if it went on syncing through the wait below
+            const int syncing = counts().first;
+            gaze_now(session, base, 3000, d);
+            Sleep(150);
+            check(counts().first == syncing, "gaze sync: the game syncing, the gaze thread adds none");
+            last_game_sync(10'000, XR_SESSION_STATE_VISIBLE);
+            Sleep(60);  // a lookup already past its check may still have seen the states above
+            const int unfocused = counts().first;
+            Sleep(100);
+            check(counts().first == unfocused, "gaze sync: none by the layer while the session is not focused");
+            last_game_sync(10'000, XR_SESSION_STATE_FOCUSED);
+            for (int i = 0; i < 200 && counts().first < unfocused + 3; ++i)
+                Sleep(10);
+            check(counts().first >= unfocused + 3 && counts().second == 3,
+                  "gaze sync: the game stopped, the gaze thread syncs on, the game's sets with the layer's");
+            gaze_thread_stop();
+            const bool threaded = experiment.gazeThread;
+            experiment.gazeThread = false;
+            const int direct = counts().first;
+            gaze_now(session, base, 4000, d);
+            check(counts().first == direct + 1, "gaze sync: the game stopped, the lookup without the thread syncs too");
+            next.DestroyActionSet = [](XrActionSet) -> XrResult { return XR_SUCCESS; };
+            layerDestroyActionSet(kGameSet);
+            gaze_now(session, base, 5000, d);
+            check(counts().first == direct + 2 && counts().second == 1,
+                  "gaze sync: a set the game destroyed is left out");
+            layerSyncActions(session, &sync);
+            const int resumed = counts().first;
+            gaze_now(session, base, 6000, d);
+            check(counts().first == resumed && counts().second == 3,
+                  "gaze sync: the game syncing again, the layer stops");
+            experiment.gazeThread = threaded;
+        }
         // ACE syncing no actions: no gaze thread (none runs then), gaze_now looks up inline. Checked with the thread
         // stopped: while it ran, its own lookups at 40 Hz fell inside this call's window (a fifth to a whole ms, the
         // runtime-info ini read) and counted as the call's, 3-7 in 300 calls under the full suite.
