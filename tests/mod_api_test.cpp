@@ -4042,7 +4042,7 @@ void d3d12_multiview_append() {
         std::printf(
             "mod_api gate focus-aa-restart: older core reaches=%d (the mod's reader); appended=%d; restart=%d; game "
             "fsr flag kept=%d (an older mod's read without it, the direct focus_aa drops it); past-guard counter "
-            "60=%d; "
+            "61=%d; "
             "menu words 4,5=%d -> %s\n",
             olderReaches ? 1 : 0, appended ? 1 : 0, restarted, flag ? 1 : 0, counter ? 1 : 0, words ? 1 : 0,
             ok ? "PASS" : "CHECK");
