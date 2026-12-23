@@ -84,7 +84,9 @@
         r.wait();
     };
     // A multisampled focus texture (at rest in COMMON) resolved by us, outside the hooks, and read.
-    auto msTexPx = [&](ID3D12Resource* t, UINT& w, UINT& h) {
+    // (`sub`/`state`: a room's slice 1 in its own state, for the capped picture of the controls)
+    auto msTexPx = [&](ID3D12Resource* t, UINT& w, UINT& h, UINT sub = 0,
+                       D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON) {
         const D3D12_RESOURCE_DESC td1 = t->GetDesc();
         ComPtr<ID3D12Resource> plain1;
         {
@@ -98,9 +100,9 @@
             r.allocator->Reset();
             r.list->Reset(r.allocator.Get(), nullptr);
             D3D12_RESOURCE_BARRIER b{};
-            b.Transition = {t, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+            b.Transition = {t, sub, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
             r.list->ResourceBarrier(1, &b);
-            r.list->ResolveSubresource(plain1.Get(), 0, t, 0, DXGI_FORMAT_R32G32B32A32_FLOAT);
+            r.list->ResolveSubresource(plain1.Get(), 0, t, sub, DXGI_FORMAT_R32G32B32A32_FLOAT);
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             r.list->ResourceBarrier(1, &b);
             r.list->Close();
@@ -188,59 +190,112 @@
             },
             D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &iqCookie);
     std::puts("note focus textures under MSAA: rooms");
-    MsRooms two = msRooms(2), four = msRooms(4);
+    // One generation (2x) first; the 4x one made only after its set exists (the game makes the new before it lets the
+    // old go), then the 2x let go.
+    MsRooms two = msRooms(2), four;
     bool allOk = true;
-    for (MsRooms* m : {&two, &four}) {
-        if (!m->samples) {
-            std::puts("note a sample count of RGBA32F / D32 not offered here: its focus textures skipped");
-            continue;
-        }
-        std::printf("note focus textures under MSAA: %ux at 96\n", m->samples);
-        const MsCheck a = msCheck(*m, 3.0);
-        std::puts("note focus textures under MSAA: 112");
-        const MsCheck b = msCheck(*m, 3.5);  // (a live size change)
-        const ComPtr<ID3D12Resource> dt = mv::focus_texture_of(m->depth.Get());
+    auto sizes = [&](const MsRooms& m) {
+        const MsCheck a = msCheck(m, 3.0);
+        const MsCheck b = msCheck(m, 3.5);  // (a live size change)
+        const ComPtr<ID3D12Resource> dt = mv::focus_texture_of(m.depth.Get());
         const UINT depthSamples = dt ? dt->GetDesc().SampleDesc.Count : 0;
         const int msErr = errors("focus textures under MSAA");
-        const bool setOk = a.made && a.samples == m->samples && a.w == 96 && a.wrong == 0 && a.lit > 0 && b.made &&
-                           b.samples == m->samples && b.w == 112 && b.wrong == 0 && b.lit > 0 &&
-                           depthSamples == m->samples && msErr == 0;
+        const bool setOk = a.made && a.samples == m.samples && a.w == 96 && a.wrong == 0 && a.lit > 0 && b.made &&
+                           b.samples == m.samples && b.w == 112 && b.wrong == 0 && b.lit > 0 &&
+                           depthSamples == m.samples && msErr == 0;
         allOk = allOk && setOk;
         std::printf(
             "d3d12 multiview gate focus-textures msaa: %ux: 96: made=%d samples=%u wrong=%d (lit %d); 112: "
             "made=%d samples=%u wrong=%d (lit %d); depth samples=%u; errors=%d -> %s\n",
-            m->samples, a.made ? 1 : 0, a.samples, a.wrong, a.lit, b.made ? 1 : 0, b.samples, b.wrong, b.lit,
+            m.samples, a.made ? 1 : 0, a.samples, a.wrong, a.lit, b.made ? 1 : 0, b.samples, b.wrong, b.lit,
             depthSamples, msErr, setOk ? "PASS" : "CHECK");
         check(setOk, "focus textures under MSAA: made at the rooms' sample count, the focus views drawn there");
+    };
+    if (two.samples) sizes(two);
+    // The sample-count switch with video memory short: the 2x set in use, the 4x rooms made (two generations alive):
+    // the set in use let go first (drop-first), the new one made with each room's texture at its own count; then the
+    // 2x rooms released and the 4x kept.
+    if (two.samples) {
+        msCheck(two, 3.0);
+        mv::focus_textures_memory_for_tests(1, false);
+        four = msRooms(4);
+        bool dropHeld = false;
+        int waited = 0;
+        if (four.samples) {
+            mv::frame_from(g, 3.0, 0);
+            msPass(four);
+            dropHeld = mv::focus_textures_drop_waiting();
+            while (!mv::focus_texture_of(four.colour.Get()) && waited < 80) {
+                mv::frame_from(g, 3.0, 0);
+                msPass(four);
+                ++waited;
+            }
+        }
+        mv::focus_textures_memory_for_tests(0, false);
+        ComPtr<ID3D12Resource> t2 = mv::focus_texture_of(two.colour.Get()),
+                               t4 = four.samples ? mv::focus_texture_of(four.colour.Get()) : nullptr;
+        const bool both = t2 && t4 && t2->GetDesc().SampleDesc.Count == 2 && t4->GetDesc().SampleDesc.Count == 4;
+        const bool said = !log_last_here("memory short at a sample-count change (2 -> 4 sample(s))").empty();
+        t2.Reset(), t4.Reset();
+        two = MsRooms{};  // (the old generation released)
+        const MsCheck kept = four.samples ? msCheck(four, 3.0) : MsCheck{};
+        const bool switchOk =
+            !four.samples || (dropHeld && said && both && kept.made && kept.samples == 4 && kept.wrong == 0 &&
+                              errors("focus textures under MSAA: a sample-count switch") == 0);
+        std::printf(
+            "d3d12 multiview gate focus-textures msaa switch: memory short at 2x -> 4x: drop-first held=%d said=%d, "
+            "made after %d frame(s); two generations alive, each at its count=%d; the old let go: the new kept, "
+            "samples=%u wrong=%d -> %s\n",
+            dropHeld ? 1 : 0, said ? 1 : 0, waited, both ? 1 : 0, kept.samples, kept.wrong,
+            switchOk ? "PASS" : "CHECK");
+        check(switchOk, "focus textures under MSAA: a sample-count switch, memory short, two room generations alive");
+        std::printf("     log: %s\n     log: %s\n", log_last_here("memory short: size change").c_str(),
+                    log_last_here("still held after").c_str());
     }
-    // The debug image (the set's box resolve, tonemapped) against our own resolve of the set's texture.
+    if (!four.samples) four = msRooms(4);
+    if (four.samples) sizes(four);
+    // The debug image (the set's box resolve, tonemapped) against the focus views computed directly (edges left
+    // out: their samples blend).
     if (four.samples) {
         std::puts("note focus textures under MSAA: the debug image");
-        msCheck(four, 3.0);
+        const MsCheck dbgAt = msCheck(four, 3.0);
         ID3D12Resource* dbgImage = nullptr;
         D3D12_RESOURCE_STATES dbgState{};
         const bool answered = mv::debug_image(dbgImage, dbgState) && dbgImage;
         int dbgDiffer = -1, lit = 0;
         if (answered) {
-            ComPtr<ID3D12Resource> setTex = mv::focus_texture_of(four.colour.Get());
-            UINT w = 0, h = 0, iw = 0, ih = 0;
-            const std::vector<float> ours = setTex ? msTexPx(setTex.Get(), w, h) : std::vector<float>{};
+            UINT iw = 0, ih = 0;
             const std::vector<uint8_t> shown = read_sub0(r, dbgImage, dbgState, 4, iw, ih);
-            auto tone = [](float v) { return std::sqrt(std::max(v, 0.0f) / (1 + std::max(v, 0.0f))); };
+            const mv::Geometry fg = msGeometry(3.0, dbgAt.w, dbgAt.h);
+            auto tone = [](double v) { return std::sqrt(std::max(v, 0.0) / (1 + std::max(v, 0.0))); };
+            auto expect = [&](int x, int y, double& v) {  // (the red channel the focus view shows there; false: out)
+                const int e = x < int(fg.focusW) ? 0 : x < int(2 * fg.focusW) ? 1 : -1;
+                if (e < 0 || y < 0 || y >= int(fg.focusH) || x < 0) return false;
+                const double fx = (x - e * int(fg.focusW) + 0.5) / fg.focusW * 2 - 1,
+                             fy = 1 - (y + 0.5) / fg.focusH * 2;
+                const double nx = fg.centre[e][0] + fg.box * fx, ny = fg.centre[e][1] + fg.box * fy;
+                v = e * kEye + (nx + 1) * kEye / 2;
+                return nx > -0.5 && nx < 0 && ny > -0.5 && ny < 0;
+            };
             dbgDiffer = 0;
-            for (UINT y = 0; y < std::min(h, ih); ++y)
-                for (UINT x = 0; x < std::min(w, iw); ++x) {
-                    const float c = ours[(size_t(y) * w + x) * 4];
-                    lit += c > 0 ? 1 : 0;
-                    dbgDiffer += close_to(shown[(size_t(y) * iw + x) * 4] / 255.0, tone(c), 1.5 / 255) ? 0 : 1;
+            for (UINT y = 0; y < std::min(ih, fg.focusH); ++y)
+                for (UINT x = 0; x < std::min(iw, 2 * fg.focusW); ++x) {
+                    double v = 0, n = 0;
+                    const bool in = expect(int(x), int(y), v);
+                    const bool edge = in != expect(int(x) - 1, int(y), n) || in != expect(int(x) + 1, int(y), n) ||
+                                      in != expect(int(x), int(y) - 1, n) || in != expect(int(x), int(y) + 1, n);
+                    if (edge) continue;
+                    lit += in ? 1 : 0;
+                    dbgDiffer +=
+                        close_to(shown[(size_t(y) * iw + x) * 4] / 255.0, in ? tone(v) : 0.0, 1.5 / 255) ? 0 : 1;
                 }
         }
         const bool resolveOk = answered && dbgDiffer == 0 && lit > 0;
         std::printf(
-            "d3d12 multiview gate focus-textures msaa resolve: the debug image answered=%d, differs from "
-            "our resolve of the set %d of %d lit -> %s\n",
+            "d3d12 multiview gate focus-textures msaa resolve: the debug image answered=%d, differs from the focus "
+            "views computed directly %d (%d lit, edges left out) -> %s\n",
             answered ? 1 : 0, dbgDiffer, lit, resolveOk ? "PASS" : "CHECK");
-        check(resolveOk, "focus textures under MSAA: the box resolve of the set is the set's resolve");
+        check(resolveOk, "focus textures under MSAA: the box resolve of the set shows the focus views");
     }
     // Drop-first (video memory short at a size change): the old set let go, the new one made after.
     if (four.samples) {
@@ -265,34 +320,22 @@
             dropHeld ? 1 : 0, waited, after.samples, after.wrong, dropOk ? "PASS" : "CHECK");
         check(dropOk, "focus textures under MSAA: memory short, the old set let go first, the new one made");
     }
-    // A sample-count switch with two room generations alive (the game makes the new before it lets the
-    // old go): both rooms' textures at their own count, then the old let go and the new kept.
-    if (two.samples && four.samples) {
-        msCheck(two, 3.0);
-        msCheck(four, 3.0);
-        ComPtr<ID3D12Resource> t2 = mv::focus_texture_of(two.colour.Get()),
-                               t4 = mv::focus_texture_of(four.colour.Get());
-        const bool both = t2 && t4 && t2->GetDesc().SampleDesc.Count == 2 && t4->GetDesc().SampleDesc.Count == 4;
-        t2.Reset();
-        two = MsRooms{};  // (the old generation released)
-        const MsCheck kept = msCheck(four, 3.0);
-        const bool switchOk = both && kept.made && kept.samples == 4 && kept.wrong == 0 &&
-                              errors("focus textures under MSAA: a sample-count switch") == 0;
-        std::printf(
-            "d3d12 multiview gate focus-textures msaa switch: two generations alive, each at its count=%d; "
-            "the old let go: the new kept, samples=%u wrong=%d -> %s\n",
-            both ? 1 : 0, kept.samples, kept.wrong, switchOk ? "PASS" : "CHECK");
-        check(switchOk, "focus textures under MSAA: a sample-count switch with two room generations alive");
-    }
-    // Control: the off switch (the rule before): no focus textures with multisampled rooms, slice 1 capped.
+    // Control: the off switch (the rule before): no focus textures with multisampled rooms, slice 1 capped; and that
+    // capped picture through the same pixel check fails it.
     if (four.samples) {
         mv::set_focus_textures_msaa(false);
         const MsCheck off = msCheck(four, 3.0);
+        UINT cw = 0, ch = 0;
+        int cLit = 0;
+        const std::vector<float> capped = msTexPx(four.colour.Get(), cw, ch, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const int cappedWrong = msWrong(capped, cw, ch, msGeometry(3.0, 96, 96), cLit);
         std::printf(
-            "d3d12 multiview gate focus-textures msaa control: ace_multiview_focus_textures_msaa=0, made=%d "
-            "-> %s\n",
-            off.made ? 1 : 0, !off.made ? "FAIL as it must" : "CHECK");
-        check(!off.made, "focus textures under MSAA control: the off switch keeps slice 1 capped");
+            "d3d12 multiview gate focus-textures msaa control: ace_multiview_focus_textures_msaa=0, made=%d; the "
+            "capped "
+            "slice-1 picture (%ux%u) through the focus check: wrong=%d -> %s\n",
+            off.made ? 1 : 0, cw, ch, cappedWrong, !off.made && cappedWrong != 0 ? "FAIL as it must" : "CHECK");
+        check(!off.made && cappedWrong != 0,
+              "focus textures under MSAA control: the off switch keeps slice 1 capped, and the check sees it");
         mv::set_focus_textures_msaa(true);
     }
     if (!allOk) log_print("focus textures:", msLogAt);

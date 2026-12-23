@@ -80,6 +80,8 @@ PeripheryHold menu_periphery_hold(const FocusDlssState& d) {
             return PeripheryHold::ConstRoom;
         case H::kNoSet:
             return PeripheryHold::NoSet;
+        case H::kMsaaOff:  // (the core's MSAA off switch: the game's MSAA words)
+            return PeripheryHold::ModMsaa;
     }
     return PeripheryHold::Mod;
 }

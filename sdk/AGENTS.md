@@ -496,8 +496,13 @@ pass and switches them in. What each side does:
   atlas's rooms' most samples). Multisampled rooms (the game's MSAA; appended 2026-12-22, `[experiment]
   ace_multiview_focus_textures_msaa`, live, 1 by default) get focus textures at their own sample count (one mip, no
   UAV, their format and flags), drawn into as into the rooms; copies and resolves between rooms and slice-1 fills are
-  made between their textures, and the focus image is our box resolve of the set. A live sample-count change is a
-  rooms change: the set is made again at the new count (both room generations' textures while the game keeps both).
+  made between their textures, and the focus image is our box resolve of the set. The texture handed as
+  `SqvfrD3D12MultiViewSource.room` (and the one your upscaler or `focus_hand_back` gets) is then multisampled at the
+  room's sample count (one slice, one mip). A live sample-count change is a rooms change: the set is made again at
+  the new count (both room generations' textures while the game keeps both; with video memory short the old set is
+  let go first, as at a size change: `focus textures: memory short at a sample-count change (N -> M sample(s)) ...`).
+  A ResolveSubresourceRegion between rooms isn't made between their textures (`focus textures: a
+  ResolveSubresourceRegion of room ... isn't made between their focus textures ...`, once a session).
   The game's own resolve made again for the focus views ((b)) and the MSAA depth fill aren't made inside focus
   textures yet: with a set in use the focus views get the box resolve and the eye's screen masks. With the key 0 the
   focus views stay in slice 1 at its capped size under MSAA, as before. Counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
@@ -590,13 +595,16 @@ pass and switches them in. What each side does:
   until the rooms, the post path or the rules change. Lines: `... live eyes: slice 1: the eyes by their own call ...`,
   `... live eyes: slice 1 can't serve the live region (<why>): the focus textures for it, as before`, `... live eyes:
   slice 1: a stereo draw (shader H) drawn as one call ...`, `... live eyes: slice 1 tried again: ...`.
-  Multisampled rooms (the game's MSAA; appended 2026-12-22, `[experiment] ace_multiview_live_slice1_msaa`, live, 1 by
-  default, 0 refuses them as before) take slice-1 mode too: the eyes are drawn into the region of the multisampled
-  targets, their outside cleared by render-target and depth clears (a multisampled texture has no UAV), the focus
-  views in slice 1 at the launch size's constants. The game's own MSAA resolve must be resized like any other pass by
-  your constant rules (a per-eye viewport offset and size). Read `count(SQVFR_MV12_LIVE_MSAA_OFFERED)` (60, appended
-  to ABI 1 2026-12-22; not a count: 1 while the core offers it, 0 off and from a core before it) before you drop a hold
-  of your own for MSAA: 0 means keep it. Line: `... live eyes: slice 1 under MSAA on|off (ace_multiview_live_slice1_msaa=K)`.
+  Live eyes and multisampled eye textures: a mod that sets `liveEyes` on a game with multisampled eye textures (the
+  game's MSAA) gets live eyes there too, in slice-1 mode and with a focus past the eye's size through multisampled
+  focus textures (the eyes are drawn into the region of the multisampled targets, their outside cleared by
+  render-target and depth clears: a multisampled texture has no UAV; the focus views at the launch size's
+  constants). Give rules for the game's MSAA resolves like any other pass (a per-eye viewport offset and size), or
+  keep a hold of your own (`set_eye_region`'s `hold` 1) while its MSAA runs. The player's `[experiment]
+  ace_multiview_live_slice1_msaa=0` (live, 1 by default) holds the launch size in the core whenever the eye atlas's
+  rooms are multisampled, on every route (hold reason "the game's MSAA: ace_multiview_live_slice1_msaa=0"). Lines:
+  `... live eyes: slice 1 under MSAA on|off (ace_multiview_live_slice1_msaa=K)`, `... live eyes: held at the launch
+  size WxH (asked ...): the game's MSAA: ...`.
   Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
   focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
   `_FRAMEGEN`, and (appended 2026-12-22) `_DLSS_MODE` (5: your game's DLSS below DLAA) and `_NO_DLSS` (6: no DLSS

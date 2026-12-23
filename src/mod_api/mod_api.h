@@ -556,15 +556,20 @@ typedef struct SqvfrD3D12MultiViewStart {
      * views' own size per room, and SqvfrD3D12MultiViewSource then means: `room` that focus texture (one slice, not the
      * room texture), `subresource` 0, `rect` past the eye's size (size the upscaler's buffers from `rect`), `state` its
      * state in the list and `stateFrom` 1. The core moves a focus texture itself: the mod never barriers one, and hands
-     * the source back to focus_copy / focus_hand_back as it got it. 0 (and a mod built before it): the key is ignored
-     * for it (logged), the focus views stay in slice 1 at its capped size, as before. */
+     * the source back to focus_copy / focus_hand_back as it got it. With multisampled eye textures (the game's MSAA)
+     * that focus texture is multisampled at its room's sample count (one slice, one mip): size and view what you hand
+     * your upscaler or focus_hand_back by it. 0 (and a mod built before it): the key is ignored for it (logged), the
+     * focus views stay in slice 1 at its capped size, as before. */
     int32_t focusTextures;
     /* Appended to ABI 1 (2026-12-22): 1, live eyes (used only with the player's [experiment]
      * ace_multiview_live_eyes=1): the mod may call SqvfrD3D12MultiView::set_eye_region to have the game's eyes drawn
      * into a smaller region of its launch-size targets (each eye at x = eye x the region's width, from the top left),
      * and reads the region a composed frame was drawn with from drawn_eye_region. The mod resizes what the core
-     * can't (the game's own constants, dispatch sizes, its upscaler) or holds the launch size. 0 (and a mod built
-     * before it): the eyes at their launch size, as before. */
+     * can't (the game's own constants, dispatch sizes, its upscaler) or holds the launch size. On a game with
+     * multisampled eye textures (its MSAA) the eyes are drawn live there too: give rules for its MSAA resolves (a
+     * per-eye viewport offset and size) or keep a hold of your own while its MSAA runs (the player's [experiment]
+     * ace_multiview_live_slice1_msaa=0 holds it in the core). 0 (and a mod built before it): the eyes at their launch
+     * size, as before. */
     int32_t liveEyes;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
@@ -921,12 +926,7 @@ enum {
     /* Appended to ABI 1 (2026-12-22): the game's own MSAA resolve dispatches seen (stage SQVFR_MV12_STAGE_POST finds
      * them: a dispatch that reads a multisampled room texture and writes another texture). Rising: the game's MSAA
      * runs now. 0 from a core before it. */
-    SQVFR_MV12_GAME_MSAA_RESOLVES = 59,
-    /* Appended to ABI 1 (2026-12-22): not a count but a state: 1 while this core draws live eyes (set_eye_region) into
-     * multisampled room textures (the game's MSAA: the eyes into the region by their own call, the focus views in slice
-     * 1), so a mod may drop its own MSAA hold; 0 with the player's [experiment] ace_multiview_live_slice1_msaa=0, and
-     * from a core before it (keep holding the launch size under MSAA). */
-    SQVFR_MV12_LIVE_MSAA_OFFERED = 60
+    SQVFR_MV12_GAME_MSAA_RESOLVES = 59
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

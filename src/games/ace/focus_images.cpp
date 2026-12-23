@@ -91,7 +91,8 @@ struct Multiview {
     bool post = false;                   // the focus image is ACE's final output (stage post)
     bool liveEyes = false;               // the core's live eyes offered (set_eye_region, drawn_eye_region)
     bool liveRegion = false;             // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
-    bool liveMsaaTrial = true;           // [experiment] ace_live_msaa_trial, 1 by default (live_msaa_trial.h)
+    bool liveMsaaTrial = true;           // [experiment] ace_live_msaa_trial, 1 by default, live (live_msaa_trial.h)
+    std::wstring ini;                    // the launch's ini (its live keys read again: ace_live_msaa_trial)
     std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
     ace::LiveFocusSize size;             // the box and density the player asks (set_size and set_box, live)
     // ... and those the frames are drawn with: a size that changes the output waits for the one NGX budget (frame_end)
@@ -1118,9 +1119,10 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     in.regionKnown = mv.liveRegion;
     const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
     in.dlssSeen = ace::live_running(evals, simqvfr::focus_ngx::game_evaluations(), now);
-    in.dlssBelow = in.dlssSeen && dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, true);
     in.msaa = mv.table && reaches(mv.table, &SqvfrD3D12MultiView::count) &&
               ace::live_running(msaa, mv.table->count(SQVFR_MV12_GAME_MSAA_RESOLVES), now);
+    ace::aa_newest(in.msaa, msaa.atMs, in.dlssSeen, evals.atMs);  // (a switch read at once, not after 2 s)
+    in.dlssBelow = in.dlssSeen && dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, true);
     // (the game's AA as game_aa_of maps it: an MSAA session never held by the weak FSR module check)
     const int32_t gameAa =
         ace::game_aa_of(in.msaa, in.dlssSeen, static_cast<ace::NoDlss>(noDlssNow.load(std::memory_order_relaxed)),
@@ -1130,10 +1132,21 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
     lastRaw = in;
     if (raw) *raw = in;
-    // (the core's word that it draws live eyes into multisampled rooms: 0 from a core before it, which keeps the hold)
-    const bool coreServes = mv.table && reaches(mv.table, &SqvfrD3D12MultiView::count) &&
-                            mv.table->count(SQVFR_MV12_LIVE_MSAA_OFFERED) != 0;
-    const char* kept = ace::live_msaa_kept(in, mv.liveMsaaTrial, coreServes);
+    {  // (the mod's off switch, read live: once a second)
+        static ULONGLONG readAt = 0;
+        if (!mv.ini.empty() && now - readAt >= 1000) {
+            readAt = now;
+            const bool on = read_uint(mv.ini.c_str(), L"ace_live_msaa_trial", 1) != 0;
+            if (on != mv.liveMsaaTrial) {
+                mv.liveMsaaTrial = on;
+                simqvfr::logf("ace multiview: live eyes: under ACE's MSAA %s (ace_live_msaa_trial=%d, read live)",
+                              on ? "on: its MSAA and no-DLSS-seen holds lifted while its MSAA runs"
+                                 : "off: its MSAA hold stands, the launch size held while ACE's MSAA resolves run",
+                              on ? 1 : 0);
+            }
+        }
+    }
+    const char* kept = ace::live_msaa_kept(in, mv.liveMsaaTrial);
     static const char* keptSaid = "";
     if (in.msaa && kept != keptSaid) {
         keptSaid = kept;
@@ -1141,10 +1154,10 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
             simqvfr::logf("ace multiview: live eyes: ACE's MSAA: its MSAA hold stands: %s", kept);
         else
             simqvfr::log_line(
-                "ace multiview: live eyes: ACE's MSAA: served by the core (SQVFR_MV12_LIVE_MSAA_OFFERED 1): the MSAA, "
-                "no-DLSS-seen and FSR holds don't apply; ACE's per-eye resolves resized by the live rules");
+                "ace multiview: live eyes: ACE's MSAA: its MSAA and no-DLSS-seen holds lifted (ACE's per-eye resolves "
+                "resized by the live rules; the core's own hold, if any, says its reason)");
     }
-    in = ace::live_msaa(in, mv.liveMsaaTrial, coreServes);
+    in = ace::live_msaa(in, mv.liveMsaaTrial);
     last = in;
     return in;
 }
@@ -1531,6 +1544,7 @@ public:
                 if (mv.liveEyes) {
                     give_live_constants(t);
                     // (the mod's off switch for live periphery under ACE's MSAA: live_msaa_trial.h)
+                    mv.ini = ini;
                     mv.liveMsaaTrial = read_uint(ini, L"ace_live_msaa_trial", 1) != 0;
                     if (!mv.liveMsaaTrial)
                         simqvfr::log_line(
