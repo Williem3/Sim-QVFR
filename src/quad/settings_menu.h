@@ -345,6 +345,7 @@ struct MenuFocusMode {
     enum class GameAa : uint8_t { Unknown, Dlss, Msaa, Fsr, FsrNative, FsrBelow } gameAa = GameAa::Unknown;
     // The focus views drawn smaller than asked (no focus textures: at most the eye's size), the size asked a view.
     bool capped = false;
+    bool capMsaa = false;  // the cap's reason the game's MSAA (focus textures under MSAA off): else memory or another
     int askedW = 0, askedH = 0;
     int densitySent = 0;  // the focus density (percent) the core was last given (0: not known): "(N% now)" only for it
 };

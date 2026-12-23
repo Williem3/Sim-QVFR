@@ -1240,10 +1240,17 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
         notes.push_back(
             lang::tr(L"The game's anti-aliasing is MSAA: the focus views use it too, and DLSS modes don't "
                      L"apply. Lower Focus density to draw fewer pixels."));
-        if (capped)
+        // (multisampled focus textures lift the MSAA cap: a cap that stands is MSAA's only with their off switch,
+        // else memory or another reason, said as such; recon: ace/multiview-msaa)
+        if (capped && f.capMsaa)
             notes.push_back(
                 lang::trf(L"MSAA: the focus views can't be larger than the eye's own size yet. Drawn at {size}.",
                           {{L"size", size(f.drawnW, f.drawnH)}}));  // (as the cap's notice, focus_cap.h)
+        else if (capped)
+            notes.push_back(
+                lang::trf(L"The focus views can't be larger than the eye's own size now (the log says "
+                          L"why). Drawn at {size}.",
+                          {{L"size", size(f.drawnW, f.drawnH)}}));
         return;
     }
     if (focus_fsr_below(menu)) {  // (the focus views stop: what to set in the game)

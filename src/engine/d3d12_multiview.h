@@ -838,11 +838,16 @@ void set_live_holds_off(bool on);
 // named once ("d3d12 multiview: resolve census: first: ...", a fixed table, "table full" once) and a count each second.
 // [experiment] ace_multiview_msaa_trace: a refusal of the game's resolve made again for the focus views, or of the MSAA
 // depth fill, named once a reason with what the list had bound ("d3d12 multiview: msaa trace: ...").
-// [experiment] ace_multiview_live_slice1_msaa (a trial): slice-1 mode doesn't refuse multisampled rooms; the picture
-// may be wrong. Nothing of these adds work to the game's lists.
+// [experiment] ace_multiview_live_slice1_msaa (1 by default, an off switch): slice-1 mode takes multisampled rooms (the
+// eyes live under the game's MSAA); 0 refuses them as before. Count kLiveMsaaOffered answers it to a mod. Nothing of
+// these adds work to the game's lists.
 void set_resolve_census(bool on);
 void set_msaa_trace(bool on);
 void set_live_slice1_msaa(bool on);
+// [experiment] ace_multiview_focus_textures_msaa (live, 1 by default, an off switch): multisampled rooms take focus
+// textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the
+// focus image by our box resolve); 0 keeps the focus views in slice 1 at its capped size, as before. Logged on a change.
+void set_focus_textures_msaa(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
@@ -1013,6 +1018,7 @@ enum Count : uint32_t {
     kFocusTexturesFailed,
     kFocusUpscaled,      // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
     kGameMsaaResolves,   // the game's own MSAA resolve dispatches seen (msaa_resolve_seen: its MSAA running now)
+    kLiveMsaaOffered,    // not a count: 1 while slice-1 mode takes multisampled rooms (ace_multiview_live_slice1_msaa)
     kFocusFsrPastGuard,  // focus AA's FSR contexts made past the memory guard (AMD's query over what it allows)
     kCounts
 };

@@ -89,7 +89,7 @@ struct Multiview {
     bool post = false;                   // the focus image is ACE's final output (stage post)
     bool liveEyes = false;               // the core's live eyes offered (set_eye_region, drawn_eye_region)
     bool liveRegion = false;             // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
-    bool liveMsaaTrial = false;          // [experiment] ace_live_msaa_trial (live_msaa_trial.h)
+    bool liveMsaaTrial = true;           // [experiment] ace_live_msaa_trial, 1 by default (live_msaa_trial.h)
     std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
     ace::LiveFocusSize size;             // the box and density the player asks (set_size and set_box, live)
     // ... and those the frames are drawn with: a size that changes the output waits for the one NGX budget (frame_end)
@@ -1224,9 +1224,12 @@ bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region&
     out = {v[0], v[1], v[2], v[3]};
     return true;
 }
+// no_dlss_check's readings (below), for live_inputs_now's anti-aliasing word too.
+std::atomic<uint8_t> noDlssNow{static_cast<uint8_t>(ace::NoDlss::kNotDrawing)};
+std::atomic<bool> gameFsrCalls{false};
 // Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second. Called from
 // frame_end, set_eye_scale and the menu's dlss_state on their own threads: one at a time.
-// `raw`: the same reading before the MSAA trial's override (what ACE really runs: the menu's and notices' words).
+// `raw`: the same reading before live_msaa's override (what ACE really runs: the menu's and notices' words).
 ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     static std::mutex inputsLock;
     std::lock_guard<std::mutex> hold(inputsLock);
@@ -1247,12 +1250,31 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     in.dlssBelow = in.dlssSeen && dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, true);
     in.msaa = mv.table && reaches(mv.table, &SqvfrD3D12MultiView::count) &&
               ace::live_running(msaa, mv.table->count(SQVFR_MV12_GAME_MSAA_RESOLVES), now);
-    in.fsr = !in.dlssSeen && GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr;
+    // (the game's AA as game_aa_of maps it: an MSAA session never held by the weak FSR module check)
+    const int32_t gameAa =
+        ace::game_aa_of(in.msaa, in.dlssSeen, static_cast<ace::NoDlss>(noDlssNow.load(std::memory_order_relaxed)),
+                        gameFsrCalls.load(std::memory_order_relaxed),
+                        static_cast<ace::FsrFocus>(fsrFocusNow.load(std::memory_order_relaxed)));
+    in.fsr = ace::live_fsr_of(gameAa, GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr);
     const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
     in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
     lastRaw = in;
     if (raw) *raw = in;
-    in = ace::live_msaa_trial(in, mv.liveMsaaTrial);
+    // (the core's word that it draws live eyes into multisampled rooms: 0 from a core before it, which keeps the hold)
+    const bool coreServes = mv.table && reaches(mv.table, &SqvfrD3D12MultiView::count) &&
+                            mv.table->count(SQVFR_MV12_LIVE_MSAA_OFFERED) != 0;
+    const char* kept = ace::live_msaa_kept(in, mv.liveMsaaTrial, coreServes);
+    static const char* keptSaid = "";
+    if (in.msaa && kept != keptSaid) {
+        keptSaid = kept;
+        if (kept)
+            simqvfr::logf("ace multiview: live eyes: ACE's MSAA: its MSAA hold stands: %s", kept);
+        else
+            simqvfr::log_line(
+                "ace multiview: live eyes: ACE's MSAA: served by the core (SQVFR_MV12_LIVE_MSAA_OFFERED 1): the MSAA, "
+                "no-DLSS-seen and FSR holds don't apply; ACE's per-eye resolves resized by the live rules");
+    }
+    in = ace::live_msaa(in, mv.liveMsaaTrial, coreServes);
     last = in;
     return in;
 }
@@ -1346,8 +1368,6 @@ void dlaa_notice_check() {
 // ACE's anti-aliasing (dlss_state) and frame generation's notice (framegen_notice.h) read it. The notice when no DLSS of
 // ACE's evaluated for kNoDlssHoldMs with the multi-view drawing at every check, again only after it cleared and came
 // back; MSAA named only while its resolves are counted, FSR only from the FSR watch's own count of ACE's calls.
-std::atomic<uint8_t> noDlssNow{static_cast<uint8_t>(ace::NoDlss::kNotDrawing)};
-std::atomic<bool> gameFsrCalls{false};
 // ACE's FSR handover each check (no_dlss_check): whether its FSR is the focus views' upscaler, the menu's state, the
 // core told when ACE's upscaler changed (DLSS to FSR or back), and the headset notice while it runs below Native AA.
 void fsr_focus_step(ULONGLONG now) {
@@ -1706,12 +1726,12 @@ public:
                 mv.liveEyes = start.liveEyes != 0;
                 if (mv.liveEyes) {
                     give_live_constants(t);
-                    mv.liveMsaaTrial = read_uint(ini, L"ace_live_msaa_trial", 0) != 0;
-                    if (mv.liveMsaaTrial)
+                    // (the mod's off switch for live periphery under ACE's MSAA: live_msaa_trial.h)
+                    mv.liveMsaaTrial = read_uint(ini, L"ace_live_msaa_trial", 1) != 0;
+                    if (!mv.liveMsaaTrial)
                         simqvfr::log_line(
-                            "ace multiview: live eyes: msaa trial on (ace_live_msaa_trial=1): while ACE's MSAA "
-                            "resolves run, its MSAA hold and its no-DLSS-seen hold don't apply; the picture may be "
-                            "wrong (ACE's resolves and AA history stay at the launch size)");
+                            "ace multiview: live eyes: under ACE's MSAA off (ace_live_msaa_trial=0): its MSAA hold "
+                            "stands, the launch size held while ACE's MSAA resolves run");
                     // ACE's own DLAA told each evaluation's region (its jitter in the region's pixels, a reset on a
                     // change): no feature of ours, its handle untouched.
                     mv.liveRegion = reaches(t, &SqvfrD3D12MultiView::list_eye_region);

@@ -906,6 +906,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     m.focusMode.gameAa = aa;
                     m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 2064;
                     m.focusMode.capped = capped;
+                    m.focusMode.capMsaa = capped && aa == MenuFocusMode::GameAa::Msaa;  // (the off switch's cap)
                     m.focusMode.askedW = m.focusMode.askedH = capped ? 2400 : 0;
                     m.focusMode.densitySent = 100;  // (the value the core was given: the menu's)
                     return m;
@@ -930,6 +931,29 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                           L"MSAA: the focus views can't be larger than the eye's own size yet. Drawn at "
                           L"2064x2064.") &&
                     !noted(msaa, L"the size asked");
+                {  // MSAA with multisampled focus textures: a cap that stands for memory isn't said to be MSAA's
+                    SettingsMenu memCap = state(A::Msaa, FocusModeOff::None, 100, true);
+                    memCap.focusMode.capMsaa = false;
+                    go(memCap, MenuPage::Picture);
+                    pick(memCap, MenuItem::DlssFocusMode);
+                    const bool general =
+                        noted(memCap, L"can't be larger than the eye's own size now (the log says why)");
+                    const bool msaaYet = noted(memCap, L"can't be larger than the eye's own size yet");
+                    SettingsMenu noCap = state(A::Msaa, FocusModeOff::None, 100, false);
+                    go(noCap, MenuPage::Picture);
+                    pick(noCap, MenuItem::DlssFocusMode);
+                    const bool noCapQuiet = !noted(noCap, L"can't be larger than the eye's own size");
+                    const bool ok = general && !msaaYet && noCapQuiet;
+                    std::printf(
+                        "settings_menu gate msaa cap note: a memory cap under MSAA says the general note=%d, MSAA's "
+                        "'yet'=%d; no cap: quiet=%d -> %s\n",
+                        general ? 1 : 0, msaaYet ? 1 : 0, noCapQuiet ? 1 : 0, ok ? "PASS" : "CHECK");
+                    check(ok, "settings menu: under MSAA the cap note only when a cap stands, MSAA's only for its own");
+                    std::printf(
+                        "settings_menu gate msaa cap note control: the off switch's cap says MSAA's 'yet'=%d -> %s\n",
+                        noted(msaa, L"can't be larger than the eye's own size yet") ? 1 : 0,
+                        noted(msaa, L"can't be larger than the eye's own size yet") ? "FAIL as it must" : "CHECK");
+                }
                 const bool msaaKey = keyed(msaa);
                 pick(msaa, MenuItem::Density);
                 const std::wstring msaaDensity = line_of(msaa, MenuItem::Density).value;

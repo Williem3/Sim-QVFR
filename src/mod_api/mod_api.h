@@ -937,11 +937,16 @@ enum {
      * them: a dispatch that reads a multisampled room texture and writes another texture). Rising: the game's MSAA
      * runs now. 0 from a core before it. */
     SQVFR_MV12_GAME_MSAA_RESOLVES = 59,
+    /* Appended to ABI 1 (2026-12-22): not a count but a state: 1 while this core draws live eyes (set_eye_region) into
+     * multisampled room textures (the game's MSAA: the eyes into the region by their own call, the focus views in slice
+     * 1), so a mod may drop its own MSAA hold; 0 with the player's [experiment] ace_multiview_live_slice1_msaa=0, and
+     * from a core before it (keep holding the launch size under MSAA). */
+    SQVFR_MV12_LIVE_MSAA_OFFERED = 60,
     /* Appended to ABI 1 (2026-12-22): focus AA's FSR contexts made past the memory guard (AMD's memory query said
      * more than the guard allows; made all the same: the focus views need them). A mod may tell the player the focus
      * size needs more video memory than is free, as for SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD. 0 from a core before
      * it. */
-    SQVFR_MV12_FOCUS_FSR_PAST_GUARD = 60
+    SQVFR_MV12_FOCUS_FSR_PAST_GUARD = 61
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */

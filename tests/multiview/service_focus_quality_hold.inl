@@ -136,9 +136,23 @@
                                 velocityPass();
                                 if (afterVelocity) afterVelocity();
                                 finalUp();
+                                // (the cap stands only with multisampled focus textures off: the rule before)
+                                mv::set_focus_textures_msaa(false);
                                 mv::frame_from(g, 3.0, 0);
                                 const mv::UpscaleState capState = mv::focus_upscale_state();
                                 const std::string capLine = log_last("focus cap: on:");
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                // (with them on, the default: the set made at 96 a view for the 4x room, no cap)
+                                mv::set_focus_textures_msaa(true);
+                                mv::frame_from(g, 3.0, 0);
+                                const mv::UpscaleState liftState = mv::focus_upscale_state();
+                                const bool lifted = !liftState.capped && mv::focus_texture_of(msRoom.Get()) &&
+                                                    mv::focus_texture_of(msRoom.Get())->GetDesc().SampleDesc.Count == 4;
+                                std::printf(
+                                    "d3d12 multiview gate focus quality msaa cap lifted: asked 96 with a 4x room: "
+                                    "capped %d, its focus texture 4x=%d -> %s\n",
+                                    liftState.capped ? 1 : 0, lifted ? 1 : 0, lifted ? "PASS" : "CHECK");
+                                check(lifted, "focus quality: multisampled focus textures lift the cap under MSAA");
                                 for (int i = 0; i < 2; ++i) frameUp(0.5f);
                                 const bool capOk = msState.msaa && capState.msaa && capState.capped &&
                                                    capState.askedW == 96 && capState.drawnW == 64 && !capLine.empty();

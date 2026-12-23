@@ -24,6 +24,7 @@ struct Companion {
     ID3D12Resource* room = nullptr;  // (identity: the room it stands beside, of `roomGen`)
     uint64_t roomGen = 0;
     uint32_t w = 0, h = 0;  // the texture: two focus views side by side
+    uint32_t samples = 1;   // its room's sample count (multisampled rooms: recon: ace/multiview-msaa)
     bool depth = false;
     uint64_t bytes = 0;
     bool hasClear = false;  // the room's optimized clear value (fast clears kept), when it was made with one

@@ -463,9 +463,10 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     Geometry g;
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return why = "its list isn't a direct one", false;
     if (!slice1_kept(s)) return why = "the GPU profile's P2 or the ghost bisect's slice-1 phase", false;
-    // (MSAA rooms keep the focus views in slice 1 for the whole frame: never with a set; refused if one is ever in use)
+    // (with multisampled focus textures in use the fill isn't made for them yet: the eye's masks; recon: ace/multiview-msaa)
     if (s.comp)
-        return comp_skip(kCompSkipMaskMsaa), why = "focus textures in use (made for single-sample rooms)", false;
+        return comp_skip(kCompSkipMaskMsaa),
+               why = "focus textures in use (the MSAA depth fill isn't made for them yet)", false;
     // (no barrier, dispatch or copy of ours inside a render pass; nor on a texture the draw has bound as a target)
     if (s.renderPass) return why = "inside a render pass", false;
     if (s.dsRoomResource == msDepth || s.dsRoomResource == r)

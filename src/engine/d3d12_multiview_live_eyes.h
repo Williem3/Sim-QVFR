@@ -217,10 +217,10 @@ inline LiveHold live_set_hold(bool wants, bool setInUse, const char* refused) {
 // Whether the focus views stay in slice 1 (at their size, the launch size's constants) while the eyes are live, the
 // eyes drawn by a call of their own with the live constants ([experiment] ace_multiview_live_slice1, on unless 0): null
 // if they can, else why not (the focus textures for the live region then, as before). Every stereo draw must be split
-// (doubled draws only through focus culling's split: one instanced call can't give the eyes their own constants), the
-// rooms single-sampled (MSAA's resolves are made for focus textures only), and no stereo draw met as one call since
-// what it depends on last changed (`oneCallSeen`: live_shared's fallback, kept until the rooms, the post path or the
-// rules change: no flip back and forth).
+// (doubled draws only through focus culling's split: one instanced call can't give the eyes their own constants),
+// multisampled rooms refuse it only with their off switch (`msaa`: live_slice1_msaa_counts), and no stereo draw met
+// as one call since what it depends on last changed (`oneCallSeen`: live_shared's fallback, kept until the rooms, the
+// post path or the rules change: no flip back and forth).
 inline const char* live_slice1_refused(bool key, bool doubling, bool split, bool msaa, bool oneCallSeen) {
     if (!key) return "the key is off (ace_multiview_live_slice1=0)";
     if (doubling && !split) return "stereo draws are doubled in one call (focus culling's split off)";

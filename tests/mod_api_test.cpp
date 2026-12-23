@@ -3956,6 +3956,27 @@ void d3d12_multiview_append() {
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches list_eye_region");
     }
+    {  // Live eyes under MSAA offered (appended 2026-12-22): SQVFR_MV12_LIVE_MSAA_OFFERED after the MSAA resolves
+        // counter, a state read through count(): 1 with the core's switch on (the default), 0 with it off; a core before
+        // it answers 0 for a counter it doesn't know (999 here), so an older core keeps the mod's MSAA hold.
+        const bool after = int{SQVFR_MV12_LIVE_MSAA_OFFERED} == int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1;
+        const uint64_t byDefault = t->count(SQVFR_MV12_LIVE_MSAA_OFFERED);
+        simqvfr::mv12::set_live_slice1_msaa(false);
+        const uint64_t off = t->count(SQVFR_MV12_LIVE_MSAA_OFFERED);
+        simqvfr::mv12::set_live_slice1_msaa(true);
+        const uint64_t back = t->count(SQVFR_MV12_LIVE_MSAA_OFFERED), unknown = t->count(999);
+        const bool ok = after && byDefault == 1 && off == 0 && back == 1 && unknown == 0;
+        std::printf(
+            "mod_api gate live-msaa-offered: appended as 60=%d; default %llu, switch off %llu, on again %llu; a "
+            "counter "
+            "an older core doesn't know answers %llu -> %s\n",
+            after ? 1 : 0, static_cast<unsigned long long>(byDefault), static_cast<unsigned long long>(off),
+            static_cast<unsigned long long>(back), static_cast<unsigned long long>(unknown), ok ? "PASS" : "CHECK");
+        check(ok, "d3d12_multiview: SQVFR_MV12_LIVE_MSAA_OFFERED appended, 1 by default, 0 off and from an older core");
+        std::printf(
+            "mod_api gate live-msaa-offered control: with the switch off the mod reads it as not offered=%d -> %s\n",
+            off == 0 ? 1 : 0, off == 0 ? "FAIL as it must" : "CHECK");
+    }
     {  // The mod's upscaler waits (appended 2026-12-22): focus_upscale_wait after list_eye_region, the table's new end.
         // A core's table cut before it (every core up to list_eye_region) doesn't reach it: the mod doesn't call it and
         // the core's 1 s hand-back rule stands as it was. Bad eye or why: 0; a good one: 1.
@@ -3986,7 +4007,7 @@ void d3d12_multiview_append() {
     {  // The game's FSR handed over (appended 2026-12-22): focus_aa_restart after focus_upscale_wait, the table's new
         // end; SQVFR_FOCUS_AA_GAME_FSR (32) kept by this core's reading of the inputs, never set by an older mod (its
         // struct, cut before `flags` or with the flags it knew, reads as before: no bit, the start's vector scale);
-        // the FSR past-guard counter after the MSAA resolves; the menu's FSR words 4 and 5 after FSR.
+        // the FSR past-guard counter after the live MSAA state (61); the menu's FSR words 4 and 5 after FSR.
         SqvfrD3D12MultiView olderCore = *t;
         olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa_restart));
         // (the mod's own reader, mod.hpp's reaches: what ACE's mod checks before it calls the entry)
@@ -4008,7 +4029,7 @@ void d3d12_multiview_append() {
                           (readOlder.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
                           (readDirect.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
                           (readDirect.flags & simqvfr::mv12::kFocusAaHdr) != 0 && readFsr.motionScale[0] == 1816.0f;
-        const bool counter = int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 &&
+        const bool counter = int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{SQVFR_MV12_LIVE_MSAA_OFFERED} + 1 &&
                              t->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) == 0;
         SqvfrFocusDlssState native = sqvfr::sized<SqvfrFocusDlssState>(), below = native, junk = native;
         native.gameAa = SQVFR_GAME_AA_FSR_NATIVE, below.gameAa = SQVFR_GAME_AA_FSR_BELOW, junk.gameAa = 6;
