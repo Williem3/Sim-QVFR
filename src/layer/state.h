@@ -881,6 +881,8 @@ struct SessionSummary {
     double halfRatePercent = 0;  // the session's frames the runtime ran ACE at a longer period than its refresh
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1;  // the render thread's CPU and the whole GPU per frame
     std::vector<ThreadLoad> threads;
+    double threadMs = -1;  // the busiest game thread's time per frame (its share of a core times the frame)
+    double gpuGame = -1;   // the game's own share of the GPU, percent (-1 not known)
 };
 
 // A write queued for the ini worker (ini_write_later). MenuStep: a settings menu step, which writes every value the

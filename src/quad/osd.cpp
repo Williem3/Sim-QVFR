@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <iterator>
@@ -10,6 +11,7 @@
 
 #include "../ini.h"
 #include "../lang.h"
+#include "gpu_need.h"
 #include "gpu_regulator.h"
 #include "look_to_show.h"
 
@@ -207,6 +209,10 @@ OsdSummary osd_summary(const OsdInput& in) {
     // late itself), or over budget with that thread needing more than a budget per frame (at half rate the runtime
     // holds the late game a whole refresh, so the thread is far from a full core). Over budget with neither: the
     // runtime or frame generation paces ACE.
+    // Late and not held is not the CPU's alone: a GPU-limited game is not held in xrWaitFrame either, and Windows'
+    // engine counter can read a saturated GPU under 95%. So such a frame is the GPU's when the work it must do inside
+    // one budget (the game's own per frame plus the rest's per refresh: gpu_need.h) is past the budget and longer than
+    // the CPU's time, and the CPU's otherwise (an unknown CPU time too).
     const bool over = s.frameMs > 1.05 * s.budgetMs;
     if (in.gpuBusyPercent >= 0 && (s.waitMs >= 0 || in.cpuBusiestPercent >= 0)) {
         const bool gpuFull = in.gpuBusyPercent >= 95;
@@ -214,13 +220,30 @@ OsdSummary osd_summary(const OsdInput& in) {
         // per frame (its busy share of the frame) also past a budget, and longer than the thread's, makes the GPU
         // the one the runtime waits for, even below gpuFull's 95% (a half-rate frame leaves the GPU idle part of it).
         const double gpuFrameMs = in.gpuBusyPercent / 100 * s.frameMs;
+        const bool threadFull = in.cpuBusiestPercent >= 95 && s.cpuThreadOnPath;
         const bool threadOver = over && s.cpuThreadOnPath && s.cpuThreadMs > s.budgetMs && s.cpuThreadMs > gpuFrameMs;
-        const bool cpuFull = (in.cpuBusiestPercent >= 95 && s.cpuThreadOnPath) || threadOver ||
-                             (over && s.waitMs >= 0 && s.waitMs < kHeldMs && !gpuFull);
+        const bool lateItself = over && s.waitMs >= 0 && s.waitMs < kHeldMs && !gpuFull;  // not held: its own frame
+        s.gpuNeedMs = gpu_need_ms(in.gpuBusyPercent, in.gpuGamePercent, s.frameMs, s.budgetMs);
+        s.gpuNeedGameMs = gpu_need_game_ms(in.gpuBusyPercent, in.gpuGamePercent, s.frameMs);
+        // ...and the GPU's need inside one budget past it and longer than the CPU's time.
+        const bool gpuLate = lateItself && s.cpuFrameMs >= 0 && s.gpuNeedMs > s.budgetMs && s.gpuNeedMs > s.cpuFrameMs;
+        const bool cpuFull = threadFull || threadOver || (lateItself && !gpuLate);
         // Held in xrWaitFrame and still past the budget, even by a little: something below ACE (the runtime,
         // frame generation) sets its pace, not its own work.
         const bool held = s.waitMs >= kHeldMs && s.frameMs > 1.01 * s.budgetMs;
-        s.bound = gpuFull ? OsdBound::Gpu : cpuFull ? OsdBound::Cpu : over || held ? OsdBound::Pacing : OsdBound::None;
+        s.bound = gpuFull        ? OsdBound::Gpu
+                  : cpuFull      ? OsdBound::Cpu
+                  : gpuLate      ? OsdBound::Gpu
+                  : over || held ? OsdBound::Pacing
+                                 : OsdBound::None;
+        s.rule = gpuFull      ? OsdRule::GpuFull
+                 : threadFull ? OsdRule::CpuThreadFull
+                 : threadOver ? OsdRule::CpuThreadOver
+                 : cpuFull    ? OsdRule::CpuLate
+                 : gpuLate    ? OsdRule::GpuLate
+                 : held       ? OsdRule::PacingHeld
+                 : over       ? OsdRule::PacingOver
+                              : OsdRule::None;
         return s;
     }
     // The GPU time is an upper bound: it also counts the GPU waiting for ACE to submit (gpu_frame_timer.h).
@@ -234,7 +257,62 @@ OsdSummary osd_summary(const OsdInput& in) {
     const bool missed = s.frameMs > 1.05 * s.budgetMs && s.gpuMs >= 0 && in.gpuBusyPercent < 90;
     const bool cpu = s.cpuMs >= limit || (s.gpuMs >= limit && cpuHeld) || missed;
     s.bound = gpu ? OsdBound::Gpu : cpu ? OsdBound::Cpu : OsdBound::None;
+    s.rule = gpu ? OsdRule::GpuTime : cpu ? OsdRule::CpuTime : OsdRule::None;
     return s;
+}
+
+std::string osd_bound_reason(const OsdSummary& s) {
+    char text[256] = {};
+    switch (s.rule) {
+    case OsdRule::None:
+        return {};
+    case OsdRule::GpuFull:
+        snprintf(text, sizeof(text), "the whole GPU 95%% busy or more: %.1f ms of the %.1f ms frame", s.gpuMs,
+                 s.frameMs);
+        break;
+    case OsdRule::CpuThreadFull:
+        snprintf(text, sizeof(text), "a game thread at a full core on the frame's path: %.1f ms of the %.1f ms frame",
+                 s.cpuThreadMs, s.frameMs);
+        break;
+    case OsdRule::CpuThreadOver:
+        snprintf(text, sizeof(text),
+                 "frames late: a game thread needs %.1f ms a frame, over the %.1f ms budget and the GPU's %.1f ms",
+                 s.cpuThreadMs, s.budgetMs, s.gpuMs);
+        break;
+    case OsdRule::CpuLate:
+        snprintf(text, sizeof(text), "frames late, not held in xrWaitFrame: CPU %.1f ms, GPU %.1f ms, budget %.1f ms",
+                 s.cpuFrameMs, s.gpuNeedMs >= 0 ? s.gpuNeedMs : s.gpuMs, s.budgetMs);
+        break;
+    case OsdRule::GpuLate: {
+        char parts[96] = {};  // the need's two parts, when the game's share is known
+        if (s.gpuNeedGameMs >= 0)
+            snprintf(parts, sizeof(parts), " (the game's %.1f ms a frame + the rest's %.1f ms a budget)",
+                     s.gpuNeedGameMs, std::max(0.0, s.gpuNeedMs - s.gpuNeedGameMs));
+        snprintf(text, sizeof(text),
+                 "frames late, not held in xrWaitFrame: GPU %.1f ms over the %.1f ms budget%s, CPU %.1f ms",
+                 s.gpuNeedMs, s.budgetMs, parts, s.cpuFrameMs);
+        break;
+    }
+    case OsdRule::PacingOver:
+        snprintf(text, sizeof(text),
+                 "frames over the %.1f ms budget (%.1f ms) with neither the CPU (%.1f ms) nor the GPU (%.1f ms) "
+                 "explaining it",
+                 s.budgetMs, s.frameMs, s.cpuFrameMs, s.gpuMs);
+        break;
+    case OsdRule::PacingHeld:
+        snprintf(text, sizeof(text), "held %.1f ms in xrWaitFrame and still past the %.1f ms budget (%.1f ms)",
+                 s.waitMs, s.budgetMs, s.frameMs);
+        break;
+    case OsdRule::GpuTime:
+        snprintf(text, sizeof(text), "the GPU's time near the budget: GPU %.1f ms, CPU %.1f ms, budget %.1f ms",
+                 s.gpuMs, s.cpuMs, s.budgetMs);
+        break;
+    case OsdRule::CpuTime:
+        snprintf(text, sizeof(text), "the CPU's time near the budget: CPU %.1f ms, GPU %.1f ms, budget %.1f ms",
+                 s.cpuMs, s.gpuMs, s.budgetMs);
+        break;
+    }
+    return text;
 }
 
 // The card's words in the player's language (lang.h): every text the card and the menu's frame line show (none of it

@@ -37,6 +37,7 @@ namespace {
 SessionStint stint;
 std::vector<float> stintIntervals;
 uint64_t stintSlow = 0;
+FramegenTotals stintFramegen;  // framegen_totals at the last window, for this window's differences
 int64_t stintWindowStart = 0;
 
 }  // namespace
@@ -150,9 +151,11 @@ void report_load(double frameMs) {
     summary.gpuMs = gpu.valid ? gpu.busy / 100 * frameMs : -1;
     summary.cpuMs = threads.valid && threads.renderPercent >= 0 ? threads.renderPercent / 100 * frameMs : -1;
     summary.cores = threads.valid ? threads.processPercent / 100 : -1;
+    summary.threadMs = threads.valid ? threads.busiestPercent / 100 * frameMs : -1;
+    summary.gpuGame = gpu.valid ? gpu.game : -1;
     if (!gpu.valid && !threads.valid)
         return;
-    char gpuText[192] = "GPU load unknown", cpuText[256] = "threads unknown", shown[256] = "";
+    char gpuText[192] = "GPU load unknown", cpuText[256] = "threads unknown", shown[512] = "";
     if (gpu.valid)
         std::snprintf(gpuText, sizeof(gpuText), "GPU %.0f%% busy (%ls engine; game %.0f%%): %.1f ms of GPU per game frame",
                       gpu.busy, gpu.engine.c_str(), gpu.game, gpu.busy / 100 * frameMs);
@@ -166,10 +169,14 @@ void report_load(double frameMs) {
     OsdSummary s{};
     if (osd_shown(s)) {
         static const char* const kBounds[] = {"unknown", "neither", "CPU", "GPU", "pacing"};
-        std::snprintf(shown, sizeof(shown),
-                      "; overlay: CPU %.1f ms (%.0f%% headroom%s), GPU %.1f ms%s (%.0f%% headroom), limited by %s",
-                      s.cpuFrameMs, s.cpuHeadroom, s.cpuThreadOnPath ? "" : ", busiest thread off the frame's path",
-                      s.gpuMs, s.gpuWhole ? " all work" : "", s.gpuHeadroom, kBounds[static_cast<int>(s.bound)]);
+        // The rule that chose the word follows it in parentheses (osd_bound_reason; none for neither / unknown).
+        const std::string reason = osd_bound_reason(s);
+        std::snprintf(
+            shown, sizeof(shown),
+            "; overlay: CPU %.1f ms (%.0f%% headroom%s), GPU %.1f ms%s (%.0f%% headroom), limited by %s%s%s%s",
+            s.cpuFrameMs, s.cpuHeadroom, s.cpuThreadOnPath ? "" : ", busiest thread off the frame's path", s.gpuMs,
+            s.gpuWhole ? " all work" : "", s.gpuHeadroom, kBounds[static_cast<int>(s.bound)],
+            reason.empty() ? "" : " (", reason.c_str(), reason.empty() ? "" : ")");
     }
     logf("views4 load: %s; %s%s (%d and %d samples)", gpuText, cpuText, shown, gpuSamples, cpuSamples);
     // Every busy thread, not only the busiest: a share of one core each (a thread near 100% limits the frame
@@ -409,15 +416,25 @@ void report_vram() {
 
 // The session summary in the runtime info ([runtime] session_*), at every report: what the launcher's
 // Diagnostics pane shows after the session (launcher/settings.h's SessionInfo). `layerMs`: the layer's own
-// CPU time per frame on ACE's render thread.
+// CPU time per frame on ACE's render thread. The verdict (session_limit) judges the frames against the game's own
+// budget: two display periods while frame generation makes the frame between. "views4 session:" says which rule
+// chose it, with its numbers.
 void write_session_summary(double layerMs) {
     // The stint's numbers, not this window's: a window with the headset menu open in it (or the optimizer stepping)
     // is left out, and a settings change starts a new stint (live_reload's generation).
     const bool menuOpen = stintWindowStart == 0 || menu.visible || menu.hideAt >= stintWindowStart;
     stintWindowStart = qpc_now();
     stint_key_init();
+    // Every call, before the early return below: the next window's differences start here.
+    const FramegenTotals fgNow = framegen_totals();
+    const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : 0; };
+    const uint64_t windowGenerated = stint_generated(since(fgNow.coreSlots, stintFramegen.coreSlots),
+                                                     since(fgNow.pacedGame, stintFramegen.pacedGame),
+                                                     since(fgNow.pacedShown, stintFramegen.pacedShown));
+    stintFramegen = fgNow;
     stint.add(stintGeneration.load(std::memory_order_relaxed), menuOpen,
-              {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy, summary.cores});
+              {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy,
+               summary.cores, summary.threadMs, windowGenerated, summary.gpuGame});
     if (summary.fps <= 0 || !stint.known())
         return;  // nothing new for the record: the last stint's numbers stay
     const StintNumbers st = stint.numbers();
@@ -431,13 +448,14 @@ void write_session_summary(double layerMs) {
     s.gpuMs = st.gpuMs;
     s.gpuBusy = st.gpuBusy;
     s.cores = st.cores;
-    // What limits the frame: the GPU busy all the time, or the render thread near its whole budget (the
-    // spinning Physics and eye-tracker threads are not counted: they look busy whatever limits the frame).
-    const wchar_t* limited = s.gpuBusy >= 95                                ? L"GPU"
-                             : s.cpuMs >= 0 && s.cpuMs >= 0.9 * s.periodMs ? L"CPU (render thread)"
-                             : s.halfRatePercent >= 1                      ? L"Pacing (the runtime ran the game at half rate)"
-                             : s.latePercent > 5                           ? L"Pacing (frames late, neither saturated)"
-                                                                           : L"Neither (headroom)";
+    // What limits the frame (quad/session_stint.h session_limit): the GPU busy all the time, the render thread near
+    // its whole budget (the spinning Physics and eye-tracker threads are not counted: they look busy whatever limits
+    // the frame), the runtime's half rate, or late frames with the GPU's time past the budget and the CPU's.
+    const SessionLimit limit = session_limit(st);
+    const wchar_t* limited = session_limit_text(limit);
+    const std::string reason = session_limit_reason(st, limit);
+    logf("views4 session: stint %d limited by %ls%s%s%s", st.index, limited, reason.empty() ? "" : " (", reason.c_str(),
+         reason.empty() ? "" : ")");
     std::wstring threads;
     for (const ThreadLoad& t : s.threads) {
         if (t.percent < 5)
@@ -485,6 +503,8 @@ void write_session_summary(double layerMs) {
         runtime_info(L"session_gpu_ms", number(s.gpuMs, 2));
         runtime_info(L"session_gpu_busy", number(s.gpuBusy, 0));
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
+        runtime_info(L"session_budget_ms", number(st.budgetMs > 0 ? st.budgetMs : -1, 2));
+        runtime_info(L"session_gpu_need_ms", number(st.gpuNeedMs, 2));
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));
