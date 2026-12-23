@@ -374,6 +374,9 @@ bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t&
     if (le.on()) w = le.w, h = le.h;
     return true;
 }
+bool live_upscaler_scope(void* list, bool open) {
+    return live_scope_set(list, open);
+}
 void live_eye_copy_old_for_tests(bool on) {
     liveEyeCopyOld.store(on);
 }

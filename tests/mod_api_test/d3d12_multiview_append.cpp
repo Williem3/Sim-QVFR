@@ -661,7 +661,7 @@ void d3d12_multiview_append() {
         // (the mod's own reader, mod.hpp's reaches: what ACE's mod checks before it calls the entry)
         const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::focus_aa_restart);
         const bool appended = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) ==
-                              sizeof(SqvfrD3D12MultiView);
+                              offsetof(SqvfrD3D12MultiView, live_upscaler_scope);  // (the next append follows it)
         const int32_t restarted = t->focus_aa_restart ? t->focus_aa_restart() : -1;
         SqvfrFocusAaInputs fsrIn{sizeof(SqvfrFocusAaInputs)};
         fsrIn.eye = 1;
@@ -701,6 +701,33 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate focus-aa-restart control: the mod's reader on this core's table reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_aa_restart");
+    }
+    {  // The game's upscaler call scope (appended 2026-12-23): live_upscaler_scope after focus_aa_restart, the table's
+        // new end. A core's table cut before it (every core up to focus_aa_restart) doesn't reach it: the mod keeps
+        // its hold while the game's upscaler runs. A mod that never calls it changes nothing. With live eyes off (as
+        // here: nothing started) every call answers 0: no list, an open, a close.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, live_upscaler_scope));
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::live_upscaler_scope);
+        const bool appended = offsetof(SqvfrD3D12MultiView, live_upscaler_scope) + sizeof(t->live_upscaler_scope) ==
+                              sizeof(SqvfrD3D12MultiView);
+        int fakeList = 0;
+        const int32_t noList = t->live_upscaler_scope ? t->live_upscaler_scope(nullptr, 1) : -1;
+        const int32_t offOpen = t->live_upscaler_scope ? t->live_upscaler_scope(&fakeList, 1) : -1;
+        const int32_t offClose = t->live_upscaler_scope ? t->live_upscaler_scope(&fakeList, 0) : -1;
+        const bool ok = !olderReaches && appended && noList == 0 && offOpen == 0 && offClose == 0;
+        std::printf(
+            "mod_api gate live-upscaler-scope: older core reaches=%d (the mod's reader); appended=%d; live eyes off: "
+            "no list=%d open=%d close=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, noList, offOpen, offClose, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: live_upscaler_scope appended after focus_aa_restart; an older core doesn't reach it; "
+              "with live eyes off nothing is taken");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::live_upscaler_scope);
+        std::printf(
+            "mod_api gate live-upscaler-scope control: the mod's reader on this core's table reaches=%d -> %s\n",
+            wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches live_upscaler_scope");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

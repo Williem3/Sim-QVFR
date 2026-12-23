@@ -5,11 +5,13 @@
 // mirrored layouts are checked against AMD's headers.
 #include <windows.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
 
 #include "probe/game_fsr.h"
+#include "probe/game_fsr_live.h"
 #include "probe/game_fsr_watch.h"
 #include "test_util.h"
 
@@ -90,8 +92,20 @@ extern "C" uint32_t stub_ffx_destroy(void** context, const void* memCb) {
     stubDestroy.context = context, stubDestroy.memCb = memCb, ++stubDestroy.calls;
     return 7u;  // (a result the detour must hand back as is)
 }
+DispatchUpscale stubDesc{};  // (what the stub was handed, read at its call: the game's or the editor's copy)
+int scopeDepth = 0, stubScopeDepth = -1;                   // (the editor's scope open at the stub's call)
+bool flipAfterDecide = false;                              // (edits(): the key changes right after the editor decided)
+uint32_t (*forwardOnce)(void**, const Header*) = nullptr;  // (edits(): the stub forwards into the hooked export once)
+int stubForwarded = 0;
 extern "C" uint32_t stub_ffx_dispatch(void** context, const Header* desc) {
+    if (const auto f = forwardOnce) {  // (a loader forwarding into another hooked loader)
+        forwardOnce = nullptr;
+        ++stubForwarded;
+        return f(context, desc);
+    }
     stubDispatch.context = context, stubDispatch.desc = desc, ++stubDispatch.calls;
+    if (desc && desc->type == kTypeDispatchUpscale) stubDesc = *reinterpret_cast<const DispatchUpscale*>(desc);
+    stubScopeDepth = scopeDepth;
     return 1000u + static_cast<uint32_t>(stubDispatch.calls);
 }
 extern "C" uint32_t stub_ffx_query(void** context, Header* desc) {
@@ -338,6 +352,150 @@ void detours() {
     check(watch_module(self, "the test's own exports again"), "a module seen twice is hooked once");
 }
 
+// The before-dispatch editor (live periphery, game_fsr_live.h): the region the test's list is drawn with, each
+// context's last one, the scope's calls, and the jitter the observer read (the game's, for the focus handover).
+simqvfr::live_dlss::Region editRegion;
+struct EditSeen {
+    const void* context;
+    simqvfr::live_dlss::EyeSeen seen;
+};
+EditSeen editSeen[2] = {{reinterpret_cast<void*>(0x5150), {}}, {reinterpret_cast<void*>(0x5151), {}}};
+int scopeOpens = 0, scopeCloses = 0, beforeCalls = 0, plansMade = 0;
+bool lastHeads = true, keyNow = true;
+float observedJitter = 0;
+bool before_live(void* context, const DispatchSnap& d, bool heads, DispatchDecision& out) {
+    ++beforeCalls;
+    lastHeads = heads;
+    if (!heads) return false;  // (as the mod's book: a chain it doesn't head decides nothing, its state untouched)
+    simqvfr::live_dlss::EyeSeen& seen = editSeen[context == editSeen[1].context ? 1 : 0].seen;
+    ++plansMade;
+    const simqvfr::live_dlss::Fix f = live_fsr_plan(editRegion, d, seen);
+    out.scope = keyNow;
+    out.edit = live_fsr_edits(f);
+    if (out.edit) out.values = live_fsr_edit(f, d);
+    keyNow = !flipAfterDecide && keyNow;  // (a key change right after the decision: the close must still come)
+    return out.scope || out.edit;
+}
+bool scope_live(void*, bool open) {
+    scopeDepth += open ? 1 : -1;
+    (open ? scopeOpens : scopeCloses) += 1;
+    return true;
+}
+void observed_jitter(const Seen& seen) {
+    if (seen.kind == Seen::kDispatch && seen.dispatch) observedJitter = seen.dispatch->jitter.x;
+}
+
+// ACE's FSR at Native AA (1816x1458, jitter in pixels, uv vectors x 1816,1458): at the launch size AMD gets the game's
+// description byte for byte inside the scope; at a live 512x416 a copy with the jitter x the share, the vectors' scale
+// the region's, a reset on the change (once), the rest as the game gave it and the game's own description untouched.
+// Back at the launch size one copy with reset 1 and the told values, then the game's pointer byte for byte; a context
+// never live gets its own pointer from its first dispatch; both eyes each get their single reset. A chain the upscale
+// description doesn't head: no copy and the editor told so. A key change after the decision: the scope still closes
+// once. A loader forwarding into another hooked one: decided once. Controls: no editor (AMD told the launch-size
+// jitter while live), and the rule before (no reset on the way back).
+void edits() {
+    using Dispatch = uint32_t (*)(void**, const Header*);
+    const auto dispatch = reinterpret_cast<Dispatch>(GetProcAddress(GetModuleHandleW(nullptr), "ffxDispatch"));
+    if (!dispatch) return;
+    set_our_ranges(nullptr, 0);  // (this program's calls stand for the game's again)
+    set_observer(&observed_jitter);
+    set_editor({&before_live, &scope_live});
+    DispatchUpscale d{};
+    d.header.type = kTypeDispatchUpscale;
+    d.renderSize = {1816, 1458};
+    d.jitterOffset = {-0.25f, 0.3889f}, d.motionVectorScale = {1816.0f, 1458.0f};
+    d.cameraNear = 15000.0f, d.cameraFar = 0.1f, d.frameTimeDelta = 11.1f, d.preExposure = 1.0f;
+    char fake[64] = {};
+    d.commandList = fake, d.color.resource = fake, d.output.resource = fake;
+    const DispatchUpscale game = d;
+    void* left = const_cast<void*>(editSeen[0].context);
+    void* right = const_cast<void*>(editSeen[1].context);
+    editRegion = {1816, 1458, 0, 0};
+    dispatch(&left, &d.header);
+    const bool launchSame = stubDispatch.desc == &d.header && std::memcmp(&stubDesc, &game, sizeof(game)) == 0 &&
+                            stubScopeDepth == 1 && scopeDepth == 0;
+    editRegion = {1816, 1458, 512, 416};
+    dispatch(&left, &d.header);
+    const float fx = 512.0f / 1816.0f, fy = 416.0f / 1458.0f;
+    DispatchUpscale want = game;
+    want.jitterOffset = {static_cast<float>(-0.25 * (512.0 / 1816.0)), static_cast<float>(0.3889f * (416.0 / 1458.0))};
+    want.motionVectorScale = {static_cast<float>(1816.0f * (512.0 / 1816.0)),
+                              static_cast<float>(1458.0f * (416.0 / 1458.0))};
+    want.reset = true;
+    const bool liveCopy = stubDispatch.desc != &d.header && std::memcmp(&stubDesc, &want, sizeof(want)) == 0 &&
+                          std::memcmp(&d, &game, sizeof(d)) == 0 && observedJitter == -0.25f && stubScopeDepth == 1;
+    dispatch(&left, &d.header);
+    const bool once = !stubDesc.reset && std::fabs(stubDesc.jitterOffset.x - (-0.25f * fx)) < 1e-6f &&
+                      std::fabs(stubDesc.motionVectorScale.y - 1458.0f * fy) < 1e-3f;
+    dispatch(&right, &d.header);  // (the other eye live too)
+    // Back at the launch size: each eye's first dispatch one copy with reset 1 and the told values, then the pointer.
+    editRegion = {1816, 1458, 0, 0};
+    DispatchUpscale backWant = game;
+    backWant.reset = true;
+    dispatch(&left, &d.header);
+    const bool leftReset = stubDispatch.desc != &d.header && std::memcmp(&stubDesc, &backWant, sizeof(backWant)) == 0;
+    dispatch(&left, &d.header);
+    const bool leftSame = stubDispatch.desc == &d.header && std::memcmp(&stubDesc, &game, sizeof(game)) == 0;
+    dispatch(&right, &d.header);
+    const bool rightReset = stubDispatch.desc != &d.header && std::memcmp(&stubDesc, &backWant, sizeof(backWant)) == 0;
+    dispatch(&right, &d.header);
+    const bool rightSame = stubDispatch.desc == &d.header;
+    void* never = reinterpret_cast<void*>(0x5152);  // (a context never live: shares slot 0's book here, so reset it)
+    editSeen[0].seen = {};
+    dispatch(&never, &d.header);
+    const bool neverSame = stubDispatch.desc == &d.header && std::memcmp(&stubDesc, &game, sizeof(game)) == 0;
+    // (the upscale desc behind an unknown one: no copy, the editor told it doesn't head the chain)
+    Header head{};
+    head.type = 0x00020042u, head.next = &d.header;
+    editRegion = {1816, 1458, 512, 416};
+    const int plansBefore = plansMade;
+    dispatch(&left, &head);
+    const bool chainSame =
+        stubDispatch.desc == &head && std::memcmp(&d, &game, sizeof(d)) == 0 && !lastHeads && plansMade == plansBefore;
+    // A key change right after the decision: the open taken is closed, once.
+    flipAfterDecide = true;
+    const int opensBefore = scopeOpens, closesBefore = scopeCloses;
+    dispatch(&left, &d.header);
+    const bool paired = scopeOpens - opensBefore == 1 && scopeCloses - closesBefore == 1 && scopeDepth == 0;
+    flipAfterDecide = false, keyNow = true;
+    // A loader forwarding into another hooked loader (the stub calls the hooked export again): decided once.
+    const int callsBefore = beforeCalls, opensNest = scopeOpens;
+    forwardOnce = dispatch;
+    dispatch(&left, &d.header);
+    const bool nested =
+        beforeCalls - callsBefore == 1 && scopeOpens - opensNest == 1 && forwardOnce == nullptr && stubForwarded == 1;
+    const bool ok = launchSame && liveCopy && once && leftReset && leftSame && rightReset && rightSame && neverSame &&
+                    chainSame && paired && nested && scopeOpens == scopeCloses;
+    std::printf(
+        "ace gate fsr-live-edit: launch size byte-identical=%d; live 512x416: a copy (jitter x share, scale the "
+        "region's, reset once, game's desc untouched, observer read the game's)=%d, then no reset=%d; back at the "
+        "launch size: reset once each eye=%d,%d then the game's pointer=%d,%d; never live: its pointer=%d; a chain it "
+        "doesn't head: no copy, editor told, no plan=%d; key change after the decision: scope paired=%d; nested "
+        "loader: decided once=%d; scopes %d/%d -> %s\n",
+        launchSame ? 1 : 0, liveCopy ? 1 : 0, once ? 1 : 0, leftReset ? 1 : 0, rightReset ? 1 : 0, leftSame ? 1 : 0,
+        rightSame ? 1 : 0, neverSame ? 1 : 0, chainSame ? 1 : 0, paired ? 1 : 0, nested ? 1 : 0, scopeOpens,
+        scopeCloses, ok ? "PASS" : "CHECK");
+    check(ok, "fsr live edit: the launch size untouched but one reset back, a live region on a copy, scopes paired");
+    // Control: the editor removed (the watch-only hook as before): AMD is told the launch-size jitter while live.
+    set_editor({});
+    dispatch(&left, &d.header);
+    const bool told = stubDispatch.desc == &d.header && stubDesc.jitterOffset.x == -0.25f;
+    std::printf("ace gate fsr-live-edit control: no editor, live 512x416, AMD told jitter %.4f (launch-size) -> %s\n",
+                stubDesc.jitterOffset.x, told ? "FAIL as it must" : "CHECK");
+    check(told, "fsr live edit: the control: without the editor the launch-size values reach AMD");
+    // Control: the rule before (no reset at the launch size): the way back carries no reset.
+    simqvfr::live_dlss::EyeSeen old;
+    DispatchSnap snap;
+    snap.jitter = d.jitterOffset, snap.mvScale = d.motionVectorScale;
+    live_fsr_plan({1816, 1458, 512, 416}, snap, old);
+    simqvfr::live_dlss::Fix back = live_fsr_plan({1816, 1458, 0, 0}, snap, old);
+    if (!back.region) back.setReset = false;  // (the rule before)
+    std::printf("ace gate fsr-live-edit control: the rule before on the way back, reset=%d -> %s\n",
+                back.setReset ? 1 : 0, !back.setReset ? "FAIL as it must" : "CHECK");
+    check(!back.setReset, "fsr live edit: the control: the rule before sent no reset on the way back");
+    set_observer(nullptr);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -345,6 +503,7 @@ int SIM_QVFR_TEST_MAIN() {
     pure_changes();
     pure_jitter_and_ours();
     detours();
+    edits();
     // The control: the byte compare the pass-through checks rest on, on a desc changed by one field, must differ.
     DispatchUpscale a{}, b{};
     b.renderSize.width = 1;

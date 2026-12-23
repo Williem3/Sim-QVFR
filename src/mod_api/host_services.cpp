@@ -1360,6 +1360,14 @@ static int32_t mv12_focus_aa_restart() {
     }
     return 1;
 }
+// The mod's scope around the game's own upscaler call on a list (live eyes judge none of its dispatches by shader).
+static int32_t mv12_live_upscaler_scope(void* list, int32_t open) {
+    try {
+        return mv12::live_upscaler_scope(list, open != 0) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1397,7 +1405,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_set_live_constants,
                                               mv12_list_eye_region,
                                               mv12_focus_upscale_wait,
-                                              mv12_focus_aa_restart};
+                                              mv12_focus_aa_restart,
+                                              mv12_live_upscaler_scope};
     return &table;
 }
 

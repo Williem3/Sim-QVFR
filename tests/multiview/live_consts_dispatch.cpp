@@ -713,7 +713,9 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         r.device->CreateUnorderedAccessView(target[i], nullptr, &uv, a);
         r.device->CreateUnorderedAccessView(target[i], nullptr, &uv, b);
     }
-    // One dispatch over all of `which` (0 the texture outside the eyes, 1 the room), the sentinel -2 cleared first.
+    // One dispatch over all of `which` (0 the texture outside the eyes, 1 the room), the sentinel -2 cleared first;
+    // `scoped`: inside the mod's scope of the game's upscaler call (live_upscaler_scope).
+    bool scoped = false;
     auto pass = [&](UINT which) {
         const UINT w = which == 2 ? kEye / 2 : which ? kAtlasW : kW, h = which == 2 ? kEye / 2 : which ? kEye : kH;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
@@ -734,7 +736,9 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         r.list->SetComputeRootSignature(root.Get());
         r.list->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
         r.list->SetComputeRootDescriptorTable(1, gpu);
+        if (scoped) mv::live_upscaler_scope(r.list.Get(), true);  // (as a mod's hook around the game's upscaler)
         r.list->Dispatch(w / 8, h / 8, 1);
+        if (scoped) mv::live_upscaler_scope(r.list.Get(), false);
         r.list->ResourceBarrier(1, &ub);
         r.list->Close();
         const float rcp[4] = {1.0f / w, 1.0f / h, 0, 0};
@@ -848,6 +852,43 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
                 halfLive ? 1 : 0, halfSaid ? 1 : 0, !halfLive && halfSaid ? "PASS" : "CHECK");
     check(!halfLive && halfSaid, "live compute pass: an eye-shaped output holds");
     const bool noRuleLive = halfLive;  // (the log below on a failed rung)
+    // The same eye-shaped pass inside the mod's scope of the game's upscaler call: let through, named as such, the
+    // region stays. The scope around a room pass: held, named. Control: outside the scope (the rung above, today's
+    // verdict): held.
+    char sneedle[96];
+    std::snprintf(sneedle, sizeof(sneedle), "the game's upscaler call (the mod's scope): cs %016llx",
+                  static_cast<unsigned long long>(hash));
+    mv::set_live_constants({other});  // (the hold above tried again)
+    scoped = true;
+    const bool scopedLive = frames(0.75, 2);
+    const std::string sline = log_last_here(sneedle);
+    const bool scopedNamed =
+        sline.find("dispatch 4x4x1 let through") != std::string::npos && sline.find("census") == std::string::npos;
+    mv::set_live_constants({other});
+    const bool scopedRoomLive = frames(0.75, 1);
+    const bool scopedRoomSaid =  // (its own no-rule line, though the shader was named outside a scope above)
+        !log_last_here("the game's upscaler call (the mod's scope) writes a room texture; writes").empty();
+    scoped = false;
+    const bool unopened = !mv::live_upscaler_scope(r.list.Get(), false);  // (a close without an open: refused)
+    // A scope left open (never closed) ends with the list's Reset: the eye-shaped pass recorded after it holds.
+    mv::live_upscaler_scope(r.list.Get(), true);
+    mv::set_live_constants({other});
+    const bool afterResetLive = frames(0.75, 2);
+    const bool afterResetGone = !mv::live_upscaler_scope(r.list.Get(), false);
+    const bool scopeOk =
+        scopedLive && scopedNamed && !scopedRoomLive && scopedRoomSaid && unopened && !afterResetLive && afterResetGone;
+    std::printf(
+        "d3d12 multiview gate live-upscaler scope: an eye-shaped pass inside the scope: live=%d, named=%d; a room pass "
+        "inside it: live=%d, said=%d; a close without an open refused=%d; a scope left open ended by the list's "
+        "Reset: live after=%d, gone=%d -> %s\n",
+        scopedLive ? 1 : 0, scopedNamed ? 1 : 0, scopedRoomLive ? 1 : 0, scopedRoomSaid ? 1 : 0, unopened ? 1 : 0,
+        afterResetLive ? 1 : 0, afterResetGone ? 1 : 0, scopeOk ? "PASS" : "CHECK");
+    check(scopeOk, "live upscaler scope: the game's upscaler call let through, a room written inside it still held");
+    std::printf(
+        "d3d12 multiview gate live-upscaler scope control: the same eye-shaped pass outside the scope, live=%d -> %s\n",
+        halfLive ? 1 : 0, !halfLive ? "FAIL as it must" : "CHECK");
+    check(!halfLive, "live upscaler scope: the control: outside the scope the eye-shaped pass holds");
+    mv::set_live_constants({other});
     // The rule: groups as given, nothing patched: the region stays, the texture whole with the game's constants.
     mv::LiveRule whole = other;
     whole.shader = hash;
@@ -890,7 +931,7 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         roomLive ? 1 : 0, guardNamed ? 1 : 0, stillHeld ? 1 : 0, saidStill ? 1 : 0, triedAgain ? 1 : 0,
         guard ? "PASS" : "CHECK");
     check(guard, "live whole: a whole pass writing a room holds, still until the rules change");
-    if (noRuleLive || !passOk || !ok || !guard) log_print("d3d12 multiview: live eyes", logAt);
+    if (noRuleLive || !passOk || !ok || !guard || !scopeOk) log_print("d3d12 multiview: live eyes", logAt);
     mv::set_stages(0, true);
     errors("live whole controls");
     mv::set_live_constants({});

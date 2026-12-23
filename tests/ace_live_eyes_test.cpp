@@ -17,6 +17,9 @@
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "games/ace/live_constants.h"
 #include "games/ace/live_eyes.h"
+#include "games/ace/fsr_live.h"
+#include "games/ace/live_fsr_trial.h"
+#include "games/ace/live_msaa_trial.h"
 #include "probe/live_dlss.h"
 #include "test_util.h"
 
@@ -974,6 +977,164 @@ void declared_checks() {
 }
 }  // namespace
 
+// Live periphery under ACE's FSR (live_fsr_trial.h): as read under ACE's FSR (FSR running, no DLSS evaluating), the
+// launch size holds today ("ACE's FSR", code 3). Lifted only at Native AA with the key, the hook's editor and the
+// core's scope, and no unknown region: then live (null, code 0). Each missing fact keeps the hold, with its reason;
+// frame generation still holds (code 4); a vector scale not understood holds (code 1). Control: today's rule (the MSAA
+// lift only) on the same reading: held as FSR.
+void fsr_checks() {
+    ace::LiveEyesInputs fsr;
+    fsr.fsr = true, fsr.dlssSeen = false;
+    ace::LiveFsrFacts all;
+    all.native = all.key = all.editor = all.scope = true;
+    const ace::LiveEyesInputs lifted = ace::live_fsr(fsr, all);
+    const bool live = !ace::live_eyes_hold(lifted) && ace::live_eyes_hold_code(lifted) == 0;
+    int kept = 0, wrong = 0;
+    const auto keeps = [&](ace::LiveFsrFacts f) {
+        const ace::LiveEyesInputs in = ace::live_fsr(fsr, f);
+        ++kept;
+        wrong += ace::live_eyes_hold_code(in) == 3 && ace::live_fsr_kept(fsr, f) ? 0 : 1;
+    };
+    ace::LiveFsrFacts f = all;
+    f.native = false, keeps(f);  // (below Native AA, or not handed)
+    f = all, f.key = false, keeps(f);
+    f = all, f.editor = false, keeps(f);
+    f = all, f.scope = false, keeps(f);
+    f = all, f.regionUnknown = true, keeps(f);
+    ace::LiveEyesInputs fg = fsr;
+    fg.framegen = true;
+    const bool framegen = ace::live_eyes_hold_code(ace::live_fsr(fg, all)) == 4;
+    f = all, f.mvUnknown = true;
+    const bool mv = ace::live_eyes_hold_code(ace::live_fsr(fsr, f)) == 1;
+    ace::LiveEyesInputs dlss;  // (not FSR: nothing of the FSR facts changes it)
+    const bool untouched = ace::live_fsr_kept(dlss, all) != nullptr && !ace::live_eyes_hold(ace::live_fsr(dlss, all));
+    const bool ok = live && wrong == 0 && framegen && mv && untouched;
+    std::printf(
+        "live-eyes gate fsr: Native AA with the key, editor and scope: live=%d; %d missing facts held as FSR, "
+        "wrong=%d; "
+        "frame generation code 4=%d; vector scale not understood code 1=%d; DLSS reading untouched=%d -> %s\n",
+        live ? 1 : 0, kept, wrong, framegen ? 1 : 0, mv ? 1 : 0, untouched ? 1 : 0, ok ? "PASS" : "CHECK");
+    check(ok, "live fsr: lifted only with every fact, each missing one holds as FSR, frame generation still holds");
+    const ace::LiveEyesInputs before = ace::live_msaa(fsr, true);  // (today's lift: MSAA's only)
+    const int code = ace::live_eyes_hold_code(before);
+    std::printf("live-eyes gate fsr control: today's rule on ACE's FSR at Native AA, hold code=%d -> %s\n", code,
+                code == 3 ? "FAIL as it must" : "CHECK");
+    check(code == 3, "live fsr: the control: today's rule holds ACE's FSR");
+}
+
+// The FSR editor's book (fsr_live.h), the glue the mod runs before each of ACE's FSR dispatches:
+// - the key off while live: the scope and copies go on (the mod's own hold brings the eyes back) until a dispatch sees
+//   the launch size, which still gets its one reset; on again: at once, in the same session;
+// - more than kContexts contexts made and destroyed (an FSR mode change makes two): each new pair gets its own reset;
+// - a chain the upscale description doesn't head: nothing planned, nothing counted but "region not known", no scope;
+// - not at the launch eye's native size (an upscaling mode): no edit, no scope, the fact set;
+// - a vector scale not understood: the last dispatch's, held only under ACE's FSR with the key on, cleared when understood.
+// Controls: the key's old reading (stop at once) leaves a live dispatch with no scope; a book that never forgets puts the
+// 33rd pair's eyes on one slot (no reset for the second eye).
+void fsr_book_checks() {
+    namespace ld = simqvfr::live_dlss;
+    simqvfr::game_fsr::DispatchSnap d;
+    d.upscale = true;
+    d.render = {1816, 1458};
+    d.jitter = {-0.25f, 0.3889f}, d.mvScale = {1816.0f, 1458.0f};
+    const ld::Region launch{1816, 1458, 0, 0}, live{1816, 1458, 512, 416};
+    ace::FsrLiveBook b;
+    ld::Fix f;
+    ace::FsrLiveNote note;
+    const void* L = reinterpret_cast<void*>(0x10);
+    auto go = [&](const void* c, const ld::Region& r, bool heads = true, uint64_t now = 1000) {
+        return b.decide(c, true, r, d, heads, r.on(), now, f, note);
+    };
+    // The key off: nothing at all.
+    const bool offNothing = !go(L, live).scope && !b.dispatches;
+    b.set_key(true);
+    const auto a1 = go(L, live);
+    b.set_key(false);  // (while live)
+    const bool heldFact = !b.facts(true, true, true, 1000).key;
+    const auto a2 = go(L, live);    // (the eyes not back yet: still served)
+    const auto a3 = go(L, launch);  // (back: its one reset, then the end)
+    const auto a4 = go(L, launch);
+    const bool offSeq = a1.scope && a1.edit && heldFact && a2.scope && a2.edit && a3.scope && a3.edit &&
+                        a3.values.reset && !a4.scope && !a4.edit && !b.serving;
+    b.set_key(true);  // (on again, same session)
+    const auto a5 = go(L, live);
+    const bool onAgain = a5.scope && a5.edit && a5.values.reset && b.facts(true, true, true, 1000).key;
+    // Contexts made and destroyed past the book's size: each new pair live then back, each eye its own reset.
+    int pairsOk = 0;
+    const int pairs = ace::FsrLiveBook::kContexts + 4;
+    for (int i = 0; i < pairs; ++i) {
+        const void *e0 = reinterpret_cast<void*>(uintptr_t{0x1000} + 2 * i),
+                   *e1 = reinterpret_cast<void*>(uintptr_t{0x1001} + 2 * i);
+        go(e0, live), go(e1, live);
+        const bool r0 = go(e0, launch).values.reset, r1 = go(e1, launch).values.reset;
+        pairsOk += r0 && r1 ? 1 : 0;
+        b.forget(e0), b.forget(e1);
+    }
+    // Control: a book that never forgets (and so fills): the oldest slot reused, still one reset each (LRU) — and the
+    // old rule (slot 0 always) shares one slot between both eyes of a pair.
+    ace::FsrLiveBook full;
+    full.set_key(true);
+    for (int i = 0; i < ace::FsrLiveBook::kContexts; ++i)
+        full.decide(reinterpret_cast<void*>(uintptr_t{0x9000} + i), true, live, d, true, true, 1, f, note);
+    const void *n0 = reinterpret_cast<void*>(0x8000), *n1 = reinterpret_cast<void*>(0x8001);
+    full.decide(n0, true, live, d, true, true, 1, f, note), full.decide(n1, true, live, d, true, true, 1, f, note);
+    full.decide(n0, true, launch, d, true, true, 1, f, note);
+    const bool lruR0 = f.setReset;
+    full.decide(n1, true, launch, d, true, true, 1, f, note);
+    const bool lruR1 = f.setReset;
+    // A refused chain: no plan (L's region kept), "region not known", no scope.
+    const uint64_t liveBefore = b.live, unknownBefore = b.unknown;
+    const auto c1 = go(L, launch, false, 5000);
+    const bool chain = !c1.scope && !c1.edit && note == ace::FsrLiveNote::kNotHead && b.live == liveBefore &&
+                       b.unknown == unknownBefore + 1 && b.facts(true, true, true, 5500).regionUnknown;
+    const auto c2 = go(L, launch);  // (L was last planned live: its one reset still comes)
+    const bool chainKept = c2.values.reset;
+    // Not native (FSR Quality: render 1365x1096 for 1816x1458): no edit, no scope, the fact.
+    simqvfr::game_fsr::DispatchSnap q = d;
+    q.render = {1365, 1096}, q.upscaleSize = {1816, 1458};
+    const auto q1 = b.decide(L, true, live, q, true, true, 7000, f, note);
+    const bool quality =
+        !q1.scope && !q1.edit && note == ace::FsrLiveNote::kNotNative && b.facts(false, true, true, 7100).notNative;
+    // A vector scale not understood: held only under ACE's FSR with the key; cleared by an understood one.
+    simqvfr::game_fsr::DispatchSnap odd = d;
+    odd.mvScale = {3.0f, 3.0f};
+    b.decide(L, true, live, odd, true, true, 8000, f, note);
+    ace::LiveEyesInputs fsrIn;
+    fsrIn.fsr = true, fsrIn.dlssSeen = false;
+    ace::LiveEyesInputs dlssIn;
+    ace::LiveFsrFacts mvF = b.facts(true, true, true, 8000);
+    const bool mvHolds = ace::live_eyes_hold_code(ace::live_fsr(fsrIn, mvF)) == 1;
+    const bool mvDlss = ace::live_eyes_hold_code(ace::live_fsr(dlssIn, mvF)) == 0;
+    mvF.key = false;
+    const bool mvKeyOff = !ace::live_fsr(fsrIn, mvF).mvUnknown;
+    b.decide(L, true, live, d, true, true, 8100, f, note);
+    const bool mvClears = !b.facts(true, true, true, 8100).mvUnknown;
+    const bool ok = offNothing && offSeq && onAgain && pairsOk == pairs && lruR0 && lruR1 && chain && chainKept &&
+                    quality && mvHolds && mvDlss && mvKeyOff && mvClears;
+    std::printf(
+        "live-eyes gate fsr-book: key off: nothing=%d; off while live: served until back, its reset, then stops=%d; on "
+        "again=%d; %d of %d pairs past the book's size each reset=%d; a full book (LRU) resets both=%d,%d; refused "
+        "chain: no plan, unknown, no scope=%d, its reset kept=%d; FSR Quality: no edit, no scope, fact=%d; vector "
+        "scale "
+        "not understood: held under FSR=%d, not under DLSS=%d, not with the key off=%d, cleared=%d -> %s\n",
+        offNothing ? 1 : 0, offSeq ? 1 : 0, onAgain ? 1 : 0, pairsOk, pairs, pairsOk == pairs ? 1 : 0, lruR0 ? 1 : 0,
+        lruR1 ? 1 : 0, chain ? 1 : 0, chainKept ? 1 : 0, quality ? 1 : 0, mvHolds ? 1 : 0, mvDlss ? 1 : 0,
+        mvKeyOff ? 1 : 0, mvClears ? 1 : 0, ok ? "PASS" : "CHECK");
+    check(ok, "fsr book: the key both ways, contexts forgotten, refused chains and upscaling modes held, mv latch");
+    // Control: the key's old reading (stop at once): the live dispatch after the key went off gets no scope.
+    ace::FsrLiveBook old;
+    old.set_key(true);
+    old.decide(L, true, live, d, true, true, 1, f, note);
+    old.set_key(false);
+    old.serving = false;  // (the rule before: the key read at each call)
+    const bool oldScoped = old.decide(L, true, live, d, true, true, 1, f, note).scope;
+    std::printf(
+        "live-eyes gate fsr-book control: the key read at each call, a live dispatch after it went off scoped=%d "
+        "-> %s\n",
+        oldScoped ? 1 : 0, !oldScoped ? "FAIL as it must" : "CHECK");
+    check(!oldScoped, "fsr book: the control: the old reading leaves a live dispatch unscoped");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     clear_checks();
     record_checks();
@@ -993,5 +1154,7 @@ int SIM_QVFR_TEST_MAIN() {
     atlas_copy_checks();
     eye_copy_checks();
     declared_checks();
+    fsr_checks();
+    fsr_book_checks();
     return test_result();
 }

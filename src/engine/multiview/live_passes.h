@@ -16,6 +16,9 @@ void live_dispatch_groups(ListState& s, UINT& x, UINT& y);
 unsigned long long cs_hash(const void* pso);  // (below)
 void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
 void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
+// The mod's scope around the game's upscaler call (SqvfrD3D12MultiView::live_upscaler_scope), and its per-second line.
+bool live_scope_set(void* list, bool open);
+void live_upscaler_second();
 extern std::atomic<uint64_t> liveUnruledNamed;
 extern std::atomic<bool> liveComputePassOn;  // ([experiment] ace_multiview_live_compute_pass)
 // An indirect dispatch of a pass the rules name: its group count is on the GPU (not cut here).
