@@ -344,6 +344,7 @@ struct MenuFocusMode {
     // The focus views drawn smaller than asked (no focus textures: at most the eye's size), the size asked a view.
     bool capped = false;
     int askedW = 0, askedH = 0;
+    int densitySent = 0;  // the focus density (percent) the core was last given (0: not known): "(N% now)" only for it
 };
 // ACE's Four views with live eyes (MenuLaunch::peripheryDown): why the periphery keeps its launch size now (layer/menu.cpp,
 // from the core's hold and the mod's reason each draw). None: drawn at the size asked.

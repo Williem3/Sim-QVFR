@@ -15,6 +15,10 @@ std::wstring restart_keys(const wchar_t* ini, bool views4);
 Views4Sizes views4_sizes(const wchar_t* ini, double focusFraction, double focusFractionY);
 // The scripted size sweep's focus density (percent; 0: the ini's), taken by views4_sizes in place of focus_density.
 void size_sweep_density(int percent);
+// The focus density (percent) the focus images were last given on the API path, at launch and by each live apply (0:
+// none): the headset menu's "(N% now)" for a capped focus says it only for the value the core really draws.
+void live_density_sent(int percent);
+int live_density_sent();
 void runtime_info(const wchar_t* key, const std::wstring& value);
 std::wstring layer_directory();
 // The ini this launch reads: SIM_QVFR_INI from a launcher, else the one next to the DLL.

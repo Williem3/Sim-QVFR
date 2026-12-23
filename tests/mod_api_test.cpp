@@ -2026,6 +2026,8 @@ void focus_images_through_the_tables() {
     // before it (its struct cut there) reads 0 (not said: the menu's words as before) and keeps its wait; an older
     // core's struct gets nothing past its size; a value the core doesn't know reads 0. Control: the cut struct read
     // past its size.
+    static_assert(sizeof(SqvfrFocusDlssState) == 64 && offsetof(SqvfrFocusDlssState, gameAa) == 60,
+                  "SqvfrFocusDlssState: gameAa the last field, at 60 (ABI 1, appended 2026-12-22)");
     {
         const bool through = d.gameAa == SQVFR_GAME_AA_FSR;
         SqvfrFocusDlssState modSide = sqvfr::sized<SqvfrFocusDlssState>();

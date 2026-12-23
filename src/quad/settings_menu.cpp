@@ -1291,9 +1291,6 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
         case FocusModeOff::TexturesRefused:
             why = I18N(L"Lower modes need focus textures, which were refused or not made (the log says why)");
             break;
-        case FocusModeOff::Msaa:
-            why = I18N(L"ACE's anti-aliasing is MSAA: lower modes need its DLSS");
-            break;
         case FocusModeOff::NoFocusAa:
             why = I18N(
                 L"DLSS isn't running on the focus views (ACE's anti-aliasing is FSR, or off): lower modes need it");
@@ -1311,7 +1308,7 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
             why = I18N(L"The focus views are too small to draw smaller");
             break;
         default:
-            return;  // (None, Unknown: above)
+            return;  // (None, Unknown, Msaa: above)
     }
     if (f.gameAa == MenuFocusMode::GameAa::Fsr) {  // (no DLAA under the game's FSR: what is drawn instead)
         if (f.off == FocusModeOff::NoFocusAa) {    // (the core's focus AA hasn't run: the focus views drawn plain)
@@ -1932,9 +1929,10 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                                        ? w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.densityX)}})
                                        : w.f(I18N(L"({width} x {height} now)"),
                                              {{L"width", percent(fit.densityX)}, {L"height", percent(fit.densityY)}}));
-        } else if (items[i] == MenuItem::Density && focus_core_capped(menu)) {  // (the core's cap: what is drawn)
+        } else if (items[i] == MenuItem::Density && focus_core_capped(menu) &&
+                   menu.focusMode.densitySent == v.density) {  // (the core's cap, for the value it was given)
             const MenuFocusMode& fm = menu.focusMode;
-            const double asked = *value_of(v, items[i]);
+            const double asked = fm.densitySent;
             const double nowX = asked * fm.drawnW / fm.askedW, nowY = asked * fm.drawnH / fm.askedH;
             line.capped = true;
             line.value += L"  " + (std::lround(nowX) == std::lround(nowY)

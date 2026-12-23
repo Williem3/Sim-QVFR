@@ -907,6 +907,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 2064;
                     m.focusMode.capped = capped;
                     m.focusMode.askedW = m.focusMode.askedH = capped ? 2400 : 0;
+                    m.focusMode.densitySent = 100;  // (the value the core was given: the menu's)
                     return m;
                 };
                 using A = MenuFocusMode::GameAa;
@@ -932,6 +933,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 const bool msaaKey = keyed(msaa);
                 pick(msaa, MenuItem::Density);
                 const std::wstring msaaDensity = line_of(msaa, MenuItem::Density).value;
+                SettingsMenu pending = msaa;  // (a live density change not given to the core yet: no figure)
+                pending.values.density = 90;
+                const std::wstring pendingDensity = line_of(pending, MenuItem::Density).value;
                 SettingsMenu dlaaCap = state(A::Dlss, FocusModeOff::None, 100, true);
                 go(dlaaCap, MenuPage::Picture);
                 pick(dlaaCap, MenuItem::DlssFocusMode);
@@ -955,14 +959,17 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                                           !noted(fsrOther, L"drawn without anti-aliasing") &&
                                           !noted(fsrOther, L"Drawn at DLAA for now");
                 const bool ok = msaaRow.value == L"MSAA (the game's)" && msaaRow.disabled && !msaaRow.capped &&
-                                msaaNotes && !msaaKey && msaaDensity == L"100%  (86% now)" && capNote && fsrNote &&
-                                fsrOtherNote;
+                                msaaNotes && !msaaKey && msaaDensity == L"100%  (86% now)" &&
+                                pendingDensity == L"90%" && capNote && fsrNote && fsrOtherNote;
                 std::printf(
                     "settings menu gate four views game aa: MSAA row '%ls' dim=%d key changed=%d notes=%d density "
-                    "'%ls'; DLAA capped note=%d; FSR plain note=%d, FSR held note=%d -> %s\n",
+                    "'%ls' (a change not given yet '%ls'); DLAA capped note=%d; FSR plain note=%d, FSR held note=%d "
+                    "-> %s\n",
                     msaaRow.value.c_str(), msaaRow.disabled ? 1 : 0, msaaKey ? 1 : 0, msaaNotes ? 1 : 0,
-                    msaaDensity.c_str(), capNote ? 1 : 0, fsrNote ? 1 : 0, fsrOtherNote ? 1 : 0, ok ? "PASS" : "CHECK");
-                // Control: nothing said (an older mod's gameAa 0, no cap seen): today's row, key, notes and density.
+                    msaaDensity.c_str(), pendingDensity.c_str(), capNote ? 1 : 0, fsrNote ? 1 : 0, fsrOtherNote ? 1 : 0,
+                    ok ? "PASS" : "CHECK");
+                // Nothing said (gameAa 0 from an older mod, and no MSAA rooms or cap seen by the core: with MSAA rooms
+                // the core's own word gives the MSAA row to any mod): today's row, key, notes and density.
                 SettingsMenu old = state(A::Unknown, FocusModeOff::None, 100, false);
                 go(old, MenuPage::Picture);
                 pick(old, MenuItem::DlssFocusMode);
@@ -978,34 +985,74 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 const bool asBefore = oldRow.value == L"DLAA" && !oldRow.disabled && oldNote && oldKey &&
                                       oldDensity == L"100%" && oldFsrNote;
                 std::printf(
-                    "settings menu gate four views game aa control: not said: row '%ls' key changed=%d size-asked "
+                    "settings menu gate four views game aa older mod: not said: row '%ls' key changed=%d size-asked "
                     "note=%d density '%ls' DLAA-for-now note=%d -> %s\n",
                     oldRow.value.c_str(), oldKey ? 1 : 0, oldNote ? 1 : 0, oldDensity.c_str(), oldFsrNote ? 1 : 0,
-                    asBefore ? "FAIL as it must (today's words)" : "CHECK");
-                check(ok && asBefore,
+                    asBefore ? "PASS" : "CHECK (today's words changed)");
+                // Control: the rule before (the size note from the output size, whatever the core drew) in the MSAA
+                // capped state: it says "the size asked" for 2064x2064 while 2400x2400 was asked.
+                const MenuFocusMode& cm = msaa.focusMode;
+                const std::wstring oldRule = L"DLAA: each focus view drawn at the size asked, " +
+                                             std::to_wstring(cm.outW) + L"x" + std::to_wstring(cm.outH);
+                const bool oldTrue = cm.outW == cm.askedW && cm.outH == cm.askedH;
+                std::printf(
+                    "settings menu gate four views game aa control: the rule before says '%ls' (asked %dx%d, "
+                    "drawn %dx%d): true=%d -> %s\n",
+                    oldRule.c_str(), cm.askedW, cm.askedH, cm.drawnW, cm.drawnH, oldTrue ? 1 : 0,
+                    !oldTrue ? "FAIL as it must" : "CHECK");
+                check(ok && asBefore && !oldTrue,
                       "four views: the game's MSAA and FSR and the core's cap said truly; not said: as "
                       "before");
             }
-            // The cap's log and notice rule (engine/multiview/focus_cap.h): a log line at each change, the headset
-            // notice the first MSAA cap of a session only. Control: a notice at every change shows it more than once.
+            // The cap's rule (engine/multiview/focus_cap.h): published and logged at each change, the headset notice
+            // the first MSAA cap of a session only; a cap while focus textures are being made ("passing") counts only
+            // once it stood 5 s. Control: the rule before (every cap published at once, a notice at each MSAA change)
+            // on the same frames.
             {
-                simqvfr::mv12::FocusCapState cs;
                 using simqvfr::mv12::focus_cap_step;
-                const auto a = focus_cap_step(cs, false, 0, 0, 1600, 1600, false);       // (at the size asked)
-                const auto b = focus_cap_step(cs, true, 2400, 2400, 2064, 2064, true);   // (MSAA caps)
-                const auto c = focus_cap_step(cs, true, 2400, 2400, 2064, 2064, true);   // (the same)
-                const auto d = focus_cap_step(cs, false, 0, 0, 2000, 2000, false);       // (density lowered)
-                const auto e = focus_cap_step(cs, true, 2600, 2600, 2064, 2064, true);   // (again: no 2nd notice)
-                const auto f = focus_cap_step(cs, true, 2600, 2600, 2064, 2064, false);  // (textures being made)
-                int notices = 0, changes = 0;
-                for (const auto& st : {a, b, c, d, e, f}) notices += st.notice, changes += st.changed;
-                const bool ok = !a.changed && b.changed && b.notice && !c.changed && d.changed && !d.notice &&
-                                e.changed && !e.notice && f.changed && !f.notice && notices == 1 && changes == 4;
-                std::printf("settings menu gate focus cap: changes=%d notices=%d -> %s\n", changes, notices,
-                            ok ? "PASS" : "CHECK");
-                std::printf("settings menu gate focus cap control: a notice at every MSAA change shown=%d -> %s\n",
-                            (b.changed ? 1 : 0) + (e.changed ? 1 : 0), changes > notices ? "FAIL as it must" : "CHECK");
-                check(ok, "focus cap: logged at each change, one MSAA notice a session");
+                struct Frame {
+                    uint64_t ms;
+                    bool capped, passing;
+                    uint32_t asked, drawn;
+                    bool msaa;
+                };
+                const Frame frames[] = {
+                    {0, false, false, 1600, 1600, false},     // (at the size asked)
+                    {100, true, false, 2400, 2064, true},     // (MSAA caps: published, logged, the notice)
+                    {200, true, false, 2400, 2064, true},     // (the same: nothing)
+                    {300, false, false, 2000, 2000, false},   // (density lowered: off)
+                    {400, true, false, 2600, 2064, true},     // (MSAA again: logged, no second notice)
+                    {500, false, false, 2000, 2000, false},   // (off)
+                    {1000, true, true, 2400, 2064, false},    // (a live size change: its textures being made)
+                    {1600, false, false, 2400, 2400, false},  // (made 0.6 s later: never a cap)
+                    {2000, true, true, 2600, 2064, false},    // (textures that don't come: passing ...)
+                    {6900, true, true, 2600, 2064, false},    // (... 4.9 s: not yet)
+                    {7000, true, true, 2600, 2064, false},    // (... 5 s: it stands, published and logged)
+                };
+                simqvfr::mv12::FocusCapState cs;
+                int notices = 0, changes = 0, published = 0, oldNotices = 0, oldPublished = 0, oldChanges = 0;
+                bool okEach = true, oldCapped = false;
+                const bool wantChanged[] = {false, true, false, true, true, true, false, false, false, false, true};
+                for (size_t i = 0; i < std::size(frames); ++i) {
+                    const Frame& f = frames[i];
+                    const auto st =
+                        focus_cap_step(cs, f.capped, f.passing, f.asked, f.asked, f.drawn, f.drawn, f.msaa, f.ms);
+                    notices += st.notice, changes += st.changed, published += st.capped;
+                    okEach = okEach && st.changed == wantChanged[i];
+                    const bool oldNow = f.capped;  // (the rule before)
+                    oldChanges += oldNow != oldCapped, oldPublished += oldNow, oldNotices += oldNow && f.msaa;
+                    oldCapped = oldNow;
+                }
+                const bool ok = okEach && notices == 1 && changes == 5 && published == 4;
+                std::printf("settings menu gate focus cap: changes=%d notices=%d frames published capped=%d -> %s\n",
+                            changes, notices, published, ok ? "PASS" : "CHECK");
+                std::printf(
+                    "settings menu gate focus cap control: the rule before on the same frames: changes=%d notices=%d "
+                    "published capped=%d (the textures' moment among them) -> %s\n",
+                    oldChanges, oldNotices, oldPublished,
+                    oldNotices > 1 && oldPublished > published ? "FAIL as it must" : "CHECK");
+                check(ok && oldNotices > 1 && oldPublished > published,
+                      "focus cap: a moment's cap never published, one MSAA notice a session");
             }
             // A focus size that waits: "(waits)" on Focus width, height and density with the reason on that page; the
             // size and mode together (+8): one line for both, on both pages. Control: the mode alone waits (1): the

@@ -997,8 +997,9 @@ typedef struct SqvfrFocusDlssState {
     float focusWaitScale;
     int32_t focusWaitWhy;
     /* Appended to ABI 1 (2026-12-22): the game's own anti-aliasing as the mod sees it now, one of SQVFR_GAME_AA_*, for
-     * the headset menu's words (the Focus views row and its note). 0, and a mod built before it: not said (the menu
-     * reads only what the core sees itself, as before). */
+     * the headset menu's words (the Focus views row and its note). 0, and a mod built before it: not said. The menu
+     * still reads what the core sees itself: on the D3D12 multi-view service, multisampled eye rooms give the MSAA row
+     * and note (and the core's focus cap its note and notice) whatever this says, for an older mod too. */
     int32_t gameAa;
 } SqvfrFocusDlssState;
 #define SQVFR_GAME_AA_UNKNOWN 0    /* not said */

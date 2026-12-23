@@ -1,11 +1,13 @@
-// Frame generation on ACE's multi-view path takes its inputs at ACE's DLSS call: under ACE's MSAA or its FSR no DLSS
-// evaluates, so no frames are generated. The pure rule of the headset notice that says so (focus_images.cpp): shown
-// when it starts, again only after it cleared and came back. Tested offline (tests/ace_dlaa_notice_test.cpp).
+// Frame generation on ACE's multi-view path takes its inputs at ACE's DLSS call: with no DLSS of ACE's evaluating (its
+// MSAA, its FSR, or its anti-aliasing off) no frames are generated. The pure rule of the headset notice that says so
+// (focus_images.cpp): shown once the no-DLSS hold stands (game_aa.h), again only after it cleared and came back. Tested
+// offline (tests/ace_dlaa_notice_test.cpp).
 #pragma once
 
 #include <cstdint>
 
 #include "../../i18n.h"
+#include "game_aa.h"
 
 namespace ace {
 
@@ -14,21 +16,22 @@ inline constexpr const wchar_t* kNoticeFramegenTitle = I18N(L"Frame generation: 
 inline constexpr const wchar_t* kNoticeFramegenLine =
     I18N(L"Frame generation needs the game's DLSS (DLAA): no frames are generated now.");
 
-// Frame generation asked, the multi-view drawing, no DLSS of ACE's evaluating, and its MSAA or its FSR seen running.
-inline bool framegen_without_dlss(bool framegen, bool drawing, bool dlssSeen, bool msaa, bool fsr) {
-    return framegen && drawing && !dlssSeen && (msaa || fsr);
-}
-
 enum class FramegenNoticeEvent { kNone, kFire, kClear };
 struct FramegenNoticeState {
-    bool on = false;
-    uint64_t fired = 0;  // times it started (the log's count)
+    bool shown = false;
+    uint64_t fired = 0;  // times it was shown (the log's count)
 };
-// kFire when it starts (the notice and a log line), kClear when it ends (a log line, no notice).
-inline FramegenNoticeEvent framegen_notice_step(FramegenNoticeState& s, bool on) {
-    if (on == s.on) return FramegenNoticeEvent::kNone;
-    s.on = on;
-    if (!on) return FramegenNoticeEvent::kClear;
+// kFire when the hold stands with frame generation on; kClear (a log line, no notice) when ACE's DLSS evaluates again
+// or frame generation is off, so turning it on again with the hold still standing shows it once more. A check with no
+// drawing (a pause) clears nothing.
+inline FramegenNoticeEvent framegen_notice_step(FramegenNoticeState& s, bool framegen, NoDlss now) {
+    if (!framegen || now == NoDlss::kDlss) {
+        if (!s.shown) return FramegenNoticeEvent::kNone;
+        s.shown = false;
+        return FramegenNoticeEvent::kClear;
+    }
+    if (now != NoDlss::kHeld || s.shown) return FramegenNoticeEvent::kNone;
+    s.shown = true;
     ++s.fired;
     return FramegenNoticeEvent::kFire;
 }

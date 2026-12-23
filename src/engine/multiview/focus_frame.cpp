@@ -306,24 +306,25 @@ namespace impl {
 std::string utf8_of_wide(const std::wstring& w);  // (twins.cpp)
 }
 // The focus views drawn smaller than asked (focus_cap.h): the menu's state, a log line when it changes, and the session's
-// one headset notice under the game's MSAA.
-void focus_cap_frame(const Geometry& g, const char* why, bool msaa) {
+// one headset notice under the game's MSAA. `momentary`: its reason a moment (the textures not made yet, no device yet).
+void focus_cap_frame(const Geometry& g, const char* why, bool msaa, bool momentary) {
     const auto pack = [](uint32_t w, uint32_t h) {
         return std::min<uint32_t>(w, 0xFFFF) << 16 | std::min<uint32_t>(h, 0xFFFF);
     };
-    upStateAskedSize.store(g.capped ? pack(g.askedW, g.askedH) : 0, std::memory_order_relaxed);
-    upStateMsaa.store(msaa, std::memory_order_relaxed);
     static FocusCapState state;
-    const FocusCapStep step = focus_cap_step(state, g.capped, g.askedW, g.askedH, g.focusW, g.focusH, msaa);
+    const FocusCapStep step =
+        focus_cap_step(state, g.capped, momentary, g.askedW, g.askedH, g.focusW, g.focusH, msaa, GetTickCount64());
+    upStateAskedSize.store(step.capped ? pack(g.askedW, g.askedH) : 0, std::memory_order_relaxed);
+    upStateMsaa.store(msaa, std::memory_order_relaxed);
     if (step.changed) {
-        if (g.capped)
+        if (step.capped)
             logf(
                 "d3d12 multiview: focus cap: on: asked %ux%u a view, drawn %ux%u (slice 1 holds at most the eye's "
                 "%ux%u): %s",
                 g.askedW, g.askedH, g.focusW, g.focusH, g.eyeW, g.eyeH, why ? why : "no focus textures");
         else
-            logf("d3d12 multiview: focus cap: off: the focus views drawn at the size asked, %ux%u a view", g.focusW,
-                 g.focusH);
+            logf("d3d12 multiview: focus cap: off: the focus views at the size asked, %ux%u a view (drawn %ux%u)",
+                 g.askedW, g.askedH, g.focusW, g.focusH);
     }
     if (step.notice) {
         const std::wstring size = std::to_wstring(g.focusW) + L"x" + std::to_wstring(g.focusH);
@@ -336,7 +337,8 @@ void focus_cap_frame(const Geometry& g, const char* why, bool msaa) {
     }
 }
 void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff off) {
-    focus_cap_frame(g, why, off == UpscaleOff::kMsaa);
+    focus_cap_frame(g, why, off == UpscaleOff::kMsaa,
+                    off == UpscaleOff::kTexturesNotMade || off == UpscaleOff::kNoDevice);
     // (`below`: the set in use draws below its output, the geometry follows it; `running`: and the gate is open. The gate
     // dropped with that set still in use until DLAA's is made: drawn below, never said to run below.)
     const bool below = set && (set->outW != set->focusW || set->outH != set->focusH);

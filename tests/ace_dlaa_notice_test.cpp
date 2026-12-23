@@ -3,10 +3,13 @@
 // says nothing while ACE's DLSS isn't evaluating. Each rung prints its verdict line; the control shows a DLAA feature
 // never fires.
 #include <cstdio>
+#include <initializer_list>
 
 #include "games/ace/dlaa_notice.h"
 #include "games/ace/focus_textures_notice.h"
 #include "games/ace/framegen_notice.h"
+#include "games/ace/game_aa.h"
+#include "games/ace/live_eyes.h"
 #include "test_util.h"
 
 namespace {
@@ -88,37 +91,106 @@ void focus_textures_notice_checks() {
     check(causeOk && oldShown, "focus textures notice: the memory notice for the focus size's own sets only");
 }
 
-// Frame generation without ACE's DLSS: the notice once when MSAA (or FSR) runs with no DLSS evaluating, nothing while it
-// stays, a clear when DLSS is back, again when it comes back; nothing in menus (no multi-view drawing) or without frame
-// generation. Control: the rule fired on every check while on (a per-change notice) shows it more than twice.
-void framegen_notice_checks() {
-    using E = ace::FramegenNoticeEvent;
-    const bool msaa = ace::framegen_without_dlss(true, true, false, true, false);
-    const bool fsr = ace::framegen_without_dlss(true, true, false, false, true);
-    const bool dlss = ace::framegen_without_dlss(true, true, true, false, false);
-    const bool menus = ace::framegen_without_dlss(true, false, false, true, true);
-    const bool noFg = ace::framegen_without_dlss(false, true, false, true, false);
-    ace::FramegenNoticeState s;
-    const E seq[] = {ace::framegen_notice_step(s, dlss), ace::framegen_notice_step(s, msaa),
-                     ace::framegen_notice_step(s, msaa), ace::framegen_notice_step(s, msaa),
-                     ace::framegen_notice_step(s, dlss), ace::framegen_notice_step(s, fsr),
-                     ace::framegen_notice_step(s, fsr)};
+// Frame generation without ACE's DLSS (game_aa.h, framegen_notice.h), checked every 250 ms as frame_end does. A run is a
+// list of stretches: how long, whether the multi-view draws, whether ACE's DLSS evaluates, frame generation on.
+struct Stretch {
+    uint64_t ms;
+    bool draws, dlss, framegen;
+};
+struct FgRun {
     int fires = 0, clears = 0;
-    for (const E e : seq) fires += e == E::kFire, clears += e == E::kClear;
-    const bool ok = msaa && fsr && !dlss && !menus && !noFg && seq[0] == E::kNone && seq[1] == E::kFire &&
-                    seq[2] == E::kNone && seq[3] == E::kNone && seq[4] == E::kClear && seq[5] == E::kFire &&
-                    seq[6] == E::kNone && s.fired == 2;
+    uint64_t firstFireMs = 0;
+};
+FgRun fg_run(std::initializer_list<Stretch> run) {
+    ace::NoDlssWatch w;
+    ace::FramegenNoticeState s;
+    FgRun out;
+    uint64_t t = 0, draws = 0, evals = 0;
+    for (const Stretch& st : run)
+        for (uint64_t end = t + st.ms; t < end; t += 250) {
+            draws += st.draws ? 22 : 0;  // (a few frames between checks)
+            evals += st.dlss ? 6 : 0;
+            const ace::FramegenNoticeEvent e =
+                ace::framegen_notice_step(s, st.framegen, ace::no_dlss_step(w, draws, evals, t));
+            if (e == ace::FramegenNoticeEvent::kFire && !out.fires++) out.firstFireMs = t;
+            out.clears += e == ace::FramegenNoticeEvent::kClear;
+        }
+    return out;
+}
+// The rule before (the control): "drawing" and "DLSS seen" each a 2 s window of its own, FSR read from an FSR DLL that
+// is loaded in every session (the core's focus AA loads one); a notice each time the three agree.
+int fg_old_rule(std::initializer_list<Stretch> run) {
+    ace::LiveSeen drawSeen, evalSeen;
+    bool on = false;
+    int fires = 0;
+    uint64_t t = 0, draws = 0, evals = 0;
+    for (const Stretch& st : run)
+        for (uint64_t end = t + st.ms; t < end; t += 250) {
+            draws += st.draws ? 22 : 0;
+            evals += st.dlss ? 6 : 0;
+            const bool drawing = ace::live_running(drawSeen, draws, t), dlss = ace::live_running(evalSeen, evals, t);
+            const bool now = st.framegen && drawing && !dlss && /* the FSR DLL, loaded */ true;
+            fires += now && !on;
+            on = now;
+        }
+    return fires;
+}
+
+void framegen_notice_checks() {
+    // A DLSS player: the multi-view draws first and ACE's DLSS evaluates 2 s later; and the other way round; a 3 s pause
+    // (nothing drawn, nothing evaluated) in a DLSS race. None may show it.
+    const FgRun drawFirst = fg_run({{2000, true, false, true}, {20000, true, true, true}});
+    const FgRun dlssFirst = fg_run({{2000, false, true, true}, {20000, true, true, true}});
+    const FgRun pause = fg_run({{5000, true, true, true}, {3000, false, false, true}, {10000, true, true, true}});
+    const bool dlssQuiet = drawFirst.fires == 0 && dlssFirst.fires == 0 && pause.fires == 0;
+    // An MSAA player: no DLSS while it draws: shown once, 6 s after the drawing started; a 3 s pause after it was shown
+    // clears nothing and shows nothing again; a 3 s pause before the hold starts it over (6 s after the pause).
+    const FgRun msaa = fg_run({{20000, true, false, true}, {3000, false, false, true}, {20000, true, false, true}});
+    const FgRun early = fg_run({{4000, true, false, true}, {3000, false, false, true}, {10000, true, false, true}});
+    const bool msaaOnce = msaa.fires == 1 && msaa.clears == 0 && msaa.firstFireMs == 250 + ace::kNoDlssHoldMs &&
+                          early.fires == 1 && early.firstFireMs == 7000 + ace::kNoDlssHoldMs;
+    // Off and on again with no DLSS still: cleared, then shown once more; DLSS back then gone: cleared, shown again.
+    const FgRun offOn = fg_run({{10000, true, false, true}, {1000, true, false, false}, {1000, true, false, true}});
+    const FgRun back = fg_run({{10000, true, false, true}, {2000, true, true, true}, {10000, true, false, true}});
+    const bool again = offOn.fires == 2 && offOn.clears == 1 && back.fires == 2 && back.clears == 1;
+    const bool ok = dlssQuiet && msaaOnce && again;
     std::printf(
-        "ace gate framegen-notice: MSAA=%d FSR=%d DLSS=%d menus=%d no-framegen=%d; fires=%d clears=%d fired=%llu -> "
-        "%s\n",
-        msaa ? 1 : 0, fsr ? 1 : 0, dlss ? 1 : 0, menus ? 1 : 0, noFg ? 1 : 0, fires, clears,
-        static_cast<unsigned long long>(s.fired), ok ? "PASS" : "CHECK (fired, held or cleared wrong)");
-    check(ok, "framegen notice: once when DLSS stops under MSAA or FSR, again only after it cleared and came back");
-    int perCheck = 0;  // (control: the same checks, a notice on every one while on, no memory of the last)
-    for (const bool on : {dlss, msaa, msaa, msaa, dlss, fsr, fsr}) perCheck += on ? 1 : 0;
-    std::printf("ace gate framegen-notice control: a notice per check while on shown=%d -> %s\n", perCheck,
-                perCheck > 2 ? "FAIL as it must" : "CHECK");
-    check(perCheck > 2 && fires == 2, "framegen notice control: per-check notices differ from the rule");
+        "ace gate framegen-notice: DLSS draw-first/DLSS-first/pause fires %d/%d/%d; MSAA fires %d at %llu ms "
+        "clears %d, an early pause fires at %llu ms; off-on fires %d clears %d; DLSS back fires %d clears %d -> %s\n",
+        drawFirst.fires, dlssFirst.fires, pause.fires, msaa.fires, static_cast<unsigned long long>(msaa.firstFireMs),
+        msaa.clears, static_cast<unsigned long long>(early.firstFireMs), offOn.fires, offOn.clears, back.fires,
+        back.clears, ok ? "PASS" : "CHECK (fired, held or cleared wrong)");
+    check(ok, "framegen notice: never for a DLSS player at a start or a pause; once for MSAA; again after off/on");
+    const int oldDrawFirst = fg_old_rule({{2000, true, false, true}, {20000, true, true, true}});
+    const int oldPause = fg_old_rule({{5000, true, true, true}, {3000, false, false, true}, {10000, true, true, true}});
+    std::printf(
+        "ace gate framegen-notice control: the rule before (two 2 s windows, an FSR DLL loaded): a DLSS player's "
+        "draw-first start fires %d, its pause %d -> %s\n",
+        oldDrawFirst, oldPause, oldDrawFirst > 0 ? "FAIL as it must" : "CHECK (the old rule stayed quiet)");
+    check(oldDrawFirst > 0, "framegen notice control: the rule before shows it at a DLSS player's start");
+
+    // The menu's word (game_aa_of): MSAA, DLSS, FSR only with the game's own FSR calls and no DLSS held. Control: the
+    // rule before (an FSR DLL loaded and no DLSS seen) says FSR in a DLSS session's first second.
+    using N = ace::NoDlss;
+    const bool words = ace::game_aa_of(true, false, N::kHeld, true) == SQVFR_GAME_AA_MSAA &&
+                       ace::game_aa_of(false, true, N::kDlss, true) == SQVFR_GAME_AA_DLSS &&
+                       ace::game_aa_of(false, false, N::kHeld, true) == SQVFR_GAME_AA_FSR &&
+                       ace::game_aa_of(false, false, N::kHeld, false) == SQVFR_GAME_AA_UNKNOWN &&
+                       ace::game_aa_of(false, false, N::kWaiting, true) == SQVFR_GAME_AA_UNKNOWN &&
+                       ace::game_aa_of(false, false, N::kNotDrawing, false) == SQVFR_GAME_AA_UNKNOWN;
+    // (the rule before: MSAA, else DLSS seen, else FSR when an FSR DLL is loaded; in a DLSS session before its first
+    // evaluation the DLL is loaded by the core's own focus AA)
+    const auto oldWord = [](bool msaa, bool dlssSeen, bool fsrDll) {
+        return msaa ? SQVFR_GAME_AA_MSAA : dlssSeen ? SQVFR_GAME_AA_DLSS : fsrDll ? SQVFR_GAME_AA_FSR : 0;
+    };
+    const bool oldSaysFsr = oldWord(false, false, true) == SQVFR_GAME_AA_FSR;
+    const bool newSaysFsr = ace::game_aa_of(false, false, N::kWaiting, false) == SQVFR_GAME_AA_FSR;
+    std::printf("ace gate game-aa word: MSAA, DLSS, FSR from its calls only -> %s\n", words ? "PASS" : "CHECK");
+    std::printf(
+        "ace gate game-aa word control: a DLSS session before its first evaluation: the rule before says FSR=%d, the "
+        "rule now %d -> %s\n",
+        oldSaysFsr ? 1 : 0, newSaysFsr ? 1 : 0, oldSaysFsr && !newSaysFsr ? "FAIL as it must" : "CHECK");
+    check(words && oldSaysFsr && !newSaysFsr, "game aa: FSR said only from the game's own FSR calls with no DLSS held");
 }
 
 }  // namespace

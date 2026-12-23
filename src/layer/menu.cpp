@@ -34,6 +34,7 @@
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
+#include "layer/config.h"
 #include "layer/layer.h"
 #include "layer/menu_features.h"
 #include "probe/hang_watch.h"
@@ -437,8 +438,11 @@ void menu_open(int64_t now) {
             FocusDlssState d;
             if (FocusImages* images = focus_images())
                 images->dlss_state(d);
-            if (menu.model.launch.apiMultiView)  // the Focus views mode as the core runs it now (the row and its note)
+            // The Focus views mode as the core runs it now (the row and its note).
+            if (menu.model.launch.apiMultiView) {
                 menu.model.focusMode = menu_focus_mode(menu.model.values.dlss.focusScale, d);
+                menu.model.focusMode.densitySent = live_density_sent();
+            }
             if (menu.model.launch.peripheryDown)  // why the periphery keeps its launch size now (its row and note)
                 menu.model.peripheryHold = menu_periphery_hold(d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.
