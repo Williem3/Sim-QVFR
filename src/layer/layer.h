@@ -300,6 +300,10 @@ void framegen_configure(const wchar_t* ini);
 // times; 0 unknown). False: the layer's frame generation isn't generating (off, blocked, not started, or no generated
 // frame in the window).
 bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
+// Frames the layer's frame generation made so far, either engine (the core's slots between; the paced engine's
+// refreshes that showed something new less the game's frames). Any thread, nothing reset: the session record takes
+// the difference per report window.
+uint64_t framegen_generated_total();
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
 // sweepCapture: framegen_sweep's own capture (the files tagged sweepK; a press with the sweep on: sweepK-key).

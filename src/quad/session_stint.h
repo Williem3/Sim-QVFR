@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace simqvfr {
@@ -19,13 +21,28 @@ struct StintWindow {
     double periodMs = 0;
     uint64_t slowFrames = 0;  // frames the runtime gave a longer display period (half rate or slower)
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1;
+    // The busiest game thread's time per frame (its share of a core times the frame, spinners left out; -1 not
+    // measured), and the frames the layer's frame generation made in this window.
+    double threadMs = -1;
+    uint64_t generated = 0;
 };
+
+// Frames the headset shows per game frame in a window: 2 when the layer's frame generation ran for most of it (one
+// generated frame per game frame), else 1. Neither engine gives the game a doubled period, so at 2x the game's own
+// frames are two periods long on time.
+inline int stint_frames_shown(uint64_t generated, size_t gameFrames) {
+    return gameFrames > 0 && generated * 2 >= gameFrames ? 2 : 1;
+}
 
 // A stint's numbers, as the session summary has them.
 struct StintNumbers {
     int index = 0;  // 1 the session's first stint
     double seconds = 0, fps = 0, frameP50 = 0, frameP90 = 0, latePercent = 0, halfRatePercent = 0, periodMs = 0;
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1;
+    // The game's frame budget: the display period times the frames shown per game frame, frame-weighted (0 unknown);
+    // the busiest game thread's time per frame (-1 not measured).
+    double budgetMs = 0;
+    double threadMs = -1;
 };
 
 class SessionStint {
@@ -49,9 +66,11 @@ public:
             return;
         double sum = 0;
         size_t late = 0;
+        // Late: past the refreshes a game frame has on time (one; two while frame generation makes the one between).
+        const int shown = stint_frames_shown(w.generated, w.interval->size());
         for (const float i : *w.interval) {
             sum += i;
-            if (w.periodMs > 0 && std::lround(i / w.periodMs) >= 2)
+            if (w.periodMs > 0 && std::lround(i / w.periodMs) > shown)
                 ++late;
         }
         const double n = static_cast<double>(w.interval->size());
@@ -80,6 +99,9 @@ public:
         mean(gpu_, w.gpuMs);
         mean(busy_, w.gpuBusy);
         mean(cores_, w.cores);
+        if (w.periodMs > 0)
+            mean(budget_, w.periodMs * shown);
+        mean(thread_, w.threadMs);
     }
 
     // Whether it has numbers yet (a stint just begun, or the menu open the whole time: none).
@@ -101,6 +123,8 @@ public:
         s.gpuMs = gpu_.value();
         s.gpuBusy = busy_.value();
         s.cores = cores_.value();
+        s.budgetMs = std::max(0.0, budget_.value());
+        s.threadMs = thread_.value();
         return s;
     }
 
@@ -116,7 +140,7 @@ private:
         sampled_ = 0;
         stride_ = 1;
         ms_ = periodMs_ = 0;
-        cpu_ = gpu_ = busy_ = cores_ = {};
+        cpu_ = gpu_ = busy_ = cores_ = budget_ = thread_ = {};
     }
 
     void percentiles(double& p50, double& p90) const {
@@ -138,7 +162,81 @@ private:
     size_t frames_ = 0, late_ = 0;
     uint64_t slow_ = 0, sampled_ = 0, stride_ = 1;
     double ms_ = 0, periodMs_ = 0;
-    Mean cpu_, gpu_, busy_, cores_;
+    Mean cpu_, gpu_, busy_, cores_, budget_, thread_;
 };
+
+// What limited a stint (the session summary's verdict). GpuLate: frames late with the GPU's time past the budget and
+// longer than the CPU's, under Gpu's 95% busy.
+enum class SessionLimit { Gpu, Cpu, HalfRate, GpuLate, Pacing, None };
+
+// The verdict, in this order: the whole GPU 95% busy; the render thread at 90% of the budget; the runtime's half rate;
+// frames late with the GPU past the budget and longer than the CPU; frames late with neither; else headroom.
+// The GPU-late rule exists because Windows' engine counter can read a saturated GPU under 95%, and a GPU-limited game
+// is late without being held in xrWaitFrame. It compares against both CPU times: the session has no render-thread work
+// span, so the busiest game thread (spinners left out) stands in for a CPU limit outside the render thread.
+inline SessionLimit session_limit(const StintNumbers& s) {
+    const double budget = s.budgetMs > 0 ? s.budgetMs : s.periodMs;
+    if (s.gpuBusy >= 95)
+        return SessionLimit::Gpu;
+    if (s.cpuMs >= 0 && s.cpuMs >= 0.9 * budget)
+        return SessionLimit::Cpu;
+    if (s.halfRatePercent >= 1)
+        return SessionLimit::HalfRate;
+    if (s.latePercent > 5 && budget > 0 && s.gpuMs > budget && s.gpuMs > std::max(s.cpuMs, s.threadMs))
+        return SessionLimit::GpuLate;
+    if (s.latePercent > 5)
+        return SessionLimit::Pacing;
+    return SessionLimit::None;
+}
+
+// The words runtime.ini carries (session_limited): the launcher translates and compares them, so they never change.
+inline const wchar_t* session_limit_text(SessionLimit l) {
+    switch (l) {
+    case SessionLimit::Gpu:
+    case SessionLimit::GpuLate:
+        return L"GPU";
+    case SessionLimit::Cpu:
+        return L"CPU (render thread)";
+    case SessionLimit::HalfRate:
+        return L"Pacing (the runtime ran the game at half rate)";
+    case SessionLimit::Pacing:
+        return L"Pacing (frames late, neither saturated)";
+    case SessionLimit::None:
+        break;
+    }
+    return L"Neither (headroom)";
+}
+
+// Why the verdict was chosen, with its numbers: ASCII English for the log only.
+inline std::string session_limit_reason(const StintNumbers& s, SessionLimit l) {
+    const double budget = s.budgetMs > 0 ? s.budgetMs : s.periodMs;
+    char text[320] = {};
+    switch (l) {
+    case SessionLimit::Gpu:
+        snprintf(text, sizeof(text), "the GPU %.0f%% busy", s.gpuBusy);
+        break;
+    case SessionLimit::Cpu:
+        snprintf(text, sizeof(text), "the render thread %.2f ms of the %.2f ms budget", s.cpuMs, budget);
+        break;
+    case SessionLimit::HalfRate:
+        snprintf(text, sizeof(text), "%.1f%% of frames at half rate or slower", s.halfRatePercent);
+        break;
+    case SessionLimit::GpuLate:
+        snprintf(text, sizeof(text),
+                 "%.1f%% of frames late: GPU %.2f ms over the %.2f ms budget, CPU %.2f ms (render thread %.2f, busiest "
+                 "game thread %.2f); the GPU %.0f%% busy",
+                 s.latePercent, s.gpuMs, budget, std::max(s.cpuMs, s.threadMs), s.cpuMs, s.threadMs, s.gpuBusy);
+        break;
+    case SessionLimit::Pacing:
+        snprintf(text, sizeof(text),
+                 "%.1f%% of frames late: GPU %.2f ms and CPU %.2f ms of the %.2f ms budget; the GPU %.0f%% busy",
+                 s.latePercent, s.gpuMs, s.cpuMs, budget, s.gpuBusy);
+        break;
+    case SessionLimit::None:
+        snprintf(text, sizeof(text), "%.1f%% of frames late", s.latePercent);
+        break;
+    }
+    return text;
+}
 
 }  // namespace simqvfr

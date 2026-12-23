@@ -483,6 +483,24 @@ int SIM_QVFR_TEST_MAIN() {
         check(titles(likely_causes(healthy, gpu)).find(L"GPU was busy all the time (98%)") != std::wstring::npos &&
                   titles(likely_causes(healthy, cpu)).find(L"CPU work limited") != std::wstring::npos,
               "causes: a busy GPU, and ACE's game thread near a whole core");
+        // The layer's GPU-late verdict (under 95% busy): the GPU's time per frame against the frame's budget.
+        RuntimeInfo gpuLate = fine;
+        gpuLate.session.limited = L"GPU";
+        gpuLate.session.gpuBusy = 88;
+        gpuLate.session.gpuMs = 14.44;
+        gpuLate.session.budgetMs = 11.11;
+        gpuLate.session.latePercent = 45.3;
+        const std::wstring lateFound = titles(likely_causes(healthy, gpuLate));
+        check(lateFound.find(L"GPU needed 14.4 ms a frame, over the frame's budget of 11.1 ms") != std::wstring::npos &&
+                  lateFound.find(L"busy all the time") == std::wstring::npos &&
+                  lateFound.find(L"were late") == std::wstring::npos,
+              "causes: the GPU past the frame's budget under 95% busy, named as that, not busy or late frames");
+        RuntimeInfo olderLayer = gpuLate;
+        olderLayer.session.budgetMs = -1;
+        olderLayer.session.refreshHz = 90;
+        check(titles(likely_causes(healthy, olderLayer)).find(L"over the frame's budget of 11.1 ms") !=
+                  std::wstring::npos,
+              "causes: no budget from an older layer, the refresh's period stands in");
         RuntimeInfo halfRate = fine;
         halfRate.session.limited = L"Pacing (the runtime ran the game at half rate)";
         halfRate.session.halfRatePercent = 8;

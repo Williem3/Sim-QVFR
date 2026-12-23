@@ -298,6 +298,7 @@ struct SessionInfo {
     double halfRatePercent = -1;  // the session's frames the runtime ran the game at half rate (or slower)
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1, gazeMs = -1, layerMs = -1;
     std::vector<std::pair<std::wstring, double>> threads;  // name, share of one core (percent), busiest first
+    double budgetMs = -1;  // the game's frame budget the layer judged the session by (-1: an older layer)
     bool known() const { return fps > 0; }
 };
 

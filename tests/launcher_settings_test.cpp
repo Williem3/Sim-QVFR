@@ -535,6 +535,14 @@ int SIM_QVFR_TEST_MAIN() {
         check(si.threads.size() == 4 && si.threads[0].first == L"(aSeeVRClient.dll)" && std::abs(si.threads[0].second - 96) < 1e-9 &&
                   si.threads[3].first == L"Render Worker 0",
               "session: the busiest threads in order, names with spaces and parentheses kept");
+        check(si.budgetMs == -1, "session: no session_budget_ms (an older layer): the budget not known");
+        {
+            const std::wstring budgetIni = (folder / L"runtime_budget.ini").wstring();
+            write_file(budgetIni,
+                       "[runtime]\r\nsession_fps=56.8\r\nsession_limited=GPU\r\nsession_budget_ms=11.11\r\n");
+            check(std::abs(load_runtime_info(budgetIni).session.budgetMs - 11.11) < 1e-9,
+                  "session: session_budget_ms read back (the frame budget the layer judged it by)");
+        }
         const std::wstring summaryText = session_summary_text(withSession);
         std::printf("     summary:\n%ls", summaryText.c_str());
         check(summaryText.find(L"CPU frame time (render thread): 7.70 ms") != std::wstring::npos &&
