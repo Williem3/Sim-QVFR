@@ -35,13 +35,17 @@ namespace {
 constexpr uint32_t kDepthMips = 5;  // (mips 0-4 of the depth the producer reads, as many as it has)
 
 std::mutex dumpLock;
-ID3D12Resource* dumpTex[3] = {};  // the producer's mask room, the depth room its focus redraw reads, its normals
+// the producer's mask room, the depth room its focus redraw reads, its normals; then what each mask slot's index named
+// at a scene draw (3 + slot: the texture a focus view reads there, ours where the slot is resolved, else the eyes')
+constexpr int kDumpTex = 3 + 8;
+ID3D12Resource* dumpTex[kDumpTex] = {};
 int dumpsDone = 0;
 uint64_t focusSeenMs = 0, liveSeenMs = 0;
 // The dump asked and not yet recorded: its name, the frame it was asked at, the eyes the producer recorded for.
 const char* armed = nullptr;
 bool afterFrameOnly = false;  // (the tests' control: read after the frame, as the dump did before, each state taken as
                               // not known, as the drive's were)
+bool eyeOnlyOff = false;  // (the tests' control: no read after a refused producer's eye draw, as before it was added)
 uint64_t armedFrame = 0;
 bool eyeDone[2] = {};
 struct Back {
@@ -191,6 +195,24 @@ void shot(ID3D12GraphicsCommandList* l, ID3D12Resource* res, UINT sub, D3D12_RES
 bool state_of_sub(const ListState& s, ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& st) {
     return state_in_list(s, r, sub, st) || closed_state(r, sub, st);
 }
+// Each slot's texture a scene draw's index named (mip 0, in the state known on `l`); a multisampled one is said and
+// skipped (the focus views' reads by index are of single-sampled textures: a resolve of it). (dumpLock)
+void slot_shots(ID3D12GraphicsCommandList* l, const ListState& s, const std::string& eyes) {
+    for (int k = 3; k < kDumpTex; ++k) {
+        ID3D12Resource* t = dumpTex[k];
+        if (!t || !is_live(t)) continue;
+        const D3D12_RESOURCE_DESC d = real_desc(t);
+        const std::string name = "slot" + std::to_string(k - 3) + "-eyes-mip0 (a scene draw's index named it)";
+        if (d.SampleDesc.Count != 1) {
+            logf("d3d12 multiview: shadow dump %s: %s %p: multisampled (%u samples): not read, not counted", armed,
+                 name.c_str(), static_cast<void*>(t), d.SampleDesc.Count);
+            continue;
+        }
+        D3D12_RESOURCE_STATES st{};
+        const bool known = state_in_list(s, t, 0, st) || closed_state(t, 0, st);
+        shot(l, t, 0, st, known, name, eyes);
+    }
+}
 std::string where_text(const Geometry& g, bool focus, bool comp) {
     const LiveEyes le = live_of(g);
     char t[200];
@@ -331,7 +353,7 @@ void write_pending(const Geometry& g) {
 }  // namespace
 
 void shadow_dump_note(int kind, ID3D12Resource* r) {
-    if (!shadowDumpOn.load(std::memory_order_relaxed) || kind < 0 || kind > 2 || !r) return;
+    if (!shadowDumpOn.load(std::memory_order_relaxed) || kind < 0 || kind >= impl::kDumpTex || !r) return;
     std::lock_guard<std::mutex> lock(dumpLock);
     dumpTex[kind] = r;
 }
@@ -389,6 +411,7 @@ void shadow_dump_producer(List* l, ListState& s, int eye, const Geometry& g) {
         const bool known = state_of_sub(s, n, 0, st);
         shot(l, n, 0, st, known, "normals-atlas", eyes);
     }
+    if (first) slot_shots(l, s, eyes);
     // (the constants the focus redraw reads: the game's root CBVs as bound, and our rows)
     for (UINT i = 0; i < 64; ++i)
         if (s.gfxCbv[i] && i != s.rootIndex && first) constants_shot(l, i, s.gfxCbv[i]);
@@ -404,6 +427,41 @@ void shadow_dump_producer(List* l, ListState& s, int eye, const Geometry& g) {
         pendingFrame = frames.load(std::memory_order_relaxed);
         armed = nullptr;
     }
+}
+// The producer refused for the focus views (MSAA with focus textures): right after its eye draw on `l`, the eye mask
+// the focus views read instead (this draw's render target), the depth and normals it read, in the states known here.
+void shadow_dump_eye_only(List* l, ListState& s, const Geometry& g) {
+    if (!shadowDumpOn.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(dumpLock);
+    if (!armed || afterFrameOnly || eyeOnlyOff || pendingWhen || eyeDone[0] || eyeDone[1]) return;
+    ID3D12Resource* mask = s.targetRoomsN ? s.targetRooms[0] : nullptr;
+    Room mr{}, dr{};
+    const std::string eyes = where_text(g, false, false);
+    shot(l, mask, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, mask && room_of(mask, &mr),
+         "mask-eyes-mip0 (the focus views read it: the producer refused for them)", eyes);
+    if (ID3D12Resource* depth = dumpTex[1]; depth && real_desc(depth).SampleDesc.Count != 1) {
+        logf("d3d12 multiview: shadow dump %s: depth-eyes %p: multisampled (%u samples): not read, not counted", armed,
+             static_cast<void*>(depth), real_desc(depth).SampleDesc.Count);
+    } else if (depth && room_of(depth, &dr)) {
+        for (UINT m = 0; m < std::min(kDepthMips, std::max(1u, dr.mips)); ++m) {
+            D3D12_RESOURCE_STATES st{};
+            const bool known = state_of_sub(s, depth, m, st);
+            shot(l, depth, m, st, known, "depth-eyes-mip" + std::to_string(m), eyes);
+        }
+    }
+    if (ID3D12Resource* n = dumpTex[2]) {
+        D3D12_RESOURCE_STATES st{};
+        const bool known = state_of_sub(s, n, 0, st);
+        shot(l, n, 0, st, known, "normals-atlas", eyes);
+    }
+    slot_shots(l, s, eyes);
+    logf(
+        "d3d12 multiview: shadow dump %s: the producer %s refused for the focus views: its eye draw's mask (which "
+        "they read), depth, normals and each slot's texture recorded in its own list right after it",
+        armed, pipeline_text(s.gamePso).c_str());
+    pendingWhen = armed;
+    pendingFrame = frames.load(std::memory_order_relaxed);
+    armed = nullptr;
 }
 void shadow_dump_frame(const Geometry& g) {
     if (!shadowDumpOn.load(std::memory_order_relaxed)) return;
@@ -432,6 +490,7 @@ void shadow_dump_frame(const Geometry& g) {
     if (test) {
         when = test == 1 ? "launch" : "live";
         afterFrameOnly = test == 3;
+        eyeOnlyOff = test == 4;
     } else if (!le.on()) {
         if (!focusSeenMs) focusSeenMs = t;
         if (dumpsDone == 0 && t - focusSeenMs >= 10000) when = "launch", dumpsDone = 1;

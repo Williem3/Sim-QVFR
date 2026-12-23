@@ -455,6 +455,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
         swaps = &swapsAt;
         const char* why = nullptr;
         if (!mask_producer_begin(l, s, *masks, *swaps, why)) {
+            if (shadowDumpOn.load(std::memory_order_relaxed)) shadow_dump_eye_only(l, s, g);  // (its eye draw's)
             mask_refused(s);
             per_eye_said(s.gamePso, eye, why);
             if (say(kSayMaskRefused, 32))

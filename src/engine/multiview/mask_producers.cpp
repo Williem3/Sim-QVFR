@@ -701,8 +701,8 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
                            "(its slice 1 would be read at the eye's place): eye only",
                        false;
             // (under MSAA a depth made from the multisampled one: its slice 1 filled first, or the producer refused)
-            if (!mask_producer_room(l, s, rec.resource, binding, heap, why)) return false;
             shadow_dump_note(1, rec.resource);  // ([experiment] ace_multiview_shadow_dump: the depth it reads)
+            if (!mask_producer_room(l, s, rec.resource, binding, heap, why)) return false;
             roomReads = true;
             remade.push_back(binding);
         }

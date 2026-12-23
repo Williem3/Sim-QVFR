@@ -9,6 +9,7 @@
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/focus_cull_passes.h"
+#include "engine/multiview/shadow_dump.h"
 #include "engine/multiview/post_chain.h"
 #include "engine/multiview/instance_doubling.h"
 #include "engine/multiview/screen_masks.h"
@@ -421,6 +422,7 @@ uint64_t masks_frame(uint32_t next, uint32_t (&values)[32], const CompSet* set) 
                         seen.room ? "a room" : "not a room");
                 if (was != lastSeen.end() || lastSeen.size() < 256) lastSeen[key] = seen;
             }
+            if (named && b.slot >= 0 && b.slot < 8) shadow_dump_note(3 + b.slot, named);  // (what a focus view reads)
             val.stable = named && named == val.named ? val.stable + 1 : 1;
             val.named = named;
             mask_note_named(named);

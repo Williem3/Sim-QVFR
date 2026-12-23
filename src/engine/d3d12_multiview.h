@@ -858,7 +858,8 @@ void set_focus_textures_msaa(bool on);
 // the depth and normals its focus redraw reads (each eye's and the focus views' versions) read back on our own list
 // after the frame and written into logs\captures (shadow_dump.cpp).
 void set_shadow_dump(bool on);
-// The tests: the dump asked now (1 the launch one, 2 the live one), and how many of its shots came back not read.
+// The tests: the dump asked now (1 the launch one, 2 the live one; 3 the live one read after the frame only, 4 the live
+// one with no read after a refused producer's eye draw: the controls), and how many of its shots came back not read.
 void shadow_dump_for_tests(int when);
 int shadow_dump_not_read_for_tests();
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter

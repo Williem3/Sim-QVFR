@@ -1468,6 +1468,46 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
     return true;
 }
 
+// The game's own read at each mask site, in a focus view: its coordinates x the live region's share (v - v x row
+// 15.z / w, 1 - the share; 0 at the launch size: the read as before). The focus views' SV_Position is mapped to the
+// eyes' pixels at the launch layout, but the texture an unresolved index names is the eyes', drawn packed into the
+// region while live. Run after every other rule that rewrites the line (the mip bias).
+bool live_mask_coords(Module& m, const std::vector<MaskSite>& masks, Builder& b, const Rows& rows,
+                      const std::string& focus, Edit& edit, IrEdit& r) {
+    int n = 0;
+    for (const MaskSite& s : masks) {
+        const auto was = edit.replace.find(s.line);
+        if (was != edit.replace.end() && !was->second) continue;
+        std::string line = was != edit.replace.end() ? *was->second : m.lines[s.line];
+        const auto c = parse_call(line, "dx.op.sample");
+        if (!c || c->args.size() < 5) {
+            r.error = "a screen mask's read not in the expected form (its live coordinates)";
+            return false;
+        }
+        const std::string from = c->args[3] + ", " + c->args[4];
+        const size_t at = line.find(from);
+        if (at == std::string::npos) {
+            r.error = "a screen mask's read coordinates not found (its live coordinates)";
+            return false;
+        }
+        std::string to[2];
+        std::vector<std::string>& pre = edit.before[s.line];
+        for (int k = 0; k < 2; ++k) {
+            const std::string v = value_of(c->args[3 + k]), lp = b.tmp("ml"), lv = b.tmp("mm");
+            to[k] = b.tmp("mn");
+            pre.push_back("  " + lp + " = fmul float " + v + ", " + rows.v[kProducerLiveRow][2 + k]);
+            pre.push_back("  " + lv + " = fsub float " + v + ", " + lp);
+            pre.push_back("  " + to[k] + " = select i1 " + focus + ", float " + lv + ", float " + v);
+        }
+        line.replace(at, from.size(), "float " + to[0] + ", float " + to[1]);
+        edit.replace[s.line] = line;
+        ++n;
+    }
+    r.notes +=
+        "screen masks: " + std::to_string(n) + " game read(s) at the live region's coordinates in a focus view; ";
+    return true;
+}
+
 bool declares(const Module& m, const std::string& fn) {  // fn: "@dx.op.sampleBias.f32("
     for (const std::string& l : m.lines)
         if (starts_with(l, "declare ") && l.find(fn) != std::string::npos) return true;
@@ -3310,7 +3350,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         std::vector<int> rowList = {2, 3, 4, 5};
         if (!masks.empty() || producer) rowList.push_back(kMaskRow);
-        if (producer) rowList.push_back(kProducerLiveRow);  // (15.zw: the live region's scale, its eye-size reads)
+        if (producer || !masks.empty())  // (15.zw: the live region's scale, its eye-size reads; the game's mask reads)
+            rowList.push_back(kProducerLiveRow);
         for (const MaskSite& ms : masks)  // (each read's value row)
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
@@ -3412,6 +3453,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             return r;
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
+        if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];

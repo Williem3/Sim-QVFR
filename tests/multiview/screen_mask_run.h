@@ -42,17 +42,22 @@ struct MaskCase {
     // live eyes at this share (0: off): the producer's uvScaleAndOffset ruled as ACE's (x, y by the share), the depth
     // pass and the material kept; the eyes drawn into the region, the focus views as at the launch size
     double live = 0;
-    bool
-        dump = false,
-        dumpAfterFrame =
-            false;  // (dumpAfterFrame: the after-frame read only, the control)  // ([experiment] ace_multiview_shadow_dump) its live dump asked once the eyes are live
+    // ACE's screen-space reads that aren't SV_Position / k (an offset, a march): the material's mask read at
+    // (SV_Position + a quarter pixel) / screen, never one of our mask reads (the game's read at the mapped position)
+    bool offsetRead = false;
+    // ([experiment] ace_multiview_shadow_dump) its live dump asked once the eyes are live; `dumpAfterFrame` the
+    // after-frame read only (the control)
+    bool dump = false, dumpAfterFrame = false;
+    bool dumpEyeOnlyOff = false;  // (the refused rung's control: no read after a refused producer's eye draw)
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
     int quadWrong[4] = {-1, -1, -1, -1};  // focus pixels wrong by quadrant of the focus view (top left, top right, ...)
     bool liveOn = false;                  // (live) the region drawn and not held at the end
     int dumpNotRead = -1, dumpWritten = -1;  // (dump) its shots not read, its files and row sets written
-    int magnifiedWrong = -1;    // focus pixels that aren't the eye mask at their eye pixel (0: the eye mask magnified)
+    int magnifiedWrong = -1;
+    int launchLayoutWrong =
+        -1;  // (live) ... against the eye mask at their eye pixel of the launch layout (the control)    // focus pixels that aren't the eye mask at their eye pixel (0: the eye mask magnified)
     int otherIndexWrong = -1;   // (on) the material's index changed to another slot naming the same texture
     double edge[2] = {-1, -1};  // each eye's edge (world x) as its focus view shows it
     uint32_t pixels = 0;

@@ -345,6 +345,46 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
             liveBad, liveAll ? 1 : 0, liveOk ? "PASS" : "CHECK");
         check(liveOk, "screen masks: the producer's focus views equal the launch size's while the eyes are live");
     }
+    // Live eyes, no slot resolved (the producer refused: ACE's MSAA with focus textures, its depth pyramid at b0 90.x
+    // under DLAA): the focus views take the game's read of the eyes' mask by its index, at their pixel mapped to the
+    // eyes'. While live that texture holds the eyes packed into the region: each focus pixel must be the eye mask at
+    // the atlas pixel x the share, in both homes, at 60% and 28%. "screen masks live" didn't cover it: there the slot
+    // is resolved and our table's read stands in. Control: the same pixels against the launch layout's eye pixel.
+    {
+        int bad = 0, liveAll = 1, controlWrong = 0;
+        for (const bool home : {false, true})
+            for (const double share : {0.6, 0.28}) {
+                MaskCase lc;
+                lc.nonRoomDepth = true;
+                lc.focusTextures = true;
+                lc.density = home ? 6.0 : 4.0;
+                lc.live = share;
+                lc.stereo = share < 0.5;
+                const MaskRun m = screen_mask_run(r, errors, lc);
+                const int allowed = m.pixels / 500;  // (a texel's edge the float maths puts a pixel either side of)
+                const bool ok =
+                    m.liveOn && m.refused > 0 && m.magnifiedWrong >= 0 && m.magnifiedWrong <= allowed && m.errors == 0;
+                std::printf(
+                    "     live unresolved: %s, share %.0f%%, material %s: live=%d, refused=%llu, focus pixels "
+                    "not the packed eye mask=%d of %u (allowed %d), not the launch layout's=%d, errors=%d\n",
+                    home ? "focus textures" : "slice 1", share * 100, lc.stereo ? "stereo" : "per eye",
+                    m.liveOn ? 1 : 0, static_cast<unsigned long long>(m.refused), m.magnifiedWrong, m.pixels, allowed,
+                    m.launchLayoutWrong, m.errors);
+                bad += ok ? 0 : 1;
+                liveAll &= m.liveOn ? 1 : 0;
+                controlWrong += m.launchLayoutWrong > allowed ? 1 : 0;
+            }
+        std::printf(
+            "d3d12 multiview gate screen masks live unresolved: the game's read of the eye mask in the focus "
+            "views at the packed eye pixel, both homes, 60%% and 28%%: runs wrong=%d, all live=%d -> %s\n",
+            bad, liveAll, bad == 0 && liveAll ? "PASS" : "CHECK (see the lines above)");
+        std::printf(
+            "d3d12 multiview gate screen masks live unresolved control: the same pixels against the launch "
+            "layout's eye pixel: runs unlike it=%d of 4 -> %s\n",
+            controlWrong, controlWrong == 4 ? "FAIL as it must" : "CHECK (the comparison can't tell)");
+        check(bad == 0 && liveAll, "screen masks: live, no slot resolved: the focus views read the packed eye mask");
+        check(controlWrong == 4, "screen masks: live, no slot resolved: the control tells the launch layout apart");
+    }
     // The shadow dump ([experiment] ace_multiview_shadow_dump): read where each state is known by construction, every
     // shot read in both homes, live and at the launch size. Control: no producer drawing for the focus views (the masks
     // off): the after-frame dump, whose states after the list aren't known here, says "not read".
@@ -383,6 +423,31 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
             "d3d12 multiview gate shadow dump control: the after-frame dump, its states not known: not read=%d -> %s\n",
             none.dumpNotRead, none.dumpNotRead > 0 ? "FAIL as it must" : "CHECK");
         check(none.dumpNotRead > 0, "shadow dump: the control: states after the list unknown, said not read");
+        // The producer refused for the focus views (ACE's MSAA with focus textures; here a depth that isn't a room):
+        // the eye mask they read, read in the producer's own list after its eye draw; every shot read.
+        MaskCase refused;
+        refused.nonRoomDepth = true;
+        refused.focusTextures = true;
+        refused.density = 4.0;
+        refused.live = 0.6;
+        refused.dump = true;
+        const MaskRun rf = screen_mask_run(r, errors, refused);
+        const bool rfOk = rf.dumpNotRead == 0 && rf.dumpWritten >= 2;
+        std::printf(
+            "d3d12 multiview gate shadow dump refused: the producer refused, the eye mask, normals and slot "
+            "textures read after its eye draw: written=%d not read=%d -> %s\n",
+            rf.dumpWritten, rf.dumpNotRead, rfOk ? "PASS" : "CHECK");
+        check(rfOk, "shadow dump: with the producer refused, the eye mask the focus views read is read");
+        // Control: the read after the refused eye draw off (the dump as the MSAA drive ran it): the after-frame read,
+        // its states unknown there, says "not read" (or writes nothing within the run).
+        refused.dumpEyeOnlyOff = true;
+        const MaskRun rc = screen_mask_run(r, errors, refused);
+        const bool rcFails = rc.dumpNotRead > 0 || rc.dumpWritten < 2;
+        std::printf(
+            "d3d12 multiview gate shadow dump refused control: no read after the eye draw: written=%d not "
+            "read=%d -> %s\n",
+            rc.dumpWritten, rc.dumpNotRead, rcFails ? "FAIL as it must" : "CHECK (the rung can't tell)");
+        check(rcFails, "shadow dump: the refused control reads nothing it can vouch for");
     }
     MaskCase ftHalfCase = ftc;
     ftHalfCase.halfRes = true;
