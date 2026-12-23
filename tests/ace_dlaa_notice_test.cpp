@@ -6,6 +6,7 @@
 
 #include "games/ace/dlaa_notice.h"
 #include "games/ace/focus_textures_notice.h"
+#include "games/ace/framegen_notice.h"
 #include "test_util.h"
 
 namespace {
@@ -87,10 +88,44 @@ void focus_textures_notice_checks() {
     check(causeOk && oldShown, "focus textures notice: the memory notice for the focus size's own sets only");
 }
 
+// Frame generation without ACE's DLSS: the notice once when MSAA (or FSR) runs with no DLSS evaluating, nothing while it
+// stays, a clear when DLSS is back, again when it comes back; nothing in menus (no multi-view drawing) or without frame
+// generation. Control: the rule fired on every check while on (a per-change notice) shows it more than twice.
+void framegen_notice_checks() {
+    using E = ace::FramegenNoticeEvent;
+    const bool msaa = ace::framegen_without_dlss(true, true, false, true, false);
+    const bool fsr = ace::framegen_without_dlss(true, true, false, false, true);
+    const bool dlss = ace::framegen_without_dlss(true, true, true, false, false);
+    const bool menus = ace::framegen_without_dlss(true, false, false, true, true);
+    const bool noFg = ace::framegen_without_dlss(false, true, false, true, false);
+    ace::FramegenNoticeState s;
+    const E seq[] = {ace::framegen_notice_step(s, dlss), ace::framegen_notice_step(s, msaa),
+                     ace::framegen_notice_step(s, msaa), ace::framegen_notice_step(s, msaa),
+                     ace::framegen_notice_step(s, dlss), ace::framegen_notice_step(s, fsr),
+                     ace::framegen_notice_step(s, fsr)};
+    int fires = 0, clears = 0;
+    for (const E e : seq) fires += e == E::kFire, clears += e == E::kClear;
+    const bool ok = msaa && fsr && !dlss && !menus && !noFg && seq[0] == E::kNone && seq[1] == E::kFire &&
+                    seq[2] == E::kNone && seq[3] == E::kNone && seq[4] == E::kClear && seq[5] == E::kFire &&
+                    seq[6] == E::kNone && s.fired == 2;
+    std::printf(
+        "ace gate framegen-notice: MSAA=%d FSR=%d DLSS=%d menus=%d no-framegen=%d; fires=%d clears=%d fired=%llu -> "
+        "%s\n",
+        msaa ? 1 : 0, fsr ? 1 : 0, dlss ? 1 : 0, menus ? 1 : 0, noFg ? 1 : 0, fires, clears,
+        static_cast<unsigned long long>(s.fired), ok ? "PASS" : "CHECK (fired, held or cleared wrong)");
+    check(ok, "framegen notice: once when DLSS stops under MSAA or FSR, again only after it cleared and came back");
+    int perCheck = 0;  // (control: the same checks, a notice on every one while on, no memory of the last)
+    for (const bool on : {dlss, msaa, msaa, msaa, dlss, fsr, fsr}) perCheck += on ? 1 : 0;
+    std::printf("ace gate framegen-notice control: a notice per check while on shown=%d -> %s\n", perCheck,
+                perCheck > 2 ? "FAIL as it must" : "CHECK");
+    check(perCheck > 2 && fires == 2, "framegen notice control: per-check notices differ from the rule");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
     notice_checks();
     focus_textures_notice_checks();
+    framegen_notice_checks();
     return test_result();
 }

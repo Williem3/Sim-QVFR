@@ -190,6 +190,18 @@ bool fsr_runs(const SettingsMenu& menu) {
     return menu.launch.fsrPc || (menu.launch.fsr && menu.values.dlss.upscaler == 1);
 }
 
+// ACE's Four views under the game's MSAA: the focus views take the game's MSAA too, so the Focus views row shows it and
+// can't be changed (DLSS modes don't apply there).
+bool focus_game_msaa(const SettingsMenu& menu) {
+    return menu.launch.apiMultiView && menu.launch.apiDlss &&
+           (menu.focusMode.gameAa == MenuFocusMode::GameAa::Msaa || menu.focusMode.off == FocusModeOff::Msaa);
+}
+// ... the core draws the focus views smaller than asked (no focus textures: at most the eye's own size).
+bool focus_core_capped(const SettingsMenu& menu) {
+    const MenuFocusMode& f = menu.focusMode;
+    return menu.launch.apiMultiView && f.capped && f.askedW > 0 && f.askedH > 0 && f.drawnW > 0 && f.drawnH > 0;
+}
+
 const Spec& spec(MenuItem item) {
     for (const Spec& s : kSpecs)
         if (s.item == item)
@@ -752,6 +764,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     case MenuItem::DlssUpscaler: dl.upscaler = dl.upscaler == 1 ? 0 : 1; return true;
     case MenuItem::DlssFsrVersion: dl.fsrVersion = dl.fsrVersion == 3 ? 0 : 3; return true;
     case MenuItem::DlssFocusMode: {  // DLAA, then each smaller render (no wrap)
+        if (focus_game_msaa(menu)) return false;  // (the game's MSAA: the row shows it, fixed)
         const int before = dl.focusScale;
         dl.focusScale = dlss_choice_step(kDlssFocusModes, dl.focusScale, step);
         return dl.focusScale != before;
@@ -1214,6 +1227,17 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
     const MenuFocusMode& f = menu.focusMode;
     const auto size = [](int w, int h) { return std::to_wstring(w) + L"x" + std::to_wstring(h); };
     const bool sized = f.outW > 0 && f.outH > 0;
+    const bool capped = focus_core_capped(menu);
+    if (focus_game_msaa(menu)) {  // (no DLSS modes: the game's MSAA on the focus views too)
+        notes.push_back(
+            lang::tr(L"The game's anti-aliasing is MSAA: the focus views use it too, and DLSS modes don't "
+                     L"apply. Lower Focus density to draw fewer pixels."));
+        if (capped)
+            notes.push_back(
+                lang::trf(L"MSAA: the focus views can't be larger than the eye's own size yet. Drawn at {size}.",
+                          {{L"size", size(f.drawnW, f.drawnH)}}));  // (as the cap's notice, focus_cap.h)
+        return;
+    }
     if (f.off == FocusModeOff::Waiting) {  // (any mode asked, DLAA too: the one before still runs)
         const bool session = (f.waitWhy & 3) == 2, focusSize = (f.waitWhy & 4) != 0;
         const wchar_t* why =
@@ -1234,7 +1258,12 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
         return;
     }
     if (menu.values.dlss.focusScale >= 100) {
-        if (sized)
+        if (capped)  // (never "the size asked" while the core draws them smaller)
+            notes.push_back(
+                lang::trf(L"The focus views can't be larger than the eye's own size now (the log says "
+                          L"why). Drawn at {size}.",
+                          {{L"size", size(f.drawnW, f.drawnH)}}));
+        else if (sized)
             notes.push_back(
                 lang::trf(L"DLAA: each focus view drawn at the size asked, {size}", {{L"size", size(f.outW, f.outH)}}));
         return;
@@ -1283,6 +1312,17 @@ void focus_mode_notes(const SettingsMenu& menu, std::vector<std::wstring>& notes
             break;
         default:
             return;  // (None, Unknown: above)
+    }
+    if (f.gameAa == MenuFocusMode::GameAa::Fsr) {  // (no DLAA under the game's FSR: what is drawn instead)
+        if (f.off == FocusModeOff::NoFocusAa) {    // (the core's focus AA hasn't run: the focus views drawn plain)
+            notes.push_back(
+                lang::tr(L"The game's anti-aliasing is FSR: focus modes need its DLSS (DLAA) for now, and "
+                         L"the focus views are drawn without anti-aliasing."));
+            return;
+        }
+        notes.push_back(lang::tr(why));
+        notes.push_back(lang::tr(L"The game's anti-aliasing is FSR: focus modes need its DLSS (DLAA) for now."));
+        return;
     }
     notes.push_back(lang::tr(why));
     notes.push_back(sized ? lang::trf(L"Drawn at DLAA for now: {size} each", {{L"size", size(f.outW, f.outH)}})
@@ -1671,7 +1711,10 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = v.dlss.upscaler == 1 ? L"AMD FSR" : L"NVIDIA DLSS";
         else if (items[i] == MenuItem::DlssFsrVersion)
             line.value = dlss_choice_name(kFsrVersions, v.dlss.fsrVersion);
-        else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
+        else if (items[i] == MenuItem::DlssFocusMode && focus_game_msaa(menu)) {  // (fixed: the note says why)
+            line.value = w.t(I18N(L"MSAA (the game's)"));
+            line.disabled = true;
+        } else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
             line.value = w.t(I18N(L"Native AA"));
         else if (items[i] == MenuItem::DlssFocusMode) {
             line.value = std::wstring(w.t(dlss_choice_name(kDlssFocusModes, v.dlss.focusScale))) +
@@ -1889,6 +1932,15 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                                        ? w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.densityX)}})
                                        : w.f(I18N(L"({width} x {height} now)"),
                                              {{L"width", percent(fit.densityX)}, {L"height", percent(fit.densityY)}}));
+        } else if (items[i] == MenuItem::Density && focus_core_capped(menu)) {  // (the core's cap: what is drawn)
+            const MenuFocusMode& fm = menu.focusMode;
+            const double asked = *value_of(v, items[i]);
+            const double nowX = asked * fm.drawnW / fm.askedW, nowY = asked * fm.drawnH / fm.askedH;
+            line.capped = true;
+            line.value += L"  " + (std::lround(nowX) == std::lround(nowY)
+                                       ? w.f(I18N(L"({percent} now)"), {{L"percent", percent(nowX)}})
+                                       : w.f(I18N(L"({width} x {height} now)"),
+                                             {{L"width", percent(nowX)}, {L"height", percent(nowY)}}));
         } else if ((items[i] == MenuItem::Width || items[i] == MenuItem::Height || items[i] == MenuItem::Density) &&
                    focus_size_waits(
                        menu)) {  // (ACE's Four views: the size before still drawn; the page's note says why)

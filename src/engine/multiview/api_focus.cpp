@@ -499,6 +499,9 @@ UpscaleState focus_upscale_state() {
     u.off = static_cast<UpscaleOff>(upStateOff.load(std::memory_order_relaxed));
     const uint32_t d = upStateDrawn.load(std::memory_order_relaxed), o = upStateOut.load(std::memory_order_relaxed);
     u.drawnW = d >> 16, u.drawnH = d & 0xFFFF, u.outW = o >> 16, u.outH = o & 0xFFFF;
+    const uint32_t a = upStateAskedSize.load(std::memory_order_relaxed);
+    u.capped = a != 0, u.askedW = a >> 16, u.askedH = a & 0xFFFF;
+    u.msaa = upStateMsaa.load(std::memory_order_relaxed);
     return u;
 }
 void focus_upscale_said_reset_for_tests() {

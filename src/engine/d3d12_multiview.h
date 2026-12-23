@@ -653,6 +653,11 @@ struct UpscaleState {
     float asked = 1.0f;
     UpscaleOff off = UpscaleOff::kDlaaAsked;
     uint32_t drawnW = 0, drawnH = 0, outW = 0, outH = 0;
+    // The focus views drawn smaller than asked (no focus textures: slice 1 holds at most the eye's size), the size asked
+    // a view, and whether the eye rooms are multisampled (the game's MSAA, whatever share is asked).
+    bool capped = false;
+    uint32_t askedW = 0, askedH = 0;
+    bool msaa = false;
 };
 UpscaleState focus_upscale_state();
 // (the tests) the newest slot's constants of view `view` (0 the flag-0 rows, 1 the focus rows, 4-5 a per-eye eye's):

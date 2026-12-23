@@ -23,6 +23,7 @@
 #include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
+#include "engine/multiview/focus_cap.h"
 #include "test_util.h"
 
 using namespace simqvfr;
@@ -837,8 +838,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                  L"Drawn at DLAA for now"},
                 {FocusModeOff::TexturesRefused, 58, L"Balanced (58%)  (DLAA now)", true, L"refused or not made",
                  L"Drawn at DLAA for now"},
-                {FocusModeOff::Msaa, 67, L"Quality (67%)  (DLAA now)", true, L"anti-aliasing is MSAA",
-                 L"Drawn at DLAA for now"},
+                // (the game's MSAA: the row shows it, fixed, and the note says why; no "Drawn at DLAA")
+                {FocusModeOff::Msaa, 67, L"MSAA (the game's)", false, L"DLSS modes don't apply", nullptr},
                 {FocusModeOff::NoFocusAa, 67, L"Quality (67%)  (DLAA now)", true, L"is FSR, or off",
                  L"Drawn at DLAA for now"},
                 {FocusModeOff::Settling, 67, L"Quality (67%)  (DLAA now)", true, L"Starting the lower mode",
@@ -891,6 +892,121 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 "row shown=%d -> %s\n",
                 fMode ? 1 : 0, !fMode ? "CHECK (the row hidden)" : "FAIL as it must");
             check(rowsWrong == 0, "four views: the Focus views row and its note in each state the core reports");
+            // The game's anti-aliasing and the core's cap (2026-12-22): under MSAA (the core's rooms or the mod's word)
+            // the row reads "MSAA (the game's)", dim, and the keys don't change it; capped, Focus density shows what is
+            // drawn and the note says capped and why, never "at the size asked"; under the game's FSR the held note
+            // says what is drawn. Control: the same states not said (a mod without gameAa, a core cap not seen) give
+            // today's words.
+            {
+                const auto state = [&](MenuFocusMode::GameAa aa, FocusModeOff off, int scale, bool capped) {
+                    SettingsMenu m = four;
+                    m.values.dlss.focusScale = scale;
+                    m.values.density = 100;  // (fits the launch: the menu's own fit says nothing)
+                    m.focusMode.off = off;
+                    m.focusMode.gameAa = aa;
+                    m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 2064;
+                    m.focusMode.capped = capped;
+                    m.focusMode.askedW = m.focusMode.askedH = capped ? 2400 : 0;
+                    return m;
+                };
+                using A = MenuFocusMode::GameAa;
+                const auto keyed = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                    const int before = m.values.dlss.focusScale;
+                    menu_key(m, MenuKey::Right);
+                    return m.values.dlss.focusScale != before;
+                };
+                SettingsMenu msaa = state(A::Msaa, FocusModeOff::None, 100, true);
+                go(msaa, MenuPage::Picture);
+                pick(msaa, MenuItem::DlssFocusMode);
+                const MenuLine msaaRow = line_of(msaa, MenuItem::DlssFocusMode);
+                const bool msaaNotes =
+                    noted(msaa,
+                          L"The game's anti-aliasing is MSAA: the focus views use it too, and DLSS modes don't "
+                          L"apply. Lower Focus density to draw fewer pixels.") &&
+                    noted(msaa,
+                          L"MSAA: the focus views can't be larger than the eye's own size yet. Drawn at "
+                          L"2064x2064.") &&
+                    !noted(msaa, L"the size asked");
+                const bool msaaKey = keyed(msaa);
+                pick(msaa, MenuItem::Density);
+                const std::wstring msaaDensity = line_of(msaa, MenuItem::Density).value;
+                SettingsMenu dlaaCap = state(A::Dlss, FocusModeOff::None, 100, true);
+                go(dlaaCap, MenuPage::Picture);
+                pick(dlaaCap, MenuItem::DlssFocusMode);
+                const bool capNote = noted(dlaaCap,
+                                           L"can't be larger than the eye's own size now (the log says why). "
+                                           L"Drawn at 2064x2064.") &&
+                                     !noted(dlaaCap, L"the size asked");
+                SettingsMenu fsrPlain = state(A::Fsr, FocusModeOff::NoFocusAa, 67, false);
+                go(fsrPlain, MenuPage::Picture);
+                pick(fsrPlain, MenuItem::DlssFocusMode);
+                const bool fsrNote = noted(fsrPlain,
+                                           L"The game's anti-aliasing is FSR: focus modes need its DLSS "
+                                           L"(DLAA) for now, and the focus views are drawn without "
+                                           L"anti-aliasing.") &&
+                                     !noted(fsrPlain, L"Drawn at DLAA for now");
+                SettingsMenu fsrOther = state(A::Fsr, FocusModeOff::Backoff, 67, false);
+                go(fsrOther, MenuPage::Picture);
+                pick(fsrOther, MenuItem::DlssFocusMode);
+                const bool fsrOtherNote = noted(fsrOther, L"waiting before the lower mode") &&
+                                          noted(fsrOther, L"focus modes need its DLSS (DLAA) for now.") &&
+                                          !noted(fsrOther, L"drawn without anti-aliasing") &&
+                                          !noted(fsrOther, L"Drawn at DLAA for now");
+                const bool ok = msaaRow.value == L"MSAA (the game's)" && msaaRow.disabled && !msaaRow.capped &&
+                                msaaNotes && !msaaKey && msaaDensity == L"100%  (86% now)" && capNote && fsrNote &&
+                                fsrOtherNote;
+                std::printf(
+                    "settings menu gate four views game aa: MSAA row '%ls' dim=%d key changed=%d notes=%d density "
+                    "'%ls'; DLAA capped note=%d; FSR plain note=%d, FSR held note=%d -> %s\n",
+                    msaaRow.value.c_str(), msaaRow.disabled ? 1 : 0, msaaKey ? 1 : 0, msaaNotes ? 1 : 0,
+                    msaaDensity.c_str(), capNote ? 1 : 0, fsrNote ? 1 : 0, fsrOtherNote ? 1 : 0, ok ? "PASS" : "CHECK");
+                // Control: nothing said (an older mod's gameAa 0, no cap seen): today's row, key, notes and density.
+                SettingsMenu old = state(A::Unknown, FocusModeOff::None, 100, false);
+                go(old, MenuPage::Picture);
+                pick(old, MenuItem::DlssFocusMode);
+                const MenuLine oldRow = line_of(old, MenuItem::DlssFocusMode);
+                const bool oldNote = noted(old, L"DLAA: each focus view drawn at the size asked, 2064x2064");
+                const bool oldKey = keyed(old);
+                pick(old, MenuItem::Density);
+                const std::wstring oldDensity = line_of(old, MenuItem::Density).value;
+                SettingsMenu oldFsr = state(A::Unknown, FocusModeOff::NoFocusAa, 67, false);
+                go(oldFsr, MenuPage::Picture);
+                pick(oldFsr, MenuItem::DlssFocusMode);
+                const bool oldFsrNote = noted(oldFsr, L"Drawn at DLAA for now: 2064x2064 each");
+                const bool asBefore = oldRow.value == L"DLAA" && !oldRow.disabled && oldNote && oldKey &&
+                                      oldDensity == L"100%" && oldFsrNote;
+                std::printf(
+                    "settings menu gate four views game aa control: not said: row '%ls' key changed=%d size-asked "
+                    "note=%d density '%ls' DLAA-for-now note=%d -> %s\n",
+                    oldRow.value.c_str(), oldKey ? 1 : 0, oldNote ? 1 : 0, oldDensity.c_str(), oldFsrNote ? 1 : 0,
+                    asBefore ? "FAIL as it must (today's words)" : "CHECK");
+                check(ok && asBefore,
+                      "four views: the game's MSAA and FSR and the core's cap said truly; not said: as "
+                      "before");
+            }
+            // The cap's log and notice rule (engine/multiview/focus_cap.h): a log line at each change, the headset
+            // notice the first MSAA cap of a session only. Control: a notice at every change shows it more than once.
+            {
+                simqvfr::mv12::FocusCapState cs;
+                using simqvfr::mv12::focus_cap_step;
+                const auto a = focus_cap_step(cs, false, 0, 0, 1600, 1600, false);       // (at the size asked)
+                const auto b = focus_cap_step(cs, true, 2400, 2400, 2064, 2064, true);   // (MSAA caps)
+                const auto c = focus_cap_step(cs, true, 2400, 2400, 2064, 2064, true);   // (the same)
+                const auto d = focus_cap_step(cs, false, 0, 0, 2000, 2000, false);       // (density lowered)
+                const auto e = focus_cap_step(cs, true, 2600, 2600, 2064, 2064, true);   // (again: no 2nd notice)
+                const auto f = focus_cap_step(cs, true, 2600, 2600, 2064, 2064, false);  // (textures being made)
+                int notices = 0, changes = 0;
+                for (const auto& st : {a, b, c, d, e, f}) notices += st.notice, changes += st.changed;
+                const bool ok = !a.changed && b.changed && b.notice && !c.changed && d.changed && !d.notice &&
+                                e.changed && !e.notice && f.changed && !f.notice && notices == 1 && changes == 4;
+                std::printf("settings menu gate focus cap: changes=%d notices=%d -> %s\n", changes, notices,
+                            ok ? "PASS" : "CHECK");
+                std::printf("settings menu gate focus cap control: a notice at every MSAA change shown=%d -> %s\n",
+                            (b.changed ? 1 : 0) + (e.changed ? 1 : 0), changes > notices ? "FAIL as it must" : "CHECK");
+                check(ok, "focus cap: logged at each change, one MSAA notice a session");
+            }
             // A focus size that waits: "(waits)" on Focus width, height and density with the reason on that page; the
             // size and mode together (+8): one line for both, on both pages. Control: the mode alone waits (1): the
             // size rows unmarked.

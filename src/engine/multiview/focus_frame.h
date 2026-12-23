@@ -40,6 +40,8 @@ extern std::atomic<bool> upStateSeen;
 extern std::atomic<float> upStateAsked;
 extern std::atomic<uint8_t> upStateOff;
 extern std::atomic<uint32_t> upStateDrawn, upStateOut;
+extern std::atomic<uint32_t> upStateAskedSize;  // (width << 16 | height; 0: not capped)
+extern std::atomic<bool> upStateMsaa;
 extern UpscaleGate upGate;
 extern std::atomic<bool> upGateOpenForTests;
 extern std::atomic<bool> upMsaaCheckOffForTests;

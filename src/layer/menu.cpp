@@ -89,6 +89,26 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     if (!u.seen) return m;
     m.drawnW = static_cast<int>(u.drawnW), m.drawnH = static_cast<int>(u.drawnH);
     m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
+    m.capped = u.capped && u.askedW > 0 && u.askedH > 0;
+    m.askedW = static_cast<int>(u.askedW), m.askedH = static_cast<int>(u.askedH);
+    using A = MenuFocusMode::GameAa;
+    m.gameAa = u.msaa || d.gameAa == SQVFR_GAME_AA_MSAA ? A::Msaa
+               : d.gameAa == SQVFR_GAME_AA_FSR          ? A::Fsr
+               : d.gameAa == SQVFR_GAME_AA_DLSS         ? A::Dlss
+                                                        : A::Unknown;
+    {  // (the menu's words follow it: one line when it changes)
+        static A said = A::Unknown;
+        if (m.gameAa != said) {
+            said = m.gameAa;
+            static const char* const kAa[] = {"not said (the menu's words as before)", "DLSS",
+                                              "MSAA (the Focus views row shows it, fixed)",
+                                              "FSR (the held note says focus modes need its DLSS)"};
+            logf(
+                "settings menu: focus views: the game's anti-aliasing reads as %s (the core's multisampled rooms %d, "
+                "the mod's word %d)",
+                kAa[static_cast<int>(said)], u.msaa ? 1 : 0, d.gameAa);
+        }
+    }
     const double asked = askedPercent / 100.0;
     using O = mv12::UpscaleOff;
     // The mode asked waits for the mod's budget on its DLSS creations (SqvfrFocusDlssState::focusWaitScale; 0 from a mod

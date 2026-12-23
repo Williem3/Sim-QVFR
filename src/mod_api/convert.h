@@ -386,6 +386,7 @@ inline SqvfrFocusDlssState to_c(const FocusDlssState& d) {
     c.liveHold = d.liveHold;
     c.focusWaitScale = d.focusWaitScale;
     c.focusWaitWhy = d.focusWaitWhy;
+    c.gameAa = d.gameAa;
     return c;
 }
 
@@ -408,6 +409,8 @@ inline FocusDlssState from_c(const SqvfrFocusDlssState& c) {
     d.focusWaitScale = waits ? c.focusWaitScale : 0;
     const int why = c.focusWaitWhy & ~4;  // (+4: the focus size waits, not the mode)
     d.focusWaitWhy = waits && (why == 1 || why == 2) ? c.focusWaitWhy : 0;
+    // (0 from an older mod, as above; a value the core doesn't know: not said)
+    d.gameAa = c.gameAa >= SQVFR_GAME_AA_UNKNOWN && c.gameAa <= SQVFR_GAME_AA_FSR ? c.gameAa : SQVFR_GAME_AA_UNKNOWN;
     return d;
 }
 
