@@ -27,6 +27,10 @@ uint64_t compLastFresh = 0;  // (comp_make) the bytes its last attempt asked for
 uint64_t compFailUsage = 0;  // the process's usage when a creation failed (a retry once it dropped by compLastFresh)
 uint32_t compRoomsLive = 0;
 bool compMsaaSaid = false;
+// [experiment] ace_multiview_focus_textures_msaa (live, on unless 0): multisampled rooms' focus textures made at their
+// sample count; 0 keeps the focus views in slice 1 at its capped size under MSAA, as before. (recon: ace/multiview-msaa)
+std::atomic<bool> compMsaaOn{true};
+uint32_t compAtlasSamples = 1;  // the eye atlas's rooms' most samples, for comp_say's line
 bool compFreedWatching = false;
 DropFirst compDropFirst;
 std::weak_ptr<const CompSet> compDropWatch;  // the set let go first, until nothing holds it
@@ -62,9 +66,9 @@ void comp_say(bool on, const char* why, const Geometry& g, uint32_t aW, uint32_t
     auto mb = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     logf(
         "d3d12 multiview: focus textures: %s: %s (asked %ux%u per view, eye %ux%u, %u rooms, %.0f MB, past the guard "
-        "%s)",
+        "%s; %u sample(s))",
         on ? "on" : "off", why, aW, aH, g.eyeW, g.eyeH, set ? static_cast<uint32_t>(set->rooms.size()) : atlasRooms,
-        set ? mb(set->bytes) : 0.0, past ? "yes" : "no");
+        set ? mb(set->bytes) : 0.0, past ? "yes" : "no", compAtlasSamples);
 }
 void comp_drop() {
     compNow.reset();
@@ -90,18 +94,28 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
     std::vector<std::pair<std::shared_ptr<Companion>, D3D12_RESOURCE_DESC>> toMake;
     for (const auto& [r, room] : atlas) {
         if (compNow)
-            if (const auto it = compNow->rooms.find(r); it != compNow->rooms.end() &&
-                                                        it->second->roomGen == room.generation &&
-                                                        it->second->w == 2 * w && it->second->h == h) {
+            if (const auto it = compNow->rooms.find(r);
+                it != compNow->rooms.end() && it->second->roomGen == room.generation && it->second->w == 2 * w &&
+                it->second->h == h && it->second->samples == std::max(1u, room.samples)) {
                 set->rooms[r] = it->second;
                 set->bytes += it->second->bytes;
                 continue;
             }
         // (from the room's record, copied under roomLock: never the game's resource, which another thread may be
         // releasing now)
+        // (a multisampled room's at its sample count: one mip, no UAV, as the room; recon: ace/multiview-msaa)
+        const uint32_t samples = std::max(1u, room.samples);
         const D3D12_RESOURCE_DESC d{
-            D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,         2ull * w, h, 1, 1, room.format, {1, 0},
-            D3D12_TEXTURE_LAYOUT_UNKNOWN,       room.flags};
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            0,
+            2ull * w,
+            h,
+            1,
+            1,
+            room.format,
+            {samples, 0},
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            samples > 1 ? room.flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : room.flags};
         auto c = std::make_shared<Companion>();
         c->hasClear = room.hasClear;
         c->clear = room.clear;
@@ -109,6 +123,7 @@ std::shared_ptr<CompSet> comp_make(const Geometry& g, uint32_t w, uint32_t h, bo
         c->roomGen = room.generation;
         c->w = 2 * w;
         c->h = h;
+        c->samples = samples;
         c->depth = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         c->bytes = alloc_bytes(device.Get(), d);
         fresh += c->bytes;
@@ -477,8 +492,35 @@ void comp_frame(Geometry& g) {
     }
     if (!device) return comp_out_size(g, nullptr, "no device yet", UpscaleOff::kNoDevice);
     const uint32_t aW = g.askedW ? g.askedW : g.focusW, aH = g.askedH ? g.askedH : g.focusH;
+    uint32_t atlasRooms = 0;
+    uint64_t atlasSig = 0;  // (the eye atlas's rooms, which ones: rooms of another size change nothing here)
+    bool msaa = false;
+    uint32_t atlasSamples = 1;
+    AcquireSRWLockShared(&roomLock);
+    for (const auto& [r, room] : rooms)
+        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) {
+            ++atlasRooms, msaa = msaa || room.samples > 1;
+            atlasSamples = std::max(atlasSamples, room.samples);
+            uint64_t x = reinterpret_cast<uintptr_t>(r) ^ (room.generation * 0x9E3779B97F4A7C15ull);
+            x = (x ^ (x >> 31)) * 0xBF58476D1CE4E5B9ull;  // (order-free: a sum of each room's mix)
+            atlasSig += x ^ (x >> 29);
+        }
+    ReleaseSRWLockShared(&roomLock);
+    liveAtlasSig.store(atlasSig, std::memory_order_relaxed);  // (a held pass tried again once the rooms change)
+    liveAtlasMsaa.store(msaa, std::memory_order_relaxed);     // (slice-1 mode: not with MSAA rooms unless its switch)
+    // (a live change of the game's sample count is a rooms change: the set made again at the new count, drop-first)
+    if (compAtlasSamples != atlasSamples && msaa && compMsaaOn.load(std::memory_order_relaxed))
+        logf(
+            "d3d12 multiview: focus textures: the eye atlas's rooms at %u sample(s) (were %u): focus textures made at "
+            "their sample count (ace_multiview_focus_textures_msaa=1)",
+            atlasSamples, compAtlasSamples);
+    compAtlasSamples = atlasSamples;
     // (below DLAA: always focus textures, drawn at the share of the output's size; their UV is 0..1, slice 1's not)
-    const float share = comp_share(g);
+    float share = comp_share(g);
+    // (the game's MSAA: the focus views take it too, no focus modes below DLAA: drawn at the full size; recon:
+    // ace/multiview-msaa)
+    const bool msaaShare = msaa && share < 1.0f && !upMsaaCheckOffForTests.load(std::memory_order_relaxed);
+    if (msaaShare) share = 1.0f;
     bool need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH) || share < 1.0f;
     const bool forLive = !need && liveWantsSet;  // (live eyes: the eyes' own call needs the focus views' apart)
     need = need || liveWantsSet;
@@ -495,32 +537,19 @@ void comp_frame(Geometry& g) {
             need = focus_textures_needed(g.eyeW, g.eyeH, aW, aH) || (liveWantsSet && !compTooSmallOld.load());
         }
     }
-    uint32_t atlasRooms = 0;
-    uint64_t atlasSig = 0;  // (the eye atlas's rooms, which ones: rooms of another size change nothing here)
-    bool msaa = false;
-    AcquireSRWLockShared(&roomLock);
-    for (const auto& [r, room] : rooms)
-        if (room.width == 2ull * g.eyeW && room.height == g.eyeH) {
-            ++atlasRooms, msaa = msaa || room.samples > 1;
-            uint64_t x = reinterpret_cast<uintptr_t>(r) ^ (room.generation * 0x9E3779B97F4A7C15ull);
-            x = (x ^ (x >> 31)) * 0xBF58476D1CE4E5B9ull;  // (order-free: a sum of each room's mix)
-            atlasSig += x ^ (x >> 29);
-        }
-    ReleaseSRWLockShared(&roomLock);
-    liveAtlasSig.store(atlasSig, std::memory_order_relaxed);  // (a held pass tried again once the rooms change)
-    liveAtlasMsaa.store(msaa, std::memory_order_relaxed);     // (slice-1 mode: not with MSAA rooms)
-    if (upMsaaCheckOffForTests.load(std::memory_order_relaxed)) msaa = false;
-    if (need && msaa) {  // (MSAA rooms: their resolves and depth copies aren't made for focus textures yet)
+    if (upMsaaCheckOffForTests.load(std::memory_order_relaxed) || compMsaaOn.load(std::memory_order_relaxed))
+        msaa = false;    // (multisampled rooms take focus textures of their sample count; held only by the off switch)
+    if (need && msaa) {  // (MSAA rooms with the off switch: the focus views stay in slice 1 at its capped size)
         if (!compMsaaSaid || compNow) {
             compMsaaSaid = true;
             comp_say(false,
-                     "multisampled rooms: the focus views stay in slice 1 at its capped size (focus textures for MSAA "
-                     "are a later step)",
+                     "multisampled rooms: the focus views stay in slice 1 at its capped size "
+                     "(ace_multiview_focus_textures_msaa=0)",
                      g, aW, aH, compNow.get(), false, atlasRooms);
         }
         if (compNow) comp_drop();
         need = false;
-        if (liveWantsSet) liveSetWhy = "multisampled rooms (focus textures for MSAA are a later step)";
+        if (liveWantsSet) liveSetWhy = "multisampled rooms (ace_multiview_focus_textures_msaa=0)";
     } else if (!msaa) {
         compMsaaSaid = false;
     }
@@ -733,16 +762,20 @@ void comp_frame(Geometry& g) {
         g.companion = true;
     }
     comp_out_size(g, compNow.get(),
-                  msaa          ? "multisampled rooms (the game's MSAA): focus textures can't take them"
-                  : compRefused ? "the focus textures refused (a reader can't take them)"
-                  : tooSmall    ? tooSmall
-                  : !compNow    ? "the focus textures not made (yet)"
-                                : nullptr,
-                  msaa          ? UpscaleOff::kMsaa
-                  : compRefused ? UpscaleOff::kTexturesRefused
-                  : tooSmall    ? UpscaleOff::kTooSmall
-                  : !compNow    ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
-                                : UpscaleOff::kNone);
+                  msaa               ? "multisampled rooms (the game's MSAA): ace_multiview_focus_textures_msaa=0"
+                  : compRefused      ? "the focus textures refused (a reader can't take them)"
+                  : tooSmall         ? tooSmall
+                  : !compNow && need ? "the focus textures not made (yet)"
+                  : msaaShare ? "multisampled rooms (the game's MSAA): its MSAA on the focus views, no focus modes"
+                  : !compNow  ? "the focus textures not made (yet)"
+                              : nullptr,
+                  msaa               ? UpscaleOff::kMsaa
+                  : compRefused      ? UpscaleOff::kTexturesRefused
+                  : tooSmall         ? UpscaleOff::kTooSmall
+                  : !compNow && need ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
+                  : msaaShare        ? UpscaleOff::kMsaa
+                  : !compNow         ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
+                                     : UpscaleOff::kNone);
 }
 
 namespace impl {

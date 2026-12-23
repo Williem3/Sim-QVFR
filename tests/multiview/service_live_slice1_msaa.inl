@@ -165,18 +165,21 @@ for (const UINT samples : {2u, 4u}) {
         std::puts(line);
         check(rungOk, "live slice 1 under MSAA: the eyes live into multisampled rooms, slice 1 as at launch");
     }
-    // Control: the off switch (the rule before): multisampled rooms refuse slice-1 mode, the focus textures
-    // aren't made for MSAA, so the launch size holds.
+    // Control: the off switches (the rule before): multisampled rooms refuse slice-1 mode and take no focus
+    // textures, so the launch size holds.
     mv::set_live_slice1_msaa(false);
+    mv::set_focus_textures_msaa(false);
     const Picture heldPic = msFrames(0.5, 1.0, "msaa slice 1: the off switch");
     const bool heldLive = liveAt(mv::live_eye_size(kEye, kEye, 0.5, 0.5).w);
     const int heldEyes = differ(msLaunch.s0, heldPic.s0);
     std::printf(
-        "d3d12 multiview gate live-slice1 msaa control: %ux, ace_multiview_live_slice1_msaa=0: live=%d, "
+        "d3d12 multiview gate live-slice1 msaa control: %ux, ace_multiview_live_slice1_msaa=0 and "
+        "ace_multiview_focus_textures_msaa=0: live=%d, "
         "eyes differ from the launch size %d -> %s\n",
         samples, heldLive ? 1 : 0, heldEyes, !heldLive && heldEyes == 0 ? "FAIL as it must" : "CHECK");
     check(!heldLive && heldEyes == 0, "live slice 1 under MSAA control: the off switch holds the launch size");
     mv::set_live_slice1_msaa(true);
+    mv::set_focus_textures_msaa(true);
     if (!sharesOk) log_print("d3d12 multiview: live eyes", msLogAt);
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);

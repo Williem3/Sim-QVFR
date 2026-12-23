@@ -837,6 +837,10 @@ void set_live_holds_off(bool on);
 void set_resolve_census(bool on);
 void set_msaa_trace(bool on);
 void set_live_slice1_msaa(bool on);
+// [experiment] ace_multiview_focus_textures_msaa (live, 1 by default, an off switch): multisampled rooms take focus
+// textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the
+// focus image by our box resolve); 0 keeps the focus views in slice 1 at its capped size, as before. Logged on a change.
+void set_focus_textures_msaa(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

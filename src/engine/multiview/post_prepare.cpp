@@ -512,8 +512,9 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
                     }
                     // (a colour room the final pass reads as the scene copy keeps that rule: a 2D view of its top mip)
                     const bool sceneRule = sceneTex && colour_rank(room.format) > 0;
+                    const Companion* cc = comp_of(s, rec.resource);
                     CompView cv = comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips,
-                                                room.samples);
+                                                room.samples, cc ? cc->samples : 1);
                     if ((comp_old(kCompOldView) || sceneRule) && !topMip2d(rec))
                         cv = {CompViewFit::kRefused, false, 0,
                               sceneRule ? "a colour room the scene copy stands for, read other than at its top mip "
@@ -603,8 +604,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (plan.comp && rec.kind == 1 && rec.resource && room_of(rec.resource, &room) && !sceneTakes(rec, room)) {
                 Companion* c = comp_of(s, rec.resource);  // (the guard above found each one)
                 D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-                const CompView cv =
-                    comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips, room.samples);
+                const CompView cv = comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips,
+                                                  room.samples, c ? c->samples : 1);
                 if (!c || !comp_srv(*c, rec, v, &cv) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
                     why = "focus textures: a focus texture we can't view";
                     break;
@@ -654,8 +655,8 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             if (rec.kind == 1 && rec.resource && room_of(rec.resource, &room) && !sceneTakes(rec, room)) {
                 Companion* c = comp_of(s, rec.resource);  // (as the first table: plan.comp is set with upTex)
                 D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-                const CompView cv =
-                    comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips, room.samples);
+                const CompView cv = comp_view_fit(rec.hasDesc ? &rec.srv : nullptr, is_typeless(room.format), room.mips,
+                                                  room.samples, c ? c->samples : 1);
                 if (!c || !comp_srv(*c, rec, v, &cv) || !safe_srv(kSiteRemake, c->tex.Get(), &v)) {
                     why = "focus textures: a focus texture we can't view";
                     break;

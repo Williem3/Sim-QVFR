@@ -12,6 +12,7 @@
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/state_hooks.h"
 #include "engine/multiview/logic_check.h"
+#include "engine/multiview/focus_frame.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -284,6 +285,15 @@ void set_live_slice1_msaa(bool on) {
                   "game's resolves resized by the mod's rules, the focus views in slice 1); a mod reads it as "
                   "SQVFR_MV12_LIVE_MSAA_OFFERED 1"
                 : "off: multisampled rooms refuse slice-1 mode, the launch size holds under MSAA as before",
+             on ? 1 : 0);
+}
+
+void set_focus_textures_msaa(bool on) {
+    if (compMsaaOn.exchange(on) != on)
+        logf("d3d12 multiview: focus textures under MSAA %s (ace_multiview_focus_textures_msaa=%d)",
+             on ? "on: multisampled rooms take focus textures of their sample count, the focus image by our box "
+                  "resolve"
+                : "off: under MSAA the focus views stay in slice 1 at its capped size, as before",
              on ? 1 : 0);
 }
 

@@ -492,7 +492,15 @@ pass and switches them in. What each side does:
   is used; rooms of another size change nothing; a check that finds every texture reused and no room added or removed
   keeps the set and its epoch: `focus textures: rooms checked again: every texture of set N reused, ...`). They
   are made past the memory guard, never smaller: `focus textures: on|off: <why> (asked WxH per view, eye WxH, N
-  rooms, M MB, past the guard yes|no)` (past the guard only when something new was made), counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
+  rooms, M MB, past the guard yes|no; S sample(s))` (past the guard only when something new was made; S the eye
+  atlas's rooms' most samples). Multisampled rooms (the game's MSAA; appended 2026-12-22, `[experiment]
+  ace_multiview_focus_textures_msaa`, live, 1 by default) get focus textures at their own sample count (one mip, no
+  UAV, their format and flags), drawn into as into the rooms; copies and resolves between rooms and slice-1 fills are
+  made between their textures, and the focus image is our box resolve of the set. A live sample-count change is a
+  rooms change: the set is made again at the new count (both room generations' textures while the game keeps both).
+  The game's own resolve made again for the focus views ((b)) and the MSAA depth fill aren't made inside focus
+  textures yet: with a set in use the focus views get the box resolve and the eye's screen masks. With the key 0 the
+  focus views stay in slice 1 at its capped size under MSAA, as before. Counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
   the player the focus size needs more video memory than is free: the ACE mod's headset notice). A creation that
   fails lets the whole set go and draws slice 1 at its capped size (`focus textures: NOT made (<why>, hr 0x...) ...`,
   `SQVFR_MV12_FOCUS_TEXTURES_FAILED`, once per failed size), asked again at a size change, when the eye atlas's rooms

@@ -368,6 +368,7 @@ struct LiveSettings {
     // [experiment] ace_multiview_resolve_census, _msaa_trace (dev keys, live, 0 by default), _live_slice1_msaa (live, 1
     // by default: an off switch)
     bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
+    bool mvFocusTexturesMsaa = true;  // [experiment] ace_multiview_focus_textures_msaa (live, 1: an off switch)
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
     // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
     bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;

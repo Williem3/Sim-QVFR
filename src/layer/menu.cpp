@@ -91,6 +91,7 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     m.drawnW = static_cast<int>(u.drawnW), m.drawnH = static_cast<int>(u.drawnH);
     m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
     m.capped = u.capped && u.askedW > 0 && u.askedH > 0;
+    m.capMsaa = m.capped && u.msaa;
     m.askedW = static_cast<int>(u.askedW), m.askedH = static_cast<int>(u.askedH);
     using A = MenuFocusMode::GameAa;
     m.gameAa = u.msaa || d.gameAa == SQVFR_GAME_AA_MSAA ? A::Msaa

@@ -259,14 +259,17 @@ bool comp_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UI
         if (b.bottom > b.top) b.bottom = std::min<UINT>(b.bottom, b.top + (cd->h > y ? cd->h - y : 0));
         if (b.right <= b.left || b.bottom <= b.top) return false;
     }
+    // (multisampled textures copy only whole: no box; recon: ace/multiview-msaa)
+    const bool ms = cs->samples > 1;
+    if (ms && (!whole || cs->w != cd->w || cs->h != cd->h)) return comp_skip(kCompSkipMip), false;
     comp_need(l, s, *cs, D3D12_RESOURCE_STATE_COPY_SOURCE);
     comp_need(l, s, *cd, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION d1{cd->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         s1{cs->tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    if (!safe_copy(kSiteSliceCopy, d1, whole ? 0 : x, whole ? 0 : y, 0, s1, &b)) return false;
+    if (!safe_copy(kSiteSliceCopy, d1, whole ? 0 : x, whole ? 0 : y, 0, s1, ms ? nullptr : &b)) return false;
     {
         Own own;
-        copyRegionOriginal(l, &d1, whole ? 0 : x, whole ? 0 : y, 0, &s1, &b);
+        copyRegionOriginal(l, &d1, whole ? 0 : x, whole ? 0 : y, 0, &s1, ms ? nullptr : &b);
     }
     compCopies.fetch_add(1, std::memory_order_relaxed);
     bump(kSliceCopies);
@@ -341,6 +344,30 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
         return single("a resolve from a texture outside the room (slice 1 not written)");
     if (!slice1_kept(state_of(l)))
         return single("the GPU profile's P2 or the ghost bisect's slice-1 phase (slice 1 not kept)");
+    if (ListState& s = state_of(l); s.comp) {  // (focus textures: the resolve between the two rooms' own, whole)
+        Companion *cd = comp_of(s, dst), *cs = comp_of(s, src);
+        if (!cd || !cs || dstSub || srcSub || cd->w != cs->w || cd->h != cs->h) {
+            comp_skip(cd && cs ? kCompSkipMip : kCompSkipNoTexture);
+            return single("a resolve between rooms whose focus textures can't take it (a mip past 0, or none)");
+        }
+        if (!safe_resolve(kSiteSliceResolve, cd->tex.Get(), 0, cs->tex.Get(), 0, format))
+            return single("a resolve between focus textures refused by the validation");
+        comp_need(l, s, *cs, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        comp_need(l, s, *cd, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        {
+            Own own;
+            resolveOriginal(l, cd->tex.Get(), 0, cs->tex.Get(), 0, format);
+        }
+        compCopies.fetch_add(1, std::memory_order_relaxed);
+        bump(kSliceResolves);
+        if (intoSlice0) note_write(&s, dst, true, nullptr, nullptr, src);
+        if (say(kSayResolve, 2))
+            logf(
+                "d3d12 multiview: post: a resolve of room texture %p into room texture %p (%u samples, fmt %d) made "
+                "between their focus textures too (%ux%u)",
+                static_cast<void*>(src), static_cast<void*>(dst), rs.samples, static_cast<int>(format), cs->w, cs->h);
+        return;
+    }
     const FocusStore fd = focus_store(dst, rd), fs = focus_store(src, rs);
     const UINT dst1 = fd.sub(dstSub), src1 = fs.sub(srcSub);
     if (!safe_resolve(kSiteSliceResolve, fd.resource, dst1, fs.resource, src1, format))

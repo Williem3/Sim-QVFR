@@ -268,15 +268,18 @@ struct CompView {
     UINT plane = 0;
     const char* why = nullptr;
 };
+// `compSamples`: the focus texture's sample count (a multisampled one is made at its room's: recon: ace/multiview-msaa).
 inline CompView comp_view_fit(const D3D12_SHADER_RESOURCE_VIEW_DESC* v, bool roomTypeless, uint32_t roomMips,
-                              uint32_t roomSamples) {
+                              uint32_t roomSamples, uint32_t compSamples = 1) {
     CompView out;
-    if (roomSamples > 1) return out.why = "a multisampled room (its focus texture is single-sample)", out;
+    if (roomSamples > 1 && compSamples != roomSamples)
+        return out.why = "a multisampled room (its focus texture is single-sample)", out;
     const uint32_t mips = roomMips ? roomMips : 1;
     UINT most = 0, levels = mips;
     float clamp = 0.0f;
     if (!v) {
         if (roomTypeless) return out.why = "a default view of a typeless room (no format to read it in)", out;
+        out.ms = roomSamples > 1;  // (a multisampled room's default view: the whole multisampled texture)
     } else if (v->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
         most = v->Texture2D.MostDetailedMip, levels = v->Texture2D.MipLevels, out.plane = v->Texture2D.PlaneSlice;
         clamp = v->Texture2D.ResourceMinLODClamp;

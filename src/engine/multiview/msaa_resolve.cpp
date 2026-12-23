@@ -168,7 +168,8 @@ void msaa_again(List* l, ListState& s) {
     if (s.comp && comp_old(kCompOldMsaaSkip)) return comp_skip(kCompSkipMaskMsaa);  // (the tests' control)
     const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
     if (!pipe || !pipe->shape.found) return;  // (its msaa line said why at its recognition)
-    // (counted only for a recognised resolve, never for every dispatch; never with a set: MSAA rooms keep slice 1)
+    // (counted only for a recognised resolve, never for every dispatch; with multisampled focus textures in use not made
+    // again for them yet: (a) our box resolve of the set stands in; recon: ace/multiview-msaa)
     if (s.comp) return comp_skip(kCompSkipMsaaResolve);
     const dxil::MsaaResolveShape& r = pipe->shape;
     ID3D12Resource* traceScene = nullptr;  // (the trace: the multisampled scene colour once its binding is read)
