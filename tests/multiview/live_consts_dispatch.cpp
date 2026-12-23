@@ -866,16 +866,23 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         sline.find("dispatch 4x4x1 let through") != std::string::npos && sline.find("census") == std::string::npos;
     mv::set_live_constants({other});
     const bool scopedRoomLive = frames(0.75, 1);
-    const bool scopedRoomSaid =
-        !log_last_here("the game's upscaler call (the mod's scope) writes a room texture").empty();
+    const bool scopedRoomSaid =  // (its own no-rule line, though the shader was named outside a scope above)
+        !log_last_here("the game's upscaler call (the mod's scope) writes a room texture; writes").empty();
     scoped = false;
     const bool unopened = !mv::live_upscaler_scope(r.list.Get(), false);  // (a close without an open: refused)
-    const bool scopeOk = scopedLive && scopedNamed && !scopedRoomLive && scopedRoomSaid && unopened;
+    // A scope left open (never closed) ends with the list's Reset: the eye-shaped pass recorded after it holds.
+    mv::live_upscaler_scope(r.list.Get(), true);
+    mv::set_live_constants({other});
+    const bool afterResetLive = frames(0.75, 2);
+    const bool afterResetGone = !mv::live_upscaler_scope(r.list.Get(), false);
+    const bool scopeOk =
+        scopedLive && scopedNamed && !scopedRoomLive && scopedRoomSaid && unopened && !afterResetLive && afterResetGone;
     std::printf(
         "d3d12 multiview gate live-upscaler scope: an eye-shaped pass inside the scope: live=%d, named=%d; a room pass "
-        "inside it: live=%d, said=%d; a close without an open refused=%d -> %s\n",
+        "inside it: live=%d, said=%d; a close without an open refused=%d; a scope left open ended by the list's "
+        "Reset: live after=%d, gone=%d -> %s\n",
         scopedLive ? 1 : 0, scopedNamed ? 1 : 0, scopedRoomLive ? 1 : 0, scopedRoomSaid ? 1 : 0, unopened ? 1 : 0,
-        scopeOk ? "PASS" : "CHECK");
+        afterResetLive ? 1 : 0, afterResetGone ? 1 : 0, scopeOk ? "PASS" : "CHECK");
     check(scopeOk, "live upscaler scope: the game's upscaler call let through, a room written inside it still held");
     std::printf(
         "d3d12 multiview gate live-upscaler scope control: the same eye-shaped pass outside the scope, live=%d -> %s\n",

@@ -85,7 +85,8 @@ void live_describe(std::string& out, ID3D12Resource* r) {
     out += one;
 }
 void live_unruled_dispatch_say(const ListState& s, uint64_t h, const UINT (&groups)[3], const char* why) {
-    if (!live_unruled_first(h ^ kLiveStageCs)) return;
+    // (a hold inside the mod's scope has its own once-key: never swallowed by the same shader named outside one)
+    if (!live_unruled_first(h ^ kLiveStageCs ^ (s.liveUpscaler ? 1ull << 45 : 0))) return;
     liveUnruledNamed.fetch_add(1, std::memory_order_relaxed);
     uint32_t n[3] = {};
     threads_of(s.gamePso, n);
