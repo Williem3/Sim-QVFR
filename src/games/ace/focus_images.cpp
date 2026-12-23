@@ -42,6 +42,8 @@ static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_
 #endif
 #include "../game_notice.h"
 #include "dlaa_notice.h"
+#include "framegen_notice.h"
+#include "game_aa.h"
 #include "focus_textures_notice.h"
 #include "fingerprint_gate.h"
 #include "live_focus_size.h"
@@ -1094,14 +1096,18 @@ bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region&
 }
 // Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second. Called from
 // frame_end, set_eye_scale and the menu's dlss_state on their own threads: one at a time.
-ace::LiveEyesInputs live_inputs_now() {
+// `raw`: the same reading before the MSAA trial's override (what ACE really runs: the menu's and notices' words).
+ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     static std::mutex inputsLock;
     std::lock_guard<std::mutex> hold(inputsLock);
     static ace::LiveSeen evals, msaa;
-    static ace::LiveEyesInputs last;
+    static ace::LiveEyesInputs last, lastRaw;
     static ULONGLONG at = 0;
     const ULONGLONG now = GetTickCount64();
-    if (at && now - at < 250) return last;
+    if (at && now - at < 250) {
+        if (raw) *raw = lastRaw;
+        return last;
+    }
     at = now;
     ace::LiveEyesInputs in;
     in.framegen = mv.framegen;
@@ -1114,6 +1120,8 @@ ace::LiveEyesInputs live_inputs_now() {
     in.fsr = !in.dlssSeen && GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr;
     const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
     in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
+    lastRaw = in;
+    if (raw) *raw = in;
     in = ace::live_msaa_trial(in, mv.liveMsaaTrial);
     last = in;
     return in;
@@ -1198,6 +1206,48 @@ void dlaa_notice_check() {
                           ci.outWidth, ci.outHeight);
             simqvfr::games::game_notice(utf8_of(kNoticeDlaaBackTitle).c_str(), utf8_of(kNoticeDlaaBackLine).c_str(),
                                         3000);
+            break;
+        default:
+            break;
+    }
+}
+
+// ACE's DLSS while the multi-view draws (game_aa.h), checked a few times a second from frame_end: the menu's word for
+// ACE's anti-aliasing (dlss_state) and frame generation's notice (framegen_notice.h) read it. The notice when no DLSS of
+// ACE's evaluated for kNoDlssHoldMs with the multi-view drawing at every check, again only after it cleared and came
+// back; MSAA named only while its resolves are counted, FSR only from the FSR watch's own count of ACE's calls.
+std::atomic<uint8_t> noDlssNow{static_cast<uint8_t>(ace::NoDlss::kNotDrawing)};
+std::atomic<bool> gameFsrCalls{false};
+void no_dlss_check() {
+    static ace::NoDlssWatch watch;
+    static ace::FramegenNoticeState state;
+    static ace::LiveSeen fsrCalls;
+    static ULONGLONG checkedAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - checkedAt < 250 || !mv.table || !reaches(mv.table, &SqvfrD3D12MultiView::count)) return;
+    checkedAt = now;
+    const ace::NoDlss n = ace::no_dlss_step(watch, mv.table->count(SQVFR_MV12_DOUBLED_DRAWS),
+                                            simqvfr::focus_ngx::game_evaluations(), now);
+    noDlssNow.store(static_cast<uint8_t>(n), std::memory_order_relaxed);
+    gameFsrCalls.store(ace::live_running(fsrCalls, simqvfr::game_fsr::totals().gameDispatches, now),
+                       std::memory_order_relaxed);
+    switch (ace::framegen_notice_step(state, mv.framegen, n)) {
+        case ace::FramegenNoticeEvent::kFire: {
+            ace::LiveEyesInputs in;
+            live_inputs_now(&in);
+            simqvfr::logf(
+                "ace framegen: notice: no DLSS of ACE's evaluating for %.0f s while the multi-view draws%s: frame "
+                "generation's inputs come at its DLSS call, so no frames are generated; the headset notice says so "
+                "(shown %llu time(s) this session)",
+                ace::kNoDlssHoldMs / 1000.0, in.msaa ? " (its MSAA resolves counted)" : "",
+                static_cast<unsigned long long>(state.fired));
+            simqvfr::games::game_notice(utf8_of(kNoticeFramegenTitle).c_str(), utf8_of(kNoticeFramegenLine).c_str(),
+                                        10000);
+            break;
+        }
+        case ace::FramegenNoticeEvent::kClear:
+            simqvfr::logf("ace framegen: notice: cleared (%s)",
+                          mv.framegen ? "ACE's DLSS evaluates again" : "frame generation off");
             break;
         default:
             break;
@@ -1688,6 +1738,7 @@ public:
         if (!mv.table) return simqvfr::replay_probe_frame_end();
         dlaa_notice_check();
         focus_textures_notice_check();
+        no_dlss_check();
         live_eyes_frame();
         focus_size_now();  // (mv.sent: the size asked, or the one before while it waits for the one NGX budget)
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
@@ -1876,6 +1927,13 @@ public:
         out.focusRefusedScale = sd.refusedShare.load();  // (the mode NGX refused: DLAA until another is asked)
         if (mv.table && mv.liveEyes)  // why the eyes keep their launch size (set_eye_scale's hold), the menu's words
             out.liveHold = ace::live_eyes_hold_code(live_inputs_now());
+        if (mv.table) {  // the game's anti-aliasing as ACE runs it, for the menu's Focus views words
+            ace::LiveEyesInputs raw;
+            live_inputs_now(&raw);
+            out.gameAa = ace::game_aa_of(raw.msaa, raw.dlssSeen,
+                                         static_cast<ace::NoDlss>(noDlssNow.load(std::memory_order_relaxed)),
+                                         gameFsrCalls.load(std::memory_order_relaxed));
+        }
         out.focusWaitScale = sd.waitShare.load();        // (the mode asked that waits for the one NGX budget)
         out.focusWaitWhy = sd.waitWhy.load();
         if (out.focusWaitScale <= 0 && sd.makeWaitShare.load() > 0)  // (sent, its feature waits at its creation)

@@ -191,6 +191,16 @@ std::atomic<int> sweepDensity{0};  // the scripted size sweep's focus density (q
 
 void size_sweep_density(int percent) { sweepDensity.store(percent); }
 
+namespace {
+std::atomic<int> densitySent{0};
+}
+void live_density_sent(int percent) {
+    densitySent.store(percent, std::memory_order_relaxed);
+}
+int live_density_sent() {
+    return densitySent.load(std::memory_order_relaxed);
+}
+
 Views4Sizes views4_sizes(const wchar_t* ini, double focusFraction, double focusFractionY) {
     const double eyeScale = ini_int(ini, kEyeScale) / 100.0;
     const int peripheryPercent = ini_raw(ini, kPeripheryScale, 0);
@@ -734,6 +744,7 @@ void load_experiment() {
     // (set at launch: ACE sizes its targets once); the focus views take focus_percent and focus_density.
     if (experiment.replayCompose) {
         experiment.eyeScale = sizes.outer;
+        live_density_sent(static_cast<int>(std::lround(sizes.density * 100)));
         logf("experiment: API path: ACE's two eyes at the periphery's %.0f%% of the native eye; focus views %.0f%% x %.0f%% "
              "of the native eye (box %.0f%%, density from focus_density)",
              sizes.outer * 100, sizes.focus * 100, sizes.focus * 100, experiment.focusFraction.load() * 100);

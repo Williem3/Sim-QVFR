@@ -338,6 +338,13 @@ struct MenuFocusMode {
     FocusModeOff off = FocusModeOff::Unknown;
     int drawnW = 0, drawnH = 0, outW = 0, outH = 0;  // a focus view as drawn and as output (0: not known)
     int waitWhy = 0;  // Waiting: 1 this minute's limit, 2 this session's (until the next launch); +4 the focus size
+    // The game's anti-aliasing as the core sees it (multisampled eye rooms) or the mod says (SqvfrFocusDlssState::gameAa):
+    // under MSAA the row shows it and can't be changed, under FSR the held note says what is drawn. Unknown: as before.
+    enum class GameAa : uint8_t { Unknown, Dlss, Msaa, Fsr } gameAa = GameAa::Unknown;
+    // The focus views drawn smaller than asked (no focus textures: at most the eye's size), the size asked a view.
+    bool capped = false;
+    int askedW = 0, askedH = 0;
+    int densitySent = 0;  // the focus density (percent) the core was last given (0: not known): "(N% now)" only for it
 };
 // ACE's Four views with live eyes (MenuLaunch::peripheryDown): why the periphery keeps its launch size now (layer/menu.cpp,
 // from the core's hold and the mod's reason each draw). None: drawn at the size asked.

@@ -129,6 +129,19 @@
                                 const std::string msLine = log_last("focus upscale: off: multisampled rooms");
                                 const int msWrong = patWrong(msImg);
                                 const int msErr = errors("focus quality msaa");
+                                // (an asked size past the eye's, 96 a view: capped to the eye's 64, the cap and the
+                                // MSAA in the core's state for the headset menu; then back to 64)
+                                g.renderScale = 1.0f;
+                                record(true);
+                                velocityPass();
+                                if (afterVelocity) afterVelocity();
+                                finalUp();
+                                mv::frame_from(g, 3.0, 0);
+                                const mv::UpscaleState capState = mv::focus_upscale_state();
+                                const std::string capLine = log_last("focus cap: on:");
+                                for (int i = 0; i < 2; ++i) frameUp(0.5f);
+                                const bool capOk = msState.msaa && capState.msaa && capState.capped &&
+                                                   capState.askedW == 96 && capState.drawnW == 64 && !capLine.empty();
                                 msRoom.Reset();  // (released: the room dropped)
                                 for (int i = 0; i < 3; ++i) frameUp(0.5f);
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -144,7 +157,8 @@
                                                   msState.asked == 0.5f && !msLine.empty() && msSerials > 0 &&
                                                   msWrong == 0 && msErr == 0 && single.focusW == 32 &&
                                                   single.outW == 64 && singleState.off == mv::UpscaleOff::kNone &&
-                                                  singleWrong == 0 && singleErr == 0;
+                                                  singleWrong == 0 && singleErr == 0 && capOk &&
+                                                  !singleState.msaa && !singleState.capped;
                                 std::printf(
                                     "d3d12 multiview gate focus quality msaa: a 4x room alive (room=%d) at 50%%: drawn "
                                     "%u (out %u) scale %.2f, state off=%d asked %.2f, images %llu pattern_wrong=%d; "
@@ -155,6 +169,12 @@
                                     static_cast<int>(singleState.off), singleWrong, msErr, singleErr,
                                     msOk ? "PASS" : "CHECK (see the numbers)");
                                 std::printf("     log: %s\n", msLine.c_str());
+                                std::printf(
+                                    "     the core's menu state: msaa %d; asked 96: capped %d msaa %d asked %u drawn %u; "
+                                    "released: msaa %d capped %d\n     log: %s\n",
+                                    msState.msaa ? 1 : 0, capState.capped ? 1 : 0, capState.msaa ? 1 : 0,
+                                    capState.askedW, capState.drawnW, singleState.msaa ? 1 : 0,
+                                    singleState.capped ? 1 : 0, capLine.c_str());
                                 std::printf(
                                     "d3d12 multiview gate focus quality msaa control: the MSAA check left out, a 4x "
                                     "room alive: drawn %u (out %u) -> %s\n",

@@ -34,6 +34,7 @@
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
+#include "layer/config.h"
 #include "layer/layer.h"
 #include "layer/menu_features.h"
 #include "probe/hang_watch.h"
@@ -89,6 +90,26 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     if (!u.seen) return m;
     m.drawnW = static_cast<int>(u.drawnW), m.drawnH = static_cast<int>(u.drawnH);
     m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
+    m.capped = u.capped && u.askedW > 0 && u.askedH > 0;
+    m.askedW = static_cast<int>(u.askedW), m.askedH = static_cast<int>(u.askedH);
+    using A = MenuFocusMode::GameAa;
+    m.gameAa = u.msaa || d.gameAa == SQVFR_GAME_AA_MSAA ? A::Msaa
+               : d.gameAa == SQVFR_GAME_AA_FSR          ? A::Fsr
+               : d.gameAa == SQVFR_GAME_AA_DLSS         ? A::Dlss
+                                                        : A::Unknown;
+    {  // (the menu's words follow it: one line when it changes)
+        static A said = A::Unknown;
+        if (m.gameAa != said) {
+            said = m.gameAa;
+            static const char* const kAa[] = {"not said (the menu's words as before)", "DLSS",
+                                              "MSAA (the Focus views row shows it, fixed)",
+                                              "FSR (the held note says focus modes need its DLSS)"};
+            logf(
+                "settings menu: focus views: the game's anti-aliasing reads as %s (the core's multisampled rooms %d, "
+                "the mod's word %d)",
+                kAa[static_cast<int>(said)], u.msaa ? 1 : 0, d.gameAa);
+        }
+    }
     const double asked = askedPercent / 100.0;
     using O = mv12::UpscaleOff;
     // The mode asked waits for the mod's budget on its DLSS creations (SqvfrFocusDlssState::focusWaitScale; 0 from a mod
@@ -417,8 +438,11 @@ void menu_open(int64_t now) {
             FocusDlssState d;
             if (FocusImages* images = focus_images())
                 images->dlss_state(d);
-            if (menu.model.launch.apiMultiView)  // the Focus views mode as the core runs it now (the row and its note)
+            // The Focus views mode as the core runs it now (the row and its note).
+            if (menu.model.launch.apiMultiView) {
                 menu.model.focusMode = menu_focus_mode(menu.model.values.dlss.focusScale, d);
+                menu.model.focusMode.densitySent = live_density_sent();
+            }
             if (menu.model.launch.peripheryDown)  // why the periphery keeps its launch size now (its row and note)
                 menu.model.peripheryHold = menu_periphery_hold(d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.

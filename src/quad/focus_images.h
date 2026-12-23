@@ -183,6 +183,7 @@ struct FocusDlssState {
     float focusWaitScale = 0;     // a focus mode asked that waits for the mod's budget on its DLSS creations (0: none)
     int focusWaitWhy = 0;         // ... held by: 1 this minute's limit, 2 this session's; +4: the focus size waits;
                                   // +8 (with 4): the size and the mode wait together
+    int gameAa = 0;               // the game's anti-aliasing as the mod sees it (SQVFR_GAME_AA_*; 0: not said)
 };
 
 class FocusImages {

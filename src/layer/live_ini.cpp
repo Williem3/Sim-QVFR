@@ -363,6 +363,7 @@ void live_apply(const LiveSettings& l) {
             const double bx = std::clamp(boxX, 0.05, 0.6), by = std::clamp(boxY, 0.05, 0.6);
             images->set_size(std::clamp(wanted.focus / experiment.replayEyeShareX / bx, 0.5, 12.0) * bx,
                              std::clamp(wanted.focusHeight / experiment.replayEyeShareY / by, 0.5, 12.0) * by, 0);
+            live_density_sent(static_cast<int>(std::lround(wanted.density * 100)));
         }
         images->set_box(boxX, boxY);
         // Periphery texture match; [experiment] replay_periphery_mip_bias (development builds) sets the mip levels
