@@ -985,7 +985,8 @@ void focus_size_now() {
         return;
     }
     const uint64_t nowMs = GetTickCount64();
-    const bool sizeRested = ace::size_rested(mv.sizeRest, asked, nowMs);
+    const uint64_t restMs = ace::size_rest_ms(mv.sent, asked);  // (a shrink shown by the crop rests longer)
+    const bool sizeRested = ace::size_rested(mv.sizeRest, asked, nowMs, restMs);
     float sent = 1.0f, pending = 1.0f;
     uint64_t since = 0;
     {
@@ -1038,7 +1039,7 @@ void focus_size_now() {
             "ace multiview: live focus size: %.1f%% x %.1f%% of the eye sent after it stood %llu ms (both eyes' "
             "creations kept for it)",
             asked.box * asked.scale * 100, ace::box_y_of(asked) * ace::scale_y_of(asked) * 100,
-            static_cast<unsigned long long>(ace::kSizeRestMs));
+            static_cast<unsigned long long>(restMs));
         mv.sent = asked;
         mv.sizeRest = {};
         mv.sizeSentMs = nowMs;

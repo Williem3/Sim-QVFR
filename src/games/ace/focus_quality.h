@@ -236,6 +236,19 @@ struct SizeRest {
 inline bool same_size(const LiveFocusSize& a, const LiveFocusSize& b) {
     return a.box == b.box && box_y_of(a) == box_y_of(b) && a.scale == b.scale && scale_y_of(a) == scale_y_of(b);
 }
+// A change that only shrinks the box against the size drawn (neither way larger, the density the same): the crop shows
+// it at once (FocusImage::drawnBox), so its real size can wait longer: width then height set one after the other (the
+// run of 2026-12-22 20:33: 1.0 s from the last width step to the first height step, menu steps 0.1-0.4 s apart) rest
+// as one change and cost one pair. A change that grows a way, or moves the density, keeps kSizeRestMs.
+constexpr uint64_t kShrinkRestMs = 2500;
+inline bool size_only_shrinks(const LiveFocusSize& sent, const LiveFocusSize& asked) {
+    const double sx = sent.box, sy = box_y_of(sent), ax = asked.box, ay = box_y_of(asked);
+    return ax <= sx && ay <= sy && (ax < sx || ay < sy) && asked.scale == sent.scale &&
+           scale_y_of(asked) == scale_y_of(sent);
+}
+inline uint64_t size_rest_ms(const LiveFocusSize& sent, const LiveFocusSize& asked) {
+    return size_only_shrinks(sent, asked) ? kShrinkRestMs : kSizeRestMs;
+}
 // Each frame with the size asked: true once it stood restMs.
 inline bool size_rested(SizeRest& r, const LiveFocusSize& asked, uint64_t nowMs, uint64_t restMs = kSizeRestMs) {
     if (!r.seen || !same_size(r.asked, asked)) r.asked = asked, r.since = nowMs, r.seen = true;
@@ -257,7 +270,8 @@ inline JointDecision joint_decision(bool sizeMoves, bool sizeRested, bool modeDi
 // At DLAA a new output size is made only once the core asked it this long: going from slice 1 to focus textures the
 // core first draws a capped size for its own 500 ms settle, then the size asked; a feature for that first size would
 // be thrown away (and charged) half a second later. Below DLAA the core keeps the set in use until the new one is made,
-// and a mode change (the output kept) has rested already: both made at once. The eye has nothing yet: at once.
+// and a mode change (the output kept) has rested already: both made at once. At the start too (the eye has nothing
+// yet): a launch focus that doesn't fit slice 1 is drawn capped while its focus textures settle.
 constexpr uint64_t kOutputRestMs = 600;
 struct KeyRest {
     FeatureKey key;
@@ -269,7 +283,7 @@ inline bool key_rested(KeyRest& r, const FeatureKey& want, const FeatureKey& hav
     if (!r.seen || !(r.key == want)) r.key = want, r.since = nowMs, r.seen = true;
     const bool dlaa = want.w == want.ow && want.h == want.oh;
     const bool outputMoves = have.ow != want.ow || have.oh != want.oh;
-    return !have.ow || !dlaa || !outputMoves || nowMs >= r.since + restMs;
+    return !dlaa || !outputMoves || nowMs >= r.since + restMs;
 }
 
 // A replaced feature is kept as a spare only while the process's video memory is under 90% of the OS's budget; a
