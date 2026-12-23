@@ -35,6 +35,7 @@ bool multiview_framegen_view(int view, games::FramegenView& out) {
     out.jitter[0] = v.jitter[0];
     out.jitter[1] = v.jitter[1];
     out.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    out.frameTimeMs = v.frameTimeMs;
     return true;
 }
 

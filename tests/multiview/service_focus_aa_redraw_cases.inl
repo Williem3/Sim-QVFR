@@ -244,6 +244,123 @@
                                           : "CHECK (copied from a state "
                                             "not set by the list)");
                     check(refusedOk, "framegen: an input whose state the list didn't set is refused, nothing copied");
+                    // (mot and dep rest in COPY_SOURCE here: the first case's barriers after its arm)
+                    // 2d: the game's own FSR trigger (SQVFR_FOCUS_AA_GAME_FSR, its told vector scale): eye 1's vectors
+                    // made render px by the scale pass on the game's list (RG16F), its frame delta kept (2-100 ms);
+                    // with no flag (the DLSS arm) the same input is the plain copy, byte for byte. The list's heaps
+                    // set before (as FSR's dispatch leaves them): put back after. With none set: refused.
+                    ComPtr<ID3D12DescriptorHeap> fsrHeap;
+                    const D3D12_DESCRIPTOR_HEAP_DESC fhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
+                                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+                    r.device->CreateDescriptorHeap(&fhd, IID_PPV_ARGS(&fsrHeap));
+                    const auto armFsr = [&](bool flag, bool heaps, float frameMs) {
+                        r.allocator->Reset();
+                        r.list->Reset(r.allocator.Get(), nullptr);
+                        if (heaps) {
+                            ID3D12DescriptorHeap* h[] = {fsrHeap.Get()};
+                            r.list->SetDescriptorHeaps(1, h);
+                        }
+                        D3D12_RESOURCE_BARRIER fsB[2] = {};
+                        fsB[0].Transition = {mot.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                        fsB[1].Transition = {dep.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                        r.list->ResourceBarrier(2, fsB);
+                        mv::FocusAaInputs in;
+                        in.list = r.list.Get();
+                        in.eye = 1;
+                        in.colour = in.motion = mot.Get();
+                        in.depth = dep.Get();
+                        in.gameOutput = mot.Get();
+                        for (auto& base : in.inputBase) base[0] = kEye, base[1] = 0;
+                        in.basesGiven = true;
+                        in.inputSize[0] = 48, in.inputSize[1] = 40;
+                        in.sizeGiven = true;
+                        in.motionScale[0] = 0.5f, in.motionScale[1] = 0.25f;
+                        in.frameMs = frameMs;
+                        in.flags = flag ? mv::kFocusAaGameFsr : 0;
+                        mv::focus_aa_arm(in);
+                        for (D3D12_RESOURCE_BARRIER& fsX : fsB)
+                            fsX.Transition = {fsX.Transition.pResource, 0, fsX.Transition.StateAfter,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE};
+                        r.list->ResourceBarrier(2, fsB);
+                        r.list->Close();
+                        ID3D12CommandList* lists[] = {r.list.Get()};
+                        r.queue->ExecuteCommandLists(1, lists);
+                        r.wait();
+                    };
+                    (void)errors("framegen game fsr before");
+                    const mv::FramegenCounts s0 = mv::framegen_counts();
+                    armFsr(true, true, 11.1f);
+                    const int errS = errors("framegen game fsr scaled");
+                    const mv::FramegenCounts s1 = mv::framegen_counts();
+                    mv::FramegenView es;
+                    const bool gotS = mv::framegen_entry_for_tests(1, es);
+                    const DXGI_FORMAT sf = gotS && es.motion ? es.motion->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+                    int wrongS = -1;
+                    UINT fsW = 0, fsH = 0;
+                    if (gotS && sf == DXGI_FORMAT_R16G16_FLOAT) {
+                        const std::vector<uint8_t> fsM =
+                            read_sub0(r, es.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 4, fsW, fsH);
+                        wrongS = 0;
+                        for (UINT y = 0; y < fsH; ++y)
+                            for (UINT x = 0; x < fsW; ++x) {
+                                uint16_t fsHv[2];
+                                std::memcpy(fsHv, &fsM[(size_t(y) * fsW + x) * 4], 4);
+                                const float fsWant[2] = {float(x + kEye) * 0.5f, float(y + 1000) * 0.25f};
+                                wrongS += mv::fg_half(fsHv[0]) == fsWant[0] && mv::fg_half(fsHv[1]) == fsWant[1] ? 0 : 1;
+                            }
+                    }
+                    const bool msOk = gotS && es.frameTimeMs == 11.1f;
+                    // The DLSS arm (no flag), the same input: the plain copy, the source's format, byte for byte.
+                    armFsr(false, true, 11.1f);
+                    const int errP = errors("framegen plain arm");
+                    mv::FramegenView ep;
+                    const bool gotP = mv::framegen_entry_for_tests(1, ep);
+                    const DXGI_FORMAT pf = gotP && ep.motion ? ep.motion->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+                    int wrongP = -1;
+                    if (gotP && pf == DXGI_FORMAT_R32G32_FLOAT) {
+                        UINT fsPw = 0, fsPh = 0;
+                        const std::vector<uint8_t> fsM =
+                            read_sub0(r, ep.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 8, fsPw, fsPh);
+                        wrongP = 0;
+                        for (UINT y = 0; y < fsPh; ++y)
+                            for (UINT x = 0; x < fsPw; ++x) {
+                                float fsV2[2];
+                                std::memcpy(fsV2, &fsM[(size_t(y) * fsPw + x) * 8], 8);
+                                wrongP += fsV2[0] == float(x + kEye) && fsV2[1] == float(y + 1000) ? 0 : 1;
+                            }
+                    }
+                    const bool fsPlainOk = gotP && wrongP == 0 && ep.frameTimeMs == 0 && errP == 0;
+                    // No heaps set on the list: the scale pass couldn't put them back: refused, nothing copied.
+                    const mv::FramegenCounts nh0 = mv::framegen_counts();
+                    armFsr(true, false, 11.1f);
+                    const int errH = errors("framegen game fsr no heaps");
+                    const mv::FramegenCounts nh1 = mv::framegen_counts();
+                    const bool noHeapsOk =
+                        nh1.refusedOther == nh0.refusedOther + 1 && nh1.eyeCopies == nh0.eyeCopies && errH == 0;
+                    const bool scaledOk = gotS && s1.eyeCopies == s0.eyeCopies + 1 && fsW == 48 && fsH == 40 &&
+                                          wrongS == 0 && msOk && errS == 0;
+                    std::printf(
+                        "ace gate p1-eye-game-fsr: eye 1 told x 0.5,0.25: ours fmt %d %ux%u wrong=%d, frame ms %g; "
+                        "the DLSS arm fmt %d wrong=%d frame ms %g (plain, byte for byte); no heaps refused=%d; "
+                        "debug errors %d/%d/%d -> %s\n",
+                        static_cast<int>(sf), fsW, fsH, wrongS, gotS ? es.frameTimeMs : -1.0f, static_cast<int>(pf),
+                        wrongP, gotP ? ep.frameTimeMs : -1.0f, noHeapsOk ? 1 : 0, errS, errP, errH,
+                        scaledOk && fsPlainOk && noHeapsOk ? "PASS" : "CHECK (see the framegen lines in the log)");
+                    check(scaledOk, "framegen: the game's FSR arm's vectors made render px by its told scale (RG16F)");
+                    check(fsPlainOk, "framegen: the DLSS arm (no flag) stays the plain copy, byte for byte");
+                    check(noHeapsOk, "framegen: no heaps known on the list: the scale pass refuses, nothing copied");
+                    // Control: today's copy for every arm (what the DLSS arm still does) hands the game's FSR vectors
+                    // as they are: x not x 0.5, so frame generation would push by the wrong amount.
+                    const bool controlScaled = wrongP == 0 && pf != DXGI_FORMAT_R16G16_FLOAT;
+                    std::printf(
+                        "ace gate p1-eye-game-fsr control: the plain copy of the game's FSR input (today's rule): "
+                        "fmt %d, vectors as the game gives them (x %g where render px is %g) -> %s\n",
+                        static_cast<int>(pf), float(kEye), float(kEye) * 0.5f,
+                        controlScaled ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+                    check(controlScaled, "framegen control: the plain copy isn't render px for a told scale");
                     mv::set_framegen_for_tests(false);
                 }
                 // 3: the work queued in A, submitted in an earlier call than B's final pass

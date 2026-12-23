@@ -1,21 +1,44 @@
-// Frame generation on ACE's multi-view path takes its inputs at ACE's DLSS call: with no DLSS of ACE's evaluating (its
-// MSAA, its FSR, or its anti-aliasing off) no frames are generated. The pure rule of the headset notice that says so
-// (focus_images.cpp): shown once the no-DLSS hold stands (game_aa.h), again only after it cleared and came back. Tested
-// offline (tests/ace_dlaa_notice_test.cpp).
+// Frame generation on ACE's multi-view path takes its eyes' inputs at ACE's DLSS call or at its FSR dispatch at Native
+// AA: with neither (its MSAA, its anti-aliasing off) no frames are generated. The pure rules of the headset notice that
+// says so (focus_images.cpp), on the hold the other notices share (notice_hold.h), and of which hand-over can give the
+// inputs at the start. Tested offline (tests/ace_dlaa_notice_test.cpp).
 #pragma once
 
 #include <cstdint>
 
 #include "../../i18n.h"
 #include "game_aa.h"
+#include "notice_hold.h"
 
 namespace ace {
 
 // The notice's text (the overlay translates each line by its English).
 inline constexpr const wchar_t* kNoticeFramegenTitle = I18N(L"Frame generation: no frames now");
 inline constexpr const wchar_t* kNoticeFramegenLine =
-    I18N(L"Frame generation needs the game's DLSS (DLAA): no frames are generated now.");
+    I18N(L"Frame generation needs the game's DLSS at DLAA or its FSR at Native AA: no frames are generated now.");
 
+// Which hand-over can give frame generation its eyes' inputs: our observer after ACE's DLSS (focus_aa_dlss) or ACE's
+// FSR's (ace_focus_fsr). Null: one of them; else why neither.
+inline const char* framegen_eyes_missing(bool dlssObserver, bool fsrHandOver) {
+    return dlssObserver || fsrHandOver
+               ? nullptr
+               : "neither our observer after ACE's DLSS (focus_aa_dlss) nor ACE's FSR hand-over "
+                 "(ace_focus_fsr) runs";
+}
+// ... the rule before it (the tests' control): our observer after ACE's DLSS only.
+inline const char* framegen_eyes_missing_before(bool dlssObserver, bool) {
+    return dlssObserver ? nullptr : "focus_aa_dlss=0";
+}
+
+// The notice on the shared hold: judged only while frame generation's inputs are asked and the multi-view draws
+// (`now` not kNotDrawing: a pause or a load neither fires nor clears it); wrong while no DLSS of ACE's evaluates and its
+// FSR isn't handed at Native AA (`fsrNative`).
+inline HeldNoticeEvent framegen_notice_held(HeldNoticeState& s, bool framegen, NoDlss now, bool fsrNative,
+                                            uint64_t nowMs) {
+    return held_notice_step(s, framegen && now != NoDlss::kNotDrawing, now != NoDlss::kDlss && !fsrNative, nowMs);
+}
+
+// The rule before it (the tests' control): ACE's DLSS only, shown once.
 enum class FramegenNoticeEvent { kNone, kFire, kClear };
 struct FramegenNoticeState {
     bool shown = false;

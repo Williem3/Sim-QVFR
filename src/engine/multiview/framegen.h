@@ -21,6 +21,9 @@ struct FgEntry {
     bool depthStaged = false;
     const char* reactiveWhy = "";
     float coreShift[2] = {};  // a focus view's: focus quality's shift its image was drawn with (focus px), told too
+    float frameMs = 0;        // an eye's: the game's FSR frame delta handed with it (fg_frame_ms; 0: none)
+    bool scaled = false;      // an eye's: its vectors made render px by the scale pass (fg_eye_scale)
+    float scale[2] = {1, 1};  // ... by this scale
 };
 struct FgView {
     FgEntry ring[kFgRing];
@@ -33,7 +36,41 @@ struct FgNote {  // focus_aa's last output for an eye (under fg.lock)
     uint32_t w = 0, h = 0;
     int reset = 0;
     float density[2] = {1, 1};
+    // The box's origin in the eye (eye px) and its move this frame (focus px): the vector check's.
+    float origin[2] = {};
+    float shift[2] = {};
     bool fresh = false;  // set by focus_aa, taken by fg_focus_after
+};
+// The eyes' scale pass (fg_eye_scale): its pipeline and a ring of descriptors of its own (under fg.lock).
+constexpr uint32_t kFgScaleDescs = 64;  // 2 a pass: 32 passes before a slot is written again
+struct FgScalePass {
+    bool tried = false, ready = false;
+    std::string why;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    UINT step = 0, next = 0;
+    uint64_t passes = 0, refused = 0;
+    bool said[2] = {};
+};
+// The vector check ([experiment] mv12_framegen_vector_check, a diagnostic): a patch of an eye's ring and of its focus
+// view's, copied in our deferred list into a read-back buffer of ours, read a few frames later (under fg.lock).
+constexpr uint32_t kFgCheckSlots = 4, kFgCheckPatch = 16, kFgCheckPitch = 256,
+                   kFgCheckPatchBytes = kFgCheckPitch * kFgCheckPatch;  // (a 512-aligned placement)
+struct FgCheck {
+    ComPtr<ID3D12Resource> readback;  // kFgCheckSlots x 2 patches
+    uint8_t* mapped = nullptr;
+    struct Slot {
+        bool pending = false;
+        uint64_t frame = 0;  // the frame (+1) it was recorded in
+        int eye = 0;
+        DXGI_FORMAT format[2] = {};  // the eye ring's and the focus ring's vectors
+        float density[2] = {1, 1}, shift[2] = {};
+    } slots[kFgCheckSlots];
+    uint32_t next = 0;
+    ULONGLONG lastMs = 0;
+    uint64_t lines = 0, pass = 0, check = 0, still = 0;
+    bool failedSaid = false;
 };
 struct Fg {
     std::mutex lock;
@@ -51,6 +88,8 @@ struct Fg {
     uint64_t ownSeen[5] = {};
     bool shedding = false;  // the memory guard shed our rings (until it restores)
     uint64_t sheds = 0, focusWithoutEyes = 0;
+    FgScalePass scalePass;
+    FgCheck check;
 };
 extern Fg fg;
 

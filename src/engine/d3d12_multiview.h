@@ -181,6 +181,9 @@ struct Options {
     // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
     // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
     bool framegen = false;
+    // [experiment] mv12_framegen_vector_check (a diagnostic, off unless 1): every 5 s a patch of an eye's vectors and of
+    // its focus view's at the box's centre read back and compared (the line says PASS or CHECK).
+    bool framegenVectorCheck = false;
     // Focus textures ([experiment] ace_multiview_focus_textures, 0 by default): 1, when the asked focus size doesn't fit
     // slice 1 (the eye), each room of the eye atlas gets a one-slice texture of the focus views' own size (2 focusW x
     // focusH) beside it, every stereo draw split (the eyes into the room as bound, the focus views into these), the
@@ -477,6 +480,7 @@ struct FramegenView {
     bool fresh = false;
     int32_t reactiveBits = 0;
     int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+    float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
 };
 bool framegen_view(int view, FramegenView& out);
 struct FramegenCaps {

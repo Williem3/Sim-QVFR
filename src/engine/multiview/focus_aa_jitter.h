@@ -62,6 +62,8 @@ void proj_reset_for(ID3D12Device* d);
 bool proj_setup();
 void proj_read(const Geometry& g);
 bool proj_jitter(int eye, uint64_t frame, float (&out)[2], bool& cut, std::string& why);
+// After our own work in the game's list: the game's heaps, compute arguments, pipeline and graphics tables put back.
+void restore_after_ours(List* l, ListState& s);
 int aa_input_kind(DXGI_FORMAT f);
 inline void aa_not_run(int eye, const char* why) {
     aa_count(why);

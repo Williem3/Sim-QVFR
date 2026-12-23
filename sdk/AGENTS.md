@@ -1098,8 +1098,8 @@ pass and switches them in. What each side does:
   set 0), `motionScale` the `motionVectorScale` the game told FSR (FSR's convention is the core's:
   texel x scale = render pixels towards the frame before; a game that hands UV vectors tells the render size), and
   `jitter` in the core's convention (eye render pixels as the eye draws it, as an NGX evaluation is told): mind the
-  sign and any share your game doesn't draw. ACE tells FSR the negation of what it tells NGX (each phase of the same
-  Halton set negated) and draws half of x, so its mod hands `-x * 0.5, -y`; the core's `focus aa: focus view E
+  sign and any share your game doesn't draw. ACE draws half of x and the sign it tells FSR, so its mod hands
+  `x * 0.5, y`; the core's `focus aa: focus view E
   jitter: told ... measured ...` line (every 600th) checks it against the drawn projections. Tell which eye a game
   context serves from evidence (its textures' debug names in ACE, `_view0` / `_view1`), never from the order the
   contexts were made; one you can't tell is not handed, and two live contexts claiming one eye hand neither (decide
@@ -1121,6 +1121,19 @@ pass and switches them in. What each side does:
   ACE's FSR jitter handed as told, which equals the jitter the core measures from the drawn projections;
   `ace_focus_fsr_jitter_flip=1` negates it, the sign before), lines `ace focus fsr: ...`. Your game's sign: compare `told` and `measured` in the core's `focus aa: focus
   view E jitter: told X,Y eye px, measured X,Y` line; they must agree.
+  The same hand-over gives frame generation its eyes' inputs on this path (start `framegen` 1, see "Frame
+  generation's inputs from the service"): the core copies the dispatch's depth and vectors at that call and, for an arm
+  with `SQVFR_FOCUS_AA_GAME_FSR`, makes the vectors render pixels by the told `motionScale` (a compute pass on the
+  game's list right after its FSR dispatch returned, into an RG16F texture of its own; the list's descriptor heaps,
+  compute arguments, pipeline and graphics tables put back as the game's calls left them); every other arm stays the
+  plain copy. Set `frameMs` to the dispatch's `frameTimeDelta`: between 2 and 100 ms it is handed as the eyes'
+  `SqvfrFramegenView::frameTimeMs`, else 0 (the core's median). Hand nothing else for frame generation; an FSR
+  dispatch with no reactive mask gives the eyes none. Lines: `d3d12 multiview: framegen: eye E's vectors made render px
+  by the game's FSR told scale X,Y (...)` (once per eye), `framegen: eye E's inputs not copied this frame: its vectors
+  (the game's FSR, told scale X,Y) not made render px: <why>` (the list's heaps not known: they couldn't be put back).
+  ACE's mod: with frame generation on its FSR is still handed (`ace framegen: multi-view: the core supplies frame
+  generation's inputs (... ACE's FSR vectors and depth copied at its dispatch at Native AA ...)`), and its notice
+  `Frame generation: no frames now` shows only when neither ACE's DLSS evaluates nor its FSR is handed at Native AA.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
@@ -1284,7 +1297,11 @@ pass and switches them in. What each side does:
   rings let go ...`, `... restored ...`); frame generation then repeats the real frame. No eye copied within 90
   frames: no focus view is copied either (`framegen: focus view E's copy skipped: eye N not copied within 90 frames
   ...`). The reactive
-  mask is copied there and then (a game may clear its flags at the frame's end). The focus views' (views 2-3): focus_aa's
+  mask is copied there and then (a game may clear its flags at the frame's end). An arm with `SQVFR_FOCUS_AA_GAME_FSR`
+  (the game's own FSR, its told vector scale) has its vectors made render pixels into an RG16F ring texture instead of
+  copied ("Handing over the game's own FSR"); a start whose `focusAaMotionScale` isn't 1,1 still hands the eyes'
+  vectors as the game gives them (said once: `framegen: the start's focusAaMotionScale X,Y isn't 1,1 ...`). The
+  focus views' (views 2-3): focus_aa's
   own vectors (RG16F, focus pixels, towards the frame before with the box's move in: they end in the previous box) and
   depth, copied in its deferred list right after it ran; a frame whose focus history was reset (a box jump, a size
   change) is never fresh. Each view is handed over by the table's `framegen_view(view, &v)` (appended after
@@ -2670,6 +2687,7 @@ Put these under `[experiment]` in `sim-qvfr.ini` beside the launcher:
 | `framegen_debug=2` | Shows the push itself as colour (red across, green up and down). |
 | `framegen_capture=1` | **Ctrl+Alt+F** saves the generated eyes and the real frame beside them, plus the log's numbers. |
 | `framegen_automatic=0` | Fixed 2x: every other frame generated. Use it while you debug; Automatic switches on its own. |
+| `mv12_framegen_vector_check=1` | D3D12 multi-view path (where the head removal check of the D3D11 warp doesn't run): every 5 s an eye's vectors at its focus box's centre are read back beside its focus view's (`framegen: vector check ...: \|eye\| / \|focus\| R -> PASS \| CHECK \| still`). |
 
 | Tint (`framegen_debug=1`) | Meaning |
 | --- | --- |
@@ -3033,6 +3051,23 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   `[experiment] framegen_copy_before_release=1` / `0` forces it on or off for an A/B. Your own mod's reads of the
   game's swapchain images have the same trap: read the game's own render targets, never a released swapchain image.
 - **Field:** none.
+
+### Generated frames barely move, or drag: UV vectors taken as pixels (likely; under the game's FSR)
+
+Likely, not yet seen in a headset: found offline while bringing frame generation to AC EVO's FSR.
+
+- **See it:** frame generation runs, but the generated frames hardly move with the scene (the warp pushes by almost
+  nothing) or drag where the real frame moved.
+- **Log:** `framegen: the vectors are zero: no pixel moved over these slots ...` while driving, a low share
+  `moved` in `framegen: extrapolation: ...`, or on the D3D12 multi-view path `framegen: vector check ...: |eye| /
+  |focus| 0.0006 -> CHECK`.
+- **Cause:** FSR's vectors are scaled by the `motionVectorScale` the game tells it; a game that hands UV vectors tells
+  the render size (AC EVO: 1816,1458). Copied as they are, they are taken as render pixels: about a thousandth of
+  their real length.
+- **Fix:** hand the told scale (`SqvfrFocusAaInputs::motionScale` with `SQVFR_FOCUS_AA_GAME_FSR` on the multi-view
+  path: the core converts the eyes' copies); a mod answering `framegen_view` itself multiplies its vectors by the
+  scale before it hands them.
+- **Field:** `SqvfrFocusAaInputs::motionScale`, `SQVFR_FOCUS_AA_GAME_FSR`; `SqvfrFramegenView::motion` (render px).
 
 ## 12. When working on this as an agent
 
