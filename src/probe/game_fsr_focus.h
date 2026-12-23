@@ -142,8 +142,8 @@ struct EyeBook {
 // ---- what the game tells FSR, made the core's ----
 
 // FSR's jitter (render pixels) as the core's focus AA takes it (eye render pixels, the convention it measures from the
-// drawn projections, as NGX's): `sign` -1 when the game tells FSR the opposite sign of what it draws (ACE tells FSR
-// the negation of what it tells NGX: the same Halton set, each phase negated), `drawnX` the share of the x jitter the
+// drawn projections, as NGX's): `sign` -1 only for a game that tells FSR the opposite sign of what it draws (ACE
+// doesn't: with +1 the told jitter equals the core's measured one in both axes), `drawnX` the share of the x jitter the
 // game really draws (ACE's single-pass stereo: half). The vectors' scale as told: FSR's own (render pixels = texel x
 // scale, towards the frame before), which is the core's. False: a value not finite, or a zero scale (not used).
 struct CoreTold {

@@ -1103,6 +1103,13 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.focusCapped = fit.focusCapped;
     f.densityX = f.focusWidth * 100 / v.width;
     f.densityY = f.focusHeight * 100 / v.height;
+    // ACE's Four views: the focus views aren't in the launch's atlas row (slice 1 or textures of their own, any size the
+    // core can make): the core's own cap (focus_core_capped) says what is drawn, the launch layout nothing.
+    if (menu.launch.apiMultiView) {
+        f.focusCapped = false;
+        f.focusWidth = f.wantFocusWidth, f.focusHeight = f.wantFocusHeight;
+        f.densityX = f.densityY = v.density;
+    }
     // The game draws the launch's periphery until its next start, whatever is asked (display only: what is saved and
     // handed stays the asked value).
     if (menu.launch.peripheryNextStart && !f.peripheryCapped &&

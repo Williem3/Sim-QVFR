@@ -1082,6 +1082,46 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                             plainRow.find(L"(DLAA now)") != std::wstring::npos ? "FAIL as it must" : "CHECK");
                 check(plainRow.find(L"(DLAA now)") != std::wstring::npos,
                       "four views control: without the handover the held row says DLAA now");
+                // The 100% step: "Native AA" under the game's FSR (Native AA or below it), "DLAA" under its DLSS and
+                // when not said (an older mod); the other steps keep their names.
+                const std::wstring belowFull = row_of(state(A::FsrBelow, FocusModeOff::NoFocusAa, 100, false));
+                const std::wstring dlssFull = row_of(state(A::Dlss, FocusModeOff::None, 100, false));
+                const std::wstring unsaidFull = row_of(state(A::Unknown, FocusModeOff::None, 100, false));
+                const std::wstring nativeLow = row_of(state(A::FsrNative, FocusModeOff::None, 50, false));
+                const bool fullOk = belowFull == L"Native AA" && dlssFull == L"DLAA" && unsaidFull == L"DLAA" &&
+                                    nativeLow == L"Performance (50%)";
+                std::printf(
+                    "settings menu gate four views focus 100%% step: FSR below '%ls', DLSS '%ls', not said '%ls', FSR "
+                    "at 50%% '%ls' -> %s\n",
+                    belowFull.c_str(), dlssFull.c_str(), unsaidFull.c_str(), nativeLow.c_str(),
+                    fullOk ? "PASS" : "CHECK");
+                check(fullOk, "four views: the 100% step says Native AA under the game's FSR, DLAA under its DLSS");
+                // Focus density above the launch's (the MSAA drive: 200% asked, launched at less): multisampled focus
+                // textures drawing 100% of asked show no "(N% now)"; capped in slice 1 (2064 of 2400 drawn) the true
+                // share, 172%. Control: the launch layout's fit (the rule before, here a path without the core's
+                // multi-view) shows a "now" figure for the same 200%.
+                const auto density_of = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    return line_of(m, MenuItem::Density).value;
+                };
+                SettingsMenu texFull = state(A::Msaa, FocusModeOff::None, 100, false);
+                texFull.values.density = 200, texFull.focusMode.densitySent = 200;
+                SettingsMenu sliceCap = state(A::Msaa, FocusModeOff::None, 100, true);
+                sliceCap.values.density = 200, sliceCap.focusMode.densitySent = 200;
+                SettingsMenu launchRule = texFull;
+                launchRule.launch.apiMultiView = false;
+                const std::wstring texDensity = density_of(texFull), capDensity = density_of(sliceCap),
+                                   ruleDensity = density_of(launchRule);
+                const bool densityOk = texDensity == L"200%" && capDensity == L"200%  (172% now)";
+                std::printf(
+                    "settings menu gate four views density now: MSAA focus textures at 100%% of asked '%ls', capped in "
+                    "slice 1 '%ls' -> %s\n",
+                    texDensity.c_str(), capDensity.c_str(), densityOk ? "PASS" : "CHECK");
+                const bool ruleNow = ruleDensity.find(L"now)") != std::wstring::npos;
+                std::printf("settings menu gate four views density now control: the launch fit says '%ls' -> %s\n",
+                            ruleDensity.c_str(), ruleNow ? "FAIL as it must" : "CHECK");
+                check(densityOk && ruleNow,
+                      "four views: Focus density says '(N% now)' only when the core draws the focus smaller");
             }
             // The cap's rule (engine/multiview/focus_cap.h): published and logged at each change, the headset notice
             // the first MSAA cap of a session only; a cap while focus textures are being made ("passing") counts only

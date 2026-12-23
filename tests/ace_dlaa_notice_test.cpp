@@ -1,7 +1,7 @@
-// Offline check of ACE's multi-view DLAA notice (games/ace/dlaa_notice.h): it fires when ACE's DLSS renders below its
-// output (Quality: 1384x1111 for 2076x1667, as the f1d37 run), repeats while it stays there, clears at DLAA again, and
-// says nothing while ACE's DLSS isn't evaluating. Each rung prints its verdict line; the control shows a DLAA feature
-// never fires.
+// Offline check of ACE's multi-view DLAA notice (games/ace/dlaa_notice.h, the hold of notice_hold.h): it fires once ACE's
+// DLSS has rendered below its output (Quality: 1384x1111 for 2076x1667, as the f1d37 run) for the hold, repeats while it
+// stays there, clears once DLAA has stood, and a menu or a load (no evaluations) neither fires nor clears it. Each rung
+// prints its verdict line; the control shows the rule before re-firing on each menu-to-track trip.
 #include <cstdio>
 #include <initializer_list>
 
@@ -14,37 +14,100 @@
 
 namespace {
 
-void notice_checks() {
+// One check every 250 ms through a list of stretches: how long, whether ACE's DLSS evaluates, whether it is below DLAA.
+struct DlaaStretch {
+    uint64_t ms;
+    bool evaluating, below;
+};
+struct DlaaRun {
+    int fires = 0, repeats = 0, clears = 0;
+    uint64_t firstFireMs = 0, stoodMs = 0, fired = 0;
+};
+DlaaRun dlaa_run(std::initializer_list<DlaaStretch> run, bool oldRule = false) {
     ace::DlaaNoticeState s;
-    using E = ace::DlaaNoticeEvent;
-    // DLAA running: nothing; Quality: fires once; repeats a minute on; back at DLAA: clears.
-    const bool dlaa = ace::dlss_below_output(true, 2076, 1667, 2076, 1667, true);
-    const bool quality = ace::dlss_below_output(true, 1384, 1111, 2076, 1667, true);
-    const E e0 = ace::dlaa_notice_step(s, dlaa, 1000);
-    const E e1 = ace::dlaa_notice_step(s, quality, 2000);
-    const E e2 = ace::dlaa_notice_step(s, quality, 2250);
-    const E e3 = ace::dlaa_notice_step(s, quality, 62000);
-    const E e4 = ace::dlaa_notice_step(s, dlaa, 63000);
-    const E e5 = ace::dlaa_notice_step(s, dlaa, 64000);
-    const bool pass = !dlaa && quality && e0 == E::kNone && e1 == E::kFire && e2 == E::kNone && e3 == E::kRepeat &&
-                      e4 == E::kClear && e5 == E::kNone && s.fired == 1;
+    bool oldBelow = false;
+    DlaaRun out;
+    uint64_t t = 1000;
+    for (const DlaaStretch& st : run)
+        for (uint64_t end = t + st.ms; t < end; t += 250) {
+            const bool below =
+                ace::dlss_below_output(true, st.below ? 1384 : 2076, st.below ? 1111 : 1667, 2076, 1667, true);
+            if (oldRule) {  // (the rule before: below and evaluating from this check alone)
+                const bool now = below && st.evaluating;
+                if (now && !oldBelow && !out.fires++) out.firstFireMs = t;
+                out.clears += !now && oldBelow;
+                oldBelow = now;
+                continue;
+            }
+            const ace::DlaaNoticeEvent e = ace::dlaa_notice_step(s, st.evaluating, below, t);
+            if (e == ace::DlaaNoticeEvent::kFire) {
+                if (!out.fires++) out.firstFireMs = t;
+                out.stoodMs = s.stoodMs;
+            }
+            out.repeats += e == ace::DlaaNoticeEvent::kRepeat;
+            out.clears += e == ace::DlaaNoticeEvent::kClear;
+        }
+    out.fired = s.fired;
+    return out;
+}
+
+void notice_checks() {
+    // Quality on track: shown once after the hold, again each minute while it stays; DLAA standing 3 s clears it.
+    const DlaaRun held = dlaa_run({{70000, true, true}, {3000, true, false}});
+    const bool heldOk = held.fires == 1 && held.firstFireMs == 1000 + ace::kNoticeHoldMs &&
+                        held.stoodMs == ace::kNoticeHoldMs && held.repeats == 1 && held.clears == 1 && held.fired == 1;
+    // Menu-to-track trips at Quality (3 s on track, 5 s in a menu: no evaluations), five times: never shown, never
+    // cleared; shown once on track, then five trips: still once, never cleared.
+    const DlaaRun trips = dlaa_run({{3000, true, true},
+                                    {5000, false, false},
+                                    {3000, true, true},
+                                    {5000, false, false},
+                                    {3000, true, true},
+                                    {5000, false, false},
+                                    {3000, true, true},
+                                    {5000, false, false},
+                                    {3000, true, true},
+                                    {5000, false, false}});
+    const DlaaRun shownTrips = dlaa_run({{7000, true, true},
+                                         {5000, false, false},
+                                         {3000, true, true},
+                                         {5000, false, false},
+                                         {3000, true, true},
+                                         {5000, false, false},
+                                         {3000, true, true}});
+    const bool tripsOk = trips.fires == 0 && trips.clears == 0 && shownTrips.fires == 1 && shownTrips.clears == 0;
+    // A real later change: shown, DLAA 1 s (not cleared), DLAA 3 s (cleared), Quality again 7 s: shown a second time.
+    const DlaaRun later = dlaa_run(
+        {{7000, true, true}, {1000, true, false}, {1000, true, true}, {3000, true, false}, {7000, true, true}});
+    const bool laterOk = later.fires == 2 && later.clears == 1 && later.fired == 2;
+    const bool pass = heldOk && tripsOk && laterOk;
     std::printf(
-        "ace gate dlaa-notice: DLAA=%d Quality=%d; events none/fire/none/repeat/clear/none = %d/%d/%d/%d/%d/%d "
-        "fired=%llu -> %s\n",
-        dlaa ? 1 : 0, quality ? 1 : 0, static_cast<int>(e0), static_cast<int>(e1), static_cast<int>(e2),
-        static_cast<int>(e3), static_cast<int>(e4), static_cast<int>(e5), static_cast<unsigned long long>(s.fired),
-        pass ? "PASS" : "CHECK (fired, repeated or cleared wrong)");
-    check(pass, "dlaa notice: fires below DLAA, repeats each minute while there, clears at DLAA again");
-    // Control: a DLAA feature (render = output) all along never fires.
-    ace::DlaaNoticeState c;
-    bool anyFire = false;
-    for (uint64_t t = 0; t < 200000; t += 250)
-        anyFire = ace::dlaa_notice_step(c, ace::dlss_below_output(true, 2076, 1667, 2076, 1667, true), t) !=
-                      ace::DlaaNoticeEvent::kNone ||
-                  anyFire;
-    std::printf("ace gate dlaa-notice control: DLAA all along fired=%d -> %s\n", anyFire ? 1 : 0,
-                anyFire ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
-    check(!anyFire, "dlaa notice control: DLAA never fires");
+        "ace gate dlaa-notice: held Quality fires %d at %llu ms (stood %llu ms) repeats %d clears %d; menu-to-track "
+        "trips fire %d clear %d, after shown fire %d clear %d; DLAA 1 s then 3 s then Quality fires %d clears %d -> "
+        "%s\n",
+        held.fires, static_cast<unsigned long long>(held.firstFireMs), static_cast<unsigned long long>(held.stoodMs),
+        held.repeats, held.clears, trips.fires, trips.clears, shownTrips.fires, shownTrips.clears, later.fires,
+        later.clears, pass ? "PASS" : "CHECK (fired, repeated or cleared wrong)");
+    check(pass,
+          "dlaa notice: the FSR notice's hold: a menu-to-track trip neither fires nor clears, a real change does");
+    // Control: the rule before (below and evaluating from the last check) on the same trips: a notice each trip.
+    const DlaaRun oldTrips = dlaa_run({{3000, true, true},
+                                       {5000, false, false},
+                                       {3000, true, true},
+                                       {5000, false, false},
+                                       {3000, true, true},
+                                       {5000, false, false},
+                                       {3000, true, true},
+                                       {5000, false, false},
+                                       {3000, true, true},
+                                       {5000, false, false}},
+                                      true);
+    std::printf("ace gate dlaa-notice control: the rule before on the same trips fires %d clears %d -> %s\n",
+                oldTrips.fires, oldTrips.clears, oldTrips.fires >= 5 ? "FAIL as it must" : "CHECK");
+    check(oldTrips.fires >= 5, "dlaa notice control: the rule before re-fires on each menu-to-track trip");
+    // DLAA all along never fires.
+    const DlaaRun dlaa = dlaa_run({{200000, true, false}});
+    check(dlaa.fires == 0 && dlaa.clears == 0, "dlaa notice: DLAA all along never fires");
     // Not evaluating (ACE's DLSS off: FSR, MSAA) or no feature seen: not below; a Balanced/Performance feature: below.
     check(
         !ace::dlss_below_output(true, 1384, 1111, 2076, 1667, false) &&
