@@ -171,7 +171,9 @@ void msaa_again(List* l, ListState& s) {
     // (counted only for a recognised resolve, never for every dispatch; never with a set: MSAA rooms keep slice 1)
     if (s.comp) return comp_skip(kCompSkipMsaaResolve);
     const dxil::MsaaResolveShape& r = pipe->shape;
+    ID3D12Resource* traceScene = nullptr;  // (the trace: the multisampled scene colour once its binding is read)
     const auto refuse = [&](const char* why) {
+        msaa_trace_again(l, s, pipe->hash, why, traceScene);  // ([experiment] ace_multiview_msaa_trace: once a reason)
         msaaF.refused.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(msaaF.lock);
@@ -243,6 +245,7 @@ void msaa_again(List* l, ListState& s) {
                 static_cast<unsigned long long>(pipe->hash), tableN, places.param[0], places.param[1], places.param[2],
                 places.param[3]);
     }
+    traceScene = rec[0].resource;
     Room ms{}, dr{};
     ID3D12Resource* depthRoom = msaaDepthRoom.load(std::memory_order_relaxed);
     if (rec[0].kind != 1 || !room_of(rec[0].resource, &ms) || ms.samples < 2)
@@ -295,6 +298,7 @@ void msaa_again(List* l, ListState& s) {
         std::lock_guard<std::mutex> lock(msaaF.lock);
         const char* why = nullptr;
         if (!msaa_ours(od, why)) {
+            msaa_trace_again(l, s, pipe->hash, why, traceScene);
             msaaF.why = why;
             if (say(kSayMsaaAgain, 24))
                 logf("d3d12 multiview: post: msaa: the game's resolve not made again for the focus views: %s", why);

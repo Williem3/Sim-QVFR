@@ -358,6 +358,29 @@
                         }
                     return off;
                 };
+                {  // The resolve census (ace_multiview_resolve_census): off, nothing named (the control); on, this
+                    // resolve of a 4x room into a room named once with its kinds and sample count, slice 1 as off.
+                    constexpr char kNeedle[] = "resolve census: first: room ";
+                    mv::set_resolve_census(false);
+                    const int offWrong = resolveRecord();
+                    const bool offNamed = !log_last_here(kNeedle).empty();
+                    mv::set_resolve_census(true);
+                    const int onWrong = resolveRecord();
+                    const std::string line = log_last_here(kNeedle);
+                    mv::set_resolve_census(false);
+                    const bool named = line.find("4 samples") != std::string::npos &&
+                                       line.find("-> room ") != std::string::npos &&
+                                       line.find(", whole,") != std::string::npos;
+                    const bool censusOk = named && onWrong == offWrong && errors("resolve census") == 0;
+                    std::printf(
+                        "d3d12 multiview gate msaa resolve census: named=%d (room -> room, 4 samples, whole), slice 1 "
+                        "differs on %d / off %d -> %s\n",
+                        named ? 1 : 0, onWrong, offWrong, censusOk ? "PASS" : "CHECK");
+                    check(censusOk, "resolve census: a game's resolve named once, nothing it resolves changed");
+                    std::printf("d3d12 multiview gate msaa resolve census control: the key off, named=%d -> %s\n",
+                                offNamed ? 1 : 0, !offNamed ? "FAIL as it must" : "CHECK");
+                    check(!offNamed, "resolve census: the control: off, no resolve is named");
+                }
                 mv::set_stages(mv::kStagePost, true);
                 const uint64_t resolves0 = mv::count(mv::kSliceResolves);
                 const int offOn = resolveRecord();

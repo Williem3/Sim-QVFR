@@ -29,6 +29,8 @@
 #include "engine/multiview/start.h"
 #include "engine/multiview/frame_checks.h"
 #include "engine/multiview/focus_frame.h"
+#include "engine/multiview/msaa_diag.h"
+#include "engine/d3d12_multiview_msaa_diag.h"
 
 namespace simqvfr::mv12 {
 
@@ -79,7 +81,9 @@ void live_ask(const Geometry& g) {
     const char* slice1Refused = live_slice1_refused(
         liveSlice1Key.load(std::memory_order_relaxed), doublingOn.load(std::memory_order_relaxed),
         focusCullMode.load(std::memory_order_relaxed) != 0 && !splitOff.load(std::memory_order_relaxed),
-        liveAtlasMsaa.load(std::memory_order_relaxed), oneCall != 0);
+        live_slice1_msaa_counts(liveAtlasMsaa.load(std::memory_order_relaxed),
+                                liveSlice1MsaaTrial.load(std::memory_order_relaxed)),
+        oneCall != 0);
     if (oneCall && liveStickyOneCall.exchange(false, std::memory_order_relaxed) &&
         liveSticky.load(std::memory_order_relaxed) == static_cast<int>(LiveHold::kPass) && hold == LiveHold::kPass) {
         liveSticky.store(0, std::memory_order_relaxed);  // (the one-call draw's hold: the set path serves it now)
@@ -281,6 +285,7 @@ void frame(const Geometry& given) {
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
     twin_boost_frame();
+    msaa_diag_frame();  // (the resolve census's per-second line, with its key)
     if (n == 1) {
         size_t queued;
         {

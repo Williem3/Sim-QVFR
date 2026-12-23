@@ -8,6 +8,7 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/list_hooks.h"
+#include "engine/multiview/msaa_diag.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -349,10 +350,17 @@ void STDMETHODCALLTYPE writeImmediateHook(ID3D12GraphicsCommandList2* l, UINT n,
 void STDMETHODCALLTYPE ibHook(List* l, const D3D12_INDEX_BUFFER_VIEW* v);
 // Focus groups: the list's calls that a recorded focus draw can't be moved across and that nothing else of ours hooks:
 // the group drawn first (`Why`); `Breaks`: state we don't follow after it (nothing recorded in that list since).
+// (the resolve census: ResolveSubresourceRegion is seen only here, while these hooks are in)
+inline void resolve_census_region(ID3D12GraphicsCommandList1* l, ID3D12Resource* dst, UINT dstSub, UINT x, UINT y,
+                                  ID3D12Resource* src, UINT srcSub, D3D12_RECT* rect, DXGI_FORMAT format,
+                                  D3D12_RESOLVE_MODE) {
+    if (!ownCalls && !passing) resolve_census(l, dst, dstSub, src, srcSub, format, true, rect, x, y);
+}
 template <int Id, uint8_t Why, bool Breaks, class I, class... A>
 struct GroupHook {
     static inline void(STDMETHODCALLTYPE* original)(I*, A...) = nullptr;
     static void STDMETHODCALLTYPE hook(I* l, A... a) {
+        if constexpr (Id == 12) resolve_census_region(l, a...);
         if (!ownCalls && opts.focusTextures) {
             ListState& s = state_of(l);
             if (s.grp.draws) group_flush(l, s, Why);

@@ -102,6 +102,9 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_census", 0, ini) != 0;
     l.mvLiveComputePass = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_compute_pass", 1, ini) != 0;
     l.mvLiveHoldsOff = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_holds_off", 0, ini) != 0;
+    l.mvResolveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_resolve_census", 0, ini) != 0;
+    l.mvMsaaTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_trace", 0, ini) != 0;
+    l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 0, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
@@ -629,6 +632,9 @@ void load_experiment() {
     mv12::set_live_census(settings.mvLiveCensus);
     mv12::set_live_compute_pass(settings.mvLiveComputePass);
     mv12::set_live_holds_off(settings.mvLiveHoldsOff);
+    mv12::set_resolve_census(settings.mvResolveCensus);
+    mv12::set_msaa_trace(settings.mvMsaaTrace);
+    mv12::set_live_slice1_msaa(settings.mvLiveSlice1Msaa);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
     mv12::set_focus_group(settings.mvFocusGroup);
     mv12::set_focus_quality_keys(settings.mvFocusUpscale, settings.mvFocusJitter, settings.mvFocusMip);

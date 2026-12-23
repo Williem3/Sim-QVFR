@@ -7,6 +7,7 @@
 #include "focus_quality.h"
 #include "live_constants.h"
 #include "live_eyes.h"
+#include "live_msaa_trial.h"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -87,6 +88,7 @@ struct Multiview {
     bool post = false;                   // the focus image is ACE's final output (stage post)
     bool liveEyes = false;               // the core's live eyes offered (set_eye_region, drawn_eye_region)
     bool liveRegion = false;             // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
+    bool liveMsaaTrial = false;          // [experiment] ace_live_msaa_trial (live_msaa_trial.h)
     std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
     ace::LiveFocusSize size;             // the box and density the player asks (set_size and set_box, live)
     // ... and those the frames are drawn with: a size that changes the output waits for the one NGX budget (frame_end)
@@ -1111,6 +1113,7 @@ ace::LiveEyesInputs live_inputs_now() {
     in.fsr = !in.dlssSeen && GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr;
     const simqvfr::focus_ngx::LiveDlssStats st = simqvfr::focus_ngx::live_dlss_stats();
     in.mvUnknown = st.mvUnknown != 0;  // (for the session: the detour said which scale once)
+    in = ace::live_msaa_trial(in, mv.liveMsaaTrial);
     last = in;
     return in;
 }
@@ -1450,6 +1453,12 @@ public:
                 mv.liveEyes = start.liveEyes != 0;
                 if (mv.liveEyes) {
                     give_live_constants(t);
+                    mv.liveMsaaTrial = read_uint(ini, L"ace_live_msaa_trial", 0) != 0;
+                    if (mv.liveMsaaTrial)
+                        simqvfr::log_line(
+                            "ace multiview: live eyes: msaa trial on (ace_live_msaa_trial=1): while ACE's MSAA "
+                            "resolves run, its MSAA hold and its no-DLSS-seen hold don't apply; the picture may be "
+                            "wrong (ACE's resolves and AA history stay at the launch size)");
                     // ACE's own DLAA told each evaluation's region (its jitter in the region's pixels, a reset on a
                     // change): no feature of ours, its handle untouched.
                     mv.liveRegion = reaches(t, &SqvfrD3D12MultiView::list_eye_region);
