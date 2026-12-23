@@ -443,8 +443,10 @@ void framegen_checks() {
     check(pass, "fsr framegen: frame generation on doesn't stop ACE's FSR hand-over");
     // Control: the rule before (frame generation on: nothing handed) on the same dispatch refuses it.
     const bool before = ace::fsr_hand_before_framegen(false, true, 0, true) == H::kHanded;
-    std::printf("ace fsr-focus gate framegen-hand control: the rule before, framegen=1: handed=%d -> %s\n",
-                before ? 1 : 0, before ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
+    std::printf(
+        "ace fsr-focus gate framegen-hand control: the rule before (kept as documentation), framegen=1: "
+        "handed=%d -> %s\n",
+        before ? 1 : 0, before ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
     check(!before, "fsr framegen control: the rule before refuses with frame generation on");
 }
 

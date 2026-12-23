@@ -10,6 +10,7 @@
 #include "live_msaa_trial.h"
 
 #include <windows.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -145,6 +146,25 @@ FocusDlss fd;
 constexpr uint64_t kRetireEvaluations = 64;
 
 }  // namespace
+
+// An NVIDIA adapter among DXGI's (asked once): only there can ACE run its DLSS, and so our observer after it.
+static bool nvidia_adapter_present() {
+    static const bool present = [] {
+        Microsoft::WRL::ComPtr<IDXGIFactory1> f;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return true;  // (not known: as if it could run, as before)
+        bool any = false;
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> a;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i, a.Reset()) {
+            DXGI_ADAPTER_DESC1 d{};
+            if (SUCCEEDED(a->GetDesc1(&d)) && d.VendorId == 0x10DE) any = true;
+        }
+        simqvfr::logf("ace framegen: %s NVIDIA adapter among this PC's (DXGI): %s", any ? "an" : "no",
+                      any ? "our observer after ACE's DLSS can run (frame generation's eyes from ACE's DLSS)"
+                          : "ACE has no DLSS here, so ACE's FSR hand-over alone may give frame generation its eyes");
+        return any;
+    }();
+    return present;
+}
 
 const SqvfrD3D12MultiView* multiview_framegen() {
     return mv.framegen && reaches(mv.table, &SqvfrD3D12MultiView::framegen_view) &&
@@ -1466,7 +1486,7 @@ void fsr_focus_step(ULONGLONG now) {
 }
 void no_dlss_check() {
     static ace::NoDlssWatch watch;
-    static ace::HeldNoticeState state;
+    static ace::FramegenNoticeState state;
     static ace::LiveSeen fsrCalls;
     static ULONGLONG checkedAt = 0;
     const ULONGLONG now = GetTickCount64();
@@ -1478,29 +1498,36 @@ void no_dlss_check() {
     gameFsrCalls.store(ace::live_running(fsrCalls, simqvfr::game_fsr::totals().gameUpscales, now),
                        std::memory_order_relaxed);
     fsr_focus_step(now);
-    switch (ace::framegen_notice_held(state, mv.framegen, n, fsrUpscales.load(std::memory_order_relaxed), now)) {
-        case ace::HeldNoticeEvent::kFire: {
+    // Frame generation's notice: no DLSS of ACE's and no FSR at Native AA, or no eye inputs copied by the core lately
+    // (whatever ACE runs: a hand-over that doesn't reach it), while the multi-view draws.
+    const bool fsrNative = fsrUpscales.load(std::memory_order_relaxed);
+    bool eyesCopied = true;
+    if (const SqvfrD3D12MultiView* t = multiview_framegen()) {
+        SqvfrFramegenCaps caps{sizeof(SqvfrFramegenCaps)};
+        t->framegen_caps(&caps);
+        eyesCopied = caps.vectors != 0;
+    }
+    const bool dlss = n == ace::NoDlss::kDlss, drawing = n != ace::NoDlss::kNotDrawing;
+    const bool wrong = (!dlss && !fsrNative) || !eyesCopied;
+    static uint32_t lines = 0;
+    switch (ace::framegen_notice_judge(state, mv.framegen, drawing, wrong, now)) {
+        case ace::FramegenNoticeEvent::kFire: {
             ace::LiveEyesInputs in;
             live_inputs_now(&in);
-            if (line_budget(state.lines, ace::kNoticeLines, "ace framegen: notice"))
+            if (line_budget(lines, ace::kNoticeLines, "ace framegen: notice"))
                 simqvfr::logf(
-                    "ace framegen: notice: neither ACE's DLSS evaluating nor its FSR handed at Native AA for %.0f s "
-                    "while the multi-view draws%s: frame generation's eye inputs come at one of their calls, so no "
-                    "frames are generated; the headset notice says so (shown %llu time(s) this session)",
-                    state.stoodMs / 1000.0, in.msaa ? " (its MSAA resolves counted)" : "",
-                    static_cast<unsigned long long>(state.fired));
-            [[fallthrough]];
-        }
-        case ace::HeldNoticeEvent::kRepeat:
+                    "ace framegen: notice: no frame generation inputs for %.0f s while the multi-view draws: %s%s; "
+                    "no frames are generated, the headset notice says so (shown %llu time(s) this session)",
+                    ace::kNoDlssHoldMs / 1000.0, ace::framegen_notice_why(dlss, fsrNative, sd.on, eyesCopied),
+                    in.msaa ? " (its MSAA resolves counted)" : "", static_cast<unsigned long long>(state.fired));
             simqvfr::games::game_notice(utf8_of(kNoticeFramegenTitle).c_str(), utf8_of(kNoticeFramegenLine).c_str(),
                                         10000);
             break;
-        case ace::HeldNoticeEvent::kClear:
-            if (line_budget(state.lines, ace::kNoticeLines, "ace framegen: notice"))
-                simqvfr::logf(
-                    "ace framegen: notice: cleared (ACE's DLSS evaluates, or its FSR is handed at Native AA, "
-                    "again for %.0f s)",
-                    state.stoodMs / 1000.0);
+        }
+        case ace::FramegenNoticeEvent::kClear:
+            if (line_budget(lines, ace::kNoticeLines, "ace framegen: notice"))
+                simqvfr::logf("ace framegen: notice: cleared (%s)",
+                              !mv.framegen ? "frame generation off" : "its eye inputs reach the core again");
             break;
         default:
             break;
@@ -1680,15 +1707,15 @@ public:
         // player's focus_aa, on by default on this path) and an eye hand-over: our observer after ACE's DLSS
         // (focus_aa_dlss, through set_focus_upscaler) or ACE's FSR's (ace_focus_fsr). Any missing: the multi-view path
         // can't hand frame generation vectors, so the default is the replay, whose NGX hooks copy ACE's DLSS vectors.
-        const char* providerWhy = !offered        ? "this core has no multi-view service"
-                                  : !coreFramegen ? "this core has no framegen_view (an older core)"
-                                  : !reaches(offered, &SqvfrD3D12MultiView::set_focus_upscaler)
-                                      ? "this core has no set_focus_upscaler"
-                                  : read_uint(ini, L"ace_multiview_post", 1) == 0 ? "ace_multiview_post=0"
-                                  : read_uint(ini, L"focus_aa", 1) == 0
-                                      ? "focus_aa=0"
-                                      : ace::framegen_eyes_missing(read_uint(ini, L"focus_aa_dlss", 1) != 0,
-                                                                   read_uint(ini, L"ace_focus_fsr", 1) != 0);
+        const char* providerWhy =
+            !offered        ? "this core has no multi-view service"
+            : !coreFramegen ? "this core has no framegen_view (an older core)"
+            : !reaches(offered, &SqvfrD3D12MultiView::set_focus_upscaler) ? "this core has no set_focus_upscaler"
+            : read_uint(ini, L"ace_multiview_post", 1) == 0               ? "ace_multiview_post=0"
+            : read_uint(ini, L"focus_aa", 1) == 0
+                ? "focus_aa=0"
+                : ace::framegen_eyes_missing(read_uint(ini, L"focus_aa_dlss", 1) != 0, nvidia_adapter_present(),
+                                             read_uint(ini, L"ace_focus_fsr", 1) != 0);
         const bool replayForFramegen = fgWanted && providerWhy;
         const bool multiview = read_uint(ini, L"ace_multiview", replayForFramegen ? 0 : 1) != 0;
         if (replayForFramegen && !key_set(ini, L"ace_multiview"))
@@ -1778,8 +1805,8 @@ public:
             start.liveEyes = reaches(t, &SqvfrD3D12MultiView::drawn_eye_region) ? 1 : 0;
             // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, focus_aa_dlss,
             // or at ACE's FSR dispatch through the FSR hook's, ace_focus_fsr: the focus views' from focus_aa).
-            const char* eyesMissing =
-                ace::framegen_eyes_missing(focusDlss, focusAa && read_uint(ini, L"ace_focus_fsr", 1) != 0);
+            const char* eyesMissing = ace::framegen_eyes_missing(focusDlss, nvidia_adapter_present(),
+                                                                 focusAa && read_uint(ini, L"ace_focus_fsr", 1) != 0);
             start.framegen = fgWanted && !providerWhy && !eyesMissing ? 1 : 0;
             if (fgWanted && !start.framegen)
                 simqvfr::logf(
@@ -1884,14 +1911,15 @@ public:
                         "its FSR calls aren't hooked (the focus views get no anti-aliasing under ACE's FSR)");
                 }
                 // (after both hand-overs started: either one gives frame generation its eyes' inputs)
-                if (mv.framegen && ace::framegen_eyes_missing(sd.on, ff.on)) {
+                if (mv.framegen && !ace::framegen_eyes_started(sd.on, ff.on, nvidia_adapter_present())) {
                     // (the core's start already has framegen=1: with no eye copy ever made it copies no focus view
                     // either, and its caps say no vectors)
                     mv.framegen = false;
                     simqvfr::log_line(
-                        "ace framegen: multi-view: frame generation's inputs off: neither our observer after ACE's "
-                        "DLSS nor ACE's FSR hand-over started (their lines above); frame generation gets NO vectors on "
-                        "this path (the core copies nothing without its eye inputs)");
+                        "ace framegen: multi-view: frame generation's inputs off: our observer after ACE's DLSS didn't "
+                        "start (and ACE's FSR hand-over carries them alone only on a PC with no NVIDIA adapter); "
+                        "frame generation gets NO vectors on this path (the core copies nothing without its eye "
+                        "inputs)");
                 } else if (mv.framegen) {
                     ace::set_framegen_ini(ini);
                     simqvfr::logf(
