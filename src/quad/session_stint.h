@@ -21,8 +21,8 @@ struct StintWindow {
     double periodMs = 0;
     uint64_t slowFrames = 0;  // frames the runtime gave a longer display period (half rate or slower)
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1;
-    // The busiest game thread's time per frame (its share of a core times the frame, spinners left out; -1 not
-    // measured), and the frames the layer's frame generation made in this window.
+    // The busiest game thread's time per frame (its share of a core times the frame; -1 not measured), and the frames
+    // the layer's frame generation made in this window.
     double threadMs = -1;
     uint64_t generated = 0;
 };
@@ -173,7 +173,8 @@ enum class SessionLimit { Gpu, Cpu, HalfRate, GpuLate, Pacing, None };
 // frames late with the GPU past the budget and longer than the CPU; frames late with neither; else headroom.
 // The GPU-late rule exists because Windows' engine counter can read a saturated GPU under 95%, and a GPU-limited game
 // is late without being held in xrWaitFrame. It compares against both CPU times: the session has no render-thread work
-// span, so the busiest game thread (spinners left out) stands in for a CPU limit outside the render thread.
+// span, so the busiest game thread stands in for a CPU limit outside the render thread (a spinner among them only
+// holds the verdict at Pacing: never GPU on a CPU that may be the limit).
 inline SessionLimit session_limit(const StintNumbers& s) {
     const double budget = s.budgetMs > 0 ? s.budgetMs : s.periodMs;
     if (s.gpuBusy >= 95)
