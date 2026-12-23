@@ -15,6 +15,7 @@
 #include "engine/focus_home_logic.h"
 #include "games/ace/focus_quality.h"
 #include "probe/ngx_budget.h"
+#include "quad/focus_images.h"
 #include "test_util.h"
 
 namespace {
@@ -700,6 +701,119 @@ void joint_send() {
           "focus budget: a size and a mode that wait go out together on one pair, at the first moment it fits");
 }
 
+// The run of 20:33 (session-20261222-203019, launch 30% x 30% at density 120 / periphery 35): width stepped 30 -> 20
+// over 1.2 s, height 2.2 s after the first width step, the same; 30 s on, width back to 30, height 3 s later. The box
+// asked against the size drawn each frame, the crop shown while a shrink rests, a decision's pair kept at once. New:
+// a change that only shrinks rests kShrinkRestMs; old (the run's): kSizeRestMs for every change.
+struct ShrinkRun {
+    uint32_t pairs = 0, waits = 0, cropMissing = 0, staleSent = 0;
+    std::string sent;
+};
+ShrinkRun shrink_run(bool rulesNew, bool cancel) {
+    ShrinkRun r;
+    fn::CreationBudget b;
+    const fn::BudgetRules rules;
+    ace::LiveFocusSize sent, asked;
+    sent.box = sent.boxY = asked.box = asked.boxY = 0.30;
+    sent.scale = asked.scale = 1.2 / 0.35;
+    ace::SizeRest rest;
+    struct Step {
+        uint64_t at;
+        double box, boxY;
+    };
+    std::vector<Step> steps;
+    for (int i = 0; i < 5; ++i) steps.push_back({1000 + i * 294ull, 0.28 - i * 0.02, 0.30});  // width 28..20, 1.18 s
+    if (cancel) {
+        steps.push_back({3000, 0.35, 0.30});  // (a grow while the shrink rests: sent at once by the 1 s rule)
+    } else {
+        for (int i = 0; i < 5; ++i) steps.push_back({3213 + i * 300ull, 0.20, 0.28 - i * 0.02});  // height: 1.04 s gap
+        steps.push_back({34000, 0.30, 0.20});                                                     // width back
+        steps.push_back({37000, 0.30, 0.30});  // height back, 3 s later
+    }
+    size_t next = 0;
+    bool said = false;
+    for (uint64_t t = 0; t <= 70000; t += 40) {
+        b.expire(t, rules);
+        while (next < steps.size() && steps[next].at <= t)
+            asked.box = steps[next].box, asked.boxY = steps[next].boxY, ++next;
+        if (!ace::size_moves_output(sent, asked)) {
+            sent = asked, rest = {};
+            continue;
+        }
+        // (while it rests or waits: the crop shows a smaller box at once)
+        simqvfr::FocusImage img;
+        img.box = std::min(asked.box, sent.box), img.boxY = std::min(asked.boxY, sent.boxY);
+        img.drawnBox = sent.box, img.drawnBoxY = sent.boxY;
+        simqvfr::FocusCrop cut;
+        if ((asked.box < sent.box || asked.boxY < sent.boxY) && !simqvfr::focus_crop(img, cut)) ++r.cropMissing;
+        const uint64_t restMs = rulesNew ? ace::size_rest_ms(sent, asked) : ace::kSizeRestMs;
+        if (!ace::size_rested(rest, asked, t, restMs)) continue;
+        if (b.reserve(fn::BudgetUse::kSize, 2, t, rules) != fn::BudgetWait::kNone) {
+            if (!said) said = true, ++r.waits;
+            continue;
+        }
+        said = false;
+        b.use_hold(t), b.use_hold(t);
+        ++r.pairs;
+        char text[64];
+        std::snprintf(text, sizeof(text), "%.0fx%.0f at %.1f s; ", asked.box * 100, asked.boxY * 100, t / 1000.0);
+        r.sent += text;
+        if (cancel && asked.box < 0.30) ++r.staleSent;
+        sent = asked, rest = {};
+    }
+    return r;
+}
+
+void shrink_rests() {
+    const ShrinkRun n = shrink_run(true, false), o = shrink_run(false, false), c = shrink_run(true, true);
+    const bool ok = n.pairs == 3 && n.waits == 0 && n.cropMissing == 0;
+    std::printf(
+        "ace gate focus-budget shrink rests: width 30->20, height 2.2 s later, both back 30 s on (3 s apart): %u "
+        "pairs, "
+        "%u wait(s), crop missing in %u frame(s); sent: %s-> %s\n",
+        n.pairs, n.waits, n.cropMissing, n.sent.c_str(), ok ? "PASS" : "CHECK");
+    std::printf(
+        "ace gate focus-budget shrink rests control: the run's 1 s for every change: %u pairs, %u wait(s); "
+        "sent: %s-> %s\n",
+        o.pairs, o.waits, o.sent.c_str(), o.pairs == 4 && o.waits > 0 ? "FAIL as it must" : "CHECK");
+    const bool cancelOk = c.pairs == 1 && c.staleSent == 0 && c.cropMissing == 0;
+    std::printf(
+        "ace gate focus-budget shrink cancel: width 30->20 resting, then 35 asked at 3.0 s: %u pair(s), a stale shrink "
+        "sent %u time(s); sent: %s-> %s\n",
+        c.pairs, c.staleSent, c.sent.c_str(), cancelOk ? "PASS" : "CHECK");
+    check(ok && o.pairs == 4 && o.waits > 0 && cancelOk,
+          "focus budget: a shrink shown by the crop rests until both rows are set (one pair); a grow cancels it");
+}
+
+// A launch focus that doesn't fit slice 1 at DLAA: the core draws the capped size while its focus textures settle
+// (500 ms), then the size asked. The first features rest too: one pair, for the size asked. Control: the rule before
+// (no rest at the start): a pair for the capped size first.
+void launch_rests() {
+    auto run = [](bool oldRule) {
+        ace::KeyRest rest[2];
+        ace::FeatureKey have[2];
+        uint32_t made = 0;
+        for (uint64_t t = 0; t <= 3000; t += 40) {
+            const ace::FeatureKey want =
+                t < 520 ? ace::FeatureKey{1816, 1458, 1816, 1458} : ace::FeatureKey{1866, 1500, 1866, 1500};
+            for (int e = 0; e < 2; ++e) {
+                if (have[e] == want) continue;
+                const bool rested = ace::key_rested(rest[e], want, have[e], t) || (oldRule && !have[e].ow);
+                if (!rested) continue;
+                have[e] = want, ++made;
+            }
+        }
+        return made;
+    };
+    const uint32_t n = run(false), o = run(true);
+    std::printf(
+        "ace gate focus-budget launch rests: a launch at 30%% x 30%% (capped 500 ms first): %u creation(s) -> %s\n", n,
+        n == 2 ? "PASS" : "CHECK");
+    std::printf("ace gate focus-budget launch rests control: no rest at the start: %u creation(s) -> %s\n", o,
+                o == 4 ? "FAIL as it must" : "CHECK");
+    check(n == 2 && o == 4, "focus budget: the launch's features made once, for the size asked");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -713,5 +827,7 @@ int SIM_QVFR_TEST_MAIN() {
     hold_bound();
     hand_back_waits();
     joint_send();
+    shrink_rests();
+    launch_rests();
     return test_result();
 }
