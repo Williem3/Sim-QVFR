@@ -61,8 +61,9 @@ std::atomic<bool> started{false};
 std::atomic<bool> verboseOn{true};        // the watch's dispatch and per-second lines (start's `verbose`)
 std::atomic<Observer> observer{nullptr};  // set_observer
 // set_editor's two entries (each read once a dispatch; set before the game's FSR runs, cleared only at shutdown)
-std::atomic<bool (*)(void*, const DispatchSnap&, DispatchEdit&)> editorEdit{nullptr};
-std::atomic<void (*)(void*, bool)> editorScope{nullptr};
+std::atomic<bool (*)(void*, const DispatchSnap&, bool, DispatchDecision&)> editorBefore{nullptr};
+std::atomic<bool (*)(void*, bool)> editorScope{nullptr};
+thread_local int inDispatch = 0;  // (this thread inside one of the dispatch detours: a nested call passes through)
 Range ours[kMaxOurRanges];
 std::atomic<int> oursCount{0};
 
@@ -309,25 +310,29 @@ uint32_t on_game_dispatch(const Slot& s, uintptr_t from, void** context, const H
         count_ours(Call::kDispatch, from);
         return r;
     }
+    if (inDispatch) return s.dispatch(context, desc);  // (a loader forwarding into another hooked one: once is enough)
     DispatchSnap snap;
     const bool read = guarded_dispatch(desc, snap);
     void* const c = guarded_context(context);
-    // A mod's editor (set_editor): the scope around AMD's call, and AMD handed an edited copy when it asks for one.
-    const auto edit = editorEdit.load(std::memory_order_acquire);
+    // A mod's editor (set_editor): decided once, before AMD's call: the scope around it (closed exactly when its open
+    // was taken) and AMD handed an edited copy when the upscale description heads the chain.
+    const auto before = editorBefore.load(std::memory_order_acquire);
     const auto scope = editorScope.load(std::memory_order_acquire);
-    const bool scoped = read && snap.upscale && snap.commandList && scope;
     DispatchUpscale mine;
     const Header* use = desc;
-    if (read && snap.upscale && edit) {
-        DispatchEdit e;
-        if (edit(c, snap, e) && guarded_upscale_head(desc, mine)) {
-            mine = live_fsr_copy(mine, e);
+    DispatchDecision plan;
+    if (read && snap.upscale && before) {
+        const bool heads = guarded_upscale_head(desc, mine);
+        if (before(c, snap, heads, plan) && plan.edit && heads) {
+            mine = live_fsr_copy(mine, plan.values);
             use = &mine.header;
         }
     }
-    if (scoped) scope(snap.commandList, true);
+    const bool opened = plan.scope && scope && snap.commandList && scope(snap.commandList, true);
+    ++inDispatch;
     const uint32_t r = s.dispatch(context, use);
-    if (scoped) scope(snap.commandList, false);
+    --inDispatch;
+    if (opened) scope(snap.commandList, false);
     if (!read) return r;
     Decision decision;
     std::string jitter, summary;
@@ -526,7 +531,7 @@ int watch_loaded() {
 }  // namespace
 
 void set_editor(const Editor& e) {
-    editorEdit.store(e.edit, std::memory_order_release);
+    editorBefore.store(e.before, std::memory_order_release);
     editorScope.store(e.scope, std::memory_order_release);
 }
 

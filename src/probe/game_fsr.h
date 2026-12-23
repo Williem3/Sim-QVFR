@@ -35,18 +35,25 @@ using Observer = void (*)(const Seen& seen);
 void set_observer(Observer observer);
 
 // The before-dispatch editor (a mod's live periphery: the game's upscaler told the region's values): for each of the
-// game's upscale dispatches, before AMD's function, on the game's thread. `scope` is called with true right before
-// AMD's call and false right after it (the core's live_upscaler_scope around the call). `edit` gets the dispatch as
-// read; true with `out` filled: AMD is given a copy of the game's upscale description with those values (the game's
-// own description untouched, the rest of its chain kept), only when that description heads the chain; false: the
-// game's description as it is, byte for byte. Null entries: nothing. One editor; a default Editor removes it.
+// game's upscale dispatches, before AMD's function, on the game's thread, once. `before` gets the dispatch as read and
+// whether the game's upscale description heads its chain (only then can a copy be handed); it decides both at once:
+// `scope` true asks `scope(list, true)` right before AMD's call and, when that open was taken (true), exactly one
+// `scope(list, false)` right after it; `edit` true hands AMD a copy of the game's upscale description with `values`
+// (the game's own description untouched, the rest of its chain kept; ignored when it doesn't head the chain). Nothing
+// decided: the game's description as it is, byte for byte. A call made from inside another of these detours on the same
+// thread (a loader forwarding into another hooked loader) is passed through untouched. One editor; a default Editor
+// removes it.
 struct DispatchEdit {
     Coords jitter{}, mvScale{};
     bool reset = false;
 };
+struct DispatchDecision {
+    bool scope = false, edit = false;
+    DispatchEdit values;
+};
 struct Editor {
-    bool (*edit)(void* context, const DispatchSnap& snap, DispatchEdit& out) = nullptr;
-    void (*scope)(void* commandList, bool open) = nullptr;
+    bool (*before)(void* context, const DispatchSnap& snap, bool heads, DispatchDecision& out) = nullptr;
+    bool (*scope)(void* commandList, bool open) = nullptr;
 };
 void set_editor(const Editor& editor);
 
