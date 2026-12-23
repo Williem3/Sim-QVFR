@@ -42,11 +42,16 @@ struct MaskCase {
     // live eyes at this share (0: off): the producer's uvScaleAndOffset ruled as ACE's (x, y by the share), the depth
     // pass and the material kept; the eyes drawn into the region, the focus views as at the launch size
     double live = 0;
+    bool
+        dump = false,
+        dumpAfterFrame =
+            false;  // (dumpAfterFrame: the after-frame read only, the control)  // ([experiment] ace_multiview_shadow_dump) its live dump asked once the eyes are live
 };
 struct MaskRun {
     int focusWrong = -1, eyesWrong = -1;
     int quadWrong[4] = {-1, -1, -1, -1};  // focus pixels wrong by quadrant of the focus view (top left, top right, ...)
     bool liveOn = false;                  // (live) the region drawn and not held at the end
+    int dumpNotRead = -1, dumpWritten = -1;  // (dump) its shots not read, its files and row sets written
     int magnifiedWrong = -1;    // focus pixels that aren't the eye mask at their eye pixel (0: the eye mask magnified)
     int otherIndexWrong = -1;   // (on) the material's index changed to another slot naming the same texture
     double edge[2] = {-1, -1};  // each eye's edge (world x) as its focus view shows it

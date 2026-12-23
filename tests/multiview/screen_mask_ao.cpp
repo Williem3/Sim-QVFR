@@ -345,6 +345,45 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
             liveBad, liveAll ? 1 : 0, liveOk ? "PASS" : "CHECK");
         check(liveOk, "screen masks: the producer's focus views equal the launch size's while the eyes are live");
     }
+    // The shadow dump ([experiment] ace_multiview_shadow_dump): read where each state is known by construction, every
+    // shot read in both homes, live and at the launch size. Control: no producer drawing for the focus views (the masks
+    // off): the after-frame dump, whose states after the list aren't known here, says "not read".
+    {
+        const int dumpLog = log_print("d3d12 multiview: shadow dump", 1 << 30);  // (its lines printed on a CHECK)
+        int bad = 0, files = 0;
+        for (const bool home : {false, true})
+            for (const double share : {0.0, 0.6}) {
+                MaskCase dc;
+                dc.focusTextures = true;
+                dc.density = home ? 6.0 : 4.0;
+                dc.live = share;
+                dc.normals = true;
+                dc.dump = true;
+                const MaskRun m = screen_mask_run(r, errors, dc);
+                std::printf("     shadow dump: %s, %s: written=%d not read=%d\n", home ? "focus textures" : "slice 1",
+                            share > 0 ? "live" : "launch size", m.dumpWritten, m.dumpNotRead);
+                // (7 pictures: the mask the eyes read and each focus view's, the depth likewise, the normals)
+                bad += m.dumpNotRead != 0 || m.dumpWritten < 7 ? 1 : 0;
+                files += m.dumpWritten;
+            }
+        MaskCase noProducer;  // (the dump read after the frame, as before, each state not known as in the drive)
+        noProducer.focusTextures = true;
+        noProducer.density = 4.0;
+        noProducer.dump = true;
+        noProducer.dumpAfterFrame = true;
+        const MaskRun none = screen_mask_run(r, errors, noProducer);
+        const bool ok = bad == 0;
+        std::printf(
+            "d3d12 multiview gate shadow dump: both homes, live and at the launch size: every shot read (runs with one "
+            "not read or under 7 written=%d, written in all=%d) -> %s\n",
+            bad, files, ok ? "PASS" : "CHECK");
+        check(ok, "shadow dump: every shot read where its state is known");
+        if (!ok) log_print("d3d12 multiview: shadow dump", dumpLog);
+        std::printf(
+            "d3d12 multiview gate shadow dump control: the after-frame dump, its states not known: not read=%d -> %s\n",
+            none.dumpNotRead, none.dumpNotRead > 0 ? "FAIL as it must" : "CHECK");
+        check(none.dumpNotRead > 0, "shadow dump: the control: states after the list unknown, said not read");
+    }
     MaskCase ftHalfCase = ftc;
     ftHalfCase.halfRes = true;
     const MaskRun ftHalf = screen_mask_run(r, errors, ftHalfCase);

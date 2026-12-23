@@ -13,6 +13,7 @@
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/shadow_dump.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -486,6 +487,8 @@ bool per_eye_after(List* l, ListState& s, Again again) {
         s.rootIndex, swaps ? per_eye_producer_cbv(slot, eye, swaps->unmapped) : per_eye_cbv(slot, eye, masksOn));
     again();
     if (swaps) mask_producer_end(l, s, *swaps);
+    if (swaps && shadowDumpOn.load(std::memory_order_relaxed))
+        shadow_dump_producer(l, s, eye, g);  // ([experiment] ace_multiview_shadow_dump)
     prof::end(l, timed, swaps ? prof::kMaskProducer : prof::kPerEye);
     l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv(false));
     s.cbvSlot = UINT32_MAX;

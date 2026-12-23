@@ -1,6 +1,7 @@
 // Focus screen masks on ACE's chain-off frame through the real hooks on WARP.
 #include "multiview/screen_mask_run.h"
 #include "multiview/dlss_root_logic.h"
+#include "multiview/logic_pure.h"
 #include "multiview/warp_shared_logic.h"
 
 namespace mv12test {
@@ -187,6 +188,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                            {1, 0},
                            D3D12_TEXTURE_LAYOUT_UNKNOWN,
                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    if (mc.dump) mv::live_eyes_for_tests(true);  // (the game's buffers seen made, as in a game started with it on)
     ComPtr<ID3D12Resource> depthRoom, maskRoom, colourRoom, cb, plainDepth;
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
                                       IID_PPV_ARGS(&depthRoom));
@@ -393,6 +395,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         b.Transition = {depthRoom.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
         l->ResourceBarrier(1, &b);
+        if (mc.dump) {  // (as ACE's normals: made in this list, then made shader-readable for the producer)
+            D3D12_RESOURCE_BARRIER nb[2] = {};
+            nb[0].Transition = {plainDepth.Get(), 0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE};
+            nb[1].Transition = {plainDepth.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+            l->ResourceBarrier(2, nb);
+        }
         l->SetPipelineState(prodPso.Get());
         l->SetGraphicsRootSignature(prodRoot.Get());
         l->SetGraphicsRootDescriptorTable(1, gpuAt(kDepthSlot));
@@ -589,6 +599,20 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const mv::LiveEyesState st = mv::live_eyes_state();
         out.liveOn = st.hold == 0 && st.liveW && st.liveW < st.launchW;
     }
+    if (mc.dump) {  // (the live dump, or at the launch size: recorded at the producer's focus redraws, read 8 frames on)
+        const int notRead0 = mv::shadow_dump_not_read_for_tests();
+        const char* when = mc.live > 0 ? "live" : "launch";
+        char needle[64];
+        std::snprintf(needle, sizeof(needle), "shadow dump %s: written", when);
+        const int written0 = log_count_here(needle);
+        mv::set_shadow_dump(true);
+        frames(4, false);  // (the producer's textures noted)
+        mv::shadow_dump_for_tests(mc.dumpAfterFrame ? 3 : mc.live > 0 ? 2 : 1);
+        frames(80, false);  // (asked, recorded, read; or, with no producer, the after-frame dump at 60 frames)
+        out.dumpNotRead = mv::shadow_dump_not_read_for_tests() - notRead0;
+        out.dumpWritten = log_count_here(needle) - written0;
+        mv::set_shadow_dump(false);
+    }
     frames(400, true);
     if (mc.halfRes) frames(16, false);  // (both values read back a few times over: the alternation settled)
     out.counts = mv::screen_mask_counts();
@@ -716,6 +740,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                   mc.producerStops ? (mc.masksBlock ? " split stop old" : " split stop") : "");
     out.errors = errors(when);
     std::memcpy(out.quadWrong, quads, sizeof(quads));
+    if (mc.dump && mc.live <= 0) mv::live_eyes_for_tests(false);
     if (mc.live > 0) {  // (back to the launch size, the rules and live eyes off)
         mv::set_eye_region(1, 1);
         frames(4, false);
