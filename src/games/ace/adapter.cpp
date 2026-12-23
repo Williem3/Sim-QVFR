@@ -263,7 +263,9 @@ private:
         out.jitter[1] = v.jitter[1];
         out.reactiveBits = v.reactiveBits;
         out.frameTimeMs = v.frameTimeMs;
-        if (out.frameTimeMs <= 0) {
+        // (under ACE's FSR the core hands its dispatch's frame delta: an NGX evaluation of before isn't this frame's)
+        const bool fsr = fsr_upscales_now();
+        if (out.frameTimeMs <= 0 && !fsr) {
             simqvfr::focus_ngx::EyeEval ft;
             if (simqvfr::focus_ngx::latest(view & 1, ft) && ft.hasFrameTime && ft.frameTime > 0)
                 out.frameTimeMs = ft.frameTime;
@@ -273,7 +275,7 @@ private:
             const int eye = view & 1;
             simqvfr::focus_ngx::EyeEval e;
             float content[2] = {};
-            const bool ngx = simqvfr::focus_ngx::latest(eye, e);
+            const bool ngx = !fsr && simqvfr::focus_ngx::latest(eye, e);
             if (ngx) simqvfr::focus_ngx::framegen_content_jitter(eye, e.jitter, content);
             simqvfr::logf(
                 "ace framegen: multi-view: %s %d's first inputs from the core (view %d): %ux%u, depth %s "
@@ -282,8 +284,11 @@ private:
                 "%.4f,%.4f eye px (cross-check); %s",
                 view >= 2 ? "focus view" : "eye", eye, view, v.width, v.height, v.depth ? "handed" : "NONE",
                 v.depthTerms[0], v.depthTerms[1], v.reactive ? "handed" : "none", v.jitter[0], v.jitter[1],
-                view >= 2 ? ", times the focus density" : "", ngx ? "" : "(not seen yet) ", e.jitter[0], e.jitter[1],
-                content[0], content[1], v.fresh ? "fresh" : "not fresh");
+                view >= 2 ? ", times the focus density" : "",
+                fsr   ? "(none: ACE's FSR upscales, its told jitter checked in the core's focus aa lines) "
+                : ngx ? ""
+                      : "(not seen yet) ",
+                e.jitter[0], e.jitter[1], content[0], content[1], v.fresh ? "fresh" : "not fresh");
         }
         return true;
     }

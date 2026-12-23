@@ -167,10 +167,8 @@ void gate_checks() {
     const bool dispatchBelow = gf::below_native(false, none, none, q, none, n);
     const bool unknownNot = !gf::below_native(false, none, none, none, none, none);
     using H = ace::FsrHand;
-    const bool hands =
-        ace::fsr_hand(false, false, 0, true) == H::kHanded && ace::fsr_hand(true, false, 0, true) == H::kBelow &&
-        ace::fsr_hand(false, true, 1, true) == H::kFramegen && ace::fsr_hand(false, false, -1, true) == H::kNoEye &&
-        ace::fsr_hand(false, false, 1, false) == H::kBadValues;
+    const bool hands = ace::fsr_hand(false, 0, true) == H::kHanded && ace::fsr_hand(true, 0, true) == H::kBelow &&
+                       ace::fsr_hand(false, -1, true) == H::kNoEye && ace::fsr_hand(false, 1, false) == H::kBadValues;
     // The gate (logic_views.h) fed by what's handed: both eyes run while native (opens after its settle), stop when
     // ACE's FSR goes below (closes within its fresh window).
     mv::UpscaleGate g;
@@ -180,12 +178,12 @@ void gate_checks() {
     uint64_t t = 1000, frame = 1;
     for (int i = 0; i < 300; ++i, t += 11, ++frame) {  // 3.3 s native
         for (int e = 0; e < 2; ++e)
-            if (ace::fsr_hand(false, false, e, true) == H::kHanded) ranMs[e] = t, ranFrame[e] = frame;
+            if (ace::fsr_hand(false, e, true) == H::kHanded) ranMs[e] = t, ranFrame[e] = frame;
         openAt = mv::upscale_gate(g, t, frame, ranMs, ranFrame, why);
     }
     for (int i = 0; i < 300; ++i, t += 11, ++frame) {  // below: nothing handed
         for (int e = 0; e < 2; ++e)
-            if (ace::fsr_hand(true, false, e, true) == H::kHanded) ranMs[e] = t, ranFrame[e] = frame;
+            if (ace::fsr_hand(true, e, true) == H::kHanded) ranMs[e] = t, ranFrame[e] = frame;
         closedAfter = !mv::upscale_gate(g, t, frame, ranMs, ranFrame, why);
     }
     const bool pass = nativeOk && createBelow && dispatchBelow && unknownNot && hands && openAt && closedAfter;
@@ -433,6 +431,25 @@ void inputs_checks() {
 
 }  // namespace
 
+// ---- frame generation on: the hand-over still runs (its eyes' inputs come with it) ----
+void framegen_checks() {
+    using H = ace::FsrHand;
+    // Native AA, an eye told, values usable, frame generation on: handed (the core copies its eyes' inputs there).
+    const bool handed = ace::fsr_hand(false, 0, true) == H::kHanded && ace::fsr_hand(false, 1, true) == H::kHanded;
+    const bool belowStill = ace::fsr_hand(true, 0, true) == H::kBelow;  // (below Native AA: still nothing)
+    const bool pass = handed && belowStill;
+    std::printf("ace fsr-focus gate framegen-hand: framegen=1 native eye 0/1 handed=%d, below still stops=%d -> %s\n",
+                handed ? 1 : 0, belowStill ? 1 : 0, pass ? "PASS" : "CHECK");
+    check(pass, "fsr framegen: frame generation on doesn't stop ACE's FSR hand-over");
+    // Control: the rule before (frame generation on: nothing handed) on the same dispatch refuses it.
+    const bool before = ace::fsr_hand_before_framegen(false, true, 0, true) == H::kHanded;
+    std::printf(
+        "ace fsr-focus gate framegen-hand control: the rule before (kept as documentation), framegen=1: "
+        "handed=%d -> %s\n",
+        before ? 1 : 0, before ? "PASS (CHECK: the control should fail)" : "FAIL as it must");
+    check(!before, "fsr framegen control: the rule before refuses with frame generation on");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     eye_checks();
     conversion_checks();
@@ -441,5 +458,6 @@ int SIM_QVFR_TEST_MAIN() {
     misc_checks();
     notice_checks();
     inputs_checks();
+    framegen_checks();
     return test_result();
 }

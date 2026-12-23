@@ -397,8 +397,9 @@ Card render_path_card() {
                      : tr(L"Off: the classic replay of earlier versions, which draws the focus views again from a copy "
                           L"of the game’s work."));
         if (app.s.aceFourViews)
-            b.note(tr(L"Four views needs ACE’s DLSS at DLAA: in its other DLSS modes the focus view and frame "
-                      L"generation stop (the headset says so)."));
+            b.note(
+                tr(L"Four views needs ACE’s DLSS at DLAA or its FSR at Native AA: in their other modes the focus "
+                   L"view and frame generation stop (the headset says so)."));
         b.note(tr(L"Applies at the next start of the game. Turn it off to go back to the classic replay if something "
                   L"looks wrong to you."));
     };
@@ -460,10 +461,12 @@ Card own_fg_card() {
         else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
-        else if (games::wide_id(games::launcher_game()) == L"ace")  // ACE's DLSS vectors on either render path
-            b.note(tr(L"Assetto Corsa EVO with DLSS on in the game: at DLAA on Four views (the default), or in any DLSS "
-                      L"mode on the classic replay (its motion vectors make the frames between). Don’t use another frame "
-                      L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+        else if (games::wide_id(games::launcher_game()) == L"ace")  // ACE's DLSS or FSR vectors (render path card)
+            b.note(
+                tr(L"Assetto Corsa EVO with DLSS or FSR on in the game: on Four views (the default) at DLSS’s DLAA "
+                   L"or FSR’s Native AA, or in any DLSS mode on the classic replay (their motion vectors make the "
+                   L"frames between). Don’t use another frame generation (VectorXR, the headset’s own) at the same "
+                   L"time: it stays off when it finds one."));
         else if (games::wide_id(games::launcher_game()) == L"ac")  // its mod's vectors (camera, cars' learned motion)
             b.note(
                 tr(L"Assetto Corsa with anti-aliasing (MSAA) on in the game. Other cars can smear for the first "

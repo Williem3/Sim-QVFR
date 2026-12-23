@@ -26,7 +26,7 @@ inline constexpr const wchar_t* kNoticeFsrBackLine = I18N(L"The focus view is ba
 enum class FsrHand : uint8_t {
     kHanded,     // the core's focus AA armed for that eye
     kBelow,      // ACE's FSR renders below its output: the focus views stop (the notice)
-    kFramegen,   // frame generation is on: its inputs under ACE's FSR aren't built yet, nothing handed
+    kFramegen,   // (retired: frame generation on no longer stops a hand-over; its eyes' inputs are copied there too)
     kNoEye,      // which eye the context serves can't be told (its line says why)
     kBadValues,  // its jitter or vector scale not usable (not finite, a zero scale)
     kNotArmed,   // the core didn't arm it (its own lines say why)
@@ -38,7 +38,7 @@ inline const char* fsr_hand_name(FsrHand h) {
         case FsrHand::kBelow:
             return "not handed: ACE's FSR renders below its output (not Native AA): the focus views stop";
         case FsrHand::kFramegen:
-            return "not handed: frame generation is on (its inputs under ACE's FSR aren't built yet)";
+            return "not handed: frame generation is on (the rule before frame generation took ACE's FSR)";
         case FsrHand::kNoEye:
             return "not handed: which eye its context serves can't be told";
         case FsrHand::kBadValues:
@@ -52,13 +52,19 @@ inline const char* fsr_hand_name(FsrHand h) {
 inline FsrHand fsr_hand_before(bool, bool, int, bool) {
     return FsrHand::kNotArmed;
 }
-// The decision before the core is asked (kHanded: ask it).
-inline FsrHand fsr_hand(bool below, bool framegen, int eye, bool valuesOk) {
+// The decision before the core is asked (kHanded: ask it). With frame generation on the same hand-over gives its eyes'
+// inputs: the core copies ACE's vectors there and makes them render px by the told scale (SQVFR_FOCUS_AA_GAME_FSR).
+inline FsrHand fsr_hand(bool below, int eye, bool valuesOk) {
     if (below) return FsrHand::kBelow;
-    if (framegen) return FsrHand::kFramegen;
     if (eye < 0) return FsrHand::kNoEye;
     if (!valuesOk) return FsrHand::kBadValues;
     return FsrHand::kHanded;
+}
+// ... the rule before it (the tests' control): nothing handed while frame generation is on.
+inline FsrHand fsr_hand_before_framegen(bool below, bool framegen, int eye, bool valuesOk) {
+    if (below) return FsrHand::kBelow;
+    if (framegen) return FsrHand::kFramegen;
+    return fsr_hand(false, eye, valuesOk);
 }
 
 // Which of ACE's upscalers runs now (its DLSS evaluations, its FSR dispatches: each counted running within the window),

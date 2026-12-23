@@ -40,6 +40,7 @@
 #include "engine/d3d12_focus_cull_logic.h"
 #include "engine/d3d12_gpu_profile.h"
 #include "engine/d3d12_multiview.h"
+#include "engine/d3d12_multiview_framegen_logic.h"
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dlss_math.h"
 #include "games/ace/live_constants.h"

@@ -933,6 +933,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wc
         o.focusAaJumpPercent =
             std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
         o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
+        o.framegenVectorCheck = GetPrivateProfileIntW(L"experiment", L"mv12_framegen_vector_check", 0, ini) != 0;
         // (only for a mod that asked the core to trigger it: no other mod sees any change)
         if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
         // Focus screen masks: the mod's opt-in and the player's key (on unless 0).
@@ -1279,6 +1280,7 @@ int32_t mv12_framegen_view(int32_t view, SqvfrFramegenView* out) {
     o.jitter[0] = v.jitter[0];
     o.jitter[1] = v.jitter[1];
     o.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    o.frameTimeMs = v.frameTimeMs;  // (the game's FSR frame delta for an eye, 2-100 ms; 0: none)
     sqvfr::write_sized(out, o);
     return 1;
 }

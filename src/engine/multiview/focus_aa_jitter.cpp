@@ -359,7 +359,8 @@ void restore_after_ours(List* l, ListState& s) {
     }
     restore_compute(l, s);
     for (UINT i = 0; i < 64; ++i)
-        if (s.gfxTables[i]) l->SetGraphicsRootDescriptorTable(i, {s.gfxTables[i]});
+        if (s.gfxTables[i] && table_current(s, s.gfxTableGen[i]))
+            l->SetGraphicsRootDescriptorTable(i, {s.gfxTables[i]});
     s.boundTwin = nullptr;
 }
 

@@ -181,6 +181,9 @@ struct Options {
     // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
     // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
     bool framegen = false;
+    // [experiment] mv12_framegen_vector_check (a diagnostic, off unless 1): every 5 s a patch of an eye's vectors and of
+    // its focus view's at the box's centre read back and compared (the line says PASS or CHECK).
+    bool framegenVectorCheck = false;
     // Focus textures ([experiment] ace_multiview_focus_textures, 0 by default): 1, when the asked focus size doesn't fit
     // slice 1 (the eye), each room of the eye atlas gets a one-slice texture of the focus views' own size (2 focusW x
     // focusH) beside it, every stereo draw split (the eyes into the room as bound, the focus views into these), the
@@ -481,6 +484,7 @@ struct FramegenView {
     bool fresh = false;
     int32_t reactiveBits = 0;
     int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+    float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
 };
 bool framegen_view(int view, FramegenView& out);
 struct FramegenCaps {
@@ -499,6 +503,13 @@ FramegenCounts framegen_counts();
 uint64_t framegen_image_frame();
 // (the tests) view `view`'s newest ring entry as copied (depth too, whatever the depth terms), fresh or not.
 bool framegen_entry_for_tests(int view, FramegenView& out);
+// (the tests) restore_compute / restore_after_ours put back every table record, as before the heap generations (the
+// control), or (false) only those set under the heaps bound now.
+void set_stale_tables_for_tests(bool on);
+uint64_t stale_tables_skipped_for_tests();  // (records not put back as stale, since the process started)
+// (the tests) the device the eyes' scale pass's objects were made on (null: none), and a session's start on `d` for it.
+const void* framegen_scale_device_for_tests();
+void framegen_session_for_tests(ID3D12Device* d);
 // (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
 void set_focus_aa_for_tests(bool on, int32_t flags);
 void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);

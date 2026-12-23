@@ -2,6 +2,8 @@
 
 #include "common.h"
 
+#include "engine/d3d12_multiview_framegen_logic.h"
+
 using namespace mod_api_test_impl;
 
 // The D3D12 multi-view service (appended 2026-12-20): an older core's table (2.0.4's, ending at texture_widened, or
@@ -697,6 +699,30 @@ void d3d12_multiview_append() {
         check(ok,
               "d3d12_multiview: focus_aa_restart appended after focus_upscale_wait; an older core doesn't reach it; "
               "the game FSR flag read only when set (an older mod's inputs as before); the counter and words appended");
+        // Frame generation's eye copies (no append: the flag's meaning carried to them): an older mod's inputs (no
+        // GAME_FSR bit) keep the plain copy and hand no frame delta, as before; the flag's (ACE's FSR) are converted.
+        namespace mv = simqvfr::mv12;
+        fsrIn.frameMs = olderMod.frameMs = 11.1f;
+        const auto readFsrMs = simqvfr::mod_api::mv12_focus_aa_args(&fsrIn);
+        const auto readOlderMs = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        const bool olderFsr = (readOlderMs.flags & mv::kFocusAaGameFsr) != 0;
+        const bool newerFsr = (readFsrMs.flags & mv::kFocusAaGameFsr) != 0;
+        const mv::FgEyeScale olderScale = mv::fg_eye_scale(olderFsr, readOlderMs.motionScale);
+        const mv::FgEyeScale newerScale = mv::fg_eye_scale(newerFsr, readFsrMs.motionScale);
+        const bool olderSame = !olderScale.convert && mv::fg_frame_ms(olderFsr, readOlderMs.frameMs) == 0;
+        std::printf(
+            "mod_api gate framegen-older-mod: an older mod's arm (scale 1816,1458, no GAME_FSR): convert=%d frame ms "
+            "%g (plain copy, none, as before) -> %s\n",
+            olderScale.convert ? 1 : 0, mv::fg_frame_ms(olderFsr, readOlderMs.frameMs), olderSame ? "PASS" : "CHECK");
+        check(olderSame, "framegen: an older mod's arm keeps the plain eye copy and no frame delta");
+        const bool newerConverts = newerScale.convert && mv::fg_frame_ms(newerFsr, readFsrMs.frameMs) == 11.1f;
+        std::printf(
+            "mod_api gate framegen-older-mod control: the same arm with GAME_FSR (a mod that sets it): convert=%d "
+            "frame "
+            "ms %g -> %s\n",
+            newerScale.convert ? 1 : 0, mv::fg_frame_ms(newerFsr, readFsrMs.frameMs),
+            newerConverts ? "FAIL as it must (the flag is what changes it)" : "CHECK");
+        check(newerConverts, "framegen control: the flag set, the eye copy is converted");
         const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::focus_aa_restart);
         std::printf("mod_api gate focus-aa-restart control: the mod's reader on this core's table reaches=%d -> %s\n",
                     wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");

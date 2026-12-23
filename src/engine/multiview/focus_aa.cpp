@@ -698,6 +698,7 @@ int focus_aa(const FocusAaInputs& in) {
     me.history.last = place;
     me.lastFrame = frameNow;
     if (opts.framegen) fg_focus_note(in.eye, me.vectors.Get(), me.depth.Get(), w, h, reset, density);
+    if (opts.framegen && opts.framegenVectorCheck) fg_focus_place(in.eye, place.origin, shift);
     ++aa.resets[reset];
     if (reset != kAaKeep) bump(kFocusAaResets);
     int handed = 0;

@@ -4,6 +4,7 @@
 // prints its verdict line; the control shows the rule before re-firing on each menu-to-track trip.
 #include <cstdio>
 #include <initializer_list>
+#include <string>
 
 #include "games/ace/dlaa_notice.h"
 #include "games/ace/focus_textures_notice.h"
@@ -199,11 +200,14 @@ void focus_textures_notice_checks() {
           "focus textures notice: a set past the guard within the gap shown at its end if it holds, else dropped");
 }
 
-// Frame generation without ACE's DLSS (game_aa.h, framegen_notice.h), checked every 250 ms as frame_end does. A run is a
-// list of stretches: how long, whether the multi-view draws, whether ACE's DLSS evaluates, frame generation on.
+// Frame generation without ACE's DLSS or its FSR at Native AA (game_aa.h, framegen_notice.h), checked every 250 ms as
+// frame_end does. A run is a list of stretches: how long, whether the multi-view draws, whether ACE's DLSS evaluates,
+// frame generation on, whether ACE's FSR is handed at Native AA.
 struct Stretch {
     uint64_t ms;
     bool draws, dlss, framegen;
+    bool fsr = false;  // ACE's FSR handed at Native AA
+    bool eyes = true;  // the core copied eye inputs lately (framegen_caps)
 };
 struct FgRun {
     int fires = 0, clears = 0;
@@ -218,12 +222,29 @@ FgRun fg_run(std::initializer_list<Stretch> run) {
         for (uint64_t end = t + st.ms; t < end; t += 250) {
             draws += st.draws ? 22 : 0;  // (a few frames between checks)
             evals += st.dlss ? 6 : 0;
+            const ace::NoDlss n = ace::no_dlss_step(w, draws, evals, t);  // (as no_dlss_check)
+            const bool wrong = (n != ace::NoDlss::kDlss && !st.fsr) || !st.eyes;
             const ace::FramegenNoticeEvent e =
-                ace::framegen_notice_step(s, st.framegen, ace::no_dlss_step(w, draws, evals, t));
+                ace::framegen_notice_judge(s, st.framegen, n != ace::NoDlss::kNotDrawing, wrong, t);
             if (e == ace::FramegenNoticeEvent::kFire && !out.fires++) out.firstFireMs = t;
             out.clears += e == ace::FramegenNoticeEvent::kClear;
         }
     return out;
+}
+// The rule before frame generation took ACE's FSR (framegen_notice_step: ACE's DLSS only), on the same run.
+int fg_dlss_only(std::initializer_list<Stretch> run) {
+    ace::NoDlssWatch w;
+    ace::FramegenNoticeState s;
+    int fires = 0;
+    uint64_t t = 0, draws = 0, evals = 0;
+    for (const Stretch& st : run)
+        for (uint64_t end = t + st.ms; t < end; t += 250) {
+            draws += st.draws ? 22 : 0;
+            evals += st.dlss ? 6 : 0;
+            fires += ace::framegen_notice_step(s, st.framegen, ace::no_dlss_step(w, draws, evals, t)) ==
+                     ace::FramegenNoticeEvent::kFire;
+        }
+    return fires;
 }
 // The rule before (the control): "drawing" and "DLSS seen" each a 2 s window of its own, FSR read from an FSR DLL that
 // is loaded in every session (the core's focus AA loads one); a notice each time the three agree.
@@ -258,17 +279,24 @@ void framegen_notice_checks() {
     const bool msaaOnce = msaa.fires == 1 && msaa.clears == 0 && msaa.firstFireMs == 250 + ace::kNoDlssHoldMs &&
                           early.fires == 1 && early.firstFireMs == 7000 + ace::kNoDlssHoldMs;
     // Off and on again with no DLSS still: cleared, then shown once more; DLSS back then gone: cleared, shown again.
+    // An MSAA race of 70 s: shown once, never again while it stands (no repeat each minute).
     const FgRun offOn = fg_run({{10000, true, false, true}, {1000, true, false, false}, {1000, true, false, true}});
     const FgRun back = fg_run({{10000, true, false, true}, {2000, true, true, true}, {10000, true, false, true}});
-    const bool again = offOn.fires == 2 && offOn.clears == 1 && back.fires == 2 && back.clears == 1;
+    const FgRun longMsaa = fg_run({{70000, true, false, true}});
+    const bool again = offOn.fires == 2 && offOn.clears == 1 && back.fires == 2 && back.clears == 1 &&
+                       longMsaa.fires == 1 && longMsaa.clears == 0;
     const bool ok = dlssQuiet && msaaOnce && again;
     std::printf(
         "ace gate framegen-notice: DLSS draw-first/DLSS-first/pause fires %d/%d/%d; MSAA fires %d at %llu ms "
-        "clears %d, an early pause fires at %llu ms; off-on fires %d clears %d; DLSS back fires %d clears %d -> %s\n",
+        "clears %d, an early pause fires at %llu ms; off-on fires %d clears %d; DLSS back fires %d clears %d; MSAA 70 "
+        "s "
+        "fires %d -> %s\n",
         drawFirst.fires, dlssFirst.fires, pause.fires, msaa.fires, static_cast<unsigned long long>(msaa.firstFireMs),
         msaa.clears, static_cast<unsigned long long>(early.firstFireMs), offOn.fires, offOn.clears, back.fires,
-        back.clears, ok ? "PASS" : "CHECK (fired, held or cleared wrong)");
-    check(ok, "framegen notice: never for a DLSS player at a start or a pause; once for MSAA; again after off/on");
+        back.clears, longMsaa.fires, ok ? "PASS" : "CHECK (fired, held or cleared wrong)");
+    check(ok,
+          "framegen notice: never for a DLSS player at a start or a pause; once for MSAA (no repeat in 70 s); again "
+          "after off/on");
     const int oldDrawFirst = fg_old_rule({{2000, true, false, true}, {20000, true, true, true}});
     const int oldPause = fg_old_rule({{5000, true, true, true}, {3000, false, false, true}, {10000, true, true, true}});
     std::printf(
@@ -276,6 +304,72 @@ void framegen_notice_checks() {
         "draw-first start fires %d, its pause %d -> %s\n",
         oldDrawFirst, oldPause, oldDrawFirst > 0 ? "FAIL as it must" : "CHECK (the old rule stayed quiet)");
     check(oldDrawFirst > 0, "framegen notice control: the rule before shows it at a DLSS player's start");
+
+    // ACE's FSR at Native AA hands frame generation its eyes' inputs: an FSR player sees no notice; below Native AA
+    // (nothing handed, no DLSS) it shows once, 6 s on; FSR at Native AA again for 3 s clears it.
+    const FgRun fsr = fg_run({{20000, true, false, true, true}});
+    const FgRun fsrBelow = fg_run({{10000, true, false, true, false}, {3000, true, false, true, true}});
+    const bool fsrOk = fsr.fires == 0 && fsrBelow.fires == 1 && fsrBelow.clears == 1;
+    std::printf("ace gate framegen-notice fsr: FSR at Native AA fires %d; below it fires %d, back clears %d -> %s\n",
+                fsr.fires, fsrBelow.fires, fsrBelow.clears, fsrOk ? "PASS" : "CHECK");
+    check(fsrOk, "framegen notice: none with ACE's FSR handed at Native AA, once below it, cleared when back");
+    const int dlssOnly = fg_dlss_only({{20000, true, false, true, true}});
+    std::printf(
+        "ace gate framegen-notice fsr control: the rule before (ACE's DLSS only) on the FSR player's run fires %d -> "
+        "%s\n",
+        dlssOnly, dlssOnly > 0 ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+    check(dlssOnly > 0, "framegen notice control: the DLSS-only rule shows it to an FSR player");
+
+    // No eye inputs reach the core while ACE's DLSS evaluates (a hand-over that doesn't run): shown 6 s on, whatever
+    // upscaler ACE runs; the inputs back: cleared. Control: the rule before (ACE's DLSS only) stays quiet.
+    const FgRun noEyes = fg_run({{10000, true, true, true, false, false}, {1000, true, true, true, false, true}});
+    const bool noEyesOk = noEyes.fires == 1 && noEyes.clears == 1 && noEyes.firstFireMs == 250 + ace::kNoDlssHoldMs;
+    std::printf(
+        "ace gate framegen-notice no-eyes: ACE's DLSS evaluating, no eye copies: fires %d at %llu ms, back "
+        "clears %d -> %s\n",
+        noEyes.fires, static_cast<unsigned long long>(noEyes.firstFireMs), noEyes.clears, noEyesOk ? "PASS" : "CHECK");
+    check(noEyesOk, "framegen notice: no eye inputs reach the core: shown whatever upscaler runs");
+    const int noEyesBefore = fg_dlss_only({{10000, true, true, true, false, false}});
+    std::printf("ace gate framegen-notice no-eyes control: the rule before (ACE's DLSS only) fires %d -> %s\n",
+                noEyesBefore, noEyesBefore == 0 ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+    check(noEyesBefore == 0, "framegen notice control: the DLSS-only rule says nothing with ACE's DLSS on");
+    const bool why =
+        std::string(ace::framegen_notice_why(true, false, false, false)).find("observer") != std::string::npos &&
+        std::string(ace::framegen_notice_why(false, false, true, true)).find("neither") != std::string::npos &&
+        std::string(ace::framegen_notice_why(true, false, true, false)).find("not copied") != std::string::npos;
+    std::printf("ace gate framegen-notice why: the line names the missing hand-over=%d -> %s\n", why ? 1 : 0,
+                why ? "PASS" : "CHECK");
+    check(why, "framegen notice: its line says which hand-over is missing");
+
+    // Which hand-over gives the eyes' inputs at the start (args: focus_aa_dlss on, an NVIDIA adapter, ace_focus_fsr on).
+    // focus_aa_dlss=0 on an NVIDIA PC: as before (refused here: the replay by default); ACE's FSR hand-over alone only
+    // on a PC with no NVIDIA adapter (ACE has no DLSS there).
+    const bool eyesOk =
+        !ace::framegen_eyes_missing(true, true, true) &&
+        std::string(ace::framegen_eyes_missing(false, true, true) ? ace::framegen_eyes_missing(false, true, true)
+                                                                  : "") == "focus_aa_dlss=0" &&
+        !ace::framegen_eyes_missing(false, false, true) && ace::framegen_eyes_missing(false, false, false);
+    const bool startedOk =
+        ace::framegen_eyes_started(true, false, true) && !ace::framegen_eyes_started(false, true, true) &&
+        ace::framegen_eyes_started(false, true, false) && !ace::framegen_eyes_started(false, false, false);
+    std::printf(
+        "ace gate framegen-eyes: default asked=%d; focus_aa_dlss=0 on NVIDIA refused as before=%d; no NVIDIA, FSR "
+        "alone asked=%d; neither refused=%d; after the start FSR alone kept only without NVIDIA=%d -> %s\n",
+        ace::framegen_eyes_missing(true, true, true) ? 0 : 1, ace::framegen_eyes_missing(false, true, true) ? 1 : 0,
+        ace::framegen_eyes_missing(false, false, true) ? 0 : 1, ace::framegen_eyes_missing(false, false, false) ? 1 : 0,
+        startedOk ? 1 : 0, eyesOk && startedOk ? "PASS" : "CHECK");
+    check(eyesOk && startedOk,
+          "framegen eyes: focus_aa_dlss=0 on an NVIDIA PC as before; FSR alone only without NVIDIA");
+    // Control: 66e54f1d's rule (either hand-over, the PC's adapter not asked) asks for the inputs with focus_aa_dlss=0 on
+    // an NVIDIA PC: frame generation then lost there (no eye copies under ACE's DLSS).
+    const auto rule66 = [](bool dlss, bool fsr) { return dlss || fsr; };
+    std::printf("ace gate framegen-eyes control: 66e54f1d's rule, focus_aa_dlss=0 on NVIDIA: asked=%d -> %s\n",
+                rule66(false, true) ? 1 : 0, rule66(false, true) ? "FAIL as it must" : "PASS (CHECK)");
+    check(rule66(false, true), "framegen eyes control: 66e54f1d's rule lost frame generation for focus_aa_dlss=0");
+    std::printf(
+        "ace gate framegen-eyes documentation: the rule before frame generation took ACE's FSR (DLSS observer "
+        "only), kept as documentation: no NVIDIA, FSR alone refused=%d\n",
+        ace::framegen_eyes_missing_before(false, false, true) ? 1 : 0);
 
     // The menu's word (game_aa_of): MSAA, DLSS, FSR only with the game's own FSR calls and no DLSS held. Control: the
     // rule before (an FSR DLL loaded and no DLSS seen) says FSR in a DLSS session's first second.
