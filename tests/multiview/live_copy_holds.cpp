@@ -180,6 +180,104 @@ void live_copy_gate(Run& r, const mv::Geometry& g, const std::function<int(const
     std::printf("d3d12 multiview gate live-copy halves control: no result copied back, live=%d, said=%d -> %s\n",
                 staleLive ? 1 : 0, staleSaid ? 1 : 0, !staleLive && staleSaid ? "FAIL as it must" : "CHECK");
     check(!staleLive && staleSaid, "live copy: the control: halves with no result copied back hold");
+    // One evaluation's inputs consistent: its colour an atlas half (a whole copy of the room into a texture that isn't
+    // one, then each half out) and its depth a half of the room itself, the results copied back at their halves: each
+    // eye-size input texel for texel the room's half as the room holds it (the eyes packed in it), at a share below
+    // and above 50%. Control: no result copied back: the depth copy moved to its eye's region, cleared outside.
+    ComPtr<ID3D12Resource> depthRoom =
+        make_filled(r, DXGI_FORMAT_R8G8B8A8_UNORM, kAtlasW, kEye, 4, [](UINT x, UINT y, uint8_t* p) {
+            p[0] = static_cast<uint8_t>(x), p[1] = static_cast<uint8_t>(y), p[2] = static_cast<uint8_t>(3 * x + y),
+            p[3] = 255;
+        });
+    ComPtr<ID3D12Resource> inC[2], inD[2];
+    for (int e = 0; e < 2; ++e) {
+        inC[e] = texture(kEye, kEye, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        inD[e] = texture(kEye, kEye, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    const bool inputsMade = depthRoom && mv::is_room(depthRoom.Get()) && inC[1] && inD[1];
+    bool roomReadable = false;
+    auto inputs = [&](bool copyBack) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        if (!roomReadable) {  // (made in the copy destination state: a copy source from here on)
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {depthRoom.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            roomReadable = true;
+        }
+        D3D12_TEXTURE_COPY_LOCATION roomAt{depthRoom.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            atlasAt{atlas.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            out{result.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            post{back.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        roomAt.SubresourceIndex = atlasAt.SubresourceIndex = out.SubresourceIndex = post.SubresourceIndex = 0;
+        r.list->CopyTextureRegion(&atlasAt, 0, 0, 0, &roomAt, nullptr);  // (the colour: the room copied whole)
+        D3D12_RESOURCE_BARRIER rb{};
+        rb.Transition = {atlas.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        r.list->ResourceBarrier(1, &rb);
+        for (UINT e = 0; e < 2; ++e) {
+            const D3D12_BOX half{e * kEye, 0, 0, (e + 1) * kEye, kEye, 1};
+            D3D12_TEXTURE_COPY_LOCATION c{inC[e].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                d{inD[e].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            c.SubresourceIndex = d.SubresourceIndex = 0;
+            r.list->CopyTextureRegion(&c, 0, 0, 0, &atlasAt, &half);
+            r.list->CopyTextureRegion(&d, 0, 0, 0, &roomAt, &half);
+            if (copyBack) r.list->CopyTextureRegion(&post, e * kEye, 0, 0, &out, nullptr);
+        }
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    // (each input against its half of the room as made: wrong texels, colour and depth)
+    auto inputsWrong = [&](int& colourWrong, int& depthWrong) {
+        UINT w = 0, h = 0;
+        colourWrong = depthWrong = 0;
+        for (int e = 0; e < 2; ++e) {
+            const std::vector<uint8_t> c = read_sub0(r, inC[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 4, w, h),
+                                       d = read_sub0(r, inD[e].Get(), D3D12_RESOURCE_STATE_COPY_DEST, 4, w, h);
+            for (UINT y = 0; y < kEye && c.size() >= size_t(kEye) * kEye * 4; ++y)
+                for (UINT x = 0; x < kEye; ++x) {
+                    const UINT ax = e * kEye + x;
+                    const uint8_t want[3] = {static_cast<uint8_t>(ax), static_cast<uint8_t>(y),
+                                             static_cast<uint8_t>(3 * ax + y)};
+                    const uint8_t* pc = &c[(size_t(y) * kEye + x) * 4];
+                    const uint8_t* pd = &d[(size_t(y) * kEye + x) * 4];
+                    colourWrong += std::memcmp(pc, want, 3) ? 1 : 0;
+                    depthWrong += std::memcmp(pd, want, 3) ? 1 : 0;
+                }
+        }
+    };
+    mv::set_eye_region(1, 1);  // (the launch size first: the round trip seen before live periphery is asked)
+    for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0), inputs(true);
+    int consistentWrong = 0;
+    bool inputsLive = true;
+    for (const double share : {0.4, 0.75}) {
+        mv::set_live_constants({other});
+        mv::set_eye_region(share, share);
+        for (int i = 0; i < 6; ++i) mv::frame_from(g, 3.0, 0), inputs(true);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        inputsLive = inputsLive && st.hold == 0 && st.liveW && st.liveW < st.launchW;
+        int cw = 0, dw = 0;
+        inputsWrong(cw, dw);
+        consistentWrong += cw + dw;
+        std::printf("     inputs at %.0f%%: live=%d colour wrong=%d depth wrong=%d\n", share * 100,
+                    st.hold == 0 && st.liveW < st.launchW ? 1 : 0, cw, dw);
+    }
+    const bool inputsOk = inputsMade && inputsLive && consistentWrong == 0;
+    std::printf(
+        "d3d12 multiview gate live-copy inputs: colour and depth halves as the room holds them at 40%% and 75%%: "
+        "live=%d, wrong texels=%d of %d -> %s\n",
+        inputsLive ? 1 : 0, consistentWrong, 2 * 2 * 2 * kEye * kEye, inputsOk ? "PASS" : "CHECK");
+    check(inputsOk, "live copy: one evaluation's colour and depth are the same halves, as the room holds them");
+    // Control: no result copied back for two frames: the depth half moved to its eye's region (cleared outside).
+    mv::set_live_constants({other});
+    mv::set_eye_region(0.6, 0.6);
+    for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0), inputs(false);
+    int ctrlColour = 0, ctrlDepth = 0;
+    inputsWrong(ctrlColour, ctrlDepth);
+    std::printf("d3d12 multiview gate live-copy inputs control: no result copied back, depth wrong=%d -> %s\n",
+                ctrlDepth, ctrlDepth > 0 ? "FAIL as it must" : "CHECK");
+    check(ctrlDepth > 0, "live copy: the control: without the round trip the depth half is moved");
     // An atlas-size texture that isn't a room written this frame by a dispatch its rules cut to the region (ACE's
     // VelocityAndDepthPacking: its vectors through a UAV), a transition ending the write, then the right eye's half
     // copied out with no result copied back: held, the line naming that writer. Control: no write of it this frame:
@@ -281,7 +379,7 @@ RWTexture2D<float4> u : register(u0);
         unseenLive ? 1 : 0, unseenSaid ? 1 : 0, !unseenLive && unseenSaid ? "FAIL as it must" : "CHECK");
     check(!unseenLive && unseenSaid,
           "live copy: the control: a texture not written this frame holds, the line says so");
-    if (!made || !chainOk || heldLive || !offOk || !carriedOk || staleLive || !packOk || unseenLive)
+    if (!made || !chainOk || heldLive || !offOk || !carriedOk || staleLive || !inputsOk || !packOk || unseenLive)
         log_print("d3d12 multiview: live eyes", logAt);
     errors("live copy");
     mv::set_live_constants({});

@@ -485,6 +485,13 @@ LiveCopyVerdict live_copy_verdict(const LiveEyes& le, const D3D12_TEXTURE_COPY_L
             v.why = "a mip past 0 of a room or an eye texture copied by part";
             return v;
         }
+        // (the same evaluation's other inputs left as the game gave them, the halves' round trip seen: its depth an
+        // eye's half as given too, so it lies under its colour; no move, no outside clear)
+        if (fromRoom && !x && !y && box && (box->left == 0 || box->left == ed.Width) && !box->top &&
+            box->right == box->left + ed.Width && box->bottom == ed.Height && live_half_back_seen()) {
+            v.halfBack = true;
+            return v;
+        }
         v.eyeCopy = true;
         v.fromRoom = fromRoom;
         if (fromRoom) {
@@ -524,6 +531,15 @@ void live_note_half_back(const LiveEyes& le, const D3D12_TEXTURE_COPY_LOCATION* 
         return;
     if (box && (box->left || box->top || box->right != le.launchW || box->bottom != le.launchH)) return;
     liveHalfBackAt.store(frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    static std::atomic<bool> halfBackSaid{false};
+    if (!halfBackSaid.exchange(true))
+        logf(
+            "d3d12 multiview: live eyes: an eye-size result copied back at an atlas half: from %p %llux%u fmt %d into "
+            "%p %llux%u fmt %d at %u,0 (the %s eye's half): the game's per-eye pass round trips through the halves "
+            "(said once a session)",
+            static_cast<void*>(src->pResource), static_cast<unsigned long long>(sd.Width), sd.Height,
+            static_cast<int>(sd.Format), static_cast<void*>(dst->pResource), static_cast<unsigned long long>(dd.Width),
+            dd.Height, static_cast<int>(dd.Format), x, x ? "right" : "left");
 }
 bool live_half_back_seen() {
     return live_carried_fresh(liveHalfBackAt.load(std::memory_order_relaxed), frames.load(std::memory_order_relaxed));

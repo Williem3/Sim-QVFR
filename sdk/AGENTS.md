@@ -675,7 +675,10 @@ pass and switches them in. What each side does:
   size that isn't a room copied into an eye-size texture while an eye-size result is copied back at a half of such a
   texture (this frame or the last: a game's per-eye upscale out of its atlas and back) is left as the game gave it: the
   round trip is an identity in the atlas's coordinates, the eyes' packed regions go through it where they lie: `...
-  live eyes: a half of P copied into an eye-size texture, left as the game gave it: ...` (once a texture). Without such
+  live eyes: a half of P copied into an eye-size texture, left as the game gave it: ...` (once a texture); a half of a
+  room copied into an eye-size texture (the same evaluation's depth) is then left as given too, so every input of it
+  lies under the others. The first copy back is named once a session: `... live eyes: an eye-size result copied back
+  at an atlas half: from P WxH fmt F into P WxH fmt F at X,0 (the left|right eye's half): ...`. Without such
   a copy back it holds, its line naming the writer seen this frame (`; its writer this frame: pipeline ... (its rules
   cut it to the region | its rules hold or leave its groups whole | no rule)`, or `; no writer seen this frame`).
   The census also names what live periphery never judges, once a pipeline: `... census: not judged: cs pipeline ...
