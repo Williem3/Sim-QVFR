@@ -1,4 +1,4 @@
-// The clean mirror's view (layer/mirror.cpp): which rectangle of an eye's final image the mirror shows. Pure math,
+// The clean mirror's view (layer/mirror/): which rectangle of an eye's final image the mirror shows. Pure math,
 // so tests/mirror_crop_test.cpp checks it offline.
 //
 // An eye's image in a projection layer is a flat (rectilinear) picture over that eye's FOV, so any rectangle of it in

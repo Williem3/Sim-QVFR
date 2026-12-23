@@ -1,4 +1,4 @@
-// Hardware check of the D3D12 multi-view route's focus DLSS (games/ace/focus_images.cpp, probe/focus_ngx.cpp) outside
+// Hardware check of the D3D12 multi-view route's focus DLSS (games/ace/focus_images.cpp, probe/focus_ngx/) outside
 // any game, with the D3D12 debug layer and GPU-based validation on: ACE's eye atlas as two-slice "room" textures, each
 // focus view copied out of slice 1 into plain textures, DLSS (NGX) per focus view, the result handed back into slice 1;
 // two "game" DLSS features beside ours (ACE's eyes), an NGX shutdown and re-start (ACE's settings change), and NGX's

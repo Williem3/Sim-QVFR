@@ -34,6 +34,7 @@
 #include "quad/session_graphics.h"
 #include "xr.h"
 #include "layer/frame_latency.h"
+#include "layer/framegen_paced/hooks.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
@@ -386,6 +387,23 @@ void hang_watch_session_state(XrSession session, XrSessionState state) {
         hang_watch_stand_down("EXITING");
 }
 
+bool fixed_stereo_fov(XrInstance instance, XrSystemId system, const std::string& name) {
+    PFN_xrVoidFunction function = nullptr;
+    XrViewConfigurationProperties properties{XR_TYPE_VIEW_CONFIGURATION_PROPERTIES};
+    const bool known = next.GetInstanceProcAddr &&
+        XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetViewConfigurationProperties", &function)) && function &&
+        XR_SUCCEEDED(reinterpret_cast<PFN_xrGetViewConfigurationProperties>(function)(
+            instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, &properties));
+    // Quest Link can stretch a cropped image across the full eye. Apply the override by runtime
+    // name because the same headset can use a different compositor.
+    const bool link = name.starts_with("Oculus") || name.starts_with("Meta ");
+    const bool fixed = link || (known && !properties.fovMutable);
+    logf("FOV crop: stereo runtime %s, fovMutable=%s, %s", name.c_str(),
+         known ? (properties.fovMutable ? "true" : "false") : "unknown",
+         fixed ? "pad cropped eyes to the located FOV" : "submit the cropped FOV");
+    return fixed;
+}
+
 XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreateInfo* info, XrSession* session) {
     const auto* binding = static_cast<const XrBaseInStructure*>(info->next);
     game->session_running(false);  // no views until it begins
@@ -401,7 +419,11 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
     if (XR_SUCCEEDED(r) && experiment.focusLayer) focus_layer_for_runtime(instance);
     // After focus_layer, before the game makes its swapchains: the output chain's size (views4_output_chain) follows it.
-    if (XR_SUCCEEDED(r)) fixed_output_for_runtime(runtime_name(instance));
+    if (XR_SUCCEEDED(r)) {
+        const std::string name = runtime_name(instance);
+        fixed_output_for_runtime(name);
+        experiment.fixedStereoFov = experiment.views4ComposeD3D11 && fixed_stereo_fov(instance, info->systemId, name);
+    }
     if (XR_SUCCEEDED(r) && experiment.focusLayer && experiment.focusLayerAlphaAuto)
         focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
@@ -574,8 +596,12 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
             runtimeMoved = nativeQuad.gazeMoves > 0;
         }
         std::lock_guard guard(gaze.mutex);
-        if (gaze.wantedQueries > 900 && gaze.tracked == 0 && !runtimeMoved)
+        if (gaze.wantedQueries > 900 && gaze.tracked == 0 && !runtimeMoved) {
+            logf("gaze: no tracked sample in this session's %llu eye-tracked lookups: the launcher is told (runtime.ini "
+                 "eye_tracking=0) and says so until the next game start",
+                 static_cast<unsigned long long>(gaze.wantedQueries));
             runtime_info(L"eye_tracking", L"0");
+        }
     }
     {
         std::lock_guard guard(quad.mutex);
@@ -655,7 +681,8 @@ bool turbo_armed(const XrFrameWaitInfo* info, const XrFrameState* state) {
     const bool vectorXr = experiment.vectorXrLoaded ||
                           turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
                                                  gameEnds.load(std::memory_order_relaxed));
-    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next);
+    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next,
+                                     framegen_paced::has_session());
     if (b != turboShown) {
         // Off from the start is the default: said once at load (config.cpp), not here.
         log_line(turbo_log_line(b));

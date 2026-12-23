@@ -1,7 +1,7 @@
-// The clean mirror's focus layer (layer/mirror.cpp): where a pixel of the mirror's view falls in the focus layer the
+// The clean mirror's focus layer (layer/mirror/): where a pixel of the mirror's view falls in the focus layer the
 // headset got over the periphery (focus_layer=1: a second projection layer; focus_layer=2: a quad per eye), so the
 // mirror shows what the headset shows: the sharp focus views stacked over the periphery. Pure math, checked offline by
-// tests/mirror_crop_test.cpp; the mirror's pixel shader (kShader's psf in layer/mirror.cpp) does the same per pixel,
+// tests/mirror_crop_test.cpp; the mirror's pixel shader (kShader's psf in layer/mirror/) does the same per pixel,
 // line for line, from the constants these functions fill.
 //
 // Every size here is a SUBMITTED imageRect's (offset + extent), never the swapchain image's: a layer's rect can be a row

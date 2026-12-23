@@ -1,6 +1,6 @@
 // The vector helper's maths (engine/vectors_service.h, SqvfrHost::vectors_make): the matrices its shader takes, from a
 // mod's view and projection of two frames and the core's located eye poses. Matrices as dlss_math.h: 4x4 row-major,
-// row vectors (clip = v M). Header-only, for tests/vectors_service_test.cpp.
+// row vectors (clip = v M). Header-only, for tests/vectors_service_test/.
 #pragma once
 
 #include <cmath>

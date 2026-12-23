@@ -491,6 +491,10 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                                 L"dashboard and any overlay or gaze app before the game.")
                            : tr(L"The focus area stayed in the centre. Check that the headset’s eye tracker is on and "
                                 L"calibrated, or choose Fixed foveation."));
+        // The verdict is the last session's and nothing outside a game changes it (recalibrating, a restart): say
+        // when it is taken again.
+        c.detail += L" ";
+        c.detail += tr(L"Sim-QVFR checks again at every game start.");
         c.fix = CheckFix::OpenFoveation;
         c.fixLabel = tr(L"Open Foveation");
     }

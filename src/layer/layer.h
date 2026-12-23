@@ -142,7 +142,7 @@ void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
 // The GPU watch's latest video memory sample (every 30th frame): this process's use and budget, what it has in system
 // memory (MB), and how long ago it was taken (ms). False: none yet.
 bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo);
-// Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
+// Frame generation 2x (layer/framegen.h, framegen/; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
 bool framegen_keep(const XrFrameEndInfo* submitted);
@@ -181,6 +181,10 @@ void views4_output_density(OutputDensity& d, const char* who);
 // fixed_output.cpp (wmr fixed output, quad/fixed_output.h; under quad.mutex unless said)
 // At xrCreateSession: experiment.fixedOutput for the runtime named `runtimeName` ([experiment] wmr_fixed_output), logged.
 void fixed_output_for_runtime(const std::string& runtimeName);
+// Decide once per session whether stereo projection views must use the FOV returned by xrLocateViews.
+bool fixed_stereo_fov(XrInstance instance, XrSystemId system, const std::string& name);
+// Check whether this frame needs padding to cover the full stereo FOV. Caller holds quad.mutex.
+bool pad_stereo_crop();
 // replay_compose with nothing composed this frame (`why`, for the log), in ACE's xrReleaseSwapchainImage: ACE's eyes
 // enlarged over the whole recommended eye of our output chain. True: drawn (quad.v4Upscaled, for views4_submit).
 bool fixed_output_upscale_eyes(const char* why);
@@ -238,7 +242,7 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
 // Composes both eyes of `proj` into the D3D11 output chain and points `copy` at it; false: nothing changed. With
 // focus_layer (`focus` given): the periphery in `copy`, the focus views' layer in `focus`, `*layered` true.
 // Native quad views with the FOV crop, a frame with the game's own views 0-1: padded out to the runtime's eyes (`copy`
-// pointed at the pad chain). False: `copy` as it was.
+// pointed at the pad chain). A fixed stereo FOV (pad_stereo_crop): the same. False: `copy` as it was.
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime);
 // Frame generation: the image `chain` last showed (the output, focus layer or one of the game's chains) and its chain's
 // format. False: unknown.
@@ -264,6 +268,7 @@ bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
 // is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
 // chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
 ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
+ID3D11Texture2D* v4d3d11_framegen_acquire_any(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
 // The composed output chain's index of `image` (-1: not one of its images; the copy below: the image it holds).
 int v4d3d11_out_index(ID3D11Texture2D* image);
@@ -339,6 +344,8 @@ int framegen_mode_ini(const wchar_t* ini);
 void framegen_live_mode(int mode);
 // Whether the active frame generation backend supports Picture Perfect (bidirectional interpolation).
 bool framegen_supports_interpolate();
+// Offline D3D11 WARP pixel-level test for Picture Perfect bidirectional interpolation (dist_ps + push_ps + interp_ps).
+bool framegen_d3d11_interp_warp_selftest();
 // The ini worker applied a re-read now (the framegen stall lines name it).
 void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).

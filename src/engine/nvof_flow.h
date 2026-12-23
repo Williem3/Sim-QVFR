@@ -1,7 +1,7 @@
 // NVIDIA's optical flow engine (NVOFA, through the Optical Flow SDK's D3D11 interface) for DLSS's motion vectors, beside
 // the reprojection of depth (dlss_views.h). An experiment: [experiment] lmu_dlss_flow.
 //
-// What it is for. The vectors dlss_views.cpp draws are already the GPU's work: one full-screen pass reprojects each
+// What it is for. The vectors dlss_views/ draws are already the GPU's work: one full-screen pass reprojects each
 // pixel's depth through this frame's and the last frame's view x projection. That is exact for whatever stands still in
 // the world and for the cockpit (the head's motion), and costs next to nothing on the CPU. What it can't see is what moves
 // on its own: the other cars. LMU's "Other cars' motion" (games/lmu/car_motion.h) gets theirs from each car part's world
@@ -88,11 +88,12 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f);
 
 // A view's vectors (an eye's, or a focus view's through its remap) merged with its eye's flow this frame, in place.
 struct Merge {
-    int index = 0;  // the view's slot (dlss_views.cpp: 0-1 the eyes, 2-3 the focus views, 4-5 their bands)
+    int index = 0;  // the view's slot (dlss_views/: 0-1 the eyes, 2-3 the focus views, 4-5 their bands)
     int eye = 0;
     ID3D11Texture2D* vectors = nullptr;
     ID3D11ShaderResourceView* vectorsSrv = nullptr;
-    ID3D11ShaderResourceView* depth = nullptr;  // the view's depth, single-sample R32 (dlss_views.cpp's own copy)
+    ID3D11ShaderResourceView* depth = nullptr;  // the view's depth, single-sample R32 (dlss_views/run_view.cpp's
+                                                // own copy)
     unsigned w = 0, h = 0;
     unsigned bandTop = 0, viewHeight = 0;  // a band of the view's rows: its top, the whole view's height (0: none)
     float bandMove = 0;  // the band's move since the frame before, in rows (its vectors' y carries it, as the reprojection's)

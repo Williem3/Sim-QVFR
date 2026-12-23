@@ -1,4 +1,4 @@
-// [mirror]: the clean streaming mirror (layer/mirror.cpp). One table the layer reads now and the launcher's card will
+// [mirror]: the clean streaming mirror (layer/mirror/). One table the layer reads now and the launcher's card will
 // read later, so both show the same names, defaults and ranges. Every key is live: the layer re-reads them twice a
 // second while the game runs.
 #pragma once

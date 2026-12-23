@@ -1,5 +1,5 @@
 // Settings > Streaming (a panel): the clean mirror for OBS, recording and streaming ([mirror], quad/mirror_settings.h;
-// the layer's mirror.cpp). Every game's, not in a game's copy or a profile; every key applies live (the layer re-reads
+// the layer's mirror/). Every game's, not in a game's copy or a profile; every key applies live (the layer re-reads
 // [mirror] twice a second), so a running game follows a change at once.
 #include <algorithm>
 #include <cstdlib>

@@ -1,4 +1,4 @@
-// What every NGX user of ours shares (ngx_dlss.cpp, ngx_nr.cpp, probe/focus_ngx.cpp). No NGX
+// What every NGX user of ours shares (ngx_dlss.cpp, ngx_nr.cpp, probe/focus_ngx/). No NGX
 // headers: builds without the SDK include it too.
 #pragma once
 

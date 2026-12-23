@@ -1103,6 +1103,28 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.focusCapped = fit.focusCapped;
     f.densityX = f.focusWidth * 100 / v.width;
     f.densityY = f.focusHeight * 100 / v.height;
+    // ACE's Four views: the focus views aren't in the launch's atlas row (slice 1 or textures of their own, any size the
+    // core can make), so they take no room from the periphery, which the launch's rooms bound (live eyes: from the
+    // launch size down). What the focus draws is the core's to say (focus_core_capped, for the value it was given).
+    if (menu.launch.apiMultiView) {
+        constexpr double kSlack = 1e-2;
+        const Views4Fit alone = views4_fit(launch_layout(menu.launch), v.periphery / 100.0, 0, 0, v.crop_width() / 100,
+                                           v.crop_height() / 100);
+        f.periphery = std::min(alone.outer * 100, static_cast<double>(menu.launch.outer));
+        f.peripheryCapped = f.periphery < v.periphery - kSlack;
+        f.peripheryByRoom = false;
+        f.focusCapped = false;
+        f.focusWidth = f.wantFocusWidth, f.focusHeight = f.wantFocusHeight;
+        f.densityX = f.densityY = v.density;
+        const MenuFocusMode& fm = menu.focusMode;
+        if (focus_core_capped(menu) && fm.densitySent == v.density) {
+            f.focusCoreCapped = true;
+            f.focusWidth *= static_cast<double>(fm.drawnW) / fm.askedW;
+            f.focusHeight *= static_cast<double>(fm.drawnH) / fm.askedH;
+            f.densityX = v.density * static_cast<double>(fm.drawnW) / fm.askedW;
+            f.densityY = v.density * static_cast<double>(fm.drawnH) / fm.askedH;
+        }
+    }
     // The game draws the launch's periphery until its next start, whatever is asked (display only: what is saved and
     // handed stays the asked value).
     if (menu.launch.peripheryNextStart && !f.peripheryCapped &&
@@ -1387,7 +1409,7 @@ MenuResolution menu_resolution(const SettingsMenu& menu) {
     r.shown = true;
     r.max = target(l, l.outer, l.focusWidth, l.focusHeight, l.cropWidth, l.cropHeight);
     r.current = target(l, f.periphery, f.focusWidth, f.focusHeight, v.crop_width(), v.crop_height());
-    r.capped = f.peripheryCapped || f.focusCapped;
+    r.capped = f.peripheryCapped || f.focusCapped || f.focusCoreCapped;
     if (r.capped)
         r.asked = target(l, v.periphery, f.wantFocusWidth, f.wantFocusHeight, v.crop_width(), v.crop_height());
     return r;

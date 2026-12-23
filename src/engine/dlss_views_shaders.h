@@ -1,4 +1,4 @@
-// The HLSL of dlss_views.cpp: the motion vectors, the gate and the stretch (compiled at runtime, macro MS).
+// The HLSL of dlss_views/: the motion vectors, the gate and the stretch (compiled at runtime, macro MS).
 #pragma once
 
 namespace simqvfr {

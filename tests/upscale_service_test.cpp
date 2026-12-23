@@ -1107,7 +1107,7 @@ int SIM_QVFR_TEST_MAIN() {
         up::session_ended();
         check(!up::page_offered(), "page control: not offered once the session has ended");
     }
-    // One user of NGX and FSR in the core, through the DLSS views module's real start and shutdown (dlss_views.cpp
+    // One user of NGX and FSR in the core, through the DLSS views module's real start and shutdown (dlss_views/
     // start_backend's claim, dlss_shutdown's guard and release), the NGX and FSR layers' shutdowns counted.
     {
         namespace own = simqvfr::upscaler_owner;

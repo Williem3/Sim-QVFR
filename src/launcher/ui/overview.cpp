@@ -546,7 +546,7 @@ std::vector<Tile> picture_tiles() {
                  trf(L"focus {size}", {{L"size", focusSize}}),
              L"", app.s.outline ? tr(L"Outline on") : tr(L"Outline off"), 3, I18N(L"Foveation")};
     if (eye_warning()) {
-        fov.chip = tr(L"Eye tracker not detected");
+        fov.chip = tr(L"No eye tracking at the last launch");
         fov.tone = 1;
     }
     out.push_back(fov);

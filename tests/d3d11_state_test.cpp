@@ -623,7 +623,7 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(name, sizeof(name), "compute UAVs %u+%u", r.first, r.count);
         run_case(name, s);
     }
-    // DLSS's (dlss_views.cpp full_state): everything, its slots, unbound first.
+    // DLSS's (dlss_views/run_view.cpp full_state): everything, its slots, unbound first.
     {
         d3s::Spec s;
         s.parts = d3s::kAll;

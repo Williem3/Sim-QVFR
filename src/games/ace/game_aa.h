@@ -46,17 +46,16 @@ inline NoDlss no_dlss_step(NoDlssWatch& w, uint64_t draws, uint64_t evals, uint6
 // handover running), its dispatches at Native AA, or below it (the focus views stop).
 enum class FsrFocus : uint8_t { kOff, kNative, kBelow };
 
-// The menu's word: MSAA while its resolves are counted, DLSS while it evaluates, FSR only when the game's own FSR
-// upscale dispatches are seen (the FSR hook: ace_fsr_watch=1 or ace_focus_fsr=1) with no DLSS held, and then whether
-// they are handed to the core's focus AA at Native AA or run below it; else not said (an FSR DLL loaded proves nothing:
-// the core's own focus AA loads one).
+// The menu's word: MSAA while its resolves are counted, DLSS while it evaluates; the FSR handover's own state (ACE's FSR
+// dispatches seen within 2 s, no DLSS of ACE's: direct evidence, no hold) says Native AA or below it; else FSR only when
+// the game's own FSR upscale dispatches are seen (the FSR hook: ace_fsr_watch=1) with no DLSS held; else not said (an
+// FSR DLL loaded proves nothing: the core's own focus AA loads one).
 inline int32_t game_aa_of(bool msaa, bool dlssSeen, NoDlss noDlss, bool gameFsrCalls, FsrFocus fsr = FsrFocus::kOff) {
     if (msaa) return SQVFR_GAME_AA_MSAA;
     if (dlssSeen) return SQVFR_GAME_AA_DLSS;
-    if (gameFsrCalls && noDlss == NoDlss::kHeld)
-        return fsr == FsrFocus::kNative  ? SQVFR_GAME_AA_FSR_NATIVE
-               : fsr == FsrFocus::kBelow ? SQVFR_GAME_AA_FSR_BELOW
-                                         : SQVFR_GAME_AA_FSR;
+    if (fsr == FsrFocus::kNative) return SQVFR_GAME_AA_FSR_NATIVE;
+    if (fsr == FsrFocus::kBelow) return SQVFR_GAME_AA_FSR_BELOW;
+    if (gameFsrCalls && noDlss == NoDlss::kHeld) return SQVFR_GAME_AA_FSR;
     return SQVFR_GAME_AA_UNKNOWN;
 }
 

@@ -66,7 +66,7 @@ here). It is pinned in three places:
 
 - `package.ps1`, `tools\publish-nightly.ps1`, `tools\publish-mod.ps1`: the `-CertificateThumbprint` default;
 - `src/mod_api/mod_trust.cpp` (declared in `src/mod_api/mod_trust.h`): `kOfficialThumbprints`, the certificates a nightly launcher trusts for packages and
-  mods (tests: `tests/mod_api_test.cpp`).
+  mods (tests: `tests/mod_api_test/`).
 
 Its expiry date is in the certificate's own details. Renewing it: see [Handing over](#14-handing-over).
 

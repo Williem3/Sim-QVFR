@@ -1,4 +1,4 @@
-// ACE's own FSR handed to the core's focus AA ([experiment] ace_focus_fsr, off by default): with ACE's FSR at Native AA
+// ACE's own FSR handed to the core's focus AA ([experiment] ace_focus_fsr, on by default; 0 off): with ACE's FSR at Native AA
 // each of its upscale dispatches (probe/game_fsr.h's observer) arms the core's FSR on that eye's focus view, so the
 // Focus views modes (Native AA down to Performance) are the player's, as under ACE's DLSS at DLAA. Below Native AA the
 // focus views stop (ACE's render-size targets get none), with a headset notice. The pure rules (focus_images.cpp uses
@@ -10,6 +10,7 @@
 #include "../../i18n.h"
 #include "../../probe/game_fsr_focus.h"
 #include "game_aa.h"
+#include "notice_hold.h"
 
 namespace ace {
 
@@ -111,42 +112,16 @@ inline SqvfrFocusAaInputs fsr_focus_inputs(const simqvfr::game_fsr::DispatchSnap
     return in;
 }
 
-// The headset notice while ACE's FSR runs below Native AA: shown once below has stood kFsrNoticeHoldMs with ACE's FSR
-// dispatching at every check, again each minute while it stays, cleared only once Native AA has stood
-// kFsrNoticeClearMs (a menu or a load, where nothing dispatches, neither fires nor clears it). Its log lines bounded.
-inline constexpr uint64_t kFsrNoticeHoldMs = 6000, kFsrNoticeClearMs = 2000, kFsrNoticeRepeatMs = 60000;
-inline constexpr uint32_t kFsrNoticeLines = 8;
-enum class FsrNoticeEvent { kNone, kFire, kRepeat, kClear };
-struct FsrNoticeState {
-    bool shown = false;
-    uint64_t belowSince = 0, nativeSince = 0, shownAtMs = 0;
-    uint64_t fired = 0;
-    uint32_t lines = 0;  // log lines said (the caller's: kFsrNoticeLines at most)
-};
+// The headset notice while ACE's FSR runs below Native AA: the hold the DLAA notice shares (notice_hold.h), `wrong`
+// below Native AA and `running` ACE's FSR dispatching (a menu or a load, where nothing dispatches, neither fires nor
+// clears it).
+inline constexpr uint64_t kFsrNoticeHoldMs = kNoticeHoldMs, kFsrNoticeClearMs = kNoticeClearMs,
+                          kFsrNoticeRepeatMs = kNoticeRepeatMs;
+inline constexpr uint32_t kFsrNoticeLines = kNoticeLines;
+using FsrNoticeEvent = HeldNoticeEvent;
+using FsrNoticeState = HeldNoticeState;
 inline FsrNoticeEvent fsr_notice_step(FsrNoticeState& s, bool running, bool below, uint64_t nowMs) {
-    if (!running) {  // (nothing to judge: the hold and the clear start over)
-        s.belowSince = s.nativeSince = 0;
-        return FsrNoticeEvent::kNone;
-    }
-    if (below) {
-        s.nativeSince = 0;
-        if (!s.belowSince) s.belowSince = nowMs;
-        if (!s.shown && nowMs - s.belowSince >= kFsrNoticeHoldMs) {
-            s.shown = true, s.shownAtMs = nowMs, ++s.fired;
-            return FsrNoticeEvent::kFire;
-        }
-        if (s.shown && nowMs - s.shownAtMs >= kFsrNoticeRepeatMs) {
-            s.shownAtMs = nowMs;
-            return FsrNoticeEvent::kRepeat;
-        }
-        return FsrNoticeEvent::kNone;
-    }
-    s.belowSince = 0;
-    if (!s.shown) return FsrNoticeEvent::kNone;
-    if (!s.nativeSince) s.nativeSince = nowMs;
-    if (nowMs - s.nativeSince < kFsrNoticeClearMs) return FsrNoticeEvent::kNone;
-    s.shown = false, s.nativeSince = 0;
-    return FsrNoticeEvent::kClear;
+    return held_notice_step(s, running, below, nowMs);
 }
 
 // The handover's state for the menu (game_aa_of): off with the key off; else from the dispatches seen within the

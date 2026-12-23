@@ -168,6 +168,11 @@ int SIM_QVFR_TEST_MAIN() {
         check(turbo_block(true, true, true, false) == TurboBlock::VectorXr, "off with VectorXR's frame generation");
         check(turbo_block(true, true, false, true) == TurboBlock::Chained, "off with chained structures");
         check(turbo_block(true, true, false, false) == TurboBlock::None, "armed otherwise");
+        check(turbo_block(true, true, false, false, true) == TurboBlock::PacedFramegen &&
+                  turbo_block(false, true, false, false, true) == TurboBlock::Off &&
+                  turbo_block(true, true, true, false, true) == TurboBlock::VectorXr &&
+                  std::string(turbo_log_line(TurboBlock::PacedFramegen)).rfind("turbo: off (the paced frame generator", 0) == 0,
+              "off in a session the paced frame generator runs, its log line");
         check(!turbo_frames_generated(100, 100) && !turbo_frames_generated(100, 102) && turbo_frames_generated(100, 103) &&
                   turbo_frames_generated(100, 200),
               "a frame generator above: more xrEndFrame than xrBeginFrame calls, beyond two");

@@ -120,16 +120,17 @@ void eye_checks() {
 
 // ---- the conversion: ACE's FSR values (the drive's log) made the core's ----
 void conversion_checks() {
-    // ACE tells FSR -0.2500,0.3889 where it tells NGX 0.2500,-0.3889 for the same phase; the core takes NGX's x 0.5 in
-    // x (its measured 0.1875,0.0556 agreed with NGX's 0.3750,0.0556 x 0.5). Vectors in UV: scale = the render size.
+    // The drive under ACE's FSR: the core logged "told -0.0625,-0.2778 eye px, measured 0.0625,0.2778" with the flip
+    // on, every sample the exact negation in both axes: ACE told FSR 0.1250,0.2778. As told (sign +1, x drawn half) it
+    // is the measured one. Vectors in UV: scale = the render size.
+    const float measured[2] = {0.0625f, 0.2778f};
     gf::CoreTold c;
-    const bool ok = gf::to_core({-0.25f, 0.3889f}, {1816.0f, 1458.0f}, -1.0f, 0.5f, c);
-    const float ngxAsCore[2] = {0.25f * 0.5f, -0.3889f};
-    const bool same = ok && close_to(c.jitter[0], ngxAsCore[0]) && close_to(c.jitter[1], ngxAsCore[1]) &&
+    const bool ok = gf::to_core({0.125f, 0.2778f}, {1816.0f, 1458.0f}, 1.0f, 0.5f, c);
+    const bool same = ok && close_to(c.jitter[0], measured[0]) && close_to(c.jitter[1], measured[1]) &&
                       c.motionScale[0] == 1816.0f && c.motionScale[1] == 1458.0f;
     gf::CoreTold bad;
     const bool refused =
-        !gf::to_core({std::nanf(""), 0}, {1, 1}, -1, 0.5f, bad) && !gf::to_core({0.1f, 0.1f}, {0, 1458}, -1, 0.5f, bad);
+        !gf::to_core({std::nanf(""), 0}, {1, 1}, 1, 0.5f, bad) && !gf::to_core({0.1f, 0.1f}, {0, 1458}, 1, 0.5f, bad);
     // A vector of 0.01 UV: the core's scale (aa_run's focus_aa_scale: the told one with the flag) x density (2 here).
     const float start[2] = {1, 1};
     float scale[2];
@@ -137,23 +138,25 @@ void conversion_checks() {
     const float focusPx = 0.01f * scale[0] * 2.0f;
     const bool pass = same && refused && close_to(focusPx, 36.32f);
     std::printf(
-        "ace fsr-focus gate conversion: told FSR -0.2500,0.3889 -> %.4f,%.4f eye px (NGX's as the core takes it "
-        "%.4f,%.4f); vectors x %.0f,%.0f (0.01 UV -> %.2f focus px at density 2); bad values refused=%d -> %s\n",
-        c.jitter[0], c.jitter[1], ngxAsCore[0], ngxAsCore[1], c.motionScale[0], c.motionScale[1], focusPx,
+        "ace fsr-focus gate conversion: told FSR 0.1250,0.2778 -> %.4f,%.4f eye px (the core measured %.4f,%.4f); "
+        "vectors x %.0f,%.0f (0.01 UV -> %.2f focus px at density 2); bad values refused=%d -> %s\n",
+        c.jitter[0], c.jitter[1], measured[0], measured[1], c.motionScale[0], c.motionScale[1], focusPx,
         refused ? 1 : 0, pass ? "PASS" : "CHECK");
-    check(pass, "fsr conversion: ACE's FSR jitter negated (x drawn half), its UV vector scale as told");
-    // Control: the rule before (the start's scale, flag or not) on the same inputs: ~1800x short; the told sign kept.
+    check(pass, "fsr conversion: ACE's FSR jitter as told (x drawn half) equals the measured one; UV scale as told");
+    // Control: the rule before (the start's scale, flag or not) ~1800x short; the flip (sign -1, the default before)
+    // gives the drive's told -0.0625,-0.2778: the negation of what was measured, in both axes.
     float oldScale[2];
     mv::focus_aa_scale(false, c.motionScale, start, oldScale);
     const float before = 0.01f * oldScale[0] * 2.0f;
-    gf::CoreTold asTold;
-    gf::to_core({-0.25f, 0.3889f}, {1816, 1458}, 1.0f, 0.5f, asTold);
-    const bool wrong = std::fabs(before - focusPx) > 1.0f && !close_to(asTold.jitter[1], ngxAsCore[1]);
+    gf::CoreTold flipped;
+    gf::to_core({0.125f, 0.2778f}, {1816, 1458}, -1.0f, 0.5f, flipped);
+    const bool wrong = std::fabs(before - focusPx) > 1.0f && close_to(flipped.jitter[0], -measured[0]) &&
+                       close_to(flipped.jitter[1], -measured[1]);
     std::printf(
-        "ace fsr-focus gate conversion control: the start's scale gives %.2f focus px; the sign kept gives y %.4f -> "
-        "%s\n",
-        before, asTold.jitter[1], wrong ? "FAIL as it must" : "CHECK");
-    check(wrong, "fsr conversion control: the old scale and the unflipped sign both miss");
+        "ace fsr-focus gate conversion control: the start's scale gives %.2f focus px; the flip gives %.4f,%.4f "
+        "(measured %.4f,%.4f) -> %s\n",
+        before, flipped.jitter[0], flipped.jitter[1], measured[0], measured[1], wrong ? "FAIL as it must" : "CHECK");
+    check(wrong, "fsr conversion control: the old scale and the flipped sign both miss");
 }
 
 // ---- below Native AA, the hand decision, and the gate it feeds ----
@@ -286,7 +289,12 @@ void misc_checks() {
                        ace::game_aa_of(false, false, N::kHeld, true, F::kBelow) == SQVFR_GAME_AA_FSR_BELOW &&
                        ace::game_aa_of(false, false, N::kHeld, true) == SQVFR_GAME_AA_FSR &&
                        ace::game_aa_of(false, true, N::kDlss, true, F::kNative) == SQVFR_GAME_AA_DLSS &&
-                       ace::game_aa_of(false, false, N::kWaiting, true, F::kNative) == SQVFR_GAME_AA_UNKNOWN;
+                       // (the handover's own state is evidence enough: the drive's menu said DLAA while the hold
+                       // and ACE's FSR calls read waited; plain FSR still waits for the hold)
+                       ace::game_aa_of(false, false, N::kWaiting, false, F::kNative) == SQVFR_GAME_AA_FSR_NATIVE &&
+                       ace::game_aa_of(false, false, N::kNotDrawing, false, F::kBelow) == SQVFR_GAME_AA_FSR_BELOW &&
+                       ace::game_aa_of(false, false, N::kWaiting, true, F::kOff) == SQVFR_GAME_AA_UNKNOWN &&
+                       ace::game_aa_of(true, false, N::kHeld, true, F::kNative) == SQVFR_GAME_AA_MSAA;
     const std::wstring title = ace::kNoticeFsrTitle;
     const bool text = title.find(L"FSR") != std::wstring::npos && title.find(L"DLAA") == std::wstring::npos;
     // What the memory guard booked, given back once the context is really destroyed (kRetireFrames12 on).
@@ -306,6 +314,27 @@ void misc_checks() {
         static_cast<unsigned long long>(booked >> 20), static_cast<unsigned long long>(offBooked),
         static_cast<unsigned long long>(onTime >> 20), static_cast<unsigned long long>(early), pass ? "PASS" : "CHECK");
     check(pass, "fsr misc: budget skipped, memory booked from AMD's answer and given back when really gone, words");
+    // Control for the menu word: the rule before (the handover's state said only with ACE's FSR calls seen and the
+    // no-DLSS hold met) on the drive's menu state (handover at Native AA, the hold still waiting, the calls not read):
+    // not said, which the menu shows as DLAA; the rule now says FSR at Native AA.
+    const auto oldWord = [](bool msaa, bool dlssSeen, N noDlss, bool calls, F fsr) {
+        if (msaa) return SQVFR_GAME_AA_MSAA;
+        if (dlssSeen) return SQVFR_GAME_AA_DLSS;
+        if (calls && noDlss == N::kHeld)
+            return fsr == F::kNative  ? SQVFR_GAME_AA_FSR_NATIVE
+                   : fsr == F::kBelow ? SQVFR_GAME_AA_FSR_BELOW
+                                      : SQVFR_GAME_AA_FSR;
+        return SQVFR_GAME_AA_UNKNOWN;
+    };
+    const int oldSays = oldWord(false, false, N::kWaiting, false, F::kNative),
+              nowSays = ace::game_aa_of(false, false, N::kWaiting, false, F::kNative);
+    std::printf(
+        "ace fsr-focus gate misc word control: the handover at Native AA, the hold waiting: the rule before says %d, "
+        "the rule now %d -> %s\n",
+        oldSays, nowSays,
+        oldSays == SQVFR_GAME_AA_UNKNOWN && nowSays == SQVFR_GAME_AA_FSR_NATIVE ? "FAIL as it must" : "CHECK");
+    check(oldSays == SQVFR_GAME_AA_UNKNOWN && nowSays == SQVFR_GAME_AA_FSR_NATIVE,
+          "fsr misc word control: the rule before left the handover's word unsaid while the hold waited");
     // Control: the rules before on the same inputs: the budget reserved under FSR; the booking given back at the
     // release (8 frames before the context is gone); and the booking taken out with the guard off (never booked).
     const bool oldReserves = ace::ngx_budget_needed_before(true, true);
@@ -340,12 +369,13 @@ void notice_checks() {
     }
     const auto run = [](const std::vector<Step>& steps, bool oldRule) {
         ace::FsrNoticeState s;
-        ace::DlaaNoticeState d;
+        bool oldBelow = false;
         int fires = 0, clears = 0;
         for (const Step& st : steps) {
-            if (oldRule) {  // (the DLAA notice's rule, as the FSR one used: `below` from the last check alone)
-                const ace::DlaaNoticeEvent e = ace::dlaa_notice_step(d, st.running && st.below, st.ms);
-                fires += e == ace::DlaaNoticeEvent::kFire, clears += e == ace::DlaaNoticeEvent::kClear;
+            if (oldRule) {  // (the rule before, the DLAA notice's then: `below` from the last check alone)
+                const bool below = st.running && st.below;
+                fires += below && !oldBelow, clears += !below && oldBelow;
+                oldBelow = below;
             } else {
                 const ace::FsrNoticeEvent e = ace::fsr_notice_step(s, st.running, st.below, st.ms);
                 fires += e == ace::FsrNoticeEvent::kFire, clears += e == ace::FsrNoticeEvent::kClear;
@@ -372,8 +402,8 @@ void notice_checks() {
     check(pass, "fsr notice: fires after its hold, a menu neither fires nor clears, Native AA standing clears");
     const auto [oldFires, oldClears] = run(flap, true);
     std::printf(
-        "ace fsr-focus gate notice control: the rule before (the DLAA notice's) on the same cycles: fires %d, clears "
-        "%d -> %s\n",
+        "ace fsr-focus gate notice control: the rule before (the DLAA notice's then) on the same cycles: fires %d, "
+        "clears %d -> %s\n",
         oldFires, oldClears, oldFires >= 5 ? "FAIL as it must" : "CHECK");
     check(oldFires >= 5, "fsr notice control: the rule before flaps with each menu-to-track cycle");
 }
@@ -388,12 +418,12 @@ void inputs_checks() {
     d.render = {1816, 1458};
     d.frameTimeDelta = 11.1f, d.cameraNear = 0.1f, d.cameraFar = 5000, d.fov = 1.6f;
     gf::CoreTold told;
-    gf::to_core({-0.25f, 0.3889f}, {1816, 1458}, -1, 0.5f, told);
+    gf::to_core({-0.25f, 0.3889f}, {1816, 1458}, 1, 0.5f, told);
     const SqvfrFocusAaInputs in = ace::fsr_focus_inputs(d, 1, told);
     const bool ok = in.size == sizeof(SqvfrFocusAaInputs) && in.list == &list && in.eye == 1 && in.colour == &c &&
                     in.depth == &dp && in.motion == &mvTex && in.gameOutput == &out &&
                     in.flags == (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_GAME_FSR) &&
-                    close_to(in.jitter[0], 0.125f) && close_to(in.jitter[1], -0.3889f) && in.motionScale[0] == 1816 &&
+                    close_to(in.jitter[0], -0.125f) && close_to(in.jitter[1], 0.3889f) && in.motionScale[0] == 1816 &&
                     in.motionScale[1] == 1458 && in.inputSize[0] == 1816 && in.inputSize[1] == 1458 &&
                     in.frameMs == 11.1f && in.fovY == 1.6f && !in.reactive && !in.exposure;
     std::printf("ace fsr-focus gate inputs: a dispatch as the core's focus_aa_after_upscaler inputs=%d -> %s\n",

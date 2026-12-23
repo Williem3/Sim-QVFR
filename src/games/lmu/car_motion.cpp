@@ -231,9 +231,24 @@ bool CarMotion::motion_of(int slot, float* d) const {
         ti[c] = -(t[0] * inv[0][c] + t[1] * inv[1][c] + t[2] * inv[2][c]);
     const double ap[3][3] = {{p[0], p[1], p[2]}, {p[4], p[5], p[6]}, {p[8], p[9], p[10]}};
     const double tp[3] = {p[12], p[13], p[14]};
+    double rmat[3][3];
     for (int r = 0; r < 3; ++r)  // rows 0-2: A^-1 A_prev
         for (int c = 0; c < 3; ++c)
-            d[r * 3 + c] = static_cast<float>(inv[r][0] * ap[0][c] + inv[r][1] * ap[1][c] + inv[r][2] * ap[2][c]);
+            rmat[r][c] = inv[r][0] * ap[0][c] + inv[r][1] * ap[1][c] + inv[r][2] * ap[2][c];
+    // Fast-spinning parts (wheels, tires, brake rotors rotating > ~15 deg in a single frame: trace < 1 + 2*cos(15 deg))
+    // produce a swirling rotational vector field that tears up screen-space frame gen and DLSS; keep pure hub
+    // translation (t_prev - t) so tires move cleanly with their car.
+    const double trace = rmat[0][0] + rmat[1][1] + rmat[2][2];
+    if (trace < 2.93) {
+        std::memcpy(d, kIdentity, sizeof(kIdentity));
+        d[9] = static_cast<float>(tp[0] - t[0]);
+        d[10] = static_cast<float>(tp[1] - t[1]);
+        d[11] = static_cast<float>(tp[2] - t[2]);
+        return true;
+    }
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            d[r * 3 + c] = static_cast<float>(rmat[r][c]);
     for (int c = 0; c < 3; ++c)  // row 3: -t A^-1 A_prev + t_prev
         d[9 + c] = static_cast<float>(ti[0] * ap[0][c] + ti[1] * ap[1][c] + ti[2] * ap[2][c] + tp[c]);
     return true;

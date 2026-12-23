@@ -233,10 +233,11 @@ Sim-QVFR is free to use, change and share for any **noncommercial** purpose unde
 [PolyForm Noncommercial License 1.0.0](LICENSE.md). Commercial use needs the author's permission.
 
 **Credit is required.** If you share any part of Sim-QVFR, changed or not, include `LICENSE.md`
-(or a link to it) and this line:
+(or a link to it) and these lines:
 
 ```
 Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 ```
 
 The mod SDK is the exception: everything in `sdk/`, and its headers `src/mod_api/mod_api.h`, `mod.hpp` and

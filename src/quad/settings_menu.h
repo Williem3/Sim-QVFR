@@ -461,6 +461,9 @@ struct MenuFit {
     // Asked other than the launch's in a game whose periphery waits for its next start (MenuLaunch::peripheryNextStart:
     // Assetto Corsa): the launch's in effect until then (smaller asks too; a larger one is capped by the fit already).
     bool peripheryHeld = false;
+    // ACE's Four views: the core draws the focus smaller than asked (MenuFocusMode's cap, for the density it was given):
+    // focusWidth/Height and densityX/Y are what it draws (the stats'), the asked value stays the menu's.
+    bool focusCoreCapped = false;
     double periphery = 0, focusWidth = 0, focusHeight = 0;  // in effect
     double densityX = 0, densityY = 0;                      // in effect, percent of native
     double wantFocusWidth = 0, wantFocusHeight = 0;         // density x box

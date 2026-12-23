@@ -18,6 +18,7 @@
 
 #include "png_test_util.h"
 #include "quad/d3d11_compositor.h"
+#include "quad/fov_crop.h"
 #include "quad/native_quad.h"
 #include "test_util.h"
 
@@ -38,7 +39,7 @@ struct Image {
     uint32_t at(UINT x, UINT y) const { return px[y * width + x]; }
     uint8_t channel(UINT x, UINT y, int c) const { return static_cast<uint8_t>(at(x, y) >> (8 * c)); }
 };
-Image read_image(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* texture) {
+Image read_image(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* texture, UINT slice = 0) {
     D3D11_TEXTURE2D_DESC desc;
     texture->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -50,14 +51,14 @@ Image read_image(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
         return image;
     context->CopyResource(staging.Get(), texture);
     D3D11_MAPPED_SUBRESOURCE mapped;
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+    if (FAILED(context->Map(staging.Get(), slice, D3D11_MAP_READ, 0, &mapped)))
         return image;
     image.width = desc.Width;
     image.px.resize(static_cast<size_t>(desc.Width) * desc.Height);
     for (UINT y = 0; y < desc.Height; ++y)
         std::memcpy(&image.px[static_cast<size_t>(y) * desc.Width],
                     static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch, desc.Width * 4);
-    context->Unmap(staging.Get(), 0);
+    context->Unmap(staging.Get(), slice);
     return image;
 }
 
@@ -131,6 +132,55 @@ int SIM_QVFR_TEST_MAIN() {
         check(at(x0 + kOutW / 2 * 27 / 100, kOutH / 2) == kOuter[e], what);
     }
     context->Unmap(readback.Get(), 0);
+
+    // Both output layouts must keep the focus box at the same angular size and clear every pixel
+    // outside the crop, including pixels drawn by the previous frame.
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const bool live = scenario == 1, topAndOuter = scenario == 2;
+        EyeComposition padded[2] = {eyes[0], eyes[1]};
+        D3D11_RECT clips[2];
+        const FovCrop launch = topAndOuter ? fov_crop(20, 0, 20, 0) : live ? FovCrop{} : fov_crop(20, 20, 0, 0);
+        const FovCrop shown = live ? fov_crop(30, 20, 20, 0) : launch;
+        for (int e = 0; e < 2; ++e) {
+            auto& eye = padded[e];
+            std::memcpy(eye.viewTan, eyes[e].outerTan, sizeof(eye.viewTan));
+            shown_tangents(eye.viewTan, {}, launch, e, eye.outerTan);
+            const ShownRect r = stereo_crop_rect(eye.viewTan, eye.outerTan, kOutW / 2, kOutH, e, launch,
+                                                  live ? &shown : nullptr);
+            clips[e] = {r.x, r.y, r.x + r.w, r.y + r.h};
+        }
+        for (bool slices : {false, true}) {
+            ComPtr<ID3D11Texture2D> target = output;
+            if (slices) {
+                D3D11_TEXTURE2D_DESC arrayDesc;
+                output->GetDesc(&arrayDesc);
+                arrayDesc.Width /= 2;
+                arrayDesc.ArraySize = 2;
+                if (FAILED(device->CreateTexture2D(&arrayDesc, nullptr, target.ReleaseAndGetAddressOf())))
+                    return 2;
+            }
+            check(compositor.compose(views.Get(), target.Get(), padded, clips), "compose into a fixed stereo FOV");
+            for (int e = 0; e < 2; ++e) {
+                const Image image = read_image(device.Get(), context.Get(), target.Get(), slices ? e : 0);
+                if (image.px.empty())
+                    return 2;
+                const UINT left = slices ? 0 : e * kOutW / 2, centre = left + kOutW / 4;
+                // Round inward on the 96-pixel grid. A 20% inset removes 20 pixels and 30% removes 29.
+                const UINT top = live ? 29 : 20, bottom = topAndOuter ? kOutH : 76;
+                bool bars = true;
+                for (UINT y = 0; y < kOutH; ++y)
+                    for (UINT x = 0; x < kOutW / 2; ++x) {
+                        const bool outside = y < top || y >= bottom || ((live || topAndOuter) && (e ? x >= 76 : x < 20));
+                        bars &= (image.at(left + x, y) == 0xff000000) == outside;
+                    }
+                check(bars && image.at(centre, 48) == kFocus[e] && image.at(centre, 70) == kOuter[e] &&
+                          image.at(centre, bottom - 1) == kOuter[e] && image.at(left + 24, top) == kOuter[e],
+                      topAndOuter ? "top and outer crop leaves the inner and bottom edges visible"
+                      : live      ? "a tighter live mask preserves the focus position"
+                                  : "vertical crop preserves proportions between the black bars");
+            }
+        }
+    }
 
     // focus_layer: each eye's focus view (128 x 64 in the views' image) drawn texel for texel into its rect of the
     // focus layer, premultiplied, alpha its feather: opaque in the middle, clear at the edge, half way through the
