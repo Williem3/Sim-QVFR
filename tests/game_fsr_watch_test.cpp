@@ -93,8 +93,8 @@ extern "C" uint32_t stub_ffx_destroy(void** context, const void* memCb) {
     return 7u;  // (a result the detour must hand back as is)
 }
 DispatchUpscale stubDesc{};  // (what the stub was handed, read at its call: the game's or the editor's copy)
-int scopeDepth = 0, stubScopeDepth = -1;  // (the editor's scope open at the stub's call)
-bool flipAfterDecide = false;             // (edits(): the key changes right after the editor decided)
+int scopeDepth = 0, stubScopeDepth = -1;                   // (the editor's scope open at the stub's call)
+bool flipAfterDecide = false;                              // (edits(): the key changes right after the editor decided)
 uint32_t (*forwardOnce)(void**, const Header*) = nullptr;  // (edits(): the stub forwards into the hooked export once)
 int stubForwarded = 0;
 extern "C" uint32_t stub_ffx_dispatch(void** context, const Header* desc) {

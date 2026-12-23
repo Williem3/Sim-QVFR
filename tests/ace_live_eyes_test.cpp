@@ -1063,7 +1063,8 @@ void fsr_book_checks() {
     int pairsOk = 0;
     const int pairs = ace::FsrLiveBook::kContexts + 4;
     for (int i = 0; i < pairs; ++i) {
-        const void *e0 = reinterpret_cast<void*>(uintptr_t{0x1000} + 2 * i), *e1 = reinterpret_cast<void*>(uintptr_t{0x1001} + 2 * i);
+        const void *e0 = reinterpret_cast<void*>(uintptr_t{0x1000} + 2 * i),
+                   *e1 = reinterpret_cast<void*>(uintptr_t{0x1001} + 2 * i);
         go(e0, live), go(e1, live);
         const bool r0 = go(e0, launch).values.reset, r1 = go(e1, launch).values.reset;
         pairsOk += r0 && r1 ? 1 : 0;
