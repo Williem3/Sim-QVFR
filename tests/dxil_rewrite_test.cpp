@@ -1815,6 +1815,300 @@ FocusMipOutcome focus_mip_checks(Gpu& g) {
     return out;
 }
 
+// ---- a mask producer's eye-size read while the eyes are live: x the region's share (row 15.zw) ----
+
+// ACE's deferredShadows: depth and normals read at the eye-atlas UV; the normals a texture of the eyes' (not remade for
+// the focus views), drawn packed into the region while live (the atlas's coordinates x the share).
+constexpr char kLiveProducerPs[] = R"(
+cbuffer Params : register(b0) { float4x4 inverseViewProjection; float4 uvScaleAndOffset; float4 edge; };
+Texture2D<float> depthTex : register(t0);
+Texture2D<float2> normalTex : register(t1);
+SamplerState samPoint : register(s0);
+float4 main(float4 pos : SV_Position, float2 tc : TEXCOORD0) : SV_Target {
+    const float2 uv = tc * uvScaleAndOffset.xy + uvScaleAndOffset.zw;
+    const float d = depthTex.SampleLevel(samPoint, uv, 0);
+    const float2 n = normalTex.SampleLevel(samPoint, uv, 0);
+    const float4 ndc = float4(tc.x * 2 - 1, -(tc.y * 2 - 1), d, 1);
+    const float4 w = mul(inverseViewProjection, ndc);
+    const float3 world = w.xyz / w.w;
+    return float4(n, (world.x < edge.x ? 1 : 0) + world.y * 1e-3, 1);
+})";
+
+constexpr char kLiveProducerVs[] = R"(
+struct O { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
+O main(uint id : SV_VertexID) {
+    O o;
+    const float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.tc = p;
+    return o;
+})";
+
+struct LiveProducerOutcome {
+    bool ran = false, made = false;
+    int px = 0, launchWrong = 0, liveWrong = 0, ctrlWrong = 0, errors = 0;
+    float liveMost = 0;  // (the largest error of the live read, in the normals' units)
+    std::string why;
+};
+
+LiveProducerOutcome live_producer_checks(Gpu& g) {
+    LiveProducerOutcome out;
+    ID3D12Device* dev = g.device.Get();
+    const auto vs = compile(kLiveProducerVs, L"vs_6_5", true, L"main"),
+               ps = compile(kLiveProducerPs, L"ps_6_5", true, L"main");
+    dxil::Options o;
+    o.transform = dxil::Transform::kPerEyeToPair;
+    o.focusFromFlag = o.arrayIndex = o.viewOutput = true;
+    const dxil::Result v = dxil::rewrite(vs.data(), vs.size(), o);
+    dxil::Options po = o;
+    po.transform = dxil::Transform::kPixelFocusToEye;
+    po.firstFocusViewport = 1;
+    po.linkedVs = v.container.data();
+    po.linkedVsSize = v.container.size();
+    po.maskProducer = true;
+    const dxil::Result p = dxil::rewrite(ps.data(), ps.size(), po);
+    const auto at = std::find(p.producerMapped.begin(), p.producerMapped.end(), 1u);  // (t1: the normals)
+    if (v.container.empty() || p.container.empty() || !p.producer || at == p.producerMapped.end()) {
+        out.why = v.error + p.error + " producer=" + std::to_string(p.producer ? 1 : 0) + " " + p.producerWhy + " " +
+                  p.notes + " shape: " + dxil::producer_shape(dxil::disassemble(ps.data(), ps.size())).why;
+        check(false, ("live producer: the twin's shaders exist (" + out.why + ")").c_str());
+        return out;
+    }
+    const uint32_t normalsBit = 1u << static_cast<uint32_t>(at - p.producerMapped.begin());
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+    D3D12_ROOT_PARAMETER params[3] = {};
+    params[0].ParameterType = params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor = {0, 0};
+    params[1].Descriptor = {dxil::kRemapRegister, dxil::kRemapSpace};
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable = {1, &range};
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rd{3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob, error;
+    ComPtr<ID3D12RootSignature> root;
+    if (SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
+        dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
+    ComPtr<ID3D12PipelineState> pso;
+    if (root) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.VS = {v.container.data(), v.container.size()};
+        d.PS = {p.container.data(), p.container.size()};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.SampleDesc.Count = 1;
+        dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+    }
+    out.ran = true;
+    out.made = root && pso;
+    check(out.made, "live producer: the root signature and the twin's pipeline are made");
+    if (!out.made) return out;
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    const UINT W = kAtlasW, H = kView;  // (the eye atlas: both eyes; the textures read are its size)
+    auto texture = [&](DXGI_FORMAT f, UINT slices, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES s,
+                       const D3D12_CLEAR_VALUE* c) {
+        const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,    W, H,
+                                     static_cast<UINT16>(slices),        1,    f, {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_UNKNOWN,       flags};
+        ComPtr<ID3D12Resource> t;
+        dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, s, c, IID_PPV_ARGS(&t));
+        return t;
+    };
+    auto buffer = [&](const D3D12_HEAP_PROPERTIES& h, UINT64 bytes, D3D12_RESOURCE_STATES s) {
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     bytes,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> b;
+        dev->CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE, &bd, s, nullptr, IID_PPV_ARGS(&b));
+        return b;
+    };
+    // The normals: at the launch size each eye-atlas pixel its own centre ((x + .5) / W, (y + .5) / H); while live
+    // (the share 1/2 each way) packed into the region: pixel (x, y) there the launch pixel at (x, y) / the share, 0
+    // outside it (the region's outside clear).
+    constexpr float kShare = 0.5f;
+    auto normals = [&](bool packed) {
+        std::vector<float> n(W * H * 2, 0.0f);
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x) {
+                if (packed && (x >= W * kShare || y >= H * kShare)) continue;
+                const float s = packed ? kShare : 1.0f;
+                n[(y * W + x) * 2] = (x + 0.5f) / s / W;
+                n[(y * W + x) * 2 + 1] = (y + 0.5f) / s / H;
+            }
+        return n;
+    };
+    ComPtr<ID3D12Resource> launchN = texture(DXGI_FORMAT_R32G32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE,
+                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr),
+                           liveN = texture(DXGI_FORMAT_R32G32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr),
+                           depth = texture(DXGI_FORMAT_R32_FLOAT, 1, D3D12_RESOURCE_FLAG_NONE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+    const D3D12_CLEAR_VALUE cc{DXGI_FORMAT_R32G32B32A32_FLOAT, {-1, -1, -1, -1}};
+    ComPtr<ID3D12Resource> colour = texture(DXGI_FORMAT_R32G32B32A32_FLOAT, 2, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET, &cc);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpN{}, fpD{}, fpC{};
+    const D3D12_RESOURCE_DESC nd = launchN->GetDesc(), dd = depth->GetDesc(), cd = colour->GetDesc();
+    dev->GetCopyableFootprints(&nd, 0, 1, 0, &fpN, nullptr, nullptr, nullptr);
+    dev->GetCopyableFootprints(&dd, 0, 1, 0, &fpD, nullptr, nullptr, nullptr);
+    dev->GetCopyableFootprints(&cd, 1, 1, 0, &fpC, nullptr, nullptr, nullptr);
+    const UINT64 nBytes = fpN.Footprint.RowPitch * H, dBytes = fpD.Footprint.RowPitch * H;
+    ComPtr<ID3D12Resource> upload = buffer(up, 2 * nBytes + dBytes + 512, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           params0 = buffer(up, 256, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           rows = buffer(up, 256, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           readback = buffer(rb, fpC.Footprint.RowPitch * H, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t* mapped = nullptr;
+    upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+    const std::vector<float> ln = normals(false), pn = normals(true);
+    for (UINT y = 0; y < H; ++y) {
+        std::memcpy(mapped + y * fpN.Footprint.RowPitch, &ln[y * W * 2], W * 8);
+        std::memcpy(mapped + nBytes + y * fpN.Footprint.RowPitch, &pn[y * W * 2], W * 8);
+        for (UINT x = 0; x < W; ++x) {
+            const float half = 0.5f;
+            std::memcpy(mapped + 2 * nBytes + y * fpD.Footprint.RowPitch + x * 4, &half, 4);
+        }
+    }
+    upload->Unmap(0, nullptr);
+    // The game's constants: the identity block, the left eye's half (uv = tc x (0.5, 1)), no edge.
+    float game[24] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.5f, 1, 0, 0, 0, 0, 0, 0};
+    params0->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+    std::memcpy(mapped, game, sizeof(game));
+    params0->Unmap(0, nullptr);
+    ComPtr<ID3D12DescriptorHeap> heap, rtvHeap;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+    const D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    dev->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtvHeap));
+    const UINT step = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto cpu = [&](UINT i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += i * step;
+        return h;
+    };
+    // (slots 0, 1: depth and the launch normals; 2, 3: depth and the packed normals)
+    dev->CreateShaderResourceView(depth.Get(), nullptr, cpu(0));
+    dev->CreateShaderResourceView(launchN.Get(), nullptr, cpu(1));
+    dev->CreateShaderResourceView(depth.Get(), nullptr, cpu(2));
+    dev->CreateShaderResourceView(liveN.Get(), nullptr, cpu(3));
+    D3D12_RENDER_TARGET_VIEW_DESC rv{DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RTV_DIMENSION_TEXTURE2DARRAY};
+    rv.Texture2DArray = {0, 0, 2, 0};
+    dev->CreateRenderTargetView(colour.Get(), &rv, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    g.allocator->Reset();
+    g.list->Reset(g.allocator.Get(), nullptr);
+    ID3D12Resource* const into[3] = {launchN.Get(), liveN.Get(), depth.Get()};
+    const UINT64 offsets[3] = {0, nBytes, 2 * nBytes};
+    for (int i = 0; i < 3; ++i) {
+        D3D12_TEXTURE_COPY_LOCATION dst{into[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            src{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dst.SubresourceIndex = 0;
+        src.PlacedFootprint = i == 2 ? fpD : fpN;
+        src.PlacedFootprint.Offset = offsets[i];
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {into[i], 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        g.list->ResourceBarrier(1, &b);
+    }
+    g.run();
+    // The twin's rows as the service writes a producer's (per_eye_rows, per_eye_producer_cbv): the focus view the
+    // left eye's whole at its own size (scale 1), the flag, slice 1, the atlas size, the normals' bit (left at the
+    // eye-atlas UV) and 15.zw = 1 - the share (0 at the launch size).
+    auto draw = [&](float share, bool packed) {
+        float r[dxil::kMaskRows * 4] = {};
+        r[0] = r[1] = 1;    // (row 0: the focus view's transform, scale 1, offset 0)
+        r[12] = r[13] = 1;  // (row 3.xy: the pixel map's inverse scale)
+        r[15] = r[23] = 1;  // (3.w, 5.w: the store scale, slice 1)
+        r[20] = r[21] = 1;  // (row 5.xy: the right eye's)
+        r[24] = 1;          // (6.x: the focus view)
+        r[27] = 1;          // (6.w: slice 1)
+        r[28] = static_cast<float>(W), r[29] = static_cast<float>(H);
+        std::memcpy(&r[31], &normalsBit, 4);
+        r[dxil::kProducerLiveRow * 4 + 2] = 1.0f - share;
+        r[dxil::kProducerLiveRow * 4 + 3] = 1.0f - share;
+        rows->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+        std::memcpy(mapped, r, sizeof(r));
+        rows->Unmap(0, nullptr);
+        g.allocator->Reset();
+        g.list->Reset(g.allocator.Get(), pso.Get());
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        const float clear[4] = {-1, -1, -1, -1};
+        g.list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+        g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        g.list->SetGraphicsRootSignature(root.Get());
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        g.list->SetDescriptorHeaps(1, heaps);
+        g.list->SetGraphicsRootConstantBufferView(0, params0->GetGPUVirtualAddress());
+        g.list->SetGraphicsRootConstantBufferView(1, rows->GetGPUVirtualAddress());
+        D3D12_GPU_DESCRIPTOR_HANDLE table = heap->GetGPUDescriptorHandleForHeapStart();
+        table.ptr += (packed ? 2 : 0) * step;
+        g.list->SetGraphicsRootDescriptorTable(2, table);
+        const D3D12_VIEWPORT vps[2] = {{0, 0, static_cast<float>(kView), static_cast<float>(kView), 0, 1},
+                                       {0, 0, static_cast<float>(kView), static_cast<float>(kView), 0, 1}};
+        const D3D12_RECT sc[2] = {{0, 0, kView, kView}, {0, 0, kView, kView}};
+        g.list->RSSetViewports(2, vps);
+        g.list->RSSetScissorRects(2, sc);
+        g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.list->DrawInstanced(3, 1, 0, 0);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {colour.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE};
+        g.list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+            src{colour.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.PlacedFootprint = fpC;
+        dst.PlacedFootprint.Offset = 0;
+        src.SubresourceIndex = 1;
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        g.list->ResourceBarrier(1, &b);
+        g.run();
+        std::vector<float> px(kView * kView * 4);
+        uint8_t* back = nullptr;
+        readback->Map(0, nullptr, reinterpret_cast<void**>(&back));
+        for (int y = 0; y < kView; ++y) std::memcpy(&px[y * kView * 4], back + y * fpC.Footprint.RowPitch, kView * 16);
+        readback->Unmap(0, nullptr);
+        return px;
+    };
+    // Against the launch size's reads: the focus pixel (x, y) reads the left eye's eye-atlas pixel (x, y) (the focus
+    // view the eye's whole at its size). `tol`: exact at the launch size; one live texel live (the packed texture
+    // holds a launch pixel only every 1 / share: the read can't be finer than what the cut pass drew).
+    auto wrong = [&](const std::vector<float>& px, float tolX, float tolY, float* most) {
+        int bad = 0;
+        out.px = 0;
+        for (int y = 0; y < kView; ++y)
+            for (int x = 0; x < kView; ++x) {
+                const float* c = &px[(y * kView + x) * 4];
+                if (c[3] != 1.0f) continue;
+                ++out.px;
+                const float ex = std::fabs(c[0] - (x + 0.5f) / W), ey = std::fabs(c[1] - (y + 0.5f) / H);
+                if (most) *most = std::max(*most, std::max(ex, ey));
+                bad += ex > tolX || ey > tolY ? 1 : 0;
+            }
+        return bad;
+    };
+    const float tolX = 1.0f / (kShare * W) + 1e-6f, tolY = 1.0f / (kShare * H) + 1e-6f;
+    out.launchWrong = wrong(draw(1.0f, false), 0, 0, nullptr);
+    out.liveWrong = wrong(draw(kShare, true), tolX, tolY, &out.liveMost);
+    out.ctrlWrong = wrong(draw(1.0f, true), tolX, tolY, nullptr);  // (control: the packed normals, 15.zw 0)
+    out.errors = debug_errors(dev, "live producer draws");
+    return out;
+}
+
 // ---- all or none: a depth prepass and its EQUAL pass from the two pipeline sets (the game's, the twins') ----
 
 // A stereo VS with real perspective (w varying per vertex) so depth isn't a constant; the prepass PS writes red, the
@@ -4827,6 +5121,32 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         } else {
             std::puts(
                 "note no D3D12 device with the viewport index from the vertex shader: the focus mip draws skipped");
+        }
+    }
+    {  // A mask producer's twin while the eyes are live: its read of the eyes' own texture (not remade) at the
+        // eye-atlas UV x the region's share, where the cut pass drew it; the launch size's read as before.
+        LiveProducerOutcome f;
+        if (device && gpu.viewportFromVs) f = live_producer_checks(gpu);
+        if (f.ran) {
+            const bool pass =
+                f.made && f.px == kView * kView && f.launchWrong == 0 && f.liveWrong == 0 && f.errors == 0;
+            std::printf(
+                "dxil gate live-producer: device=%s focus px=%d; launch size wrong=%d (exact); live at 50%%: wrong=%d, "
+                "largest error %.4f (one live texel %.4f); errors=%d -> %s\n",
+                hardware ? "hardware" : "WARP", f.px, f.launchWrong, f.liveWrong, f.liveMost, 1.0f / (0.5f * kAtlasW),
+                f.errors, pass ? "PASS" : "CHECK (see the lines above)");
+            std::printf(
+                "dxil gate live-producer control: the packed normals read at the launch layout (15.zw 0), wrong=%d of "
+                "%d -> %s\n",
+                f.ctrlWrong, f.px,
+                f.ctrlWrong > 0 ? "FAIL as it must" : "CHECK (a control passed: the check can't tell)");
+            check(pass, "live producer: the eye-size read follows the region while live, unchanged at the launch size");
+            check(f.ctrlWrong > 0, "live producer: the packed texture read at the launch layout is wrong");
+        } else if (f.made || !f.why.empty()) {
+            check(false, "the live producer draws ran");
+        } else {
+            std::puts(
+                "note no D3D12 device with the viewport index from the vertex shader: the live producer draws skipped");
         }
     }
     if (device) {  // (a report: the RTX's answer is what the all-or-none rule rests on; WARP's is WARP's)

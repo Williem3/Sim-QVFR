@@ -3,6 +3,7 @@
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/logic_pure.h"
 #include "multiview/warp_shared_logic.h"
+#include "multiview/dlss_root_logic.h"
 
 namespace mv12test {
 
@@ -10,8 +11,8 @@ namespace mv12test {
 // the eyes are live. A swapchain image's part (a mirror after the eyes' frame): left as it is, the region stays, the
 // line naming both sides. Control: the same texture not a swapchain image: held, the hold line naming both sides. The
 // census at the launch size names the copy that would hold (control: the census off, nothing named). The diagnostic
-// key (ace_multiview_live_holds_off=1): the same copy logged as not applied, the region stays. A whole copy of a room
-// this frame, then an eye's half: moved as the room's.
+// key (ace_multiview_live_holds_off=1): the same copy logged as not applied, the region stays. The game's per-eye round
+// trip through the halves: left as given; a half not brought back: held, its writer named.
 void live_copy_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
     const int logAt = log_print("d3d12 multiview: live eyes", 1 << 30);  // (its lines printed when a rung fails)
     mv::live_eyes_for_tests(true);
@@ -121,76 +122,166 @@ void live_copy_gate(Run& r, const mv::Geometry& g, const std::function<int(const
                 offLive ? 1 : 0, offSaid ? 1 : 0, offOk ? "PASS" : "CHECK");
     check(offOk, "live holds off: a pass's hold is logged and not applied");
     mv::set_live_holds_off(false);
-    // An atlas-size texture that is a whole copy of a room this frame (ACE's upscaler inputs: CopyTextureRegion for
-    // its colour, CopyResource for its vectors), then the right eye's half copied out: moved as the room's (the eye's
-    // region at e x the live width), the region stays. Control: no whole copy for two frames: an eye's input, held.
-    ComPtr<ID3D12Resource> room =
-        texture(kAtlasW, kEye, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
-    ComPtr<ID3D12Resource> carried =
+    // ACE's per-eye upscale: each half of an atlas-size texture that isn't a room copied into an eye-size input, its
+    // eye-size result copied back at the same half of another (the post chain's colour): an identity in the atlas's
+    // coordinates, the eyes' packed regions carried where they lie. Left as given, the region stays, nothing moved.
+    // Control: no result copied back (the halves' destination unknown): an eye's input, held.
+    ComPtr<ID3D12Resource> back =
         texture(kAtlasW, kEye, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
                 D3D12_RESOURCE_STATE_COMMON);
-    const bool carriedMade = room && carried && mv::is_room(room.Get()) && !mv::is_room(carried.Get());
-    // (whole: 0 none, 1 CopyTextureRegion, 2 CopyResource; then the right eye's half into the eye-size texture)
-    auto carriedCopy = [&](int whole) {
+    ComPtr<ID3D12Resource> result =
+        texture(kEye, kEye, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON);
+    const bool backMade = back && result && !mv::is_room(back.Get());
+    auto halves = [&](bool copyBack) {
         r.allocator->Reset();
         r.list->Reset(r.allocator.Get(), nullptr);
-        D3D12_TEXTURE_COPY_LOCATION from{room.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-            mid{carried.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
-            into{eye.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        from.SubresourceIndex = mid.SubresourceIndex = into.SubresourceIndex = 0;
-        if (whole == 1) r.list->CopyTextureRegion(&mid, 0, 0, 0, &from, nullptr);
-        if (whole == 2) r.list->CopyResource(carried.Get(), room.Get());
-        if (whole) {  // (written as a copy's destination, then read as a copy's source on the same list)
-            D3D12_RESOURCE_BARRIER b{};
-            b.Transition = {carried.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            r.list->ResourceBarrier(1, &b);
-        }
+        D3D12_TEXTURE_COPY_LOCATION from{atlas.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            into{eye.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            out{result.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            post{back.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        from.SubresourceIndex = into.SubresourceIndex = out.SubresourceIndex = post.SubresourceIndex = 0;
         const D3D12_BOX right{kEye, 0, 0, 2 * kEye, kEye, 1};
-        r.list->CopyTextureRegion(&into, 0, 0, 0, &mid, &right);
+        r.list->CopyTextureRegion(&into, 0, 0, 0, &from, &right);
+        if (copyBack) r.list->CopyTextureRegion(&post, kEye, 0, 0, &out, nullptr);  // (the result at its half)
         r.list->Close();
         ID3D12CommandList* lists[] = {r.list.Get()};
         r.queue->ExecuteCommandLists(1, lists);
         r.wait();
     };
-    auto carriedFrames = [&](double share, int whole) {
+    auto halvesFrames = [&](double share, bool copyBack) {
         mv::set_eye_region(share, share);
         for (int i = 0; i < 6; ++i) {
             mv::frame_from(g, 3.0, 0);
-            carriedCopy(whole);
+            halves(copyBack);
         }
         mv::frame_from(g, 3.0, 0);
         const mv::LiveEyesState st = mv::live_eyes_state();
         return st.hold == 0 && st.liveW && st.liveW < st.launchW;
     };
-    char carriedNeedle[96];
-    std::snprintf(carriedNeedle, sizeof(carriedNeedle), "a part of %p (a whole copy of room %p this frame)",
-                  static_cast<void*>(carried.Get()), static_cast<void*>(room.Get()));
-    // (the right eye's region: from x = the live width, its size the live eye's, into the texture's top left)
-    auto moved_box = [&]() {
-        const mv::LiveEyesState st = mv::live_eyes_state();
-        char want[64];
-        std::snprintf(want, sizeof(want), "box %u,0-%u,%u to 0,0", st.liveW, 2 * st.liveW, st.liveH);
-        return log_last_here(carriedNeedle).find(want) != std::string::npos;
-    };
+    char halfNeedle[80];
+    std::snprintf(halfNeedle, sizeof(halfNeedle), "a half of %p copied into an eye-size texture, left as the game",
+                  static_cast<void*>(atlas.Get()));
+    mv::set_eye_region(1, 1);  // (the launch size first, as a game runs before live periphery is asked)
+    for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0), halves(true);
     mv::set_live_constants({other});
-    const bool regionLive = carriedFrames(0.75, 1);
-    const bool regionMoved = moved_box();
-    mv::set_live_constants({other});
-    const bool resourceLive = carriedFrames(0.5, 2);
-    const bool resourceMoved = moved_box();
-    const bool carriedOk = carriedMade && regionLive && regionMoved && resourceLive && resourceMoved;
+    const bool halfLive = halvesFrames(0.75, true);
+    const std::string halfLine = log_last_here(halfNeedle);
+    const bool halfAsGiven = halfLine.find("box 64,0-128,64 at 0,0") != std::string::npos;  // (not moved)
+    const bool carriedOk = backMade && halfLive && halfAsGiven;
     std::printf(
-        "d3d12 multiview gate live-copy carried: a whole copy of a room, then the right eye's half: by "
-        "CopyTextureRegion live=%d moved=%d, by CopyResource live=%d moved=%d -> %s\n",
-        regionLive ? 1 : 0, regionMoved ? 1 : 0, resourceLive ? 1 : 0, resourceMoved ? 1 : 0,
-        carriedOk ? "PASS" : "CHECK");
-    check(carriedOk, "live copy: a room's whole copy's eye half moves as the room's, the region stays");
+        "d3d12 multiview gate live-copy halves: each half out, its result back at the same half: live=%d, left as "
+        "given=%d -> %s\n",
+        halfLive ? 1 : 0, halfAsGiven ? 1 : 0, carriedOk ? "PASS" : "CHECK");
+    check(carriedOk, "live copy: the game's per-eye round trip through the halves is left as given, the region stays");
     mv::set_live_constants({other});
-    const bool staleLive = carriedFrames(0.75, 0);
-    std::printf("d3d12 multiview gate live-copy carried control: no whole copy in the frame, live=%d -> %s\n",
-                staleLive ? 1 : 0, !staleLive ? "FAIL as it must" : "CHECK");
-    check(!staleLive, "live copy: the control: without the frame's whole copy the eye's input holds");
-    if (!made || !chainOk || heldLive || !offOk || !carriedOk || staleLive)
+    const bool staleLive = halvesFrames(0.6, false);
+    const bool staleSaid = !log_last_here("no eye-size result copied back at a half").empty();
+    std::printf("d3d12 multiview gate live-copy halves control: no result copied back, live=%d, said=%d -> %s\n",
+                staleLive ? 1 : 0, staleSaid ? 1 : 0, !staleLive && staleSaid ? "FAIL as it must" : "CHECK");
+    check(!staleLive && staleSaid, "live copy: the control: halves with no result copied back hold");
+    // An atlas-size texture that isn't a room written this frame by a dispatch its rules cut to the region (ACE's
+    // VelocityAndDepthPacking: its vectors through a UAV), a transition ending the write, then the right eye's half
+    // copied out with no result copied back: held, the line naming that writer. Control: no write of it this frame:
+    // held, the line saying no writer was seen.
+    constexpr char kPackCs[] = R"(
+cbuffer C : register(b0) { float4 rcp; };
+RWTexture2D<float4> u : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = float4((id.xy + 0.5) * rcp.xy, 0.25, 1); })";
+    std::string err;
+    const auto packCs = dxil::compile_hlsl(kPackCs, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rp[0].Descriptor = {0, 0};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable = {1, &uavRange};
+    const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> packRoot;
+    r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&packRoot));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+    cpd.pRootSignature = packRoot.Get();
+    cpd.CS = {packCs.data(), packCs.size()};
+    ComPtr<ID3D12PipelineState> packPso;
+    r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&packPso));
+    const uint64_t packHash = mv::live_hash(packCs.data(), packCs.size());
+    ComPtr<ID3D12Resource> packed = texture(
+        kAtlasW, kEye, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON);
+    const D3D12_HEAP_PROPERTIES upHeap{D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC cbDesc{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
+    ComPtr<ID3D12Resource> packCb;
+    r.device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                      nullptr, IID_PPV_ARGS(&packCb));
+    ComPtr<ID3D12DescriptorHeap> uavHeap;
+    const D3D12_DESCRIPTOR_HEAP_DESC uhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    r.device->CreateDescriptorHeap(&uhd, IID_PPV_ARGS(&uavHeap));
+    if (packed)
+        r.device->CreateUnorderedAccessView(packed.Get(), nullptr, nullptr,
+                                            uavHeap->GetCPUDescriptorHandleForHeapStart());
+    const bool packMade = packPso && packed && !mv::is_room(packed.Get());
+    // (write: the dispatch, then a transition out of the UAV state ending its write; else no write this frame)
+    auto packedCopy = [&](bool write) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), packPso.Get());
+        if (write) {
+            ID3D12DescriptorHeap* heaps[] = {uavHeap.Get()};
+            r.list->SetDescriptorHeaps(1, heaps);
+            r.list->SetComputeRootSignature(packRoot.Get());
+            r.list->SetComputeRootConstantBufferView(0, packCb->GetGPUVirtualAddress());
+            r.list->SetComputeRootDescriptorTable(1, uavHeap->GetGPUDescriptorHandleForHeapStart());
+            r.list->Dispatch(kAtlasW / 8, kEye / 8, 1);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {packed.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+        }
+        D3D12_TEXTURE_COPY_LOCATION from{packed.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            into{eye.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        from.SubresourceIndex = into.SubresourceIndex = 0;
+        const D3D12_BOX right{kEye, 0, 0, 2 * kEye, kEye, 1};
+        r.list->CopyTextureRegion(&into, 0, 0, 0, &from, &right);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    auto packedFrames = [&](double share, bool write) {
+        mv::set_eye_region(share, share);
+        for (int i = 0; i < 6; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            packedCopy(write);
+        }
+        mv::frame_from(g, 3.0, 0);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        return st.hold == 0 && st.liveW && st.liveW < st.launchW;
+    };
+    mv::LiveRule keepPack = other;  // (its rules: groups cut by the share, nothing patched)
+    keepPack.shader = packHash;
+    keepPack.op = mv::kLiveKeep;
+    mv::set_live_constants({keepPack});
+    const bool packLive = packedFrames(0.75, true);
+    const bool packNamed =
+        log_last_here("copied out into an eye-size texture").find("its writer this frame: pipeline") !=
+            std::string::npos &&
+        log_last_here("its writer this frame: pipeline").find("(its rules cut it to the region)") != std::string::npos;
+    const bool packOk = packMade && !packLive && packNamed;
+    std::printf(
+        "d3d12 multiview gate live-copy written: a ruled dispatch's UAV write ended by a transition, then the right "
+        "eye's half: live=%d, its writer named=%d -> %s\n",
+        packLive ? 1 : 0, packNamed ? 1 : 0, packOk ? "PASS" : "CHECK");
+    check(packOk, "live copy: an atlas half with no result copied back holds, the line naming its writer");
+    mv::set_live_constants({keepPack});
+    const bool unseenLive = packedFrames(0.75, false);
+    const bool unseenSaid = !log_last_here("no writer seen this frame").empty();
+    std::printf(
+        "d3d12 multiview gate live-copy written control: not written this frame, live=%d, said no writer=%d -> %s\n",
+        unseenLive ? 1 : 0, unseenSaid ? 1 : 0, !unseenLive && unseenSaid ? "FAIL as it must" : "CHECK");
+    check(!unseenLive && unseenSaid,
+          "live copy: the control: a texture not written this frame holds, the line says so");
+    if (!made || !chainOk || heldLive || !offOk || !carriedOk || staleLive || !packOk || unseenLive)
         log_print("d3d12 multiview: live eyes", logAt);
     errors("live copy");
     mv::set_live_constants({});

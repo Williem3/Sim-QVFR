@@ -51,6 +51,10 @@ inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
 inline constexpr int kMaskRow = 7;
 inline constexpr int kMaskValueRow = 8;  // rows 8-15: 32 index values
 inline constexpr uint32_t kMaskRows = 16;
+// A mask producer's twin: row 15.zw = 1 - the live region's share (x, y) for its reads left at the eye-atlas UV (a
+// texture of the eyes' that isn't remade for the focus views: drawn packed into the region while live); 0 at the
+// launch size (the read as before). The producer's own rows (per_eye_producer_cbv) read no mask slot there.
+inline constexpr int kProducerLiveRow = 15;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
 inline constexpr uint32_t kMaskSlots = 8;

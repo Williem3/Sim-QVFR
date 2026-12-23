@@ -232,8 +232,6 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     if (intoSlice0) flush_writes(state_of(l));
     if (texToTex && !src->SubresourceIndex && room_of(src->pResource) && !room_of(dst->pResource))
         note_copied_from(dst->pResource, src->pResource);
-    if (texToTex && !src->SubresourceIndex && !dst->SubresourceIndex && !box && !x && !y && !z && opts.liveEyes)
-        live_note_carried(dst->pResource, src->pResource);  // (live eyes: a part of it moves as the room's)
     const bool made = copy_slice1(l, dst, x, y, z, src, box) || aaWrote;
     if (intoSlice0)
         note_write(&state_of(l), dst->pResource, made, nullptr,

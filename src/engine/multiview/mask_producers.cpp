@@ -21,10 +21,11 @@
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/screen_masks.h"
-#include "engine/multiview/slice1_fresh.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
+
+std::string pipeline_text(const void* pso);  // (slice1_fresh.cpp)
 
 // ---- [experiment] mv12_aa_trace: the compute passes it names (a game's own upscaler or AA run as passes), and the
 // seven compute shaders of ACE's FSR seen in no dump: each one's DXIL saved once beside the session log

@@ -375,7 +375,7 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 // The remap rows a shader declares: row 7 too behind the focus screen masks' rules.
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
-    return o.screenMasks ? kMaskRows : o.maskProducer ? kRemapRows + 1 : kRemapRows;
+    return o.screenMasks || o.maskProducer ? kMaskRows : kRemapRows;  // (a producer: row 15.zw too)
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -1283,7 +1283,14 @@ bool map_producer_reads(const Module& m, const Entry& e, const Fn& fn, const Tex
                 // (x the store's scale: 1 in slice 1, the atlas over a focus texture's size in one: rows 3.w, 5.w)
                 const std::string su = b.tmp("ug");
                 after.push_back("  " + su + " = fmul float " + uv + ", " + rows.v[c ? 5 : 3][3]);
-                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + su + ", float " + v);
+                // (a binding left at the eye-atlas UV, in a focus view: x the live region's share, 1 - row 15.z / w;
+                // 0 at the launch size: v - v x 0 is v, the read as before. The eyes' texture holds them packed into
+                // the region, at the atlas's coordinates x the share.)
+                const std::string lp = b.tmp("uh"), lv = b.tmp("ui"), lf = b.tmp("uj");
+                after.push_back("  " + lp + " = fmul float " + v + ", " + rows.v[kProducerLiveRow][2 + c]);
+                after.push_back("  " + lv + " = fsub float " + v + ", " + lp);
+                after.push_back("  " + lf + " = select i1 " + focus + ", float " + lv + ", float " + v);
+                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + su + ", float " + lf);
                 it = mapped[c].emplace(std::make_pair(v, bit), sel).first;
             }
             to[c] = it->second;
@@ -3303,6 +3310,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         std::vector<int> rowList = {2, 3, 4, 5};
         if (!masks.empty() || producer) rowList.push_back(kMaskRow);
+        if (producer) rowList.push_back(kProducerLiveRow);  // (15.zw: the live region's scale, its eye-size reads)
         for (const MaskSite& ms : masks)  // (each read's value row)
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);

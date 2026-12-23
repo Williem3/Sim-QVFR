@@ -741,7 +741,6 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
         note_write(&state_of(l), dst, false, nullptr,
                    "CopyResource from a texture outside the room (slice 1 not written)");
     if (b) note_copied_from(dst, src);
-    if (b && opts.liveEyes) live_note_carried(dst, src);  // (live eyes: a part of it moves as the room's)
     // One has two slices, the other one: slice 0, every mip (subresource m of each: mip m of slice 0; no planes).
     const uint32_t mips = a ? ra.mips : rb.mips;
     Own own;  // (our copies: not the table census's)

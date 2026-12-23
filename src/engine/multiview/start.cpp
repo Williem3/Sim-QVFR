@@ -149,7 +149,8 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
                   space, reg);
     if (screenMasks)  // (the focus screen masks' rules: their own files; without them the names stay as they were)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " masks%u-r3%s",
-                      dxil::kMaskSpace, perEye ? " producer" : "");  // (r2: each read checks its own index)
+                      dxil::kMaskSpace, perEye ? " producer-live1" : "");  // (r2: each read checks its own index;
+    // live1: a producer's eye-size reads x the live share, row 15.zw: only the per-eye twins' files made again)
     if (mipBias)  // (the per-view mip bias: their own files)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " mipbias-r1");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};

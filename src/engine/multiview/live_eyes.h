@@ -70,8 +70,6 @@ void live_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, 
 void live_hold_pass(LiveHold why, uint64_t shader, const char* detail, bool still = false);  // (live_consts.h)
 void live_hold_at(ListState& s, LiveHold why, const char* detail);  // (live_passes.cpp: the pass named after detail)
 void live_clear(List* l, ListState& s);
-// A whole copy of a room into a texture of its size that isn't one (live_passes.cpp): its eyes packed as the room's.
-void live_note_carried(ID3D12Resource* made, ID3D12Resource* room);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12
