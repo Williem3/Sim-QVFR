@@ -177,6 +177,25 @@ int SIM_QVFR_TEST_MAIN() {
                       err, moving);
         check(s >= 0 && moving == 1 && err < 0.01 && identity, what);
 
+        // Spinning wheel (> 15 deg in one frame): spin is stripped to pure hub translation (t_prev - t).
+        CarMotion wheel;
+        float wBefore[16], wNow[16];
+        world(0.0, 100.0, 0.35, 200.0, wBefore);
+        world(1.5707963, 101.5, 0.35, 200.0, wNow);  // 90 deg spin + 1.5 m forward
+        const CarDrawKey tireKey{&vbA, &ib, 0, 0, 0, 120, 0};
+        wheel.frame_begin(1);
+        wheel.draw(tireKey, wBefore, moved);
+        wheel.frame_begin(2);
+        const int ws = wheel.draw(tireKey, wNow, moved);
+        std::vector<float> wd;
+        wheel.motion_matrices(wd);
+        const float* wm = wd.data() + static_cast<size_t>(ws) * 12;
+        const bool pureTrans = std::fabs(wm[0] - 1.0f) < 1e-5f && std::fabs(wm[4] - 1.0f) < 1e-5f &&
+                               std::fabs(wm[8] - 1.0f) < 1e-5f && std::fabs(wm[1]) < 1e-5f &&
+                               std::fabs(wm[9] - (-1.5f)) < 1e-4f && std::fabs(wm[10]) < 1e-4f &&
+                               std::fabs(wm[11]) < 1e-4f;
+        check(ws >= 0 && pureTrans, "spinning wheel (>15 deg/frame) strips spin to pure hub translation");
+
         // The cheaper update for each eye pass: the same values, for the moving part only, once a frame.
         std::vector<float> table(mm.slot_count() * 12, -7.0f);
         size_t first = 0, last = 0;

@@ -62,7 +62,7 @@
 // of the focus view's size in the room, its final picture a colour transfer of the eye's own post, and the four views
 // handed to the core's compositor (qvfr_views_atlas_rects, the record by qvfr_take_frame).
 //
-// 0.6.0: stage W3 (ac_w3; mod_w3_logic.h, its code in mod_w2.cpp): the box follows the core's every frame (the gaze,
+// 0.6.0: stage W3 (ac_w3; mod_w3_logic.h, its code in mod_w2*.cpp): the box follows the core's every frame (the gaze,
 // converged by the scene depth), taken once a frame for both eyes and recorded as drawn; the focus view's size follows
 // the headset menu live inside a room sized once for the menu's largest within a VRAM cap; W3's compares (8-bit steps at
 // the eye's density, low-passed, and the seam across the box's edge), the W2 numbers kept for reference.
@@ -193,7 +193,7 @@ public:
     void configure_w5(const W5Settings& settings) { w5Settings_ = settings; }
     const W5Settings& w5_settings() const { return w5Settings_; }
 
-    // ---- W2 (mod_w2.cpp): the focus view in the room, its picture by a colour transfer, the four views composed ----
+    // ---- W2 (mod_w2*.cpp): the focus view in the room, its picture by a colour transfer, the four views composed ----
     void configure_w2(const W2Settings& settings) { w2Settings_ = settings; }
     const W2Settings& w2_settings() const { return w2Settings_; }
     // qvfr_start's focus box shares (of each eye's tangent width and height).
@@ -215,7 +215,7 @@ public:
     double w2_fixation_m();
     int32_t w2_multi_view() const;
 
-    // ---- W3 (mod_w2.cpp, mod_w3_logic.h): the box following, live sizes, W3's compares ----
+    // ---- W3 (mod_w2.cpp, mod_w2_results.cpp, mod_w3_logic.h): the box following, live sizes, W3's compares ----
     void configure_w3(const W3Settings& settings) { w3Settings_ = settings; }
     const W3Settings& w3_settings() const { return w3Settings_; }
     // Live (the core's live settings, after xrEndFrame): the box's shares, the focus view's scales of the native eye,
@@ -299,11 +299,12 @@ public:
     // bound whole, as 0.9.12 did.
     void configure_w4_side_whole(bool on) { w4SideWhole_ = on; }
     bool look_on() const { return lookSettings_.on; }
-    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h; ac_qvfr_ab, ini only) ----
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_fence.cpp, mod_fence_logic.h;
+    // ac_qvfr_ab, ini only) ----
     void configure_fence(const FenceSettings& s) { fenceSettings_ = s; }
     // The dispatch observer (installed with the probe on only): a compute dispatch reading or writing a widened texture.
     void on_dispatch(void* context);
-    // ---- 0.9.18: the resolve watch (mod_gate.cpp, mod_resolve_logic.h; ac_resolve_watch, ini only) ----
+    // ---- 0.9.18: the resolve watch (mod_resolve_watch.cpp, mod_resolve_logic.h; ac_resolve_watch, ini only) ----
     void configure_resolve(const ResolveSettings& s) { resolveSettings_ = s; }
     bool resolve_watch_on() const { return resolveSettings_.watch; }
     // The watch's device calls (the map and update observers, installed with ac_resolve_watch).
@@ -822,7 +823,7 @@ public:
     LayoutProbe layoutProbe_;  // 0.8.1: layouts made before the device was seen, measured (ac_w5_layout_probe)
     uint32_t w5LayoutSaid_ = 0;
     void w5_layout_news();
-    // ---- W2 (mod_w2.cpp) ----
+    // ---- W2 (mod_w2.cpp, mod_w2_atlas.cpp, mod_w2_results.cpp) ----
     // One tracker eye's geometry this frame: the view it is, its edges and the focus box's (tangents), the focus picture's
     // rectangle on the eye, the focus viewport in the room, the twins' remap and the pixel remap, the fit's rectangle.
     struct W2Eye {
@@ -2080,7 +2081,7 @@ private:
     void cars_bounds_drop();
     void cars_models_said();  // a line per model whose volumes changed source
 
-    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_gate.cpp, mod_fence_logic.h, mod_fence_draw.h) ----
+    // ---- 0.9.17: the fence measure and plain QVFR's cycle (mod_fence.cpp, mod_fence_logic.h, mod_fence_draw.h) ----
     void fence_session_start();
     void fence_session_end();
     void fence_frame_begin(ID3D11DeviceContext* context);
@@ -2205,7 +2206,8 @@ private:
     int fenceCaptures_ = 0;
     std::wstring fenceCaptureDir_;
 
-    // ---- 0.9.18: the resolve watch, its diff measure and capture, its trial (mod_gate.cpp, mod_resolve_draw.h) ----
+    // ---- 0.9.18: the resolve watch, its diff measure and capture, its trial (mod_resolve_watch.cpp,
+    // mod_resolve_draw.h) ----
     static constexpr int kResolveRec = 8;
     struct ResolveFrame {
         uint64_t frame = UINT64_MAX;

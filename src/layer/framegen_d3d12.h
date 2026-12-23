@@ -1,9 +1,9 @@
-// Frame generation on a D3D12 session (ACE's API path, replay_compose): the warp of layer/framegen.cpp is D3D11 code, so
+// Frame generation on a D3D12 session (ACE's API path, replay_compose): the warp of layer/framegen/ is D3D11 code, so
 // on D3D12 it runs on a D3D11On12 device made on the game's own device and queue. Its work then lands on the game's
 // queue after the frame it reads (the composed output was drawn there at ACE's image release), with no fence of ours.
 //
 // - The device: made at the first xrWaitFrame with frame generation asked for on a D3D12 session with replay compose
-//   (framegen_d3d12_composited, the guard's composedD3D12); framegen.cpp's session_device() returns it there
+//   (framegen_d3d12_composited, the guard's composedD3D12); framegen/keep.cpp's session_device() returns it there
 //   (sessionGraphics.d3d11 stays null on D3D12: other code keeps its meaning).
 // - The layer's D3D12 output chain (quad.outChain): each image wrapped once (CreateWrappedResource, RENDER_TARGET in and
 //   out: the state an OpenXR D3D12 colour image rests in, which the compositor keeps), cached, let go when the chain goes.
@@ -17,7 +17,7 @@
 //   and flushed to the game's queue before the output image's xrReleaseSwapchainImage (the runtime reads it after).
 // - No D3D11 swapchain of the layer's own on D3D12: a view that can't be warped or copied in place is skipped (the
 //   runtime shows frame N's image again), counted with its reason for the stats line.
-// Every call but framegen_d3d12_composited is made under framegen.cpp's fg.mutex.
+// Every call but framegen_d3d12_composited is made under framegen/state.h's fg.mutex.
 #pragma once
 
 #include <d3d11.h>
@@ -45,7 +45,7 @@ void framegen_d3d12_mark_kept();
 // Native D3D12: frame N's submitted output image (quad.outImages[quad.fgSubmitted]) and its view format.
 bool framegen_d3d12_submitted_image12(XrSwapchain chain, ID3D12Resource** image, int64_t* format);
 
-// One eye's native D3D12 warp inputs and precomputed constants (built by framegen.cpp, executed on fg12's DIRECT queue).
+// One eye's native D3D12 warp inputs and precomputed constants (built by framegen/, executed on fg12's DIRECT queue).
 struct NativeD3D12WarpEye {
     int eye = 0;  // 0 left, 1 right
     ID3D12Resource* frameN = nullptr;

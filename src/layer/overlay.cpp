@@ -37,6 +37,7 @@
 #include "xr.h"
 #include "layer/layer.h"
 #include "layer/config.h"
+#include "layer/framegen_paced/hooks.h"
 
 namespace simqvfr::layer {
 
@@ -715,7 +716,8 @@ OsdInput osd_input(int64_t now) {
         in.fgAutoFull = autoMode == 2;  // Automatic at the full rate: the overlay as without frame generation, its row says so
         if (autoMode != 0)  // its kick-in as fps at this refresh
             in.fgAutoBelowFps = framegen_refresh_hz() * framegen_auto_below_percent() / 100.0;
-        if (autoMode != 2 && framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) {
+        if ((autoMode != 2 && framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) ||
+            framegen_paced::osd(realFps, totalFps, slotGpuMs, refreshMs)) {
             in.fg = OsdFg::On;
             in.fgOwn = true;
             in.fgMultiplier = 2;

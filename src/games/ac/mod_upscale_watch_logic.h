@@ -119,7 +119,7 @@ inline double uw_distance(double d, const double (&terms)[2]) {
 }
 // The vector (render pixels, x right, y down, now to before, without jitter) a static point drawn at pixel place
 // (px, py) (a pixel's centre is x + 0.5) with depth d has between camera `now` (drawn with clip shift clipNow) and
-// `before` (clip shift clipBefore), in a w x h view: the helper's world path (vectors_service.cpp, kShader).
+// `before` (clip shift clipBefore), in a w x h view: the helper's world path (vectors_service/shaders.h, kShader).
 inline bool uw_expected(const UwCamera& now, const UwCamera& before, double px, double py, double d, double w, double h,
                         const double (&clipNow)[2], const double (&clipBefore)[2], double (&v)[2]) {
     if (!now.ok || !before.ok || !(w > 0) || !(h > 0)) return false;

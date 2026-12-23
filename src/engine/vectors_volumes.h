@@ -1,6 +1,6 @@
 // The vector helper's moving volumes (mod_api.h SqvfrVectorsVolume, SqvfrVectorsView::volumes): the CPU side of the
-// work, header-only for tests/vectors_service_test.cpp. A volume as handed is checked and normalised here into the
-// record the shaders take (vectors_service.cpp); the GPU does the matrices, the pairing and the per-pixel test.
+// work, header-only for tests/vectors_service_test/. A volume as handed is checked and normalised here into the
+// record the shaders take (vectors_service/shaders.h); the GPU does the matrices, the pairing and the per-pixel test.
 #pragma once
 
 #include <algorithm>

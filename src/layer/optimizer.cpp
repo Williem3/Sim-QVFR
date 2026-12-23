@@ -246,7 +246,8 @@ void frame_capture_poll() {
         frameCensusCapture = frameCensusBurst;
         profile_notice(L"Draw census: written to the log, eye images to captures", 2500);
     }
-    // Frame generation: the last ~2 s of its slots into the log (layer/framegen.cpp framegen_dump), for a glitch just seen.
+    // Frame generation: the last ~2 s of its slots into the log (layer/framegen/captures.cpp framegen_dump), for a
+    // glitch just seen.
     // (no notice: it opens the settings menu, which the player took for the hotkey opening it)
     if (pressed && experiment.framegen)
         framegen_dump();

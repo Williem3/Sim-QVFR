@@ -5,7 +5,7 @@
 //
 //   sim_qvfr_tests nr_views_check <folder with nvngx_dlss.dll> <folder with nvngx_dlssnr.dll>
 //
-// 1. The module alone on a picture with values far above 1 (nr_run_view called as dlss_views.cpp calls it):
+// 1. The module alone on a picture with values far above 1 (nr_run_view called as dlss_views/run_view.cpp calls it):
 //    - intensity 0 gives the picture back, highlights included (the curve in and out, the region's place);
 //    - intensity 0 at half the working size gives it back too (only the model's change is taken from the smaller size);
 //    - a focus view without the periphery keeps its edge as it came and changes inside (the edge blend);

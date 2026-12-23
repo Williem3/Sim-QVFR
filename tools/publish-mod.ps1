@@ -59,7 +59,7 @@ $ciActor = 'Williem3'
 $modSources = @{
     scs    = @{ Folder = 'scssoftware'; Paths = @('src/games/scssoftware/') }
     xplane = @{ Folder = 'xplane'; Paths = @('src/games/xplane/') }
-    ace    = @{ Folder = 'ace'; Paths = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp',
+    ace    = @{ Folder = 'ace'; Paths = @('src/games/ace/', 'src/probe/focus_ngx/', 'src/probe/d3d11_capture.cpp',
                                        'src/probe/d3d11_capture.h') }
     lmu    = @{ Folder = 'lmu'; Paths = @('src/games/lmu/') }
     rf2    = @{ Folder = 'rf2'; Paths = @('src/games/rf2/') }

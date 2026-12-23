@@ -123,6 +123,17 @@ inline ShownRect shown_rect(const float (&image)[4], int width, int height, cons
     return r;
 }
 
+// Map the rendered projection into this eye's full image. A tighter live mask trims the
+// visible rectangle without changing the projection submitted to the runtime.
+inline ShownRect stereo_crop_rect(const float (&full)[4], const float (&rendered)[4], int width, int height,
+                                  int eye, const FovCrop& launch, const FovCrop* mask) {
+    if (!mask)
+        return shown_rect(full, width, height, rendered);
+    float visible[4];
+    shown_tangents(rendered, launch, *mask, eye, visible);
+    return shown_rect(full, width, height, visible);
+}
+
 // A focus box given as a share of the uncropped view, as a share of the cropped view ACE renders (at
 // most all of it): the focus box keeps its size, and its density, whatever the crop.
 inline double cropped_share(double fraction, double kept) { return std::min(1.0, fraction / kept); }
