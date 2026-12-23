@@ -104,70 +104,83 @@ void sheet_key(WPARAM key) {
     }
 }
 
-// The sheet over the window: the window dimmed, a card in its middle with the title, the text, the field and the
-// buttons (trailing, the main one last). Modal: the hits under it go.
+// The sheet over the window: the window dimmed, an elevated card with an optional warning icon, scrolled text, field,
+// and a separated footer bar holding the trailing buttons. Modal: the hits under it go.
 void sheet_card() {
     Sheet& s = app.sheet;
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
-    cv.fill({0, 0, W, H}, {0, app.dark ? 0.55f : 0.32f});
+    cv.fill({0, 0, W, H}, {0, app.dark ? 0.62f : 0.36f});
     app.hits.clear();
     app.drawingSheet = true;
-    const float w = std::min(s.width, W - 32), pad = t::kSpace6, inner = w - 2 * pad;
-    const float fullTextH = s.text.empty() ? 0 : cv.measure_height(s.text, t::kBody, inner);
-    constexpr float kFieldH = 32;
+    constexpr float kSheetRadius = 8.0f, kFooterH = 56.0f, kIconSize = 36.0f, kIconGap = 14.0f, kFieldH = 32.0f;
+    const float w = std::min(s.width, W - 32), pad = 22.0f, inner = w - 2 * pad;
+    const float leadW = s.danger ? (kIconSize + kIconGap) : 0.0f;
+    const float textW = inner - leadW;
+    const float fullTextH = s.text.empty() ? 0 : cv.measure_height(s.text, t::kBody, textW);
     const float labelH = s.fieldLabel.empty() ? 0 : t::kCallout.lineHeight + t::kSpace2;
-    const float rest = pad + t::kTitle3.lineHeight + (fullTextH > 0 ? t::kSpace2 : 0) + (s.field ? t::kSpace4 + labelH + kFieldH : 0) +
-                       t::kSpace6 + t::kControlHeight + pad;
+    const float contentFixed = pad + t::kTitle3.lineHeight + (fullTextH > 0 ? t::kSpace2 : 0) +
+                               (s.field ? t::kSpace4 + labelH + kFieldH : 0) + pad;
+    const float rest = contentFixed + kFooterH;
     // Taller than the window: the text scrolls (the wheel), the title and buttons stay in view.
     const float textH = std::max(0.0f, std::min(fullTextH, H - 32 - rest));
     s.scrollMax = std::max(0.0f, fullTextH - textH);
     s.scroll = std::clamp(s.scroll, 0.0f, s.scrollMax);
-    const float h = rest + textH;
-    const float radius = t::kRadiusGroup;
+    const float minBodyH = s.danger ? (pad + kIconSize + pad) : 0.0f;
+    const float bodyH = std::max(contentFixed + textH, minBodyH);
+    const float h = bodyH + kFooterH;
     const Rect card{std::round((W - w) / 2), std::round(std::max(16.0f, (H - h) / 2 - 24)), w, h};
-    cv.fill(card, col(app.c->group_bg), radius);  // the panes' cards: their buttons read on it
-    cv.stroke(card, col(app.dark ? app.c->control_hover : app.c->card_border), 1, radius);
+    modal_card_frame(card, app.c->surface, kSheetRadius);
+    modal_band(card, card.bottom() - kFooterH, kFooterH, app.dark ? 0x16181e : app.c->surface_2, kSheetRadius, false);
+    cv.line(card.x + 1, card.bottom() - kFooterH + 0.5f, card.right() - 1, card.bottom() - kFooterH + 0.5f,
+            col(app.c->line), 1);
+    cv.stroke(card, col(app.dark ? 0x3d4250 : app.c->field_border), 1, kSheetRadius);
+
     float y = card.y + pad;
+    const float tx = card.x + pad + leadW;
+    if (s.danger) {
+        const Rect iconBox{card.x + pad, y, kIconSize, kIconSize};
+        cv.fill(iconBox, col(app.c->danger_bg), 6.0f);
+        cv.stroke(iconBox, col(app.c->danger, 0.34f), 1, 6.0f);
+        cv.path("M8 2.2L14.2 13.2H1.8zM8 6.3v3M8 11.25v.1", iconBox.inset(9, 9), 16, col(app.c->danger), 1.5f);
+    }
     // One line (the card's height counts one): a long title, "Reset {card}?" in a longer language, is cut.
-    cv.text(fit(s.title, t::kTitle3, inner), t::kTitle3, {card.x + pad, y, inner, t::kTitle3.lineHeight}, col(app.c->label));
-    reader_text({card.x + pad, y, inner, t::kTitle3.lineHeight}, s.title, 1);
-    reader_text({card.x + pad, y + t::kTitle3.lineHeight, inner, textH}, s.text);
+    cv.text(fit(s.title, t::kTitle3, textW), t::kTitle3, {tx, y, textW, t::kTitle3.lineHeight}, col(app.c->label));
+    reader_text({tx, y, textW, t::kTitle3.lineHeight}, s.title, 1);
+    reader_text({tx, y + t::kTitle3.lineHeight, textW, textH}, s.text);
     y += t::kTitle3.lineHeight;
     if (textH > 0) {
-        const Rect area{card.x + pad, y + t::kSpace2, inner, textH};
+        const Rect area{tx, y + t::kSpace2, textW, textH};
         cv.push_clip(area);
-        cv.text(s.text, t::kBody, {area.x, area.y - s.scroll, inner, fullTextH + 2}, col(app.c->label_secondary), Align::Leading,
-                false, true);
+        cv.text(s.text, t::kBody, {area.x, area.y - s.scroll, textW, fullTextH + 2}, col(app.c->label_secondary),
+                Align::Leading, false, true);
         cv.pop_clip();
         y += t::kSpace2 + textH;
     }
     if (s.field) {
         y += t::kSpace4;
         if (labelH > 0) {
-            cv.text(s.fieldLabel, t::kCallout, {card.x + pad, y, inner, t::kCallout.lineHeight}, col(app.c->label));
+            cv.text(s.fieldLabel, t::kCallout, {tx, y, textW, t::kCallout.lineHeight}, col(app.c->label));
             y += labelH;
         }
-        const Rect field{card.x + pad, y, inner, kFieldH};
+        const Rect field{tx, y, textW, kFieldH};
         cv.fill(field, col(app.c->field_bg), t::kRadiusControl);
         cv.stroke(field, col(app.c->control_border), 1, t::kRadiusControl);
         if (s.focus < 0)
             focus_ring(field, t::kRadiusControl);
         app.sheetEditRect = {field.x + 8, field.y + (kFieldH - 20) / 2, field.w - 16, 20};
         app.hits.push_back({kSheetField, field});
-        y += kFieldH;
     }
-    y += t::kSpace6;
+    const float by = card.bottom() - kFooterH + (kFooterH - t::kControlHeight) / 2;
     float bx = card.right() - pad;
     const int main = static_cast<int>(s.buttons.size()) - 1;
     for (int i = main; i >= 0; --i) {
         const float bw = std::max(88.0f, button_width(s.buttons[i]));
         bx -= bw;
-        const Rect r{bx, y, bw, t::kControlHeight};
-        button(kSheetButton, r, s.buttons[i], i == main ? (s.danger ? Btn::Danger : Btn::Primary) : Btn::Secondary);
+        const Rect r{bx, by, bw, t::kControlHeight};
+        button(kSheetButton, r, s.buttons[i],
+               i == main ? (s.danger ? Btn::DangerSolid : Btn::Primary) : Btn::Secondary);
         app.hits.back().option = i;
-        if (i == main && s.danger)  // a Danger button has no fill at rest: its edge shows it is one (as Delete's)
-            cv.stroke(r.inset(0.5f, 0.5f), col(app.c->danger, 0.5f), 1, t::kRadiusControl);
         if (s.focus == i)  // Return presses it: shown as a dialog's default button is
             focus_ring(r, t::kRadiusControl);
         bx -= t::kSpace2;

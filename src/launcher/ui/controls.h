@@ -25,9 +25,10 @@ inline constexpr t::TypeStyle kPrimaryLabel = t::kLaunch;
 inline constexpr t::TypeStyle kBadgeStyle = t::kBadge;
 
 // Secondary: a filled surface-2 button. Primary: blue (one per view). Ghost: no fill until the pointer is over it.
-// Tint: blue at 16% with blue text (an action that adds). Danger: red text, no fill. Support: secondary, with a red
-// heart (Support on Ko-fi). Launch: red with the play triangle, the only red action.
-enum class Btn { Secondary, Primary, Ghost, Tint, Danger, Support, Launch };
+// Tint: blue at 16% with blue text (an action that adds). Danger: red text, no fill. DangerSolid: filled red
+// confirmation CTA (a destructive sheet's main button). Support: secondary, with a red heart (Support on Ko-fi).
+// Launch: red with the play triangle, the only red action.
+enum class Btn { Secondary, Primary, Ghost, Tint, Danger, DangerSolid, Support, Launch };
 
 // Button glyphs (16 x 16, stroked).
 inline constexpr const char* kIconPlus = "M8 3.5v9M3.5 8h9";
@@ -57,6 +58,10 @@ void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, 
 float* scroll_of(ScrollTarget target, float& max);
 // Text a screen reader reads where it is drawn (accessibility.cpp), in drawn order; `heading` 1-3 for a title.
 void reader_text(const Rect& r, const std::wstring& text, int heading = -1);
+// Lightweight Direct2D modal elevation helpers: a soft multi-step shadow halo behind `card` (no offscreen layers),
+// and a rounded top or bottom band whose inner edge stays flat.
+void modal_card_frame(const Rect& card, uint32_t bgRgb, float radius);
+void modal_band(const Rect& card, float y, float h, uint32_t rgb, float radius, bool top);
 bool focused(Ctl id);
 bool pointer_in(const Rect& r);
 

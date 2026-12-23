@@ -65,6 +65,23 @@ void scroll_marks(const Rect& view, float scroll, float scrollMax, uint32_t bg, 
     app.hits.push_back({kScrollbar, hit, target});
 }
 
+void modal_card_frame(const Rect& card, uint32_t bgRgb, float radius) {
+    // Two soft outer shadow steps approximate elevation without D2D effect graphs or offscreen layers.
+    const float shadow = app.dark ? 0.24f : 0.08f;
+    app.canvas.fill(card.inset(-4, -4), {0, shadow * 0.45f}, radius + 4);
+    app.canvas.fill(card.inset(-1.5f, -1.5f), {0, shadow * 0.75f}, radius + 1.5f);
+    app.canvas.fill(card, col(bgRgb), radius);
+}
+
+void modal_band(const Rect& card, float y, float h, uint32_t rgb, float radius, bool top) {
+    if (h <= 0) return;
+    const Rect band{card.x, y, card.w, h};
+    app.canvas.fill(band, col(rgb), radius);
+    // Flatten the inner seam so the header/footer meets the body cleanly.
+    const float flatH = std::min(h, radius);
+    if (flatH > 0) app.canvas.fill({band.x, top ? band.bottom() - flatH : band.y, band.w, flatH}, col(rgb));
+}
+
 bool focused(Ctl id) { return app.keyboard && app.focus == id && !app.popup.open; }
 
 // The pointer is over `r` (hover states), with no menu open and nothing dragged.
@@ -158,13 +175,25 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
         bg = over || down ? col(app.c->danger, down ? 0.18f : 0.12f) : Color{0, 0};
         fg = col(app.c->danger);
         break;
+    case Btn::DangerSolid: {
+        const uint32_t base = app.dark ? 0xc9352b : 0xb3261e;
+        bg = col(down ? mix(base, 0, 0.14f) : over ? mix(base, 0xffffff, 0.12f) : base);
+        fg = col(0xffffff);
+        break;
+    }
     }
     // The Settings panel's clear hover (StrongHover): a primary button clearly lighter, any other an accent (danger: red)
     // tint with its border and brighter text.
     bool drawn = false;
     if (app.strongHover && over && !down) {
-        if (style == Btn::Primary || style == Btn::Launch) {
-            bg = col(mix(style == Btn::Primary ? app.c->accent_fill : app.c->red, 0xffffff, 0.28f));
+        if (style == Btn::Primary || style == Btn::Launch || style == Btn::DangerSolid) {
+            if (style == Btn::DangerSolid) {
+                const uint32_t base = app.dark ? 0xc9352b : 0xb3261e;
+                bg = col(mix(base, 0, 0.12f));  // keep white text above WCAG AA (4.5:1) on hover
+            } else {
+                const uint32_t base = style == Btn::Primary ? app.c->accent_fill : app.c->red;
+                bg = col(mix(base, 0xffffff, 0.22f));
+            }
         } else {
             drawn = strong_hover(r, radius, style == Btn::Danger, bg, fg);
             if (style == Btn::Tint)
@@ -173,6 +202,12 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
     }
     if (bg.alpha > 0 && !drawn)
         app.canvas.fill(r, bg, radius);
+    if (style == Btn::DangerSolid && !drawn) {
+        const bool strongDangerHover = app.strongHover && over && !down;
+        app.canvas.stroke(r,
+                          col(strongDangerHover ? (app.dark ? 0xff7b72 : 0x7a1610) : (app.dark ? 0xdc4d44 : 0x991f18)),
+                          strongDangerHover ? 1.5f : 1.0f, radius);
+    }
     // A secondary button's edge at 3:1 (field-border), as a pop-up button's: its fill alone is too close to a card or the
     // panel's background (a clear hover draws its own).
     if ((style == Btn::Secondary || style == Btn::Support) && !drawn)

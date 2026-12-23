@@ -25,16 +25,8 @@ std::wstring short_hash(const std::string& sha) { return std::wstring(sha.begin(
 
 std::wstring widen_reason(const std::string& why) { return std::wstring(why.begin(), why.end()); }
 
-constexpr const char* kIconCube = "M8 1.75l5.5 3.1v6.3L8 14.25l-5.5-3.1v-6.3zM2.5 4.85L8 8l5.5-3.15M8 8v6.25";
 constexpr const char* kIconBlock = "M3.6 3.6l8.8 8.8";
 constexpr const char* kIconClose = "M4 4L12 12M12 4L4 12";
-
-void icon_tile(const Rect& r) {
-    app.canvas.fill(r, col(app.c->control_bg), t::kRadiusControl);
-    app.canvas.stroke(r, col(app.c->control_border), 1, t::kRadiusControl);
-    const float s = std::round(r.w * 0.5f);
-    app.canvas.path(kIconCube, {r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s, s}, 16, col(app.c->accent), 1.4f);
-}
 
 // Text cut from its start ("…\mods\hello") to fit `w`.
 std::wstring fit_left(const std::wstring& text, const t::TypeStyle& style, float w) {
@@ -190,53 +182,102 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
     // The banner.
     {
         const Banner bn = banner_of(m, st);
-        const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg, app.c->segment_track};
+        const uint32_t bg[] = {app.c->success_bg, app.c->warning_bg, app.c->danger_bg,
+                               app.dark ? 0x232732 : app.c->surface_2};
         const uint32_t fg[] = {app.c->success, app.c->warning, app.c->danger, app.c->label};
-        const float tw = w - 24 - 22;
+        const float tw = w - 24 - 26;
         const float th = bn.text.empty() ? 0 : cv.measure_height(bn.text, t::kCallout, tw);
         const float bh = 12 + 20 + (th > 0 ? 2 + th : 0) + 12;
         if (draw) {
             const Rect r{x, y + h, w, bh};
-            cv.fill(r, col(bg[bn.tone]), t::kRadiusGroup);
-            cv.stroke(r, col(fg[bn.tone], 0.35f), 1, t::kRadiusGroup);
-            const char* icon = bn.tone == 0 ? kIconCheck : bn.tone == 2 ? nullptr : bn.tone == 1 ? kIconWarn : nullptr;
-            const Rect ir{r.x + 12, r.y + 14, 16, 16};
+            cv.fill(r, col(bg[bn.tone]), kModCardRadius);
+            cv.stroke(r,
+                      col(bn.tone == 3 ? (app.dark ? 0x383e4d : app.c->card_border) : fg[bn.tone],
+                          bn.tone == 3 ? 1.0f : 0.35f),
+                      1, kModCardRadius);
+            const char* icon = bn.tone == 0   ? kIconCheck
+                               : bn.tone == 1 ? kIconWarn
+                               : bn.tone == 3 ? kIconShield
+                                              : nullptr;
+            const Rect ir{r.x + 12, r.y + 13, 16, 16};
             if (icon)
-                cv.path(icon, ir, 16, col(fg[bn.tone]), 1.6f);
+                cv.path(icon, ir, 16, col(bn.tone == 3 ? app.c->label_secondary : fg[bn.tone]), 1.6f);
             else {
                 cv.circle(ir.x + 8, ir.y + 8, 6.5f, col(fg[bn.tone]), false, 1.5f);
-                if (bn.tone == 2)
-                    cv.path(kIconBlock, ir, 16, col(fg[bn.tone]), 1.5f);
+                cv.path(kIconBlock, ir, 16, col(fg[bn.tone]), 1.5f);
             }
-            cv.text(bn.title, t::kBodyStrong, {r.x + 36, r.y + 12, tw, 20}, col(fg[bn.tone]));
+            cv.text(bn.title, t::kBodyStrong, {r.x + 36, r.y + 11, tw, 20}, col(fg[bn.tone]));
             if (th > 0)
-                cv.text(bn.text, t::kCallout, {r.x + 36, r.y + 34, tw, th + 2}, col(app.c->label), Align::Leading, false, true);
+                cv.text(bn.text, t::kCallout, {r.x + 36, r.y + 33, tw, th + 2}, col(app.c->label_secondary),
+                        Align::Leading, false, true);
             reader_text(r, bn.title + L". " + bn.text);
         }
         h += bh + 12;
     }
-    // The main card: Games, Approval, Online, Updates, Settings.
+    // 3-column summary stat strip (Game, Updates, Runtime).
+    if (m.error.empty()) {
+        constexpr float kStatH = 52.0f, kStatGap = 8.0f;
+        const float sw = (w - 2 * kStatGap) / 3.0f;
+        const auto it = app.modReleases.find(m.id);
+        const auto failed = app.modUpdateErrors.find(m.id);
+        const bool newer = update_available(i);
+        const bool hasUpdates = own || !m.updatesRepo.empty() || !m.updatesProblem.empty();
+        const auto tooOld = app.modNeedsNewerCore.find(m.id);
+        const std::wstring gameVal = m.games.empty() ? std::wstring(tr(L"All"))
+                                     : m.games.size() > 1
+                                         ? trf(L"{count} games", {{L"count", std::to_wstring(m.games.size())}})
+                                         : mod_game_name(m.games.front());
+        const std::wstring updVal = !hasUpdates ? L"—"
+                                    : newer     ? trf(L"v{version}", {{L"version", it->second.version}})
+                                    : tooOld != app.modNeedsNewerCore.end() ? tr(L"Update available")
+                                    : !app.modsChecked                      ? tr(L"Not checked")
+                                    : failed != app.modUpdateErrors.end()   ? tr(L"Check failed")
+                                    : it != app.modReleases.end()           ? tr(L"Up to date")
+                                                                            : tr(L"None yet");
+        const uint32_t updCol = !hasUpdates                                        ? app.c->label_secondary
+                                : (newer || tooOld != app.modNeedsNewerCore.end()) ? app.c->warning
+                                : failed != app.modUpdateErrors.end()              ? app.c->danger
+                                : (app.modsChecked && it != app.modReleases.end()) ? app.c->success
+                                                                                   : app.c->label_secondary;
+        std::wstring rtVal;
+        if (m.abi > 0) rtVal = trf(L"ABI {abi}", {{L"abi", std::to_wstring(m.abi)}});
+        if (!m.sdk.empty()) {
+            const size_t dash = m.sdk.find(L'-');
+            const std::wstring shortSdk = dash == std::wstring::npos ? m.sdk : m.sdk.substr(0, dash);
+            if (!shortSdk.empty()) rtVal += (rtVal.empty() ? L"" : L", ") + shortSdk;
+        }
+        if (rtVal.empty()) rtVal = L"—";
+        if (draw) {
+            const std::wstring labels[3] = {m.games.size() > 1 ? tr(L"Games") : tr(L"Game"), tr(L"Updates"),
+                                            tr(L"Runtime")};
+            const std::wstring values[3] = {gameVal, updVal, rtVal};
+            const uint32_t vcols[3] = {app.c->label, updCol, app.c->label};
+            for (int c = 0; c < 3; ++c) {
+                const Rect sr{x + static_cast<float>(c) * (sw + kStatGap), y + h, sw, kStatH};
+                cv.fill(sr, col(app.c->surface), kModCardRadius);
+                cv.stroke(sr, col(app.c->card_border), 1, kModCardRadius);
+                cv.text(labels[c], t::kFootnote, {sr.x + 10, sr.y + 8, sr.w - 20, 14}, col(app.c->label_muted));
+                const t::TypeStyle& vs = c == 2 ? t::kMono : t::kBodyStrong;
+                cv.text(fit(values[c], vs, sr.w - 20), vs, {sr.x + 10, sr.y + 25, sr.w - 20, 20}, col(vcols[c]));
+                reader_text(sr, labels[c] + L": " + values[c]);
+            }
+        }
+        h += kStatH + 12;
+    }
+    // Conditional action/trust card: Games, Patches game code, Approval, Online, Updates actions, Settings link.
     {
         using Value = std::function<float(float, float, float, bool)>;
         std::vector<std::pair<std::wstring, Value>> rows;
-        if (!m.games.empty())
-            rows.push_back({tr(L"Games"), [&m](float vx, float vy, float vw, bool d) {
-                                float cx = 0, cy = 0;
-                                for (const std::wstring& g : m.games) {
-                                    const std::wstring name = mod_game_name(g);
-                                    const float pw = std::ceil(app.canvas.measure(name, t::kBadge)) + 16;
-                                    if (cx > 0 && cx + pw > vw) {
-                                        cx = 0;
-                                        cy += 26;
-                                    }
-                                    if (d) {
-                                        const Rect r{vx + cx, vy + cy - 1, pw, 22};
-                                        app.canvas.fill(r, col(app.c->control_bg), t::kRadiusControl);  // a chip: no edge
-                                        app.canvas.text(name, t::kBadge, r, col(app.c->label), Align::Center);
-                                    }
-                                    cx += pw + 6;
+        // By name where the strip above can't say it: it only counts several, and a mod that won't load has no strip.
+        if (m.games.size() > 1 || (!m.error.empty() && !m.games.empty()))
+            rows.push_back({tr(L"Games"), [names = games_line(m)](float vx, float vy, float vw, bool d) {
+                                const float th = app.canvas.measure_height(names, t::kCallout, vw);
+                                if (d) {
+                                    app.canvas.text(names, t::kCallout, {vx, vy, vw, th + 2}, col(app.c->label),
+                                                    Align::Leading, false, true);
+                                    reader_text({vx, vy, vw, th}, names);
                                 }
-                                return cy + 20;
+                                return std::max(20.0f, th);
                             }});
         if (m.error.empty() && m.patchesGameCode)
             rows.push_back({tr(L"Game code"), [](float vx, float vy, float vw, bool d) {
@@ -312,33 +353,47 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
         }
         if (m.error.empty() && (own || !m.updatesRepo.empty() || !m.updatesProblem.empty())) {
             const int n = static_cast<int>(i);
-            rows.push_back({tr(L"Updates"), [&m, n, own](float vx, float vy, float vw, bool d) {
-                                const auto it = app.modReleases.find(m.id);
-                                const auto failed = app.modUpdateErrors.find(m.id);
-                                const auto tooOld = app.modNeedsNewerCore.find(m.id);
-                                const bool newer = update_available(static_cast<size_t>(n));
-                                std::wstring folder, backupVersion;
-                                const bool backup = find_mod_backup(mods_folder_path(), m.id, folder, backupVersion);
-                                const std::wstring from = own ? std::wstring() : L" " + trf(L"(from {repo})", {{L"repo", m.updatesRepo}});
-                                const std::wstring text =
-                                    !m.updatesProblem.empty()             ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
-                                    : newer                               ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
-                                    : tooOld != app.modNeedsNewerCore.end() ? tooOld->second
-                                    : !app.modsChecked                    ? tr(L"Not checked yet.")  // nothing here to click
-                                    : failed != app.modUpdateErrors.end() ? trf(L"Couldn’t check: {why}.", {{L"why", failed->second}})
-                                    : it != app.modReleases.end()         ? tr(L"Up to date.") + from
-                                                                          : tr(L"None released yet.") + from;
-                                if (d) {
-                                    app.canvas.text(text, t::kCallout, {vx, vy, vw, 20}, col(app.c->label));
-                                    float right = vx + vw;
-                                    if (newer)
-                                        right -= small_button(static_cast<Ctl>(kModInstall0 + n), right, vy, tr(L"Install"), true) + 6;
-                                    if (backup)
-                                        small_button(static_cast<Ctl>(kModRestore0 + n), right, vy,
-                                                     trf(L"Go back to {version}", {{L"version", backupVersion}}), true);
-                                }
-                                return 20.0f;
-                            }});
+            const auto tooOld = app.modNeedsNewerCore.find(m.id);
+            const auto failed = app.modUpdateErrors.find(m.id);
+            const bool newer = update_available(static_cast<size_t>(n));
+            std::wstring backupFolder, backupVersion;
+            const bool backup = find_mod_backup(mods_folder_path(), m.id, backupFolder, backupVersion);
+            // Show the Updates row whenever there is an action, problem, newer-core note, or a third-party repo source.
+            if (newer || backup || !m.updatesProblem.empty() || tooOld != app.modNeedsNewerCore.end() ||
+                failed != app.modUpdateErrors.end() || (!own && !m.updatesRepo.empty())) {
+                rows.push_back(
+                    {tr(L"Updates"), [&m, n, own, backup, backupVersion](float vx, float vy, float vw, bool d) {
+                         const auto it = app.modReleases.find(m.id);
+                         const auto failIt = app.modUpdateErrors.find(m.id);
+                         const auto oldIt = app.modNeedsNewerCore.find(m.id);
+                         const bool hasNewer = update_available(static_cast<size_t>(n));
+                         const std::wstring from =
+                             own ? std::wstring() : L" " + trf(L"(from {repo})", {{L"repo", m.updatesRepo}});
+                         const std::wstring text =
+                             !m.updatesProblem.empty() ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
+                             : hasNewer
+                                 ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
+                             : oldIt != app.modNeedsNewerCore.end() ? oldIt->second
+                             : failIt != app.modUpdateErrors.end()
+                                 ? trf(L"Couldn’t check: {why}.", {{L"why", failIt->second}})
+                                 : tr(L"Up to date.") + from;
+                         if (d) {
+                             float right = vx + vw;
+                             if (hasNewer)
+                                 right -=
+                                     small_button(static_cast<Ctl>(kModInstall0 + n), right, vy, tr(L"Install"), true) +
+                                     6;
+                             if (backup)
+                                 right -=
+                                     small_button(static_cast<Ctl>(kModRestore0 + n), right, vy,
+                                                  trf(L"Go back to {version}", {{L"version", backupVersion}}), true) +
+                                     6;
+                             app.canvas.text(fit(text, t::kCallout, std::max(40.0f, right - vx)), t::kCallout,
+                                             {vx, vy, std::max(40.0f, right - vx), 20}, col(app.c->label));
+                         }
+                         return 20.0f;
+                     }});
+            }
         }
         if (!m.settings.empty())
             rows.push_back({tr(L"Settings"), [](float vx, float vy, float vw, bool d) {
@@ -486,32 +541,44 @@ void mod_details_overlay() {
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.45f : 0.25f});
     app.hits.clear();
     app.drawnLabels.clear();  // modal, as a panel: the Settings rows under it name none of its controls
-    const float w = std::min(520.0f, W - 32), pad = 20, inner = w - 2 * pad;
-    const float headerH = 72, footerH = 64;
+    const float w = std::min(530.0f, W - 32), pad = 20, inner = w - 2 * pad;
+    const float headerH = 72, footerH = 60, radius = 8.0f;
     const float contentH = details_content(i, 0, 0, inner, false);
-    const float h = std::min(headerH + contentH + 16 + footerH, H - 32);
+    const float h = std::min(headerH + 14 + contentH + 14 + footerH, H - 32);
     const Rect card{std::round((W - w) / 2), std::round(std::max(16.0f, (H - h) / 2)), w, h};
-    cv.fill(card, col(app.c->bg), t::kRadiusGroup);  // a sheet: the group radius, as the panel under it
-    cv.stroke(card, col(app.c->field_border), 1, t::kRadiusGroup);
-    // Header: the tile, the name, who made it; the close button.
-    icon_tile({card.x + pad, card.y + 18, 36, 36});
-    const std::wstring name = m.name.empty() ? m.id : m.name;
-    cv.text(fit(name, t::kTitle3, inner - 90), t::kTitle3, {card.x + pad + 48, card.y + 17, inner - 90, 20}, col(app.c->label));
-    reader_text({card.x + pad + 48, card.y + 17, inner - 90, 20}, name, 1);
+    modal_card_frame(card, app.c->bg, radius);
+    modal_band(card, card.y, headerH, app.c->surface, radius, true);
+    modal_band(card, card.bottom() - footerH, footerH, app.c->surface, radius, false);
+    cv.line(card.x + 1, card.y + headerH - 0.5f, card.right() - 1, card.y + headerH - 0.5f, col(app.c->line), 1);
+    cv.stroke(card, col(app.dark ? 0x3d4250 : app.c->field_border), 1, radius);
+    // Header: the game-accent tile, the clean name, who made it; the close button.
+    draw_mod_tile(m, {card.x + pad, card.y + 16, 40, 40});
+    bool experimental = false;
+    const std::wstring name = clean_mod_title(m, experimental);
+    const std::wstring expText = tr(L"Experimental");
+    const float expW = experimental ? pill(0, 0, 1, expText, nullptr, false, false, true) : 0.0f;
+    const float titleMaxW = std::max(40.0f, inner - 96 - (experimental ? expW + 8 : 0));
+    const std::wstring shownName = fit(name, t::kTitle3, titleMaxW);
+    cv.text(shownName, t::kTitle3, {card.x + pad + 52, card.y + 16, titleMaxW, 20}, col(app.c->label));
+    if (experimental) {
+        const float px = card.x + pad + 52 + std::ceil(cv.measure(shownName, t::kTitle3)) + 8;
+        pill(px, card.y + 15, 1, expText, nullptr, false, true, true);
+    }
+    reader_text({card.x + pad + 52, card.y + 16, inner - 96, 20}, experimental ? name + L", " + expText : name, 1);
     std::wstring sub = trf(L"by {author}", {{L"author", m.author.empty() ? std::wstring(tr(L"an unknown author")) : m.author}});
     if (!m.version.empty())
         sub += L", " + trf(L"v{version}", {{L"version", m.version}});
-    cv.text(fit(sub, t::kSubheadline, inner - 90), t::kSubheadline, {card.x + pad + 48, card.y + 39, inner - 90, 17},
+    cv.text(fit(sub, t::kSubheadline, inner - 96), t::kSubheadline, {card.x + pad + 52, card.y + 39, inner - 96, 17},
             col(app.c->label_secondary));
-    const Rect close{card.right() - pad - 24, card.y + 18, 24, 24};
+    const Rect close{card.right() - pad - 28, card.y + 22, 28, 28};
     if (pointer_in(close))
         cv.fill(close, col(app.c->control_hover), t::kRadiusControl);
-    cv.path(kIconClose, {close.x + 5, close.y + 5, 14, 14}, 16, col(app.c->label_secondary), 1.6f);
+    cv.path(kIconClose, {close.x + 6, close.y + 6, 16, 16}, 16, col(app.c->label_secondary), 1.6f);
     app.hits.push_back({kModDetailClose, close, -1, tr(L"Close (Esc)"), tr(L"Close")});
     if (focused(kModDetailClose) && app.focusOption != 1)  // option 1: its Done, a stop of its own
         focus_ring(close, t::kRadiusControl);
     // The content, scrolled.
-    const Rect body{card.x + pad, card.y + headerH, inner, h - headerH - footerH - 8};
+    const Rect body{card.x + pad, card.y + headerH + 14, inner, h - headerH - footerH - 28};
     app.modDetailScrollMax = std::max(0.0f, contentH - body.h);
     app.modDetailScroll = std::clamp(app.modDetailScroll, 0.0f, app.modDetailScrollMax);
     app.modDetailCard = card;
@@ -524,13 +591,15 @@ void mod_details_overlay() {
     clip_hits_since(firstHit, body);
     cv.pop_clip();
     scroll_marks(body, app.modDetailScroll, app.modDetailScrollMax, app.c->bg, card.right() - pad / 2 - 1.5f, kScrollDetails);
-    // Footer: Remove mod… leading; View source and the main button trailing.
+    // Footer: Remove mod… leading (quiet outline); View source and the main button trailing.
     const float fy = card.bottom() - footerH;
-    cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
+    cv.line(card.x + 1, fy + 0.5f, card.right() - 1, fy + 0.5f, col(app.c->line), 1);
     const float by = fy + (footerH - t::kControlHeight) / 2;
     {  // Sim-QVFR's own too: into mods\.backup (remove_mod)
         const std::wstring label = tr(L"Remove mod…");
-        button(kModDetailRemove, {card.x + pad - 8, by, button_width(label), t::kControlHeight}, label, Btn::Danger);
+        const Rect rm{card.x + pad, by, button_width(label), t::kControlHeight};
+        button(kModDetailRemove, rm, label, Btn::Danger);
+        if (!pointer_in(rm)) cv.stroke(rm.inset(0.5f, 0.5f), col(app.c->danger, 0.36f), 1, t::kRadiusControl);
     }
     const bool approveFirst = m.error.empty() && st.approvable && st.offline.trust != ModTrust::Community;
     const std::wstring main = approveFirst ? (st.approval.sha256.empty() ? tr(L"Approve…") : tr(L"Approve again…")) : tr(L"Done");
