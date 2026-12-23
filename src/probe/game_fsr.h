@@ -6,14 +6,35 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "game_fsr_watch.h"
 
 namespace simqvfr::game_fsr {
 
 // Starts the watch once per process: hooks every loaded copy of AMD's loader, and any loaded later (a DLL load
-// notification). `game` names who asked; `refusal` non-null: nothing installed, one line saying why.
-void start(const char* game, const char* refusal);
+// notification). `game` names who asked; `refusal` non-null: nothing installed, one line saying why. `verbose` false
+// (an observer's hook without the watch's diagnostics): the hook, provider, create and destroy lines only, no dispatch
+// or per-second lines.
+void start(const char* game, const char* refusal, bool verbose = true);
+
+// The after-dispatch observer: each of the game's own calls as read, after AMD's function returned (nothing of the
+// game's call changed). Called on the game's thread outside the watch's lock; `dispatch` only for kDispatch (an
+// upscale dispatch: other descs aren't passed), the context's creation as seen (`createKnown` false: made before the
+// watch was on). One observer; null removes it.
+struct Seen {
+    enum Kind { kCreate, kDispatch, kDestroy } kind = kDispatch;
+    void* context = nullptr;
+    bool createKnown = false;
+    Dimensions maxRender{}, maxUpscale{};
+    uint32_t createFlags = 0;
+    const DispatchSnap* dispatch = nullptr;
+};
+using Observer = void (*)(const Seen& seen);
+void set_observer(Observer observer);
+
+// A texture's debug name (WKPDID_D3DDebugObjectNameW, as UTF-8; empty when none), read under a fault guard.
+std::string name_of(void* resource);
 
 // Hooks one module's three exports (start's work for each copy; the tests hand their own). `how` says how it was found.
 bool watch_module(void* module, const char* how);
@@ -24,6 +45,7 @@ void set_our_ranges(const Range* ranges, int count);
 // What the watch saw in all (the tests' check that calls went through and lines stay bounded).
 struct Totals {
     uint64_t gameCreates = 0, gameDispatches = 0, gameDestroys = 0, ours = 0, lines = 0;
+    uint64_t gameUpscales = 0;  // the game's dispatches with an upscale desc (its FSR running)
 };
 Totals totals();
 

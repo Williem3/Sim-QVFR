@@ -340,7 +340,9 @@ struct MenuFocusMode {
     int waitWhy = 0;  // Waiting: 1 this minute's limit, 2 this session's (until the next launch); +4 the focus size
     // The game's anti-aliasing as the core sees it (multisampled eye rooms) or the mod says (SqvfrFocusDlssState::gameAa):
     // under MSAA the row shows it and can't be changed, under FSR the held note says what is drawn. Unknown: as before.
-    enum class GameAa : uint8_t { Unknown, Dlss, Msaa, Fsr } gameAa = GameAa::Unknown;
+    // FsrNative: the game's FSR handed to the core's focus AA at Native AA (the modes run, FSR upscales: the notes say
+    // FSR, never DLAA); FsrBelow: handed but below Native AA (the focus views stop: the note says to set Native AA).
+    enum class GameAa : uint8_t { Unknown, Dlss, Msaa, Fsr, FsrNative, FsrBelow } gameAa = GameAa::Unknown;
     // The focus views drawn smaller than asked (no focus textures: at most the eye's size), the size asked a view.
     bool capped = false;
     bool capMsaa = false;  // the cap's reason the game's MSAA (focus textures under MSAA off): else memory or another

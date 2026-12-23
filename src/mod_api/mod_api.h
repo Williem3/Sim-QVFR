@@ -622,7 +622,7 @@ typedef struct SqvfrFocusAaInputs {
     void* gameOutput; /* where the game's AA output for that eye goes (focus_hand_back's gameOutput) */
     float jitter[2];  /* the eye's projection jitter this frame, in eye render pixels (0, 0: none) */
     float motionScale[2]; /* the game's vectors times this are eye render pixels to where the texel was (0: 1) */
-    int32_t flags;        /* SQVFR_FOCUS_AA_* */
+    int32_t flags;        /* SQVFR_FOCUS_AA_* (other bits reserved: set 0) */
     float frameMs;        /* since the last frame (0: 11.1) */
     float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
     /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
@@ -648,7 +648,16 @@ enum {
     /* Appended to ABI 1 (2026-12-17), SqvfrD3D12MultiViewStart::focusAa: the mod's own upscaler (set_focus_upscaler)
      * in place of FSR, FSR its fallback; exact states only: a room texture's state carried from a closed list, or a
      * hand-back that would wait for a later list, is refused (the log says so). */
-    SQVFR_FOCUS_AA_MOD_UPSCALER = 16
+    SQVFR_FOCUS_AA_MOD_UPSCALER = 16,
+    /* Appended to ABI 1 (2026-12-22), focus_aa_after_upscaler only (the direct focus_aa drops it): the trigger is the
+     * game's own FSR upscale dispatch
+     * (an observer of its ffxDispatch, after AMD's call returned): `motionScale` is the vector scale the game told FSR
+     * (FSR's convention, the core's: render pixels towards the frame before) and is used for this eye in place of
+     * SqvfrD3D12MultiViewStart::focusAaMotionScale; `jitter` in eye render pixels as the eye draws it (the game's
+     * told FSR jitter in that convention: mind its sign); the core's FSR does the focus view (the mod's upscaler, if
+     * set, is still asked first), its context sized by AMD's memory query and under the core's memory guard. Without
+     * it (and a mod built before it): the start's scale, as before. */
+    SQVFR_FOCUS_AA_GAME_FSR = 32
 };
 
 /* Appended to ABI 1 (2026-12-17): one focus view for the mod's upscaler (SqvfrD3D12MultiView::set_focus_upscaler),
@@ -833,6 +842,12 @@ typedef struct SqvfrD3D12MultiView {
      * clock starts again after them, up to 10 s from the set's first use. Call it from your upscaler, each declined
      * call. 1 taken, 0 a bad eye or why. A core before it: no entry (the 1 s rule as it was). */
     int32_t (*focus_upscale_wait)(int32_t eye, int32_t why);
+    /* Appended to ABI 1 (2026-12-22): the game's upscaler changed (for example from its DLSS to its FSR, or back): both
+     * focus views' histories reset, and the rule that FSR never takes over a focus view once your upscaler
+     * (set_focus_upscaler) worked there starts over, so the core's FSR runs while yours declines. Your upscaler stays
+     * set; one view is still done by one upscaler a frame. Call it once per change, from any thread. 1 taken. A core
+     * before it: no entry (FSR stays off after your upscaler worked, until the next launch). */
+    int32_t (*focus_aa_restart)(void);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -926,7 +941,12 @@ enum {
      * multisampled room textures (the game's MSAA: the eyes into the region by their own call, the focus views in slice
      * 1), so a mod may drop its own MSAA hold; 0 with the player's [experiment] ace_multiview_live_slice1_msaa=0, and
      * from a core before it (keep holding the launch size under MSAA). */
-    SQVFR_MV12_LIVE_MSAA_OFFERED = 60
+    SQVFR_MV12_LIVE_MSAA_OFFERED = 60,
+    /* Appended to ABI 1 (2026-12-22): focus AA's FSR contexts made past the memory guard (AMD's memory query said
+     * more than the guard allows; made all the same: the focus views need them). A mod may tell the player the focus
+     * size needs more video memory than is free, as for SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD. 0 from a core before
+     * it. */
+    SQVFR_MV12_FOCUS_FSR_PAST_GUARD = 61
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
@@ -1011,6 +1031,11 @@ typedef struct SqvfrFocusDlssState {
 #define SQVFR_GAME_AA_DLSS 1       /* the game's DLSS evaluates */
 #define SQVFR_GAME_AA_MSAA 2       /* the game's MSAA */
 #define SQVFR_GAME_AA_FSR 3        /* the game's FSR (no DLSS evaluating) */
+/* Appended to ABI 1 (2026-12-22): the game's FSR with its upscale dispatches handed to the core's focus AA
+ * (SQVFR_FOCUS_AA_GAME_FSR): at its native size (the focus views' own FSR, their mode the player's), or below it (the
+ * focus views stop, the mod's notice says why). A core before them: not said. */
+#define SQVFR_GAME_AA_FSR_NATIVE 4
+#define SQVFR_GAME_AA_FSR_BELOW 5
 #define SQVFR_LIVE_HOLD_NONE 0     /* none, or not said */
 #define SQVFR_LIVE_HOLD_PASSES 1   /* the game's own passes aren't resized for a smaller region yet */
 #define SQVFR_LIVE_HOLD_MSAA 2     /* the game's MSAA (its resolves and history at the launch size) */

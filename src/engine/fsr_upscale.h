@@ -10,6 +10,7 @@
 // answers that it is unavailable.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include <dxgiformat.h>
@@ -115,6 +116,11 @@ bool start12(ID3D12Device* device, const wchar_t* dllFolder, Provider provider, 
 struct View12;
 View12* create12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
                  unsigned outputHeight, bool depthInverted, bool hdr, unsigned& result);
+// What a context create12 would make takes on the GPU, as AMD's runtime answers it before any creation
+// (FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2, with create12's flags and provider): false with the result
+// when the runtime doesn't answer it (an older provider) or isn't started.
+bool memory12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
+              unsigned outputHeight, bool depthInverted, bool hdr, uint64_t& bytes, unsigned& result);
 // One evaluation recorded on `list`. The inputs in D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, the output in
 // D3D12_RESOURCE_STATE_UNORDERED_ACCESS, all left so. FSR sets its own descriptor heaps, compute root signature and
 // pipeline on `list`: the list's owner sets its own again before its next draw or dispatch there. The vectors in render

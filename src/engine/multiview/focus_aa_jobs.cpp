@@ -142,7 +142,11 @@ int aa_run(List* l, ListState& s, int eye, ID3D12Resource* const (&in)[3], ID3D1
                 eye, static_cast<void*>(out), static_cast<void*>(cs.key), kAaSiteNames[site]);
     }
     a.flags = opts.focusAaFlags & (kFocusAaHdr | kFocusAaDepthInverted);
-    a.motionScale[0] = opts.focusAaMotionScale[0], a.motionScale[1] = opts.focusAaMotionScale[1];
+    // (the game's own FSR dispatch: the scale it told FSR; else the start's)
+    const bool gameFsr = arm && arm->gameFsr;
+    const float toldScale[2] = {gameFsr ? arm->scale[0] : 1.0f, gameFsr ? arm->scale[1] : 1.0f};
+    focus_aa_scale(gameFsr, toldScale, opts.focusAaMotionScale, a.motionScale);
+    if (gameFsr) a.flags |= kFocusAaGameFsr;
     a.exactOnly = site == kAaSiteFinalPass;  // (its inputs are moved by other lists: exact states only)
     bool cut = false;
     std::string jwhy;
@@ -376,6 +380,9 @@ int aa_arm(const FocusAaInputs& in) {
     m.hasTold = in.jitter[0] != 0 || in.jitter[1] != 0;
     m.told[0] = in.jitter[0], m.told[1] = in.jitter[1];
     m.exposure = in.exposure;
+    // The game's own FSR (kFocusAaGameFsr): the vector scale it told FSR, for this eye in place of the start's.
+    m.gameFsr = (in.flags & kFocusAaGameFsr) && in.motionScale[0] != 0 && in.motionScale[1] != 0;
+    m.scale[0] = m.gameFsr ? in.motionScale[0] : 1.0f, m.scale[1] = m.gameFsr ? in.motionScale[1] : 1.0f;
     // Frame generation's eye inputs, copied now: right after the game's upscaler call, before the game clears what it
     // read (a reactive mask's flags at the frame's end).
     if (opts.framegen) fg_eye_copies(in.list, s, in);

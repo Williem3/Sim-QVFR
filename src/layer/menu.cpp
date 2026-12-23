@@ -96,15 +96,20 @@ MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
     using A = MenuFocusMode::GameAa;
     m.gameAa = u.msaa || d.gameAa == SQVFR_GAME_AA_MSAA ? A::Msaa
                : d.gameAa == SQVFR_GAME_AA_FSR          ? A::Fsr
+               : d.gameAa == SQVFR_GAME_AA_FSR_NATIVE   ? A::FsrNative
+               : d.gameAa == SQVFR_GAME_AA_FSR_BELOW    ? A::FsrBelow
                : d.gameAa == SQVFR_GAME_AA_DLSS         ? A::Dlss
                                                         : A::Unknown;
     {  // (the menu's words follow it: one line when it changes)
         static A said = A::Unknown;
         if (m.gameAa != said) {
             said = m.gameAa;
-            static const char* const kAa[] = {"not said (the menu's words as before)", "DLSS",
+            static const char* const kAa[] = {"not said (the menu's words as before)",
+                                              "DLSS",
                                               "MSAA (the Focus views row shows it, fixed)",
-                                              "FSR (the held note says focus modes need its DLSS)"};
+                                              "FSR (the held note says focus modes need its DLSS)",
+                                              "FSR at Native AA, handed to the core's focus AA (the notes say FSR)",
+                                              "FSR below Native AA (the note asks for Native AA)"};
             logf(
                 "settings menu: focus views: the game's anti-aliasing reads as %s (the core's multisampled rooms %d, "
                 "the mod's word %d)",

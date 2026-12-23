@@ -33,7 +33,9 @@ inline LiveEyesInputs live_msaa(LiveEyesInputs in, bool on, bool coreServes) {
 // count): FSR named there, or nothing named and the weak module check (an FSR DLL loaded) as before. An MSAA session
 // never reads as FSR.
 inline bool live_fsr_of(int32_t gameAa, bool fsrModule) {
-    return gameAa == SQVFR_GAME_AA_FSR || (gameAa == SQVFR_GAME_AA_UNKNOWN && fsrModule);
+    // (ACE's FSR handed to the focus AA, at Native AA or below it, is its FSR too: the hold as for FSR)
+    return gameAa == SQVFR_GAME_AA_FSR || gameAa == SQVFR_GAME_AA_FSR_NATIVE || gameAa == SQVFR_GAME_AA_FSR_BELOW ||
+           (gameAa == SQVFR_GAME_AA_UNKNOWN && fsrModule);
 }
 // The trial's name for the same rule, the core taken as serving (the tests of the trial).
 inline LiveEyesInputs live_msaa_trial(LiveEyesInputs in, bool trial) {

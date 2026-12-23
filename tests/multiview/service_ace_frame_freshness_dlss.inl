@@ -64,6 +64,8 @@
                         // focus views, which the final pass reads; no other post pass in this frame)
                         mv::set_post_chain(true);
                         bool arm = true;
+                        int32_t armFlags = 0;          // (the game's FSR trigger's flag, below)
+                        float armScale[2] = {0, 0};    // ... and its told vector scale
                         between = [&]() {  // (the game's upscaler call: the observer armed after it, both eyes)
                             for (int e = 0; arm && e < 2; ++e) {
                                 mv::FocusAaInputs in;
@@ -71,6 +73,8 @@
                                 in.eye = e;
                                 in.colour = in.depth = in.motion = colour.Get();
                                 in.gameOutput = colour.Get();
+                                in.flags = armFlags;
+                                in.motionScale[0] = armScale[0], in.motionScale[1] = armScale[1];
                                 mv::focus_aa_arm(in);
                             }
                         };
@@ -166,6 +170,35 @@
                                 liveWorking += mv::focus_aa_fsr_for_tests(0, fsrOn) + mv::focus_aa_fsr_for_tests(1, fsrOn);
                             }
                             const int lateWrong = notAa();
+                            {  // The game's upscaler changed (focus_aa_restart): the rule and both histories start over.
+                                // Control first, the rule before on the same view: no restart, the mod's upscaler
+                                // declining a frame: its "worked" stays (no FSR in its place).
+                                const auto decline = [](void*, const mv::FocusUpscale&) -> bool { return false; };
+                                mv::set_focus_upscaler(decline, nullptr);
+                                frame(densities[1], acePso.Get(), true);
+                                bool histBefore[2] = {}, histAfter[2] = {};
+                                const bool workedBefore = mv::focus_aa_mod_worked_for_tests(0, histBefore[0]) &&
+                                                          mv::focus_aa_mod_worked_for_tests(1, histBefore[1]);
+                                mv::focus_aa_restart();
+                                const bool workedAfter = mv::focus_aa_mod_worked_for_tests(0, histAfter[0]) ||
+                                                         mv::focus_aa_mod_worked_for_tests(1, histAfter[1]);
+                                const bool restarted = !workedAfter && !histAfter[0] && !histAfter[1];
+                                std::printf(
+                                    "d3d12 multiview gate focus aa restart (service): after the restart the mod's "
+                                    "upscaler worked=%d, histories %d,%d -> %s\n",
+                                    workedAfter ? 1 : 0, histAfter[0] ? 1 : 0, histAfter[1] ? 1 : 0,
+                                    restarted ? "PASS" : "CHECK");
+                                std::printf(
+                                    "d3d12 multiview gate focus aa restart (service) control: the rule before, a "
+                                    "declined frame without the restart: worked stays=%d (histories %d,%d) -> %s\n",
+                                    workedBefore ? 1 : 0, histBefore[0] ? 1 : 0, histBefore[1] ? 1 : 0,
+                                    workedBefore ? "FAIL as it must" : "CHECK");
+                                check(restarted && workedBefore,
+                                      "focus aa restart: the no-FSR-after-the-mod rule and both histories start over");
+                                mv::set_focus_upscaler(lateUp, &late);
+                                late.worked[0] = late.worked[1] = false;  // (its reset told after a restart: due)
+                                frame(densities[1], acePso.Get(), true);  // (the mod's upscaler works again)
+                            }
                             mv::set_focus_upscaler(nullptr, nullptr);  // (FSR wanted again: made again)
                             if (fsrSteps) frame(densities[1], acePso.Get(), true);
                             const int liveRemoved =
@@ -189,6 +222,83 @@
                             check(letGo,
                                   "focus aa fsr: the context let go once the mod's upscaler works, no history reset "
                                   "after, made again when the upscaler is removed");
+                        }
+                        // ---- The game's own FSR as the trigger (kFocusAaGameFsr): the vectors the mod's upscaler
+                        // gets are scaled by the scale told at the trigger, not the start's. A probe upscaler copies
+                        // its vectors out; the same frame armed plainly is the control (the rule before).
+                        {
+                            struct Probe {
+                                ComPtr<ID3D12Resource> rb;
+                                UINT w = 0, h = 0;
+                                int calls = 0;
+                            } probe;
+                            const D3D12_HEAP_PROPERTIES rbHeap{D3D12_HEAP_TYPE_READBACK};
+                            const D3D12_RESOURCE_DESC rbDesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1024ull * 256, 1, 1, 1,
+                                                             DXGI_FORMAT_UNKNOWN, {1, 0},
+                                                             D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+                            r.device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              IID_PPV_ARGS(&probe.rb));
+                            const auto probeUp = [](void* context, const mv::FocusUpscale& u) -> bool {
+                                auto* p = static_cast<Probe*>(context);
+                                if (!p->rb || !u.list || !u.motion || u.width > 256 || u.height > 256) return false;
+                                D3D12_RESOURCE_BARRIER b{};
+                                b.Transition = {u.motion, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE};
+                                u.list->ResourceBarrier(1, &b);
+                                D3D12_TEXTURE_COPY_LOCATION to{p->rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                                to.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16_FLOAT, u.width, u.height, 1, 1024};
+                                D3D12_TEXTURE_COPY_LOCATION from{u.motion, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                                u.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                                std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                                u.list->ResourceBarrier(1, &b);
+                                p->w = u.width, p->h = u.height, ++p->calls;
+                                return false;  // (declined: only its inputs read)
+                            };
+                            const auto half = [](uint16_t v) {
+                                const uint32_t sign = (v >> 15) & 1, e = (v >> 10) & 31, m = v & 1023;
+                                const float f = e == 0 ? m / 1024.0f / 16384.0f
+                                                       : (1.0f + m / 1024.0f) * std::ldexp(1.0f, int(e) - 15);
+                                return sign ? -f : f;
+                            };
+                            const auto meanX = [&]() {
+                                r.wait();
+                                double sum = 0;
+                                int n = 0;
+                                void* data = nullptr;
+                                const D3D12_RANGE all{0, 1024ull * 256};
+                                if (!probe.w || FAILED(probe.rb->Map(0, &all, &data))) return 0.0;
+                                for (UINT y = 0; y < probe.h; ++y)
+                                    for (UINT x = 0; x < probe.w; ++x) {
+                                        const auto* px = static_cast<const uint16_t*>(data) + (y * 1024 + x * 4) / 2;
+                                        sum += std::fabs(half(px[0])), ++n;
+                                    }
+                                const D3D12_RANGE none{0, 0};
+                                probe.rb->Unmap(0, &none);
+                                return n ? sum / n : 0.0;
+                            };
+                            mv::set_focus_upscaler(probeUp, &probe);
+                            arm = true;
+                            armFlags = 0, armScale[0] = armScale[1] = 0;  // (the rule before: the start's scale, 1)
+                            for (int i = 0; i < 2; ++i) frame(densities[1], acePso.Get(), true);
+                            const double plain = meanX();
+                            armFlags = mv::kFocusAaGameFsr, armScale[0] = armScale[1] = 4.0f;
+                            for (int i = 0; i < 2; ++i) frame(densities[1], acePso.Get(), true);
+                            const double told = meanX();
+                            armFlags = 0, armScale[0] = armScale[1] = 0;
+                            arm = false;
+                            const double ratio = plain > 1e-4 ? told / plain : 0.0;
+                            const bool swapped = probe.calls >= 4 && plain > 1e-4 && std::fabs(ratio - 4.0) < 0.05;
+                            std::printf(
+                                "d3d12 multiview gate focus aa game fsr scale (service): the mod's upscaler got "
+                                "vectors |x| mean %.4f armed plainly, %.4f with the game's FSR trigger told x4: ratio "
+                                "%.3f (calls %d) -> %s\n",
+                                plain, told, ratio, probe.calls, swapped ? "PASS" : "CHECK");
+                            std::printf(
+                                "d3d12 multiview gate focus aa game fsr scale (service) control: the rule before (the "
+                                "start's scale) on the same frames gives ratio 1: %.3f vs %.3f -> %s\n",
+                                plain, told, std::fabs(ratio - 1.0) > 0.5 ? "FAIL as it must" : "CHECK");
+                            check(swapped, "focus aa game fsr: the told vector scale used, not the start's");
                         }
                         between = nullptr;
                         mv::set_focus_upscaler(nullptr, nullptr);

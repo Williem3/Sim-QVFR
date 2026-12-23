@@ -1027,6 +1027,61 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 check(ok && asBefore && !oldTrue,
                       "four views: the game's MSAA and FSR and the core's cap said truly; not said: as "
                       "before");
+                // The game's FSR handed to the core's focus AA (2026-12-22): at Native AA the modes run and every word
+                // says FSR / Native AA, never DLAA; below Native AA the note asks for Native AA. Control: the same
+                // states said as plain FSR (a mod without the handover) give the DLAA words.
+                const auto row_of = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                    return line_of(m, MenuItem::DlssFocusMode).value;
+                };
+                const auto notes_of = [&](SettingsMenu& m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                };
+                SettingsMenu fsrRuns = state(A::FsrNative, FocusModeOff::None, 67, false);
+                fsrRuns.focusMode.drawnW = fsrRuns.focusMode.drawnH = 1383;
+                notes_of(fsrRuns);
+                const bool runsNote =
+                    noted(fsrRuns, L"Each focus view drawn at 1383x1383, upscaled by FSR to the size asked, 2064x2064");
+                const bool runsKey = keyed(fsrRuns);
+                SettingsMenu fsrNative = state(A::FsrNative, FocusModeOff::None, 100, false);
+                const std::wstring nativeRow = row_of(fsrNative);
+                notes_of(fsrNative);
+                const bool nativeNote =
+                    noted(fsrNative, L"Native AA by FSR: each focus view drawn at the size asked, 2064x2064");
+                SettingsMenu fsrHeld = state(A::FsrNative, FocusModeOff::Settling, 67, false);
+                const std::wstring heldRow = row_of(fsrHeld);
+                notes_of(fsrHeld);
+                const bool heldNote = noted(fsrHeld, L"FSR must run on both focus views first") &&
+                                      noted(fsrHeld, L"Drawn at Native AA for now: 2064x2064 each") &&
+                                      !noted(fsrHeld, L"Drawn at DLAA") && !noted(fsrHeld, L"DLSS must run");
+                SettingsMenu fsrBelow = state(A::FsrBelow, FocusModeOff::NoFocusAa, 67, false);
+                const std::wstring belowRow = row_of(fsrBelow);
+                notes_of(fsrBelow);
+                const bool belowNote = noted(fsrBelow, L"the game's FSR isn't at Native AA. Set it to Native AA") &&
+                                       !noted(fsrBelow, L"Drawn at DLAA");
+                SettingsMenu fsrRefused = state(A::FsrNative, FocusModeOff::Refused, 67, false);
+                notes_of(fsrRefused);
+                const bool refusedNote =
+                    noted(fsrRefused, L"its upscaler couldn't be made") && !noted(fsrRefused, L"NVIDIA DLSS refused");
+                const bool fsrOk = refusedNote && runsNote && runsKey && nativeRow == L"Native AA" && nativeNote &&
+                                   heldRow == L"Quality (67%)  (Native AA now)" && heldNote &&
+                                   belowRow == L"Quality (67%)  (off now)" && belowNote;
+                std::printf(
+                    "settings menu gate four views game fsr handed: runs note=%d key=%d; Native AA row '%ls' note=%d; "
+                    "held row '%ls' note=%d; below row '%ls' note=%d; refused note=%d -> %s\n",
+                    runsNote ? 1 : 0, runsKey ? 1 : 0, nativeRow.c_str(), nativeNote ? 1 : 0, heldRow.c_str(),
+                    heldNote ? 1 : 0, belowRow.c_str(), belowNote ? 1 : 0, refusedNote ? 1 : 0,
+                    fsrOk ? "PASS" : "CHECK");
+                check(fsrOk, "four views: the game's FSR handed over said as FSR and Native AA, never DLAA");
+                SettingsMenu plainHeld = state(A::Fsr, FocusModeOff::Settling, 67, false);
+                const std::wstring plainRow = row_of(plainHeld);
+                std::printf("settings menu gate four views game fsr handed control: plain FSR's held row '%ls' -> %s\n",
+                            plainRow.c_str(),
+                            plainRow.find(L"(DLAA now)") != std::wstring::npos ? "FAIL as it must" : "CHECK");
+                check(plainRow.find(L"(DLAA now)") != std::wstring::npos,
+                      "four views control: without the handover the held row says DLAA now");
             }
             // The cap's rule (engine/multiview/focus_cap.h): published and logged at each change, the headset notice
             // the first MSAA cap of a session only; a cap while focus textures are being made ("passing") counts only
