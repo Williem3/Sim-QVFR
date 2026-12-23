@@ -1125,15 +1125,23 @@ pass and switches them in. What each side does:
   generation's inputs from the service"): the core copies the dispatch's depth and vectors at that call and, for an arm
   with `SQVFR_FOCUS_AA_GAME_FSR`, makes the vectors render pixels by the told `motionScale` (a compute pass on the
   game's list right after its FSR dispatch returned, into an RG16F texture of its own; the list's descriptor heaps,
-  compute arguments, pipeline and graphics tables put back as the game's calls left them); every other arm stays the
-  plain copy. Set `frameMs` to the dispatch's `frameTimeDelta`: between 2 and 100 ms it is handed as the eyes'
+  compute root signature, arguments and pipeline put back as the game's calls left them, and of its tables only those
+  set under the heaps bound then: a table set under earlier heaps is stale and stays unset); every other arm stays the
+  plain copy. Its objects are made at the session, for that session's device. Set `frameMs` to the dispatch's `frameTimeDelta`: between 2 and 100 ms it is handed as the eyes'
   `SqvfrFramegenView::frameTimeMs`, else 0 (the core's median). Hand nothing else for frame generation; an FSR
   dispatch with no reactive mask gives the eyes none. Lines: `d3d12 multiview: framegen: eye E's vectors made render px
   by the game's FSR told scale X,Y (...)` (once per eye), `framegen: eye E's inputs not copied this frame: its vectors
-  (the game's FSR, told scale X,Y) not made render px: <why>` (the list's heaps not known: they couldn't be put back).
-  ACE's mod: with frame generation on its FSR is still handed (`ace framegen: multi-view: the core supplies frame
-  generation's inputs (... ACE's FSR vectors and depth copied at its dispatch at Native AA ...)`), and its notice
-  `Frame generation: no frames now` shows only when neither ACE's DLSS evaluates nor its FSR is handed at Native AA.
+  (the game's FSR, told scale X,Y) not made render px: <why>` (the list's heaps, pipeline or compute root signature not
+  known: they couldn't be put back; or the pass not made at the session: `framegen: the eyes' scale pass NOT made at
+  the session (<why>)`), `framegen: the scale pass's descriptor pair N written again M frame(s) after its last use ...`
+  (once: more passes a frame than one an eye). ACE's mod: with frame generation on its FSR is still handed (`ace
+  framegen: multi-view: the core supplies frame generation's inputs (... ACE's FSR vectors and depth copied at its
+  dispatch at Native AA ...)`); with `focus_aa_dlss=0` on a PC with an NVIDIA adapter the start stays as before (the
+  replay by default), and ACE's FSR hand-over alone gives the eyes' inputs only on a PC with none (`ace framegen: no
+  NVIDIA adapter among this PC's (DXGI): ...`). Its notice `Frame generation: no frames now` shows, once, when neither
+  ACE's DLSS evaluates nor its FSR is handed at Native AA, or when no eye inputs reach the core (the core's
+  `framegen_caps`), whatever ACE runs: `ace framegen: notice: no frame generation inputs for 6 s while the multi-view
+  draws: <why>`.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
@@ -2687,7 +2695,7 @@ Put these under `[experiment]` in `sim-qvfr.ini` beside the launcher:
 | `framegen_debug=2` | Shows the push itself as colour (red across, green up and down). |
 | `framegen_capture=1` | **Ctrl+Alt+F** saves the generated eyes and the real frame beside them, plus the log's numbers. |
 | `framegen_automatic=0` | Fixed 2x: every other frame generated. Use it while you debug; Automatic switches on its own. |
-| `mv12_framegen_vector_check=1` | D3D12 multi-view path (where the head removal check of the D3D11 warp doesn't run): every 5 s an eye's vectors at its focus box's centre are read back beside its focus view's (`framegen: vector check ...: \|eye\| / \|focus\| R -> PASS \| CHECK \| still`). |
+| `mv12_framegen_vector_check=1` | D3D12 multi-view path (where the head removal check of the D3D11 warp doesn't run): every 5 s one 16x16 patch of an eye's vectors at its focus box's centre is read back beside its focus view's, once our list's fence passed (`framegen: vector check ...: \|eye\| / \|focus\| R, each moving axis's sign compared on its own -> PASS \| CHECK \| still`). |
 
 | Tint (`framegen_debug=1`) | Meaning |
 | --- | --- |
