@@ -540,7 +540,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const std::vector<float> s1 = focus_views(colourRoom.Get()), s0 = read_slice(r, colourRoom.Get(), 0);
         if (s1.size() < size_t(sw) * used.focusH * 4) return wrong = magnified = -1, -1;
         wrong = magnified = 0;
-        out.pixels = 0;
+        out.pixels = out.launchLayoutWrong = 0;
+        const double share = mc.live > 0 ? mc.live : 1.0;
         for (int& q : out.quadWrong) q = 0;
         for (int e = 0; e < 2; ++e) {
             const float* m = rr + 8 + 8 * e;
@@ -555,7 +556,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     const int bad = got == (eyeAx - e * kEye < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
                     wrong += bad;
                     out.quadWrong[(x * 2 >= used.focusW ? 1 : 0) + (y * 2 >= used.focusH ? 2 : 0)] += bad;
-                    magnified += got == s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4] ? 0 : 1;
+                    // (live: the eyes' texture holds them packed into the region, at the atlas's pixel x the share)
+                    magnified +=
+                        got == s0[(static_cast<UINT>(eyeAy * share) * kAtlasW + static_cast<UINT>(eyeAx * share)) * 4]
+                            ? 0
+                            : 1;
+                    out.launchLayoutWrong +=
+                        got == s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4] ? 0 : 1;
                     ++out.pixels;
                     if (firstZero < 0 && got == 0.0f && x > 0 && s1[(y * sw + ax - 1) * 4] == 1.0f)
                         firstZero = static_cast<int>(x);
@@ -607,7 +614,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const int written0 = log_count_here(needle);
         mv::set_shadow_dump(true);
         frames(4, false);  // (the producer's textures noted)
-        mv::shadow_dump_for_tests(mc.dumpAfterFrame ? 3 : mc.live > 0 ? 2 : 1);
+        mv::shadow_dump_for_tests(mc.dumpAfterFrame ? 3 : mc.dumpEyeOnlyOff ? 4 : mc.live > 0 ? 2 : 1);
         frames(80, false);  // (asked, recorded, read; or, with no producer, the after-frame dump at 60 frames)
         out.dumpNotRead = mv::shadow_dump_not_read_for_tests() - notRead0;
         out.dumpWritten = log_count_here(needle) - written0;
