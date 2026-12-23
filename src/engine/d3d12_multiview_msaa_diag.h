@@ -67,11 +67,11 @@ struct ResolveTable {
 };
 inline constexpr size_t kResolveCensusKeys = 24;
 
-// Slice-1 mode's view of the rooms (live_slice1_refused's `msaa`): multisampled rooms count unless the trial switch
-// ([experiment] ace_multiview_live_slice1_msaa=1) is on; then slice-1 mode is tried with them and the picture may be
-// wrong (the game's resolves and AA history stay at the launch size).
-inline bool live_slice1_msaa_counts(bool msaaRooms, bool trial) {
-    return msaaRooms && !trial;
+// Slice-1 mode's view of the rooms (live_slice1_refused's `msaa`): multisampled rooms refuse it only with the off switch
+// ([experiment] ace_multiview_live_slice1_msaa=0); on (the default) the eyes are drawn into the region in them by their
+// own call, the game's per-eye resolves resized by the mod's rules, the focus views in slice 1 as at the launch size.
+inline bool live_slice1_msaa_counts(bool msaaRooms, bool on) {
+    return msaaRooms && !on;
 }
 
 }  // namespace simqvfr::mv12

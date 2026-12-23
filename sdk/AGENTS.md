@@ -578,10 +578,17 @@ pass and switches them in. What each side does:
   does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
   culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended
   2026-12-22, `[experiment] ace_multiview_live_slice1`, live, 1 by default): no focus textures are made for it. Where a
-  draw can't split (the doubled route's one call, MSAA rooms, the key 0) the focus textures for the region, as before,
+  draw can't split (the doubled route's one call, the key 0) the focus textures for the region, as before,
   until the rooms, the post path or the rules change. Lines: `... live eyes: slice 1: the eyes by their own call ...`,
   `... live eyes: slice 1 can't serve the live region (<why>): the focus textures for it, as before`, `... live eyes:
   slice 1: a stereo draw (shader H) drawn as one call ...`, `... live eyes: slice 1 tried again: ...`.
+  Multisampled rooms (the game's MSAA; appended 2026-12-22, `[experiment] ace_multiview_live_slice1_msaa`, live, 1 by
+  default, 0 refuses them as before) take slice-1 mode too: the eyes are drawn into the region of the multisampled
+  targets, their outside cleared by render-target and depth clears (a multisampled texture has no UAV), the focus
+  views in slice 1 at the launch size's constants. The game's own MSAA resolve must be resized like any other pass by
+  your constant rules (a per-eye viewport offset and size). Read `count(SQVFR_MV12_LIVE_MSAA_OFFERED)` (60, appended
+  to ABI 1 2026-12-22; not a count: 1 while the core offers it, 0 off and from a core before it) before you drop a hold
+  of your own for MSAA: 0 means keep it. Line: `... live eyes: slice 1 under MSAA on|off (ace_multiview_live_slice1_msaa=K)`.
   Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
   focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
   `_FRAMEGEN`, and (appended 2026-12-22) `_DLSS_MODE` (5: your game's DLSS below DLAA) and `_NO_DLSS` (6: no DLSS

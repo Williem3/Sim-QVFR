@@ -16,7 +16,9 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-std::atomic<bool> resolveCensusOn{false}, msaaTraceOn{false}, liveSlice1MsaaTrial{false};
+std::atomic<bool> resolveCensusOn{false}, msaaTraceOn{false};
+// Slice-1 mode takes multisampled rooms (an off switch, on by default; recon: ace/multiview-msaa).
+std::atomic<bool> liveSlice1MsaaOn{true};
 
 // ---- the resolve census ----
 std::mutex resolveCensusLock;
@@ -276,11 +278,12 @@ void set_msaa_trace(bool on) {
              on ? 1 : 0);
 }
 void set_live_slice1_msaa(bool on) {
-    if (impl::liveSlice1MsaaTrial.exchange(on) != on)
+    if (impl::liveSlice1MsaaOn.exchange(on) != on)
         logf("d3d12 multiview: live eyes: slice 1 under MSAA %s (ace_multiview_live_slice1_msaa=%d)",
-             on ? "on (a trial): slice-1 mode doesn't refuse multisampled rooms; the picture may be wrong (the "
-                  "game's resolves and AA history stay at the launch size)"
-                : "off: multisampled rooms refuse slice-1 mode",
+             on ? "on: slice-1 mode takes multisampled rooms (the eyes drawn into the region by their own call, the "
+                  "game's resolves resized by the mod's rules, the focus views in slice 1); a mod reads it as "
+                  "SQVFR_MV12_LIVE_MSAA_OFFERED 1"
+                : "off: multisampled rooms refuse slice-1 mode, the launch size holds under MSAA as before",
              on ? 1 : 0);
 }
 

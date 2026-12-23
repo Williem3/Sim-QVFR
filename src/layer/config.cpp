@@ -104,7 +104,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveHoldsOff = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_holds_off", 0, ini) != 0;
     l.mvResolveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_resolve_census", 0, ini) != 0;
     l.mvMsaaTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_trace", 0, ini) != 0;
-    l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 0, ini) != 0;
+    l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 1, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;

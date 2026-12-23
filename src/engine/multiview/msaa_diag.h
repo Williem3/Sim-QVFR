@@ -1,5 +1,5 @@
 // The four views under the game's MSAA: diagnostics only ([experiment] ace_multiview_resolve_census,
-// ace_multiview_msaa_trace, both 0 by default) and the slice-1 trial switch's flag. Nothing here records GPU work or
+// ace_multiview_msaa_trace, both 0 by default) and slice-1 mode's MSAA off switch's flag. Nothing here records GPU work or
 // barriers into the game's lists. (recon: ace/multiview-msaa)
 #pragma once
 
@@ -10,7 +10,7 @@ namespace simqvfr::mv12 {
 namespace impl {
 
 struct ListState;
-extern std::atomic<bool> resolveCensusOn, msaaTraceOn, liveSlice1MsaaTrial;
+extern std::atomic<bool> resolveCensusOn, msaaTraceOn, liveSlice1MsaaOn;
 // A game's ResolveSubresource (`rect` null) or ResolveSubresourceRegion: named once per distinct kind pair, size,
 // sample count, format and region-or-whole, counted for the per-second line.
 void resolve_census(List* l, ID3D12Resource* dst, UINT dstSub, ID3D12Resource* src, UINT srcSub, DXGI_FORMAT format,

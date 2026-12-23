@@ -225,6 +225,7 @@ bool service_checks() {
 #include "multiview/service_culling_split.inl"
 #include "multiview/service_culling_guards.inl"
 #include "multiview/service_live_slice1.inl"
+#include "multiview/service_live_slice1_msaa.inl"
 #include "multiview/service_culling_chain_setup.inl"
 #include "multiview/service_culling_chain_frames.inl"
 #include "multiview/service_ei_batch_msaa_copy.inl"
