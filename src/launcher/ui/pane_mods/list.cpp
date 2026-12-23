@@ -74,20 +74,12 @@ std::wstring mod_game_name(const std::wstring& id) {
     return id;
 }
 
-}  // namespace pane_mods_impl
-
-namespace {
-
 std::wstring games_line(const ModEntry& m) {
     std::wstring line;
     for (const std::wstring& g : m.games)
         line += (line.empty() ? L"" : L", ") + mod_game_name(g);
     return line;
 }
-
-}  // namespace
-
-namespace pane_mods_impl {
 
 // A pill: its text in a tone's colour on that tone's tint. Tones: 0 green, 1 amber, 2 red, 3 grey, 4 muted text with a
 // green icon (Official: a fact, not an alarm); `bare`: no fill; `outline`: subtle tinted outline (Experimental).
@@ -248,10 +240,6 @@ void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, 
 }
 
 }  // namespace
-
-bool mod_update_available(size_t i) {
-    return i < app.mods.size() && update_available(i);
-}
 
 void draw_mod_tile(const ModEntry& m, const Rect& r) {
     const t::Accent a = mod_tile_accent(m);

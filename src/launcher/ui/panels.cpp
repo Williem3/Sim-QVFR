@@ -70,6 +70,7 @@ void open_panel(PanelKind kind) {
         app.panelParent = PanelKind::Settings;
         app.panelParentScroll = app.panelScroll;
         app.panelParentFocus = app.focus;
+        app.panelParentFocusOption = app.focusOption;
     } else if (kind != app.panel) {
         app.panelParent = PanelKind::None;
     }
@@ -99,7 +100,7 @@ void close_panel() {
         app.panelParent = PanelKind::None;
         app.panelScroll = app.panelParentScroll;
         app.focus = app.panelParentFocus;
-        app.focusOption = -1;
+        app.focusOption = app.panelParentFocusOption;
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
     }

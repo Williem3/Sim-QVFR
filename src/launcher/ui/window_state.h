@@ -635,6 +635,7 @@ struct App {
     PanelKind panelParent = PanelKind::None;
     float panelParentScroll = 0;
     Ctl panelParentFocus = kNone;
+    int panelParentFocusOption = -1;  // which game's colour button, for one
     int settingsTab = 0;  // 0 Mods, 1 Games in the rail, 2 General & tray, 3 Backup & release
     bool searchIndexing = false;  // true during offscreen Ctrl+K indexing (no disk scans or HTTP fetches)
     float panelScroll = 0, panelScrollMax = 0;
@@ -985,7 +986,6 @@ void mods_sliders_flush();
 float settings_pane(float x, float y, float w, bool draw);  // the Settings panel (pane_settings.cpp)
 int settings_tab_items(std::vector<std::wstring>& items);
 void settings_tab_bar(const Rect& r);
-bool mod_update_available(size_t i);
 void draw_mod_tile(const ModEntry& m, const Rect& r);
 float settings_mods_tab(float x, float y, float w, bool draw);
 

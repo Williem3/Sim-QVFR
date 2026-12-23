@@ -1,4 +1,4 @@
-// The Games card (which games are in the rail, each one's colour), the colour panel, the game's own options, and the
+// A game's colour on the rail (its drop-down in Settings > Games in the rail), the colour panel, the game's own options, and the
 // Game tab's page of cards.
 #include <algorithm>
 #include <cmath>
@@ -190,77 +190,6 @@ void use_color_preset(int preset) {
 
 namespace {
 
-// A game's note on the Games card: why its switch is locked, that Steam didn't find it, or that it's hidden.
-std::wstring game_note(const games::GameInfo& game) {
-    const bool shown = game_shown(game), locked = shown && shown_game_count() <= 1, found = installed(game);
-    return locked  ? tr(L"The last game in the rail: show another to hide it.")
-           : !found ? shown ? tr(L"Not found by Steam: choose its folder in Launch checks.")
-                            : tr(L"Not found by Steam. Turn it on if it’s installed elsewhere.")
-           : shown  ? L""
-                    : tr(L"Hidden. Its settings are kept for when you show it again.");
-}
-
-// A game's colour button (game_row), and where its name starts after it.
-constexpr float kSwatchW = 44, kSwatchH = t::kControlHeight;
-constexpr float kGameTextX = kSwatchW + t::kSpace3;
-
-// A game's row's height in a card `w` wide: its name, and its note under it.
-float game_row_height(size_t i, float w) {
-    std::size_t count = 0;
-    const std::wstring desc = game_note(*games::all_games(count)[i]);
-    const float tw = w - kGameTextX - kSwitchW - t::kSpace4;
-    return std::max(28.0f, t::kBody.lineHeight + (desc.empty() ? 0 : 2 + app.canvas.measure_height(desc, t::kCallout, tw)));
-}
-
-// A game's row on the Games card: its colour (click: the drop-down of its colours), its name and where it stands, its switch.
-void game_row(const Rect& r, size_t i) {
-    std::size_t count = 0;
-    const games::GameInfo* game = games::all_games(count)[i];
-    const bool shown = game_shown(*game), locked = shown && shown_game_count() <= 1, found = installed(*game);
-    const std::wstring desc = game_note(*game);
-    Canvas& cv = app.canvas;
-    const t::Accent a = game_accent(*game);
-    // Its colour as a small pop-up button (popup_button's fill and edge): the dot, then a chevron for the drop-down of
-    // its colours it opens (open_color_menu); hovered while that shows.
-    const Rect swatch{r.x, r.y + (r.h - kSwatchH) / 2, kSwatchW, kSwatchH};
-    const bool open = app.popup.open && app.popup.owner == kColorGame && static_cast<int>(i) == color_game_index();
-    cv.fill(swatch, col(open || pointer_in(swatch) ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
-    cv.stroke(swatch, col(app.c->control_border), 1, t::kRadiusControl);
-    cv.circle(swatch.x + 14, swatch.y + kSwatchH / 2, 7, col(a.accent_fill), true);
-    cv.path(kIconChevronDown, {swatch.x + 27, swatch.y + (kSwatchH - 12) / 2, 10, 12}, 10, col(app.c->label_secondary), 1.5f);
-    if (focused(kColorGame) && app.focusOption == static_cast<int>(i))
-        focus_ring(swatch, t::kRadiusControl);
-    app.hits.push_back({kColorGame, swatch, static_cast<int>(i),
-                        trf(L"Change {game}’s colour", {{L"game", game->shortName}}), tr(L"Change its colour")});
-    const float tx = r.x + kGameTextX, tw = r.w - kGameTextX - kSwitchW - t::kSpace4;
-    const float dh = desc.empty() ? 0 : cv.measure_height(desc, t::kCallout, tw);
-    const float ty = r.y + (r.h - t::kBody.lineHeight - (dh > 0 ? 2 + dh : 0)) / 2;
-    const std::wstring name = fit(game->name, t::kBody, tw);  // a long name in a narrow card: cut before the switch
-    cv.text(name, t::kBody, {tx, ty, tw, t::kBody.lineHeight}, col(app.c->label));
-    if (!found) {
-        const float nx = tx + std::ceil(cv.measure(name, t::kBody)) + t::kSpace2;
-        badge(nx, ty, 3, tr(L"Not found"), std::max(0.0f, tx + tw - nx));
-    }
-    if (dh > 0)
-        cv.text(desc, t::kCallout, {tx, ty + t::kBody.lineHeight + 2, tw, dh + 2}, col(app.c->label_secondary), Align::Leading, false, true);
-    const Rect sw{r.right() - kSwitchW, r.y + (r.h - kSwitchH) / 2, kSwitchW, kSwitchH};
-    // Its hit is the row from the name on, so the switch answers the pointer anywhere there (a checkbox row's look).
-    const Rect hit{tx, r.y, r.right() - tx, r.h};
-    const int state = locked                                                             ? 0
-                      : app.pressed == kGameShown && hit.contains(app.mouseX, app.mouseY) ? 2
-                      : pointer_in(hit)                                                    ? 1
-                                                                                           : 0;
-    switch_track(sw, shown, locked, state);
-    if (!locked) {
-        if (focused(kGameShown) && app.focusOption == static_cast<int>(i))
-            focus_ring(sw, t::kRadiusSwitch);
-        app.hits.push_back({kGameShown, hit, static_cast<int>(i), L"", tr(L"In the rail"), shown ? 1 : 0});
-    }
-    app.drawnLabels.push_back({game->name, app.drawingSection, r});
-    if (i == 0)  // Find a setting's "Colour": the games' rows, where each game's colour button is
-        app.drawnLabels.push_back({tr(L"Colour"), app.drawingSection, r});
-}
-
 // The colour drop-down's actions besides a preset (its index in kColorPresets, 0 and up).
 enum ColorAction { kColorActOwn = -1, kColorActCustom = -2 };
 
@@ -319,22 +248,6 @@ void choose_color_menu(int option) {
         activate(kColorCustom, -1);
     else
         use_color_preset(action);
-}
-
-// The Games card: which games are in the rail, and each one's colour (its marker on the rail).
-Card games_card() {
-    Card c{Tab::Game, tr(L"Games in the rail")};
-    c.body = [](Body& b) {
-        std::size_t count = 0;
-        games::all_games(count);
-        load_color_edit();
-        const games::GameInfo* const* all = games::all_games(count);
-        for (size_t i = 0; i < count; ++i)
-            if (game_available(*all[i]))  // a nightly: only the games whose mod is installed
-                b.custom(game_row_height(i, b.width()), [i](const Rect& r) { game_row(r, i); });
-        b.note(tr(L"A game’s colour marks it on the rail. Installed games are in the rail unless you hide them."));
-    };
-    return c;
 }
 
 // Whether the selected game can be raced online with Sim-QVFR, in one sentence the Overview and the Online racing card

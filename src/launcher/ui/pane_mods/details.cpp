@@ -264,10 +264,21 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
         }
         h += kStatH + 12;
     }
-    // Conditional action/trust card: Patches game code, Approval, Online, Updates actions, Settings link.
+    // Conditional action/trust card: Games, Patches game code, Approval, Online, Updates actions, Settings link.
     {
         using Value = std::function<float(float, float, float, bool)>;
         std::vector<std::pair<std::wstring, Value>> rows;
+        // By name where the strip above can't say it: it only counts several, and a mod that won't load has no strip.
+        if (m.games.size() > 1 || (!m.error.empty() && !m.games.empty()))
+            rows.push_back({tr(L"Games"), [names = games_line(m)](float vx, float vy, float vw, bool d) {
+                                const float th = app.canvas.measure_height(names, t::kCallout, vw);
+                                if (d) {
+                                    app.canvas.text(names, t::kCallout, {vx, vy, vw, th + 2}, col(app.c->label),
+                                                    Align::Leading, false, true);
+                                    reader_text({vx, vy, vw, th}, names);
+                                }
+                                return std::max(20.0f, th);
+                            }});
         if (m.error.empty() && m.patchesGameCode)
             rows.push_back({tr(L"Game code"), [](float vx, float vy, float vw, bool d) {
                                 const std::wstring text =

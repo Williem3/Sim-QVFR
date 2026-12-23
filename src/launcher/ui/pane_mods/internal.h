@@ -45,6 +45,7 @@ constexpr float kModCardRadius = 6;
 // list.cpp
 std::wstring clean_mod_title(const ModEntry& m, bool& experimental);
 std::wstring mod_game_name(const std::wstring& id);
+std::wstring games_line(const ModEntry& m);  // every game it covers, by name
 float pill(float x, float y, int tone, const std::wstring& text, const char* icon, bool bare, bool draw,
            bool outline = false);
 
