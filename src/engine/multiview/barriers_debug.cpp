@@ -7,6 +7,7 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
+#include "engine/multiview/live_passes.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -299,6 +300,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
     grp_flush(l, kGrpBarrier);
     flush_writes(state_of(l));  // (the draws before it wrote first: a write window it closes saw them)
+    if (opts.liveEyes) live_note_barriers(state_of(l), n, b);  // (live eyes: the UAV writes a barrier ends)
     // Each transition of one subresource of a room texture (slice 0's, as the game knows it) mirrored to slice 1's same
     // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
     D3D12_RESOURCE_BARRIER local[16];

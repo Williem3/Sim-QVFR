@@ -37,6 +37,16 @@ const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, 
 extern std::atomic<uint64_t> liveEyeCopies, liveEyeClears;
 extern std::atomic<bool> liveEyeCopyOld;
 extern std::atomic<uint64_t> liveMovedCopies;
+bool live_half_back_seen();  // (an eye-size result copied back at an atlas half this frame or the last)
+// A live list's dispatch and what it wrote through a UAV a barrier then ended (live_passes.cpp).
+struct LiveWriter {
+    const void* pso = nullptr;
+    uint64_t shader = 0;
+    uint64_t frame = 0;
+    bool packed = false;  // (its rules cut it to the region: its writes in the eyes' live layout)
+};
+void live_note_barriers(ListState& s, UINT n, const D3D12_RESOURCE_BARRIER* b);
+LiveWriter live_written_by(ID3D12Resource* r);  // (a whole copy of a room this frame or the last: that room)
 void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& x, UINT& y,
                     const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX*& box, D3D12_BOX& moved, bool& skip);
 extern std::mutex liveZeroLock;

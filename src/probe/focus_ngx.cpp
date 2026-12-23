@@ -1715,14 +1715,15 @@ void live_note(int eye, const live_dlss::Region& r, const live_dlss::Told& t, co
     const unsigned lw = r.w, lh = r.h;
     logf(
         "focus dlss: live region: eye %d: launch %ux%u -> live %ux%u (%.1f%% x %.1f%%): jitter told %.4f,%.4f -> "
-        "%.4f,%.4f; vectors %s, MV scale %.6g,%.6g -> %.6g,%.6g; reset %d -> %d; inputs %ux%u at 0,0 of the game's "
-        "%ux%u textures (from x %u of the atlas), output %ux%u at 0,0 back into the room at x %u; the game's values "
-        "put back after its call",
+        "%.4f,%.4f; vectors %s, MV scale %.6g,%.6g -> %.6g,%.6g; reset %d -> %d; evaluated: the game's %ux%u inputs as "
+        "it copied them (the eyes drawn packed into the atlas, each region %ux%u at x eye x %u of it: the core's "
+        "'live eyes' lines say whether it left the game's halves as given or moved them to the top left); the game's "
+        "values put back after its call",
         eye, r.launchW, r.launchH, lw, lh, r.fx() * 100, r.fy() * 100, t.jitter[0], t.jitter[1],
         f.setJitter ? f.jitter[0] : t.jitter[0], f.setJitter ? f.jitter[1] : t.jitter[1],
         live_dlss::mv_unit_name(f.unit), t.mvScale[0], t.mvScale[1], f.setMv ? f.mvScale[0] : t.mvScale[0],
-        f.setMv ? f.mvScale[1] : t.mvScale[1], t.reset, f.setReset ? f.reset : t.reset, lw, lh, r.launchW, r.launchH,
-        (eye & 1) * lw, lw, lh, (eye & 1) * lw);
+        f.setMv ? f.mvScale[1] : t.mvScale[1], t.reset, f.setReset ? f.reset : t.reset, r.launchW, r.launchH, lw, lh,
+        lw);
 }
 
 thread_local int evaluateDepth = 0;  // this thread inside the game's NGX evaluation (our observer's calls included)

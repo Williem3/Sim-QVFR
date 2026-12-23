@@ -389,6 +389,12 @@ namespace simqvfr::mv12 {
 // goes into a texture of one eye's size: an eye's input (an upscaler's, the region can't be moved into it). Into
 // anything else (the submitted output's mirror, the desktop window, a readback buffer, a room the guard left out) it is
 // left as it is. `oldRule`: the tests' control, every such part copy held.
+// A whole copy of a room recorded at frame `at` still names the texture's contents at frame `now` (that frame's or the
+// last's: a game copies it whole and then by part in one frame; a list recorded across the frame's edge may see the
+// next).
+inline bool live_carried_fresh(uint64_t at, uint64_t now) {
+    return at && now >= at && now - at <= 1;
+}
 inline bool live_atlas_copy_holds(uint64_t srcW, uint32_t srcH, bool dstTexture, uint64_t dstW, uint32_t dstH,
                                   uint32_t launchW, uint32_t launchH, bool oldRule = false) {
     if (srcW != 2ull * launchW || srcH != launchH) return false;

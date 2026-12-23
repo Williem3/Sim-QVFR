@@ -677,7 +677,22 @@ pass and switches them in. What each side does:
   indirect dispatch, targets mixing rooms and other textures, and our patch or clear refused where the call is
   recorded (a render pass, a bundle). Every hold line names its objects on the line itself. A part of a swapchain
   image copied out (after the eyes' frame: a mirror or the desktop) never holds: `... live eyes: a part of a swapchain
-  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. To see every
+  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. A half of a texture of the atlas's
+  size that isn't a room copied into an eye-size texture while an eye-size result is copied back at a half of such a
+  texture (this frame or the last: a game's per-eye upscale out of its atlas and back) is left as the game gave it: the
+  round trip is an identity in the atlas's coordinates, the eyes' packed regions go through it where they lie: `...
+  live eyes: a half of P copied into an eye-size texture, left as the game gave it: ...` (once a texture); a half of a
+  room copied into an eye-size texture (the same evaluation's depth) is then left as given too, so every input of it
+  lies under the others. The first copy back is named once a session: `... live eyes: an eye-size result copied back
+  at an atlas half: from P WxH fmt F into P WxH fmt F at X,0 (the left|right eye's half): ...`. Without such
+  a copy back it holds, its line naming the writer seen this frame (`; its writer this frame: pipeline ... (its rules
+  cut it to the region | its rules hold or leave its groups whole | no rule)`, or `; no writer seen this frame`).
+  The census also names what live periphery never judges, once a pipeline: `... census: not judged: cs pipeline ...
+  dispatch XxYxZ: the post stage left it before its verdict ...` and `... census: not judged: draw pipeline ... into a
+  target that isn't a room (P WxH fmt F) ...` (at most 128). A mask producer's twin (a per-eye pass the core makes again
+  for the focus views) reads a texture of the eyes' that isn't remade for them (ACE's normals) at the eye-atlas UV x the
+  live region's share while the eyes are live (the eyes' texture holds them packed there); at the launch size the read
+  is as before. To see every
   hold of a drive at once, set `[experiment] ace_multiview_live_holds_off=1` (live, 0 by default, a diagnostic): a
   pass's hold is logged once a kind and not applied, the eyes stay live and the picture may be wrong: `... live eyes:
   holds not applied (...)` when set, then `... live eyes: hold not applied (ace_multiview_live_holds_off=1: the
