@@ -387,6 +387,21 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
             "slice 1 too",
             static_cast<void*>(src), static_cast<void*>(dst), rs.samples, static_cast<int>(format));
 }
+void resolve_region_comp(ID3D12GraphicsCommandList1* l, ID3D12Resource* dst, ID3D12Resource* src) {
+    if (ownCalls || passing || !dst || !src || !room_of(dst) || !room_of(src)) return;
+    ListState& s = state_of(l);
+    if (!s.comp) return;
+    comp_skip(kCompSkipMip);
+    note_write(&s, dst, false, nullptr,
+               "a ResolveSubresourceRegion between rooms (not made between their focus textures)", src);
+    static std::atomic<bool> regionSaid{false};
+    if (!regionSaid.exchange(true))
+        logf(
+            "d3d12 multiview: focus textures: a ResolveSubresourceRegion of room %p into room %p isn't made between "
+            "their focus textures: the destination's focus views keep what they had (booked stale for the freshness "
+            "fill; said once a session)",
+            static_cast<void*>(src), static_cast<void*>(dst));
+}
 SRWLOCK grownLock = SRWLOCK_INIT;
 D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE heapGetDescHook(ID3D12DescriptorHeap* self,
                                                               D3D12_DESCRIPTOR_HEAP_DESC* out) {

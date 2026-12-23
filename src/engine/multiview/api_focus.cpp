@@ -8,7 +8,6 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/live_consts.h"
-#include "engine/multiview/msaa_diag.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -772,7 +771,6 @@ bool mask_test_named(ID3D12Resource* r) {
     return named;
 }
 uint64_t count(Count which) {
-    if (which == kLiveMsaaOffered) return impl::liveSlice1MsaaOn.load(std::memory_order_relaxed) ? 1 : 0;
     return which < kCounts ? counts[which].load(std::memory_order_relaxed) : 0;
 }
 

@@ -282,9 +282,9 @@ void set_live_slice1_msaa(bool on) {
     if (impl::liveSlice1MsaaOn.exchange(on) != on)
         logf("d3d12 multiview: live eyes: slice 1 under MSAA %s (ace_multiview_live_slice1_msaa=%d)",
              on ? "on: slice-1 mode takes multisampled rooms (the eyes drawn into the region by their own call, the "
-                  "game's resolves resized by the mod's rules, the focus views in slice 1); a mod reads it as "
-                  "SQVFR_MV12_LIVE_MSAA_OFFERED 1"
-                : "off: multisampled rooms refuse slice-1 mode, the launch size holds under MSAA as before",
+                  "game's resolves resized by the mod's rules, the focus views in slice 1)"
+                : "off: with multisampled rooms the launch size holds, on every route (no focus textures for the "
+                  "region either)",
              on ? 1 : 0);
 }
 

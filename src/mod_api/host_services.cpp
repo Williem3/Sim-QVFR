@@ -1248,8 +1248,7 @@ static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD} == int{mv12::kFocusTexturesPastGuard} &&
                   int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} == int{mv12::kFocusTexturesFailed} &&
                   int{SQVFR_MV12_FOCUS_UPSCALED} == int{mv12::kFocusUpscaled} &&
-                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{mv12::kGameMsaaResolves} &&
-                  int{SQVFR_MV12_LIVE_MSAA_OFFERED} == int{mv12::kLiveMsaaOffered},
+                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{mv12::kGameMsaaResolves},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));

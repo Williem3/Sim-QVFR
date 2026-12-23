@@ -10,6 +10,8 @@
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/msaa_diag.h"
 
+#include <tuple>
+
 namespace simqvfr::mv12 {
 namespace impl {
 
@@ -356,6 +358,9 @@ inline void resolve_census_region(ID3D12GraphicsCommandList1* l, ID3D12Resource*
                                   D3D12_RESOLVE_MODE) {
     if (!ownCalls && !passing) resolve_census(l, dst, dstSub, src, srcSub, format, true, rect, x, y);
 }
+// A ResolveSubresourceRegion between two rooms with focus textures in use: not made between their textures (slice 1
+// isn't written either); the destination's focus texture booked stale for the freshness fill, said once a session.
+void resolve_region_comp(ID3D12GraphicsCommandList1* l, ID3D12Resource* dst, ID3D12Resource* src);
 template <int Id, uint8_t Why, bool Breaks, class I, class... A>
 struct GroupHook {
     static inline void(STDMETHODCALLTYPE* original)(I*, A...) = nullptr;
@@ -367,6 +372,7 @@ struct GroupHook {
             if (Breaks) s.grp.broken = true;
         }
         original(l, a...);
+        if constexpr (Id == 12) resolve_region_comp(l, std::get<0>(std::tie(a...)), std::get<4>(std::tie(a...)));
     }
 };
 using List1 = ID3D12GraphicsCommandList1;

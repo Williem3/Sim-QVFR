@@ -68,6 +68,8 @@ void live_ask(const Geometry& g) {
     }
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
     LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
+    hold = live_msaa_hold(hold, liveAtlasMsaa.load(std::memory_order_relaxed),
+                          liveSlice1MsaaOn.load(std::memory_order_relaxed));
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
     if (hold == LiveHold::kNone && liveSticky.load(std::memory_order_relaxed))
         hold = static_cast<LiveHold>(liveSticky.load(std::memory_order_relaxed));

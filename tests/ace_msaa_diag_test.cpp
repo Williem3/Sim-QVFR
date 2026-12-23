@@ -117,51 +117,60 @@ void mod_trial_checks() {
                 before ? "FAIL as it must" : "CHECK");
 }
 
-// The holds under ACE's MSAA as live_inputs_now decides them (live_msaa, live_fsr_of over game_aa_of): an older core
-// (no SQVFR_MV12_LIVE_MSAA_OFFERED: 0) and the mod's off switch keep today's MSAA hold; this core serves it; frame
-// generation still holds; DLSS back (MSAA gone) is DLSS's own rules; an FSR DLL loaded never holds an MSAA session.
+// The holds under ACE's MSAA as live_inputs_now decides them (aa_newest, live_msaa, live_fsr_of over game_aa_of): the
+// mod's off switch keeps today's MSAA hold; on, MSAA's own holds are lifted; frame generation still holds; DLSS back is
+// DLSS's own rules; an FSR DLL loaded never holds an MSAA session; a switch from MSAA to DLSS below DLAA within MSAA's
+// 2 s window holds as DLSS below DLAA at once (the newer reading stands).
 void mod_hold_table_checks() {
     ace::LiveEyesInputs ms;  // (ACE's MSAA running, no DLSS of its own, the core's FSR DLL loaded by its focus AA)
     ms.msaa = true, ms.dlssSeen = false;
     const int32_t msAa = ace::game_aa_of(ms.msaa, ms.dlssSeen, ace::NoDlss::kHeld, false);
     ms.fsr = ace::live_fsr_of(msAa, true);
-    const int oldCore = ace::live_eyes_hold_code(ace::live_msaa(ms, true, false));
-    const int newCore = ace::live_eyes_hold_code(ace::live_msaa(ms, true, true));
-    const int offSwitch = ace::live_eyes_hold_code(ace::live_msaa(ms, false, true));
+    const int on = ace::live_eyes_hold_code(ace::live_msaa(ms, true));
+    const int offSwitch = ace::live_eyes_hold_code(ace::live_msaa(ms, false));
     ace::LiveEyesInputs fg = ms;
     fg.framegen = true;
-    const int framegen = ace::live_eyes_hold_code(ace::live_msaa(fg, true, true));
+    const int framegen = ace::live_eyes_hold_code(ace::live_msaa(fg, true));
     ace::LiveEyesInputs dlss;  // (ACE back on DLSS at DLAA: MSAA's resolves no longer counted)
     dlss.dlssSeen = true;
     dlss.fsr = ace::live_fsr_of(ace::game_aa_of(false, true, ace::NoDlss::kDlss, false), true);
-    const int dlssBack = ace::live_eyes_hold_code(ace::live_msaa(dlss, true, true));
-    ace::LiveEyesInputs below = dlss;
-    below.dlssBelow = true;
-    const int dlssBelow = ace::live_eyes_hold_code(ace::live_msaa(below, true, true));
+    const int dlssBack = ace::live_eyes_hold_code(ace::live_msaa(dlss, true));
     ace::LiveEyesInputs fsr;  // (no MSAA, no DLSS, the FSR DLL loaded: the FSR hold as before)
     fsr.dlssSeen = false;
     fsr.fsr = ace::live_fsr_of(ace::game_aa_of(false, false, ace::NoDlss::kHeld, false), true);
-    const int fsrCode = ace::live_eyes_hold_code(ace::live_msaa(fsr, true, true));
-    const bool said = ace::live_msaa_kept(ms, true, false) && ace::live_msaa_kept(ms, false, true) &&
-                      !ace::live_msaa_kept(ms, true, true) && ace::live_msaa_kept(dlss, true, true);
-    const bool ok = msAa == SQVFR_GAME_AA_MSAA && !ms.fsr && oldCore == 2 && newCore == 0 && offSwitch == 2 &&
-                    framegen == 4 && dlssBack == 0 && dlssBelow == 5 && fsrCode == 3 && said;
+    const int fsrCode = ace::live_eyes_hold_code(ace::live_msaa(fsr, true));
+    // The overlap: MSAA's last resolve at 1000 ms, DLSS (below DLAA) evaluating from 1500 ms, both in their windows.
+    auto overlap = [](uint64_t msaaAt, uint64_t dlssAt, bool newest) {
+        ace::LiveEyesInputs in;
+        in.msaa = true, in.dlssSeen = true;
+        if (newest) ace::aa_newest(in.msaa, msaaAt, in.dlssSeen, dlssAt);
+        in.dlssBelow = in.dlssSeen;  // (its feature below its output)
+        return in;
+    };
+    const ace::LiveEyesInputs toDlss = overlap(1000, 1500, true), toMsaa = overlap(1500, 1000, true);
+    const int toDlssCode = ace::live_eyes_hold_code(ace::live_msaa(toDlss, true));
+    const int toMsaaCode = ace::live_eyes_hold_code(ace::live_msaa(toMsaa, true));
+    const bool said =
+        ace::live_msaa_kept(ms, false) && !ace::live_msaa_kept(ms, true) && ace::live_msaa_kept(dlss, true);
+    const bool ok = msAa == SQVFR_GAME_AA_MSAA && !ms.fsr && on == 0 && offSwitch == 2 && framegen == 4 &&
+                    dlssBack == 0 && fsrCode == 3 && !toDlss.msaa && toDlssCode == 5 && !toMsaa.dlssSeen &&
+                    toMsaaCode == 0 && said;
     std::printf(
-        "ace msaa gate mod holds: MSAA session fsr=%d; old core code %d, this core %d, off switch %d, frame generation "
-        "%d; DLSS back %d, DLSS below DLAA %d; FSR without MSAA %d; reasons said=%d -> %s\n",
-        ms.fsr ? 1 : 0, oldCore, newCore, offSwitch, framegen, dlssBack, dlssBelow, fsrCode, said ? 1 : 0,
+        "ace msaa gate mod holds: MSAA session fsr=%d; on code %d, off switch %d, frame generation %d; DLSS back %d; "
+        "FSR "
+        "without MSAA %d; MSAA -> DLSS below DLAA inside the window %d, DLSS -> MSAA %d; reasons said=%d -> %s\n",
+        ms.fsr ? 1 : 0, on, offSwitch, framegen, dlssBack, fsrCode, toDlssCode, toMsaaCode, said ? 1 : 0,
         ok ? "PASS" : "CHECK");
-    check(ok, "mod holds under MSAA: kept by an older core and the off switch, lifted by this core; the others stand");
-    // Control: the rule before (the FSR hold from the module alone, !dlssSeen && loaded) holds an MSAA session as FSR
-    // once the MSAA hold is lifted.
-    ace::LiveEyesInputs oldFsr = ms;
-    oldFsr.fsr = !oldFsr.dlssSeen && true;
-    ace::LiveEyesInputs lifted = oldFsr;
-    lifted.msaa = false, lifted.dlssSeen = true;  // (the trial's override, which left fsr as it was)
-    const int oldCode = ace::live_eyes_hold_code(lifted);
-    std::printf("ace msaa gate mod holds control: the module check alone, MSAA lifted: code %d (FSR) -> %s\n", oldCode,
-                oldCode == 3 ? "FAIL as it must" : "CHECK");
-    check(oldCode == 3, "mod holds control: the old FSR module check holds an MSAA session");
+    check(ok, "mod holds under MSAA: the off switch keeps them, on lifts only MSAA's; a switch read at once");
+    // Control: the rule before (both readings kept for their 2 s, the lift clearing DLSS-below and FSR too): the switch
+    // to DLSS below DLAA inside MSAA's window holds nothing.
+    ace::LiveEyesInputs before = overlap(1000, 1500, false);
+    before.msaa = false, before.dlssSeen = true, before.dlssBelow = false, before.fsr = false;
+    const int oldCode = ace::live_eyes_hold_code(before);
+    std::printf(
+        "ace msaa gate mod holds control: the rule before, MSAA -> DLSS below DLAA inside the window: code %d -> %s\n",
+        oldCode, oldCode != 5 ? "FAIL as it must" : "CHECK");
+    check(oldCode != 5, "mod holds control: the rule before misses the DLSS-below hold in the window");
 }
 }  // namespace
 

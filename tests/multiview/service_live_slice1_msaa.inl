@@ -117,15 +117,49 @@ for (const UINT samples : {2u, 4u}) {
     };
     // Three frames at a share in culling mode 2 (every stereo draw split): the last one's picture.
     // `gameShare`: the reference's own viewports (live periphery at the launch size then).
+    double msDensity = 1.0;  // (3: the focus past the eye, its multisampled focus textures made)
     auto msFrames = [&](double share, double gameShare, const char* what) {
         mv::set_eye_region(share, share);
         mv::set_focus_cull(2, 0, plain);
         for (int i = 0; i < 6; ++i) {
             visibility(false);
             msDraws(gameShare);
-            mv::frame_from(g, 1.0, 0);
+            mv::frame_from(g, msDensity, 0);
         }
         return Picture{msRead(0), msRead(1), errors(what)};
+    };
+    // The multisampled colour room's focus texture (at rest in COMMON) resolved by us and read whole.
+    auto msSetPx = [&]() {
+        std::vector<float> px;
+        ComPtr<ID3D12Resource> t = mv::focus_texture_of(msColour.Get());
+        if (!t) return px;
+        ComPtr<ID3D12Resource> one;
+        {
+            const mv::OwnScope own;
+            D3D12_RESOURCE_DESC d1 = t->GetDesc();
+            d1.SampleDesc = {1, 0};
+            d1.Alignment = 0;
+            d1.Flags = D3D12_RESOURCE_FLAG_NONE;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d1, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                                              nullptr, IID_PPV_ARGS(&one));
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {t.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            r.list->ResolveSubresource(one.Get(), 0, t.Get(), 0, DXGI_FORMAT_R32G32B32A32_FLOAT);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            r.list->ResourceBarrier(1, &b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        }
+        UINT w = 0, h = 0;
+        const std::vector<uint8_t> bytes = read_sub0(r, one.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, 16, w, h);
+        px.resize(bytes.size() / 4);
+        std::memcpy(px.data(), bytes.data(), bytes.size());
+        return px;
     };
     auto liveAt = [](uint32_t w) {
         const mv::LiveEyesState st = mv::live_eyes_state();
@@ -165,21 +199,65 @@ for (const UINT samples : {2u, 4u}) {
         std::puts(line);
         check(rungOk, "live slice 1 under MSAA: the eyes live into multisampled rooms, slice 1 as at launch");
     }
-    // Control: the off switches (the rule before): multisampled rooms refuse slice-1 mode and take no focus
-    // textures, so the launch size holds.
+    // The default route under MSAA: the focus past the eye (density 3: its multisampled focus textures) with the eyes
+    // live. The eyes against the reference drawn at the region's size, the whole focus set against the launch size's.
+    msDensity = 3.0;
+    msFrames(1.0, 1.0, "msaa live + set: warm-up");
+    const Picture setLaunch = msFrames(1.0, 1.0, "msaa live + set: the launch size");
+    const std::vector<float> setLaunchPx = msSetPx();
+    for (const double share : {0.5, 0.75}) {
+        const uint32_t lw = mv::live_eye_size(kEye, kEye, share, share).w;
+        const Picture ref = msFrames(1.0, share, "msaa live + set: the reference at the region's size");
+        const Picture live = msFrames(share, 1.0, "msaa live + set: live");
+        const std::vector<float> livePx = msSetPx();
+        const bool liveOn = liveAt(lw);
+        ComPtr<ID3D12Resource> setTex = mv::focus_texture_of(msColour.Get());
+        const UINT setSamples = setTex ? setTex->GetDesc().SampleDesc.Count : 0;
+        const int eyes = differ(ref.s0, live.s0), setDiffers = differ(setLaunchPx, livePx);
+        const bool rungOk = liveOn && setSamples == samples && !setLaunchPx.empty() && eyes == 0 && setDiffers == 0 &&
+                            drawn(live.s0) > 0 && drawn(livePx) > 0 && live.errors == 0 && ref.errors == 0 &&
+                            setLaunch.errors == 0;
+        sharesOk = sharesOk && rungOk;
+        std::snprintf(
+            line, sizeof(line),
+            "d3d12 multiview gate live-slice1 msaa set: %ux, %.0f%% (eye %u px), focus past the eye: live=%d, "
+            "focus set samples=%u; eyes differ from the reference drawn at the region's size %d, the whole "
+            "focus set differs from the launch size's %d (drawn %d px), debug errors=%d -> %s",
+            samples, share * 100, lw, liveOn ? 1 : 0, setSamples, eyes, setDiffers, drawn(livePx), live.errors,
+            rungOk ? "PASS" : "CHECK");
+        std::puts(line);
+        check(rungOk, "live eyes with a multisampled focus set: the eyes live, the focus set as at the launch size");
+    }
+    // The off switch alone (ace_multiview_live_slice1_msaa=0): the launch size held in the core on every route, at a
+    // focus that fits slice 1 (slice-1 mode refused) and past the eye (the focus textures' route), the reason named.
+    // Control: the same frames with it on go live.
     mv::set_live_slice1_msaa(false);
-    mv::set_focus_textures_msaa(false);
-    const Picture heldPic = msFrames(0.5, 1.0, "msaa slice 1: the off switch");
-    const bool heldLive = liveAt(mv::live_eye_size(kEye, kEye, 0.5, 0.5).w);
-    const int heldEyes = differ(msLaunch.s0, heldPic.s0);
-    std::printf(
-        "d3d12 multiview gate live-slice1 msaa control: %ux, ace_multiview_live_slice1_msaa=0 and "
-        "ace_multiview_focus_textures_msaa=0: live=%d, "
-        "eyes differ from the launch size %d -> %s\n",
-        samples, heldLive ? 1 : 0, heldEyes, !heldLive && heldEyes == 0 ? "FAIL as it must" : "CHECK");
-    check(!heldLive && heldEyes == 0, "live slice 1 under MSAA control: the off switch holds the launch size");
+    bool offOk = true;
+    for (const double density : {1.0, 3.0}) {
+        msDensity = density;
+        const Picture launchAt = msFrames(1.0, 1.0, "msaa switch alone: the launch size");
+        const Picture heldPic = msFrames(0.5, 1.0, "msaa switch alone: held");
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        const bool heldLive = liveAt(mv::live_eye_size(kEye, kEye, 0.5, 0.5).w);
+        const int heldEyes = differ(launchAt.s0, heldPic.s0);
+        const bool named = st.hold == static_cast<int>(mv::LiveHold::kMsaaOff);
+        const bool aloneOk = !heldLive && named && heldEyes == 0 && heldPic.errors == 0;
+        offOk = offOk && aloneOk;
+        std::printf(
+            "d3d12 multiview gate live-slice1 msaa switch alone: %ux, density %.0f: ace_multiview_live_slice1_msaa=0 "
+            "only: live=%d, hold %d (the game's MSAA)=%d, eyes differ from the launch size %d -> %s\n",
+            samples, density, heldLive ? 1 : 0, st.hold, named ? 1 : 0, heldEyes, aloneOk ? "PASS" : "CHECK");
+        check(aloneOk, "live eyes: ace_multiview_live_slice1_msaa=0 alone holds the launch size on every route");
+    }
     mv::set_live_slice1_msaa(true);
-    mv::set_focus_textures_msaa(true);
+    const Picture onAgain = msFrames(0.5, 1.0, "msaa switch alone: on again");
+    const bool onLive = liveAt(mv::live_eye_size(kEye, kEye, 0.5, 0.5).w);
+    std::printf(
+        "d3d12 multiview gate live-slice1 msaa switch alone control: %ux, the switch on, density 3: live=%d -> %s\n",
+        samples, onLive ? 1 : 0, onLive && onAgain.errors == 0 ? "FAIL as it must" : "CHECK");
+    check(onLive, "live eyes control: with the switch on the same frames go live");
+    sharesOk = sharesOk && offOk;
+    msDensity = 1.0;
     if (!sharesOk) log_print("d3d12 multiview: live eyes", msLogAt);
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);

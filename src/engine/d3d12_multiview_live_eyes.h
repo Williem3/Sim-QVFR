@@ -146,6 +146,9 @@ enum class LiveHold : uint8_t {
     // why).
     kWaitSet,
     kNoSet,
+    // The eye atlas's rooms are multisampled and ace_multiview_live_slice1_msaa=0: the launch size on every route (no
+    // focus textures for the region either). (recon: ace/multiview-msaa)
+    kMsaaOff,
 };
 inline const char* live_hold_name(LiveHold h) {
     switch (h) {
@@ -174,8 +177,15 @@ inline const char* live_hold_name(LiveHold h) {
         case LiveHold::kNoSet:
             return "the focus fits slice 1 and the focus textures the live region needs aren't made (the line above "
                    "says why)";
+        case LiveHold::kMsaaOff:
+            return "the game's MSAA: ace_multiview_live_slice1_msaa=0 (multisampled rooms keep the launch size)";
     }
     return "?";
+}
+// The MSAA off switch on top of live_hold's: multisampled rooms with ace_multiview_live_slice1_msaa=0 hold the launch
+// size whatever route (slice 1 or the focus textures for the region) would serve the region.
+inline LiveHold live_msaa_hold(LiveHold h, bool msaaRooms, bool msaaOn) {
+    return h == LiveHold::kNone && msaaRooms && !msaaOn ? LiveHold::kMsaaOff : h;
 }
 // The hold, first reason first: the key, the opt-in, an eye size, per-frame geometry slots, frame generation.
 inline LiveHold live_hold(bool key, bool opted, uint32_t launchW, uint32_t launchH, bool framegen, bool slots = true) {

@@ -31,6 +31,7 @@ bool compMsaaSaid = false;
 // sample count; 0 keeps the focus views in slice 1 at its capped size under MSAA, as before. (recon: ace/multiview-msaa)
 std::atomic<bool> compMsaaOn{true};
 uint32_t compAtlasSamples = 1;  // the eye atlas's rooms' most samples, for comp_say's line
+uint32_t compNowSamples = 0;    // the eye atlas's most samples when the set in use was made (0: none in use)
 bool compFreedWatching = false;
 DropFirst compDropFirst;
 std::weak_ptr<const CompSet> compDropWatch;  // the set let go first, until nothing holds it
@@ -508,7 +509,8 @@ void comp_frame(Geometry& g) {
     ReleaseSRWLockShared(&roomLock);
     liveAtlasSig.store(atlasSig, std::memory_order_relaxed);  // (a held pass tried again once the rooms change)
     liveAtlasMsaa.store(msaa, std::memory_order_relaxed);     // (slice-1 mode: not with MSAA rooms unless its switch)
-    // (a live change of the game's sample count is a rooms change: the set made again at the new count, drop-first)
+    // (a live change of the game's sample count is a rooms change: the set made again at the new count; with video
+    // memory short the old set let go first, as at a size change)
     if (compAtlasSamples != atlasSamples && msaa && compMsaaOn.load(std::memory_order_relaxed))
         logf(
             "d3d12 multiview: focus textures: the eye atlas's rooms at %u sample(s) (were %u): focus textures made at "
@@ -643,11 +645,19 @@ void comp_frame(Geometry& g) {
                     static_cast<unsigned long long>(nowMs - compDropFirst.startMs), w, h);
         }
     }
+    const bool samplesChanged = compNow && compNowSamples && compNowSamples != compAtlasSamples;
     if (a == TexAction::kMake && !dropMade && !compDropFirst.on && compNow &&
-        (compNow->focusW != w || compNow->focusH != h)) {
-        // A size change with video memory short: the old set let go first (both alive would pass the budget).
-        const uint64_t newBytes = set_bytes_at(compNow->bytes, compNow->focusW, compNow->focusH, w, h);
+        (compNow->focusW != w || compNow->focusH != h || samplesChanged)) {
+        // A size or sample-count change with video memory short: the old set let go first (both alive would pass the
+        // budget; recon: ace/multiview-msaa).
+        uint64_t newBytes = set_bytes_at(compNow->bytes, compNow->focusW, compNow->focusH, w, h);
+        if (samplesChanged) newBytes = newBytes / compNowSamples * compAtlasSamples;
         if (memoryShort(newBytes)) {
+            if (samplesChanged)
+                logf(
+                    "d3d12 multiview: focus textures: memory short at a sample-count change (%u -> %u sample(s)): the "
+                    "set in use let go first (drop-first, as at a size change)",
+                    compNowSamples, compAtlasSamples);
             // (forced by the tests: the figures said too)
             if (!memAsked) memAsked = true, memKnown = memory_info(device.Get(), mem);
             compDropFirst.start(compNow->focusW, compNow->focusH, w, h, compNow->bytes, memKnown ? mem.CurrentUsage : 0,
@@ -720,6 +730,7 @@ void comp_frame(Geometry& g) {
                     if (const auto it = compNow->rooms.find(r); it != compNow->rooms.end() && it->second == c) ++kept;
             set->epoch = ++compEpochNext;
             compNow = set;
+            compNowSamples = compAtlasSamples;
             compPlan.made(w, h);
             compBytesLive.store(set->bytes, std::memory_order_relaxed);
             bump(kFocusTexturesMade);
