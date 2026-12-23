@@ -11,6 +11,7 @@
 
 #include "probe/frame_parts.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/dlss_settings.h"
 #include "engine/fsr_upscale.h"
 #include "engine/ngx_dlss.h"
@@ -88,7 +89,8 @@ MenuLaunch menu_launch_sizes() {
     // The pages and rows its features give (menu_features.h), then this run's own below.
     menu_game_features(m, features, game && game->qvfr_periphery_next_start());
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
-    m.textureDetail = features.peripheryTextureDetail;  // (the multi-view service applies it where a mod opted in)
+    // Only where it applies: the multi-view service running with the mod's opt-in (AC Evo's Four views path).
+    m.textureDetail = menu_texture_detail(features, mv12::running() && mv12::periphery_mip_counts().on);
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path

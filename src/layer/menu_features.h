@@ -28,6 +28,12 @@ inline void menu_game_features(MenuLaunch& m, const games::GameFeatures& feature
     m.cropNextStart = features.fovCrop && features.peripheryNextStart;
 }
 
+// Lower periphery texture detail's rows: a game with the feature whose bias something applies (`multiViewBias`: the
+// D3D12 multi-view service running with the mod's opt-in; AC Evo's classic replay applies none).
+inline bool menu_texture_detail(const games::GameFeatures& f, bool multiViewBias) {
+    return f.peripheryTextureDetail && multiViewBias;
+}
+
 // What the DLSS page's flags are computed from (layer/menu.cpp menu_open), so the tests run the same computation.
 struct MenuDlssInputs {
     bool views4Room = false;          // QVFR on the multi-view path with room beside each eye (views4's layout)

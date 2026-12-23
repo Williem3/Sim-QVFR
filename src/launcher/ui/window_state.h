@@ -922,6 +922,8 @@ void turn_off_for(const Check& c);
 
 // pane_games.cpp
 void refresh_installed();
+// The Render path card shows for the selected game (Assetto Corsa EVO's Four views or classic replay).
+bool render_path_shown();
 bool installed(const games::GameInfo& game);
 bool game_shown(const games::GameInfo& game);
 // Whether `game` can have a tab at all: a nightly's own game only while its mod is installed (pane_games.cpp).

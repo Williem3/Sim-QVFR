@@ -727,6 +727,15 @@ int SIM_QVFR_TEST_MAIN() {
                   !multi_view_rows(::acc::kGame.features) && !multi_view_rows(::ace::kGame.features) &&
                   view_helmet_card(::acc::kGame.features) && !view_helmet_card(::xplane::kGame.features),
               "the other games' cards as before");
+        // Lower periphery texture detail's rows: only where something applies the bias (AC Evo's Four views path).
+        const games::GameFeatures& evo = ::ace::kGame.features;
+        games::GameFeatures withDetail{};  // a game with the feature and no Render path card
+        withDetail.peripheryTextureDetail = true;
+        check(evo.peripheryTextureDetail && texture_detail_rows(evo, true, true) &&
+                  !texture_detail_rows(evo, true, false) && texture_detail_rows(withDetail, false, false) &&
+                  !texture_detail_rows(::lmu::kGame.features, false, true),
+              "texture detail rows: AC Evo's Four views only, not its classic replay; a game without the card keeps "
+              "them; a game without the feature (LMU) none");
         bool counted = true, nextStart = false;
         std::size_t count = 0;
         const games::GameInfo* const* list = games::all_games(count);

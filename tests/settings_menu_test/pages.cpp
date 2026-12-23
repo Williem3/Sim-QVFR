@@ -124,6 +124,20 @@ void game_pages_checks() {
             }
         }
         {
+            // Lower periphery texture detail: only where the multi-view service applies the bias (the mod's opt-in);
+            // AC Evo's classic replay applies none, so its menu has no such row.
+            const games::GameFeatures& evo = ace::kGame.features;
+            check(layer::menu_texture_detail(evo, true) && !layer::menu_texture_detail(evo, false) &&
+                      !layer::menu_texture_detail(lmu::kGame.features, true),
+                  "texture detail: with the feature and the service's bias only");
+            SettingsMenu on = c, off = c;
+            on.launch.textureDetail = true;
+            off.launch.textureDetail = false;
+            check(go(on, MenuPage::Picture) && has(on, MenuItem::TextureDetailOn) && go(off, MenuPage::Picture) &&
+                      !has(off, MenuItem::TextureDetailOn),
+                  "texture detail: the Picture page's row only with MenuLaunch::textureDetail");
+        }
+        {
             // A game whose focus sizes are live but whose periphery waits for its next start (Assetto Corsa:
             // GameAdapter::qvfr_periphery_next_start): the Resolution section says so; without the flag (every other
             // game, an older mod) no such note, as before; without live resolution the old note, not this one.
