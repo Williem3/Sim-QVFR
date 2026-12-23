@@ -209,8 +209,8 @@ OsdSummary osd_summary(const OsdInput& in) {
     // holds the late game a whole refresh, so the thread is far from a full core). Over budget with neither: the
     // runtime or frame generation paces ACE.
     // Late and not held is not the CPU's alone: a GPU-limited game is not held in xrWaitFrame either, and Windows'
-    // engine counter can read a saturated GPU under 95%. So such a frame goes to whichever of the two needs more than
-    // a budget and is the longer: the GPU's time (its busy share of the frame) against the CPU's.
+    // engine counter can read a saturated GPU under 95%. So such a frame is the GPU's when the GPU's time (its busy
+    // share of the frame) is past the budget and longer than the CPU's, and the CPU's otherwise.
     const bool over = s.frameMs > 1.05 * s.budgetMs;
     if (in.gpuBusyPercent >= 0 && (s.waitMs >= 0 || in.cpuBusiestPercent >= 0)) {
         const bool gpuFull = in.gpuBusyPercent >= 95;
