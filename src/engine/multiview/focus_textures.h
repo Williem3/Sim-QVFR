@@ -581,6 +581,8 @@ struct ListState {
     const void* liveRead[6] = {};
     uint32_t liveReadN = 0;
     bool liveReadRoom = false, liveReadsKnown = false;
+    // (live eyes) the mod's scopes open on this list: the game's upscaler call recording now (live_upscaler_scope)
+    uint32_t liveUpscaler = 0;
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };

@@ -240,6 +240,10 @@ void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
 // focus draws take): the launch eye size and the live size (0, 0: the launch size). False: not known (no geometry yet,
 // or live eyes off). The game's upscaler evaluation on that list is told by it (its jitter in the region's pixels).
 bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// The mod's scope around the game's own upscaler call on `list` (SqvfrD3D12MultiView::live_upscaler_scope): its
+// dispatches with no rule are let through while live (a room write still holds). False: live eyes off, no list, or a
+// close without an open.
+bool live_upscaler_scope(void* list, bool open);
 // The mod's upscaler knowingly waits for eye `eye`'s feature (why 1-4, HandWait): a focus-texture set's wait for its
 // first hand-back doesn't count this frame (bounded at kHandAllowMs).
 void focus_upscale_wait(int eye, int why);

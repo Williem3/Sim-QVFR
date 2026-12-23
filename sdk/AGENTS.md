@@ -710,6 +710,22 @@ pass and switches them in. What each side does:
   at an atlas half: from P WxH fmt F into P WxH fmt F at X,0 (the left|right eye's half): ...`. Without such
   a copy back it holds, its line naming the writer seen this frame (`; its writer this frame: pipeline ... (its rules
   cut it to the region | its rules hold or leave its groups whole | no rule)`, or `; no writer seen this frame`).
+  The game's own upscaler at its native size (appended to ABI 1 2026-12-23, `SqvfrD3D12MultiView::
+  live_upscaler_scope(list, open)`): an upscaler that runs per eye over the halves the game copies out and back (the
+  round trip above) is an identity in the atlas's coordinates, but its passes are shaders of a vendor DLL with no rule
+  of yours (and other hashes in each version). Call `live_upscaler_scope(list, 1)` right before the game's upscaler
+  call on `list` (on its recording thread) and `live_upscaler_scope(list, 0)` right after: the core judges none of the
+  dispatches recorded in between by shader (they run as recorded, groups as given, nothing patched); a write seen into
+  a room texture still holds (`... live eyes: no rule: cs H ...: the game's upscaler call (the mod's scope) writes a room
+  texture ...`). Tell the upscaler the region yourself, from `list_eye_region` on that list: its jitter x the region's
+  share each way (the game's NDC jitter moves the geometry by its told pixels x the share), a vector scale that is the
+  launch eye's (uv vectors) x the share (pixel vectors stay 1, 1), a reset on the call the region changed for; leave
+  its render size as told. At the launch size change nothing (Sim-QVFR's ACE mod hands AMD's ffx-api a copy of the
+  game's description while live, and the game's own description byte for byte at the launch size). A mod that never
+  calls it gets every dispatch judged as before; on a core before the entry, hold the launch size while the game's
+  upscaler runs. Lines: `... live eyes: the game's upscaler call (the mod's scope): cs H (pipeline P) dispatch XxYxZ
+  let through: ...` (once a shader; `census: ` before it under the census) and each second `... live eyes: upscaler
+  calls last second: N scope(s), D dispatch(es) let through, H held (a room written)`.
   The census also names what live periphery never judges, once a pipeline: `... census: not judged: cs pipeline ...
   dispatch XxYxZ: the post stage left it before its verdict ...` and `... census: not judged: draw pipeline ... into a
   target that isn't a room (P WxH fmt F) ...` (at most 128). A mask producer's twin (a per-eye pass the core makes again

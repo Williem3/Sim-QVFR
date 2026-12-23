@@ -114,8 +114,37 @@ struct LiveVerdict {
     uint64_t shader = 0, vs = 0;
     int shaped = -1;      // (an unruled dispatch held for an eye-shaped output: which one)
     bool passed = false;  // (an unruled dispatch let through)
+    bool scoped = false;  // (... as part of the game's upscaler call, the mod's scope)
 };
 extern std::atomic<bool> liveComputePassOn;
+// The mod's scope around the game's own upscaler call (live_upscaler_scope): opened and closed, its dispatches let
+// through and those held for a room write; counted for the per-second line.
+std::atomic<uint64_t> liveScopeOpens{0}, liveScopedPassed{0}, liveScopedHeld{0};
+bool live_scope_set(void* list, bool open) {
+    if (!opts.liveEyes || !list) return false;
+    ListState& s = state_of(static_cast<List*>(list));
+    if (open) {
+        ++s.liveUpscaler;
+        liveScopeOpens.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (!s.liveUpscaler) return false;
+    --s.liveUpscaler;
+    return true;
+}
+void live_upscaler_second() {
+    static uint64_t lastOpens = 0, lastPassed = 0, lastHeld = 0;
+    const uint64_t o = liveScopeOpens.load(std::memory_order_relaxed),
+                   p = liveScopedPassed.load(std::memory_order_relaxed),
+                   h = liveScopedHeld.load(std::memory_order_relaxed);
+    if (o == lastOpens && p == lastPassed && h == lastHeld) return;
+    logf(
+        "d3d12 multiview: live eyes: upscaler calls last second: %llu scope(s), %llu dispatch(es) let through, %llu "
+        "held (a room written)",
+        static_cast<unsigned long long>(o - lastOpens), static_cast<unsigned long long>(p - lastPassed),
+        static_cast<unsigned long long>(h - lastHeld));
+    lastOpens = o, lastPassed = p, lastHeld = h;
+}
 LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
     LiveVerdict v;
     const LivePlan* plan = live_plan_of(s, true);
@@ -133,6 +162,15 @@ LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
         if (const auto it = livePipes.find(s.gamePso); it != livePipes.end() && it->second.n)
             v.shader = it->second.sh[0].hash;
         ReleaseSRWLockShared(&livePipesLock);
+    }
+    // (the game's own upscaler call at its native size, the mod's scope: an identity in the eye's pixels, run as
+    // recorded; only a room written holds)
+    if (s.liveUpscaler) {
+        if (room)
+            v.why = "the game's upscaler call (the mod's scope) writes a room texture";
+        else
+            v.passed = v.scoped = true;
+        return v;
     }
     // (an unruled dispatch: let through only when its recorded tables prove it touches no eye's image)
     LiveDispatchFacts f;
@@ -162,13 +200,23 @@ LiveVerdict live_dispatch_verdict(ListState& s, bool room, bool planHolds) {
 }
 std::atomic<bool> liveComputePassOn{true};
 // A dispatch with no rule let through: named once a session with what it reads and writes, and why it passed.
-void live_passed_say(const ListState& s, uint64_t h, const UINT (&groups)[3], bool census) {
-    if (!live_unruled_first(h ^ kLiveStageCs ^ (census ? 3ull << 40 : 2ull << 40))) return;
+void live_passed_say(const ListState& s, uint64_t h, const UINT (&groups)[3], bool census, bool scoped) {
+    if (!live_unruled_first(h ^ kLiveStageCs ^ (census ? 3ull << 40 : 2ull << 40) ^ (scoped ? 1ull << 44 : 0))) return;
     std::string reads, writes;
     for (uint32_t i = 0; i < s.liveReadN && i < 6; ++i)
         live_describe(reads, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveRead[i])));
     for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
         live_describe(writes, static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
+    if (scoped) {
+        logf(
+            "d3d12 multiview: live eyes: %sthe game's upscaler call (the mod's scope): cs %016llx (pipeline %p) "
+            "dispatch %ux%ux%u let through: its own textures, groups as given, nothing patched; reads %s; writes %s "
+            "(each shader named once a session)",
+            census ? "census: " : "", static_cast<unsigned long long>(h), static_cast<const void*>(s.gamePso),
+            groups[0], groups[1], groups[2], reads.empty() ? "nothing recorded" : reads.c_str(),
+            writes.empty() ? "nothing recorded" : writes.c_str());
+        return;
+    }
     logf(
         "d3d12 multiview: live eyes: %sno rule, let through: cs %016llx (pipeline %p) dispatch %ux%ux%u: writes no "
         "room, "
@@ -206,7 +254,8 @@ void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     LiveEyes le;
     if (!post || !opts.liveEyes || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
     const LiveVerdict v = live_dispatch_verdict(s, s.liveUavN != 0, false);
-    if (v.passed) live_passed_say(s, v.shader, groups, false);
+    if (s.liveUpscaler) (v.scoped ? liveScopedPassed : liveScopedHeld).fetch_add(1, std::memory_order_relaxed);
+    if (v.passed) live_passed_say(s, v.shader, groups, false, v.scoped);
     if (!v.why) return;
     live_unruled_dispatch_say(s, v.shader, groups, v.why);
     live_hold_pass(LiveHold::kPass, v.shader, v.why, true);
@@ -269,7 +318,7 @@ void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]) {
     for (uint32_t i = 0; i < s.liveWroteN && i < 6; ++i)
         room = room || room_of(static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i])));
     const LiveVerdict v = live_dispatch_verdict(s, room, true);
-    if (v.passed) live_passed_say(s, v.shader, groups, true);
+    if (v.passed) live_passed_say(s, v.shader, groups, true, v.scoped);
     if (!v.why || !live_unruled_first(v.shader ^ kLiveStageCs ^ (1ull << 40))) return;
     liveCensusNamed.fetch_add(1, std::memory_order_relaxed);
     uint32_t n[3] = {};

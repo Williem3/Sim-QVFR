@@ -853,6 +853,15 @@ typedef struct SqvfrD3D12MultiView {
      * set; one view is still done by one upscaler a frame. Call it once per change, from any thread. 1 taken. A core
      * before it: no entry (FSR stays off after your upscaler worked, until the next launch). */
     int32_t (*focus_aa_restart)(void);
+    /* Appended to ABI 1 (2026-12-23), with liveEyes: the commands `list` (an ID3D12GraphicsCommandList*) records from
+     * `open` 1 until `open` 0 are the game's own upscaler call for one eye at its native size (its own eye-size
+     * textures in and out, its render size the launch eye's: an identity in the eye's pixels). Call it on the thread
+     * recording `list`, right before and right after the game's call. Live eyes then judges none of that call's
+     * dispatches by shader (they run as recorded, groups as given, nothing patched); a write seen into a room texture
+     * still holds. Tell the upscaler the region's values yourself (list_eye_region). 1 taken, 0 not (live eyes off, no
+     * list, a close without an open). A mod that never calls it: every dispatch judged as before. A core before it:
+     * no entry; hold the launch size while the game's upscaler runs. */
+    int32_t (*live_upscaler_scope)(void* list, int32_t open);
 } SqvfrD3D12MultiView;
 
 enum {

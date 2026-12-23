@@ -174,6 +174,7 @@ void live_consts_second() {
 }
 void live_second() {
     live_consts_second();
+    live_upscaler_second();
     static uint64_t lastScaled = 0, lastCleared = 0;
     const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),
                    cl = liveOutsideClears.load(std::memory_order_relaxed);
