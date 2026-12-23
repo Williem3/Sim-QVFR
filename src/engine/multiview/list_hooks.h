@@ -278,6 +278,9 @@ template <typename Again>
 bool per_eye_after(List* l, ListState& s, Again again);  // (stage 2: below)
 template <typename Again>
 bool mask_plain_producer(List* l, ListState& s, Again again);  // (focus screen masks: below)
+// Live eyes: a mask producer's focus redraw as drawn while the eyes are live, said once a session (live_passes.cpp).
+void live_producer_redraw_said(const ListState& s, const Geometry& g, const D3D12_VIEWPORT (&v)[2],
+                               const D3D12_RECT (&r)[2]);
 template <typename Again>
 PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, uint32_t instances,
                        const UINT (&groups)[3], Again again) {
@@ -478,6 +481,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     psoOriginal(l, twin);
     viewportsOriginal(l, 2, v);
     scissorsOriginal(l, 2, r);
+    if (swaps) live_producer_redraw_said(s, g, v, r);  // (live eyes: the redraw as drawn, once a session)
     l->SetGraphicsRootConstantBufferView(
         s.rootIndex, swaps ? per_eye_producer_cbv(slot, eye, swaps->unmapped) : per_eye_cbv(slot, eye, masksOn));
     again();

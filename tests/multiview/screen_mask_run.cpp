@@ -531,6 +531,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         if (s1.size() < size_t(sw) * used.focusH * 4) return wrong = magnified = -1, -1;
         wrong = magnified = 0;
         out.pixels = 0;
+        for (int& q : out.quadWrong) q = 0;
         for (int e = 0; e < 2; ++e) {
             const float* m = rr + 8 + 8 * e;
             int edges = 0;
@@ -541,7 +542,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     const UINT ax = e * used.focusW + x;
                     const double eyeAx = m[2] + (ax + 0.5 - m[0]) * m[4], eyeAy = m[3] + (y + 0.5 - m[1]) * m[5];
                     const float got = s1[(y * sw + ax) * 4];
-                    wrong += got == (eyeAx - e * kEye < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
+                    const int bad = got == (eyeAx - e * kEye < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
+                    wrong += bad;
+                    out.quadWrong[(x * 2 >= used.focusW ? 1 : 0) + (y * 2 >= used.focusH ? 2 : 0)] += bad;
                     magnified += got == s0[(static_cast<UINT>(eyeAy) * kAtlasW + static_cast<UINT>(eyeAx)) * 4] ? 0 : 1;
                     ++out.pixels;
                     if (firstZero < 0 && got == 0.0f && x > 0 && s1[(y * sw + ax - 1) * 4] == 1.0f)
@@ -561,10 +564,37 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     eyes += s0[(y * kAtlasW + e * kEye + x) * 4] == (x + 0.5 < kMaskEdgePx ? 1.0f : 0.0f) ? 0 : 1;
         return eyes;
     };
+    if (mc.live > 0) {  // (live eyes: ACE's rule for the producer, the other two passes kept)
+        mv::live_eyes_for_tests(true);
+        mv::LiveRule ux;
+        ux.stage = mv::kLiveStagePs;
+        ux.shader = mv::live_hash(shadowPs.data(), shadowPs.size());
+        ux.rows = 6, ux.row = 4, ux.components = 1 | 4, ux.op = mv::kLiveScaleX;
+        mv::LiveRule uy = ux;
+        uy.components = 2 | 8, uy.op = mv::kLiveScaleY;
+        mv::LiveRule keepDepth = ux;
+        keepDepth.shader = mv::live_hash(depthPs.data(), depthPs.size());
+        keepDepth.op = mv::kLiveKeep, keepDepth.rows = 1, keepDepth.row = 0, keepDepth.components = 0;
+        // (the material's screen size as ACE's renderPassData 98.zw: x, y by the share for the eyes)
+        mv::LiveRule matX = ux;
+        matX.shader = mv::live_hash(matPs.data(), matPs.size());
+        matX.row = 3, matX.components = 1, matX.op = mv::kLiveScaleX;
+        mv::LiveRule matY = matX;
+        matY.components = 2, matY.op = mv::kLiveScaleY;
+        mv::set_live_constants({ux, uy, keepDepth, matX, matY});
+        mv::live_eyes_settle(1);
+        frames(30, false);  // (the twins made, the masks resolved at the launch size first)
+        mv::set_eye_region(mc.live, mc.live);
+        frames(40, false);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        out.liveOn = st.hold == 0 && st.liveW && st.liveW < st.launchW;
+    }
     frames(400, true);
     if (mc.halfRes) frames(16, false);  // (both values read back a few times over: the alternation settled)
     out.counts = mv::screen_mask_counts();
     out.eyesWrong = measure(out.focusWrong, out.magnifiedWrong, out.edge);
+    int quads[4];
+    std::memcpy(quads, out.quadWrong, sizeof(quads));  // (the later measures' own counts not kept)
     out.focusPx = focus_views(colourRoom.Get());
     {
         const mv::FocusGroupCounts grp1 = mv::focus_group_counts();
@@ -685,6 +715,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                   mc.decoy ? " decoy" : "", mc.normals ? " normals" : "",
                   mc.producerStops ? (mc.masksBlock ? " split stop old" : " split stop") : "");
     out.errors = errors(when);
+    std::memcpy(out.quadWrong, quads, sizeof(quads));
+    if (mc.live > 0) {  // (back to the launch size, the rules and live eyes off)
+        mv::set_eye_region(1, 1);
+        frames(4, false);
+        mv::set_live_constants({});
+        mv::live_eyes_settle(30);
+        mv::live_eyes_for_tests(false);
+    }
     mv::set_screen_masks(false);
     mv::set_tail_wanted(0);
     if (mc.split) mv::set_focus_cull(0, 0);

@@ -813,6 +813,10 @@ void set_live_compute_pass(bool on);
 // hold, the key and the opt-in (frame and composition state, not a pass's), and our ring of constants running out
 // (kConstRoom: an eye call would read a constant not written).
 void set_live_holds_off(bool on);
+// [experiment] ace_multiview_shadow_dump (live, 0 by default): a diagnostic. Twice a session, a mask producer's mask,
+// the depth and normals its focus redraw reads (each eye's and the focus views' versions) read back on our own list
+// after the frame and written into logs\captures (shadow_dump.cpp).
+void set_shadow_dump(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

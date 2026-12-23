@@ -11,6 +11,7 @@
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/shadow_dump.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -380,6 +381,7 @@ void frame(const Geometry& given) {
     if (opts.liveEyes && liveOld) live_frame(g);  // (the tests' control: the region decided with last frame's set)
     comp_frame(g);
     if (opts.liveEyes && !liveOld) live_frame(g);  // (the region with the set comp_frame left in use this frame)
+    shadow_dump_frame(g);                          // ([experiment] ace_multiview_shadow_dump: off unless 1)
     focus_jitter_frame(g, n);                   // (focus quality: our shift into g)
     const float focusMip = focus_mip_frame(g);  // (focus quality: row 6.z's levels)
     const uint32_t next = (frameSlot.load() + 1) % kFrames;

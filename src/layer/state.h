@@ -365,6 +365,7 @@ struct LiveSettings {
     bool mvLiveCensus = false;    // [experiment] ace_multiview_live_census (mv12::set_live_census)
     bool mvLiveComputePass = true;  // [experiment] ace_multiview_live_compute_pass (mv12::set_live_compute_pass)
     bool mvLiveHoldsOff = false;    // [experiment] ace_multiview_live_holds_off (mv12::set_live_holds_off)
+    bool mvShadowDump = false;      // [experiment] ace_multiview_shadow_dump (mv12::set_shadow_dump)
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
     // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
     bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
