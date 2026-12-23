@@ -17,6 +17,7 @@ struct LiveFsrFacts {
     bool editor = false;         // the FSR hook's editor in (ace_focus_fsr on, the core's list_eye_region)
     bool scope = false;          // the core offers live_upscaler_scope
     bool regionUnknown = false;  // a dispatch of ACE's FSR in the last second on a list the core had no region for
+    bool notNative = false;      // ... or not at the launch eye's native size (render, upscale), within the last second
     bool mvUnknown = false;      // ACE's FSR vector scale neither 1,1 nor its launch eye while live
 };
 
@@ -28,13 +29,16 @@ inline const char* live_fsr_kept(const LiveEyesInputs& in, const LiveFsrFacts& f
     if (!f.editor)
         return "the FSR hook can't tell ACE's FSR the region (ace_focus_fsr=0, or this core has no list_eye_region)";
     if (!f.scope) return "this core has no live_upscaler_scope (ACE's FSR passes would hold)";
-    if (f.regionUnknown) return "an FSR call of ACE's in the last second on a list the core had no region for";
+    if (f.regionUnknown)
+        return "an FSR call of ACE's in the last second on a list the core had no region for (or no copy possible)";
+    if (f.notNative) return "an FSR call of ACE's in the last second not at the launch eye's native size";
     return nullptr;
 }
 // Only what the trial serves is lifted: the FSR hold and "no DLSS seen" (no DLSS runs under ACE's FSR). A vector scale
-// not understood holds as for DLSS (its code 1); frame generation and the rest are left as read.
+// not understood (the last dispatch's) holds as for DLSS (its code 1), only under ACE's FSR with the key on; frame
+// generation and the rest are left as read.
 inline LiveEyesInputs live_fsr(LiveEyesInputs in, const LiveFsrFacts& f) {
-    if (f.mvUnknown) in.mvUnknown = true;
+    if (f.mvUnknown && in.fsr && f.key) in.mvUnknown = true;
     if (live_fsr_kept(in, f)) return in;
     in.fsr = false;
     in.dlssSeen = true;
