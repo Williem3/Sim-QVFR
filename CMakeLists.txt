@@ -228,6 +228,8 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
   src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
+# [experiment] ace_fsr_watch: the watch of ACE's own ffx-api calls (probe/game_fsr.h), a diagnostic off by default.
+list(APPEND SIM_QVFR_ACE_SOURCES src/probe/game_fsr.cpp)
 
 # Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
 # The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
@@ -899,6 +901,22 @@ target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND
 target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
+# Offline check of the game FSR watch: desc chains, what is logged, ours told apart, detours passing calls through
+# untouched on this program's own stub exports (tests/game_fsr_watch_test.cpp).
+set(_game_fsr_watch_sources tests/game_fsr_watch_test.cpp)
+if(SIM_QVFR_ACE_AS_MOD)  # (else the core holds the watch already)
+  list(APPEND _game_fsr_watch_sources src/probe/game_fsr.cpp)
+endif()
+sim_qvfr_test(game_fsr_watch_test ${_game_fsr_watch_sources})
+target_include_directories(game_fsr_watch_test PRIVATE src)
+target_compile_definitions(game_fsr_watch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(game_fsr_watch_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(game_fsr_watch_test PRIVATE sim_qvfr_core d3d12)
+if(SIM_QVFR_FFX)  # the mirrored layouts checked against AMD's headers
+  target_include_directories(game_fsr_watch_test PRIVATE
+    "${FFX_SDK_DIR}/Kits/FidelityFX/api/include" "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include")
+  target_compile_definitions(game_fsr_watch_test PRIVATE SIM_QVFR_FFX)
+endif()
 # Offline check of the mirror heap's bookkeeping: our reserved blocks and CopyDescriptors' runs (tests/ace_mirror_test.cpp).
 sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
 target_include_directories(ace_mirror_test PRIVATE src)

@@ -34,6 +34,7 @@ static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_
               "ace::live_eyes_hold_code's codes are the ABI's");
 #include "../../probe/focus_ngx.h"
 #include "../../probe/framegen_copy.h"
+#include "../../probe/game_fsr.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #else
@@ -1318,6 +1319,12 @@ public:
         // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
         if (!s.apiPath)
             simqvfr::ace_fingerprints_start(ini);
+        // [experiment] ace_fsr_watch=1 (a diagnostic, off by default): ACE's own ffx-api calls logged as "game fsr:"
+        // lines, never changed (probe/game_fsr.h). 0: no hook, no line.
+        if (read_uint(ini, L"ace_fsr_watch", 0) != 0)
+            simqvfr::game_fsr::start("ACE (ace_fsr_watch=1)", simqvfr::ace_fingerprints_closed()
+                                                                  ? "ACE's fingerprints are closed (pass-through)"
+                                                                  : nullptr);
         // The multi-view service's hooks before ACE's fingerprint hooks: those (installed after, so called first) still
         // read ACE's root signatures as ACE made them, before our parameter is appended. On unless 0 (0: the replay, the
         // launcher's Render path card on the Game tab). With Sim-QVFR's frame generation on, the core supplies its

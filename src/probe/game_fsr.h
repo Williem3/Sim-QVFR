@@ -1,0 +1,30 @@
+// The game FSR watch ([experiment] ace_fsr_watch=1, off by default; a diagnostic): the game's own calls into AMD's
+// ffx-api (ffxCreateContext, ffxDestroyContext, ffxDispatch of its loader DLL, found by export name) detoured and
+// logged as "game fsr:" lines, each call passed to AMD's function with its arguments untouched and its result
+// returned untouched. Calls from Sim-QVFR's own FSR (the core's, this mod's) are told by their return address and only
+// counted. Game-agnostic: a game's mod starts it; the pure parts are game_fsr_watch.h.
+#pragma once
+
+#include <cstdint>
+
+#include "game_fsr_watch.h"
+
+namespace simqvfr::game_fsr {
+
+// Starts the watch once per process: hooks every loaded copy of AMD's loader, and any loaded later (a DLL load
+// notification). `game` names who asked; `refusal` non-null: nothing installed, one line saying why.
+void start(const char* game, const char* refusal);
+
+// Hooks one module's three exports (start's work for each copy; the tests hand their own). `how` says how it was found.
+bool watch_module(void* module, const char* how);
+
+// The ranges whose calls are ours (start sets the core's and this module's; the tests their own). At most four.
+void set_our_ranges(const Range* ranges, int count);
+
+// What the watch saw in all (the tests' check that calls went through and lines stay bounded).
+struct Totals {
+    uint64_t gameCreates = 0, gameDispatches = 0, gameDestroys = 0, ours = 0, lines = 0;
+};
+Totals totals();
+
+}  // namespace simqvfr::game_fsr
