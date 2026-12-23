@@ -7,6 +7,7 @@
 #include "focus_quality.h"
 #include "live_constants.h"
 #include "live_eyes.h"
+#include "live_fsr_trial.h"
 #include "live_msaa_trial.h"
 
 #include <windows.h>
@@ -36,6 +37,7 @@ static_assert(SQVFR_LIVE_HOLD_PASSES == 1 && SQVFR_LIVE_HOLD_MSAA == 2 && SQVFR_
 #include "../../probe/framegen_copy.h"
 #include "../../probe/game_fsr.h"
 #include "../../probe/game_fsr_focus.h"
+#include "../../probe/game_fsr_live.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #else
@@ -664,6 +666,103 @@ void fsr_observe(const simqvfr::game_fsr::Seen& s) {
             static_cast<unsigned long long>(ff.handed.load()), ace::fsr_hand_name(h));
 }
 
+// Live periphery under ACE's FSR ([experiment] ace_live_fsr_trial, live_fsr_trial.h): the FSR hook's editor, before
+// AMD's call on ACE's recording thread, tells each of ACE's FSR dispatches the region its list is drawn with (on a copy:
+// probe/game_fsr_live.h), inside the core's scope that lets ACE's FSR passes through. At the launch size, and with the
+// key off, nothing is edited and no scope opened: AMD gets ACE's description as it is.
+bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region& out);  // (below)
+struct FsrLive {
+    bool installed = false;        // the editor set (ace_focus_fsr on, the core's list_eye_region)
+    std::atomic<bool> key{false};  // ace_live_fsr_trial, read live once a second
+    std::mutex lock;               // each context's last region
+    struct Ctx {
+        const void* context = nullptr;
+        simqvfr::live_dlss::EyeSeen seen;
+        uint64_t saidKey = 0;  // (the region last logged for it)
+    } ctx[simqvfr::game_fsr::kMaxContexts];
+    int ctxCount = 0;
+    std::atomic<uint64_t> dispatches{0}, live{0}, corrected{0}, resets{0}, mvUv{0}, mvUnknown{0}, unknown{0};
+    std::atomic<uint64_t> unknownAtMs{0};  // the last dispatch with no region known while a smaller one was asked
+    std::atomic<uint32_t> lines{0};
+};
+FsrLive fl;
+constexpr uint32_t kFsrLiveLines = 64;  // region lines a session
+void fsr_live_scope(void* list, bool open) {
+    if (fl.key.load(std::memory_order_relaxed) && mv.table &&
+        reaches(mv.table, &SqvfrD3D12MultiView::live_upscaler_scope))
+        mv.table->live_upscaler_scope(list, open ? 1 : 0);
+}
+bool fsr_live_edit(void* context, const simqvfr::game_fsr::DispatchSnap& d, simqvfr::game_fsr::DispatchEdit& out) {
+    namespace ld = simqvfr::live_dlss;
+    if (!fl.key.load(std::memory_order_relaxed)) return false;
+    fl.dispatches.fetch_add(1, std::memory_order_relaxed);
+    ld::Region r;
+    if (!live_region_of(static_cast<ID3D12GraphicsCommandList*>(d.commandList), r)) {
+        if (mv.liveScale.load() < 0.995) {
+            fl.unknown.fetch_add(1, std::memory_order_relaxed);
+            fl.unknownAtMs.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        return false;
+    }
+    ld::Fix f;
+    uint64_t said = 0;
+    bool say = false;
+    {
+        std::lock_guard<std::mutex> hold(fl.lock);
+        FsrLive::Ctx* c = nullptr;
+        for (int i = 0; i < fl.ctxCount && !c; ++i)
+            if (fl.ctx[i].context == context) c = &fl.ctx[i];
+        if (!c) {  // (a new context: a free slot, or the oldest one's)
+            c = &fl.ctx[fl.ctxCount < simqvfr::game_fsr::kMaxContexts ? fl.ctxCount++ : 0];
+            *c = {};
+            c->context = context;
+        }
+        f = simqvfr::game_fsr::live_fsr_plan(r, d, c->seen);
+        said = (uint64_t{r.on() ? r.w : 0} | uint64_t{r.on() ? r.h : 0} << 16 | uint64_t{r.launchW} << 32 |
+                uint64_t{r.launchH} << 48) +
+               1;
+        say = c->saidKey != said;
+        c->saidKey = said;
+    }
+    if (f.region) fl.live.fetch_add(1, std::memory_order_relaxed);
+    if (f.setJitter) fl.corrected.fetch_add(1, std::memory_order_relaxed);
+    if (f.setReset) fl.resets.fetch_add(1, std::memory_order_relaxed);
+    if (f.setMv) fl.mvUv.fetch_add(1, std::memory_order_relaxed);
+    if (f.region && f.unit == ld::MvUnit::kUnknown) fl.mvUnknown.fetch_add(1, std::memory_order_relaxed);
+    if (say && fl.lines.fetch_add(1) < kFsrLiveLines) {
+        if (!f.region)
+            simqvfr::logf(
+                "ace focus fsr: live region: ctx %p: the launch size %ux%u again: ACE's FSR told as it tells it (its "
+                "description handed to AMD as it is)",
+                context, r.launchW, r.launchH);
+        else
+            simqvfr::logf(
+                "ace focus fsr: live region: ctx %p: launch %ux%u -> live %ux%u (%.1f%% x %.1f%%): jitter told "
+                "%.4f,%.4f -> %.4f,%.4f; vectors %s, MV scale %.6g,%.6g -> %.6g,%.6g; reset %d -> %d; render %ux%u as "
+                "told (ACE's per-eye halves as it copied them); AMD given a copy, ACE's description untouched",
+                context, r.launchW, r.launchH, r.w, r.h, r.fx() * 100, r.fy() * 100, d.jitter.x, d.jitter.y,
+                f.setJitter ? f.jitter[0] : d.jitter.x, f.setJitter ? f.jitter[1] : d.jitter.y,
+                ld::mv_unit_name(f.unit), d.mvScale.x, d.mvScale.y, f.setMv ? f.mvScale[0] : d.mvScale.x,
+                f.setMv ? f.mvScale[1] : d.mvScale.y, d.reset ? 1 : 0, f.setReset ? f.reset : (d.reset ? 1 : 0),
+                d.render.width, d.render.height);
+    }
+    if (!simqvfr::game_fsr::live_fsr_edits(f)) return false;
+    out = simqvfr::game_fsr::live_fsr_edit(f, d);
+    return true;
+}
+// The facts for live_fsr_trial.h's lift (live_inputs_now).
+ace::LiveFsrFacts live_fsr_facts(int32_t gameAa, ULONGLONG now) {
+    ace::LiveFsrFacts f;
+    f.native = gameAa == SQVFR_GAME_AA_FSR_NATIVE;
+    f.key = fl.key.load(std::memory_order_relaxed);
+    f.editor = fl.installed;
+    f.scope = reaches(mv.table, &SqvfrD3D12MultiView::live_upscaler_scope);
+    const uint64_t at = fl.unknownAtMs.load(std::memory_order_relaxed);
+    f.regionUnknown = at && now - at < 1000;
+    f.mvUnknown = fl.mvUnknown.load(std::memory_order_relaxed) != 0;
+    return f;
+}
+
 // The core's own shift is in the jitter it tells (focus quality below DLAA): ACE's alone no longer matches it.
 bool core_shifted(const SqvfrFocusUpscale* in) {
     return in->size >= offsetof(SqvfrFocusUpscale, shift) + sizeof(in->shift) &&
@@ -1269,6 +1368,13 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
         static ULONGLONG readAt = 0;
         if (!mv.ini.empty() && now - readAt >= 1000) {
             readAt = now;
+            const bool fsrOn = read_uint(mv.ini.c_str(), L"ace_live_fsr_trial", 0) != 0;
+            if (fsrOn != fl.key.exchange(fsrOn))
+                simqvfr::logf("ace multiview: live eyes: under ACE's FSR %s (ace_live_fsr_trial=%d, read live)",
+                              fsrOn
+                                  ? "the trial on: ACE's FSR told the region on a copy, its passes in the core's scope"
+                                  : "the trial off: ACE's FSR as it tells it, its FSR hold stands",
+                              fsrOn ? 1 : 0);
             const bool on = read_uint(mv.ini.c_str(), L"ace_live_msaa_trial", 1) != 0;
             if (on != mv.liveMsaaTrial) {
                 mv.liveMsaaTrial = on;
@@ -1291,6 +1397,21 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
                 "resized by the live rules; the core's own hold, if any, says its reason)");
     }
     in = ace::live_msaa(in, mv.liveMsaaTrial);
+    {  // (live periphery under ACE's FSR: lifted only at Native AA with the hook's editor and the core's scope)
+        const ace::LiveFsrFacts facts = live_fsr_facts(gameAa, now);
+        const char* fsrKept = ace::live_fsr_kept(in, facts);
+        static const char* fsrSaid = "";
+        if (in.fsr && fsrKept != fsrSaid) {
+            fsrSaid = fsrKept;
+            if (fsrKept)
+                simqvfr::logf("ace multiview: live eyes: ACE's FSR: its FSR hold stands: %s", fsrKept);
+            else
+                simqvfr::log_line(
+                    "ace multiview: live eyes: ACE's FSR: its FSR and no-DLSS-seen holds lifted (Native AA: its "
+                    "per-eye halves an identity, told the region on a copy, its passes in the core's scope)");
+        }
+        in = ace::live_fsr(in, facts);
+    }
     last = in;
     return in;
 }
@@ -1333,6 +1454,22 @@ void live_eyes_frame() {
             static_cast<unsigned long long>(st.mvUv - last.mvUv),
             static_cast<unsigned long long>(st.mvUnknown - last.mvUnknown));
     last = st;
+    static uint64_t fsrLast[7] = {};
+    const uint64_t fsrNow[7] = {fl.dispatches.load(), fl.live.load(),      fl.corrected.load(), fl.resets.load(),
+                                fl.mvUv.load(),       fl.mvUnknown.load(), fl.unknown.load()};
+    if (fsrNow[1] != fsrLast[1] || fsrNow[6] != fsrLast[6] || fsrNow[3] != fsrLast[3]) {
+        uint64_t d[7];
+        for (int i = 0; i < 7; ++i) d[i] = fsrNow[i] - fsrLast[i];
+        simqvfr::logf(
+            "ace multiview: live eyes: fsr last second: %llu dispatch(es), %llu of a live region, %llu told the "
+            "region's jitter, %llu reset(s), %llu vector scale(s) put right, %llu not understood, %llu region not "
+            "known",
+            static_cast<unsigned long long>(d[0]), static_cast<unsigned long long>(d[1]),
+            static_cast<unsigned long long>(d[2]), static_cast<unsigned long long>(d[3]),
+            static_cast<unsigned long long>(d[4]), static_cast<unsigned long long>(d[5]),
+            static_cast<unsigned long long>(d[6]));
+    }
+    std::memcpy(fsrLast, fsrNow, sizeof(fsrNow));
 }
 
 // A bounded kind of log line: true while under `cap`; at the cap one last line says the rest of that kind isn't logged
@@ -1865,6 +2002,20 @@ public:
                         ff.flipKey = read_uint(ini, L"ace_focus_fsr_jitter_flip", 0);
                         ff.sign = ff.flipKey ? -1.0f : 1.0f;
                         simqvfr::game_fsr::set_observer(&fsr_observe);
+                        // (live periphery under ACE's FSR: the editor, idle until ace_live_fsr_trial=1 while live)
+                        if (mv.liveRegion) {
+                            fl.installed = true;
+                            fl.key.store(read_uint(ini, L"ace_live_fsr_trial", 0) != 0);
+                            simqvfr::game_fsr::set_editor({&fsr_live_edit, &fsr_live_scope});
+                            simqvfr::logf(
+                                "ace multiview: live eyes: under ACE's FSR %s (ace_live_fsr_trial=%d); the core's "
+                                "scope for its passes %s",
+                                fl.key.load() ? "the trial on: ACE's FSR told the region on a copy while live"
+                                              : "the trial off: ACE's FSR hold stands",
+                                fl.key.load() ? 1 : 0,
+                                reaches(t, &SqvfrD3D12MultiView::live_upscaler_scope) ? "offered"
+                                                                                      : "NOT offered (an older core)");
+                        }
                         simqvfr::game_fsr::start("ACE (ace_focus_fsr, on by default)",
                                                  simqvfr::ace_fingerprints_closed()
                                                      ? "ACE's fingerprints are closed (pass-through)"

@@ -5,11 +5,13 @@
 // mirrored layouts are checked against AMD's headers.
 #include <windows.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
 
 #include "probe/game_fsr.h"
+#include "probe/game_fsr_live.h"
 #include "probe/game_fsr_watch.h"
 #include "test_util.h"
 
@@ -90,8 +92,12 @@ extern "C" uint32_t stub_ffx_destroy(void** context, const void* memCb) {
     stubDestroy.context = context, stubDestroy.memCb = memCb, ++stubDestroy.calls;
     return 7u;  // (a result the detour must hand back as is)
 }
+DispatchUpscale stubDesc{};  // (what the stub was handed, read at its call: the game's or the editor's copy)
+int scopeDepth = 0, stubScopeDepth = -1;  // (the editor's scope open at the stub's call)
 extern "C" uint32_t stub_ffx_dispatch(void** context, const Header* desc) {
     stubDispatch.context = context, stubDispatch.desc = desc, ++stubDispatch.calls;
+    if (desc && desc->type == kTypeDispatchUpscale) stubDesc = *reinterpret_cast<const DispatchUpscale*>(desc);
+    stubScopeDepth = scopeDepth;
     return 1000u + static_cast<uint32_t>(stubDispatch.calls);
 }
 extern "C" uint32_t stub_ffx_query(void** context, Header* desc) {
@@ -338,6 +344,92 @@ void detours() {
     check(watch_module(self, "the test's own exports again"), "a module seen twice is hooked once");
 }
 
+// The before-dispatch editor (live periphery, game_fsr_live.h): the region the test's list is drawn with, each
+// context's last one, the scope's calls, and the jitter the observer read (the game's, for the focus handover).
+simqvfr::live_dlss::Region editRegion;
+simqvfr::live_dlss::EyeSeen editSeen;
+int scopeOpens = 0, scopeCloses = 0;
+float observedJitter = 0;
+bool edit_live(void*, const DispatchSnap& d, DispatchEdit& out) {
+    const simqvfr::live_dlss::Fix f = live_fsr_plan(editRegion, d, editSeen);
+    if (!live_fsr_edits(f)) return false;
+    out = live_fsr_edit(f, d);
+    return true;
+}
+void scope_live(void*, bool open) {
+    scopeDepth += open ? 1 : -1;
+    (open ? scopeOpens : scopeCloses) += 1;
+}
+void observed_jitter(const Seen& seen) {
+    if (seen.kind == Seen::kDispatch && seen.dispatch) observedJitter = seen.dispatch->jitter.x;
+}
+
+// ACE's FSR at Native AA (1816x1458, jitter in pixels, uv vectors x 1816,1458): at the launch size AMD gets the game's
+// description byte for byte inside the scope; at a live 512x416 a copy with the jitter x the share, the vectors' scale
+// the region's, a reset on the change (once), the rest as the game gave it and the game's own description untouched;
+// back at the launch size the game's again (no reset); a chain the upscale desc doesn't head: untouched. Control: no
+// editor, AMD is told the launch-size jitter while live.
+void edits() {
+    using Dispatch = uint32_t (*)(void**, const Header*);
+    const auto dispatch = reinterpret_cast<Dispatch>(GetProcAddress(GetModuleHandleW(nullptr), "ffxDispatch"));
+    if (!dispatch) return;
+    set_our_ranges(nullptr, 0);  // (this program's calls stand for the game's again)
+    set_observer(&observed_jitter);
+    set_editor({&edit_live, &scope_live});
+    DispatchUpscale d{};
+    d.header.type = kTypeDispatchUpscale;
+    d.renderSize = {1816, 1458};
+    d.jitterOffset = {-0.25f, 0.3889f}, d.motionVectorScale = {1816.0f, 1458.0f};
+    d.cameraNear = 15000.0f, d.cameraFar = 0.1f, d.frameTimeDelta = 11.1f, d.preExposure = 1.0f;
+    char fake[64] = {};
+    d.commandList = fake, d.color.resource = fake, d.output.resource = fake;
+    const DispatchUpscale game = d;
+    void* context = stubMade;
+    editRegion = {1816, 1458, 0, 0};
+    dispatch(&context, &d.header);
+    const bool launchSame = stubDispatch.desc == &d.header && std::memcmp(&stubDesc, &game, sizeof(game)) == 0 &&
+                            stubScopeDepth == 1 && scopeDepth == 0;
+    editRegion = {1816, 1458, 512, 416};
+    dispatch(&context, &d.header);
+    const float fx = 512.0f / 1816.0f, fy = 416.0f / 1458.0f;
+    DispatchUpscale want = game;
+    want.jitterOffset = {static_cast<float>(-0.25 * (512.0 / 1816.0)), static_cast<float>(0.3889f * (416.0 / 1458.0))};
+    want.motionVectorScale = {static_cast<float>(1816.0f * (512.0 / 1816.0)),
+                              static_cast<float>(1458.0f * (416.0 / 1458.0))};
+    want.reset = true;
+    const bool liveCopy = stubDispatch.desc != &d.header && std::memcmp(&stubDesc, &want, sizeof(want)) == 0 &&
+                          std::memcmp(&d, &game, sizeof(d)) == 0 && observedJitter == -0.25f && stubScopeDepth == 1;
+    dispatch(&context, &d.header);
+    const bool once = !stubDesc.reset && std::fabs(stubDesc.jitterOffset.x - (-0.25f * fx)) < 1e-6f &&
+                      std::fabs(stubDesc.motionVectorScale.y - 1458.0f * fy) < 1e-3f;
+    editRegion = {1816, 1458, 0, 0};
+    dispatch(&context, &d.header);
+    const bool backSame = stubDispatch.desc == &d.header && std::memcmp(&stubDesc, &game, sizeof(game)) == 0;
+    // (the upscale desc behind an unknown one: the game's chain handed as it is, even while live)
+    Header head{};
+    head.type = 0x00020042u, head.next = &d.header;
+    editRegion = {1816, 1458, 512, 416};
+    dispatch(&context, &head);
+    const bool chainSame = stubDispatch.desc == &head && std::memcmp(&d, &game, sizeof(d)) == 0;
+    const bool ok =
+        launchSame && liveCopy && once && backSame && chainSame && scopeOpens == scopeCloses && scopeOpens == 5;
+    std::printf(
+        "ace gate fsr-live-edit: launch size byte-identical=%d; live 512x416: a copy (jitter x share, scale the "
+        "region's, reset once, game's desc untouched, observer read the game's)=%d, then no reset=%d; back at the "
+        "launch size byte-identical=%d; a chain it doesn't head untouched=%d; scopes %d/%d -> %s\n",
+        launchSame ? 1 : 0, liveCopy ? 1 : 0, once ? 1 : 0, backSame ? 1 : 0, chainSame ? 1 : 0, scopeOpens,
+        scopeCloses, ok ? "PASS" : "CHECK");
+    check(ok, "fsr live edit: launch size untouched, a live region told on a copy, the game's desc untouched");
+    // Control: the editor removed (the watch-only hook as before): AMD is told the launch-size jitter while live.
+    set_editor({});
+    dispatch(&context, &d.header);
+    const bool told = stubDispatch.desc == &d.header && stubDesc.jitterOffset.x == -0.25f;
+    std::printf("ace gate fsr-live-edit control: no editor, live 512x416, AMD told jitter %.4f (launch-size) -> %s\n",
+                stubDesc.jitterOffset.x, told ? "FAIL as it must" : "CHECK");
+    check(told, "fsr live edit: the control: without the editor the launch-size values reach AMD");
+    set_observer(nullptr);
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -345,6 +437,7 @@ int SIM_QVFR_TEST_MAIN() {
     pure_changes();
     pure_jitter_and_ours();
     detours();
+    edits();
     // The control: the byte compare the pass-through checks rest on, on a desc changed by one field, must differ.
     DispatchUpscale a{}, b{};
     b.renderSize.width = 1;

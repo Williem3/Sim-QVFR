@@ -1,7 +1,9 @@
 // The game FSR watch (game_fsr.h): MinHook detours on AMD's ffx-api loader exports, a DLL load notification for a
 // loader loaded after us, and the bounded "game fsr:" lines. Every detour calls AMD's function with the game's
-// arguments as given and returns its result as given; what the watch reads is copied under a fault guard first.
+// arguments as given (or a mod editor's copy of its upscale description) and returns its result as given; what the
+// watch reads is copied under a fault guard first.
 #include "game_fsr.h"
+#include "game_fsr_live.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -58,6 +60,9 @@ Totals sums;
 std::atomic<bool> started{false};
 std::atomic<bool> verboseOn{true};        // the watch's dispatch and per-second lines (start's `verbose`)
 std::atomic<Observer> observer{nullptr};  // set_observer
+// set_editor's two entries (each read once a dispatch; set before the game's FSR runs, cleared only at shutdown)
+std::atomic<bool (*)(void*, const DispatchSnap&, DispatchEdit&)> editorEdit{nullptr};
+std::atomic<void (*)(void*, bool)> editorScope{nullptr};
 Range ours[kMaxOurRanges];
 std::atomic<int> oursCount{0};
 
@@ -98,6 +103,17 @@ bool guarded_create(const Header* desc, CreateSnap& s) {
 bool guarded_dispatch(const Header* desc, DispatchSnap& s) {
     __try {
         snapshot_dispatch(desc, s);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The game's upscale description copied (true: it heads the chain and was read whole).
+bool guarded_upscale_head(const Header* desc, DispatchUpscale& out) {
+    __try {
+        if (!desc || desc->type != kTypeDispatchUpscale) return false;
+        out = *reinterpret_cast<const DispatchUpscale*>(desc);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -296,7 +312,22 @@ uint32_t on_game_dispatch(const Slot& s, uintptr_t from, void** context, const H
     DispatchSnap snap;
     const bool read = guarded_dispatch(desc, snap);
     void* const c = guarded_context(context);
-    const uint32_t r = s.dispatch(context, desc);
+    // A mod's editor (set_editor): the scope around AMD's call, and AMD handed an edited copy when it asks for one.
+    const auto edit = editorEdit.load(std::memory_order_acquire);
+    const auto scope = editorScope.load(std::memory_order_acquire);
+    const bool scoped = read && snap.upscale && snap.commandList && scope;
+    DispatchUpscale mine;
+    const Header* use = desc;
+    if (read && snap.upscale && edit) {
+        DispatchEdit e;
+        if (edit(c, snap, e) && guarded_upscale_head(desc, mine)) {
+            mine = live_fsr_copy(mine, e);
+            use = &mine.header;
+        }
+    }
+    if (scoped) scope(snap.commandList, true);
+    const uint32_t r = s.dispatch(context, use);
+    if (scoped) scope(snap.commandList, false);
     if (!read) return r;
     Decision decision;
     std::string jitter, summary;
@@ -493,6 +524,11 @@ int watch_loaded() {
 }
 
 }  // namespace
+
+void set_editor(const Editor& e) {
+    editorEdit.store(e.edit, std::memory_order_release);
+    editorScope.store(e.scope, std::memory_order_release);
+}
 
 void set_observer(Observer o) {
     observer.store(o, std::memory_order_release);

@@ -1,8 +1,9 @@
 // The game FSR watch ([experiment] ace_fsr_watch=1, off by default; a diagnostic): the game's own calls into AMD's
 // ffx-api (ffxCreateContext, ffxDestroyContext, ffxDispatch of its loader DLL, found by export name) detoured and
-// logged as "game fsr:" lines, each call passed to AMD's function with its arguments untouched and its result
-// returned untouched. Calls from Sim-QVFR's own FSR (the core's, this mod's) are told by their return address and only
-// counted. Game-agnostic: a game's mod starts it; the pure parts are game_fsr_watch.h.
+// logged as "game fsr:" lines, each call passed to AMD's function with its arguments untouched (unless a mod's
+// editor hands AMD an edited copy: set_editor) and its result returned untouched. Calls from Sim-QVFR's own FSR (the
+// core's, this mod's) are told by their return address and only counted. Game-agnostic: a game's mod starts it; the
+// pure parts are game_fsr_watch.h.
 #pragma once
 
 #include <cstdint>
@@ -32,6 +33,22 @@ struct Seen {
 };
 using Observer = void (*)(const Seen& seen);
 void set_observer(Observer observer);
+
+// The before-dispatch editor (a mod's live periphery: the game's upscaler told the region's values): for each of the
+// game's upscale dispatches, before AMD's function, on the game's thread. `scope` is called with true right before
+// AMD's call and false right after it (the core's live_upscaler_scope around the call). `edit` gets the dispatch as
+// read; true with `out` filled: AMD is given a copy of the game's upscale description with those values (the game's
+// own description untouched, the rest of its chain kept), only when that description heads the chain; false: the
+// game's description as it is, byte for byte. Null entries: nothing. One editor; a default Editor removes it.
+struct DispatchEdit {
+    Coords jitter{}, mvScale{};
+    bool reset = false;
+};
+struct Editor {
+    bool (*edit)(void* context, const DispatchSnap& snap, DispatchEdit& out) = nullptr;
+    void (*scope)(void* commandList, bool open) = nullptr;
+};
+void set_editor(const Editor& editor);
 
 // A texture's debug name (WKPDID_D3DDebugObjectNameW, as UTF-8; empty when none), read under a fault guard.
 std::string name_of(void* resource);
