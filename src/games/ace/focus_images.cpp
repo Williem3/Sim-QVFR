@@ -416,7 +416,7 @@ struct StrictDlss {
 StrictDlss sd;
 constexpr uint64_t kRetryEvaluations = 600;  // a refused creation tried again ~5 s later (or after an NGX shutdown)
 
-// [experiment] ace_focus_fsr=1 (fsr_focus.h): ACE's own FSR upscale dispatches, as the FSR hook's observer reads them
+// [experiment] ace_focus_fsr (on by default; fsr_focus.h): ACE's own FSR upscale dispatches, as the FSR hook's observer reads them
 // after AMD's call returned, handed to the core's focus AA (its FSR on that eye's focus view) while ACE's FSR is at
 // Native AA. The dispatches come on ACE's render threads; the menu's and notice's reads a few times a second.
 struct FsrFocusHand {
@@ -581,7 +581,7 @@ void strict_after_eval(ID3D12GraphicsCommandList* l, const simqvfr::focus_ngx::E
                       armed ? "armed for ACE's next draw on that list" : "NOT armed (done already, or off)");
 }
 
-// The FSR hook's observer ([experiment] ace_focus_fsr=1): each of ACE's own FSR calls after AMD's function returned,
+// The FSR hook's observer ([experiment] ace_focus_fsr, on by default): each of ACE's own FSR calls after AMD's function returned,
 // on the thread recording ACE's list. A dispatch at Native AA whose context's eye its textures' names tell arms the
 // core's focus AA for that eye on that list, as strict_after_eval does after ACE's DLSS. Nothing of ACE's call changes.
 void fsr_observe(const simqvfr::game_fsr::Seen& s) {
@@ -1335,6 +1335,18 @@ void live_eyes_frame() {
     last = st;
 }
 
+// A bounded kind of log line: true while under `cap`; at the cap one last line says the rest of that kind isn't logged
+// this session (a quiet log then means the cap, not nothing happening).
+bool line_budget(uint32_t& said, uint32_t cap, const char* kind) {
+    if (said < cap) return ++said, true;
+    if (said == cap) {
+        ++said;
+        simqvfr::logf("%s: %u lines said this session: further lines of this kind are not logged this session", kind,
+                      cap);
+    }
+    return false;
+}
+
 // The multi-view path needs ACE's DLSS at DLAA (dlaa_notice.h): checked a few times a second from frame_end, the notice
 // shown once ACE's DLSS has rendered below its output for the hold, again each minute while it does, and a short "back"
 // one once DLAA has stood; a menu or a load (no evaluations) neither fires nor clears it.
@@ -1358,7 +1370,7 @@ void dlaa_notice_check() {
     const bool below = dlss_below_output(ci.seen, ci.width, ci.height, ci.outWidth, ci.outHeight, true);
     switch (dlaa_notice_step(state, evaluating, below, now)) {
         case DlaaNoticeEvent::kFire:
-            if (state.lines++ < kNoticeLines)
+            if (line_budget(state.lines, kNoticeLines, "ace multiview: dlaa notice"))
                 simqvfr::logf(
                     "ace multiview: dlaa notice: ACE's DLSS renders its eyes at %ux%u below its output %ux%u (mode %d) "
                     "for %.1f s: its render-size targets get no focus views on this path, so the focus view and frame "
@@ -1372,7 +1384,7 @@ void dlaa_notice_check() {
                                         (utf8_of(kNoticeDlaaLine1) + "\n" + utf8_of(kNoticeDlaaLine2)).c_str(), 12000);
             break;
         case DlaaNoticeEvent::kClear:
-            if (state.lines++ < kNoticeLines)
+            if (line_budget(state.lines, kNoticeLines, "ace multiview: dlaa notice"))
                 simqvfr::logf(
                     "ace multiview: dlaa notice: cleared: ACE's DLSS at DLAA again for %.1f s (feature %ux%u, output "
                     "%ux%u)",
@@ -1413,7 +1425,7 @@ void fsr_focus_step(ULONGLONG now) {
     }
     switch (ace::fsr_notice_step(notice, fsr && !dlss, below, now)) {
         case ace::FsrNoticeEvent::kFire:
-            if (notice.lines++ < ace::kFsrNoticeLines)
+            if (line_budget(notice.lines, ace::kFsrNoticeLines, "ace focus fsr: notice"))
                 simqvfr::logf(
                     "ace focus fsr: notice: ACE's FSR renders below its output (not Native AA) for %.0f s: its "
                     "render-size targets get no focus views on this path, so the focus view stops; the headset notice "
@@ -1426,7 +1438,7 @@ void fsr_focus_step(ULONGLONG now) {
                                         12000);
             break;
         case ace::FsrNoticeEvent::kClear:
-            if (notice.lines++ < ace::kFsrNoticeLines)
+            if (line_budget(notice.lines, ace::kFsrNoticeLines, "ace focus fsr: notice"))
                 simqvfr::logf("ace focus fsr: notice: cleared: ACE's FSR at Native AA again for %.0f s",
                               notice.stoodMs / 1000.0);
             simqvfr::games::game_notice(utf8_of(ace::kNoticeFsrBackTitle).c_str(),
@@ -1490,17 +1502,22 @@ void no_dlss_check() {
 }
 
 // Focus textures (focus_textures_notice.h): the core's counters read a few times a second; a set made past the memory
-// guard or a creation that failed shown in the headset, at most once a minute. A core without them answers 0.
+// guard or a creation that failed shown in the headset, at most once a minute; a set past the guard within that minute
+// shown at its end if the focus textures are still past the guard. A core without them answers 0.
+ID3D12Device* noticeDevice = nullptr;  // the session's (the memory read for a held notice)
+uint32_t noticeGuardPercent = 85;      // ace_multiview_vram_guard_percent, as the core's guard reads it
 void focus_textures_notice_check() {
     static ace::FocusTexturesNoticeState state;
     static ULONGLONG checkedAt = 0;
     const ULONGLONG now = GetTickCount64();
     if (now - checkedAt < 250 || !mv.table || !reaches(mv.table, &SqvfrD3D12MultiView::count)) return;
     checkedAt = now;
+    ace::FocusTexturesReading r;
     // (focus AA's FSR contexts past the guard too, ACE's FSR handed over: the same cost of the focus size)
-    const uint64_t past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD) +
-                          (ff.on ? mv.table->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) : 0),
-                   failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
+    r.past = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD) +
+             (ff.on ? mv.table->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) : 0);
+    r.failed = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED);
+    r.made = mv.table->count(SQVFR_MV12_FOCUS_TEXTURES_MADE);
     // (the memory notice speaks of the focus size: shown when a size was just sent, or at DLAA where the focus textures
     // exist only for the size; a mode below DLAA makes its own set, which isn't the focus size's doing)
     float sentShare = 1.0f;
@@ -1508,22 +1525,54 @@ void focus_textures_notice_check() {
         std::lock_guard<std::mutex> hold(mv.modeLock);
         sentShare = mv.mode.sent;
     }
-    const bool sizeCause = sentShare >= 1.0f || now - mv.sizeSentMs <= ace::kNoticeSizeCauseMs;
-    switch (ace::focus_textures_notice_step(state, past, failed, now, 60000, sizeCause)) {
+    r.sizeCause = sentShare >= 1.0f || now - mv.sizeSentMs <= ace::kNoticeSizeCauseMs;
+    uint64_t used = 0, budget = 0;
+    if (state.held) {  // (only while one waits for the gap's end: is the memory still past the guard?)
+        r.memoryKnown = simqvfr::focus_ngx::video_memory(noticeDevice, used, budget) && budget;
+        r.memoryPast = r.memoryKnown && noticeGuardPercent &&
+                       used > budget / 100 * noticeGuardPercent + budget % 100 * noticeGuardPercent / 100;
+    }
+    const auto memoryText = [&] {
+        char t[128];
+        if (r.memoryKnown)
+            std::snprintf(t, sizeof(t), "the process uses %llu of %llu MB (budget), the guard %u%% allows %llu MB",
+                          static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(budget >> 20),
+                          noticeGuardPercent,
+                          static_cast<unsigned long long>((budget / 100 * noticeGuardPercent) >> 20));
+        else
+            std::snprintf(t, sizeof(t), "the memory not known (the counters decide)");
+        return std::string(t);
+    };
+    switch (ace::focus_textures_notice_step(state, r, now, 60000)) {
         case ace::FocusTexturesNotice::kMemory:
             simqvfr::logf(
                 "ace multiview: focus textures notice: made past the memory guard (%llu time(s) so far): the headset "
                 "notice says the focus size needs more video memory than is free",
-                static_cast<unsigned long long>(past));
+                static_cast<unsigned long long>(r.past));
             simqvfr::games::game_notice(utf8_of(ace::kNoticeFocusMemoryTitle).c_str(),
                                         utf8_of(ace::kNoticeFocusMemoryLine).c_str(), 8000);
+            break;
+        case ace::FocusTexturesNotice::kMemoryLate:
+            simqvfr::logf(
+                "ace multiview: focus textures notice: a set made past the memory guard held %.0f s by the gap, still "
+                "past the guard: shown (%llu time(s) so far; %s)",
+                state.heldMs / 1000.0, static_cast<unsigned long long>(r.past), memoryText().c_str());
+            simqvfr::games::game_notice(utf8_of(ace::kNoticeFocusMemoryTitle).c_str(),
+                                        utf8_of(ace::kNoticeFocusMemoryLine).c_str(), 8000);
+            break;
+        case ace::FocusTexturesNotice::kMemoryDropped:
+            simqvfr::logf(
+                "ace multiview: focus textures notice: a set made past the memory guard held %.0f s, no longer past "
+                "the guard: not shown (%s%s)",
+                state.heldMs / 1000.0, r.made != state.heldMade ? "a set made since, not past the guard; " : "",
+                memoryText().c_str());
             break;
         case ace::FocusTexturesNotice::kFailed:
             simqvfr::logf(
                 "ace multiview: focus textures notice: not made (%llu failure(s) so far): the focus view drawn at "
                 "slice "
                 "1's smaller size; the headset notice says so",
-                static_cast<unsigned long long>(failed));
+                static_cast<unsigned long long>(r.failed));
             simqvfr::games::game_notice(utf8_of(ace::kNoticeFocusFailedTitle).c_str(),
                                         utf8_of(ace::kNoticeFocusFailedLine).c_str(), 8000);
             break;
@@ -1800,15 +1849,15 @@ public:
                         "ace framegen: multi-view: the core supplies frame generation's inputs (ACE's DLSS vectors, "
                         "depth and bias mask copied at its call; the focus views' from focus_aa)");
                 }
-                // [experiment] ace_focus_fsr=1 (off by default): ACE's own FSR at Native AA handed to the core's focus
-                // AA through the FSR hook's observer (fsr_focus.h).
-                if (read_uint(ini, L"ace_focus_fsr", 0) != 0) {
+                // [experiment] ace_focus_fsr (on by default; 0 off, the FSR hooks too): ACE's own FSR at Native AA
+                // handed to the core's focus AA through the FSR hook's observer (fsr_focus.h).
+                if (read_uint(ini, L"ace_focus_fsr", 1) != 0) {
                     const char* no = !focusAa ? "focus_aa=0 (the core's focus AA is what ACE's FSR is handed to)"
                                      : !reaches(t, &SqvfrD3D12MultiView::focus_aa_after_upscaler)
                                          ? "this core has no focus_aa_after_upscaler"
                                          : nullptr;
                     if (no) {
-                        simqvfr::logf("ace focus fsr: ace_focus_fsr=1 but off: %s", no);
+                        simqvfr::logf("ace focus fsr: off (ace_focus_fsr on, the default, but %s)", no);
                     } else {
                         ff.on = true;
                         ff.drawnX =
@@ -1816,13 +1865,14 @@ public:
                         ff.flipKey = read_uint(ini, L"ace_focus_fsr_jitter_flip", 0);
                         ff.sign = ff.flipKey ? -1.0f : 1.0f;
                         simqvfr::game_fsr::set_observer(&fsr_observe);
-                        simqvfr::game_fsr::start("ACE (ace_focus_fsr=1)",
+                        simqvfr::game_fsr::start("ACE (ace_focus_fsr, on by default)",
                                                  simqvfr::ace_fingerprints_closed()
                                                      ? "ACE's fingerprints are closed (pass-through)"
                                                      : nullptr,
                                                  read_uint(ini, L"ace_fsr_watch", 0) != 0);
                         simqvfr::logf(
-                            "ace focus fsr: on (ace_focus_fsr=1): ACE's own FSR upscale dispatches at Native AA handed "
+                            "ace focus fsr: on (ace_focus_fsr, on by default; 0 turns it off): ACE's own FSR upscale "
+                            "dispatches at Native AA handed "
                             "to the core's focus AA (its FSR on each focus view, the Focus views mode the player's); "
                             "below Native AA the focus views stop with a notice; the jitter ACE tells FSR handed x "
                             "%.2f in x (%.0f%% drawn), x %.2f in y (ace_focus_fsr_jitter_flip=%u: %s); the restart "
@@ -1833,6 +1883,10 @@ public:
                             reaches(t, &SqvfrD3D12MultiView::focus_aa_restart) ? "offered"
                                                                                : "NOT offered (an older core)");
                     }
+                } else {
+                    simqvfr::log_line(
+                        "ace focus fsr: off (ace_focus_fsr=0): ACE's own FSR isn't handed to the core's focus AA and "
+                        "its FSR calls aren't hooked (the focus views get no anti-aliasing under ACE's FSR)");
                 }
                 if (focusAa) {
                     simqvfr::logf(
@@ -1877,10 +1931,10 @@ public:
                     (start.stages & SQVFR_MV12_STAGE_DLSS) ? 1 : 0, s.boxFraction * 100, s.pixelScale);
             }
         }
-        if (!mv.table && read_uint(ini, L"ace_focus_fsr", 0) != 0)
+        if (!mv.table && read_uint(ini, L"ace_focus_fsr", 1) != 0)
             simqvfr::log_line(
-                "ace focus fsr: ace_focus_fsr=1 ignored: it needs ACE's multi-view path running (the lines above say "
-                "why it isn't)");
+                "ace focus fsr: not used (ace_focus_fsr on, the default): it needs ACE's multi-view path running (the "
+                "lines above say why it isn't)");
         if (focusAa && !mv.table && !aaSet) {  // (a default of the multi-view path, which didn't start: dropped)
             focusAa = focusDlss = false;
             simqvfr::log_line(
@@ -1997,6 +2051,8 @@ public:
                 sd.fenceValue = 0;
             }
             const bool on = reaches(mv.table, &SqvfrD3D12MultiView::session) && mv.table->session(s.device, s.queue);
+            noticeDevice = s.device;
+            if (s.ini) noticeGuardPercent = std::min(read_uint(s.ini, L"ace_multiview_vram_guard_percent", 85), 100u);
             simqvfr::logf("ace multiview: session %s", on ? "started" : "refused (the service's line above says why)");
             // The player's saved Focus views mode from the start (the menu's live changes come through set_size).
             static bool savedSaid = false;
@@ -2211,10 +2267,17 @@ public:
             const bool fsrCalls = gameFsrCalls.load(std::memory_order_relaxed);
             const auto fsrFocus = static_cast<ace::FsrFocus>(fsrFocusNow.load(std::memory_order_relaxed));
             out.gameAa = ace::game_aa_of(raw.msaa, raw.dlssSeen, noDlss, fsrCalls, fsrFocus);
-            // (one line when the word changes, bounded: what the menu's Focus views row and notes follow)
-            static std::atomic<int32_t> saidAa{-1};
-            static std::atomic<uint32_t> aaLines{0};
-            if (saidAa.exchange(out.gameAa) != out.gameAa && aaLines.fetch_add(1) < 24)
+            // (one line when the word changes between said words, and the first "not said": a menu-to-track trip,
+            // DLSS -> not said -> DLSS, spends nothing; bounded: what the menu's Focus views row and notes follow)
+            static std::mutex wordLock;
+            static int32_t loggedAa = -1;
+            static bool unsaidLogged = false;
+            static uint32_t aaLines = 0;
+            std::lock_guard<std::mutex> wordHold(wordLock);
+            const bool say = out.gameAa != SQVFR_GAME_AA_UNKNOWN ? out.gameAa != loggedAa : !unsaidLogged;
+            if (say && out.gameAa != SQVFR_GAME_AA_UNKNOWN) loggedAa = out.gameAa;
+            if (say && out.gameAa == SQVFR_GAME_AA_UNKNOWN) unsaidLogged = true;
+            if (say && line_budget(aaLines, 24, "ace multiview: menu word"))
                 simqvfr::logf(
                     "ace multiview: menu word: the game's anti-aliasing told the core as %d (0 not said, 1 DLSS, 2 "
                     "MSAA, 3 FSR, 4 FSR at Native AA, 5 FSR below it): MSAA resolves %d, DLSS evaluating %d, no-DLSS "

@@ -314,6 +314,27 @@ void misc_checks() {
         static_cast<unsigned long long>(booked >> 20), static_cast<unsigned long long>(offBooked),
         static_cast<unsigned long long>(onTime >> 20), static_cast<unsigned long long>(early), pass ? "PASS" : "CHECK");
     check(pass, "fsr misc: budget skipped, memory booked from AMD's answer and given back when really gone, words");
+    // Control for the menu word: the rule before (the handover's state said only with ACE's FSR calls seen and the
+    // no-DLSS hold met) on the drive's menu state (handover at Native AA, the hold still waiting, the calls not read):
+    // not said, which the menu shows as DLAA; the rule now says FSR at Native AA.
+    const auto oldWord = [](bool msaa, bool dlssSeen, N noDlss, bool calls, F fsr) {
+        if (msaa) return SQVFR_GAME_AA_MSAA;
+        if (dlssSeen) return SQVFR_GAME_AA_DLSS;
+        if (calls && noDlss == N::kHeld)
+            return fsr == F::kNative  ? SQVFR_GAME_AA_FSR_NATIVE
+                   : fsr == F::kBelow ? SQVFR_GAME_AA_FSR_BELOW
+                                      : SQVFR_GAME_AA_FSR;
+        return SQVFR_GAME_AA_UNKNOWN;
+    };
+    const int oldSays = oldWord(false, false, N::kWaiting, false, F::kNative),
+              nowSays = ace::game_aa_of(false, false, N::kWaiting, false, F::kNative);
+    std::printf(
+        "ace fsr-focus gate misc word control: the handover at Native AA, the hold waiting: the rule before says %d, "
+        "the rule now %d -> %s\n",
+        oldSays, nowSays,
+        oldSays == SQVFR_GAME_AA_UNKNOWN && nowSays == SQVFR_GAME_AA_FSR_NATIVE ? "FAIL as it must" : "CHECK");
+    check(oldSays == SQVFR_GAME_AA_UNKNOWN && nowSays == SQVFR_GAME_AA_FSR_NATIVE,
+          "fsr misc word control: the rule before left the handover's word unsaid while the hold waited");
     // Control: the rules before on the same inputs: the budget reserved under FSR; the booking given back at the
     // release (8 frames before the context is gone); and the booking taken out with the guard off (never booked).
     const bool oldReserves = ace::ngx_budget_needed_before(true, true);

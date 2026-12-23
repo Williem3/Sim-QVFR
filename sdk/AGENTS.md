@@ -1117,9 +1117,9 @@ pass and switches them in. What each side does:
   and Native AA) or `SQVFR_GAME_AA_FSR_BELOW` (the note asks for Native AA). Lines: `d3d12 multiview: focus aa: focus
   view E: FSR context WxH -> OxP: AMD's memory query says N MB, booked with the memory guard (...)`, `focus aa: focus
   view E's trigger is the game's own FSR dispatch: its vectors x X,Y ...`, `focus aa: the mod says the game's upscaler
-  changed: ...`. ACE's mod: `[experiment] ace_focus_fsr=1` (off by default; ACE's FSR jitter handed as told, which
-  equals the jitter the core measures from the drawn projections; `ace_focus_fsr_jitter_flip=1` negates it, the sign
-  before), lines `ace focus fsr: ...`. Your game's sign: compare `told` and `measured` in the core's `focus aa: focus
+  changed: ...`. ACE's mod: `[experiment] ace_focus_fsr` (on by default, `0` turns it off with its FSR hooks;
+  ACE's FSR jitter handed as told, which equals the jitter the core measures from the drawn projections;
+  `ace_focus_fsr_jitter_flip=1` negates it, the sign before), lines `ace focus fsr: ...`. Your game's sign: compare `told` and `measured` in the core's `focus aa: focus
   view E jitter: told X,Y eye px, measured X,Y` line; they must agree.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers

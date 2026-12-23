@@ -1,4 +1,4 @@
-// ACE's own FSR handed to the core's focus AA ([experiment] ace_focus_fsr, off by default): with ACE's FSR at Native AA
+// ACE's own FSR handed to the core's focus AA ([experiment] ace_focus_fsr, on by default; 0 off): with ACE's FSR at Native AA
 // each of its upscale dispatches (probe/game_fsr.h's observer) arms the core's FSR on that eye's focus view, so the
 // Focus views modes (Native AA down to Performance) are the player's, as under ACE's DLSS at DLAA. Below Native AA the
 // focus views stop (ACE's render-size targets get none), with a headset notice. The pure rules (focus_images.cpp uses

@@ -23,6 +23,7 @@
 #include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
+#include "quad/views4_layout.h"
 #include "engine/multiview/focus_cap.h"
 #include "test_util.h"
 
@@ -1091,8 +1092,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 const bool fullOk = belowFull == L"Native AA" && dlssFull == L"DLAA" && unsaidFull == L"DLAA" &&
                                     nativeLow == L"Performance (50%)";
                 std::printf(
-                    "settings menu gate four views focus 100%% step: FSR below '%ls', DLSS '%ls', not said '%ls', FSR "
-                    "at 50%% '%ls' -> %s\n",
+                    "settings menu gate four views focus 100%% step (pins the row's existing words, no control): FSR "
+                    "below '%ls', DLSS '%ls', not said '%ls', FSR at 50%% '%ls' -> %s\n",
                     belowFull.c_str(), dlssFull.c_str(), unsaidFull.c_str(), nativeLow.c_str(),
                     fullOk ? "PASS" : "CHECK");
                 check(fullOk, "four views: the 100% step says Native AA under the game's FSR, DLAA under its DLSS");
@@ -1122,6 +1123,48 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                             ruleDensity.c_str(), ruleNow ? "FAIL as it must" : "CHECK");
                 check(densityOk && ruleNow,
                       "four views: Focus density says '(N% now)' only when the core draws the focus smaller");
+                // The Periphery line beside it (live eyes, the periphery at its launch size): the focus views take no
+                // room from it on four views, so no "(N% now)" and no "lower Focus density to make room" note; the
+                // stats under the core's cap count what is drawn (centre PPD and pixels at 172%, not 200%). Control:
+                // the rule before (views4_fit with the launch-clamped focus, as 033fa039 ran it) caps the periphery by
+                // room, and its stats took the asked 200%.
+                const auto live_eyes = [](SettingsMenu m) {
+                    m.launch.peripheryNextStart = false, m.launch.peripheryDown = true;
+                    m.peripheryHold = PeripheryHold::None;
+                    m.values.periphery = static_cast<int>(m.launch.outer);
+                    m.launch.nativePpd = 20, m.launch.nativeWidth = m.launch.nativeHeight = 2000;
+                    return m;
+                };
+                SettingsMenu perTex = live_eyes(texFull), perCap = live_eyes(sliceCap);
+                go(perTex, MenuPage::Picture);
+                pick(perTex, MenuItem::Periphery);
+                const std::wstring perLine = line_of(perTex, MenuItem::Periphery).value;
+                const bool roomNote = noted(perTex, L"to make room");
+                const MenuStats texStats = menu_stats(perTex), capStats = menu_stats(perCap);
+                const bool perOk = perLine == std::to_wstring(perTex.values.periphery) + L"%" && !roomNote &&
+                                   texStats.centerPpd == 40 && capStats.centerPpd == 34 &&
+                                   capStats.renderedPixels < texStats.renderedPixels;
+                std::printf(
+                    "settings menu gate four views periphery beside it: periphery '%ls', make-room note=%d; centre PPD "
+                    "%d at 100%% of asked, %d capped in slice 1; rendered %.2f MP vs %.2f MP -> %s\n",
+                    perLine.c_str(), roomNote ? 1 : 0, texStats.centerPpd, capStats.centerPpd,
+                    texStats.renderedPixels / 1e6, capStats.renderedPixels / 1e6, perOk ? "PASS" : "CHECK");
+                const MenuLaunch& pl = perTex.launch;
+                const MenuValues& pv = perTex.values;
+                const Views4Fit before =
+                    views4_fit(views4_layout(pl.outer / 100, pl.focusWidth / 100, pl.focusHeight / 100,
+                                             pl.cropWidth / 100, pl.cropHeight / 100),
+                               pv.periphery / 100.0, pv.density * pv.width / 1e4, pv.density * pv.height / 1e4,
+                               pv.crop_width() / 100, pv.crop_height() / 100);
+                const int beforePpd = static_cast<int>(std::lround(pl.nativePpd * pv.density / 100));
+                const bool beforeWrong = before.outerCapped && before.outerByRoom && beforePpd != capStats.centerPpd;
+                std::printf(
+                    "settings menu gate four views periphery beside it control: the rule before caps the periphery at "
+                    "%.0f%% by room=%d, centre PPD %d under the core's cap -> %s\n",
+                    before.outer * 100, before.outerByRoom ? 1 : 0, beforePpd,
+                    beforeWrong ? "FAIL as it must" : "CHECK");
+                check(perOk && beforeWrong,
+                      "four views: the periphery keeps its room beside a large focus; stats count what is drawn");
             }
             // The cap's rule (engine/multiview/focus_cap.h): published and logged at each change, the headset notice
             // the first MSAA cap of a session only; a cap while focus textures are being made ("passing") counts only

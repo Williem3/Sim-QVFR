@@ -152,6 +152,51 @@ void focus_textures_notice_checks() {
     std::printf("ace gate focus-textures-notice cause control: the rule before: a mode's set shown=%d -> %s\n",
                 oldShown ? 1 : 0, oldShown ? "FAIL as it must" : "CHECK");
     check(causeOk && oldShown, "focus textures notice: the memory notice for the focus size's own sets only");
+    // The MSAA drive's timeline, checked every 250 ms: a 2112 MB set past the guard at 0 s (shown), a 2424 MB set past
+    // it at 20 s that stays, the memory over the guard to the end (90 s): shown again once, at the gap's end (60 s),
+    // then nothing. Variant: at 40 s a set made that isn't past the guard and the memory fine again: dropped at 60 s,
+    // one notice. Control: the rule before (an event within the gap dropped for good) on the first timeline: one.
+    struct Timeline {
+        int shown = 0, late = 0, dropped = 0;
+        uint64_t lateAtMs = 0, heldMs = 0;
+    };
+    const auto timeline = [](bool goneAt40, bool oldRule) {
+        ace::FocusTexturesNoticeState st;
+        Timeline out;
+        uint64_t oldShownAt = 0;
+        bool oldShown = false;
+        uint64_t oldPast = 0;
+        for (uint64_t t = 0; t <= 90000; t += 250) {
+            ace::FocusTexturesReading r;
+            r.past = t >= 20000 ? 2 : 1;
+            r.made = goneAt40 && t >= 40000 ? 3 : r.past;
+            r.memoryKnown = true;
+            r.memoryPast = !(goneAt40 && t >= 40000);
+            if (oldRule) {  // (focus_textures_notice_step before the hold)
+                const bool more = r.past > oldPast;
+                oldPast = r.past;
+                if (more && !(oldShown && t - oldShownAt < 60000)) oldShown = true, oldShownAt = t, ++out.shown;
+                continue;
+            }
+            const ace::FocusTexturesNotice e = ace::focus_textures_notice_step(st, r, t);
+            out.shown += e == ace::FocusTexturesNotice::kMemory || e == ace::FocusTexturesNotice::kMemoryLate;
+            if (e == ace::FocusTexturesNotice::kMemoryLate) ++out.late, out.lateAtMs = t, out.heldMs = st.heldMs;
+            if (e == ace::FocusTexturesNotice::kMemoryDropped) ++out.dropped, out.heldMs = st.heldMs;
+        }
+        return out;
+    };
+    const Timeline stays = timeline(false, false), gone = timeline(true, false), before = timeline(false, true);
+    const bool heldOk = stays.shown == 2 && stays.late == 1 && stays.lateAtMs == 60000 && stays.heldMs == 40000 &&
+                        gone.shown == 1 && gone.late == 0 && gone.dropped == 1;
+    std::printf(
+        "ace gate focus-textures-notice held: a set past the guard 20 s after a notice, staying: shown %d (late %d at "
+        "%llu ms, held %llu ms); gone by 60 s: shown %d, dropped %d -> %s\n",
+        stays.shown, stays.late, static_cast<unsigned long long>(stays.lateAtMs),
+        static_cast<unsigned long long>(stays.heldMs), gone.shown, gone.dropped, heldOk ? "PASS" : "CHECK");
+    std::printf("ace gate focus-textures-notice held control: the rule before on the same timeline: shown %d -> %s\n",
+                before.shown, before.shown == 1 ? "FAIL as it must" : "CHECK");
+    check(heldOk && before.shown == 1,
+          "focus textures notice: a set past the guard within the gap shown at its end if it holds, else dropped");
 }
 
 // Frame generation without ACE's DLSS (game_aa.h, framegen_notice.h), checked every 250 ms as frame_end does. A run is a

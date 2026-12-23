@@ -933,6 +933,7 @@ AbPixels ab_pixels(const MenuValues& values) {
     SettingsMenu m;
     m.launch = menu_launch_sizes();
     m.values = values;
+    m.focusMode = menu.model.focusMode;  // (ACE's Four views: the core's cap, for the density it was given)
     const MenuStats s = menu_stats(m);
     AbPixels p;
     p.stockPixels = s.nativePixels;  // Stock: both eyes at the native size
