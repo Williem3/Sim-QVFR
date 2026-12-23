@@ -246,6 +246,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_msaa_trace(l.mvMsaaTrace);
     mv12::set_live_slice1_msaa(l.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(l.mvFocusTexturesMsaa);
+    mv12::set_shadow_dump(l.mvShadowDump);             // (logs a change itself: "... shadow dump")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)
     mv12::set_focus_group(l.mvFocusGroup);  // (logs a change itself: "d3d12 multiview: focus groups")
     mv12::set_focus_quality_keys(l.mvFocusUpscale, l.mvFocusJitter, l.mvFocusMip);  // (logs a change itself)

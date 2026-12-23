@@ -24,6 +24,8 @@ void set_resolve_census(bool on);
 void set_msaa_trace(bool on);
 void set_live_slice1_msaa(bool on);
 void set_focus_textures_msaa(bool on);
+// [experiment] ace_multiview_shadow_dump (live): d3d12_multiview.h's.
+void set_shadow_dump(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

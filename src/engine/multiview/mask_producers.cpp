@@ -21,6 +21,7 @@
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/screen_masks.h"
+#include "engine/multiview/shadow_dump.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -668,6 +669,7 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
     } done{t0};
     const std::shared_ptr<const RootShape> shape = s.gfxRoot ? shape_of(s.gfxRoot) : nullptr;
     if (!shape) return why = "a mask producer whose root signature wasn't seen made: eye only", false;
+    if (s.targetRoomsN) shadow_dump_note(0, s.targetRooms[0]);  // ([experiment] ace_multiview_shadow_dump: its mask)
     std::vector<uint32_t> remade;  // the mapped bindings found as room reads in a table remade below
     for (UINT i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& ts = shape->params[i];
@@ -681,7 +683,15 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
             ViewRec rec;
             if (!heap || base + k >= heap->count || !rec_of(heap->ids[base + k].load(std::memory_order_relaxed), rec))
                 return why = "a mask producer with a descriptor of its tables not recorded: eye only", false;
-            if (rec.kind != 1 || !rec.resource || !room_of(rec.resource)) continue;
+            if (rec.kind != 1 || !rec.resource || !room_of(rec.resource)) {
+                if (shadowDumpOn.load(std::memory_order_relaxed) && rec.kind == 1 && rec.resource)
+                    for (const TableShape::SrvRange& r : ts.srvRanges)  // (an eye-size read at the eye-atlas UV)
+                        if (k >= r.offset && k - r.offset < r.count &&
+                            std::find(m.mapped.begin(), m.mapped.end(), r.space << 16 | (r.base + k - r.offset)) !=
+                                m.mapped.end())
+                            shadow_dump_note(2, rec.resource);
+                continue;
+            }
             uint32_t binding = UINT32_MAX;
             for (const TableShape::SrvRange& r : ts.srvRanges)
                 if (k >= r.offset && k - r.offset < r.count) binding = r.space << 16 | (r.base + k - r.offset);
@@ -692,6 +702,7 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
                        false;
             // (under MSAA a depth made from the multisampled one: its slice 1 filled first, or the producer refused)
             if (!mask_producer_room(l, s, rec.resource, binding, heap, why)) return false;
+            shadow_dump_note(1, rec.resource);  // ([experiment] ace_multiview_shadow_dump: the depth it reads)
             roomReads = true;
             remade.push_back(binding);
         }
