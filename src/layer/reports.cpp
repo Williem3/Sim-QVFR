@@ -37,7 +37,7 @@ namespace {
 SessionStint stint;
 std::vector<float> stintIntervals;
 uint64_t stintSlow = 0;
-uint64_t stintGenerated = 0;  // framegen_generated_total at the last window, for this window's difference
+FramegenTotals stintFramegen;  // framegen_totals at the last window, for this window's differences
 int64_t stintWindowStart = 0;
 
 }  // namespace
@@ -152,6 +152,7 @@ void report_load(double frameMs) {
     summary.cpuMs = threads.valid && threads.renderPercent >= 0 ? threads.renderPercent / 100 * frameMs : -1;
     summary.cores = threads.valid ? threads.processPercent / 100 : -1;
     summary.threadMs = threads.valid ? threads.busiestPercent / 100 * frameMs : -1;
+    summary.gpuGame = gpu.valid ? gpu.game : -1;
     if (!gpu.valid && !threads.valid)
         return;
     char gpuText[192] = "GPU load unknown", cpuText[256] = "threads unknown", shown[512] = "";
@@ -424,13 +425,16 @@ void write_session_summary(double layerMs) {
     const bool menuOpen = stintWindowStart == 0 || menu.visible || menu.hideAt >= stintWindowStart;
     stintWindowStart = qpc_now();
     stint_key_init();
-    // Every call, before the early return below: the next window's difference starts here.
-    const uint64_t generated = framegen_generated_total();
-    const uint64_t windowGenerated = generated >= stintGenerated ? generated - stintGenerated : 0;
-    stintGenerated = generated;
+    // Every call, before the early return below: the next window's differences start here.
+    const FramegenTotals fgNow = framegen_totals();
+    const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : 0; };
+    const uint64_t windowGenerated = stint_generated(since(fgNow.coreSlots, stintFramegen.coreSlots),
+                                                     since(fgNow.pacedGame, stintFramegen.pacedGame),
+                                                     since(fgNow.pacedShown, stintFramegen.pacedShown));
+    stintFramegen = fgNow;
     stint.add(stintGeneration.load(std::memory_order_relaxed), menuOpen,
               {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy,
-               summary.cores, summary.threadMs, windowGenerated});
+               summary.cores, summary.threadMs, windowGenerated, summary.gpuGame});
     if (summary.fps <= 0 || !stint.known())
         return;  // nothing new for the record: the last stint's numbers stay
     const StintNumbers st = stint.numbers();
@@ -500,6 +504,7 @@ void write_session_summary(double layerMs) {
         runtime_info(L"session_gpu_busy", number(s.gpuBusy, 0));
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
         runtime_info(L"session_budget_ms", number(st.budgetMs > 0 ? st.budgetMs : -1, 2));
+        runtime_info(L"session_gpu_need_ms", number(st.gpuNeedMs, 2));
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));

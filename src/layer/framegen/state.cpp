@@ -90,10 +90,11 @@ std::atomic<int64_t> iniAppliedNs{0};
 
 }  // namespace framegen_impl
 
-uint64_t framegen_generated_total() {
-    uint64_t game = 0, shown = 0;
-    framegen_paced::totals(game, shown);
-    return framegen_impl::fg.osdGenerated.load(std::memory_order_relaxed) + (shown > game ? shown - game : 0);
+FramegenTotals framegen_totals() {
+    FramegenTotals t;
+    t.coreSlots = framegen_impl::fg.osdGenerated.load(std::memory_order_relaxed);
+    framegen_paced::totals(t.pacedGame, t.pacedShown);
+    return t;
 }
 
 }  // namespace simqvfr::layer

@@ -145,9 +145,10 @@ enum class OsdBound { Unknown, None, Cpu, Gpu, Pacing };
 
 // Which of osd_summary's rules set `bound` (the log's why, osd_bound_reason). GpuFull: the whole GPU 95% busy;
 // CpuThreadFull: a thread at a full core on the frame's path; CpuThreadOver: late with that thread past the budget and
-// the GPU; CpuLate / GpuLate: late and not held in xrWaitFrame, the CPU's or the GPU's part the longer; PacingOver /
-// PacingHeld: over the budget with neither explaining it, or held and still past it; GpuTime / CpuTime: the fallback
-// from the GPU and CPU times alone. None: bound None or Unknown.
+// the GPU; CpuLate / GpuLate: late and not held in xrWaitFrame, the GPU's when the work it must do inside one budget
+// (the game's own per frame plus the rest's per refresh) is past the budget and longer than the CPU's time, else the
+// CPU's; PacingOver / PacingHeld: over the budget with neither explaining it, or held and still past it; GpuTime /
+// CpuTime: the fallback from the GPU and CPU times alone. None: bound None or Unknown.
 enum class OsdRule {
     None,
     GpuFull,
@@ -190,6 +191,9 @@ struct OsdSummary {
     double cpuHeadroom = 0, gpuHeadroom = 0;  // percent of the budget left (negative: over)
     OsdBound bound = OsdBound::Unknown;
     OsdRule rule = OsdRule::None;  // the rule that set `bound`
+    // What the GPU must get done inside one budget (quad/gpu_need.h: the game's own work per frame plus the rest's per
+    // refresh), and the game's part of it; -1 not known (the game's part: its share of the GPU not known).
+    double gpuNeedMs = -1, gpuNeedGameMs = -1;
 };
 OsdSummary osd_summary(const OsdInput& input);
 

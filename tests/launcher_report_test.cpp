@@ -501,6 +501,11 @@ int SIM_QVFR_TEST_MAIN() {
         check(titles(likely_causes(healthy, olderLayer)).find(L"over the frame's budget of 11.1 ms") !=
                   std::wstring::npos,
               "causes: no budget from an older layer, the refresh's period stands in");
+        RuntimeInfo withNeed = gpuLate;
+        withNeed.session.gpuNeedMs = 13.9;
+        check(titles(likely_causes(healthy, withNeed)).find(L"GPU needed 13.9 ms a frame") != std::wstring::npos &&
+                  titles(likely_causes(healthy, gpuLate)).find(L"GPU needed 14.4 ms a frame") != std::wstring::npos,
+              "causes: the GPU's need inside one budget when the layer gave it, its whole time otherwise");
         RuntimeInfo halfRate = fine;
         halfRate.session.limited = L"Pacing (the runtime ran the game at half rate)";
         halfRate.session.halfRatePercent = 8;

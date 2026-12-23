@@ -1103,17 +1103,18 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
             I18N(L"It adds about 0.8 ms to every frame's submission. If you don't use it for this game, switch it off in "
                  L"OpenXR layers."));
     if (session.limited == L"GPU") {
-        // Under 95% busy the layer's verdict came from late frames whose GPU time passed the frame's budget.
+        // Under 95% busy the layer's verdict came from late frames whose GPU work inside one budget passed it.
         const double budget = session.budgetMs > 0    ? session.budgetMs
                               : session.refreshHz > 0 ? 1000 / session.refreshHz
                                                       : -1;
-        if (session.gpuBusy >= 95 || session.gpuMs < 0 || budget <= 0)
+        const double gpuNeed = session.gpuNeedMs > 0 ? session.gpuNeedMs : session.gpuMs;
+        if (session.gpuBusy >= 95 || gpuNeed < 0 || budget <= 0)
             add(I18N(L"The GPU was busy all the time ({percent}%)"), {{L"percent", percent(session.gpuBusy)}},
                 I18N(L"This is the GPU's limit. Lower the outer resolution or the focus density, or the game's "
                      L"graphics settings."));
         else
             add(I18N(L"The GPU needed {gpu} ms a frame, over the frame's budget of {budget} ms"),
-                {{L"gpu", formatted(L"%.1f", session.gpuMs)}, {L"budget", formatted(L"%.1f", budget)}},
+                {{L"gpu", formatted(L"%.1f", gpuNeed)}, {L"budget", formatted(L"%.1f", budget)}},
                 I18N(L"This is the GPU's limit. Lower the outer resolution or the focus density, or the game's "
                      L"graphics settings."));
     }
