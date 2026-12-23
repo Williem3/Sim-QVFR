@@ -613,6 +613,8 @@ bool mask_producer_room(List* l, ListState& s, ID3D12Resource* r, uint32_t bindi
         read == ProducerRead::kFillFromMsDepth && mask_depth_fill(l, s, r, info, msDepth, dr, heap, fillWhy);
     if (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled))
         maskDepthRefused.fetch_add(1, std::memory_order_relaxed);
+    if (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled))
+        msaa_trace_fill(l, s, r, msDepth, fillWhy ? fillWhy : verdict);  // (ace_multiview_msaa_trace=1 only)
     {
         static std::mutex saidLock;
         static SeenOnce<uint64_t, 64> depthSaid;

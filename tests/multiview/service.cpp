@@ -7,6 +7,7 @@
 #include "multiview/live_eyes_dlaa_quality.h"
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/live_rows_queue.h"
+#include "multiview/msaa_census.h"
 
 namespace mv12test {
 

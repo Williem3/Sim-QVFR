@@ -821,6 +821,16 @@ void set_live_compute_pass(bool on);
 // hold, the key and the opt-in (frame and composition state, not a pass's), and our ring of constants running out
 // (kConstRoom: an eye call would read a constant not written).
 void set_live_holds_off(bool on);
+// The four views under the game's MSAA (recon: ace/multiview-msaa), live, 0 by default, each change logged:
+// [experiment] ace_multiview_resolve_census: each distinct ResolveSubresource / ResolveSubresourceRegion of the game's
+// named once ("d3d12 multiview: resolve census: first: ...", a fixed table, "table full" once) and a count each second.
+// [experiment] ace_multiview_msaa_trace: a refusal of the game's resolve made again for the focus views, or of the MSAA
+// depth fill, named once a reason with what the list had bound ("d3d12 multiview: msaa trace: ...").
+// [experiment] ace_multiview_live_slice1_msaa (a trial): slice-1 mode doesn't refuse multisampled rooms; the picture
+// may be wrong. Nothing of these adds work to the game's lists.
+void set_resolve_census(bool on);
+void set_msaa_trace(bool on);
+void set_live_slice1_msaa(bool on);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
