@@ -671,7 +671,12 @@ pass and switches them in. What each side does:
   indirect dispatch, targets mixing rooms and other textures, and our patch or clear refused where the call is
   recorded (a render pass, a bundle). Every hold line names its objects on the line itself. A part of a swapchain
   image copied out (after the eyes' frame: a mirror or the desktop) never holds: `... live eyes: a part of a swapchain
-  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. To see every
+  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. A texture of
+  the atlas's size that isn't a room, made this frame by a whole copy of a room (CopyTextureRegion with no box, or
+  CopyResource), holds the eyes as the room does (packed into the region): a part of it copied into an eye-size texture
+  is moved as a copy out of that room, `... live eyes: a part of P (a whole copy of room R this frame) copied into an
+  eye-size texture: moved as the room's, box l,t-r,b to x,y; <the copy>` (once per texture and box). One written by a
+  pass instead still holds: its layout isn't known. To see every
   hold of a drive at once, set `[experiment] ace_multiview_live_holds_off=1` (live, 0 by default, a diagnostic): a
   pass's hold is logged once a kind and not applied, the eyes stay live and the picture may be wrong: `... live eyes:
   holds not applied (...)` when set, then `... live eyes: hold not applied (ace_multiview_live_holds_off=1: the

@@ -746,6 +746,14 @@ void atlas_copy_checks() {
     std::printf("live-eyes gate atlas copy control: the old rule, the mirror held=%d -> %s\n", oldMirror,
                 oldMirror ? "FAIL as it must" : "CHECK");
     check(ok && oldMirror, "live eyes: a part copy out of an atlas texture held only into an eye's input");
+    // A whole copy of a room names the texture's contents for its frame and the next (a list across the edge).
+    const bool same = mv::live_carried_fresh(100, 100), next = mv::live_carried_fresh(100, 101);
+    const bool stale = mv::live_carried_fresh(100, 102), never = mv::live_carried_fresh(0, 1),
+               ahead = mv::live_carried_fresh(101, 100);
+    const bool fresh = same && next && !stale && !never && !ahead;
+    std::printf("live-eyes gate carried copy: same frame=%d, next=%d, two later=%d, never=%d, ahead=%d -> %s\n", same,
+                next, stale, never, ahead, fresh ? "PASS" : "CHECK");
+    check(fresh, "live eyes: a room's whole copy names its texture for that frame and the next only");
 }
 void restore_checks() {
     namespace ld = simqvfr::live_dlss;

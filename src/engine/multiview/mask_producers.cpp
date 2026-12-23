@@ -21,6 +21,7 @@
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/screen_masks.h"
+#include "engine/multiview/slice1_fresh.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -739,6 +740,17 @@ bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw
             return why = text, false;
         }
         sw.unmapped |= 1u << k;
+        // (live eyes: the eye's texture holds the eyes packed in the region, read here at the launch layout's UV)
+        if (LiveEyes le; live_list(s, le)) {
+            static SeenOnce<uint64_t, 64> liveSaid;
+            if (liveSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 1099511628211ull ^ b))
+                logf(
+                    "d3d12 multiview: live eyes: screen masks: pipeline %s, a mask producer: its focus twin reads t%u "
+                    "space%u at the launch layout's eye-atlas UV while the eyes are drawn into the region (launch "
+                    "%ux%u -> live %ux%u): if a pass cut to the region wrote that texture, its focus views read "
+                    "another place of it than at the launch size",
+                    pipeline_text(s.gamePso).c_str(), b & 0xffff, b >> 16, le.launchW, le.launchH, le.w, le.h);
+        }
         static SeenOnce<uint64_t, 64> unmappedSaid;
         if (unmappedSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 1099511628211ull ^ b) &&
             say(kSayMaskUnmapped, 32))

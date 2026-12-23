@@ -386,6 +386,7 @@ struct LiveCopyVerdict {
     bool move = false, eyeCopy = false, fromRoom = false, empty = false;
     bool atlasMirror = false;  // (a part of an atlas-size texture that isn't a room, into what isn't an eye's input)
     bool chainSource = false;  // (... of a swapchain image: after the eyes' frame, a mirror or the desktop)
+    ID3D12Resource* carried = nullptr;  // (... a whole copy of this room this frame: its eyes packed as the room's)
     UINT ox = 0, oy = 0;
     D3D12_BOX box{};
     ID3D12Resource* eyeTex = nullptr;
@@ -407,8 +408,27 @@ LiveCopyVerdict live_copy_verdict(const LiveEyes& le, const D3D12_TEXTURE_COPY_L
             AcquireSRWLockShared(&chainLock);
             v.chainSource = chainOf.count(src->pResource) != 0;
             ReleaseSRWLockShared(&chainLock);
-            if (!v.chainSource &&
-                live_atlas_copy_holds(sd.Width, sd.Height, dstTex, dd.Width, dd.Height, le.launchW, le.launchH))
+            const bool eyeInput = !v.chainSource && live_atlas_copy_holds(sd.Width, sd.Height, dstTex, dd.Width,
+                                                                          dd.Height, le.launchW, le.launchH);
+            v.carried = eyeInput ? live_carried_room(src->pResource) : nullptr;
+            if (v.carried) {  // (the room's layout: moved as a copy out of the room is, live_move_eye_copy)
+                if (src->SubresourceIndex || dst->SubresourceIndex) {
+                    v.why = "a mip past 0 of a room's whole copy or an eye texture copied by part";
+                    return v;
+                }
+                v.eyeCopy = v.fromRoom = true;
+                if (dd.SampleDesc.Count > 1 || (dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+                    planar_format(dd.Format))
+                    v.clearWhy = "an eye texture the region is copied into can't be cleared by a copy";
+                v.eyeTex = dst->pResource;
+                if (v.clearWhy || liveEyeCopyOld.load(std::memory_order_relaxed)) return v;
+                v.move = live_move_eye_copy(le, true, static_cast<uint32_t>(sd.Width), sd.Height,
+                                            static_cast<uint32_t>(dd.Width), dd.Height, x, y, box, v.ox, v.oy, v.box,
+                                            v.empty, v.why);
+                if (!v.move && !v.why) v.why = "an eye texture copy that can't be moved";
+                return v;
+            }
+            if (eyeInput)
                 v.why =
                     "a part of an eye-atlas texture that isn't a room copied out into an eye-size texture (an eye's "
                     "input: its copy can't be moved)";
@@ -459,6 +479,33 @@ LiveCopyVerdict live_copy_verdict(const LiveEyes& le, const D3D12_TEXTURE_COPY_L
     if (!v.move && !v.why) v.why = "a copy between rooms that can't be moved";
     return v;
 }
+// Atlas-size textures that aren't rooms made by a whole copy of a room (ACE's upscaler inputs: the scene colour, its
+// vectors and its mask copied whole, then each eye's half copied out): the room each was copied from and the frame.
+// A part of one copied into an eye-size texture moves as a copy out of that room, while the record is this frame's or
+// the last's (a later write by a pass isn't followed: the record ages out with the frame).
+SRWLOCK liveCarriedLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, std::pair<ID3D12Resource*, uint64_t>> liveCarried;
+void live_note_carried(ID3D12Resource* made, ID3D12Resource* room) {
+    if (!opts.liveEyes || !made || !room) return;
+    Room r;
+    if (room_of(made) || !room_of(room, &r)) return;
+    const D3D12_RESOURCE_DESC d = real_desc(made);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width != r.width || d.Height != r.height) return;
+    AcquireSRWLockExclusive(&liveCarriedLock);
+    if (liveCarried.size() > 256) liveCarried.clear();  // (textures released: the map never grows past a frame's)
+    liveCarried[made] = {room, frames.load(std::memory_order_relaxed)};
+    ReleaseSRWLockExclusive(&liveCarriedLock);
+}
+ID3D12Resource* live_carried_room(ID3D12Resource* r) {
+    AcquireSRWLockShared(&liveCarriedLock);
+    const auto it = liveCarried.find(r);
+    const std::pair<ID3D12Resource*, uint64_t> at =
+        it != liveCarried.end() ? it->second : std::pair<ID3D12Resource*, uint64_t>{};
+    ReleaseSRWLockShared(&liveCarriedLock);
+    return at.first && live_carried_fresh(at.second, frames.load(std::memory_order_relaxed)) && room_of(at.first)
+               ? at.first
+               : nullptr;
+}
 // A copy that names a part of a room (a box, or a place in it): between two rooms, its box and place moved into the
 // region (the focus views' copy, made apart, keeps the launch size's); a part copied to or from a texture that isn't
 // a room, a mip past 0, or a box that doesn't move to whole pixels holds the launch size from the next frame on, the
@@ -500,6 +547,23 @@ void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& 
                 v.chainSource ? "a swapchain image" : "an eye-atlas texture that isn't a room",
                 live_name_copy(dst, x, y, src, box).c_str());
         return;
+    }
+    if (v.carried && v.move) {
+        static std::mutex carriedLock;  // (once per texture and moved box: a new region says it again)
+        static SeenOnce<uint64_t, 64> carriedSaid;
+        const uint64_t key = (reinterpret_cast<uintptr_t>(src->pResource) * 1099511628211ull) ^
+                             (uint64_t{v.box.left} << 40 | uint64_t{v.box.right} << 20 | v.box.bottom);
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(carriedLock);
+            first = carriedSaid.first(key);
+        }
+        if (first)
+            logf(
+                "d3d12 multiview: live eyes: a part of %p (a whole copy of room %p this frame) copied into an eye-size "
+                "texture: moved as the room's, box %u,%u-%u,%u to %u,%u; %s",
+                static_cast<void*>(src->pResource), static_cast<void*>(v.carried), v.box.left, v.box.top, v.box.right,
+                v.box.bottom, v.ox, v.oy, live_name_copy(dst, x, y, src, box).c_str());
     }
     if (v.eyeCopy) {
         if (v.move) {

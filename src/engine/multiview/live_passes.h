@@ -37,6 +37,7 @@ const D3D12_RECT* live_clear_rects(ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE h, 
 extern std::atomic<uint64_t> liveEyeCopies, liveEyeClears;
 extern std::atomic<bool> liveEyeCopyOld;
 extern std::atomic<uint64_t> liveMovedCopies;
+ID3D12Resource* live_carried_room(ID3D12Resource* r);  // (a whole copy of a room this frame or the last: that room)
 void live_copy_move(ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT& x, UINT& y,
                     const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX*& box, D3D12_BOX& moved, bool& skip);
 extern std::mutex liveZeroLock;

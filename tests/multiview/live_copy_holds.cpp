@@ -10,7 +10,8 @@ namespace mv12test {
 // the eyes are live. A swapchain image's part (a mirror after the eyes' frame): left as it is, the region stays, the
 // line naming both sides. Control: the same texture not a swapchain image: held, the hold line naming both sides. The
 // census at the launch size names the copy that would hold (control: the census off, nothing named). The diagnostic
-// key (ace_multiview_live_holds_off=1): the same copy logged as not applied, the region stays.
+// key (ace_multiview_live_holds_off=1): the same copy logged as not applied, the region stays. A whole copy of a room
+// this frame, then an eye's half: moved as the room's.
 void live_copy_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
     const int logAt = log_print("d3d12 multiview: live eyes", 1 << 30);  // (its lines printed when a rung fails)
     mv::live_eyes_for_tests(true);
@@ -120,7 +121,77 @@ void live_copy_gate(Run& r, const mv::Geometry& g, const std::function<int(const
                 offLive ? 1 : 0, offSaid ? 1 : 0, offOk ? "PASS" : "CHECK");
     check(offOk, "live holds off: a pass's hold is logged and not applied");
     mv::set_live_holds_off(false);
-    if (!made || !chainOk || heldLive || !offOk) log_print("d3d12 multiview: live eyes", logAt);
+    // An atlas-size texture that is a whole copy of a room this frame (ACE's upscaler inputs: CopyTextureRegion for
+    // its colour, CopyResource for its vectors), then the right eye's half copied out: moved as the room's (the eye's
+    // region at e x the live width), the region stays. Control: no whole copy for two frames: an eye's input, held.
+    ComPtr<ID3D12Resource> room =
+        texture(kAtlasW, kEye, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    ComPtr<ID3D12Resource> carried =
+        texture(kAtlasW, kEye, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON);
+    const bool carriedMade = room && carried && mv::is_room(room.Get()) && !mv::is_room(carried.Get());
+    // (whole: 0 none, 1 CopyTextureRegion, 2 CopyResource; then the right eye's half into the eye-size texture)
+    auto carriedCopy = [&](int whole) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        D3D12_TEXTURE_COPY_LOCATION from{room.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            mid{carried.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            into{eye.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        from.SubresourceIndex = mid.SubresourceIndex = into.SubresourceIndex = 0;
+        if (whole == 1) r.list->CopyTextureRegion(&mid, 0, 0, 0, &from, nullptr);
+        if (whole == 2) r.list->CopyResource(carried.Get(), room.Get());
+        if (whole) {  // (written as a copy's destination, then read as a copy's source on the same list)
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {carried.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+        }
+        const D3D12_BOX right{kEye, 0, 0, 2 * kEye, kEye, 1};
+        r.list->CopyTextureRegion(&into, 0, 0, 0, &mid, &right);
+        r.list->Close();
+        ID3D12CommandList* lists[] = {r.list.Get()};
+        r.queue->ExecuteCommandLists(1, lists);
+        r.wait();
+    };
+    auto carriedFrames = [&](double share, int whole) {
+        mv::set_eye_region(share, share);
+        for (int i = 0; i < 6; ++i) {
+            mv::frame_from(g, 3.0, 0);
+            carriedCopy(whole);
+        }
+        mv::frame_from(g, 3.0, 0);
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        return st.hold == 0 && st.liveW && st.liveW < st.launchW;
+    };
+    char carriedNeedle[96];
+    std::snprintf(carriedNeedle, sizeof(carriedNeedle), "a part of %p (a whole copy of room %p this frame)",
+                  static_cast<void*>(carried.Get()), static_cast<void*>(room.Get()));
+    // (the right eye's region: from x = the live width, its size the live eye's, into the texture's top left)
+    auto moved_box = [&]() {
+        const mv::LiveEyesState st = mv::live_eyes_state();
+        char want[64];
+        std::snprintf(want, sizeof(want), "box %u,0-%u,%u to 0,0", st.liveW, 2 * st.liveW, st.liveH);
+        return log_last_here(carriedNeedle).find(want) != std::string::npos;
+    };
+    mv::set_live_constants({other});
+    const bool regionLive = carriedFrames(0.75, 1);
+    const bool regionMoved = moved_box();
+    mv::set_live_constants({other});
+    const bool resourceLive = carriedFrames(0.5, 2);
+    const bool resourceMoved = moved_box();
+    const bool carriedOk = carriedMade && regionLive && regionMoved && resourceLive && resourceMoved;
+    std::printf(
+        "d3d12 multiview gate live-copy carried: a whole copy of a room, then the right eye's half: by "
+        "CopyTextureRegion live=%d moved=%d, by CopyResource live=%d moved=%d -> %s\n",
+        regionLive ? 1 : 0, regionMoved ? 1 : 0, resourceLive ? 1 : 0, resourceMoved ? 1 : 0,
+        carriedOk ? "PASS" : "CHECK");
+    check(carriedOk, "live copy: a room's whole copy's eye half moves as the room's, the region stays");
+    mv::set_live_constants({other});
+    const bool staleLive = carriedFrames(0.75, 0);
+    std::printf("d3d12 multiview gate live-copy carried control: no whole copy in the frame, live=%d -> %s\n",
+                staleLive ? 1 : 0, !staleLive ? "FAIL as it must" : "CHECK");
+    check(!staleLive, "live copy: the control: without the frame's whole copy the eye's input holds");
+    if (!made || !chainOk || heldLive || !offOk || !carriedOk || staleLive)
+        log_print("d3d12 multiview: live eyes", logAt);
     errors("live copy");
     mv::set_live_constants({});
     mv::set_eye_region(1, 1);
