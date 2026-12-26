@@ -262,28 +262,12 @@ void frame_capture_poll() {
     }
 }
 
-void cpu_profile_poll() {
-    if (!experiment.cpuProfile)
-        return;
-    const bool running = cpu_profile_running();
-    if (profileNotice.wasRunning && !running)
-        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
-    profileNotice.wasRunning = running;
-    if (profileNotice.until && qpc_now() >= profileNotice.until) {
-        profileNotice.until = 0;
-        menu.model.notice.clear();
-        menu.dirty = true;
-    }
-    const bool held = hotkey_held(HotkeyAction::CpuCapture);
-    const bool pressed = held && !cpuProfileHotkeyHeld;
-    cpuProfileHotkeyHeld = held;
-    // cpu_profile_frame=0 is no capture by itself, not one at the session's first frame.
-    if (!pressed && (experiment.cpuProfileFrame == 0 || endFrames != experiment.cpuProfileFrame))
-        return;
-    if (cpu_profile_running()) {
-        log_line("cpu profile: a capture is running already");
-        return;
-    }
+namespace {
+
+bool cpuProfileArmed = false;
+uint64_t cpuProfileArmedFrame = 0;
+
+bool start_cpu_profile_now() {
     // The render thread (this one), ACE's game and physics threads by name (busy or not at this moment: a
     // capture started on a loading screen still gets them), then the busiest others.
     CpuProfileRequest request;
@@ -299,12 +283,55 @@ void cpu_profile_poll() {
             request.threads.push_back(all[i].id);
             ++added;
         }
-    if (cpu_profile_start(request)) {
-        profileNotice.wasRunning = true;
+    if (!cpu_profile_start(request))
+        return false;
+    profileNotice.wasRunning = true;
+    return true;
+}
+
+}  // namespace
+
+void cpu_profile_poll() {
+    if (!experiment.cpuProfile)
+        return;
+    const bool running = cpu_profile_running();
+    if (profileNotice.wasRunning && !running)
+        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
+    profileNotice.wasRunning = running;
+    if (profileNotice.until && qpc_now() >= profileNotice.until) {
+        profileNotice.until = 0;
+        menu.model.notice.clear();
+        menu.dirty = true;
+    }
+    // Wait until the start notice hides before sampling so the open settings menu does not contaminate the capture (#200).
+    if (cpuProfileArmed) {
+        if (endFrames < cpuProfileArmedFrame) {
+            // New session started before the armed capture began: drop the stale request.
+            cpuProfileArmed = false;
+        } else if (!menu.visible || !experiment.views4) {
+            cpuProfileArmed = false;
+            start_cpu_profile_now();
+        }
+    }
+    const bool held = hotkey_held(HotkeyAction::CpuCapture);
+    const bool pressed = held && !cpuProfileHotkeyHeld;
+    cpuProfileHotkeyHeld = held;
+    // cpu_profile_frame=0 is no capture by itself, not one at the session's first frame.
+    if (!pressed && (experiment.cpuProfileFrame == 0 || endFrames != experiment.cpuProfileFrame))
+        return;
+    if (cpu_profile_running() || cpuProfileArmed) {
+        log_line("cpu profile: a capture is running already");
+        return;
+    }
+    if (experiment.views4) {
+        cpuProfileArmed = true;
+        cpuProfileArmedFrame = endFrames;
         profile_notice(lang::trf(L"CPU capture: {seconds} s, keep driving",
                                   {{L"seconds", std::to_wstring(experiment.cpuProfileSeconds)}}),
-                       4000);
+                       2500);
+        return;
     }
+    start_cpu_profile_now();
 }
 
 }  // namespace simqvfr::layer
