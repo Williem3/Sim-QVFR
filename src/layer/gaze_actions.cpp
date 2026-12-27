@@ -1,5 +1,5 @@
 // Eye gaze through OpenXR actions: head spaces, the reference-space hooks, the menu's controller profiles,
-// the gaze action set, and the PollEvent and SyncActions hooks.
+// the gaze action set, and the PollEvent hook. (Its syncs: gaze_sync.cpp.)
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -156,7 +156,7 @@ void gaze_init(XrInstance instance, bool extensionEnabled) {
         // Handles and suggestions belong to one instance. ACE creates a short-lived instance before its
         // real one, and an action from the destroyed instance in the real one's suggestion made the
         // Pimax runtime read freed memory in xrSuggestInteractionProfileBindings (start-up crash).
-        std::lock_guard guard(gaze.mutex);
+        std::scoped_lock guard(gaze.syncMutex, gaze.mutex);
         gaze.instance = XR_NULL_HANDLE;
         gaze.set = XR_NULL_HANDLE;
         gaze.action = gaze.menuToggle = gaze.menuNavigate = XR_NULL_HANDLE;
@@ -168,9 +168,8 @@ void gaze_init(XrInstance instance, bool extensionEnabled) {
         gaze.profileSuggested.clear();
         gaze.suggested = gaze.attached = gaze.syncsOwn = false;
         attachedAlone = false;
-        gaze.appSyncs = gaze.lapseSyncs = 0;
-        gaze.appSyncQpc = 0;
-        gaze.appSets.clear();
+        gaze.querySet = XR_NULL_HANDLE;
+        gaze_sync_reset();
         gaze.space = XR_NULL_HANDLE;
         gaze.extensionEnabled = extensionEnabled;
     }
@@ -386,6 +385,7 @@ void gaze_session_state(XrSessionState state) {
     bool focusedFirst = false, visibleFirst = false;
     {
         std::lock_guard guard(gaze.mutex);
+        if (gaze.sessionState != state) gaze.sync.changed();  // actions turn active and inactive with the focus
         gaze.sessionState = state;
         if (state == XR_SESSION_STATE_FOCUSED) {
             focusedFirst = !gaze.everFocused;
@@ -533,80 +533,6 @@ XrResult XRAPI_CALL layerPollEvent(XrInstance instance, XrEventDataBuffer* event
     }
     gaze_unfocused_check();
     return r;
-}
-
-namespace {
-
-// The game's last xrSyncActions this long ago: it has stopped. Well over a slow frame or a hitch, as a sync by the
-// layer takes the "changed since the last sync" flags of the game's own actions.
-constexpr int64_t kGameSyncLapseMs = 250;
-
-}  // namespace
-
-bool layer_syncs_actions(int64_t now) {
-    if (gaze.appSyncs == 0)
-        return true;
-    // Not FOCUSED: every action is inactive whoever syncs, and many games don't sync then.
-    return gaze.sessionState == XR_SESSION_STATE_FOCUSED && now - gaze.appSyncQpc >= qpc_ms(kGameSyncLapseMs);
-}
-
-void sync_actions(XrSession session) {
-    if (gaze.appSyncs > 0 && gaze.lapseSyncs++ == 0)
-        logf("gaze: the game stopped syncing its actions (%llu syncs, none for %lld ms): the layer syncs them itself, "
-             "its own set with the game's %zu",
-             static_cast<unsigned long long>(gaze.appSyncs), static_cast<long long>(kGameSyncLapseMs),
-             gaze.appSets.size());
-    std::vector<XrActiveActionSet> sets = gaze.appSets;
-    sets.push_back({gaze.set, XR_NULL_PATH});
-    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
-    sync.countActiveActionSets = static_cast<uint32_t>(sets.size());
-    sync.activeActionSets = sets.data();
-    if (XR_FAILED(next.SyncActions(session, &sync)) && !gaze.appSets.empty()) {
-        gaze.appSets.clear();  // until the game syncs again
-        sync.countActiveActionSets = 1;
-        sync.activeActionSets = &sets.back();
-        next.SyncActions(session, &sync);
-    }
-}
-
-// A set the game destroys is not synced any more by sync_actions.
-XrResult XRAPI_CALL layerDestroyActionSet(XrActionSet set) {
-    std::lock_guard guard(gaze.mutex);
-    std::erase_if(gaze.appSets, [set](const XrActiveActionSet& a) { return a.actionSet == set; });
-    return next.DestroyActionSet(set);
-}
-
-XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo* info) {
-    std::lock_guard guard(gaze.mutex);
-    if (!gaze.attached || !info)
-        return next.SyncActions(session, info);
-    ++gaze.appSyncs;
-    gaze.appSyncQpc = qpc_now();
-    gaze.appSets.assign(info->activeActionSets, info->activeActionSets + info->countActiveActionSets);
-    if (!gaze.syncLogged) {  // what the game syncs: a subaction path other than null leaves that set's other actions out
-        gaze.syncLogged = true;
-        std::string list;
-        for (uint32_t i = 0; i < info->countActiveActionSets; ++i) {
-            const XrActiveActionSet& a = info->activeActionSets[i];
-            char entry[64];
-            std::snprintf(entry, sizeof(entry), "%s%p ", i ? ", " : "", static_cast<void*>(a.actionSet));
-            list += entry;
-            list += a.subactionPath == XR_NULL_PATH ? std::string("(all)") : path_name(gaze.instance, a.subactionPath);
-        }
-        logf("gaze: the game syncs %u action set(s): %s; next %p", info->countActiveActionSets, list.c_str(), info->next);
-    }
-    std::vector<XrActiveActionSet> sets(info->activeActionSets, info->activeActionSets + info->countActiveActionSets);
-    sets.push_back({gaze.set, XR_NULL_PATH});
-    XrActionsSyncInfo merged = *info;
-    merged.countActiveActionSets = static_cast<uint32_t>(sets.size());
-    merged.activeActionSets = sets.data();
-    const XrResult r = next.SyncActions(session, &merged);
-    if (XR_FAILED(r) && !gaze.syncFailLogged) {
-        gaze.syncFailLogged = true;
-        logf("gaze: the game's xrSyncActions with the layer's set failed (%d; the game's %u set(s)); synced without it",
-             r, info->countActiveActionSets);
-    }
-    return XR_SUCCEEDED(r) ? r : next.SyncActions(session, info);
 }
 
 }  // namespace simqvfr::layer

@@ -1155,7 +1155,7 @@ int SIM_QVFR_TEST_MAIN() {
         {  // A game that syncs for a moment and then stops for good (OpenComposite once it has found a controller).
             const XrSession session = reinterpret_cast<XrSession>(static_cast<uintptr_t>(0x5e5));
             const auto counts = [] {
-                std::lock_guard guard(gaze.mutex);
+                std::lock_guard guard(gaze.syncMutex);  // held around every runtime sync
                 return std::pair{input.syncs, input.syncedSets};
             };
             const auto last_game_sync = [](int64_t msAgo, XrSessionState state) {
