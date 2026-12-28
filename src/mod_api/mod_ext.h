@@ -127,7 +127,8 @@ typedef struct SqvfrExtNotice {
 } SqvfrExtNotice;
 
 /* LMU's dash digits (engine/screen_changes.h): the multi-view shader service's slot twins get their screen mark twins
- * (engine/multi_view_shaders.h mvr_probe_screen_mark_twins), asked for before the service is installed. */
+ * (engine/multi_view_shaders.h mvr_probe_screen_mark_twins), asked for before the service is installed. Not in the public
+ * tables: the marks travel in the car slots' target and LMU's own pass, which no public entry hands a mod yet. */
 #define SQVFR_EXT_SCREEN_MARKS "sqvfr.screen_marks"
 #define SQVFR_EXT_SCREEN_MARKS_VERSION 1u
 typedef struct SqvfrExtScreenMarks {

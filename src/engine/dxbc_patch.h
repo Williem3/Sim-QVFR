@@ -313,11 +313,11 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
 // `maskResource` with the sample's own coordinates and sampler, `lodBias` mips coarser (negative: finer; -1 by default:
 // half a pixel's footprint, measured best for still text beside a change: tests/ngx_dash_check.cpp; at a site with a
 // texel offset, at the game's own mip, where the offset means the same texels), when that texture's register is the one
-// a uint buffer at `selectorResource` names (its first element; any other value: no look). Above `threshold`, `markBit` is ORed into the slot word. The slot word is kept in a temp from
-// the slot's load on and written to o<slotReg>.x before each ret; the shader's colour and everything else it writes stay
-// as they were. Refused: not a pixel shader, no slot load (o<slotReg>.x written once by an ld), no such sample, the
-// mask's or the selector's register declared, shader model 5.1. Other samples of a 2D texture (sample_d, comparisons,
-// gathers) mark nothing (`leftAlone`).
+// a uint buffer at `selectorResource` names (its first element; any other value: no look). Above `threshold`, `markBit`
+// is ORed into the slot word. The slot word is kept in a temp from the slot's load on and written to o<slotReg>.x before
+// each ret; the shader's colour and everything else it writes stay as they were. Refused: not a pixel shader, no slot
+// load (o<slotReg>.x written once by an ld), no such sample, the mask's or the selector's register declared, shader
+// model 5.1. Other samples of a 2D texture (sample_d, comparisons, gathers) mark nothing (`leftAlone`).
 struct ScreenMarkOptions {
     uint32_t slotReg = 1;
     uint32_t maskResource = 126;

@@ -22,8 +22,9 @@ inline constexpr unsigned kLiveLoggedTextures = 64;  // the textures whose verdi
 // or decal baked over a few frames) stays watched while not drawn into (a paused replay doesn't redraw the dash) for
 // kLiveKeepUndrawnFrames (a minute at 90 Hz), costing no compare, only its copy and mask (about 5 MB for a 1024x1024
 // screen); past it, they go back and the screen is picked up again within a few frames of being drawn into. One that
-// hasn't earned that stays watched for kLiveKeepNewFrames after its last bind (two windows: a dash redrawn down to
-// about 6 Hz at 90 isn't let go between its draws), then is let go and gives its entry back.
+// hasn't earned that stays watched for kLiveKeepNewFrames after its last bind (two windows: a dash whose redraws become
+// rare isn't let go between them), then is let go and gives its entry back. To be picked up at all a screen needs
+// kLiveMinFrames binds in kLiveWindowFrames: one always redrawn less often than about every third frame never is.
 inline constexpr uint64_t kLiveKeepUndrawnFrames = 5400;
 inline constexpr uint32_t kLiveKeepEarnFrames = 60;
 inline constexpr uint64_t kLiveKeepNewFrames = 16;
