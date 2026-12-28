@@ -26,6 +26,10 @@ void set_live_slice1_msaa(bool on);
 void set_focus_textures_msaa(bool on);
 // [experiment] ace_multiview_shadow_dump (live): d3d12_multiview.h's.
 void set_shadow_dump(bool on);
+// [experiment] ace_multiview_leave_out, _leave_out_dump, _leave_out_fill (live): d3d12_multiview.h's.
+void set_leave_out(const char* text, bool dump, const char* fill);
+// [experiment] ace_multiview_live_mask_fix (live): d3d12_multiview.h's.
+void set_live_mask_fix(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

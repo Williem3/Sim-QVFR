@@ -370,6 +370,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     const PostOutcome posted = post_after(l, s, true, 0, 0, groups, [&](const PostPlan& plan) {
         dispatchOriginal(l, plan.groups[0], plan.groups[1], plan.groups[2]);
     });
+    if (posted != PostOutcome::kDoubled) leave_out_shared(s);  // ([experiment] ace_multiview_leave_out: named, shared)
     live_unknown_dispatch(s, posted != PostOutcome::kNotPost, groups);  // (live eyes: a pass with no rule: held)
     if (liveCensusOn.load(std::memory_order_relaxed)) live_census_dispatch(s, posted != PostOutcome::kNotPost, groups);
     if (liveCensusOn.load(std::memory_order_relaxed) && posted != PostOutcome::kNotPost)

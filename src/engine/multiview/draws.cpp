@@ -16,6 +16,7 @@
 #include "engine/multiview/state_hooks.h"
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/mask_scaled.h"
+#include "engine/multiview/leave_out.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -97,7 +98,7 @@ bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false:
         splitBlocked.fetch_add(1, std::memory_order_relaxed);
         splitBlockedNoTable.fetch_add(1, std::memory_order_relaxed);
         not_doubled(s, kBlockNoTable, "a split draw without its focus constants (the mask table not bound)", true);
-    } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
+    } else if (!splitNoFocus.load(std::memory_order_relaxed) && !leaveFocusCall) {  // (leave out: the focus call)
         const FourAround four(l, s);  // (a flags pass with two viewports: the four only for the focus views)
         focusDraw();
         focus = true;
@@ -166,7 +167,7 @@ void comp_group_draw(List* l, ListState& s, Eyes eyes, GroupDraw d, Prep prep) {
         splitBlocked.fetch_add(1, std::memory_order_relaxed);
         splitBlockedNoTable.fetch_add(1, std::memory_order_relaxed);
         not_doubled(s, kBlockNoTable, "a split draw without its focus constants (the mask table not bound)", true);
-    } else if (!splitNoFocus.load(std::memory_order_relaxed)) {
+    } else if (!splitNoFocus.load(std::memory_order_relaxed) && !leaveFocusCall) {  // (leave out: the focus call)
         if (s.compMiss) {
             comp_skip(s.compMiss);  // (as comp_bind: no whole set for the pass)
         } else {
@@ -446,12 +447,18 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (focus textures: the rooms' targets back for this draw)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
+    // ([experiment] ace_multiview_leave_out: its focus views left out: the eyes-only route, or the split's focus call
+    // where the flag twin draws the eyes)
+    const bool out =
+        twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
+    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
+    const LeaveSplit leaveSplit(splitOut);
+    flags_tally(s, twin, eyesOnly);
     // (focus groups: any other draw is drawn after the group's)
-    if (s.grp.draws && !(twin && s.doubling && s.comp && !prof::phase_draws_eyes_only(s.profPhase)))
-        group_flush(l, s, kGrpDraw);
+    if (s.grp.draws && !(twin && s.doubling && s.comp && !eyesOnly)) group_flush(l, s, kGrpDraw);
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
-    if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // one draw, four views: 2 x id + focus
+    if (twin && s.doubling && !eyesOnly) {  // one draw, four views: 2 x id + focus
         if (s.comp) {
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
             const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
@@ -502,10 +509,15 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     ID3D12PipelineState* twin = before_draw(l, s, i);
-    flags_tally(s, twin, prof::phase_draws_eyes_only(s.profPhase));
-    if (s.grp.draws && !(twin && s.doubling && s.comp && !prof::phase_draws_eyes_only(s.profPhase)))
-        group_flush(l, s, kGrpDraw);                                        // (as drawHook)
-    if (twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase)) {  // (P5: as drawHook)
+    // (leave out: as drawHook)
+    const bool out =
+        twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
+    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
+    const LeaveSplit leaveSplit(splitOut);
+    flags_tally(s, twin, eyesOnly);
+    if (s.grp.draws && !(twin && s.doubling && s.comp && !eyesOnly)) group_flush(l, s, kGrpDraw);  // (as drawHook)
+    if (twin && s.doubling && !eyesOnly) {                                                         // (P5: as drawHook)
         if (s.comp) {
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
             const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
@@ -568,7 +580,12 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (!ownCalls) cull_indirect(s);  // (focus culling: an indirect dispatch on its buffers)
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
-    flags_tally(s, twin, prof::phase_ei_eyes_only(s.profPhase));
+    // (leave out: as drawHook)
+    const bool out = twin && s.doubling && !prof::phase_ei_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
+    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool eyesOnly = prof::phase_ei_eyes_only(s.profPhase) || (out && !splitOut);
+    const LeaveSplit leaveSplit(splitOut);
+    flags_tally(s, twin, eyesOnly);
     // Under a twin: the commands run from our copy of their arguments, each InstanceCount doubled on the GPU (the
     // count buffer as the game wrote it; a signature's own root arguments set per command as before, ours a parameter
     // no signature names). One that can't be copied is a blocker (counted, the reason logged).
@@ -579,7 +596,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             twin = nullptr;  // (it draws nothing: as the game made it in either mode)
         } else {
             stereoRoomDraws.fetch_add(1, std::memory_order_relaxed);
-            if (s.comp && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+            if (s.comp && s.doubling && !eyesOnly) {
                 // Focus textures: split as focus culling's (its culled commands for the focus views when it runs), the
                 // focus views into the textures; never a doubled argument copy.
                 ei_cut(s, kEiCutOtherEi);
@@ -634,7 +651,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 if (s.split) splitIndirect.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            if (s.flagsSplit && !s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+            if (s.flagsSplit && !s.split && s.doubling && !eyesOnly) {
                 // (a widened flags pass: as the split below, no culled commands)
                 ei_cut(s, kEiCutOtherEi);
                 const auto again = [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); };
@@ -643,7 +660,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 unknownWrites.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            if (s.split && s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {
+            if (s.split && s.doubling && !eyesOnly) {
                 // Focus culling's split: no argument copy, no doubled instances: the game's call for the eyes, the
                 // same call under the flag twin for the focus views.
                 ei_cut(s, kEiCutOtherEi);
@@ -666,7 +683,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
             UINT64 copyOffset = 0;
             if (why != kEiLefts) {
                 ei_left(s, why, true);
-            } else if (s.doubling && !prof::phase_ei_eyes_only(s.profPhase)) {  // (the GPU profile's P4: eyes only)
+            } else if (s.doubling && !eyesOnly) {  // (the GPU profile's P4: eyes only; leave out)
                 // (batched: joins the list's run, or opens one; -1: this one copied alone, as with batching off)
                 const int batched = opts.eiBatch ? arg_batch(l, s, plan, copy, copyOffset) : -1;
                 bool copied = batched == 1;

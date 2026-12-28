@@ -5,6 +5,7 @@
 #include "engine/multiview/resource_guard.h"
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
+#include "engine/multiview/leave_out.h"
 #include "engine/twin_boost.h"
 #include "games/game_notice.h"
 #include "lang.h"
@@ -604,6 +605,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     erase_twin(pso, 0);
     erase_per_eye(pso, 0);
+    leave_out_note(pso, stream, size);  // ([experiment] ace_multiview_leave_out: its shaders and outputs)
     if (opts.focusTextures) comp_ps_forget(pso);  // (a pipeline made again at this address: its guard read again)
     Job job;
     // ([experiment] shader_dump: the game's shaders as this path sees them, every pipeline whatever becomes of it)

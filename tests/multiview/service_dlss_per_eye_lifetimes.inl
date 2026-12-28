@@ -399,6 +399,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                   "post: a veil released and made again at another size: ours retired with it, a new one made, the "
                   "doubled draw right");
         }
+#include "multiview/service_leave_out_post.inl"
         // Control: the stage off (a mod that doesn't ask for it): slice 1 of the post's output stays as cleared.
         mv::set_stages(0, true);
         postRecord(whole, false);
@@ -474,6 +475,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         std::printf("d3d12 multiview gate F1b per-eye: waited=%llu doubled=%llu eyes_wrong=%d focus_wrong=%d -> %s\n",
                     static_cast<unsigned long long>(waited), static_cast<unsigned long long>(doubled), eyesPerEye,
                     focusPerEye, perEyeOk ? "PASS" : "CHECK (see the FAIL lines)");
+#include "multiview/service_leave_out_draws.inl"
         // A per-eye draw whose pixel shader writes a UAV (an OIT list, a counter): never made again (it would write
         // twice); the eyes as drawn, the focus views left as cleared.
         {

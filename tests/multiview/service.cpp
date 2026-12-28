@@ -8,6 +8,7 @@
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/live_rows_queue.h"
 #include "multiview/msaa_census.h"
+#include "multiview/leave_out_logic.h"
 
 namespace mv12test {
 

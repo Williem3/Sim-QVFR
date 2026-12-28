@@ -110,6 +110,19 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 1, ini) != 0;
     l.mvFocusTexturesMsaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures_msaa", 1, ini) != 0;
     l.mvShadowDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_shadow_dump", 0, ini) != 0;
+    {  // (ASCII texts: the pipeline names and hashes)
+        const auto text = [&](const wchar_t* key) {
+            wchar_t w[1024] = {};
+            GetPrivateProfileStringW(L"experiment", key, L"", w, 1024, ini);
+            std::string a;
+            for (const wchar_t* c = w; *c; ++c) a += *c < 128 ? static_cast<char>(*c) : '?';
+            return a;
+        };
+        l.mvLeaveOut = text(L"ace_multiview_leave_out");
+        l.mvLeaveOutFill = text(L"ace_multiview_leave_out_fill");
+    }
+    l.mvLeaveOutDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_leave_out_dump", 0, ini) != 0;
+    l.mvLiveMaskFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mask_fix", 1, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
@@ -652,6 +665,8 @@ void load_experiment() {
     mv12::set_live_slice1_msaa(settings.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(settings.mvFocusTexturesMsaa);
     mv12::set_shadow_dump(settings.mvShadowDump);
+    mv12::set_leave_out(settings.mvLeaveOut.c_str(), settings.mvLeaveOutDump, settings.mvLeaveOutFill.c_str());
+    mv12::set_live_mask_fix(settings.mvLiveMaskFix);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
     mv12::set_focus_group(settings.mvFocusGroup);
     mv12::set_focus_quality_keys(settings.mvFocusUpscale, settings.mvFocusJitter, settings.mvFocusMip);

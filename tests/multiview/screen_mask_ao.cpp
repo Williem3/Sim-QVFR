@@ -385,6 +385,49 @@ void screen_mask_checks(Run& r, const std::function<int(const char*)>& errors) {
         check(bad == 0 && liveAll, "screen masks: live, no slot resolved: the focus views read the packed eye mask");
         check(controlWrong == 4, "screen masks: live, no slot resolved: the control tells the launch layout apart");
     }
+    // [experiment] ace_multiview_live_mask_fix, switched live in one device: 0 gives the behaviour before the fix (the
+    // focus views' unresolved reads at the launch layout: the gate above fails as its control does), 1 again passes.
+    {
+        auto runs = [&](bool fix, int& packedBad, int& launchLike) {
+            mv::set_live_mask_fix(fix);
+            packedBad = launchLike = 0;
+            for (const bool home : {false, true})
+                for (const double share : {0.6, 0.28}) {
+                    MaskCase lc;
+                    lc.nonRoomDepth = true;
+                    lc.focusTextures = true;
+                    lc.density = home ? 6.0 : 4.0;
+                    lc.live = share;
+                    lc.stereo = share < 0.5;
+                    const MaskRun m = screen_mask_run(r, errors, lc);
+                    const int allowed = m.pixels / 500;
+                    packedBad +=
+                        m.liveOn && m.magnifiedWrong >= 0 && m.magnifiedWrong <= allowed && m.errors == 0 ? 0 : 1;
+                    launchLike += m.liveOn && m.launchLayoutWrong <= allowed && m.errors == 0 ? 1 : 0;
+                }
+        };
+        const int offLines0 = log_count("d3d12 multiview: live mask fix: in force: off (ace_multiview_live_mask_fix=0"),
+                  onLines0 = log_count("d3d12 multiview: live mask fix: in force: on (ace_multiview_live_mask_fix=1");
+        int offBad = 0, offLaunch = 0, onBad = 0, onLaunch = 0;
+        runs(false, offBad, offLaunch);
+        runs(true, onBad, onLaunch);
+        const int offLines = log_count("d3d12 multiview: live mask fix: in force: off (ace_multiview_live_mask_fix=0") -
+                             offLines0,
+                  onLines = log_count("d3d12 multiview: live mask fix: in force: on (ace_multiview_live_mask_fix=1") -
+                            onLines0;
+        const bool ok = onBad == 0 && offLines == 1 && onLines == 1;
+        std::printf(
+            "d3d12 multiview gate screen masks live mask fix key: 1 -> 0 -> 1 in one device, with 1 runs wrong=%d, "
+            "lines off=%d on=%d -> %s\n",
+            onBad, offLines, onLines, ok ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate screen masks live mask fix key control: with 0 runs wrong=%d of 4, at the launch "
+            "layout=%d of 4 -> %s\n",
+            offBad, offLaunch, offBad == 4 && offLaunch == 4 ? "FAIL as it must" : "CHECK");
+        check(ok && offBad == 4 && offLaunch == 4,
+              "screen masks: ace_multiview_live_mask_fix=0 reads the unresolved masks at the launch layout, 1 at the "
+              "live share, switched live");
+    }
     // The shadow dump ([experiment] ace_multiview_shadow_dump): read where each state is known by construction, every
     // shot read in both homes, live and at the launch size. Control: no producer drawing for the focus views (the masks
     // off): the after-frame dump, whose states after the list aren't known here, says "not read".

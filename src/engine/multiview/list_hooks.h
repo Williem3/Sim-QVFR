@@ -14,6 +14,7 @@
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/shadow_dump.h"
+#include "engine/multiview/leave_out.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -353,7 +354,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
             return PostOutcome::kDoubled;
         }
         final_begin(l, plan);
-        again(plan);
+        if (!leave_out_post(l, s, false, true, plan)) again(plan);  // ([experiment] ace_multiview_leave_out)
         final_end(l, s, plan);
         prof::end(l, timed, prof::kFinalInList);
         return PostOutcome::kDoubled;
@@ -362,7 +363,8 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
     if (dispatch) probe_before(l, s, plan, probe);
     if (plan.tail && !dispatch && aa_auto()) aa_capture_tail(l, s, plan);
     post_begin(l, s, dispatch, plan);
-    again(plan);
+    // ([experiment] ace_multiview_leave_out: the call alone not made, everything around it as if it had been)
+    if (!leave_out_post(l, s, dispatch, false, plan)) again(plan);
     post_end(l, s, dispatch, plan);
     if (probe) probe_after(l, s, plan, probe);
     prof::end(l, timed, prof::kPost);
@@ -438,6 +440,10 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     if (opts.screenMasks && prof::phase_no_masks(s.profPhase))  // (the GPU profile's P6: no producer made again)
         if (const std::shared_ptr<const MaskInfo> m = per_eye_masks(s.gamePso); m && m->producer)
             return mask_phase_skip(s), false;
+    // ([experiment] ace_multiview_leave_out: its focus redraw not made, nothing changed yet; with a fill, a clear
+    // in its place below)
+    const bool leftOut = leave_out_per_eye(l, s, g, eye);
+    if (leftOut && !leave_out_fills()) return false;
     // (focus textures: its focus view drawn into its pass's texture, or not at all; list_geometry vouched its slot)
     if (s.comp && !comp_bind(l, s)) return false;
     Passing p;
@@ -486,7 +492,10 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     if (swaps) live_producer_redraw_said(s, g, v, r);  // (live eyes: the redraw as drawn, once a session)
     l->SetGraphicsRootConstantBufferView(
         s.rootIndex, swaps ? per_eye_producer_cbv(slot, eye, swaps->unmapped) : per_eye_cbv(slot, eye, masksOn));
-    again();
+    if (leftOut)
+        leave_out_fill_per_eye(l, s, r[1]);
+    else
+        again();
     if (swaps) mask_producer_end(l, s, *swaps);
     if (swaps && shadowDumpOn.load(std::memory_order_relaxed))
         shadow_dump_producer(l, s, eye, g);  // ([experiment] ace_multiview_shadow_dump)

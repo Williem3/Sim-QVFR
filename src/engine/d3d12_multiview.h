@@ -873,6 +873,21 @@ void set_shadow_dump(bool on);
 // one with no read after a refused producer's eye draw: the controls), and how many of its shots came back not read.
 void shadow_dump_for_tests(int when);
 int shadow_dump_not_read_for_tests();
+// [experiment] ace_multiview_leave_out (live, empty by default: off): a diagnostic. Chosen pipelines' focus work
+// (doubled draws, per-eye redraws, post draws and dispatches made again) left out of the focus views, the eyes drawn
+// as always: "list" (the numbered list of pipelines with focus work written, frozen once a session in the order of
+// their original shader hashes), "half:<i>/<n>" (group i of n of it), "list:<a>-<b>,<c>" (its numbers), or
+// "hash:<h>[,...]" (any pipeline with one of these vs/ps/cs hashes). _leave_out_dump (0/1): on a change to 1 while
+// one pipeline is named, that one kept and its next focus call and its eye's described. _leave_out_fill (black,
+// white): a left-out post or per-eye redraw's focus view cleared instead. Lines: "d3d12 multiview: leave out: ...",
+// "in force: set <n> ..." once a change is in force for a whole frame (leave_out.cpp).
+void set_leave_out(const char* text, bool dump, const char* fill);
+// [experiment] ace_multiview_live_mask_fix (live, 1 by default): 0 writes row 15.zw as 0 in the focus, no-mask and
+// per-eye rows, so a focus view's read of an unresolved mask slot lands at the launch coordinates (the behaviour
+// before that fix; no twin made again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
+void set_live_mask_fix(bool on);
+// The tests: the frames of focus work seen before the list freezes (30 by default).
+void leave_out_collect_frames_for_tests(uint32_t frames);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

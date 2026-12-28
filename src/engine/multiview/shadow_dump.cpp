@@ -6,6 +6,7 @@
 // they read the eye mask), on our own list after the frame, each subresource in the state the list that closed last
 // left it. Nothing is made while the key is 0.
 #include "engine/multiview/shadow_dump.h"
+#include "engine/multiview/cbv_readback.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/view_records.h"
@@ -27,7 +28,6 @@ namespace simqvfr::mv12 {
 namespace impl {
 
 std::string pipeline_text(const void* pso);  // (slice1_fresh.cpp)
-extern SRWLOCK liveBufLock;                  // (live_consts.cpp: the game's buffers as made)
 std::atomic<bool> shadowDumpOn{false};
 std::atomic<int> shadowDumpForTests{0};
 std::atomic<int> shadowDumpNotRead{0};  // (the tests: 1 the launch dump now, 2 the live dump now)
@@ -141,19 +141,6 @@ bool to_bgra(DXGI_FORMAT f, const uint8_t* row0, UINT pitch, UINT w, UINT h, std
         }
     return true;
 }
-// Our readback buffer of `bytes`. (dumpLock)
-ComPtr<ID3D12Resource> readback(UINT64 bytes) {
-    ComPtr<ID3D12Resource> rb;
-    const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
-    const D3D12_RESOURCE_DESC bd{
-        D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        D3D12_RESOURCE_FLAG_NONE};
-    Own own;
-    if (FAILED(device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                               IID_PPV_ARGS(&rb))))
-        rb.Reset();
-    return rb;
-}
 // A subresource in `st` copied into a readback buffer on `l` (moved to the copy source state and back). (dumpLock)
 void shot(ID3D12GraphicsCommandList* l, ID3D12Resource* res, UINT sub, D3D12_RESOURCE_STATES st, bool known,
           const std::string& name, const std::string& where) {
@@ -175,7 +162,7 @@ void shot(ID3D12GraphicsCommandList* l, ID3D12Resource* res, UINT sub, D3D12_RES
         device->GetCopyableFootprints(&d, sub, 1, 0, &b.fp, nullptr, nullptr, &bytes);
         b.fp.Offset = 0;
         b.format = d.Format;
-        b.rb = readback(bytes);
+        b.rb = readback_buffer(bytes);
         if (!b.rb) {
             b.why = "our readback buffer not made";
         } else {
@@ -232,28 +219,10 @@ std::string where_text(const Geometry& g, bool focus, bool comp) {
 void constants_shot(ID3D12GraphicsCommandList* l, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
     Back b;
     b.name = "constants-root" + std::to_string(index);
-    ID3D12Resource* buf = nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS lo = 0, hi = 0;
-    AcquireSRWLockShared(&liveBufLock);
-    auto it = liveBufs.upper_bound(va);
-    if (it != liveBufs.begin() && (--it)->second.end > va)
-        buf = static_cast<ID3D12Resource*>(const_cast<void*>(it->second.buffer)), lo = it->first, hi = it->second.end;
-    ReleaseSRWLockShared(&liveBufLock);
-    D3D12_HEAP_PROPERTIES hp{};
-    if (!buf) {
-        b.why = "its buffer wasn't seen made";
-    } else if (FAILED(buf->GetHeapProperties(&hp, nullptr)) || hp.Type != D3D12_HEAP_TYPE_UPLOAD) {
-        b.why = "a buffer that isn't an upload heap's (its state isn't known: not read)";
-    } else {
-        b.bytes = std::min<UINT64>(hi - va, 64 * 16);
-        b.rb = readback(b.bytes);
-        if (b.rb) {
-            Own own;
-            l->CopyBufferRegion(b.rb.Get(), 0, buf, va - lo, b.bytes);  // (an upload heap's: always a copy source)
-        } else {
-            b.why = "our readback buffer not made";
-        }
-    }
+    CbvShot c = cbv_shot(l, va);
+    b.rb = std::move(c.rb);
+    b.bytes = c.bytes;
+    b.why = std::move(c.why);
     b.where = "the game's root CBV " + std::to_string(index);
     pending.push_back(std::move(b));
 }
@@ -309,14 +278,7 @@ void write_pending(const Geometry& g) {
             continue;
         }
         if (b.bytes) {  // (a constant buffer: its rows in the line)
-            std::string rows;
-            const float* f = reinterpret_cast<const float*>(p);
-            for (UINT r = 0; r * 16 < b.bytes; ++r) {
-                char one[96];
-                std::snprintf(one, sizeof(one), "%s%u: %g %g %g %g", rows.empty() ? "" : "; ", r, f[4 * r],
-                              f[4 * r + 1], f[4 * r + 2], f[4 * r + 3]);
-                rows += one;
-            }
+            const std::string rows = cbv_rows_text(reinterpret_cast<const float*>(p), b.bytes);
             b.rb->Unmap(0, nullptr);
             ++written;
             logf("d3d12 multiview: shadow dump %s: %s (%s, %llu B): %s", pendingWhen, b.name.c_str(), b.where.c_str(),

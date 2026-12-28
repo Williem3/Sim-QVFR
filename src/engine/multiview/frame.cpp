@@ -283,11 +283,16 @@ float focus_mip_frame(const Geometry& g) {
     return mip;
 }
 
+// [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads at the live
+// share (0: at the launch layout, as before that fix).
+std::atomic<bool> liveMaskFix{true};
+
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
+    leave_out_frame(n);  // ([experiment] ace_multiview_leave_out: the set asked taken, its confirmation line)
     twin_boost_frame();
     msaa_diag_frame();  // (the resolve census's per-second line, with its key)
     if (n == 1) {
@@ -402,6 +407,15 @@ void frame(const Geometry& given) {
     // 0 at the launch size. Row 15 holds no slot's value: kMaskSlots is 8.)
     const LiveEyes liveNow = opts.liveEyes ? live_of(g) : LiveEyes{};
     const float liveX = static_cast<float>(1.0 - liveNow.fx()), liveY = static_cast<float>(1.0 - liveNow.fy());
+    // ([experiment] ace_multiview_live_mask_fix=0: the game's mask reads in a focus view at the launch layout, 15.zw 0
+    // in the focus, no-mask and per-eye rows, as before the fix; a producer's eye-size reads keep theirs)
+    const bool maskFix = liveMaskFix.load(std::memory_order_relaxed);
+    const float maskX = maskFix ? liveX : 0.0f, maskY = maskFix ? liveY : 0.0f;
+    if (static int maskFixSaid = -1; maskFixSaid != (maskFix ? 1 : 0)) {
+        maskFixSaid = maskFix ? 1 : 0;
+        logf("d3d12 multiview: live mask fix: in force: %s (ace_multiview_live_mask_fix=%d, read live)",
+             maskFix ? "on" : "off", maskFixSaid);
+    }
     static_assert(dxil::kMaskSlots <= 4 * (dxil::kProducerLiveRow - dxil::kMaskValueRow) + 2,
                   "row 15.zw holds no slot's value");
     for (int focus = 0; focus < 2; ++focus) {
@@ -411,12 +425,12 @@ void frame(const Geometry& given) {
         if (focus) shift_pixel_rows(g, rows);     // (focus quality's shift: rows 2-5 with it)
         if (focusMip != 0.0f) focus_mip_rows(rows, focusMip);
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
-            rows[dxil::kProducerLiveRow * 4 + 2] = liveX;
-            rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
+            rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
+            rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
             mask_bits(rows, maskBits, maskValues);
-            rows[dxil::kProducerLiveRow * 4 + 2] = liveX;
-            rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
+            rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
+            rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
         }
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
@@ -427,9 +441,11 @@ void frame(const Geometry& given) {
         comp_scale_rows(rows);
         // (a producer's reads at the eye-atlas UV of the eyes' own textures, and the game's mask reads in a focus
         // view: x the live region's share, 15.zw)
-        rows[dxil::kProducerLiveRow * 4 + 2] = liveX;
-        rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
+        rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
+        rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
+        rows[dxil::kProducerLiveRow * 4 + 2] = liveX;  // (a producer's eye-size reads: always the live share)
+        rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
         for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
             std::memcpy(&rows[31], &u, sizeof(u));
             std::memcpy(constantsMapped + (next * kViewsPerFrame + 6 + e * (1u << kMaskUnmappedPlaces) + u) * kCbvBytes,
@@ -437,8 +453,8 @@ void frame(const Geometry& given) {
         }
         rows[31] = 0;
         mask_bits(rows, maskBits, maskValues);
-        rows[dxil::kProducerLiveRow * 4 + 2] = liveX;  // (the game's mask reads in its focus view)
-        rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
+        rows[dxil::kProducerLiveRow * 4 + 2] = maskX;  // (the game's mask reads in its focus view)
+        rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
     // (focus textures: the set and the slot made for it published as one: a list reset takes both, new_list)
@@ -696,6 +712,10 @@ void frame(const Geometry& given) {
             copy_census_log();
         }
     }
+}
+
+void set_live_mask_fix(bool on) {
+    liveMaskFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
 }
 
 }  // namespace simqvfr::mv12
