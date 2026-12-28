@@ -458,6 +458,17 @@ bool ScreenChanges::held(ID3D11Resource* texture) const {
     return false;
 }
 
+bool ScreenChanges::kept(ID3D11Resource* texture) const {
+    for (const Screen& s : screens_)
+        if (s.texture && s.texture == texture) return s.have;
+    return false;
+}
+
+void ScreenChanges::forget(ID3D11Resource* texture) {
+    for (Screen& s : screens_)
+        if (s.texture && s.texture == texture) s = Screen{};  // (the counts on their way go with it)
+}
+
 int ScreenChanges::watched() const {
     int n = 0;
     for (const Screen& s : screens_) n += s.texture ? 1 : 0;

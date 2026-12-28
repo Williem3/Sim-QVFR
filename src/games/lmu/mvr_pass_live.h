@@ -74,9 +74,11 @@ bool read_note(ID3D11Resource* r, RenderTargetNote& note) {
     return false;
 }
 
-// The gap lines' rate: the first 16, then one per kLiveRecheckFrames, the ones left out counted into the next.
+// The gap lines' rate: the first kLiveGapLinesFree, then one per kLiveRecheckFrames, the ones left out counted into the
+// next.
+constexpr unsigned kLiveGapLinesFree = 16;
 bool live_gap_line_due() {
-    if (g.liveGapLines >= 16 && g.carFrame < g.liveGapLineNext) {
+    if (g.liveGapLines >= kLiveGapLinesFree && g.carFrame < g.liveGapLineNext) {
         ++g.liveGapLinesQuiet;
         return false;
     }
@@ -96,7 +98,7 @@ void live_size(ID3D11Resource* r, UINT& w, UINT& h) {
 }
 
 // Car part `lookedBy` - 1 looks at its textures again at its next draw (live_relook_wanted), not at its recheck; a
-// texture it didn't watch (`pick`) only while it shows no screen.
+// texture it didn't watch (`pick`) only while it shows no screen. A slot another part has now: one look more.
 void live_relook(uint32_t lookedBy, bool pick) {
     const size_t slot = lookedBy - 1;
     if (slot >= g.liveSlots.size()) return;
@@ -121,20 +123,27 @@ void live_note_targets(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthS
         const bool had = read_note(r, note);
         g.liveTargetsTracked += had ? 0 : 1;
         bool store = note_bound(note, g.carFrame, dsv != nullptr) || !had;  // (a later bind in the frame: no store)
-        if (store && note.screen && note.undrawn && note.since == g.carFrame && !dsv && live_gap_line_due()) {
+        // (said only of a screen the engine still holds a copy of, kept by the rule: not a part's second screen, nor one
+        // whose copy went back)
+        if (store && note.screen && note.undrawn && note.since == g.carFrame && !dsv && live_keep_earned(note) &&
+            note.undrawn < kLiveKeepUndrawnFrames && g.screens.kept(r) && live_gap_line_due()) {
             UINT w = 0, h = 0;
             live_size(r, w, h);
+            unsigned parts = 0;
+            for (const uint32_t p : note.lookedBy) parts += p ? 1 : 0;
             simqvfr::logf(
-                "lmu dlss dash digits: kept through a gap: the %ux%u screen of car part slot %d drawn into again after "
-                "%llu frames undrawn: still watched, its first change compared with its last copy (%u gap lines left "
-                "out before)",
-                w, h, static_cast<int>(note.lookedBy) - 1, static_cast<unsigned long long>(note.undrawn),
+                "lmu dlss dash digits: kept through a gap: the %ux%u screen of car part slot %d (%u parts) drawn into "
+                "again after %llu frames undrawn: still watched, its first change compared with its last copy (%u gap "
+                "lines left out before)",
+                w, h, static_cast<int>(note.lookedBy[0]) - 1, parts, static_cast<unsigned long long>(note.undrawn),
                 g.liveGapLinesQuiet);
             g.liveGapLinesQuiet = 0;
         }
         if (live_relook_wanted(note, g.carFrame, dsv != nullptr)) {
-            live_relook(note.lookedBy, !note.screen);
-            note.lookedBy = 0;  // one ask per look (the look notes the part again)
+            for (uint32_t& p : note.lookedBy) {
+                if (p) live_relook(p, !note.screen);
+                p = 0;  // one ask per look (each look names its part again)
+            }
             note.screen = false;
             store = true;
         }
@@ -160,7 +169,10 @@ LiveVerdict live_look_at(ID3D11Texture2D* t, int slot, unsigned srvSlot, const S
     if (!(d.BindFlags & D3D11_BIND_RENDER_TARGET)) return v;  // an ordinary texture: nothing to note or say
     ++note.looks;
     note.screen = v == LiveVerdict::marked;
-    note.lookedBy = live_verdict_watchable(v) ? static_cast<uint32_t>(slot) + 1 : 0;
+    if (live_verdict_watchable(v))
+        note_looked_by(note, slot);
+    else  // (a refusal of the texture itself: every part's)
+        for (uint32_t& p : note.lookedBy) p = 0;
     const uint32_t said = 1 + static_cast<uint32_t>(v);
     if (v != LiveVerdict::notYet && note.logged != said) {
         note.logged = said;
@@ -229,7 +241,7 @@ void live_learn(int slot, const CarDrawKey& key) {
     ID3D11ShaderResourceView* srvs[kLiveTextureSlots] = {};
     g.context->PSGetShaderResources(0, kLiveTextureSlots, srvs);
     int reg = -1;
-    ComPtr<ID3D11Texture2D> screen;  // (the gap line's)
+    ComPtr<ID3D11Texture2D> screen, was;  // its screen now, and the one it showed if that is no screen now
     for (unsigned i = 0; i < kLiveTextureSlots; ++i) {
         if (!srvs[i]) continue;
         ComPtr<ID3D11Resource> r;
@@ -238,6 +250,7 @@ void live_learn(int slot, const CarDrawKey& key) {
         ComPtr<ID3D11Texture2D> t;
         if (!r || FAILED(r.As(&t))) continue;
         const LiveVerdict v = live_look_at(t.Get(), slot, i, twinned ? &info : nullptr);
+        if (static_cast<int>(i) == e.reg && v != LiveVerdict::marked) was = t;
         if (v == LiveVerdict::marked && reg >= 0 && g.liveSecondSaid < 8) {
             ++g.liveSecondSaid;  // (one screen a part: the twin looks one register up)
             simqvfr::logf(
@@ -252,9 +265,12 @@ void live_learn(int slot, const CarDrawKey& key) {
         if (v == LiveVerdict::notYet)   // drawn into lately, not yet often enough to tell: looked at again soon
             e.next = std::min<uint64_t>(e.next, g.carFrame + kLiveWindowFrames);
     }
+    if (was && reg != e.reg) g.screens.forget(was.Get());  // (a livery baked over a few frames: its entry back now)
+    RenderTargetNote note;
+    if (screen) read_note(screen.Get(), note);
+    if (screen && !live_keep_earned(note))  // not a live screen for long yet: looked at again soon, let go soon
+        e.next = std::min<uint64_t>(e.next, g.carFrame + kLiveWindowFrames);
     if (relook && reg >= 0 && e.reg < 0 && live_gap_line_due()) {  // a bind asked: picked up before the recheck
-        RenderTargetNote note;
-        read_note(screen.Get(), note);
         UINT w = 0, h = 0;
         live_size(screen.Get(), w, h);
         simqvfr::logf(
@@ -333,11 +349,14 @@ void live_draw(int slot) {
             const bool redrawn = redrawn_since_watch(note, g.carFrame);
             // A texture no look has seen (a new one at the screen's register), drawn into as a screen: this part's
             // screen, so a gap keeps it and a depth target drops it as for the one it looked at.
-            const bool adopt = !note.lookedBy && frames_bound(note, g.carFrame) >= kLiveMinFrames &&
+            const bool adopt = !note.lookedBy[0] && frames_bound(note, g.carFrame) >= kLiveMinFrames &&
                                !frames_bound(note, g.carFrame, true);
             if (note.watched != g.carFrame || adopt) {
                 note.watched = g.carFrame;
-                if (adopt) note.lookedBy = static_cast<uint32_t>(slot) + 1, note.screen = true;
+                if (adopt) {
+                    note_looked_by(note, slot);
+                    note.screen = true;
+                }
                 r->SetPrivateData(kLiveTargetNoteGuid, sizeof(note), &note);
             }
             const bool was = g.replaying;  // our copy and compare, not the game's

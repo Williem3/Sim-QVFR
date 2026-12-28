@@ -18,10 +18,17 @@ inline constexpr unsigned kLiveMinFrames = 3;        // ... of which it was a re
 inline constexpr uint64_t kLiveRecheckFrames = 300;  // a part's answer looked at again after this many frames
 inline constexpr unsigned kLiveTextureSlots = 32;    // the pixel shader inputs looked at (t0-t31: the twin's reach)
 inline constexpr unsigned kLiveLoggedTextures = 64;  // the textures whose verdict is logged (one line each, per class)
-// A watched screen not drawn into (a paused replay doesn't redraw the dash) stays watched this long, costing no compare,
-// only its copy and mask (about 5 MB for a 1024x1024 screen); past it, they go back and the screen is picked up again
-// within a few frames of being drawn into (a minute at 90 Hz).
+// A watched screen not drawn into (a paused replay doesn't redraw the dash) stays watched this long (a minute at 90 Hz),
+// costing no compare, only its copy and mask (about 5 MB for a 1024x1024 screen); past it, they go back and the screen
+// is picked up again within a few frames of being drawn into.
 inline constexpr uint64_t kLiveKeepUndrawnFrames = 5400;
+// ... once it was drawn into this many frames without a depth target (a live screen, not a livery or decal baked over a
+// few frames); before that, a look lets it go as soon as it is drawn into in fewer than kLiveMinFrames of the last
+// kLiveWindowFrames.
+inline constexpr uint32_t kLiveKeepEarnFrames = 60;
+// The car parts a texture's note names (live_relook_wanted asks each); a texture more parts look at: the others are
+// looked at again at their recheck only.
+inline constexpr unsigned kLiveNoteParts = 4;
 
 // A depth-capable format family (a shadow map read as colour) or none.
 inline bool depth_family(DXGI_FORMAT f) {
@@ -65,19 +72,38 @@ struct RenderTargetNote {
     uint32_t looks = 0;
     uint32_t logged = 0;
     uint64_t watched = 0;  // the frame it was last watched in (0: never)
-    // The car part slot + 1 whose last look could watch it (watched, refused for its depth target, not yet or too
-    // rarely drawn into; 0: none, or another refusal), and whether that look watched it: its binds ask that part to look
-    // again (live_relook_wanted).
-    uint32_t lookedBy = 0;
+    // The car part slots + 1 whose looks could watch it (watched, refused for its depth target, not yet or too rarely
+    // drawn into), from [0], 0 after the last (none, or another refusal), and whether the last look watched it: its
+    // binds ask those parts to look again (live_relook_wanted).
+    uint32_t lookedBy[kLiveNoteParts] = {};
     bool screen = false;
     uint64_t since = 0;    // the first bind of its current run (none in the kLiveWindowFrames before it)
     uint64_t undrawn = 0;  // the frames without a bind before that run (0: its first run)
+    uint32_t drawnFrames = 0;  // frames drawn into without a depth target (up to kLiveKeepEarnFrames; a depth bind: 0)
 };
+
+// Part `slot` looked at it (named once; with kLiveNoteParts named, not: its recheck looks again).
+inline void note_looked_by(RenderTargetNote& n, int slot) {
+    const uint32_t id = static_cast<uint32_t>(slot) + 1;
+    for (uint32_t& p : n.lookedBy) {
+        if (p == id) return;
+        if (!p) {
+            p = id;
+            return;
+        }
+    }
+}
+
+// Drawn into as a live screen long enough to be kept through a gap (kLiveKeepEarnFrames).
+inline bool live_keep_earned(const RenderTargetNote& n) {
+    return n.drawnFrames >= kLiveKeepEarnFrames;
+}
 
 // Bound now (frame `frame`), with or without a depth target. True: the note changed (false for a later bind in the
 // same frame with the same depth state: nothing to store).
 inline bool note_bound(RenderTargetNote& n, uint64_t frame, bool depth) {
     const RenderTargetNote was = n;
+    const bool frameFirst = !n.bits || frame > n.frame;  // its first bind in this frame
     if (frame > n.frame) {
         const uint64_t by = frame - n.frame;
         if (!n.bits || by > kLiveWindowFrames) {  // a new run of binds
@@ -91,8 +117,13 @@ inline bool note_bound(RenderTargetNote& n, uint64_t frame, bool depth) {
     if (frame == n.frame) {
         n.bits |= 1;
         n.depthBits |= depth ? 1 : 0;
+        if (depth)
+            n.drawnFrames = 0;
+        else if (frameFirst && n.drawnFrames < kLiveKeepEarnFrames)
+            ++n.drawnFrames;
     }
-    return n.frame != was.frame || n.bits != was.bits || n.depthBits != was.depthBits;
+    return n.frame != was.frame || n.bits != was.bits || n.depthBits != was.depthBits ||
+           n.drawnFrames != was.drawnFrames;
 }
 
 // Of the last `window` frames as of `frame` (this one included), how many had it bound (`depth`: with a depth target).
@@ -122,8 +153,9 @@ inline LiveVerdict live_verdict(const D3D11_TEXTURE2D_DESC& d, unsigned sceneW, 
     if (frames_bound(n, frame, true)) return LiveVerdict::withDepth;
     const unsigned bound = frames_bound(n, frame);
     if (bound >= kLiveMinFrames) return d.SampleDesc.Count > 1 ? LiveVerdict::multisampled : LiveVerdict::marked;
-    // Watched at its last look and drawn into within kLiveKeepUndrawnFrames: still a screen, only not redrawn lately.
-    if (n.screen && n.bits && frame >= n.frame && frame - n.frame < kLiveKeepUndrawnFrames)
+    // Watched at its last look, a live screen for a while, drawn into within kLiveKeepUndrawnFrames: still a screen,
+    // only not redrawn lately (a paused replay).
+    if (n.screen && live_keep_earned(n) && n.bits && frame >= n.frame && frame - n.frame < kLiveKeepUndrawnFrames)
         return d.SampleDesc.Count > 1 ? LiveVerdict::multisampled : LiveVerdict::marked;
     return bound && n.looks < 2 ? LiveVerdict::notYet : LiveVerdict::rarely;
 }
@@ -134,12 +166,12 @@ inline bool live_verdict_watchable(LiveVerdict v) {
            v == LiveVerdict::rarely;
 }
 
-// At a bind of the texture (`depth`: with a depth target, already noted), whether the part that looked at it last should
-// look again now rather than at its recheck: a texture it didn't watch, now drawn into as a screen is (kLiveMinFrames
-// of the last kLiveWindowFrames, none with a depth target: a once-baked target or a mirror never asks), or a screen it
-// watched, now drawn with a depth target.
+// At a bind of the texture (`depth`: with a depth target, already noted), whether the parts that looked at it should
+// look again now rather than at their recheck: a texture they didn't watch, now drawn into as a screen is
+// (kLiveMinFrames of the last kLiveWindowFrames, none with a depth target: a once-baked target or a mirror never asks),
+// or a screen they watched, now drawn with a depth target. A texture no part looked at: one test.
 inline bool live_relook_wanted(const RenderTargetNote& n, uint64_t frame, bool depth) {
-    if (!n.lookedBy) return false;
+    if (!n.lookedBy[0]) return false;
     if (n.screen) return depth;
     return !depth && frames_bound(n, frame) >= kLiveMinFrames && !frames_bound(n, frame, true);
 }

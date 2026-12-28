@@ -1024,8 +1024,16 @@ void gap_checks() {
                   simqvfr::screen_watch_text(v),
                   afterShort == 1 && afterLong == 0 && v == ScreenWatch::first ? "PASS" : "CHECK");
     check(afterShort == 1 && afterLong == 0 && v == ScreenWatch::first, what);
+    // forget(): the game's side says it is no screen now: given back at once.
+    const bool keptBefore = sc.kept(s.tex.Get());
+    sc.forget(s.tex.Get());
+    std::snprintf(what, sizeof(what), "screen changes gate forget: kept %d before, %d after, watched %d -> %s",
+                  keptBefore, sc.kept(s.tex.Get()), sc.watched(),
+                  keptBefore && !sc.kept(s.tex.Get()) && sc.watched() == 0 ? "PASS" : "CHECK");
+    check(keptBefore && !sc.kept(s.tex.Get()) && sc.watched() == 0, what);
     sc.release();
-    // Held (a camera page), then a gap of 300 frames not drawn into: still held on its next change everywhere.
+    // Held (a camera page), then a gap of 300 frames neither watched (its part not drawn) nor drawn into: back, not
+    // drawn into since; still held on its next change everywhere.
     simqvfr::ScreenChanges hs;
     f = 1;
     paint(s, 0);
@@ -1036,13 +1044,19 @@ void gap_checks() {
         settle(hs, f);
     }
     const ScreenWatch beforeGap = v;
-    for (int i = 0; i < 300; ++i, ++f) hs.watch(context.Get(), s.srv.Get(), f, false, &v);
+    f += 300;
+    ScreenWatch backAfter = ScreenWatch::count;
+    hs.watch(context.Get(), s.srv.Get(), f++, false, &backAfter);
     paint(s, 0.5f);
     m = hs.watch(context.Get(), s.srv.Get(), f, true, &v);
-    std::snprintf(what, sizeof(what), "screen changes gate held through a gap: %s before, %s after, mask %d -> %s",
-                  simqvfr::screen_watch_text(beforeGap), simqvfr::screen_watch_text(v), m ? 1 : 0,
-                  beforeGap == ScreenWatch::held && v == ScreenWatch::held && !m ? "PASS" : "CHECK");
-    check(beforeGap == ScreenWatch::held && v == ScreenWatch::held && !m, what);
+    const bool heldOk =
+        beforeGap == ScreenWatch::held && backAfter == ScreenWatch::unchanged && v == ScreenWatch::held && !m;
+    std::snprintf(what, sizeof(what),
+                  "screen changes gate held through a gap: %s before, back after 300 unwatched frames %s, then %s, "
+                  "mask %d -> %s",
+                  simqvfr::screen_watch_text(beforeGap), simqvfr::screen_watch_text(backAfter),
+                  simqvfr::screen_watch_text(v), m ? 1 : 0, heldOk ? "PASS" : "CHECK");
+    check(heldOk, what);
     hs.release();
 }
 

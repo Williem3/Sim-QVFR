@@ -354,6 +354,11 @@ uint64_t mvr_live_mark_draws() {
 uint32_t mvr_live_mark_bit() {
     return live_mark_bit();
 }
+int64_t mvr_live_look_in(int slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= g.liveSlots.size() || !g.liveSlots[static_cast<size_t>(slot)].known)
+        return -1;
+    return static_cast<int64_t>(g.liveSlots[static_cast<size_t>(slot)].next) - static_cast<int64_t>(g.carFrame);
+}
 int mvr_live_screens_watched() {
     return g.screens.watched();
 }

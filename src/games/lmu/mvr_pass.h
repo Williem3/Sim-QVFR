@@ -125,6 +125,8 @@ uint64_t mvr_live_mark_draws();
 uint32_t mvr_live_mark_bit();
 const simqvfr::ScreenChanges::Stats& mvr_live_screen_stats();
 int mvr_live_screens_watched();
+// Checks: frames until car slot `slot` is looked at again (-1: never looked at). Render thread.
+int64_t mvr_live_look_in(int slot);
 // Checks: every caller's binds of render targets count as the game's (the tests' code shares Sim-QVFR's image), and
 // the feature runs without DLSS started (a WARP device).
 void mvr_live_for_tests(bool anyCaller, bool withoutDlss);
