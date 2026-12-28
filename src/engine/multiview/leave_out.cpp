@@ -6,6 +6,7 @@
 // Nothing is looked up while the key is empty. (recon: ace/four-views-shadow-pass-plan)
 #include "engine/multiview/leave_out.h"
 #include "engine/multiview/logic_leave_out.h"
+#include "engine/multiview/logic_doubling.h"
 #include "engine/multiview/cbv_readback.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/view_records.h"
@@ -586,6 +587,19 @@ void leave_out_note(ID3D12PipelineState* pso, const void* stream, size_t size) {
     decisions.erase(pso);  // (a pipeline made again at this address: its key read again)
     ReleaseSRWLockExclusive(&lock);
 }
+void leave_out_forget(const void* pso) {
+    if (!pso) return;
+    AcquireSRWLockExclusive(&lock);
+    const bool had = outputs.erase(pso) != 0;  // (a released graphics pipeline's shaders would name it, not its cs)
+    decisions.erase(pso);
+    ReleaseSRWLockExclusive(&lock);
+    static std::atomic<uint32_t> forgetSaid{0};
+    if (had && forgetSaid.fetch_add(1, std::memory_order_relaxed) < 8)
+        logf(
+            "d3d12 multiview: leave out: compute pipeline %p made at a graphics pipeline's old address: that one's "
+            "record forgotten (named by its cs, not the old shaders; first 8 said)",
+            pso);
+}
 void leave_out_frame(uint64_t frame) {
     dump_rows_due(frame);
     bool newText = false;
@@ -674,6 +688,10 @@ void set_leave_out(const char* text, bool dump, const char* fillText) {
 }
 void leave_out_collect_frames_for_tests(uint32_t n) {
     impl::collectFrames.store(n);
+}
+void leave_out_graphics_at_for_tests(void* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    const std::vector<uint8_t> s = stream_of_desc(desc);
+    impl::leave_out_note(static_cast<ID3D12PipelineState*>(pso), s.data(), s.size());
 }
 
 }  // namespace simqvfr::mv12

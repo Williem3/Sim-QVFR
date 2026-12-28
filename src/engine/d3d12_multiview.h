@@ -901,6 +901,11 @@ void set_live_tile_fix(bool on);
 void set_live_tile_wipe(bool on);
 // The tests: the frames of focus work seen before the list freezes (30 by default).
 void leave_out_collect_frames_for_tests(uint32_t frames);
+// The tests: a graphics pipeline's leave-out record put at `pso`'s address (as one made there and released), and the
+// compute route's notes for `pso` made again (what its creation hooks do), so a pipeline made at a reused address is
+// reproduced whatever the heap gives.
+void leave_out_graphics_at_for_tests(void* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
+void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

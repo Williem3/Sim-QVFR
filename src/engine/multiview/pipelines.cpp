@@ -2,6 +2,7 @@
 #include "engine/multiview/pipelines.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
+#include "engine/multiview/leave_out.h"
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/twins.h"
@@ -286,6 +287,9 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     // (a pipeline made at a released one's address isn't it: focus culling's record of the old one goes even while
     // culling is off now, or cs_hash names this one by the old shader: live eyes' rules, the trace, the logs)
     if (object && !ownCalls) cull_forget(object);
+    // (and ace_multiview_leave_out's graphics record: its shaders would name this one instead of its cs; the stream
+    // route's note_pipeline after this keeps a compute stream's own)
+    if (object && !ownCalls) leave_out_forget(object);
     if (object && !ownCalls && shader_dump_on()) shader_dump_note("cs", cs.pShaderBytecode, cs.BytecodeLength);
     if (object && !ownCalls && opts.liveEyes) live_pipe_note(object, {}, {}, cs);
     if (object && !ownCalls && opts.aaTrace) aa_trace_keep(cs);
@@ -467,4 +471,9 @@ ID3D12PipelineState* twin_now(ID3D12PipelineState* pso) {
 }
 
 }  // namespace impl
+
+void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs) {
+    impl::note_compute(pso, cs);
+}
+
 }  // namespace simqvfr::mv12

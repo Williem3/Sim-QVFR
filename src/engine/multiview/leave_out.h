@@ -63,6 +63,8 @@ inline void leave_out_shared(const ListState& s) {
 }
 // A graphics pipeline made: its outputs (blend, depth, targets) kept for the list lines.
 void leave_out_note(ID3D12PipelineState* pso, const void* stream, size_t size);
+// A compute pipeline made: a graphics pipeline's record at its address forgotten (its key is its cs).
+void leave_out_forget(const void* pso);
 // Each frame (frames counted): the asked set taken, the list frozen, the confirmation line, the dump's rows written.
 void leave_out_frame(uint64_t frame);
 

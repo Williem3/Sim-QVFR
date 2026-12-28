@@ -58,6 +58,41 @@
             "%d), left out %lld draws %lld dispatches, errors=%d -> %s\n",
             db0 == kb0, db1 == kb1, area_is(dc1, -3.0f), dispSet.draws, dispSet.dispatches, dispErr,
             dispOk ? "PASS" : "CHECK");
+        if (!dispOk) std::printf("     log: %s\n", dispSet.line.c_str());
+        // A compute pipeline made at a released graphics pipeline's address (the heap reuses them) is named by its cs,
+        // not by the old pipeline's shaders: the graphics record put at csPso2's address, then the compute route's
+        // notes made as its creation makes them. Control: without that route the old record names it, nothing left out.
+        {
+            Px sb0, sb1, sc0, sc1, ub0, ub1, uc0, uc1;
+            leave("", "");  // (each set below its own: its own in-force line)
+            mv::leave_out_graphics_at_for_tests(csPso2.Get(), fp);
+            leave(hash_key(pcs), "");
+            pass(sb0, sb1, sc0, sc1);
+            const InForce staleSet = leave_in_force();
+            const int staleErr = errors("leave out post: a graphics record at the dispatch's address");
+            mv::compute_made_for_tests(csPso2.Get(), {pcs.data(), pcs.size()});
+            leave("", "");
+            leave(hash_key(pcs), "");
+            pass(ub0, ub1, uc0, uc1);
+            const InForce reuseSet = leave_in_force();
+            const int reuseErr = errors("leave out post: a compute pipeline made at a graphics one's address");
+            const bool reuseOk = ub0 == kb0 && ub1 == kb1 && uc0 == kc0 && area_is(uc1, -3.0f) == 0 &&
+                                 reuseSet.draws == 0 && reuseSet.dispatches == 1 && reuseErr == 0;
+            std::printf(
+                "d3d12 multiview gate leave out post dispatch at a reused address: eyes same=%d draw same=%d focus left "
+                "as cleared (not -3: %d), left out %lld draws %lld dispatches, errors=%d -> %s\n",
+                ub0 == kb0, ub1 == kb1, area_is(uc1, -3.0f), reuseSet.draws, reuseSet.dispatches, reuseErr,
+                reuseOk ? "PASS" : "CHECK");
+            if (!reuseOk) std::printf("     log: %s\n", reuseSet.line.c_str());
+            const bool staleFails = staleSet.dispatches == 0 && area_is(sc1, -3.0f) > 0 && staleErr == 0;
+            std::printf(
+                "d3d12 multiview gate leave out post dispatch at a reused address control: the old graphics record "
+                "kept, left out %lld dispatches, focus not left as cleared (not -3: %d) -> %s\n",
+                staleSet.dispatches, area_is(sc1, -3.0f), staleFails ? "FAIL as it must" : "CHECK");
+            if (!staleFails) std::printf("     log: %s\n", staleSet.line.c_str());
+            check(reuseOk && staleFails,
+                  "leave out: a compute pipeline made at a released graphics pipeline's address named by its cs");
+        }
         // The fill: the left-out draw's focus view cleared white instead (its target bound, in the render-target
         // state); the eyes as before; the debug layer finds nothing in the list around it.
         leave(hash_key(pps), "white");
