@@ -1848,10 +1848,12 @@ bool replace_call_args(std::string& line, const std::map<size_t, std::string>& a
     return true;
 }
 
-// Each screen read, in a focus view while live: its coordinates c x the share (c - c x row 15.z / w), at most the
-// region's last texel centre at its mip (share - 2^lod / 2k for pos / k: where the launch size's clamp at the
-// target's edge would hold the read); SampleGrad's gradients x the share too. The eyes, and an axis at the launch
-// size (15.z / w 0), read c exactly. Run after every other rule that rewrites the line (the mip bias).
+// Each screen read, in a focus view while live: its coordinates c x the share (c - c x row 15.z / w), held between the
+// region's first and last texel centres at its mip (h .. share - h, h = 2^ceil(lod) / 2k for pos / k: a clamping
+// sampler's edge moved to the region's; a wrapping one, as ACE's refraction's, would wrap past it); SampleGrad's
+// gradients x the share too. SampleLevel's mip from its LOD (ceil: trilinear reads the coarser mip too); Sample,
+// SampleBias, SampleGrad and the comparisons have no mip term (mip 0's half texel). The eyes, and an axis at the
+// launch size (15.z / w 0), read c exactly. Run after every other rule that rewrites the line (the mip bias).
 bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows& rows, const std::string& focus,
                        Edit& edit, std::vector<std::string>& decls, IrEdit& r) {
     if (sr.reads.empty()) return true;
@@ -1886,12 +1888,13 @@ bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows&
             return false;
         }
         std::vector<std::string>& pre = edit.before[s.line];
-        std::string mip;  // (SampleLevel: 2^max(lod, 0), the texel at its mip)
+        std::string mip;  // (SampleLevel: 2^ceil(max(lod, 0)), the texel at the coarser mip it reads)
         if (s.opcode == 62) {
-            const std::string lod = b.tmp("rl"), ex = b.tmp("re");
+            const std::string lod = b.tmp("rl"), up = b.tmp("ru"), ex = b.tmp("re");
             pre.push_back("  " + lod + " = call float @dx.op.binary.f32(i32 35, float " + value_of(c->args[10]) +
                           ", float 0.000000e+00)");
-            pre.push_back("  " + ex + " = call float @dx.op.unary.f32(i32 21, float " + lod + ")");
+            pre.push_back("  " + up + " = call float @dx.op.unary.f32(i32 28, float " + lod + ")");
+            pre.push_back("  " + ex + " = call float @dx.op.unary.f32(i32 21, float " + up + ")");
             mip = ex;
         }
         std::map<size_t, std::string> to;
@@ -1916,12 +1919,13 @@ bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows&
                 h = hm;
             }
             const std::string lp = b.tmp("rp"), lv = b.tmp("rv"), lim = b.tmp("rx"), lc = b.tmp("rc"),
-                              out = b.tmp("rn");
+                              lo = b.tmp("rlo"), out = b.tmp("rn");
             pre.push_back("  " + lp + " = fmul float " + v + ", " + z);
             pre.push_back("  " + lv + " = fsub float " + v + ", " + lp);
             pre.push_back("  " + lim + " = fsub float " + share[a] + ", " + h);
             pre.push_back("  " + lc + " = call float @dx.op.binary.f32(i32 36, float " + lv + ", float " + lim + ")");
-            pre.push_back("  " + out + " = select i1 " + on[a] + ", float " + lc + ", float " + v);
+            pre.push_back("  " + lo + " = call float @dx.op.binary.f32(i32 35, float " + lc + ", float " + h + ")");
+            pre.push_back("  " + out + " = select i1 " + on[a] + ", float " + lo + ", float " + v);
             to[3 + static_cast<size_t>(a)] = out;
             if (s.opcode == 63 && c->args.size() >= 16)  // (SampleGrad: ddx and ddy of this axis x the share)
                 for (const size_t g : {static_cast<size_t>(10 + a), static_cast<size_t>(13 + a)}) {

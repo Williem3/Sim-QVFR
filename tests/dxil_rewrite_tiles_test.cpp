@@ -342,7 +342,40 @@ float4 main(float4 pos : SV_Position, float2 tc : TEXCOORD0, float3 n : NORMAL) 
 }
 )";
 
+// The target size loaded after a branch (as ACE loads its row 38): its line doesn't dominate a read in another
+// block, so the rule reads it again from its constant at the read.
+constexpr char kReloadPs[] = R"(
+cbuffer Frame : register(b1) { float4 pad0[3]; float4 screen; float4 refr; uint4 idx; };
+Texture2D<float4> bindless[] : register(t0, space1);
+SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position, float3 n : NORMAL) : SV_Target {
+    float4 o = 0;
+    [branch] if (n.z > 0.5) {
+        const float2 uv = pos.xy / screen.xy;
+        [branch] if (n.x > 0.25) o = bindless[NonUniformResourceIndex(idx.x)].SampleLevel(s, uv - n.xy * refr.xy, 0);
+        else o = bindless[NonUniformResourceIndex(idx.y)].SampleLevel(s, uv + refr.zw, 0);
+    }
+    return o;
+}
+)";
+
 void read_checks() {
+    {
+        const auto ps = compile(kReloadPs, L"ps_6_5");
+        dxil::Options o = twin_options();
+        o.screenTiles = false;
+        o.screenReads = true;
+        const dxil::Result r = dxil::rewrite(ps.data(), ps.size(), o);
+        const std::string ir =
+            r.container.empty() ? std::string() : dxil::disassemble(r.container.data(), r.container.size());
+        const size_t reloads = count_of(ir, "%sq.rkv");
+        const bool ok = r.error.empty() && r.validated && r.readsLive == 2 && r.readsLeft == 0 && reloads >= 2;
+        say("dxil reads gate screen reads reload: the size loaded after a branch: validated=%d rewritten=%d left=%d "
+            "sizes read again=%zu (%s%s) -> %s\n",
+            r.validated ? 1 : 0, r.readsLive, r.readsLeft, reloads, r.error.c_str(), r.notes.c_str(),
+            ok ? "PASS" : "CHECK");
+        check(ok, "screen reads: a target size loaded after a branch read again at the read (validated)");
+    }
     const auto ps = compile(kReadsPs, L"ps_6_5");
     dxil::Options o = twin_options();
     o.screenTiles = false;

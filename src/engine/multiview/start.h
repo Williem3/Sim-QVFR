@@ -25,6 +25,6 @@ void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, ui
 // Screen reads (twin_shaders): the pixel shaders with reads by an index rewritten, their reads, those with some left,
 // reads left, looked alike, not at the position.
 void read_counts(uint64_t& shaders, uint64_t& reads, uint64_t& shadersLeft, uint64_t& left, uint64_t& alike,
-                 uint64_t& notAtPos);
+                 uint64_t& notAtPos, std::string& at);
 
 }  // namespace simqvfr::mv12

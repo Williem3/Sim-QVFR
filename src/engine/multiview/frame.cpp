@@ -451,19 +451,23 @@ void frame(const Geometry& given) {
     }
     if (n % kTileSummaryFrames == 0) {  // (the twins' screen reads so far: a line when they changed)
         uint64_t shaders = 0, reads = 0, shadersLeft = 0, left = 0, alike = 0, notAtPos = 0;
-        read_counts(shaders, reads, shadersLeft, left, alike, notAtPos);
+        std::string at;
+        read_counts(shaders, reads, shadersLeft, left, alike, notAtPos, at);
         static uint64_t readsSaid = 0;
+        static std::string atSaid;
         if (const uint64_t sum =
                 shaders + (reads << 12) + (shadersLeft << 28) + (left << 36) + (alike << 44) + (notAtPos << 56);
-            sum != readsSaid) {
+            sum != readsSaid || at != atSaid) {
             readsSaid = sum;
+            atSaid = at;
             logf(
                 "d3d12 multiview: live mask fix: twins so far: %llu pixel shader(s) with screen reads by an index, "
                 "%llu read(s) rewritten, %llu read(s) left (in %llu shader(s)), %llu looked alike, %llu not at the "
-                "position",
+                "position; indexes: %s",
                 static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(reads),
                 static_cast<unsigned long long>(left), static_cast<unsigned long long>(shadersLeft),
-                static_cast<unsigned long long>(alike), static_cast<unsigned long long>(notAtPos));
+                static_cast<unsigned long long>(alike), static_cast<unsigned long long>(notAtPos),
+                at.empty() ? "none" : at.c_str());
         }
     }
     static_assert(dxil::kMaskSlots <= 4 * (dxil::kTileLiveRow - dxil::kMaskValueRow),

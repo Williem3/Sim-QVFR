@@ -160,7 +160,8 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // eyes can happen: a session without them keeps its twins and their files as they were)
     if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " tiles2");
     // (reads1: the twin's screen reads by an index at the live share in a focus view, row 15.zw; the same sessions)
-    if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " reads1");
+    // (reads2: clamped from below too, the coarser mip's texel, the indexes named in the sidecar)
+    if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " reads2");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -232,7 +233,14 @@ bool tiles_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
 std::string reads_text(const TwinShaders& t) {
     return "reads " + std::to_string(t.readsLive) + " " + std::to_string(t.readsMoved) + " " +
            std::to_string(t.readsLeft) + " " + std::to_string(t.readsAlike) + " " + std::to_string(t.readsNotAtPos) +
-           "\nwhy " + t.readsWhy + "\nrefused " + t.readsRefused + "\n";
+           "\nwhy " + t.readsWhy + "\nrefused " + t.readsRefused + "\nat " + std::to_string(t.readsAt.size()) +
+           [&] {
+               std::string at;
+               for (const dxil::MaskRead& m : t.readsAt)
+                   at += " " + std::to_string(m.cbReg) + " " + std::to_string(m.reg) + " " + std::to_string(m.comp);
+               return at;
+           }() +
+           "\n";
 }
 bool reads_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     std::istringstream in(std::string(bytes.begin(), bytes.end()));
@@ -246,6 +254,11 @@ bool reads_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
         std::getline(in, *text);
         if (!text->empty() && (*text)[0] == ' ') text->erase(0, 1);
     }
+    size_t n = 0;
+    if (!(in >> word >> n) || word != "at" || n > 256) return false;
+    t.readsAt.resize(n);
+    for (dxil::MaskRead& m : t.readsAt)
+        if (!(in >> m.cbReg >> m.reg >> m.comp) || m.reg < 0 || m.reg >= 4096 || m.comp < 0 || m.comp > 3) return false;
     return true;
 }
 // Each pixel shader with screen reads named once a session (one left: a warning), the counts kept for the summary.
@@ -253,6 +266,7 @@ std::mutex readsSaidLock;
 std::unordered_set<uint64_t> readsSaid;
 std::atomic<uint64_t> readShaders{0}, readsMade{0}, readShadersLeft{0}, readsLeftAll{0}, readsAlikeAll{0},
     readsNotAtPosAll{0};
+std::map<std::string, uint64_t> readsAtAll;  // under readsSaidLock: "b1 90.z" -> the reads rewritten through it
 void note_reads(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
     if ((!t.readsLive && !t.readsLeft && !t.readsAlike && !t.readsNotAtPos && t.readsRefused.empty()) ||
         !ps.pShaderBytecode)
@@ -261,6 +275,8 @@ void note_reads(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
     {
         std::lock_guard<std::mutex> lock(readsSaidLock);
         if (!readsSaid.insert(h).second) return;
+        for (const dxil::MaskRead& m : t.readsAt)
+            ++readsAtAll["b" + std::to_string(m.cbReg) + " " + std::to_string(m.reg) + "." + "xyzw"[m.comp & 3]];
     }
     const auto u = [](int v) { return static_cast<uint64_t>(v); };
     readShaders.fetch_add(t.readsLive ? 1 : 0, std::memory_order_relaxed);
@@ -304,7 +320,12 @@ void note_reads(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
             t.fromCache ? " (from the disk cache)" : "");
 }
 void read_counts(uint64_t& shaders, uint64_t& reads, uint64_t& shadersLeft, uint64_t& left, uint64_t& alike,
-                 uint64_t& notAtPos) {
+                 uint64_t& notAtPos, std::string& at) {
+    {
+        std::lock_guard<std::mutex> lock(readsSaidLock);
+        at.clear();
+        for (const auto& [where, n] : readsAtAll) at += (at.empty() ? "" : ", ") + where + " x" + std::to_string(n);
+    }
     shaders = readShaders.load(std::memory_order_relaxed);
     reads = readsMade.load(std::memory_order_relaxed);
     shadersLeft = readShadersLeft.load(std::memory_order_relaxed);
@@ -381,6 +402,10 @@ bool bias_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     return !t.biasWhy.empty();
 }
 
+std::atomic<uint32_t> twinRuleFaults{0};  // (the tests: twin_rule_faults_for_tests)
+void twin_rule_faults_for_tests(uint32_t bits) {
+    twinRuleFaults.store(bits);
+}
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir, bool perEye, bool screenMasks, bool focusFlag, bool mipBias) {
     TwinShaders t;
@@ -443,31 +468,39 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.mipBias = mipBias;
         po.screenTiles = tiles_asked();
         po.screenReads = tiles_asked();
-        dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
-        if (!p.error.empty() && po.screenReads) {  // (the screen-read rule's fault? the twin again without it)
-            dxil::Options without = po;
-            without.screenReads = false;
-            dxil::Result q = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, without);
-            if (q.error.empty()) {
-                t.readsRefused = p.error;
-                p = std::move(q);
-                po = without;
+        // The twin's rules, newest first, dropped until one rewrite takes: the screen-read rule, the tile rule, both,
+        // then each again with the bias off (a shader that had a twin before these rules always gets one).
+        // What was dropped keeps the error of the last try that had it.
+        const dxil::Options all = po;
+        dxil::Result p;
+        std::string readsErr, tilesErr, biasErr;
+        for (int bias = all.mipBias ? 1 : 0; bias >= 0; --bias) {
+            for (int drop = 0; drop < 4; ++drop) {
+                dxil::Options a = all;
+                a.mipBias = bias != 0;
+                a.screenReads = all.screenReads && !(drop & 1);
+                a.screenTiles = all.screenTiles && !(drop & 2);
+                if ((drop & 1) && !all.screenReads) continue;  // (a rule not asked: nothing to drop)
+                if ((drop & 2) && !all.screenTiles) continue;
+                p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, a);
+                po = a;
+                if (const uint32_t f = twinRuleFaults.load(std::memory_order_relaxed);
+                    f && p.error.empty() &&
+                    ((f & 1 && a.screenReads) || (f & 2 && a.screenTiles) || (f & 4 && a.mipBias) || (f & 8)))
+                    p.error = "a fault the tests asked for";
+                if (p.error.empty()) break;
+                if (a.screenReads) readsErr = p.error;
+                if (a.screenTiles) tilesErr = p.error;
+                if (a.mipBias) biasErr = p.error;
             }
+            if (p.error.empty()) break;
         }
-        if (!p.error.empty() && po.screenTiles) {  // (the tile rule's fault? the twin again without it)
-            dxil::Options without = po;
-            without.screenTiles = false;
-            dxil::Result q = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, without);
-            if (q.error.empty()) {
-                t.tileRefused = p.error;
-                p = std::move(q);
-                po = without;
-            }
-        }
-        if (!p.error.empty() && mipBias) {  // (the bias refused: the twin as before, without it)
-            t.biasWhy = p.error;
-            po.mipBias = false;
-            p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
+        if (p.error.empty()) {
+            if (all.screenReads && !po.screenReads) t.readsRefused = readsErr;
+            if (all.screenTiles && !po.screenTiles) t.tileRefused = tilesErr;
+            if (all.mipBias && !po.mipBias) t.biasWhy = biasErr;
+        } else if (mipBias) {
+            t.biasWhy = biasErr;
         }
         if (!p.error.empty()) {
             t.why = "pixel shader: " + p.error;
@@ -491,6 +524,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.readsAlike = p.readsAlike;
         t.readsNotAtPos = p.readsNotAtPos;
         t.readsWhy = p.readsWhy;
+        t.readsAt = p.readsAt;
     } else if (mipBias) {
         t.biasWhy = "no pixel shader";
     }

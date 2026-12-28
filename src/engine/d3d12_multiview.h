@@ -1120,10 +1120,14 @@ struct TwinShaders {
     // the cache (a sidecar file).
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy, readsRefused;
+    std::vector<dxil::MaskRead> readsAt;  // (where each rewritten read's index is: buffer, register, component)
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
 // they did in its mask fields (also from the cache: a sidecar file beside the shaders).
+// (the tests) a pixel shader rewrite made to fail whenever it runs with a rule: bit 0 the screen-read rule, 1 the
+// tile rule, 2 the mip bias, 3 every rewrite; 0 off
+void twin_rule_faults_for_tests(uint32_t bits);
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false,
                          bool focusFlag = false, bool mipBias = false);
