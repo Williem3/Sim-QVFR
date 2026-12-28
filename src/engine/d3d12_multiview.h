@@ -1109,10 +1109,11 @@ struct TwinShaders {
     bool biased = false;
     int biasedSamples = 0;
     std::string biasWhy;
-    // Screen tiles (dxil Options::screenTiles, every pixel shader twin): its lookups rewritten and those left (why),
-    // also from the cache (a sidecar file beside the shaders)
-    int tileLookups = 0, tileLeft = 0;
-    std::string tileWhy;
+    // Screen tiles (dxil Options::screenTiles, the pixel shader twins of a session with live eyes): its lookups
+    // rewritten, left (why) and pixel / 16 values that aren't lookups; tileRefused: the rule's rewrite failed and the
+    // twin was made without it (why). Also from the cache (a sidecar file beside the shaders).
+    int tileLookups = 0, tileLeft = 0, tileStray = 0;
+    std::string tileWhy, tileRefused;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what

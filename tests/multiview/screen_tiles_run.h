@@ -12,11 +12,13 @@ namespace mv12test {
 struct TileCase {
     double share = 1, from = 0, density = 2;
     bool focusTextures = false, fix = true, wipe = false;
+    bool floatForm = false;  // the material's float form, one draw an eye (a per-eye twin); else stereo, integer
     float centre[2] = {};
 };
 struct TileRun {
     int focusWrong = -1, eyesWrong = -1, leftoverReads = -1, emptyReads = -1, errors = -1;
     uint32_t pixels = 0, liveW = 0, liveH = 0;
+    int outside = 0, outsideBad = 0;  // focus pixels mapped past the eye's edge, and those that read no live entry
     bool liveOn = false;
     bool inTextures = false;  // the focus views measured in a focus texture (else slice 1)
 };

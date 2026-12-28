@@ -20,10 +20,15 @@ struct TileDivision {
     int axis = 0;
     bool isFloat = false, isSigned = false;
 };
+// One lookup: the divisions (places in TileLookups::divisions) its tile(x) and tile(y) come from.
+struct TileLookup {
+    std::vector<int> divisions;
+};
 struct TileLookups {
-    std::vector<TileDivision> divisions;  // the divisions to scale, each once (several lookups may share one)
-    int lookups = 0;                      // indexes tile(y) x stride + tile(x) whose divisions were all found
-    int left = 0;     // what looked like a tile lookup but isn't in a form understood (kept as the game's)
+    std::vector<TileDivision> divisions;  // the divisions of the lookups found, each once (lookups may share one)
+    std::vector<TileLookup> lookups;      // the lookups each of whose tile values feeds nothing but tile indexes
+    int left = 0;     // lookups left as the game's: a form not understood, or a tile value that feeds something else
+    int stray = 0;    // pixel / 16 values that aren't a tile list's lookup (a 16-pixel block of something else)
     std::string why;  // ... why, the first few
 };
 // The lookups in the body lines [begin, end) of a pixel shader whose SV_Position input is signature element `posId`.

@@ -10,8 +10,8 @@
 #include "engine/dxil_rewrite.h"
 #include "engine/dxil_tiles.h"
 
-#include <map>
-#include <tuple>
+#include <chrono>
+#include <utility>
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -22,9 +22,17 @@ namespace {
 
 std::mutex wipeLock;
 std::unordered_map<uint64_t, std::shared_ptr<const dxil::TileWriter>> wipeShapes;  // cs hash -> its shape
-// (cs hash, root signature, launch grid, live grid) -> our pipeline (null: it couldn't be made)
-std::map<std::tuple<uint64_t, const void*, UINT, UINT, UINT, UINT>, ComPtr<ID3D12PipelineState>> wipePsos;
-constexpr size_t kWipePsosMost = 64;  // (a few live sizes a session: past this, made again)
+// Our pipelines: by writer, root signature (held: its address never reused while we name it), launch grid and live
+// grid (null: it couldn't be made). Never let go in the session: a list recorded with one may still be in flight.
+struct WipePso {
+    uint64_t hash;
+    ComPtr<ID3D12RootSignature> root;
+    UINT x, y, lx, ly;
+    ComPtr<ID3D12PipelineState> pso;
+};
+std::vector<WipePso> wipePsos;
+constexpr size_t kWipePsosMost = 64;  // (a few live sizes a session: past this, no new one, said once)
+std::unordered_map<uint64_t, uint64_t> wipeRegionSaid;  // writer -> the region last said
 constexpr UINT kWipeThreads = 64;
 
 std::string wipe_source(const dxil::TileWriter& w, UINT lx, UINT ly) {
@@ -95,11 +103,20 @@ std::shared_ptr<const dxil::TileWriter> shape_of(const void* pso, uint64_t& hash
 
 ComPtr<ID3D12PipelineState> wipe_pso(List* l, ListState& s, uint64_t hash, const dxil::TileWriter& w, UINT x, UINT y,
                                      UINT lx, UINT ly) {
-    const auto key = std::make_tuple(hash, static_cast<const void*>(s.computeRoot), x, y, lx, ly);
     {
         std::lock_guard<std::mutex> lock(wipeLock);
-        if (const auto it = wipePsos.find(key); it != wipePsos.end()) return it->second;
+        for (const WipePso& p : wipePsos)
+            if (p.hash == hash && p.root.Get() == s.computeRoot && p.x == x && p.y == y && p.lx == lx && p.ly == ly)
+                return p.pso;
+        if (wipePsos.size() >= kWipePsosMost) {
+            static std::atomic<bool> fullSaid{false};
+            if (!fullSaid.exchange(true))
+                logf("d3d12 multiview: live tile wipe: %zu wipes made, no more this session: new sizes not wiped",
+                     wipePsos.size());
+            return nullptr;
+        }
     }
+    const auto t0 = std::chrono::steady_clock::now();
     std::string why;
     const std::vector<uint8_t> cs =
         dxil::compile_hlsl(wipe_source(w, lx, ly), {L"-T", L"cs_6_0", L"-E", L"main"}, &why);
@@ -120,12 +137,17 @@ ComPtr<ID3D12PipelineState> wipe_pso(List* l, ListState& s, uint64_t hash, const
     } else if (why.empty()) {
         why = cs.empty() ? "not compiled" : "no root signature bound";
     }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!pso)
         logf("d3d12 multiview: live tile wipe: cs %016llx: our wipe can't be made (%s): its leftovers stay",
              static_cast<unsigned long long>(hash), why.c_str());
+    else
+        logf(
+            "d3d12 multiview: live tile wipe: cs %016llx: our wipe for %ux%u in %ux%u made in %.1f ms (on the render "
+            "thread)",
+            static_cast<unsigned long long>(hash), lx, ly, x, y, ms);
     std::lock_guard<std::mutex> lock(wipeLock);
-    if (wipePsos.size() >= kWipePsosMost) wipePsos.clear();
-    wipePsos[key] = pso;
+    wipePsos.push_back({hash, s.computeRoot, x, y, lx, ly, pso});
     return pso;
 }
 
@@ -153,9 +175,13 @@ void live_tile_wipe(List* l, ListState& s, UINT x, UINT y, UINT lx, UINT ly) {
         barrierOriginal(l, 1, &b);
         psoOriginal(l, s.gamePso);
     }
-    static std::atomic<uint64_t> regionSaid{0};
-    const uint64_t region = (hash * 31) ^ (uint64_t{x} << 48 | uint64_t{y} << 32 | uint64_t{lx} << 16 | ly);
-    if (regionSaid.exchange(region) != region)
+    const uint64_t region = uint64_t{x} << 48 | uint64_t{y} << 32 | uint64_t{lx} << 16 | ly;
+    bool say = false;
+    {
+        std::lock_guard<std::mutex> lock(wipeLock);
+        say = std::exchange(wipeRegionSaid[hash], region) != region;
+    }
+    if (say)
         logf(
             "d3d12 multiview: live tile wipe: cs %016llx: launch grid %ux%u, live %ux%u: %u tile(s) a list set to 0 "
             "(nothing listed) after each of its dispatches",

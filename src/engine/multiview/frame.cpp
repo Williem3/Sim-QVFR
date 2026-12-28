@@ -421,33 +421,40 @@ void frame(const Geometry& given) {
              maskFix ? "on" : "off", maskFixSaid);
     }
     const bool tileFix = liveTileFix.load(std::memory_order_relaxed);
-    const float tileX = tileFix ? liveX : 0.0f, tileY = tileFix ? liveY : 0.0f;
+    // (row 14: the eye's launch and live sizes in pixels, x then y; all 0 at the launch size or with the key off)
+    float tileRow[4] = {};
+    if (tileFix && liveNow.on())
+        for (int a = 0; a < 2; ++a) {
+            tileRow[2 * a] = static_cast<float>(a ? liveNow.launchH : liveNow.launchW);
+            tileRow[2 * a + 1] = static_cast<float>(a ? liveNow.h : liveNow.w);
+        }
     if (static int tileFixSaid = -1; tileFixSaid != (tileFix ? 1 : 0)) {
         tileFixSaid = tileFix ? 1 : 0;
         logf("d3d12 multiview: live tile fix: in force: %s (ace_multiview_live_tile_fix=%d, read live)",
              tileFix ? "on" : "off", tileFixSaid);
     }
     if (n % kTileSummaryFrames == 0) {  // (the twins' screen-tile lookups so far: a line when they changed)
-        uint64_t shaders = 0, lookups = 0, shadersLeft = 0, lookupsLeft = 0;
-        tile_counts(shaders, lookups, shadersLeft, lookupsLeft);
+        uint64_t shaders = 0, lookups = 0, shadersLeft = 0, lookupsLeft = 0, strays = 0;
+        tile_counts(shaders, lookups, shadersLeft, lookupsLeft, strays);
         static uint64_t tilesSaid = 0;
-        if (const uint64_t sum = shaders + (lookups << 16) + (shadersLeft << 32) + (lookupsLeft << 48);
+        if (const uint64_t sum = shaders + (lookups << 16) + (shadersLeft << 32) + (lookupsLeft << 48) + (strays << 56);
             sum != tilesSaid) {
             tilesSaid = sum;
             logf(
-                "d3d12 multiview: live tile fix: twins so far: %llu pixel shader(s) look up screen tiles, %llu "
-                "lookup(s) rewritten, %llu looked alike but left (in %llu shader(s))",
+                "d3d12 multiview: live tile fix: twins so far: %llu pixel shader(s) with screen tiles, %llu "
+                "lookup(s) rewritten, %llu lookup(s) left (in %llu shader(s)), %llu stray pixel / 16 value(s)",
                 static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(lookups),
-                static_cast<unsigned long long>(lookupsLeft), static_cast<unsigned long long>(shadersLeft));
+                static_cast<unsigned long long>(lookupsLeft), static_cast<unsigned long long>(shadersLeft),
+                static_cast<unsigned long long>(strays));
         }
     }
-    static_assert(dxil::kMaskSlots <= 4 * (dxil::kProducerLiveRow - dxil::kMaskValueRow),
-                  "row 15 holds no slot's value");
-    static_assert(dxil::kTileLiveRow == dxil::kProducerLiveRow, "row 15: .xy the tiles' share, .zw the masks'");
-    // (row 15: x, y the screen tiles' 1 - share, z, w the masks' or a producer's; mask_bits writes over all of it)
-    const auto live_row = [&rows, tileX, tileY](float x, float y) {
-        rows[dxil::kTileLiveRow * 4 + 0] = tileX;
-        rows[dxil::kTileLiveRow * 4 + 1] = tileY;
+    static_assert(dxil::kMaskSlots <= 4 * (dxil::kTileLiveRow - dxil::kMaskValueRow),
+                  "rows 14 and 15 hold no slot's value");
+    static_assert(dxil::kTileLiveRow + 1 == dxil::kProducerLiveRow, "row 14 the tiles', row 15.zw the masks'");
+    // (row 14 the screen tiles' sizes, 15.zw the masks' or a producer's share; mask_bits writes over both)
+    const auto live_row = [&rows, &tileRow](float x, float y) {
+        std::memcpy(&rows[dxil::kTileLiveRow * 4], tileRow, sizeof(tileRow));
+        rows[dxil::kProducerLiveRow * 4 + 0] = rows[dxil::kProducerLiveRow * 4 + 1] = 0.0f;
         rows[dxil::kProducerLiveRow * 4 + 2] = x;
         rows[dxil::kProducerLiveRow * 4 + 3] = y;
     };

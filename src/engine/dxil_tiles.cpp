@@ -264,12 +264,13 @@ TileLookups tile_lookups(const std::vector<std::string>& lines, size_t begin, si
         }
         if (!changed) break;
     }
-    auto note = [&](const std::string& why) {
-        ++out.left;
+    auto note = [&](int& count, const std::string& why) {
+        ++count;
         if (out.why.size() < 300 && out.why.find(why) == std::string::npos)
             out.why += (out.why.empty() ? "" : "; ") + why;
     };
-    // The divisions behind a tile value: back through the operations a tile keeps its meaning through.
+    // The divisions behind a tile value, and every value on the way: back through the operations a tile keeps its
+    // meaning through.
     std::function<void(const std::string&, int, std::set<std::string>&, std::set<std::string>&)> behind;
     behind = [&](const std::string& v, int depth, std::set<std::string>& seen, std::set<std::string>& found) {
         if (depth > 24 || !seen.insert(v).second) return;
@@ -282,36 +283,99 @@ TileLookups tile_lookups(const std::vector<std::string>& lines, size_t begin, si
         for (const std::string& a : inputs_of(*in))
             if (bits.count(a) && (bits[a] & kTiles)) behind(a, depth + 1, seen, found);
     };
-    std::set<std::string> used;
+    // Each value's users (the values whose instruction reads it; a use by a line that defines nothing: "").
+    std::map<std::string, std::set<std::string>> users;
+    for (size_t i = begin; i < end && i < lines.size(); ++i) {
+        const std::string t = trim(lines[i].substr(0, lines[i].find(';')));
+        if (t.empty()) continue;
+        const size_t eq = t[0] == '%' ? t.find(" = ") : std::string::npos;
+        const std::string self = eq == std::string::npos ? std::string() : t.substr(0, eq);
+        for (size_t at = t.find('%', eq == std::string::npos ? 0 : eq); at != std::string::npos;
+             at = t.find('%', at + 1)) {
+            size_t e = at + 1;
+            while (e < t.size() && (std::isalnum(static_cast<unsigned char>(t[e])) || t[e] == '.' || t[e] == '_')) ++e;
+            const std::string v = t.substr(at, e - at);
+            if (v != self && bits.count(v)) users[v].insert(self);
+        }
+    }
+    struct Found {
+        std::set<std::string> divisions, path;  // (path: the tile values from the divisions to the index's operands)
+        std::string row, index;
+        bool ok = true;
+    };
+    std::vector<Found> found;
     for (const Index& ix : indexes) {
+        Found f;
         std::set<std::string> sx, sy, seenX, seenY;
         behind(ix.tileX, 0, seenX, sx);
         if (!ix.tileY.empty()) behind(ix.tileY, 0, seenY, sy);
-        bool ok = !sx.empty() && !sy.empty();
-        for (const std::set<std::string>* s : {&sx, &sy})
-            for (const std::string& v : *s) {
-                const TileDivision& t = divisions[v].d;
-                const Ins* src = defs.of(v);
-                const std::string want = t.isFloat ? "float" : "i32";
-                if (!src || src->type != want) ok = false;
-            }
-        if (!ok) {
-            note(sx.empty() || sy.empty() ? "a tile(y) x stride + tile(x) index whose divisions by 16 aren't all found"
-                                          : "a tile division of a type other than i32 or float");
+        f.divisions = sx;
+        f.divisions.insert(sy.begin(), sy.end());
+        f.path = seenX;
+        f.path.insert(seenY.begin(), seenY.end());
+        f.index = defs.order.empty() ? std::string() : [&] {
+            for (const auto& [v, d] : defs.at)
+                if (d.first == ix.line) return v;
+            return std::string();
+        }();
+        if (const Ins* in = defs.of(f.index); in && in->args.size() == 2)
+            f.row = bits[in->args[0]] == kRow ? in->args[0] : in->args[1];
+        if (sx.empty() || sy.empty()) {
+            note(out.left, "a tile(y) x stride + tile(x) index whose divisions by 16 aren't all found");
             continue;
         }
-        ++out.lookups;
-        used.insert(sx.begin(), sx.end());
-        used.insert(sy.begin(), sy.end());
+        for (const std::string& v : f.divisions) {
+            const Ins* src = defs.of(v);
+            if (!src || src->type != (divisions[v].d.isFloat ? "float" : "i32")) f.ok = false;
+        }
+        if (!f.ok) {
+            note(out.left, "a tile division of a type other than i32 or float");
+            continue;
+        }
+        found.push_back(std::move(f));
     }
-    for (const auto& [v, c] : divisions) {
-        if (used.count(v)) {
-            out.divisions.push_back(c.d);
-        } else {
-            note(c.mixed ? "a division by 16 of x and y mixed"
-                         : "a pixel coordinate / 16 not on its way into a tile(y) x stride + tile(x) index");
+    // A lookup is rewritten whole and only when its tile values feed nothing but tile indexes: a value that also
+    // feeds anything else (or a lookup left) leaves every lookup it is on the way of.
+    for (bool again = true; again;) {
+        again = false;
+        std::set<std::string> path, rows, idx;
+        for (const Found& f : found)
+            if (f.ok) path.insert(f.path.begin(), f.path.end()), rows.insert(f.row), idx.insert(f.index);
+        for (Found& f : found) {
+            if (!f.ok) continue;
+            bool clean = true;
+            for (const std::string& v : f.path)
+                for (const std::string& u : users[v]) clean = clean && (path.count(u) || rows.count(u) || idx.count(u));
+            for (const std::string& u : users[f.row]) clean = clean && idx.count(u);
+            for (const Found& o : found)  // (sharing a value with a lookup left)
+                if (!o.ok)
+                    for (const std::string& v : o.path) clean = clean && !f.path.count(v);
+            if (!clean) {
+                f.ok = false;
+                again = true;
+                note(out.left, "a tile value that also feeds something other than a tile index");
+            }
         }
     }
+    std::map<std::string, int> at;  // a division's value -> its place in out.divisions
+    std::set<std::string> onLookup;
+    for (const Found& f : found) {
+        onLookup.insert(f.divisions.begin(), f.divisions.end());
+        if (!f.ok) continue;
+        TileLookup l;
+        for (const std::string& v : f.divisions) {
+            if (!at.count(v)) {
+                at[v] = static_cast<int>(out.divisions.size());
+                out.divisions.push_back(divisions[v].d);
+            }
+            l.divisions.push_back(at[v]);
+        }
+        out.lookups.push_back(std::move(l));
+    }
+    for (const auto& [v, c] : divisions)
+        if (!onLookup.count(v) && !at.count(v))
+            note(out.stray, c.mixed ? "a division by 16 of x and y mixed"
+                                    : "a pixel coordinate / 16 not on its way into a tile(y) x stride + tile(x) index");
     return out;
 }
 

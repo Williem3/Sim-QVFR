@@ -1521,47 +1521,90 @@ size_t operand_at(const std::string& line, const std::string& v, size_t from) {
     return std::string::npos;
 }
 
-// Screen tiles (Options::screenTiles): in a focus view, each division's eye-local pixel v becomes v - v x row 15.x / y
-// (1 - the live share; 0 at the launch size: v exactly, an integer pixel back through uitofp / fptoui unchanged). The
-// eyes' tile lists are written for the region while live, and the focus views' pixel is mapped at the launch layout:
-// a live region's whole 16-pixel blocks keep v x share below its last tile. A line another rule rewrote is left.
+// Screen tiles (Options::screenTiles): in a focus view, each lookup's divisions take the live pixel of the eye-local
+// pixel v instead of v: L = (v x live + floor(frac(p) x live)) / launch (integer division), at most live - 1, p the
+// focus view's position mapped to the eye's (the fraction ACE's truncation dropped: the offsets it takes off are whole
+// pixels). Whole numbers but for frac(p) x live: an exact multiple stays exact, no guard needed. The eyes' tile lists are written for the region while live and the focus views' pixel is mapped at
+// the launch layout. Row 14: launch x, live x, launch y, live y (0: the launch size or the key off: v exactly). A
+// lookup with a division another rule rewrote is left whole, with every lookup sharing a division with it.
 void scale_tile_divisions(const Module& m, const TileLookups& t, Builder& b, const Rows& rows, const std::string& focus,
-                          Edit& edit, IrEdit& r) {
-    int n = 0;
-    for (const TileDivision& d : t.divisions) {
+                          const std::string (&pos)[2], Edit& edit, std::vector<std::string>& decls, IrEdit& r) {
+    std::vector<bool> leave(t.divisions.size(), false), lookupLeft(t.lookups.size(), false);
+    for (size_t i = 0; i < t.divisions.size(); ++i)
+        leave[i] = edit.replace.count(t.divisions[i].line) ||
+                   operand_at(m.lines[t.divisions[i].line], t.divisions[i].operand,
+                              m.lines[t.divisions[i].line].find(" = ") + 3) == std::string::npos;
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t k = 0; k < t.lookups.size(); ++k) {
+            if (lookupLeft[k]) continue;
+            bool any = false;
+            for (const int d : t.lookups[k].divisions) any = any || leave[d];
+            if (!any) continue;
+            lookupLeft[k] = again = true;
+            for (const int d : t.lookups[k].divisions) leave[d] = true;
+        }
+    }
+    int lookups = 0, n = 0;
+    for (size_t k = 0; k < t.lookups.size(); ++k) lookups += lookupLeft[k] ? 0 : 1;
+    r.tileLeft += static_cast<int>(t.lookups.size()) - lookups;
+    if (lookups < static_cast<int>(t.lookups.size()))
+        r.tileWhy += std::string(r.tileWhy.empty() ? "" : "; ") + "a tile division rewritten by another rule";
+    std::string on, launch[2], live[2], fraction[2], last[2];
+    for (size_t i = 0; i < t.divisions.size(); ++i) {
+        if (leave[i]) continue;
+        const TileDivision& d = t.divisions[i];
+        const int a = d.axis;
+        if (on.empty()) {  // (once: the row's integers, the focus test)
+            const std::string w = b.emit("tw", "fptoui float " + rows.v[kTileLiveRow][0] + " to i32");
+            on = b.emit("ton", "and i1 " + focus + ", " + b.emit("tnz", "icmp ne i32 " + w + ", 0"));
+        }
+        if (launch[a].empty()) {
+            const std::string lw = b.emit("tW", "fptoui float " + rows.v[kTileLiveRow][2 * a] + " to i32");
+            launch[a] = b.emit("tD", "select i1 " + on + ", i32 " + lw + ", i32 1");  // (never a division by 0)
+            live[a] = b.emit("tL", "fptoui float " + rows.v[kTileLiveRow][2 * a + 1] + " to i32");
+            last[a] = b.emit("tM", "add i32 " + live[a] + ", -1");
+            const std::string fl = b.emit("tfl", "call float @dx.op.unary.f32(i32 27, float " + pos[a] + ")");
+            const std::string fr = b.emit("tfr", "fsub float " + pos[a] + ", " + fl);
+            const std::string fw = b.emit("tfw", "fmul float " + fr + ", " + rows.v[kTileLiveRow][2 * a + 1]);
+            fraction[a] = b.emit("tfi", "fptoui float " + fw + " to i32");
+        }
         std::string line = m.lines[d.line];
         const size_t at = operand_at(line, d.operand, line.find(" = ") + 3);
-        if (edit.replace.count(d.line) || at == std::string::npos) {
-            ++r.tileLeft;
-            r.tileWhy += std::string(r.tileWhy.empty() ? "" : "; ") + "a tile division rewritten by another rule";
-            continue;
-        }
-        const std::string& share = rows.v[kTileLiveRow][d.axis];
         std::vector<std::string>& pre = edit.before[d.line];
-        const std::string scaled = b.tmp("ts");
         std::string v = d.operand;
-        if (!d.isFloat) {
-            v = b.tmp("tf");
-            pre.push_back("  " + v + " = " + (d.isSigned ? "sitofp" : "uitofp") + " i32 " + d.operand + " to float");
+        if (d.isFloat) {
+            v = b.tmp("tv");
+            pre.push_back("  " + v + " = fptoui float " + d.operand + " to i32");
         }
-        const std::string part = b.tmp("tp"), less = b.tmp("tl");
-        pre.push_back("  " + part + " = fmul float " + v + ", " + share);
-        pre.push_back("  " + less + " = fsub float " + v + ", " + part);
-        std::string back = less;
-        if (!d.isFloat) {
-            back = b.tmp("ti");
-            pre.push_back("  " + back + " = " + (d.isSigned ? "fptosi" : "fptoui") + " float " + less + " to i32");
+        const std::string q = b.tmp("tq"), sum = b.tmp("tn"), div = b.tmp("tl"), cl = b.tmp("tc"), sc = b.tmp("ts");
+        pre.push_back("  " + q + " = mul i32 " + v + ", " + live[a]);
+        pre.push_back("  " + sum + " = add i32 " + q + ", " + fraction[a]);
+        pre.push_back("  " + div + " = udiv i32 " + sum + ", " + launch[a]);
+        pre.push_back("  " + cl + " = call i32 @dx.op.binary.i32(i32 40, i32 " + div + ", i32 " + last[a] + ")");
+        std::string back = cl;
+        if (d.isFloat) {
+            back = b.tmp("tb");
+            pre.push_back("  " + back + " = uitofp i32 " + cl + " to float");
         }
-        pre.push_back("  " + scaled + " = select i1 " + focus + ", " + (d.isFloat ? "float " : "i32 ") + back + ", " +
-                      (d.isFloat ? "float " : "i32 ") + d.operand);
-        line.replace(at, d.operand.size(), scaled);
+        const char* type = d.isFloat ? "float " : "i32 ";
+        pre.push_back("  " + sc + " = select i1 " + on + ", " + type + back + ", " + type + d.operand);
+        line.replace(at, d.operand.size(), sc);
         edit.replace[d.line] = line;
         ++n;
     }
-    r.tileLookups = t.lookups;
-    r.notes += "screen tiles: " + std::to_string(t.lookups) + " lookup(s), " + std::to_string(n) +
-               " division(s) at the live share in a focus view" +
-               (r.tileLeft ? ", " + std::to_string(r.tileLeft) + " left (" + r.tileWhy + ")" : std::string()) + "; ";
+    if (n && !m.has("@dx.op.binary.i32("))
+        decls.push_back("declare i32 @dx.op.binary.i32(i32, i32, i32) nounwind readnone");
+    if (n && !m.has("@dx.op.unary.f32(") && std::none_of(decls.begin(), decls.end(), [](const std::string& l) {
+            return l.find("@dx.op.unary.f32(") != std::string::npos;
+        }))
+        decls.push_back("declare float @dx.op.unary.f32(i32, float) nounwind readnone");
+    r.tileLookups = lookups;
+    r.notes +=
+        "screen tiles: " + std::to_string(lookups) + " lookup(s) at the live tile in a focus view (" +
+        std::to_string(n) + " division(s))" +
+        (r.tileLeft ? ", " + std::to_string(r.tileLeft) + " left (" + r.tileWhy + ")" : std::string()) +
+        (r.tileStray ? ", " + std::to_string(r.tileStray) + " pixel / 16 value(s) not a lookup" : std::string()) + "; ";
 }
 
 bool declares(const Module& m, const std::string& fn) {  // fn: "@dx.op.sampleBias.f32("
@@ -3379,9 +3422,11 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         TileLookups tiles;  // (screen tiles: the pixel / 16 lookups of a tile list)
         if (o.screenTiles && readsXy) tiles = tile_lookups(m.lines, body.begin, body.end, pos->id);
         r.tileLeft = tiles.left;
+        r.tileStray = tiles.stray;
         r.tileWhy = tiles.why;
-        if (tiles.divisions.empty() && tiles.left)
-            r.notes += "screen tiles: " + std::to_string(tiles.left) + " left (" + tiles.why + "); ";
+        if (tiles.lookups.empty() && (tiles.left || tiles.stray))
+            r.notes += "screen tiles: " + std::to_string(tiles.left) + " lookup(s) left, " +
+                       std::to_string(tiles.stray) + " pixel / 16 value(s) not a lookup (" + tiles.why + "); ";
         // Texture detail per view (Options::mipBias): the implicit-LOD samples, by their opcodes (60 Sample, 61
         // SampleBias, 63 SampleGrad); SampleLevel, the comparisons, loads and gathers are left as the game wrote them.
         std::vector<size_t> biasLines;
@@ -3418,7 +3463,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
         if (!biasLines.empty()) rowList.push_back(kFlagRow);
-        if (!tiles.divisions.empty() && std::find(rowList.begin(), rowList.end(), kTileLiveRow) == rowList.end())
+        if (!tiles.lookups.empty() && std::find(rowList.begin(), rowList.end(), kTileLiveRow) == rowList.end())
             rowList.push_back(kTileLiveRow);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
@@ -3492,7 +3537,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             emit_cbuffer(b, e, o, rangeId, rowList, rows);
         }
         std::map<int, std::string> byCol;
-        std::string raw[2];  // SV_Position.xy as the rasterizer gives it (the focus view's own pixels)
+        std::string raw[2];       // SV_Position.xy as the rasterizer gives it (the focus view's own pixels)
+        std::string mappedAt[2];  // ... as the game's code now reads it (in a focus view its eye's position)
         for (int c = 0; c < 2 && readsXy; ++c) {
             const std::string p = b.emit("p", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(posId) +
                                                   ", i32 0, i8 " + std::to_string(c) + ", i32 undef)");
@@ -3508,6 +3554,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             const std::string mapped = b.emit("m", "fadd float " + eo + ", " + s);
             const std::string v = b.emit("pos", "select i1 " + focus + ", float " + mapped + ", float " + p);
             byCol[c] = "fadd float " + v + ", -0.000000e+00";
+            mappedAt[c] = v;
         }
         int loads = 0;
         if (readsXy && !replace_loads(m, body, posId, "dx.op.loadInput.f32", edit, byCol, loads, r.error)) return r;
@@ -3518,7 +3565,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
         if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
-        if (!tiles.divisions.empty()) scale_tile_divisions(m, tiles, b, rows, focus, edit, r);
+        if (!tiles.lookups.empty()) scale_tile_divisions(m, tiles, b, rows, focus, mappedAt, edit, decls, r);
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];
@@ -3804,6 +3851,7 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.mipBiased = edit.mipBiased;
     r.tileLookups = edit.tileLookups;
     r.tileLeft = edit.tileLeft;
+    r.tileStray = edit.tileStray;
     r.tileWhy = edit.tileWhy;
     if (!edit.error.empty()) {
         r.error = edit.error;

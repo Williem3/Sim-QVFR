@@ -137,6 +137,8 @@ bool is_stereo_vs(const D3D12_SHADER_BYTECODE& vs) {
     return stereo_signature(vs.pShaderBytecode, vs.BytecodeLength);
 }
 
+bool tiles_asked();  // (below)
+
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version, bool perEye, bool screenMasks, bool focusFlag,
                            bool mipBias) {
@@ -154,9 +156,9 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // live2: the game's mask reads in a focus view x the live share, row 15.zw)
     if (mipBias)  // (the per-view mip bias: their own files)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " mipbias-r1");
-    // (tiles1: every pixel shader twin's screen-tile lookups at the live share in a focus view, row 15.xy: no file
-    // made before it is read)
-    std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " tiles1");
+    // (tiles2: the pixel shader twin's screen-tile lookups at the live tile in a focus view, row 14, only where live
+    // eyes can happen: a session without them keeps its twins and their files as they were)
+    if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " tiles2");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -200,27 +202,36 @@ bool masks_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     return !(t.producer && t.producerMapped.empty());
 }
 
-// Screen tiles: a twin's lookups rewritten and left, beside its shaders ("tiles <rewritten> <left>", "why <text>").
+// Screen tiles only where live eyes can happen (Options::liveEyes): elsewhere the twins and their files as before.
+bool tiles_asked() {
+    return opts.liveEyes;
+}
+// Screen tiles: a twin's lookups rewritten, left and stray, and a refusal of the rule, beside its shaders ("tiles
+// <rewritten> <left> <stray>", "why <text>", "refused <text>").
 std::string tiles_text(const TwinShaders& t) {
-    return "tiles " + std::to_string(t.tileLookups) + " " + std::to_string(t.tileLeft) + "\nwhy " + t.tileWhy + "\n";
+    return "tiles " + std::to_string(t.tileLookups) + " " + std::to_string(t.tileLeft) + " " +
+           std::to_string(t.tileStray) + "\nwhy " + t.tileWhy + "\nrefused " + t.tileRefused + "\n";
 }
 bool tiles_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     std::istringstream in(std::string(bytes.begin(), bytes.end()));
     std::string word;
-    if (!(in >> word >> t.tileLookups >> t.tileLeft) || word != "tiles" || t.tileLookups < 0 || t.tileLeft < 0)
+    if (!(in >> word >> t.tileLookups >> t.tileLeft >> t.tileStray) || word != "tiles" || t.tileLookups < 0 ||
+        t.tileLeft < 0 || t.tileStray < 0)
         return false;
-    if (!(in >> word) || word != "why") return false;
-    std::getline(in, t.tileWhy);
-    if (!t.tileWhy.empty() && t.tileWhy[0] == ' ') t.tileWhy.erase(0, 1);
+    for (std::string* text : {&t.tileWhy, &t.tileRefused}) {
+        if (!(in >> word) || word != (text == &t.tileWhy ? "why" : "refused")) return false;
+        std::getline(in, *text);
+        if (!text->empty() && (*text)[0] == ' ') text->erase(0, 1);
+    }
     return true;
 }
 // Each pixel shader with screen-tile lookups named once a session (the lookups left as the game's: a warning, a form
 // the rule doesn't know, likely a game update), the counts kept for the frame's summary line.
 std::mutex tilesSaidLock;
 std::unordered_set<uint64_t> tilesSaid;
-std::atomic<uint64_t> tileShaders{0}, tileLookupsMade{0}, tileShadersLeft{0}, tileLookupsLeft{0};
+std::atomic<uint64_t> tileShaders{0}, tileLookupsMade{0}, tileShadersLeft{0}, tileLookupsLeft{0}, tileStrays{0};
 void note_tiles(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
-    if ((!t.tileLookups && !t.tileLeft) || !ps.pShaderBytecode) return;
+    if ((!t.tileLookups && !t.tileLeft && !t.tileStray && t.tileRefused.empty()) || !ps.pShaderBytecode) return;
     const uint64_t h = live_hash(ps.pShaderBytecode, ps.BytecodeLength);
     {
         std::lock_guard<std::mutex> lock(tilesSaidLock);
@@ -228,22 +239,41 @@ void note_tiles(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
     }
     tileShaders.fetch_add(1, std::memory_order_relaxed);
     tileLookupsMade.fetch_add(static_cast<uint64_t>(t.tileLookups), std::memory_order_relaxed);
+    tileStrays.fetch_add(static_cast<uint64_t>(t.tileStray), std::memory_order_relaxed);
     if (t.tileLeft) {
         tileShadersLeft.fetch_add(1, std::memory_order_relaxed);
         tileLookupsLeft.fetch_add(static_cast<uint64_t>(t.tileLeft), std::memory_order_relaxed);
         static std::atomic<int> leftSaid{0};
         if (leftSaid.fetch_add(1) < 64)
             logf(
-                "d3d12 multiview: live tile fix: WARNING: ps %016llx: %d screen-tile lookup(s) not in a form the rule "
-                "knows (%s): left as the game's, read at the launch layout's tile while live (a game update?)",
+                "d3d12 multiview: live tile fix: WARNING: ps %016llx: %d screen-tile lookup(s) left as the game's "
+                "(%s): "
+                "read at the launch layout's tile while live (a form the rule doesn't know: a game update?)",
                 static_cast<unsigned long long>(h), t.tileLeft, t.tileWhy.c_str());
+    }
+    if (!t.tileRefused.empty()) {
+        static std::atomic<int> refusedSaid{0};
+        if (refusedSaid.fetch_add(1) < 64)
+            logf(
+                "d3d12 multiview: live tile fix: WARNING: ps %016llx: its twin made without the tile rule (%s): its "
+                "lookups read the launch layout's tile while live%s",
+                static_cast<unsigned long long>(h), t.tileRefused.c_str(), t.fromCache ? " (from the disk cache)" : "");
+    }
+    if (t.tileStray) {
+        static std::atomic<int> straySaid{0};
+        if (straySaid.fetch_add(1) < 8)
+            logf(
+                "d3d12 multiview: live tile fix: ps %016llx: %d pixel / 16 value(s) not a tile list's lookup: left as "
+                "they are",
+                static_cast<unsigned long long>(h), t.tileStray);
     }
     static std::atomic<int> madeSaid{0};
     if (t.tileLookups && madeSaid.fetch_add(1) < 12)
         logf("d3d12 multiview: live tile fix: ps %016llx: %d screen-tile lookup(s) rewritten for the focus views%s",
              static_cast<unsigned long long>(h), t.tileLookups, t.fromCache ? " (from the disk cache)" : "");
 }
-void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, uint64_t& lookupsLeft) {
+void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, uint64_t& lookupsLeft, uint64_t& strays) {
+    strays = tileStrays.load(std::memory_order_relaxed);
     shaders = tileShaders.load(std::memory_order_relaxed);
     lookups = tileLookupsMade.load(std::memory_order_relaxed);
     shadersLeft = tileShadersLeft.load(std::memory_order_relaxed);
@@ -272,7 +302,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     if (!cacheDir.empty()) {
         std::vector<uint8_t> v, p, mk, bk, tk;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
-            read_file(dir / (key + ".tiles.txt"), tk) && tiles_parse(tk, t) &&
+            (!tiles_asked() || (read_file(dir / (key + ".tiles.txt"), tk) && tiles_parse(tk, t))) &&
             dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
             (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t))) &&
             (!mipBias || (read_file(dir / (key + ".bias.txt"), bk) && bias_parse(bk, t)))) {
@@ -321,8 +351,18 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.screenMasks = screenMasks;
         po.maskProducer = screenMasks && perEye;  // (the producer is a per-eye pass)
         po.mipBias = mipBias;
-        po.screenTiles = true;
+        po.screenTiles = tiles_asked();
         dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
+        if (!p.error.empty() && po.screenTiles) {  // (the tile rule's fault? the twin again without it)
+            dxil::Options without = po;
+            without.screenTiles = false;
+            dxil::Result q = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, without);
+            if (q.error.empty()) {
+                t.tileRefused = p.error;
+                p = std::move(q);
+                po = without;
+            }
+        }
         if (!p.error.empty() && mipBias) {  // (the bias refused: the twin as before, without it)
             t.biasWhy = p.error;
             po.mipBias = false;
@@ -342,6 +382,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.biasedSamples = p.mipBiased;
         t.tileLookups = p.tileLookups;
         t.tileLeft = p.tileLeft;
+        t.tileStray = p.tileStray;
         t.tileWhy = p.tileWhy;
     } else if (mipBias) {
         t.biasWhy = "no pixel shader";
@@ -356,7 +397,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         const std::string bk =
             t.biased ? "biased " + std::to_string(t.biasedSamples) + "\n" : "without " + t.biasWhy + "\n";
         const std::string tk = tiles_text(t);
-        if (!write_file(dir / (key + ".tiles.txt"), std::vector<uint8_t>(tk.begin(), tk.end())) ||
+        if ((tiles_asked() && !write_file(dir / (key + ".tiles.txt"), std::vector<uint8_t>(tk.begin(), tk.end()))) ||
             (screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
             (mipBias && !write_file(dir / (key + ".bias.txt"), std::vector<uint8_t>(bk.begin(), bk.end()))) ||
             !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))

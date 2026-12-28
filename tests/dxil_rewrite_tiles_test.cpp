@@ -65,6 +65,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     return float4(float(uint(pos.x) >> 4) * 0.37, float(uint(pos.y) >> 4) * 0.11, 0, 1);
 }
 )";
+// A lookup whose tile(x) also feeds something else (a tint by the tile's column): left whole, counted.
+constexpr char kSharedPs[] = R"(
+cbuffer Frame : register(b0) { uint4 tiles; };
+ByteAddressBuffer list : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const uint tx = uint(floor(float(uint(pos.x) >> 4))), ty = uint(floor(float(uint(pos.y) >> 4)));
+    const uint word = list.Load(((ty * tiles.x + tx) << 4) * 4);
+    return float4(word, tx * 0.01, 0, 1);
+}
+)";
 // SV_Position read, no tile at all.
 constexpr char kPlainPs[] = R"(
 cbuffer Pass : register(b1) { float4 screen; };
@@ -148,9 +158,10 @@ void lookup_checks() {
         (d.isFloat ? floats : ints) += 1;
         (d.axis ? ys : xs) += 1;
     }
-    const bool found = t.lookups == 2 && t.left == 0 && ints == 2 && floats == 2 && xs == 2 && ys == 2;
-    say("dxil tiles gate lookup found: lookups=%d divisions int %d float %d (x %d y %d) left=%d (%s) -> %s\n",
-        t.lookups, ints, floats, xs, ys, t.left, t.why.c_str(), found ? "PASS" : "CHECK");
+    const bool found =
+        t.lookups.size() == 2 && t.left == 0 && t.stray == 0 && ints == 2 && floats == 2 && xs == 2 && ys == 2;
+    say("dxil tiles gate lookup found: lookups=%zu divisions int %d float %d (x %d y %d) left=%d stray=%d (%s) -> %s\n",
+        t.lookups.size(), ints, floats, xs, ys, t.left, t.stray, t.why.c_str(), found ? "PASS" : "CHECK");
     check(found, "screen tiles: both lookup forms found by what they do (pixel / 16 into tile(y) x stride + tile(x))");
 
     const dxil::Options o = twin_options();
@@ -171,60 +182,112 @@ void lookup_checks() {
     say("dxil tiles gate lookup rewrite control: the rule off, lookups=%d scaled values=%zu -> %s\n", c.tileLookups,
         cIr, c.tileLookups == 0 && cIr == 0 ? "FAIL as it must" : "CHECK (rewritten anyway)");
     check(ok && c.error.empty() && c.tileLookups == 0 && cIr == 0,
-          "screen tiles: the focus twin's lookups at the live share (validated); the rule off leaves them");
+          "screen tiles: the focus twin's lookups at the live tile (validated); the rule off leaves them");
 
-    // Looked alike (a 16-pixel dither): left, named, nothing rewritten. No tile: nothing at all.
-    const auto dither = compile(kDitherPs, L"ps_6_5"), plain = compile(kPlainPs, L"ps_6_5");
+    // Stray pixel / 16 values (a 16-pixel block's own value): counted as stray, nothing rewritten. A lookup whose tile
+    // value feeds something else: left whole. No tile: nothing at all.
+    const auto dither = compile(kDitherPs, L"ps_6_5"), plain = compile(kPlainPs, L"ps_6_5"),
+               shared = compile(kSharedPs, L"ps_6_5");
     const dxil::Result d = dxil::rewrite(dither.data(), dither.size(), o);
     const dxil::Result p = dxil::rewrite(plain.data(), plain.size(), o);
-    const bool dOk = d.error.empty() && d.tileLookups == 0 && d.tileLeft == 2 &&
-                     d.tileWhy.find("not on its way into") != std::string::npos;
-    const bool pOk = p.error.empty() && p.tileLookups == 0 && p.tileLeft == 0;
-    say("dxil tiles gate looked alike: dither lookups=%d left=%d (%s); plain lookups=%d left=%d -> %s\n", d.tileLookups,
-        d.tileLeft, d.tileWhy.c_str(), p.tileLookups, p.tileLeft, dOk && pOk ? "PASS" : "CHECK");
-    check(dOk && pOk, "screen tiles: a pixel / 16 that meets no stride is left and named; a plain shader untouched");
+    const dxil::Result sh = dxil::rewrite(shared.data(), shared.size(), o);
+    const bool dOk = d.error.empty() && d.tileLookups == 0 && d.tileLeft == 0 && d.tileStray == 2;
+    const bool pOk = p.error.empty() && p.tileLookups == 0 && p.tileLeft == 0 && p.tileStray == 0;
+    const bool sOk = sh.error.empty() && sh.tileLookups == 0 && sh.tileLeft == 1 &&
+                     sh.tileWhy.find("feeds something other") != std::string::npos;
+    say("dxil tiles gate looked alike: dither lookups=%d left=%d stray=%d; plain %d/%d/%d; tile value used elsewhere "
+        "lookups=%d left=%d (%s) -> %s\n",
+        d.tileLookups, d.tileLeft, d.tileStray, p.tileLookups, p.tileLeft, p.tileStray, sh.tileLookups, sh.tileLeft,
+        sh.tileWhy.c_str(), dOk && pOk && sOk ? "PASS" : "CHECK");
+    check(dOk && pOk && sOk,
+          "screen tiles: a stray pixel / 16 is counted apart; a lookup whose tile feeds more is left whole");
 }
 
-// The share's maths as the twin runs it (fp32, with and without a fused multiply-add): at share 1 the pixel itself;
-// live, every launch pixel's tile inside the grid the region's whole 16-pixel blocks write.
-void share_checks() {
-    struct Eye {
-        uint32_t w, h;
-    };
-    int bad1 = 0, past = 0, sizes = 0, farOff = 0;
-    for (const Eye eye : {Eye{1248, 1344}, Eye{2074, 1667}, Eye{1556, 1248}, Eye{64, 64}, Eye{1816, 1458}})
-        for (const uint32_t launch : {eye.w, eye.h}) {
-            for (uint32_t e = 0; e < launch; ++e) {  // share 1: row 15 is 0
-                const float v = static_cast<float>(e), r = v - v * 0.0f;
-                bad1 += static_cast<uint32_t>(r) == e ? 0 : 1;
-            }
-            for (uint32_t live = mv::kLiveEyeBlock; live < launch; live += mv::kLiveEyeBlock) {
-                if (live < launch / 4) continue;  // (the region never under a quarter)
-                ++sizes;
-                const float k = static_cast<float>(1.0 - static_cast<double>(live) / launch);
-                const uint32_t lastTile = live / 16 - 1;
-                for (uint32_t e = 0; e < launch; ++e) {
-                    const float v = static_cast<float>(e);
-                    const float plain = v - v * k, fused = std::fmaf(-v, k, v);
-                    for (const float c : {plain, fused}) {
-                        const uint32_t px = static_cast<uint32_t>(c);
-                        past += px / 16 > lastTile ? 1 : 0;
-                        const double exact = static_cast<double>(e) * live / launch;
-                        farOff += std::fabs(c - exact) > 0.01 ? 1 : 0;
-                    }
-                }
-            }
+// The live tile as the twin computes it (the GPU's fp32 mapping, then L = (v x live + floor(frac x live)) / launch,
+// at most live - 1) against the exact one: floor(p x live / launch / 16), p the mapped position taken exactly
+// (double), over realistic sizes and densities 1-4, both eyes, three box centres a way. The old formula (the
+// truncated pixel x the share) is the control. Also: at the launch size v itself; a box over the eye's edge stays in
+// the live grid.
+struct TileCount {
+    uint64_t pixels = 0, wrong = 0, oldWrong = 0, geometryWrong = 0, past = 0;
+};
+uint32_t shipped_live(float m, uint32_t v, uint32_t launch, uint32_t live) {
+    const float f = m - std::floor(m);
+    const uint32_t frac = static_cast<uint32_t>(f * static_cast<float>(live));
+    return std::min((v * live + frac) / launch, live - 1);
+}
+void tile_count(uint32_t launchW, uint32_t live, double density, double centre, bool overEdge, TileCount& c) {
+    const double box = 0.3;
+    const uint32_t focusW = std::max(2u, static_cast<uint32_t>(std::lround(launchW * box * density / 2)) * 2);
+    for (int e = 0; e < 2; ++e) {
+        // (rows 2-5 as remap_rows writes them, fp32; the GPU's map: eo + (p - fo) x inv, each step fp32)
+        const double eoD = e * static_cast<double>(launchW) + launchW / 2.0 * (centre + 1 - box);
+        const double invD = launchW * box / focusW;
+        const float fo = static_cast<float>(e * focusW), eo = static_cast<float>(eoD), inv = static_cast<float>(invD);
+        for (uint32_t i = 0; i < focusW; ++i) {
+            const float px = static_cast<float>(e * focusW + i) + 0.5f;
+            const float m = eo + (px - fo) * inv;
+            if (m < 0) continue;
+            const double exact = static_cast<double>(m) - static_cast<double>(e) * launchW;  // (this pixel's position)
+            const double geometry = eoD + (e * focusW + i + 0.5 - e * static_cast<double>(focusW)) * invD -
+                                    static_cast<double>(e) * launchW;
+            const uint32_t v = static_cast<uint32_t>(m) - static_cast<uint32_t>(e) * launchW;
+            if (!overEdge && exact >= launchW) continue;
+            const uint32_t want =
+                static_cast<uint32_t>(std::min<double>(std::floor(exact * live / launchW), live - 1)) >> 4;
+            const uint32_t got = shipped_live(m, v, launchW, live) >> 4;
+            const float k = static_cast<float>(1.0 - static_cast<double>(live) / launchW);
+            const uint32_t old = static_cast<uint32_t>(static_cast<float>(v) - static_cast<float>(v) * k) >> 4;
+            ++c.pixels;
+            c.wrong += got == want ? 0 : 1;
+            c.oldWrong += old == want ? 0 : 1;
+            c.past += got > live / 16 - 1 ? 1 : 0;
+            if (!overEdge)
+                c.geometryWrong += got == (static_cast<uint32_t>(std::floor(geometry * live / launchW)) >> 4) ? 0 : 1;
         }
-    const bool ok = bad1 == 0 && past == 0 && farOff == 0 && sizes > 100;
-    say("dxil tiles gate share maths: launch-size pixels changed=%d; live sizes %d, pixels past the last tile=%d, off "
-        "the exact share by > 0.01 px=%d -> %s\n",
-        bad1, sizes, past, farOff, ok ? "PASS" : "CHECK");
-    // Control: the launch layout's tile (no scale) reaches past the live grid.
-    int controlPast = 0;
-    for (uint32_t e = 0; e < 1248; ++e) controlPast += e / 16 > 624 / 16 - 1 ? 1 : 0;
-    say("dxil tiles gate share maths control: unscaled at 50%% of 1248, pixels past the last tile=%d -> %s\n",
-        controlPast, controlPast > 0 ? "FAIL as it must" : "CHECK");
-    check(ok && controlPast > 0, "screen tiles: share 1 is the pixel itself; live never past the region's last tile");
+    }
+}
+void share_checks() {
+    struct Launch {
+        uint32_t w;
+        std::vector<uint32_t> live;
+    };
+    const Launch launches[] = {{1248, {1120, 992, 864, 736, 688, 672, 640, 624, 496, 320}},
+                               {1344, {1200, 1072, 928, 784, 736, 720, 688, 672, 528, 336}},  // (its height)
+                               {2074, {1824, 1504, 1040, 528}},
+                               {1667, {1456, 1184, 832, 432}}};
+    TileCount c;
+    int sizes = 0;
+    for (const Launch& l : launches)
+        for (const uint32_t live : l.live)
+            for (const double density : {1.0, 1.5, 2.0, 2.5, 3.0, 4.0})
+                for (const double centre : {-0.55, 0.0, 0.43}) {
+                    tile_count(l.w, live, density, centre, false, c);
+                    ++sizes;
+                }
+    // At the launch size the row is 0: the select keeps v; here the formula itself at live = launch gives v too.
+    uint64_t launchChanged = 0;
+    for (const uint32_t w : {1248u, 1344u, 2074u, 1667u})
+        for (uint32_t v = 0; v < w; ++v)
+            for (const float f : {0.0f, 0.25f, 0.5f, 0.999f})
+                launchChanged += shipped_live(static_cast<float>(v) + f, v, w, w) == v ? 0 : 1;
+    TileCount edge;  // a box over the eye's right and bottom edge (centres up to 2 are allowed)
+    for (const double centre : {0.9, 1.3})
+        for (const double density : {1.0, 3.0}) tile_count(1248, 640, density, centre, true, edge);
+    const bool ok = c.wrong == 0 && c.past == 0 && launchChanged == 0 && edge.past == 0 && edge.pixels > 0;
+    say("dxil tiles gate share maths: %d sizes x densities x centres, focus pixels %llu: in the wrong tile %llu (by "
+        "the "
+        "exact geometry instead of the mapped position: %llu), past the last tile %llu; at the launch size changed "
+        "%llu; box over the edge %llu pixels, past the last tile %llu -> %s\n",
+        sizes, static_cast<unsigned long long>(c.pixels), static_cast<unsigned long long>(c.wrong),
+        static_cast<unsigned long long>(c.geometryWrong), static_cast<unsigned long long>(c.past),
+        static_cast<unsigned long long>(launchChanged), static_cast<unsigned long long>(edge.pixels),
+        static_cast<unsigned long long>(edge.past), ok ? "PASS" : "CHECK");
+    say("dxil tiles gate share maths control: the truncated pixel x the share (the first fix), in the wrong tile "
+        "%llu of %llu -> %s\n",
+        static_cast<unsigned long long>(c.oldWrong), static_cast<unsigned long long>(c.pixels),
+        c.oldWrong > 0 ? "FAIL as it must" : "CHECK");
+    check(ok && c.oldWrong > 0, "screen tiles: every focus pixel in its exact live tile, none past the grid");
 }
 
 void writer_checks() {
@@ -245,8 +308,8 @@ void writer_checks() {
 // Every container of a folder: the pixel shaders' lookups through the twin's real rewrite (with the masks' and the
 // mip bias's rules, as the core makes twins), the compute shaders' writers. Names each shader whose lookups were left.
 int tile_corpus(const char* folder) {
-    int ps = 0, withLookups = 0, lookups = 0, leftShaders = 0, left = 0, refused = 0, unvalidated = 0, cs = 0,
-        writers = 0;
+    int ps = 0, withLookups = 0, lookups = 0, leftShaders = 0, left = 0, stray = 0, refused = 0, unvalidated = 0,
+        cs = 0, writers = 0;
     std::string leftNames, writerNames, refusedNames;
     for (const auto& entry : std::filesystem::directory_iterator(folder)) {
         if (entry.path().extension() != ".dxil") continue;
@@ -281,6 +344,7 @@ int tile_corpus(const char* folder) {
         if (r.changed && !r.validated) ++unvalidated;
         if (r.tileLookups) ++withLookups;
         lookups += r.tileLookups;
+        stray += r.tileStray;
         if (r.tileLeft) {
             ++leftShaders;
             left += r.tileLeft;
@@ -288,9 +352,10 @@ int tile_corpus(const char* folder) {
                 "\n     left " + digest + " (ps " + hash + "): " + std::to_string(r.tileLeft) + " (" + r.tileWhy + ")";
         }
     }
-    say("tile corpus: %d pixel shaders: %d look up screen tiles, %d lookup(s) rewritten, %d looked alike but left (in "
-        "%d shader(s)), %d twin(s) refused for other reasons, %d not validated%s%s\n",
-        ps, withLookups, lookups, left, leftShaders, refused, unvalidated, leftNames.c_str(), refusedNames.c_str());
+    say("tile corpus: %d pixel shaders: %d look up screen tiles, %d lookup(s) rewritten, %d lookup(s) left (in %d "
+        "shader(s)), %d stray pixel / 16 value(s), %d twin(s) refused for other reasons, %d not validated%s%s\n",
+        ps, withLookups, lookups, left, leftShaders, stray, refused, unvalidated, leftNames.c_str(),
+        refusedNames.c_str());
     say("tile corpus: %d compute shaders: %d tile list writer(s):%s\n", cs, writers, writerNames.c_str());
     return ps ? 0 : 1;
 }
