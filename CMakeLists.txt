@@ -828,6 +828,17 @@ if(SIM_QVFR_NGX)
     debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
 endif()
 
+# Hardware regression check of LMU's dash screen under DLSS, the product's dash digits against nothing and the first
+# design (tests/ngx_dash_check.cpp): not in the suite (an RTX GPU and nvngx_dlss.dll), NGX SDK builds only.
+if(SIM_QVFR_NGX)
+  sim_qvfr_test(ngx_dash_check tests/ngx_dash_check.cpp)
+  target_include_directories(ngx_dash_check PRIVATE src "${NGX_SDK_DIR}/include")
+  target_compile_definitions(ngx_dash_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(ngx_dash_check PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(ngx_dash_check PRIVATE sim_qvfr_core d3d11 d3dcompiler
+    debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+endif()
+
 # Hardware check of NVIDIA's DLSS neural rendering runtime (nvngx_dlssnr.dll) called by us on D3D12
 # (tests/ngx_dlssnr_check.cpp): not in the suite, NGX SDK builds only; the DLL is the player's, never in this repository.
 if(SIM_QVFR_NGX)
