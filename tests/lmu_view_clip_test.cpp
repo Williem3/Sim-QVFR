@@ -10,6 +10,8 @@
 #include "engine/dxbc_patch.h"
 #include "games/lmu/view_clip.h"
 
+#include <algorithm>
+
 namespace {
 
 // The overlay: the full-screen triangle in one colour.
@@ -26,9 +28,11 @@ struct Rect {
     bool has(unsigned x, unsigned y) const { return x >= left && x < right && y >= top && y < bottom; }
 };
 
-// Pixels changed outside `own` (the view's rectangle), and red ones inside `red` (where it must have drawn).
+// Pixels changed outside `own` (the view's rectangle) and their bounds, and red ones inside `red` (where it must have
+// drawn).
 struct Bleed {
     unsigned outside = 0, redInside = 0, redWanted = 0;
+    unsigned x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;  // inclusive
 };
 Bleed bleed(const std::vector<uint8_t>& before, const std::vector<uint8_t>& after, unsigned w, unsigned h, Rect own,
             Rect red) {
@@ -38,7 +42,13 @@ Bleed bleed(const std::vector<uint8_t>& before, const std::vector<uint8_t>& afte
             const size_t i = (static_cast<size_t>(y) * w + x) * 4;
             const bool changed = std::memcmp(&before[i], &after[i], 4) != 0;
             const bool isRed = after[i] == 255 && after[i + 1] == 0 && after[i + 2] == 0;
-            if (!own.has(x, y) && changed) ++b.outside;
+            if (!own.has(x, y) && changed) {
+                ++b.outside;
+                b.x0 = std::min(b.x0, x);
+                b.y0 = std::min(b.y0, y);
+                b.x1 = std::max(b.x1, x);
+                b.y1 = std::max(b.y1, y);
+            }
             if (red.has(x, y)) {
                 ++b.redWanted;
                 b.redInside += isRed ? 1 : 0;
@@ -100,12 +110,28 @@ int SIM_QVFR_TEST_MAIN() {
     rd.ScissorEnable = TRUE;
     device->CreateRasterizerState(&rd, &scissorOn);
 
+    // The overlay drawn with DrawInstancedIndirect (one instance of 3 vertices) instead of Draw while set.
+    bool drawIndirect = false;
+    ComPtr<ID3D11Buffer> indirectArgs;
+    {
+        const UINT args[4] = {3, 1, 0, 0};
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = sizeof(args);
+        bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+        const D3D11_SUBRESOURCE_DATA init = {args, 0, 0};
+        device->CreateBuffer(&bd, &init, &indirectArgs);
+    }
+    check(indirectArgs != nullptr, "the indirect draw's arguments buffer");
+
     // One eye pass with `v`, then the overlay into the eye's final with `game` (its twin drawing view 0, view 1 or both),
     // the game's rasterizer state `rs` and scissor `sc` (null: none set). The game's state checked after the draw.
-    // Outside: the overlay after the pass (double_outside) instead. The eye's final before and after.
+    // Outside: the overlay after the pass (double_outside) instead. The eye's final before and after; cleared first, so
+    // an earlier case's overlay can't hide a bleed.
     const auto overlay = [&](const lmu::MvrPassView& v, ID3D11VertexShader* game, ID3D11RasterizerState* rs,
                              const D3D11_RECT* sc, bool outside, std::vector<uint8_t>& before,
                              std::vector<uint8_t>& after, const char* label) {
+        const float black[4] = {0, 0, 0, 1};
+        context->ClearRenderTargetView(eyeFinalRtv.Get(), black);
         lmu::mvr_pass_begin(0, &v, false);
         eye_pass(0, &v, false, standIn, false, true);
         if (outside) lmu::mvr_pass_end(0);
@@ -120,7 +146,10 @@ int SIM_QVFR_TEST_MAIN() {
         D3D11_RECT scBefore[16];
         UINT scnBefore = 16;
         context->RSGetScissorRects(&scnBefore, scBefore);
-        context->Draw(3, 0);
+        if (drawIndirect)
+            context->DrawInstancedIndirect(indirectArgs.Get(), 0);
+        else
+            context->Draw(3, 0);
         ID3D11RasterizerState* rsAfter = nullptr;
         context->RSGetState(&rsAfter);
         if (rsAfter) rsAfter->Release();
@@ -138,12 +167,12 @@ int SIM_QVFR_TEST_MAIN() {
         after = read_rgba8(device.Get(), context.Get(), eyeFinal.Get(), W, H);
     };
 
-    // One case, with the clip on and (the control) off; `controlBleeds`: 1 without the clip the view paints its
-    // neighbour, 0 not (the game's own scissor keeps it in, or a move under half a pixel), -1 the control only reported.
-    // `v`: the pass's view (its jitter and remap).
+    // One case, with the clip on and (the control) off; `controlBleeds`: without the clip the view paints its
+    // neighbour, or not (the game's own scissor keeps it in, or d3d11 rounds the move away). `bleedAt`: the control's
+    // bleed must be exactly that rectangle. `v`: the pass's view (its jitter and remap).
     const auto clip_case = [&](const char* label, const lmu::MvrPassView& v, ID3D11VertexShader* game,
                                ID3D11RasterizerState* rs, const D3D11_RECT* sc, bool outside, Rect own, Rect drawn,
-                               int controlBleeds = 1) {
+                               bool controlBleeds = true, const Rect* bleedAt = nullptr) {
         for (int on = 1; on >= 0; --on) {
             lmu::mvr_test_view_clip(on != 0);
             const uint64_t clippedBefore = lmu::mvr_pass_stats().clippedDraws;
@@ -154,16 +183,20 @@ int SIM_QVFR_TEST_MAIN() {
             const bool nothingWanted = drawn.right <= drawn.left;  // the view draws nothing (as without the clip)
             const bool pass =
                 b.outside == 0 && b.redInside == b.redWanted && (b.redWanted > 0 || nothingWanted) && clipped == 1;
-            const bool control =
-                clipped == 0 && (controlBleeds < 0 || (controlBleeds ? b.outside > 0 : b.outside == 0));
-            std::snprintf(what, sizeof(what), "lmu gate view_clip %s%s: outside=%u red=%u/%u clipped=%llu -> %s", label,
-                          on ? "" : " control (clip off)", b.outside, b.redInside, b.redWanted,
-                          static_cast<unsigned long long>(clipped),
-                          on        ? (pass ? "PASS" : "CHECK (a view painted outside its rectangle)")
-                          : control ? (controlBleeds < 0 ? "REPORTED (without the clip)"
-                                       : controlBleeds   ? "FAIL as it must"
-                                                         : "PASS (nothing past the view without the clip either)")
-                                    : "CHECK (the control didn't behave as without the clip)");
+            const bool exact =
+                !bleedAt || (b.outside == (bleedAt->right - bleedAt->left) * (bleedAt->bottom - bleedAt->top) &&
+                             b.x0 == bleedAt->left && b.y0 == bleedAt->top && b.x1 + 1 == bleedAt->right &&
+                             b.y1 + 1 == bleedAt->bottom);
+            const bool control = clipped == 0 && (controlBleeds ? b.outside > 0 && exact : b.outside == 0);
+            std::snprintf(
+                what, sizeof(what), "lmu gate view_clip %s%s: outside=%u at=%d,%d-%d,%d red=%u/%u clipped=%llu -> %s",
+                label, on ? "" : " control (clip off)", b.outside, b.outside ? static_cast<int>(b.x0) : -1,
+                b.outside ? static_cast<int>(b.y0) : -1, b.outside ? static_cast<int>(b.x1) : -1,
+                b.outside ? static_cast<int>(b.y1) : -1, b.redInside, b.redWanted,
+                static_cast<unsigned long long>(clipped),
+                on        ? (pass ? "PASS" : "CHECK (a view painted outside its rectangle)")
+                : control ? (controlBleeds ? "FAIL as it must" : "PASS (nothing past the view without the clip either)")
+                          : "CHECK (the control didn't behave as without the clip)");
             check(on ? pass : control, what);
         }
         lmu::mvr_test_view_clip(true);
@@ -194,22 +227,26 @@ int SIM_QVFR_TEST_MAIN() {
         // rectangle of the game's, and d3d11 draws nothing there (the control shows it): the clip keeps that.
         const D3D11_RECT tight = {10, 10, 50, 40};
         clip_case("after the passes, eye view, game scissor on (one rectangle)", moved, twinned.Get(), scissorOn.Get(),
-                  &tight, true, Rect{10, 10, 50, 40}, Rect{10, 10, 50, 40}, 0);
+                  &tight, true, Rect{10, 10, 50, 40}, Rect{10, 10, 50, 40}, false);
         clip_case("after the passes, focus view, game scissor on (one rectangle)", moved, focusTwinned.Get(),
-                  scissorOn.Get(), &tight, true, Rect{0, 0, 0, 0}, Rect{0, 0, 0, 0}, 0);  // (nothing anywhere)
+                  scissorOn.Get(), &tight, true, Rect{0, 0, 0, 0}, Rect{0, 0, 0, 0}, false);  // (nothing anywhere)
     }
-    // Moves of under a pixel (0.3, 0.5, 0.7 px: the eye's right, the focus view's left): inside its rectangle with the
-    // clip at each; without it a view crosses the shared edge once its move reaches half a pixel.
-    for (const double px : {0.3, 0.5, 0.7}) {
+    // Moves of part of a pixel across the shared edge (x = eyeW), inside each view's rectangle with the clip at each.
+    // Without it: the focus view moved left paints the periphery's last column (x = eyeW - 1, its pixel centre on the
+    // moved left edge from half a pixel on: the column players saw); the eye moved right paints the focus view's first
+    // column only from a whole pixel on (d3d11's viewport bounds keep a fractional right edge's last pixel out).
+    for (const double px : {0.3, 0.5, 0.7, 1.3}) {
         lmu::MvrPassView sub = view;
         sub.overlayShift[0][0] = -2 * px / eyeW;
         sub.overlayShift[1][0] = 2 * px / focusW;
-        char label[96];
-        std::snprintf(label, sizeof(label), "eye view moved %.1f px right", px);
-        clip_case(label, sub, twinned.Get(), scissorOff.Get(), nullptr, false, eyeOwn, Rect{1, 0, eyeW - 1, eyeH}, -1);
-        std::snprintf(label, sizeof(label), "focus view moved %.1f px left", px);
+        char label[128];
+        const Rect eyeBleed{eyeW, 0, eyeW + 1, eyeH}, periBleed{eyeW - 1, 0, eyeW, focusH};
+        std::snprintf(label, sizeof(label), "eye view moved %.1f px right (the focus view's first column)", px);
+        clip_case(label, sub, twinned.Get(), scissorOff.Get(), nullptr, false, eyeOwn, Rect{2, 0, eyeW, eyeH},
+                  px >= 1.0, &eyeBleed);
+        std::snprintf(label, sizeof(label), "focus view moved %.1f px left (the periphery's last column)", px);
         clip_case(label, sub, focusTwinned.Get(), scissorOff.Get(), nullptr, false, focusOwn,
-                  Rect{eyeW + 1, 0, eyeW + focusW - 1, focusH}, -1);
+                  Rect{eyeW, 0, eyeW + focusW - (px >= 1.0 ? 2 : 1), focusH}, px >= 0.5, &periBleed);
     }
 
     {  // Instancing: the twin draws both views, instance 0 into the eye's viewport, 1 into the focus view's through the
@@ -252,8 +289,37 @@ float4 main(uint id : SV_VertexID) : SV_Position {
                       focusDrawn);
             clip_case("instancing, eye view, game scissor on", eyeOnly, games[0].Get(), scissorOn.Get(), &whole, false,
                       eyeOwn, eyeDrawn);
+            // An indirect draw: instancing can't double it, the game's own shader draws it into the eye alone.
+            drawIndirect = true;
+            clip_case("instancing, eye view, DrawInstancedIndirect", eyeOnly, games[0].Get(), scissorOff.Get(), nullptr,
+                      false, eyeOwn, eyeDrawn);
+            // Single-pass stereo (the stand-in), instancing only its fallback: the indirect draw's twin draws its view.
+            lmu::mvr_use_instanced(false, true);
+            clip_case("single-pass stereo, eye view, DrawInstancedIndirect", moved, twinned.Get(), scissorOff.Get(),
+                      nullptr, false, eyeOwn, eyeDrawn);
+            clip_case("single-pass stereo, focus view, DrawInstancedIndirect", moved, focusTwinned.Get(),
+                      scissorOff.Get(), nullptr, false, focusOwn, focusDrawn);
+            drawIndirect = false;
             lmu::mvr_use_instanced(false, false);
         }
+    }
+
+    {  // The same game state over frames: its twin made once, found again in its private data after the frame's end.
+        const lmu::MvrPassStats s0 = lmu::mvr_pass_stats();
+        for (unsigned long long f = 1001; f <= 1003; ++f) {
+            std::vector<uint8_t> before, after;
+            overlay(moved, twinned.Get(), scissorOff.Get(), nullptr, false, before, after, "repeated state");
+            lmu::mvr_frame_end(f);
+        }
+        const lmu::MvrPassStats s1 = lmu::mvr_pass_stats();
+        std::snprintf(what, sizeof(what),
+                      "lmu gate view_clip twins: made=%llu then %llu over 3 frames, clipped +%llu -> %s",
+                      static_cast<unsigned long long>(s0.clipTwins), static_cast<unsigned long long>(s1.clipTwins),
+                      static_cast<unsigned long long>(s1.clippedDraws - s0.clippedDraws),
+                      s0.clipTwins > 0 && s1.clipTwins == s0.clipTwins && s1.clippedDraws - s0.clippedDraws == 3
+                          ? "PASS"
+                          : "CHECK (a twin made again for a state that has one)");
+        check(s0.clipTwins > 0 && s1.clipTwins == s0.clipTwins && s1.clippedDraws - s0.clippedDraws == 3, what);
     }
 
     {  // No jitter: nothing armed, nothing clipped (the draws as before).

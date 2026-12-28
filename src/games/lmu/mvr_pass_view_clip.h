@@ -145,3 +145,16 @@ bool view_clip_armed(ID3D11DeviceContext* context) {
     return g.clipArmed && g.twoVpsApplied && context == g.context && !g.replaying &&
            g.viewClip.load(std::memory_order_relaxed);
 }
+
+// `draw` in a pass, inside each view's own rectangle while armed; an unarmed draw pays the one check.
+template <typename F>
+void view_clipped(ID3D11DeviceContext* context, F&& draw) {
+    if (!view_clip_armed(context)) {
+        draw();
+        return;
+    }
+    ViewClip clip;
+    const bool clipped = view_clip_begin(context, g.clipRects, g.appliedVps, clip);
+    draw();
+    if (clipped) view_clip_end(context, clip);
+}

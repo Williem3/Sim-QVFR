@@ -150,8 +150,8 @@ template <int H, typename... A>
 void STDMETHODCALLTYPE undoubled_draw(ID3D11DeviceContext* context, A... a) {
     if (context == g.context && !g.replaying)
         ++tr.draws;
-    if (!(g.instanced && g.on && ours(context))) {
-        call_real<H>(context, a...);
+    if (!(g.instanced && g.on && ours(context))) {  // single-pass stereo draws both views: clipped as well
+        view_clipped(context, [&] { call_real<H>(context, a...); });
         return;
     }
     ++g.stats.eyeOnlyDraws;
@@ -161,12 +161,11 @@ void STDMETHODCALLTYPE undoubled_draw(ID3D11DeviceContext* context, A... a) {
                       "counted from now on)",
                       g.pass, kHookName[H]);
     }
-    ViewClip clip;  // into the eye's viewport alone, moved by the jitter for an overlay: inside its own rectangle
-    const bool clipped = view_clip_armed(context) && view_clip_begin(context, g.clipRects, g.appliedVps, clip);
-    realVSSetShader(context, g.gameVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
-    call_real<H>(context, a...);
-    realVSSetShader(context, g.boundVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
-    if (clipped) view_clip_end(context, clip);
+    view_clipped(context, [&] {  // into the eye's viewport alone; an overlay's moved by the jitter inside its rectangle
+        realVSSetShader(context, g.gameVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+        call_real<H>(context, a...);
+        realVSSetShader(context, g.boundVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+    });
 }
 
 void read_bindings();

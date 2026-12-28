@@ -103,10 +103,7 @@ void game_draw_views(ID3D11DeviceContext* context, A... a) {
 // (mvr_pass_view_clip.h).
 template <int H, typename... A>
 void game_draw(ID3D11DeviceContext* context, A... a) {
-    ViewClip clip;
-    const bool clipped = view_clip_armed(context) && view_clip_begin(context, g.clipRects, g.appliedVps, clip);
-    game_draw_views<H>(context, a...);
-    if (clipped) view_clip_end(context, clip);
+    view_clipped(context, [&] { game_draw_views<H>(context, a...); });
 }
 
 // mvr_ui_mips: for the panel's canvas `canvas` (the draw's pixel shader input 0), a copy of it with its mips, made once a
