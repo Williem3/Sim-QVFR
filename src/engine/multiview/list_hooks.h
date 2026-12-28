@@ -450,6 +450,7 @@ bool per_eye_after(List* l, ListState& s, Again again) {
     const uint64_t timed = prof_begin(l, s);
     const uint32_t slot = opts.focusTextures ? list_slot(s) : frameSlot.load(std::memory_order_acquire);
     shift_slot_used(s, slot);
+    if (opts.liveEyes) live_mixed_check(s, slot);  // (a resize's mixed frame: counted, told by frame())
     // Focus screen masks: a mask producer's tables with slice-1 views (put back after); a twin reading masks with our
     // table (its indices copied first: a dispatch, before the twin is bound).
     const std::shared_ptr<const MaskInfo> masks = opts.screenMasks ? per_eye_masks(s.gamePso) : nullptr;

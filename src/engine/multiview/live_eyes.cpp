@@ -37,6 +37,35 @@ bool live_list(ListState& s, LiveEyes& le) {
     le = s.live;
     return le.on();
 }
+std::atomic<uint64_t> slotLive[kFrames];
+std::atomic<uint64_t> liveComputeAt{0}, liveMixedDraws{0}, liveMixedFocusAt{0}, liveMixedEyesAt{0};
+// Each frame: a run of frames with focus draws at another share than the eyes' told once it ends (or every 600
+// frames while it lasts): the focus views read the eyes' tile lists and rooms at the other share then.
+void live_mixed_frame() {
+    static uint64_t runDraws = 0, runFrames = 0, focusAt = 0, eyesAt = 0;
+    static int linesSaid = 0;
+    const uint64_t n = liveMixedDraws.exchange(0, std::memory_order_relaxed);
+    const uint64_t f = n ? liveMixedFocusAt.load(std::memory_order_relaxed) : 0,
+                   e = n ? liveMixedEyesAt.load(std::memory_order_relaxed) : 0;
+    auto size = [](uint64_t v, int axis) {  // (w or h; the launch size's when 0)
+        const uint64_t share = v >> (16 * axis) & 0xffff, launch = v >> (32 + 15 * axis) & 0x7fff;
+        return static_cast<unsigned>(share ? share : launch);
+    };
+    const bool same = n && f == focusAt && e == eyesAt;
+    if (runFrames && (!same || runFrames >= 600)) {
+        if (linesSaid++ < 32)
+            logf(
+                "d3d12 multiview: live share: %llu focus draw(s) at %ux%u while the eyes were drawn at %ux%u, for "
+                "%llu frame(s)",
+                static_cast<unsigned long long>(runDraws), size(focusAt, 0), size(focusAt, 1), size(eyesAt, 0),
+                size(eyesAt, 1), static_cast<unsigned long long>(runFrames));
+        runDraws = runFrames = 0;
+    }
+    if (!n) return;
+    if (!runFrames) focusAt = f, eyesAt = e;
+    runDraws += n;
+    ++runFrames;
+}
 // A room pass bound: the game's own target handles kept (they address slice 0 only), for the clear outside the region
 // at its first draw.
 void live_targets(ListState& s, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,

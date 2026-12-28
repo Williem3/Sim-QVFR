@@ -399,6 +399,7 @@ void frame(const Geometry& given) {
     comp_frame(g);
     if (opts.liveEyes && !liveOld) live_frame(g);  // (the region with the set comp_frame left in use this frame)
     shadow_dump_frame(g);                          // ([experiment] ace_multiview_shadow_dump: off unless 1)
+    if (opts.liveEyes) live_mixed_frame();         // (the last frames' focus draws at another share than the eyes')
     focus_jitter_frame(g, n);                   // (focus quality: our shift into g)
     const float focusMip = focus_mip_frame(g);  // (focus quality: row 6.z's levels)
     const uint32_t next = (frameSlot.load() + 1) % kFrames;
@@ -521,6 +522,7 @@ void frame(const Geometry& given) {
     geometry = g;
     slotGeometry[next] = g;
     ReleaseSRWLockExclusive(&geometryLock);
+    slotLive[next].store(opts.liveEyes ? live_pack(liveNow) : 0, std::memory_order_relaxed);
     slotEpoch[next].store(compNow ? compNow->epoch : 0, std::memory_order_relaxed);
     if (compPublish) compOld = std::exchange(compActive, compNow);
     frameSlot.store(next, std::memory_order_release);

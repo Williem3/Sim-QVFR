@@ -245,25 +245,35 @@ TileRun screen_tile_run(Run& r, const std::function<int(const char*)>& errors, c
     }
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
-    auto record = [&] {
+    // (part 0: one list; 1: the writer's list alone, 2: the material's alone)
+    auto record = [&](int part) {
         ID3D12GraphicsCommandList* l = r.list.Get();
         r.allocator->Reset();
         l->Reset(r.allocator.Get(), nullptr);
         ID3D12DescriptorHeap* hs[] = {heap.Get()};
         l->SetDescriptorHeaps(1, hs);
         const float clear[4] = {-1, -1, -1, -1};
-        l->ClearRenderTargetView(rtv, clear, 0, nullptr);
-        l->SetPipelineState(writer.Get());
-        l->SetComputeRootSignature(wRoot.Get());
-        for (int e = 0; e < 2; ++e) {
-            l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
-            l->SetComputeRootUnorderedAccessView(1, lists[e]->GetGPUVirtualAddress());
-            l->Dispatch(kTilesX, kTilesX, 1);
-        }
+        if (part != 1) l->ClearRenderTargetView(rtv, clear, 0, nullptr);
         D3D12_RESOURCE_BARRIER b[2] = {};
         for (int e = 0; e < 2; ++e)
             b[e].Transition = {lists[e].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        auto submit = [&] {
+            l->Close();
+            ID3D12CommandList* ls[] = {l};
+            r.queue->ExecuteCommandLists(1, ls);
+            r.wait();
+        };
+        if (part != 2) {
+            l->SetPipelineState(writer.Get());
+            l->SetComputeRootSignature(wRoot.Get());
+            for (int e = 0; e < 2; ++e) {
+                l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 256 * e);
+                l->SetComputeRootUnorderedAccessView(1, lists[e]->GetGPUVirtualAddress());
+                l->Dispatch(kTilesX, kTilesX, 1);
+            }
+            if (part == 1) return submit();
+        }
         l->ResourceBarrier(2, b);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         l->SetPipelineState(material.Get());
@@ -288,10 +298,7 @@ TileRun screen_tile_run(Run& r, const std::function<int(const char*)>& errors, c
         }
         for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         l->ResourceBarrier(2, b);
-        l->Close();
-        ID3D12CommandList* ls[] = {l};
-        r.queue->ExecuteCommandLists(1, ls);
-        r.wait();
+        submit();
     };
     mv::Geometry g;
     g.box = 0.5;
@@ -374,8 +381,9 @@ TileRun screen_tile_run(Run& r, const std::function<int(const char*)>& errors, c
                     for (int c = 0; c < 2; ++c)
                         g.centre[e][c] = tc.centre[c] + (tc.centre[c] > 0 ? -t : t) * (e ? 1.0f : 0.5f);
             }
+            if (tc.split) record(1);
             mv::frame_from(g, tc.density, 0);
-            record();
+            record(tc.split ? 2 : 0);
             if (f >= n - measured) measure();
         }
     };
@@ -503,6 +511,33 @@ void screen_tile_checks(Run& r, const std::function<int(const char*)>& errors) {
         bare.empties, bare.leftovers, bare.empties > 0 && bare.leftovers == 0 ? "FAIL as it must" : "CHECK");
     check(wOk, "screen tiles: the wipe leaves the fixed picture as it was");
     check(bare.empties > 0 && bare.leftovers == 0, "screen tiles: without the fix the wiped entries show");
+    // A resize's mixed frame (evidence, no fix): the writer's list recorded before the frame() that publishes a new
+    // share, the material's after it: its focus draws at the new share while the tile lists were written at the
+    // old, told once the run ends. Control: the same split lists with no resize: no line.
+    {
+        const int lines0 = log_count("d3d12 multiview: live share: ");
+        const int named0 = log_count("focus draw(s) at 32x32 while the eyes were drawn at 48x48, for 1 frame(s)");
+        TileCase tc;
+        tc.share = 0.5, tc.from = 0.75, tc.split = true;
+        tc.centre[0] = 0.45f, tc.centre[1] = -0.45f;
+        const TileRun t = screen_tile_run(r, errors, tc);
+        const int lines = log_count("d3d12 multiview: live share: ") - lines0,
+                  named =
+                      log_count("focus draw(s) at 32x32 while the eyes were drawn at 48x48, for 1 frame(s)") - named0;
+        TileCase still = tc;
+        still.share = 1, still.from = 0;
+        const int stillLines0 = log_count("d3d12 multiview: live share: ");
+        const TileRun s = screen_tile_run(r, errors, still);
+        const int stillLines = log_count("d3d12 multiview: live share: ") - stillLines0;
+        const bool mixedOk = named == 1 && lines >= 2 && t.errors == 0 && t.liveOn;
+        say("d3d12 multiview gate live share mixed frame: split lists, steps 64 -> 48 -> 32 -> 64: lines=%d, the 48 "
+            "-> 32 step's line=%d (%s), errors=%d -> %s\n",
+            lines, named, log_last("d3d12 multiview: live share: ").c_str(), t.errors, mixedOk ? "PASS" : "CHECK");
+        say("d3d12 multiview gate live share mixed frame control: split lists, no resize: lines=%d, errors=%d -> %s\n",
+            stillLines, s.errors, stillLines == 0 ? "FAIL as it must" : "CHECK (told without a resize)");
+        check(mixedOk, "live share: a resize's mixed frame told (focus draws at the new share, tiles at the old)");
+        check(stillLines == 0 && s.errors == 0, "live share: no line without a resize");
+    }
     if (!ok || !wOk || !offFails) {
         say("     log: %s\n", log_last_here("live tile").c_str());
         say("     log: %s\n", log_last_here("live eyes:").c_str());

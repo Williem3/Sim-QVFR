@@ -13,6 +13,9 @@ struct TileCase {
     double share = 1, from = 0, density = 2;
     bool focusTextures = false, fix = true, wipe = false;
     bool floatForm = false;  // the material's float form, one draw an eye (a per-eye twin); else stereo, integer
+    // the writer's list recorded before the frame() that may publish a resize, the material's after it (a resize's
+    // mixed frame: the line "live share: ..." told)
+    bool split = false;
     float centre[2] = {};
 };
 struct TileRun {

@@ -132,8 +132,10 @@ void live_call(List* l, ListState& s, bool compute, F&& f) {
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || (!compute && !s.roomTargets) ||
         !live_list(s, le)) {
         f();
+        if (compute && opts.liveEyes && !ownCalls) live_note_compute(s);  // (the share its list's passes ran at)
         return;
     }
+    if (compute) live_note_compute(s);
     LiveBound b;
     live_bind(l, s, compute, le, b);
     if (b.twin) {  // (after the copies: live_copy puts the game's pipeline back)

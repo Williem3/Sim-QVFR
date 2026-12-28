@@ -28,6 +28,33 @@ inline LiveEyes live_of(const Geometry& g) {
     return le;
 }
 bool live_list(ListState& s, LiveEyes& le);
+// One frame of mixed shares at a resize (evidence only): a region packed as a word (bit 63: known; w, h, launch w, h;
+// w, h 0 at the launch size), the share each ring slot's focus rows were written for (frame()), the share of the
+// latest eye compute call's list (the tile lists' writer and the passes the rules cut: live_call), and the focus
+// draws whose slot's share was neither that nor their own list's eyes' (focus_pass), told by frame() once a run of
+// them ends.
+inline uint64_t live_pack(const LiveEyes& le) {
+    return 1ull << 63 | (le.w & 0xffffull) | (le.h & 0xffffull) << 16 | (le.launchW & 0x7fffull) << 32 |
+           (le.launchH & 0x7fffull) << 47;
+}
+extern std::atomic<uint64_t> slotLive[kFrames];
+extern std::atomic<uint64_t> liveComputeAt, liveMixedDraws, liveMixedFocusAt, liveMixedEyesAt;
+inline void live_note_compute(const ListState& s) {
+    if (!s.liveLatched) return;
+    const uint64_t at = live_pack(s.live);
+    if (liveComputeAt.load(std::memory_order_relaxed) != at) liveComputeAt.store(at, std::memory_order_relaxed);
+}
+inline void live_mixed_check(const ListState& s, uint32_t slot) {
+    const uint64_t at = slotLive[slot % kFrames].load(std::memory_order_relaxed);
+    if (!(at >> 63)) return;
+    const uint64_t c = liveComputeAt.load(std::memory_order_relaxed);
+    const uint64_t eyes = (c >> 63) && c != at ? c : s.liveLatched ? live_pack(s.live) : at;
+    if (eyes == at) return;
+    liveMixedDraws.fetch_add(1, std::memory_order_relaxed);
+    liveMixedFocusAt.store(at, std::memory_order_relaxed);
+    liveMixedEyesAt.store(eyes, std::memory_order_relaxed);
+}
+void live_mixed_frame();  // (frame(): the line once a run of mixed frames ends)
 // A pass into room textures, live: its viewports and scissors scaled into the region (the game's kept in the state).
 inline bool live_pass(ListState& s, LiveEyes& le) {
     return s.roomTargets && live_list(s, le);

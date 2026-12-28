@@ -724,6 +724,7 @@ bool focus_pass(List* l, ListState& s, ID3D12PipelineState* twin, GroupDraw* rec
     s.focusSlot = list_slot(s);  // (before_draw checked it's there: else the one now, as before)
     if (s.focusSlot == UINT32_MAX) s.focusSlot = frameSlot.load(std::memory_order_acquire);
     shift_slot_used(s, s.focusSlot);
+    if (opts.liveEyes) live_mixed_check(s, s.focusSlot);  // (a resize's mixed frame: counted, told by frame())
     // Focus screen masks: a twin reading masks gets our table (its indices copied first: a dispatch of ours, before
     // the twin is bound). In a heap without our table the flag-0 constants (no slot resolved: the eye masks).
     bool masksOff = false;
