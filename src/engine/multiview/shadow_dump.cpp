@@ -21,6 +21,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -59,6 +60,9 @@ struct Back {
     std::string why;   // (not read: why)
 };
 std::vector<Back> pending;  // recorded, read once the frames after them have run
+// The pipelines that read a mask slot by index in the frame after the shots (their draws), for the written lines.
+std::map<const void*, uint32_t> drawsAfter;
+constexpr size_t kDrawsNamed = 32;
 const char* pendingWhen = nullptr;
 uint64_t pendingFrame = 0;
 ComPtr<ID3D12CommandAllocator> pendingAlloc;  // (the end-of-frame dump's list, kept until it is read)
@@ -341,6 +345,14 @@ void write_pending(const Geometry& g) {
             file.extension() == ".raw" ? ", raw rows" : "", b.where.c_str(), le.on() ? le.w : g.eyeW,
             le.on() ? le.h : g.eyeH, g.eyeW, g.eyeH);
     }
+    std::string named;
+    for (const auto& [pso, n] : drawsAfter)
+        named += (named.empty() ? "" : "; ") + pipeline_text(pso) + " draws " + std::to_string(n);
+    logf(
+        "d3d12 multiview: shadow dump %s: the frame after the one read: %zu pipeline(s) read a mask slot by index "
+        "(pipeline, vs, ps, its draws): %s",
+        pendingWhen, drawsAfter.size(), named.empty() ? "none" : named.c_str());
+    drawsAfter.clear();
     logf("d3d12 multiview: shadow dump %s: done: %d file(s) or row sets written, %d not read", pendingWhen, written,
          notRead);
     shadowDumpNotRead.fetch_add(notRead);  // (the tests read it)
@@ -352,6 +364,15 @@ void write_pending(const Geometry& g) {
 
 }  // namespace
 
+void shadow_dump_draw(const void* pso) {
+    if (!shadowDumpOn.load(std::memory_order_relaxed) || !pso) return;
+    std::lock_guard<std::mutex> lock(dumpLock);
+    if (!pendingWhen || frames.load(std::memory_order_relaxed) != pendingFrame + 1) return;
+    if (const auto it = drawsAfter.find(pso); it != drawsAfter.end())
+        ++it->second;
+    else if (drawsAfter.size() < kDrawsNamed)
+        drawsAfter[pso] = 1;
+}
 void shadow_dump_note(int kind, ID3D12Resource* r) {
     if (!shadowDumpOn.load(std::memory_order_relaxed) || kind < 0 || kind >= impl::kDumpTex || !r) return;
     std::lock_guard<std::mutex> lock(dumpLock);

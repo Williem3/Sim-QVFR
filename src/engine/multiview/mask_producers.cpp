@@ -331,6 +331,7 @@ void ao_frame() {
 // (focus groups: `recordTable` takes the table for a recorded draw, nothing bound in the list)
 int mask_bind(List* l, ListState& s, const MaskInfo& m, uint32_t slot, UINT64* recordTable) {
     if (m.reads.empty() || s.maskIndex == UINT32_MAX) return 0;
+    if (shadowDumpOn.load(std::memory_order_relaxed)) shadow_dump_draw(s.gamePso);
     mask_capture(l, s, m);
     if (!s.maskHeapGpu) {  // (once per heaps set: the visible heap we follow, its table)
         std::shared_ptr<HeapRec> heap;
