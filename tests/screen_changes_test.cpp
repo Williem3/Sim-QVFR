@@ -7,7 +7,9 @@
 //    texture recreated (its serial gone) or seen with another size or format starts again; multisampled, array views
 //    and more screens than kScreens are refused; a screen changing nearly everywhere is held, with hysteresis, and let
 //    go; UNORM, SRGB on TYPELESS and float formats; keepFrames 2; the compute state put back; a new device after
-//    release();
+//    release(); gaps (a paused replay): not drawn into for 8, 300 and 1000 frames, its part drawn or not, the copy
+//    kept and the change after marked exactly, no compare in between; drawn into while unwatched: kept anew; a held
+//    screen still held after a gap; unwatched for kUnseenFrames: given back;
 //  - ScreenMarkVectors: far vectors exactly at the marked words (single and multisample slots, dilation), the rest left.
 // Each rung has a control that fails as it must.
 #include <cstdio>
@@ -942,6 +944,108 @@ void frame_mask_checks() {
     hs.release();
 }
 
+// Gaps: a screen not drawn into (a paused replay) for 8, 300 and 1000 frames while its part is drawn: no compare, the
+// change after marked exactly; its part not drawn either: the copy kept, the change after marked exactly; drawn into
+// while unwatched: kept anew, nothing marked (the control); a held screen held through a gap; unwatched for
+// kUnseenFrames: its entry given back.
+void gap_checks() {
+    simqvfr::ScreenChanges sc;
+    const Screen s = make_screen(32, 16, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ScreenWatch v = ScreenWatch::count;
+    // The mask's texels lit and those outside the box {4, 2, 12, 8} (48 texels).
+    const auto box_lit = [&](ID3D11ShaderResourceView* m, unsigned& outside) {
+        outside = 0;
+        if (!m) return 0u;
+        ComPtr<ID3D11Resource> r;
+        m->GetResource(&r);
+        const std::vector<uint8_t> mask = read_back<uint8_t>(r.Get(), 32, 16);
+        for (UINT y = 0; y < 16 && !mask.empty(); ++y)
+            for (UINT x = 0; x < 32; ++x)
+                outside += mask[size_t(y) * 32 + x] > 127 && !(x >= 4 && x < 12 && y >= 2 && y < 8) ? 1 : 0;
+        return lit(mask);
+    };
+    uint64_t f = 1;
+    paint(s, 0.2f);
+    sc.watch(context.Get(), s.srv.Get(), f++, true, &v);
+    float level = 0.9f;
+    for (const int pause : {8, 300, 1000}) {
+        const uint64_t before = sc.stats().compares;
+        bool unchanged = true;
+        for (int i = 0; i < pause; ++i, ++f)
+            unchanged = !sc.watch(context.Get(), s.srv.Get(), f, false, &v) && v == ScreenWatch::unchanged && unchanged;
+        const uint64_t paused = sc.stats().compares - before;
+        paint(s, 0.2f, {4, 2, 12, 8}, level);
+        ID3D11ShaderResourceView* m = sc.watch(context.Get(), s.srv.Get(), f++, true, &v);
+        unsigned outside = 0;
+        const unsigned n = box_lit(m, outside);
+        const bool ok = unchanged && paused == 0 && v == ScreenWatch::compared && n == 48 && outside == 0;
+        std::snprintf(what, sizeof(what),
+                      "screen changes gate paused %d: all unchanged %d, compares %llu; on resume %s, lit %u/48, "
+                      "outside %u -> %s",
+                      pause, unchanged, static_cast<unsigned long long>(paused), simqvfr::screen_watch_text(v), n,
+                      outside, ok ? "PASS" : "CHECK");
+        check(ok, what);
+        level = level > 0.5f ? 0.3f : 0.9f;
+    }
+    // Its part not drawn for 100 frames either (no watch), nor the screen drawn into: the copy kept.
+    f += 100;
+    const ID3D11ShaderResourceView* quiet = sc.watch(context.Get(), s.srv.Get(), f++, false, &v);
+    const ScreenWatch back = v;
+    paint(s, 0.2f, {4, 2, 12, 8}, level);
+    ID3D11ShaderResourceView* m = sc.watch(context.Get(), s.srv.Get(), f++, true, &v);
+    unsigned outside = 0;
+    const unsigned n = box_lit(m, outside);
+    const bool keptOk =
+        !quiet && back == ScreenWatch::unchanged && v == ScreenWatch::compared && n == 48 && outside == 0;
+    std::snprintf(what, sizeof(what),
+                  "screen changes gate unwatched gap: back %s, then the change %s, lit %u/48, outside %u -> %s",
+                  simqvfr::screen_watch_text(back), simqvfr::screen_watch_text(v), n, outside,
+                  keptOk ? "PASS" : "CHECK");
+    check(keptOk, what);
+    // Control: drawn into while unwatched (its content moved on without the copy): kept anew, nothing marked.
+    f += 100;
+    level = level > 0.5f ? 0.3f : 0.9f;
+    paint(s, 0.2f, {4, 2, 12, 8}, level);
+    m = sc.watch(context.Get(), s.srv.Get(), f++, true, &v);
+    std::snprintf(what, sizeof(what),
+                  "screen changes gate unwatched gap control: drawn into meanwhile: %s, mask %d -> %s",
+                  simqvfr::screen_watch_text(v), m ? 1 : 0, m ? "CHECK" : "FAIL as it must");
+    check(!m && v == ScreenWatch::first, what);
+    // Unwatched for kUnseenFrames: given back at frame_end, then seen anew.
+    const uint64_t last = f - 1;  // (its last watch)
+    sc.frame_end(last + simqvfr::ScreenChanges::kUnseenFrames);
+    const int afterShort = sc.watched();
+    sc.frame_end(last + simqvfr::ScreenChanges::kUnseenFrames + 1);
+    const int afterLong = sc.watched();
+    sc.watch(context.Get(), s.srv.Get(), last + simqvfr::ScreenChanges::kUnseenFrames + 2, false, &v);
+    std::snprintf(what, sizeof(what),
+                  "screen changes gate unseen: watched %d after %llu frames, %d after one more, then %s -> %s",
+                  afterShort, static_cast<unsigned long long>(simqvfr::ScreenChanges::kUnseenFrames), afterLong,
+                  simqvfr::screen_watch_text(v),
+                  afterShort == 1 && afterLong == 0 && v == ScreenWatch::first ? "PASS" : "CHECK");
+    check(afterShort == 1 && afterLong == 0 && v == ScreenWatch::first, what);
+    sc.release();
+    // Held (a camera page), then a gap of 300 frames not drawn into: still held on its next change everywhere.
+    simqvfr::ScreenChanges hs;
+    f = 1;
+    paint(s, 0);
+    hs.watch(context.Get(), s.srv.Get(), f++, true, &v);
+    for (int i = 0; i < 8; ++i, ++f) {
+        paint(s, (i & 1) ? 0.2f : 0.8f);
+        hs.watch(context.Get(), s.srv.Get(), f, true, &v);
+        settle(hs, f);
+    }
+    const ScreenWatch beforeGap = v;
+    for (int i = 0; i < 300; ++i, ++f) hs.watch(context.Get(), s.srv.Get(), f, false, &v);
+    paint(s, 0.5f);
+    m = hs.watch(context.Get(), s.srv.Get(), f, true, &v);
+    std::snprintf(what, sizeof(what), "screen changes gate held through a gap: %s before, %s after, mask %d -> %s",
+                  simqvfr::screen_watch_text(beforeGap), simqvfr::screen_watch_text(v), m ? 1 : 0,
+                  beforeGap == ScreenWatch::held && v == ScreenWatch::held && !m ? "PASS" : "CHECK");
+    check(beforeGap == ScreenWatch::held && v == ScreenWatch::held && !m, what);
+    hs.release();
+}
+
 // reset() (the game's side off): every screen forgotten, a count on its way dropped; on again, seen anew.
 void reset_checks() {
     simqvfr::ScreenChanges sc;
@@ -1108,6 +1212,7 @@ int SIM_QVFR_TEST_MAIN() {
     hold_checks();
     keep_and_state_checks();
     frame_mask_checks();
+    gap_checks();
     reset_checks();
     device_checks();
     vectors_checks();

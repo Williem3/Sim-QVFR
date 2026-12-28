@@ -62,6 +62,10 @@ const char* screen_watch_text(ScreenWatch verdict);
 class ScreenChanges {
   public:
     static constexpr int kScreens = 8;
+    // A screen not watched this long gives its entry and its textures back (frame_end; another screen may take its
+    // entry then too). Its next watch keeps its content anew, which marks nothing it couldn't: not watched, it showed
+    // nothing that a compare would need.
+    static constexpr uint64_t kUnseenFrames = 600;
     void options(const ScreenChangeOptions& o) { options_ = o; }
     const ScreenChangeOptions& options() const { return options_; }
     // At a draw that samples `screen` (the game's view of a texture it draws into) in frame `frame`: the change mask
@@ -80,6 +84,7 @@ class ScreenChanges {
     // Its compute shaders made ahead (a game's start: the first screen's frame then has no compile), on `device`.
     bool prepare(ID3D11Device* device) { return ready(device); }
     // Every screen forgotten, the counts still on their way dropped; the shaders kept (the game's side turned off).
+    // Also each screen unwatched for kUnseenFrames, at frame_end.
     void reset();
     // The marked pixels' draw arguments (DrawInstancedIndirect: 3 vertices, 1 instance once a compare this frame found a
     // change or a texel still marked, else 0), for ScreenMarkVectors (MarkVectorsInputs::indirect). Null before a watch.

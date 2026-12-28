@@ -254,7 +254,7 @@ ID3D11ShaderResourceView* ScreenChanges::watch(ID3D11DeviceContext* context, ID3
             }
         if (!s)
             for (Screen& e : screens_)
-                if (!e.texture || frame > e.seen + 600) {
+                if (!e.texture || frame > e.seen + kUnseenFrames) {
                     s = &e;
                     break;
                 }
@@ -277,9 +277,9 @@ ID3D11ShaderResourceView* ScreenChanges::watch(ID3D11DeviceContext* context, ID3
         const bool sized = (s->before || s->failed) &&
                            (s->width != std::max(1u, d.Width >> mip) || s->height != std::max(1u, d.Height >> mip) ||
                             s->mip != mip || s->format != d.Format || s->viewFormat != v.Format);
-        // Not watched in the frame before (its part not drawn, or the game's side off): its content may have moved on
-        // without our copy, so it starts again.
-        if (!fresh && s->have && frame > s->seen + 1) s->have = false;
+        // Not watched in the frame before (its part not drawn) and drawn into since: its content moved on without our
+        // copy, so it starts again. Not drawn into (a paused replay): the copy is still what it showed, kept.
+        if (!fresh && s->have && frame > s->seen + 1 && redrawn) s->have = false;
         s->seen = frame;
         if (fresh || sized || (!s->before && !s->failed)) {
             if (!make(device.Get(), *s, d, v)) return answer(ScreenWatch::failed, nullptr);
@@ -414,6 +414,10 @@ void ScreenChanges::frame_end(uint64_t frame) {
     device_->GetImmediateContext(&context);
     for (Screen& s : screens_) {
         if (!s.texture) continue;
+        if (frame > s.seen + kUnseenFrames) {  // its textures back (the counts on their way go with them)
+            s = Screen{};
+            continue;
+        }
         // Oldest first: the counts in the order the frames were compared, each once the GPU finished it.
         for (int n = 0; n < Screen::kStaging; ++n) {
             int oldest = -1;
