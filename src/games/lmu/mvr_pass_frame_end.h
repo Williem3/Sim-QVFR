@@ -124,6 +124,9 @@ void mvr_frame_end(unsigned long long frame) {
             hold(c.src, static_cast<ID3D11Resource*>(nullptr));
             c.dst = nullptr;
         }
+    if (g.liveOn)  // dash digits: the counts the GPU finished, the hold rule (engine/screen_changes.h)
+        g.screens.frame_end(g.carFrame);
+    live_decide();
     g.sceneRtvChecked = nullptr;  // is_scene_rtv's cache: a view's address may be another's after targets are remade
     g.blendLook = {};             // likewise the blend twin's and the depth state's
     g.depthLook = {};
@@ -383,6 +386,7 @@ void mvr_frame_end(unsigned long long frame) {
                       g.viewportReads == 0   ? "not hooked"
                       : g.viewportReads == 2 ? "only the game's exe given its own"
                                              : "every caller but Sim-QVFR given the game's own");
+        live_screens_line();
         if (g.focusReplay) {
             const MvrProbeStats probe = mvr_probe_stats();
             simqvfr::logf("lmu mvr: focus post: %llu copies, %llu composites (%llu by their bindings), %llu final blits; "

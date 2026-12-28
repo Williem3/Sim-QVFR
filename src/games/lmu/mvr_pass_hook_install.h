@@ -15,6 +15,8 @@ struct Detours {
             return;
         }
         ++depth[H];
+        if constexpr (H == kHookOM || H == kHookOMUav)
+            omCaller = _ReturnAddress();  // dash digits: Sim-QVFR's own binds told from the game's
         Handler(context, a...);
         --depth[H];
     }

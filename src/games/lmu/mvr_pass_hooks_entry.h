@@ -42,6 +42,8 @@ void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext* context, UINT count, UI
         }
         if (g.slotsBound && g.carTrack && g.carActive)
             bind_slot_view(slot);
+        if (g.liveOn || g.liveWanted)
+            live_draw(g.slotsBound ? slot : -1);  // dash digits: a screen's part with its mark twin
     }
     if (census_here(context))  // the state as the game set it, before the draw
         census_any(context, "DrawIndexed", count, start);
@@ -74,6 +76,7 @@ template <int H, typename... A>
 void STDMETHODCALLTYPE draw_traced(ID3D11DeviceContext* context, A... a) {
     if (g.slotsBound && ours(context))
         bind_slot_view(-1);  // car slots: these draws are no car part's
+    if (g.liveWanted && ours(context)) live_draw(-1);
     if (context == g.context && !g.replaying) {
         ++tr.draws;
         const long long args[] = {static_cast<long long>(a)...};
@@ -205,6 +208,10 @@ void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext* context, ID3D11
         // the game's b13 none.
         g.slotsBound = g.blendSwapped = g.biasCbBound = g.biasCbUsed = g.remapBound = false;
         g.slotViewBound = nullptr;
+        if (!liveTestKeepAcrossLists) {  // dash digits: our mask and selector gone too
+            g.liveMaskBound = g.liveSelectorBound = nullptr;
+            g.liveWanted = g.liveTwinBound = false;
+        }
         g.twoVpsApplied = g.twoScsApplied = false;
         hold(g.gameVsCb13, static_cast<ID3D11Buffer*>(nullptr));
         hold(g.gamePsCb13, static_cast<ID3D11Buffer*>(nullptr));

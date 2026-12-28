@@ -16,6 +16,7 @@
 #pragma once
 
 #include "../../engine/image_compare.h"
+#include "../../engine/screen_changes.h"
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -106,6 +107,30 @@ void mvr_pass_end(int pass);
 // functions, their copy of the state read again after it. False (lmu_diag switch 2, a live A/B): as before this fix,
 // the list executed with the two views as they were and its replayed calls handled like the game's.
 void mvr_replay_lists_plain(bool on);
+// Dash digits ([experiment] lmu_dlss_dash_digits, live; mvr_pass_live.h, engine/screen_changes.h): a car part whose pixel
+// shader reads a 2D render target the game draws into frame after frame without a depth target (a dash screen; a mirror
+// is drawn with one) has that screen compared with its last frame, and its pixels where the content changed lose DLSS's
+// history on that frame (their vectors point off the view). 1 on (default), 0 off (as before). Needs the car slots
+// feeding DLSS's vectors and DLSS (not FSR) running the views; else nothing at all. Any thread.
+void mvr_dash_digits(int mode);
+int mvr_dash_digits_mode();
+// Checks: on this frame; car slot `slot`'s screen register (-1: none); parts showing a screen; verdict lines logged per
+// class (0 watched, 1 with a depth target, 2 the other refusals); draws with the mark twin so far; the mark bit DLSS
+// gets now; the engine's counts. Render thread.
+bool mvr_live_on();
+int mvr_live_register(int slot);
+unsigned mvr_live_marked();
+unsigned mvr_live_lines(int cls);
+uint64_t mvr_live_mark_draws();
+uint32_t mvr_live_mark_bit();
+const simqvfr::ScreenChanges::Stats& mvr_live_screen_stats();
+int mvr_live_screens_watched();
+// Checks: every caller's binds of render targets count as the game's (the tests' code shares Sim-QVFR's image), and
+// the feature runs without DLSS started (a WARP device).
+void mvr_live_for_tests(bool anyCaller, bool withoutDlss);
+// Checks' controls: each fix turned off (our bindings kept across a command list that cleared the state; the key looked
+// at only at the frame's end), so the tests can show they fail without it.
+void mvr_live_test_controls(bool keepAcrossLists, bool keyAtFrameEnd);
 // R6c: the lens mask's draws (its vertex shader's role, yebis_shaders.h VsRole) are drawn like the scene's, or dropped
 // while `*stale` (a live FOV crop change since the game built the mask: qvfr_frame.cpp maskStale). Null: never dropped.
 void mvr_mask_stale(const std::atomic<bool>* stale);

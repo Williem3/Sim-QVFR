@@ -1344,6 +1344,13 @@ target_include_directories(screen_marks_module_test PRIVATE src ${THIRD_PARTY}/o
 target_compile_definitions(screen_marks_module_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(screen_marks_module_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(screen_marks_module_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Offline check of LMU's dash digits (which car parts show a screen, their marks) on a WARP device
+# (tests/lmu_dash_digits_test.cpp).
+sim_qvfr_test(lmu_dash_digits_test tests/lmu_dash_digits_test.cpp)
+target_include_directories(lmu_dash_digits_test PRIVATE src)
+target_compile_definitions(lmu_dash_digits_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_dash_digits_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_dash_digits_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 # The multi-view shader service's screen mark twins on a WARP device (tests/lmu_dash_probe_test.cpp).
 sim_qvfr_test(lmu_dash_probe_test tests/lmu_dash_probe_test.cpp)
 target_include_directories(lmu_dash_probe_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -2395,7 +2402,7 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test
-  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_probe_test
+  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test

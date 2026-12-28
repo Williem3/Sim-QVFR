@@ -85,6 +85,8 @@ namespace {
 
 #include "mvr_pass_twins.h"
 
+#include "mvr_pass_live.h"
+
 #include "mvr_pass_cars.h"
 
 #include "mvr_pass_two_views.h"
