@@ -1081,9 +1081,9 @@ int SIM_QVFR_TEST_MAIN() {
     drawLast = -1;
     first->drawn = second->drawn = false;
 
-    // Liveries baked over 3-10 frames, 9 at once (more than ScreenChanges::kScreens), drawn before the dash, while the
-    // dash is recreated (a new entry wanted): each let go within a few frames of its bake, its entry given back, and the
-    // dash watched again, its change marked.
+    // Liveries baked over 3-10 frames, 9 at once (more than ScreenChanges::kScreens), drawn before the dash; the dash
+    // recreated once they are watched (a new entry wanted while they hold them): each let go within a few frames of its
+    // bake, its entry given back, and the dash watched again, its change marked.
     constexpr int kBaked = 9;
     int bakedParts[kBaked];
     Target* bakedTargets[kBaked];
@@ -1097,12 +1097,12 @@ int SIM_QVFR_TEST_MAIN() {
     int bakedSlots[kBaked];
     for (int i = 0; i < kBaked; ++i) bakedSlots[i] = slot_of(bakedParts[i]);
     const int watchedBefore = lmu::mvr_live_screens_watched();
-    make_dash(dash, dashRtv, dashSrv);
     dashBox = {0, 0, 0, 0};
     readWords = false;
     int bakedWatched = 0;
     for (int f = 0; f < 10; ++f) {
         for (int i = 0; i < kBaked; ++i) bakedTargets[i]->drawn = f < 3 + i % 8;
+        if (f == 3) make_dash(dash, dashRtv, dashSrv);
         frame(gapParts);
         int now = 0;
         for (int i = 0; i < kBaked; ++i) now += lmu::mvr_live_register(bakedSlots[i]) >= 0 ? 1 : 0;
