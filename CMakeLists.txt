@@ -277,7 +277,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -423,7 +423,7 @@ if(SIM_QVFR_SCS_AS_MOD)
   # bridge FSR runs on, as LMU's mod has them; NVIDIA's and AMD's DLLs stay beside the layer (found from the core's folder).
   add_library(sim_qvfr_scs SHARED ${SIM_QVFR_SCS_SOURCES} src/games/scssoftware/mod_export.cpp
     src/mod_api/core_shim.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/probe/d3d11_capture.cpp
-    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp)
   target_include_directories(sim_qvfr_scs PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_scs PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
@@ -512,7 +512,7 @@ if(SIM_QVFR_LMU_AS_MOD)
   # FSR runs on, the DXBC twins it makes), the core's services through the host table (mod_api/core_shim.cpp: logs, code
   # patches, the one MinHook, the D3D11 context hooks, the multi-view shader service, frame parts, the capture hotkey).
   add_library(sim_qvfr_lmu SHARED ${SIM_QVFR_LMU_SOURCES} src/games/lmu/mod_export.cpp src/mod_api/core_shim.cpp
-    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp
     src/engine/d3d11_vtables.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp
     src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
@@ -849,6 +849,17 @@ if(SIM_QVFR_NGX)
     debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
 endif()
 
+# Hardware regression check of LMU's dash screen under DLSS, the product's dash digits against nothing and the first
+# design (tests/ngx_dash_check.cpp): not in the suite (an RTX GPU and nvngx_dlss.dll), NGX SDK builds only.
+if(SIM_QVFR_NGX)
+  sim_qvfr_test(ngx_dash_check tests/ngx_dash_check.cpp)
+  target_include_directories(ngx_dash_check PRIVATE src "${NGX_SDK_DIR}/include")
+  target_compile_definitions(ngx_dash_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(ngx_dash_check PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(ngx_dash_check PRIVATE sim_qvfr_core d3d11 d3dcompiler
+    debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+endif()
+
 # Hardware check of NVIDIA's DLSS neural rendering runtime (nvngx_dlssnr.dll) called by us on D3D12
 # (tests/ngx_dlssnr_check.cpp): not in the suite, NGX SDK builds only; the DLL is the player's, never in this repository.
 if(SIM_QVFR_NGX)
@@ -1070,6 +1081,13 @@ target_include_directories(lmu_focus_post_roles_test PRIVATE src ${THIRD_PARTY}/
 target_compile_definitions(lmu_focus_post_roles_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_focus_post_roles_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_focus_post_roles_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Offline check of LMU MVR's view clip (overlays moved by the DLSS jitter kept in each view's rectangle) on a WARP device
+# (tests/lmu_view_clip_test.cpp).
+sim_qvfr_test(lmu_view_clip_test tests/lmu_view_clip_test.cpp)
+target_include_directories(lmu_view_clip_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(lmu_view_clip_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_view_clip_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_view_clip_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the shared D3D11 state guard on a WARP device (tests/d3d11_state_test.cpp).
 sim_qvfr_test(d3d11_state_test tests/d3d11_state_test.cpp)
@@ -1404,6 +1422,32 @@ target_compile_definitions(lmu_corridor_test PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_compile_options(lmu_corridor_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_corridor_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# Offline check of the screens drawn as the game runs (engine/screen_changes.h: the change mask, the screen mark twin,
+# the far vectors) on a WARP device (tests/screen_changes_test.cpp).
+sim_qvfr_test(screen_changes_test tests/screen_changes_test.cpp)
+target_include_directories(screen_changes_test PRIVATE src)
+target_compile_definitions(screen_changes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(screen_changes_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(screen_changes_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# The same inside the DLSS views module, NGX replaced by its fake (tests/screen_marks_module_test.cpp).
+sim_qvfr_test(screen_marks_module_test tests/screen_marks_module_test.cpp)
+target_include_directories(screen_marks_module_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(screen_marks_module_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(screen_marks_module_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(screen_marks_module_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Offline check of LMU's dash digits (which car parts show a screen, their marks) on a WARP device
+# (tests/lmu_dash_digits_test.cpp).
+sim_qvfr_test(lmu_dash_digits_test tests/lmu_dash_digits_test.cpp)
+target_include_directories(lmu_dash_digits_test PRIVATE src)
+target_compile_definitions(lmu_dash_digits_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_dash_digits_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_dash_digits_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# The multi-view shader service's screen mark twins on a WARP device (tests/lmu_dash_probe_test.cpp).
+sim_qvfr_test(lmu_dash_probe_test tests/lmu_dash_probe_test.cpp)
+target_include_directories(lmu_dash_probe_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(lmu_dash_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_dash_probe_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_dash_probe_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 # The car slots in the eye passes on a WARP device (tests/lmu_car_slots_pass_test.cpp): target, twins, blend states.
 sim_qvfr_test(lmu_car_slots_pass_test tests/lmu_car_slots_pass_test.cpp)
 target_include_directories(lmu_car_slots_pass_test PRIVATE src)
@@ -2449,7 +2493,7 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test
-  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
+  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test

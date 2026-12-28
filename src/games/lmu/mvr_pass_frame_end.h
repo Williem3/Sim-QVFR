@@ -124,9 +124,14 @@ void mvr_frame_end(unsigned long long frame) {
             hold(c.src, static_cast<ID3D11Resource*>(nullptr));
             c.dst = nullptr;
         }
+    if (g.liveOn)  // dash digits: the counts the GPU finished, the hold rule (engine/screen_changes.h)
+        g.screens.frame_end(g.carFrame);
+    live_decide();
     g.sceneRtvChecked = nullptr;  // is_scene_rtv's cache: a view's address may be another's after targets are remade
     g.blendLook = {};             // likewise the blend twin's and the depth state's
     g.depthLook = {};
+    g.clipLookGame.Reset();  // the view clip's: no game state held between frames
+    g.clipLookValid = false;
     // mvr_time_hooks: this frame was timed (counted for the per-frame figures); the next one is if it is 1 in 16.
     g.timedFrames += timeHooks ? 1 : 0;
     timeHooks = timeHooksOn && (frame + 1) % kTimedEvery == 0;
@@ -383,6 +388,13 @@ void mvr_frame_end(unsigned long long frame) {
                       g.viewportReads == 0   ? "not hooked"
                       : g.viewportReads == 2 ? "only the game's exe given its own"
                                              : "every caller but Sim-QVFR given the game's own");
+        live_screens_line();
+        if (s.clippedDraws || s.clipFailed)
+            simqvfr::logf(
+                "lmu mvr: view clip: %llu overlay draws moved by the jitter scissored to each view's own "
+                "rectangle, %llu left unclipped (no twin), %llu rasterizer twins made",
+                static_cast<unsigned long long>(s.clippedDraws), static_cast<unsigned long long>(s.clipFailed),
+                static_cast<unsigned long long>(s.clipTwins));
         if (g.focusReplay) {
             const MvrProbeStats probe = mvr_probe_stats();
             simqvfr::logf("lmu mvr: focus post: %llu copies, %llu composites (%llu by their bindings), %llu final blits; "

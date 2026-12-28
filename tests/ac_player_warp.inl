@@ -524,6 +524,21 @@ int player_tests() {
               "refused: the service can't start: its line, the headset's notice, nothing evaluated or jittered, frame "
               "generation runs on");
     }
+    // The eyes left out on purpose (ac_upscale_eyes 0): past the verdict the focus views alone are
+    // evaluated, every frame, their own jitter on and the eyes' located FOV untouched; no refusal, no notice.
+    {
+        const Refused r = refusal_run({{L"ac_upscale_eyes", L"0"}}, pastVerdict, [](Game&) {});
+        const std::string verdict = line_in(r.log, "ac upscale: verdict (session ");
+        std::printf("    %s\n    after the verdict: %zu evaluations and %zu moved locates in %zu frames\n",
+                    verdict.c_str(), r.afterEvals, r.afterMoved, r.frames);
+        check(verdict.find(": running: ") != std::string::npos &&
+                  verdict.find("the eyes left out (ac_upscale_eyes 0), the focus views evaluated ") !=
+                      std::string::npos &&
+                  verdict.find("jittered 0") == std::string::npos &&
+                  r.log.find("ac upscale: refused") == std::string::npos && !r.notice.sequence &&
+                  r.afterEvals == 2 * r.frames && r.afterMoved == 0,
+              "the focus views alone: two evaluations a frame past the verdict, jittered, no refusal");
+    }
     // The resolve not recognised (the game resolves straight into 8 bits): refused at the verdict; the control
     // (ac_upscale=1) keeps the service started with nothing evaluated.
     {

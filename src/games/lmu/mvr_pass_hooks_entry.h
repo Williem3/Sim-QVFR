@@ -42,6 +42,8 @@ void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext* context, UINT count, UI
         }
         if (g.slotsBound && g.carTrack && g.carActive)
             bind_slot_view(slot);
+        if (g.liveOn || g.liveWanted)
+            live_draw(g.slotsBound ? slot : -1);  // dash digits: a screen's part with its mark twin
     }
     if (census_here(context))  // the state as the game set it, before the draw
         census_any(context, "DrawIndexed", count, start);
@@ -74,6 +76,7 @@ template <int H, typename... A>
 void STDMETHODCALLTYPE draw_traced(ID3D11DeviceContext* context, A... a) {
     if (g.slotsBound && ours(context))
         bind_slot_view(-1);  // car slots: these draws are no car part's
+    if (g.liveWanted && ours(context)) live_draw(-1);
     if (context == g.context && !g.replaying) {
         ++tr.draws;
         const long long args[] = {static_cast<long long>(a)...};
@@ -150,8 +153,8 @@ template <int H, typename... A>
 void STDMETHODCALLTYPE undoubled_draw(ID3D11DeviceContext* context, A... a) {
     if (context == g.context && !g.replaying)
         ++tr.draws;
-    if (!(g.instanced && g.on && ours(context))) {
-        call_real<H>(context, a...);
+    if (!(g.instanced && g.on && ours(context))) {  // single-pass stereo draws both views: clipped as well
+        view_clipped(context, [&] { call_real<H>(context, a...); });
         return;
     }
     ++g.stats.eyeOnlyDraws;
@@ -161,9 +164,11 @@ void STDMETHODCALLTYPE undoubled_draw(ID3D11DeviceContext* context, A... a) {
                       "counted from now on)",
                       g.pass, kHookName[H]);
     }
-    realVSSetShader(context, g.gameVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
-    call_real<H>(context, a...);
-    realVSSetShader(context, g.boundVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+    view_clipped(context, [&] {  // into the eye's viewport alone; an overlay's moved by the jitter inside its rectangle
+        realVSSetShader(context, g.gameVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+        call_real<H>(context, a...);
+        realVSSetShader(context, g.boundVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+    });
 }
 
 void read_bindings();
@@ -205,6 +210,10 @@ void STDMETHODCALLTYPE execute_command_list(ID3D11DeviceContext* context, ID3D11
         // the game's b13 none.
         g.slotsBound = g.blendSwapped = g.biasCbBound = g.biasCbUsed = g.remapBound = false;
         g.slotViewBound = nullptr;
+        if (!liveTestKeepAcrossLists) {  // dash digits: our mask and selector gone too
+            g.liveMaskBound = g.liveSelectorBound = nullptr;
+            g.liveWanted = g.liveTwinBound = false;
+        }
         g.twoVpsApplied = g.twoScsApplied = false;
         hold(g.gameVsCb13, static_cast<ID3D11Buffer*>(nullptr));
         hold(g.gamePsCb13, static_cast<ID3D11Buffer*>(nullptr));

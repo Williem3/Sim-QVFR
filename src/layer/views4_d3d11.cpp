@@ -1226,7 +1226,10 @@ bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectio
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2], bool* layered,
-                     XrTime displayTime) {
+                     XrTime displayTime, SceneEvidence* scene) {
+    // A successful fixed-output fallback can show just the eyes or a previous image.
+    if (scene)
+        *scene = SceneEvidence::Absent;
     // What this frame's views were rendered with (the game's record, frame_records.h), taken before anything can
     // skip the frame, so later compositions stay in step with the frames rendered.
     Views4Frame frame{};
@@ -1322,6 +1325,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (!useLayered && !v4d3d11_resources(session, it->second.format))
         return false;
+    const SceneEvidence evidence = separate ? scene_atlas(atlasUv) : scene_record(recorded, frame.eyesOnly);
     // Before the game's first record (or with no projection in it), the submitted FOVs, centred and unturned.
     if (!recorded || !(frame.outerTan[0][1] > frame.outerTan[0][0]) || !(frame.outerTan[1][1] > frame.outerTan[1][0]))
         frame = views4_unrecorded_frame({proj->views[0].fov, proj->views[1].fov});
@@ -1391,6 +1395,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         if (v4d3d11_layered(session, proj, frame, eyes, views, texW, texH, texelsPerPixel,
                             displayTime, copy, *focus, &focusTimedOut)) {
             *layered = true;
+            if (scene)
+                *scene = evidence;
             return true;
         }
         if (focusTimedOut)  // a slow image, not a broken layer: focus_layer stays on, this frame goes out as it is
@@ -1488,6 +1494,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         v4d3d11.fixedLast[1] = copy[1];
         v4d3d11.fixedLastValid = true;
     }
+    if (scene)
+        *scene = evidence;
     return true;
 }
 

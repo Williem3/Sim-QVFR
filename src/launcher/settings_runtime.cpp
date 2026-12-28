@@ -126,6 +126,9 @@ RuntimeInfo load_runtime_info(const std::wstring& path) {
     s.gpuMs = number(L"session_gpu_ms");
     s.gpuBusy = number(L"session_gpu_busy");
     s.cores = number(L"session_cpu_cores");
+    s.budgetMs = number(L"session_budget_ms");
+    s.gpuNeedMs = number(L"session_gpu_need_ms");
+    s.gpuLate = read_int(path, L"runtime", L"session_gpu_late", -1);
     s.gazeMs = number(L"session_gaze_ms");
     s.layerMs = number(L"session_layer_ms");
     // "GameThread=69|Physics=95|(aSeeVRClient.dll)=97": name, share of one core.

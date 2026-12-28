@@ -37,7 +37,14 @@ namespace {
 std::string fix_cb_slots(const ResolveGameState& g) {
     std::string t;
     for (int k = 0; k < 14; ++k)
-        if (g.cbBound[k]) t += printf_string("%sb%d", t.empty() ? "" : ", ", k);
+        if (g.cbBound[k]) {
+            t += printf_string("%sb%d", t.empty() ? "" : ", ", k);
+            if (g.cbRanges.mask >> k & 1u) {
+                D3D11_BUFFER_DESC d = {};
+                g.cbUse[k]->GetDesc(&d);
+                t += printf_string(" (bytes %u+%u of %u)", g.cbRanges.first[k] * 16, g.cbRanges.num[k] * 16, d.ByteWidth);
+            }
+        }
     return t.empty() ? std::string("none") : t;
 }
 
@@ -332,7 +339,8 @@ bool W0::resolve_fix_pass(int e, W4Pass& p) {
     p.frame = current_;
     p.ps = g.ps;
     p.twin = info.posTwin;
-    for (int k = 0; k < 14; ++k) p.cb[k] = g.cbBound[k] ? g.cb[k] : nullptr;
+    for (int k = 0; k < 14; ++k) p.cb[k] = g.cbUse[k];
+    p.cbRanges = g.cbRanges;
     for (int k = 0; k < 16; ++k) {
         p.samplers[k] = g.samplers[k];
         p.srvs[k] = k == g.inputSlot && input ? input : g.srvs[k];

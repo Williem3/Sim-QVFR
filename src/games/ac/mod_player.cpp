@@ -84,7 +84,7 @@ void W0::player_frame_begin(ID3D11DeviceContext* context) {
         else
             fgen_log(printf_string("ac upscale: verdict (session %u, frame %llu): %s: %s", sessions_,
                                    static_cast<unsigned long long>(current_),
-                                   r == UpRefusal::None ? (upWd_.evals ? "running" : "not asked (every view off)")
+                                   r == UpRefusal::None ? (upWd_.running() ? "running" : "not asked (every view off)")
                                                         : "would refuse, ac_upscale 1 keeps it",
                                    text.c_str()));
     }

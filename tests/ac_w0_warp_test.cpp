@@ -44,11 +44,12 @@
 // then ac_w1_pixel_twins=0 (the game's own pixel shaders in the room): the colour compare FAILS (the check can tell),
 // the depth's PASSes, the verdict says CHECK.
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -159,6 +160,14 @@ float ClampCopy(VT v) : SV_Target {
 Texture2D<float> sdepth : register(t1);
 SamplerState lin : register(s5);
 float SampleCopy(V v) : SV_Target { return sdepth.SampleLevel(lin, v.uv, 0); }
+Texture2D<float> extra6 : register(t6);
+Texture2D<float> extra7 : register(t7);
+Texture2D<float> extra8 : register(t8);
+Texture2D<float> extra9 : register(t9);
+float FiveCopies(V v) : SV_Target {
+    return (SampleCopy(v) + extra6.SampleLevel(lin, v.uv, 0) + extra7.SampleLevel(lin, v.uv, 0) +
+            extra8.SampleLevel(lin, v.uv, 0) + extra9.SampleLevel(lin, v.uv, 0)) * 0.2;
+}
 // Its post pass that leaves the widened depth bound at t1 and declares t0 alone (its PS 1e3ccbec).
 Texture2D<float4> hdr : register(t0);
 float4 Gamma(V v) : SV_Target { return pow(saturate(hdr.SampleLevel(lin, v.uv, 0) * 0.8), 1.0 / 2.2); }
@@ -225,6 +234,15 @@ struct Game {
     ComPtr<ID3D11SamplerState> linear;
     ComPtr<ID3D11Texture2D> bright;
     ComPtr<ID3D11RenderTargetView> brightRtv;
+    // Custom Shaders Patch 0.3.2's half-size copy (the windscreen's rain): the same sampling pass, half the eye's size.
+    bool half = false;
+    enum class Reader { Plain, Instanced, Partial, Five } reader = Reader::Plain;
+    ComPtr<ID3D11PixelShader> fivePs;
+    ComPtr<ID3D11DeviceContext1> c1;
+    ComPtr<ID3D11Buffer> sentinel;
+    bool rangeBack = true;
+    ComPtr<ID3D11Texture2D> halfCopy;
+    ComPtr<ID3D11RenderTargetView> halfRtv;
     bool clamp = false;
     int flatFrames = 0, frames = 0;
     GetDescFn cachedGetDesc = nullptr;  // d3d11's GetDesc as a texture's vtable names it, called directly (CSP-style)
@@ -317,7 +335,17 @@ struct Game {
              SUCCEEDED(d->CreatePixelShader(gm.data(), gm.size(), nullptr, &gammaPs)) &&
              SUCCEEDED(d->CreatePixelShader(sdp.data(), sdp.size(), nullptr, &scenePs)) &&
              SUCCEEDED(d->CreateSamplerState(&smp, &linear)) && SUCCEEDED(d->CreateBuffer(&kd, nullptr, &flatCb)) &&
-             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, bright, &brightRtv);
+             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, bright, &brightRtv) &&
+             target(W / 2, H / 2, DXGI_FORMAT_R32_FLOAT, 1, rs, halfCopy, &halfRtv);
+        if (ok && half) {
+            const D3D11_BUFFER_DESC bd = {1024, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+            ok = SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c1))) && c1 &&
+                 SUCCEEDED(d->CreateBuffer(&bd, nullptr, &sentinel)) && sentinel;
+            if (ok && reader == Reader::Five) {
+                const auto five = compile("FiveCopies", "ps_5_0");
+                ok = !five.empty() && SUCCEEDED(d->CreatePixelShader(five.data(), five.size(), nullptr, &fivePs));
+            }
+        }
         if (ok)
             sidePs = samplePs.Get();
 #elif SQVFR_AC_W0_CSP
@@ -414,6 +442,32 @@ struct Game {
             viewBack = viewBack && back == cspCopySrv.Get();
             if (back)
                 back->Release();
+            if (half && halfRtv) {
+                r = halfRtv.Get();
+                c->OMSetRenderTargets(1, &r, nullptr);
+                D3D11_VIEWPORT hv = {0, 0, static_cast<float>(W / 2), static_cast<float>(H / 2), 0, 1};
+                if (reader == Reader::Partial) hv.Width -= 1;
+                c->RSSetViewports(1, &hv);
+                const UINT first = 32, num = 16;
+                c1->PSSetConstantBuffers1(9, 1, sentinel.GetAddressOf(), &first, &num);
+                if (reader == Reader::Instanced) {
+                    c->PSSetShader(samplePs.Get(), nullptr, 0);
+                    c->DrawInstanced(3, 1, 0, 0);
+                } else if (reader == Reader::Five) {
+                    ID3D11ShaderResourceView* extra[] = {csrv[0], csrv[0], csrv[0], csrv[0]};
+                    c->PSSetShaderResources(6, 4, extra);
+                    draw(fivePs.Get());
+                    c->PSSetShaderResources(6, 4, none);
+                } else {
+                    draw(samplePs.Get());
+                }
+                ComPtr<ID3D11Buffer> restored;
+                UINT offset = 0, length = 0;
+                c1->PSGetConstantBuffers1(9, 1, &restored, &offset, &length);
+                rangeBack = rangeBack && restored.Get() == sentinel.Get() && offset == first && length == num;
+                ID3D11Buffer* empty = nullptr;
+                c->PSSetConstantBuffers(9, 1, &empty);
+            }
             c->PSSetShaderResources(0, 5, none);
             c->OMSetRenderTargets(2, mrt, dsv.Get());
             viewport();
@@ -763,6 +817,75 @@ int SIM_QVFR_TEST_MAIN() {
                   controlDiffer, squashed.size());
     check(controlDiffer > squashed.size() / 4, control_what);
 #if SQVFR_AC_W0_CSP == 4
+    // The same reader into a half-size target (Custom Shaders Patch 0.3.2's previous frame, the windscreen's rain): no
+    // candidate, its twin bound all the same: the plain run's picture; with ac_sample_scale=0, squeezed (the control).
+    {
+        std::vector<uint8_t> halves[3];
+        // Plain, widened, scaling disabled, one instance, partial viewport, five widened sources.
+        for (int pass = 0; pass < 6; ++pass) {
+            const size_t before = log_text().size();
+            WritePrivateProfileStringW(L"mod_ac", L"ac_widen", pass == 0 ? L"0" : L"1", ini.c_str());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_sample_scale", pass == 2 ? L"0" : nullptr, ini.c_str());
+            a->d3d11_session(device.Get());
+            a->views_offered(W, H);
+            Game v;
+            v.d = device.Get();
+            v.c = context.Get();
+            v.W = W;
+            v.H = H;
+            v.half = true;
+            if (pass == 3) v.reader = Game::Reader::Instanced;
+            if (pass == 4) v.reader = Game::Reader::Partial;
+            if (pass == 5) v.reader = Game::Reader::Five;
+            const bool ready = v.make() && widened(host, v.cspCopy.Get(), wc) == (pass != 0);
+            check(ready, "the half-size reader's game: Context1, sentinel and targets");
+            if (ready && pass >= 3) {
+                auto* reader = pass == 5 ? v.fivePs.Get() : v.samplePs.Get();
+                IUnknown* scale = nullptr;
+                UINT bytes = sizeof(scale);
+                check(SUCCEEDED(reader->GetPrivateData(sqvfr::kMultiViewSampleScaleTwin, &bytes, &scale)) && scale,
+                      "the excluded reader has a scale twin available");
+                if (scale) scale->Release();
+            }
+            for (int f = 0; ready && f < 8; ++f) {
+                v.frame();
+                a->frame_end();
+            }
+            if (ready && pass < 3) halves[pass] = v.read(v.halfCopy.Get());
+            check(ready && v.rangeBack, "the half-size reader restores the game's b9 buffer, offset and length");
+            a->session_destroyed();
+            const auto whole = log_text();
+            check(whole.size() > before, "the half-size reader produced a fresh session log");
+            const std::string l = whole.size() > before ? whole.substr(before) : std::string();
+            const bool said = l.find("another reader of a widened texture: PS ") != std::string::npos;
+            check(said == (pass == 1), "the half-size reader: said when its twin draws it, only then");
+        }
+        WritePrivateProfileStringW(L"mod_ac", L"ac_sample_scale", nullptr, ini.c_str());
+        const auto depths = [&](const std::vector<uint8_t>& px) {
+            const size_t pixels = static_cast<size_t>(W / 2) * (H / 2);
+            if (px.size() != pixels * sizeof(float)) return std::vector<float>{};
+            std::vector<float> v(pixels);
+            std::memcpy(v.data(), px.data(), px.size());
+            if (!std::all_of(v.begin(), v.end(), [](float value) { return std::isfinite(value); }))
+                return std::vector<float>{};
+            return v;
+        };
+        const std::vector<float> plainHalf = depths(halves[0]);
+        size_t off[3] = {};  // texels over 0.01 off the plain run's (bilinear taps at another scale round differently)
+        for (int pass = 1; pass < 3; ++pass) {
+            const std::vector<float> h = depths(halves[pass]);
+            check(!plainHalf.empty() && h.size() == plainHalf.size(), "half-size readbacks match shape and are finite");
+            for (size_t i = 0; i < h.size() && i < plainHalf.size(); ++i)
+                off[pass] += std::abs(h[i] - plainHalf[i]) > 0.01f;
+        }
+        char halfWhat[256];
+        std::snprintf(halfWhat, sizeof(halfWhat),
+                      "the half-size reader: %zu of %zu texels off the plain run's; the control (ac_sample_scale=0): %zu off",
+                      off[1], plainHalf.size(), off[2]);
+        check(!plainHalf.empty() && halves[1].size() == halves[0].size() && halves[2].size() == halves[0].size() &&
+                  off[1] == 0 && off[2] > plainHalf.size() / 4,
+              halfWhat);
+    }
     // ac_sample_scale_fail=1 (the twin bound with scale 1, repairing nothing): squeezed with the twin, the stretch takes
     // over and is verified; then ac_sample_scale=0: 0.3.6's stretch alone (no twin, no "not read").
     for (int pass = 0; pass < 2; ++pass) {

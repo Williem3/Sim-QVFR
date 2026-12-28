@@ -66,6 +66,7 @@ SQVFR_EXTENSION(switches_ext, SqvfrExtSwitches, SQVFR_EXT_SWITCHES)
 SQVFR_EXTENSION(counters_ext, SqvfrExtMultiViewCounters, SQVFR_EXT_MULTI_VIEW_COUNTERS)
 SQVFR_EXTENSION(nvapi_shaders_ext, SqvfrExtNvapiShaders, SQVFR_EXT_NVAPI_SHADERS)
 SQVFR_EXTENSION(notice_ext, SqvfrExtNotice, SQVFR_EXT_NOTICE)
+SQVFR_EXTENSION(screen_marks_ext, SqvfrExtScreenMarks, SQVFR_EXT_SCREEN_MARKS)
 #undef SQVFR_EXTENSION
 // `table()->field(...)`, or `fallback` without the extension.
 #define SQVFR_EXT(table, field, fallback, ...) (table() ? table()->field(__VA_ARGS__) : (fallback))
@@ -518,6 +519,9 @@ void mvr_probe_position_twins(bool on) { SQVFR_DO(multi_view_shaders_option, SQV
 void mvr_probe_own_pixel_loads(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_OWN_PIXEL_LOADS, on ? 1 : 0); }
 void mvr_probe_tint_rows(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_TINT_ROWS, on ? 1 : 0); }
 void mvr_probe_cb_rows(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_CB_ROWS, on ? 1 : 0); }
+// LMU's dash digits: the slot twins' screen mark twins. False: the core has no such service (an older one).
+void mvr_probe_screen_mark_twins(bool on) { SQVFR_EXT_DO(screen_marks_ext, want_twins, on ? 1 : 0); }
+bool mvr_probe_screen_mark_twins_available() { return screen_marks_ext() != nullptr; }
 void mvr_probe_frame_end() { SQVFR_DO(multi_view_shaders_frame_end); }
 namespace {
 uint64_t mvs_count(int32_t what) { return SQVFR_CALL(multi_view_shaders_count, uint64_t{0}, what); }

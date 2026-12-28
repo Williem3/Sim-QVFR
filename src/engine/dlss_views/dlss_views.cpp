@@ -477,6 +477,9 @@ void dlss_shutdown() {
     }
     for (Slot& s : d.slots)
         release_slot(s);
+    d.marks.release();
+    for (auto& t : d.marksTrue) t.Reset();
+    for (auto& f : d.marksTrueFailed) f[0] = f[1] = 0;
     flow::shutdown();  // the optical flow's sessions and its views of this device
     if (d.ready && upscaler_owner::holder() != upscaler_owner::kService) {  // never the service's
         ngx::shutdown(d.device.Get());  // each only if it started
@@ -915,6 +918,11 @@ void dlss_frame_end(unsigned long long frame) {
                     "since the last line",
                     d.copy.used, d.copy.measured);
             d.copy.used = d.copy.measured = 0;
+            if (d.markViews)
+                say("screen marks: %llu views' vectors pointed far off the view at the pixels marked changed since the "
+                    "last line",
+                    d.markViews);
+            d.markViews = 0;
             if (d.backend == 1) {  // FSR's own GPU time per view (its D3D12 queue's timestamps)
                 double ms[4];
                 for (int i = 0; i < 4; ++i)

@@ -44,15 +44,16 @@ class FakeFrames {
         lastWaitThread = GetCurrentThreadId();
         cv_.wait(lock, [&] { return !waited_ && !hang; });
         int64_t j = lastSlot_ + 1;
-        while (now() > j * period_ + period_ / 2) ++j;
+        while (now() > time_of(j) + period_ / 2) ++j;
         lastSlot_ = j;
+        const int64_t at = time_of(j);
         lock.unlock();
-        hold_until(start_ + std::chrono::nanoseconds(j * period_));
+        hold_until(start_ + std::chrono::nanoseconds(at));
         lock.lock();
         waited_ = true;
         --inFlight_;
         order += 'W';
-        st->predictedDisplayTime = (j + 2) * period_;
+        st->predictedDisplayTime = time_of(j + 2);
         st->predictedDisplayPeriod = period_;
         st->shouldRender = XR_TRUE;
         return XR_SUCCESS;
@@ -95,11 +96,26 @@ class FakeFrames {
         cv_.notify_all();
     }
 
+    // The headset's refresh changed: the slots after the next one come every `period` (a runtime's display rate change).
+    void set_period(int64_t period) {
+        std::lock_guard lock(m_);
+        const int64_t j = lastSlot_ + 1;
+        baseNs_ = time_of(j);
+        baseSlot_ = j;
+        period_ = period;
+    }
+    int64_t period_now() {
+        std::lock_guard lock(m_);
+        return period_;
+    }
+
   private:
     int64_t now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
     }
-    const int64_t period_;
+    int64_t time_of(int64_t slot) const { return baseNs_ + (slot - baseSlot_) * period_; }
+    int64_t period_;
+    int64_t baseNs_ = 0, baseSlot_ = 0;  // the slots from baseSlot_ on are period_ apart from baseNs_
     const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
     std::mutex m_;
     std::condition_variable cv_;
@@ -192,6 +208,10 @@ struct FakeXr {
                 image_of(reinterpret_cast<const XrCompositionLayerQuad*>(info->layers[i])->subImage.swapchain);
             if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
             auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
+            if (p->viewCount != 2 || !p->views) {
+                ++chainErrors;
+                continue;
+            }
             for (int e = 0; e < 2; ++e) {
                 f.pose[e] = p->views[e].pose;
                 if (ID3D11Texture2D* t = image_of(p->views[e].subImage.swapchain))
@@ -307,7 +327,7 @@ struct FakeXr {
         d.BindFlags = d.MiscFlags = 0;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Texture2D> s;
-        dev->CreateTexture2D(&d, nullptr, &s);
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &s)) || !s) return;
         ctx->CopySubresourceRegion(s.Get(), 0, 0, 0, 0, t, from, &box);
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(ctx->Map(s.Get(), 0, D3D11_MAP_READ, 0, &map))) return;

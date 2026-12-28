@@ -137,7 +137,17 @@ const PsTwinEntry& ps_entry(ID3D11PixelShader* ps) {
     };
     set.entry[k] = {ps, g.biasHooks ? twin_under(kMvrMipBiasTwinGuid) : nullptr,
                     g.slotsOn ? twin_under(kMvrSlotTwinGuid) : nullptr,
-                    g.slotsOn && g.biasHooks ? twin_under(kMvrSlotBiasTwinGuid) : nullptr, g.psEpoch};
+                    g.slotsOn && g.biasHooks ? twin_under(kMvrSlotBiasTwinGuid) : nullptr};
+    set.entry[k].epoch = g.psEpoch;
+    if (g.slotsOn) {  // dash digits: the slot twins' screen mark twins and where they look the mask up
+        ScreenMarkInfo info;
+        UINT size = sizeof(info);
+        if (SUCCEEDED(ps->GetPrivateData(kPsScreenMarkGuid, &size, &info)) && size == sizeof(info)) {
+            set.entry[k].mark = twin_under(kMvrScreenMarkTwinGuid);
+            set.entry[k].markBias = g.biasHooks ? twin_under(kMvrScreenMarkBiasTwinGuid) : nullptr;
+            set.entry[k].markRegisters = info.registers;
+        }
+    }
     if (g.carLight) {  // night car lighting: a car body's lacquer
         UINT paint = 0, size = sizeof(paint);
         set.entry[k].paint = SUCCEEDED(ps->GetPrivateData(kPsPaintGuid, &size, &paint)) && size == sizeof(paint) && paint;
@@ -176,9 +186,17 @@ void update_ps() {
     const bool wantBias = g.biasHooks && g.on && g.bias && !g.overlayTarget && g.gamePs;
     const bool wantSlot = g.slotsBound && g.gamePs;
     bool biased = false, slotted = false;
+    g.liveTwinBound = false;
     if (wantBias || wantSlot) {
         const PsTwinEntry& e = ps_entry(g.gamePs);
-        if (wantSlot && wantBias && e.slotBias) {
+        // Dash digits (mvr_pass_live.h): a screen's part with its mark twin, never one without the bias it would have.
+        ID3D11PixelShader* mark = !(wantSlot && g.liveWanted) ? nullptr : wantBias ? e.markBias : e.mark;
+        if (mark && (!wantBias || e.slotBias)) {
+            bind = mark;
+            biased = wantBias;
+            slotted = true;
+            g.liveTwinBound = true;
+        } else if (wantSlot && wantBias && e.slotBias) {
             bind = e.slotBias;
             biased = slotted = true;
         } else if (wantSlot && e.slot) {

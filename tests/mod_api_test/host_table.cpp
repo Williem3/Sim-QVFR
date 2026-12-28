@@ -211,10 +211,26 @@ void host_table_filled() {
         }
         check(shown, "sqvfr.notice: a first-party mod's headset notice reaches the core's queue, taken once");
     }
+    {  // LMU's dash digits: the first-party mod's ask reaches the multi-view shader service
+        const auto* sm = static_cast<const SqvfrExtScreenMarks*>(
+            own.extension(&own, SQVFR_EXT_SCREEN_MARKS, SQVFR_EXT_SCREEN_MARKS_VERSION));
+        const bool before = simqvfr::mvs::mvr_probe_screen_mark_twins_asked();
+        bool reached = false;
+        if (sm && sm->size == sizeof(SqvfrExtScreenMarks) && sm->want_twins) {
+            sm->want_twins(1);
+            reached = simqvfr::mvs::mvr_probe_screen_mark_twins_asked();
+            sm->want_twins(0);
+            reached = reached && !simqvfr::mvs::mvr_probe_screen_mark_twins_asked();
+        }
+        check(!before && reached,
+              "sqvfr.screen_marks: off by default; a first-party mod's ask reaches the probe (and off "
+              "again)");
+    }
     static SqvfrHost community = simqvfr::mod_api::host_table();
     community.modId = "outsider";
-    const char* internals[] = {SQVFR_EXT_DIAGNOSTICS, SQVFR_EXT_SWITCHES, SQVFR_EXT_AFTERMATH, SQVFR_EXT_PASS_CENSUS,
-                               SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_NOTICE};
+    const char* internals[] = {
+        SQVFR_EXT_DIAGNOSTICS,         SQVFR_EXT_SWITCHES, SQVFR_EXT_AFTERMATH,   SQVFR_EXT_PASS_CENSUS,
+        SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_NOTICE,   SQVFR_EXT_SCREEN_MARKS};
     bool none = true;
     for (const char* name : internals)
         none = none && !community.extension(&community, name, 1);

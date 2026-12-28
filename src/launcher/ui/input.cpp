@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 
+#include "../feature_rows.h"
 #include "../launch_plan.h"
 #include "../launcher.h"
 #include "../game_tabs.h"
@@ -405,7 +406,7 @@ void activate(Ctl id, int option) {
         }
         return;
     case kDetailLower:
-        if (game_has(&games::GameFeatures::peripheryTextureDetail)) {
+        if (texture_detail_rows(games::launcher_game().features, render_path_shown(), app.s.aceFourViews)) {
             app.s.detailLower = !app.s.detailLower;
             changed();
         }

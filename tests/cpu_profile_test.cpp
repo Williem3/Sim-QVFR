@@ -11,12 +11,40 @@
 
 #include <windows.h>
 
+#include "layer/cpu_capture_gate.h"
 #include "probe/cpu_profile.h"
 #include "test_util.h"
 
 using namespace simqvfr;
 
 namespace {
+
+void capture_gate_checks() {
+    using Action = layer::CpuCaptureAction;
+    layer::CpuCaptureGate gate;
+    check(gate.poll(0, 0, false, false, true, false) == Action::Idle, "frame zero does not trigger a capture");
+    check(gate.poll(11, 12, false, false, true, false) == Action::Idle, "scheduled capture waits for frame N");
+    check(gate.poll(12, 12, false, false, true, false) == Action::Start, "schedule starts on frame N without a notice");
+    check(gate.poll(12, 12, false, true, true, false) == Action::Busy, "a running capture cannot be restarted");
+    check(gate.poll(13, 12, false, false, true, false) == Action::Idle, "no delayed notice for a scheduled capture");
+    check(gate.poll(14, 0, true, false, true, false) == Action::Notify, "four views shows the hotkey notice");
+    check(gate.poll(15, 0, true, false, true, true) == Action::Busy, "duplicate hotkey leaves the notice alone");
+    check(gate.poll(16, 0, false, false, true, true) == Action::Idle, "no sampling while the menu is visible");
+    check(gate.poll(17, 0, true, false, true, false) == Action::Start, "closing the menu starts exactly one capture");
+    check(gate.poll(18, 0, false, false, true, false) == Action::Idle, "the armed request was consumed");
+    check(gate.poll(19, 0, true, false, false, false) == Action::Start, "baseline hotkey starts immediately");
+    check(gate.poll(20, 0, true, false, true, false) == Action::Notify &&
+              gate.poll(21, 0, false, false, false, true) == Action::Start,
+          "turning four views off releases a waiting capture");
+    check(gate.poll(22, 0, true, false, true, false) == Action::Notify && gate.cancel() && !gate.cancel(),
+          "session teardown cancels the pending hotkey once");
+    check(gate.poll(22, 0, false, false, true, false) == Action::Idle &&
+              gate.poll(23, 0, false, false, true, false) == Action::Idle,
+          "a recreated session starts clean at the same or a later frame");
+    check(gate.poll(24, 25, true, false, true, false) == Action::Notify &&
+              gate.poll(25, 25, true, false, true, true) == Action::Start && !gate.cancel(),
+          "a schedule absorbs a pending and simultaneous hotkey without waiting past frame N");
+}
 
 std::atomic<bool> stop{false};
 std::atomic<uint64_t> spins{0};
@@ -82,6 +110,7 @@ std::string start_offset(void* address) {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    capture_gate_checks();
     DWORD id = 0;
     std::thread worker([&id] {
         id = GetCurrentThreadId();

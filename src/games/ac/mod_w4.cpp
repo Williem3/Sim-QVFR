@@ -759,46 +759,8 @@ void W0::w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye,
         p.twin = info.posTwin;
         p.twin->AddRef();
     }
-    // The constant buffers, copied now (the game maps them again for its next draws). One bound with an offset into a
-    // larger buffer (ID3D11DeviceContext1) isn't replayed.
-    ID3D11Buffer* cbs[14] = {};
-    context->PSGetConstantBuffers(0, 14, cbs);
-    bool offsets = false;
-    ID3D11DeviceContext1* c1 = nullptr;
-    if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) && c1) {
-        ID3D11Buffer* again[14] = {};
-        UINT first[14] = {}, num[14] = {};
-        c1->PSGetConstantBuffers1(0, 14, again, first, num);
-        for (int s = 0; s < 14; ++s) {
-            if (again[s]) {
-                D3D11_BUFFER_DESC d = {};
-                again[s]->GetDesc(&d);
-                offsets = offsets || first[s] != 0 || (num[s] && num[s] * 16 < d.ByteWidth);
-            }
-            drop(again[s]);
-        }
-        c1->Release();
-    }
-    for (int s = 0; s < 14; ++s) {
-        if (!cbs[s])
-            continue;
-        D3D11_BUFFER_DESC d = {};
-        cbs[s]->GetDesc(&d);
-        if (!w4Cb_[r][s] || w4CbBytes_[r][s] != d.ByteWidth) {
-            drop(w4Cb_[r][s]);
-            const D3D11_BUFFER_DESC kd = {d.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-            if (FAILED(device_->CreateBuffer(&kd, nullptr, &w4Cb_[r][s])))
-                w4Cb_[r][s] = nullptr;
-            w4CbBytes_[r][s] = w4Cb_[r][s] ? d.ByteWidth : 0;
-        }
-        if (w4Cb_[r][s]) {
-            context->CopyResource(w4Cb_[r][s], cbs[s]);
-            p.cb[s] = w4Cb_[r][s];
-        } else {
-            offsets = true;  // (not replayable without it)
-        }
-        drop(cbs[s]);
-    }
+    // The constant buffers, copied now (the game maps them again for its next draws), each with the range it is bound with.
+    const bool copied = cb_snapshot(device_, context, w4Cb_[r], w4CbBytes_[r], p.cb, p.cbRanges);
     context->PSGetSamplers(0, 16, p.samplers);
     context->PSGetShaderResources(0, 16, p.srvs);
     // Its input: the eye's multisampled scene colour (the resolve), else the output of the closest role before it seen;
@@ -843,11 +805,11 @@ void W0::w4_record(ID3D11DeviceContext* context, int slot, W4Role role, int eye,
         rtv->Release();
     }
     if (extra >= 0) {
-        w4Chain_.extraLinked[extra] = p.inputSlot >= 0 && !offsets && p.target;
+        w4Chain_.extraLinked[extra] = p.inputSlot >= 0 && copied && p.target;
         return;
     }
     w4Chain_.seen[r] = true;
-    w4Chain_.linked[r] = p.inputSlot >= 0 && !offsets && p.target && (role != W4Role::Resolve || p.twin);
+    w4Chain_.linked[r] = p.inputSlot >= 0 && copied && p.target && (role != W4Role::Resolve || p.twin);
 }
 
 int W0::w4_replay_order(int (&slots)[kW4Roles + kW4MaxExtra]) const {
@@ -1087,6 +1049,7 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
     d->PSSetShader(role == W4Role::Resolve ? p.twin : p.ps, nullptr, 0);
     ID3D11Buffer* cbs[14];
     std::memcpy(cbs, p.cb, sizeof(cbs));
+    uint32_t ranged = p.cbRanges.mask;
     if (role == W4Role::Resolve) {
         // The resolve's pixel-position twin: the target's pixel p loads the multisampled texel at p + the offset (the
         // room's focus viewport; the eye's own pixels for the check).
@@ -1100,8 +1063,9 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
         remap.area[0].scaleOffset[3] = geo.msOffset[1];
         d->UpdateSubresource(w4RemapCb_, 0, nullptr, &remap, 0, 0);
         cbs[kW4PixelSlot] = w4RemapCb_;
+        ranged &= ~(1u << kW4PixelSlot);
     }
-    d->PSSetConstantBuffers(0, 14, cbs);
+    const bool bound = cb_bind(d, cbs, p.cbRanges, ranged);
     d->PSSetSamplers(0, 16, p.samplers);
     ID3D11ShaderResourceView* srvs[16];
     std::memcpy(srvs, p.srvs, sizeof(srvs));
@@ -1111,12 +1075,13 @@ bool W0::w4_replay(W4Role role, const W4Pass& p, const W4Geometry& geo, W4Img* i
         if (crops[s]) srvs[s] = crops[s];
     d->PSSetShaderResources(0, 16, srvs);
     d->OMSetRenderTargets(1, &out.rtv, nullptr);
-    d->Draw(3, 0);
+    if (bound) d->Draw(3, 0);
+    cb_unbind(d, ranged);
     ID3D11ShaderResourceView* none[16] = {};
     d->PSSetShaderResources(0, 16, none);
     d->VSSetShaderResources(0, 3, none);
     d->OMSetRenderTargets(0, nullptr, nullptr);
-    return true;
+    return bound;
 }
 
 // Eye `eye`'s replay stopped this frame: why (counted and said at the atlas, w4_compose).

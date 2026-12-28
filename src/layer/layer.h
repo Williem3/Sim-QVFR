@@ -300,6 +300,13 @@ void framegen_configure(const wchar_t* ini);
 // times; 0 unknown). False: the layer's frame generation isn't generating (off, blocked, not started, or no generated
 // frame in the window).
 bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
+// The frame generation engines' running counts (any thread, nothing reset): the core engine's generated slots, and
+// the paced engine's game frames and refreshes that showed something new. The session record takes each one's
+// difference per report window.
+struct FramegenTotals {
+    uint64_t coreSlots = 0, pacedGame = 0, pacedShown = 0;
+};
+FramegenTotals framegen_totals();
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
 // sweepCapture: framegen_sweep's own capture (the files tagged sweepK; a press with the sweep on: sweepK-key).
@@ -361,7 +368,7 @@ int framegen_osd_mode();
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,
-                     XrTime displayTime = 0);
+                     XrTime displayTime = 0, SceneEvidence* scene = nullptr);
 // wmr fixed output: the D3D11 compositor made at the game's first colour swapchain (`format` its), before FOCUSED.
 void v4d3d11_prepare(int64_t format);
 

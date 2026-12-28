@@ -127,6 +127,10 @@ void every_service_answers_its_default(const char* when) {
     mvs::mvr_probe_own_pixel_loads(true);
     mvs::mvr_probe_tint_rows(true);
     mvs::mvr_probe_cb_rows(true);
+    mvs::mvr_probe_screen_mark_twins(true);  // (LMU's dash digits: no sqvfr.screen_marks on an older core)
+    check(!mvs::mvr_probe_screen_mark_twins_available(),
+          "mvr_probe_screen_mark_twins: none on an older core, nothing "
+          "called");
     mvs::mvr_probe_frame_end();
     check(!mvs::mvr_probe_usable() && !mvs::mvr_probe_instanced() && mvs::mvr_probe_instanced_layouts() == 0 &&
               !mvs::mvr_probe_layouts_to_check() && mvs::mvr_probe_layout_generation() == 0 &&

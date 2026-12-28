@@ -459,7 +459,8 @@ bool W0::resolve_w4_seed(int e) {
     p.ps->AddRef();
     p.twin = info.posTwin;
     p.twin->AddRef();
-    for (int k = 0; k < 14; ++k) p.cb[k] = g.cbBound[k] ? g.cb[k] : nullptr;
+    for (int k = 0; k < 14; ++k) p.cb[k] = g.cbUse[k];
+    p.cbRanges = g.cbRanges;
     for (int k = 0; k < 16; ++k) {
         p.samplers[k] = g.samplers[k];
         if (p.samplers[k]) p.samplers[k]->AddRef();

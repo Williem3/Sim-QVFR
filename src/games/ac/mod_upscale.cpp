@@ -174,6 +174,7 @@ void W0::up_session_start() {
     upSceneOk_ = upAllOff_ = false;  // (0.9.22)
     upRefusal_ = UpRefusal::None;
     upWd_ = UpWatchdog();
+    upWd_.eyesLeftOut = !upSettings_.eyes;
     upMixedFrame_ = UINT64_MAX;
     upMixedSaid_ = upMarkSaid_ = false;
     upMeasure_.restart();
@@ -1619,6 +1620,8 @@ bool W0::up_focus_evaluate(ID3D11DeviceContext* context, int e, ID3D11Texture2D*
     up_watch_focus(context, e, handed, format, resetHanded, ok);  // (0.9.21: the colour handed, before any map)
     UpEvalTally& t = upT_[v];
     if (ok) {
+        ++upWd_.focusEvals;
+        upWd_.focusJittered += u.j[0] != 0 || u.j[1] != 0;
         ++t.evals;
         t.dlss += u.st.upscaler == SQVFR_UPSCALE_DLSS;
         t.fsr += u.st.upscaler == SQVFR_UPSCALE_FSR;

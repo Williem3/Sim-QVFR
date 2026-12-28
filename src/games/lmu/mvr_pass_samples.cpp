@@ -143,7 +143,7 @@ void save_slot_image(int eye, ID3D11Resource* scene) {
             if (!inView)
                 continue;
             ++viewPixels;
-            const uint16_t word = sr[x];
+            const uint16_t word = sr[x] & 0x7fff;  // (a dash screen's change mark aside)
             if (word == 0 || word > kCarSlots)
                 continue;
             ++carPixels;

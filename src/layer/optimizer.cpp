@@ -19,14 +19,18 @@
 #include "quad/osd.h"
 #include "quad/qvfr_optimizer.h"
 #include "quad/qvfr_settings.h"
+#include "quad/session_stint.h"
 #include "quad/settings_menu.h"
 #include "layer/layer.h"
+#include "layer/framegen_paced/hooks.h"
 
 namespace simqvfr::layer {
 
 namespace {
 
 constexpr int64_t kOptimizeWindowMs = 500;
+FramegenTotals optimizerFramegen;
+int optimizerMultiplier = 0;
 
 // ---- QVFR optimizer --------------------------------------------------------------------------
 // The settings menu's Optimize (quad/qvfr_optimizer.h): Right runs it (or stops a run), Left undoes it.
@@ -72,6 +76,8 @@ void optimize_start(int64_t now) {
     gpu_load_window(samples, 2);
     cpu_load_window(samples, 2);
     optimize.frames.clear();
+    optimizerFramegen = framegen_totals();
+    optimizerMultiplier = 0;
     optimize.nextWindow = now + qpc_ms(kOptimizeWindowMs);
     const wchar_t* ini = live.ini.c_str();
     const auto read = [ini](const wchar_t* key, int fallback, int lo, int hi) {
@@ -103,7 +109,7 @@ void optimize_start(int64_t now) {
          limits.floor.density, limits.floor.width, limits.ceiling.periphery, limits.ceiling.density);
 }
 
-// The budget is the period xrWaitFrame gives ACE.
+// Sim-QVFR at 2x gives the game two refreshes, even when xrWaitFrame reports one.
 // The GPU time is the whole GPU's per ACE frame (frame
 // generation, the composition and the runtime's compositor too) when the load sampler has it, else ACE's
 // own queue (90th percentile).
@@ -112,6 +118,15 @@ QvfrWindow optimize_window() {
     OsdInput in;
     in.frames.swap(optimize.frames);
     in.periodMs = static_cast<double>(osd.periodNs.load(std::memory_order_relaxed)) / 1e6;
+    // framegen_osd() and the paced overlay consume their own samples. Only read cumulative counters here.
+    const FramegenTotals now = framegen_totals();
+    const auto since = [](uint64_t value, uint64_t previous) { return value >= previous ? value - previous : 0; };
+    const uint64_t generated = stint_generated(since(now.coreSlots, optimizerFramegen.coreSlots),
+                                               since(now.pacedGame, optimizerFramegen.pacedGame),
+                                               since(now.pacedShown, optimizerFramegen.pacedShown));
+    optimizerFramegen = now;
+    optimizer_cadence(in, generated,
+                      framegen_paced::has_session() ? framegen_paced::refresh_hz() : framegen_refresh_hz());
     in.gpuMs = gpu.frames ? gpu.renderP90 : -1;
     int samples = 0;
     if (const GpuLoad load = gpu_load_window(samples, 2); load.valid) {
@@ -123,6 +138,11 @@ QvfrWindow optimize_window() {
         in.cpuBusiestIsRender = threads.busiestThread == osd.thread;
     }
     const OsdSummary s = osd_summary(in);
+    if (in.fgMultiplier != optimizerMultiplier) {
+        optimizerMultiplier = in.fgMultiplier;
+        logf("optimize: %dx budget %.2f ms (%llu generated over %zu game frames)", optimizerMultiplier, s.budgetMs,
+             static_cast<unsigned long long>(generated), in.frames.size());
+    }
     QvfrWindow w;
     w.gpuMs = s.gpuMs;
     w.cpuMs = s.cpuMs;
@@ -262,28 +282,9 @@ void frame_capture_poll() {
     }
 }
 
-void cpu_profile_poll() {
-    if (!experiment.cpuProfile)
-        return;
-    const bool running = cpu_profile_running();
-    if (profileNotice.wasRunning && !running)
-        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
-    profileNotice.wasRunning = running;
-    if (profileNotice.until && qpc_now() >= profileNotice.until) {
-        profileNotice.until = 0;
-        menu.model.notice.clear();
-        menu.dirty = true;
-    }
-    const bool held = hotkey_held(HotkeyAction::CpuCapture);
-    const bool pressed = held && !cpuProfileHotkeyHeld;
-    cpuProfileHotkeyHeld = held;
-    // cpu_profile_frame=0 is no capture by itself, not one at the session's first frame.
-    if (!pressed && (experiment.cpuProfileFrame == 0 || endFrames != experiment.cpuProfileFrame))
-        return;
-    if (cpu_profile_running()) {
-        log_line("cpu profile: a capture is running already");
-        return;
-    }
+namespace {
+
+void start_cpu_profile_now() {
     // The render thread (this one), ACE's game and physics threads by name (busy or not at this moment: a
     // capture started on a loading screen still gets them), then the busiest others.
     CpuProfileRequest request;
@@ -299,11 +300,49 @@ void cpu_profile_poll() {
             request.threads.push_back(all[i].id);
             ++added;
         }
-    if (cpu_profile_start(request)) {
-        profileNotice.wasRunning = true;
-        profile_notice(lang::trf(L"CPU capture: {seconds} s, keep driving",
-                                  {{L"seconds", std::to_wstring(experiment.cpuProfileSeconds)}}),
-                       4000);
+    profileNotice.wasRunning = cpu_profile_start(request);
+}
+
+}  // namespace
+
+void cpu_profile_poll() {
+    if (!experiment.cpuProfile)
+        return;
+    const bool running = cpu_profile_running();
+    if (profileNotice.wasRunning && !running)
+        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
+    profileNotice.wasRunning = running;
+    if (profileNotice.until && qpc_now() >= profileNotice.until) {
+        profileNotice.until = 0;
+        menu.model.notice.clear();
+        menu.dirty = true;
+    }
+    const bool held = hotkey_held(HotkeyAction::CpuCapture);
+    const bool pressed = held && !cpuProfileHotkeyHeld;
+    cpuProfileHotkeyHeld = held;
+    switch (profileNotice.capture.poll(endFrames, experiment.cpuProfileFrame, pressed, running, experiment.views4,
+                                       menu.visible)) {
+        case CpuCaptureAction::Idle:
+            return;
+        case CpuCaptureAction::Busy:
+            log_line("cpu profile: a capture is running already");
+            return;
+        case CpuCaptureAction::Notify:
+            log_line("cpu profile: hotkey capture waiting for the settings menu to close");
+            profile_notice(lang::trf(L"CPU capture: {seconds} s, keep driving",
+                                     {{L"seconds", std::to_wstring(experiment.cpuProfileSeconds)}}),
+                           2500);
+            return;
+        case CpuCaptureAction::Start:
+            // A scheduled capture can overtake a pending hotkey. Hide our own notice, never a menu the user extended.
+            if (profileNotice.until) {
+                if (menu.hideAt == profileNotice.until) menu.visible = false;
+                menu.model.notice.clear();
+                menu.dirty = true;
+                profileNotice.until = 0;
+            }
+            start_cpu_profile_now();
+            return;
     }
 }
 

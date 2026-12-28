@@ -22,6 +22,7 @@
 
 #include "games/adapter.h"
 #include "input/hotkeys.h"
+#include "layer/cpu_capture_gate.h"
 #include "probe/cpu_load.h"
 #include "quad/car_lighting.h"
 #include "quad/color_grade.h"
@@ -38,6 +39,7 @@
 #include "quad/menu_panel.h"
 #include "quad/osd.h"
 #include "quad/qvfr_optimizer.h"
+#include "quad/scene_window.h"
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
@@ -884,6 +886,7 @@ struct Pacing {
     // Frames the runtime gave a period half again or more beyond the steady one, and the longest: this report
     // window's, and the whole session's (with all its frames).
     uint64_t slowFrames = 0, sessionSlowFrames = 0, sessionFrames = 0;
+    SceneWindow scenes;  // only measured views4 submissions have scene evidence
     XrDuration slowestNs = 0;
 };
 
@@ -896,6 +899,8 @@ struct SessionSummary {
     double halfRatePercent = 0;  // the session's frames the runtime ran ACE at a longer period than its refresh
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1;  // the render thread's CPU and the whole GPU per frame
     std::vector<ThreadLoad> threads;
+    double threadMs = -1;  // the busiest game thread's time per frame (its share of a core times the frame)
+    double gpuGame = -1;   // the game's own share of the GPU, percent (-1 not known)
 };
 
 // A write queued for the ini worker (ini_write_later). MenuStep: a settings menu step, which writes every value the
@@ -1120,6 +1125,7 @@ struct Notice {
 // The capture's start and end in the headset: the settings menu's panel shows for a few seconds with a line
 // under its title (with QVFR; with mode=off only the log says).
 struct ProfileNotice {
+    CpuCaptureGate capture;
     int64_t until = 0;
     bool wasRunning = false;
 };

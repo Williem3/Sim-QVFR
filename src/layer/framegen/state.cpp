@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 
+#include "layer/framegen_paced/engine.h"
 #include "log.h"
 
 namespace simqvfr::layer {
@@ -88,5 +89,12 @@ Framegen fg;
 std::atomic<int64_t> iniAppliedNs{0};
 
 }  // namespace framegen_impl
+
+FramegenTotals framegen_totals() {
+    FramegenTotals t;
+    t.coreSlots = framegen_impl::fg.osdGenerated.load(std::memory_order_relaxed);
+    framegen_paced::totals(t.pacedGame, t.pacedShown);
+    return t;
+}
 
 }  // namespace simqvfr::layer

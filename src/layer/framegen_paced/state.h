@@ -25,6 +25,7 @@
 #include "layer/framegen_paced/clocks.h"
 #include "layer/framegen_paced/early_wait.h"
 #include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced/refresh_watch.h"
 #include "layer/framegen_paced/shared_devices.h"
 #include "layer/framegen_paced/warp.h"
 #include "log.h"
@@ -163,6 +164,13 @@ struct Session {
     };
     std::deque<Started> waited;  // not begun yet
     int64_t lastStartNs = 0;
+    int64_t lastDue = 0;  // the due slot of the last frame the game was let into
+    // Every restart's shift added up (refresh_changed): a frame taken from `in` before a restart and handed to the
+    // presenter after it gets the shift in between.
+    int64_t shifted = 0;
+    // The presenter's: a lasting change of the headset's refresh (refresh_watch.h), its last refresh's display time.
+    RefreshWatch watch;
+    int64_t lastDisplayTime = 0;
 
     // The game's drawing thread.
     Started in;         // the frame the game is in
@@ -243,6 +251,7 @@ struct State {
     Automatic automatic;
     int belowPercent = 0, headroomPercent = 0;
     int64_t lastEndNs = 0, heldNs = 0;  // the game's last xrEndFrame, and what it was held since
+    bool unconfirmedLogged = false;     // a whole multiple of the period without the runtime's word, said
 };
 extern State& g;  // never destroyed: a thread may outlive the DLL's statics
 extern std::atomic<bool> wantsInputs;
@@ -275,5 +284,10 @@ void bury(Session& s, const Api& api, bool all);    // what was destroyed above,
 // The session on our device, when it is this one; any.
 SessionPtr own(XrSession session);
 SessionPtr own();
+// A lasting change of the headset's refresh seen by the presenter (refresh_watch.h), judged with the runtime's display
+// rate (0 not known): a fresh pace with the frames in flight carried over (true, `shift` the slots' shift), or the pace
+// kept (false, said once). Under g.m.
+bool refresh_changed(Session& s, int64_t time, int64_t to, double rateHz, int64_t& shift);
+bool refresh_watch_off();  // (the tests' control)
 
 }  // namespace simqvfr::layer::framegen_paced

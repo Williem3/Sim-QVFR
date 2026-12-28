@@ -5,12 +5,17 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <windows.h>
 
+#include "layer/report_queue.h"
+#include "probe/cpu_load.h"
 #include "quad/osd.h"
+#include "quad/scene_window.h"
 #include "quad/session_stint.h"
 #include "test_util.h"
 
@@ -57,6 +62,64 @@ void save_card(const wchar_t* path, const std::vector<uint32_t>& pixels, int wid
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    {  // A blocked reporter must not drain counters belonging to the next window.
+        std::promise<void> entered, resume;
+        auto release = resume.get_future();
+        std::vector<std::vector<ThreadLoad>> delivered;
+        layer::ReportQueue<CpuThreadWindow, 2> queue([&](CpuThreadWindow window) {
+            if (delivered.empty()) {
+                entered.set_value();
+                release.wait();
+            }
+            delivered.push_back(cpu_load_threads(window, 1));
+        });
+        CpuThreadWindow counters{{{1, 100}, {2, 20}}, 2};
+        const bool started = queue.submit(counters.take());
+        check(started, "reports: accept first CPU snapshot");
+        if (started) {
+            entered.get_future().wait();
+            check(counters.sums.empty() && !counters.samples, "reports: capture resets the CPU counters immediately");
+            counters.sums[2] += 30;
+            ++counters.samples;
+            check(queue.submit(counters.take()), "reports: queue independent second CPU sample");
+            counters.sums[1] += 90;
+            ++counters.samples;
+        }
+        resume.set_value();
+        queue.stop();
+        check(delivered.size() == 2 && delivered[0].size() == 1 && delivered[1].size() == 1 &&
+                  delivered[0][0].id == 1 && delivered[0][0].percent == 50 && delivered[1][0].id == 2 &&
+                  delivered[1][0].percent == 30 && counters.samples == 1 && counters.sums.at(1) == 90,
+              "reports: two CPU windows keep their own totals and denominator despite delayed processing");
+    }
+    {  // Hold the consumer while the queue fills. Nothing relies on the machine's speed.
+        std::promise<void> entered, resume;
+        auto release = resume.get_future();
+        std::vector<int> delivered;
+        layer::ReportQueue<std::unique_ptr<int>, 2> queue([&](std::unique_ptr<int> report) {
+            if (*report == 1) {
+                entered.set_value();
+                release.wait();
+            }
+            delivered.push_back(*report);
+        });
+        const bool started = queue.submit(std::make_unique<int>(1));
+        check(started, "reports: first window accepted");
+        if (started) {
+            entered.get_future().wait();
+            check(queue.submit(std::make_unique<int>(2)) && queue.submit(std::make_unique<int>(3)),
+                  "reports: preserve both windows behind a delayed consumer");
+            auto overflow = std::make_unique<int>(4);
+            check(!queue.submit(std::move(overflow)) && overflow && *overflow == 4,
+                  "reports: a full queue refuses the newest snapshot without overwriting a window");
+        }
+        queue.close();  // with both pending windows still in the queue
+        resume.set_value();
+        queue.stop();
+        check(delivered == std::vector<int>{1, 2, 3}, "reports: stop drains accepted windows once and in order");
+        queue.stop();
+        check(!queue.submit(std::make_unique<int>(5)), "reports: no work accepted after teardown");
+    }
     {
         const OsdSummary s = osd_summary(steady(11.111, 5, 7));
         check(close_to(s.fps, 90, 0.1) && close_to(s.budgetMs, 11.111, 0.05) && s.missedPercent == 0 && close_to(s.jitterMs, 0, 0.05),
@@ -398,6 +461,83 @@ int SIM_QVFR_TEST_MAIN() {
               "over budget, held in xrWaitFrame, neither processor full: pacing");
         check(osd_summary(measured(22.222, 9, 12, 10, 70, 60)).bound == OsdBound::None, "on budget with both to spare: neither");
     }
+    {  // Late and not held in xrWaitFrame: a GPU-limited game isn't held either, and its engine counter reads under 95%
+        const auto at90 = [&](double intervalMs, double busyMs, double workMs, double waitMs, double gpuBusy,
+                              double busiest) {
+            OsdInput in = measured(intervalMs, busyMs, workMs, waitMs, gpuBusy, busiest);
+            in.fg = OsdFg::Off;
+            in.fgMultiplier = 1;
+            return in;
+        };
+        // A Quest 3 over Virtual Desktop at 90 Hz: 17.6 ms frames, 0.0 ms in xrWaitFrame, the GPU 90% busy (15.8 ms),
+        // the render thread's work 7.7 ms.
+        const OsdInput user = at90(17.6, 7, 7.7, 0.0, 90, 40);
+        const OsdSummary us = osd_summary(user);
+        const std::string reason = osd_bound_reason(us);
+        check(close_to(us.budgetMs, 11.111, 0.01) && us.bound == OsdBound::Gpu && us.rule == OsdRule::GpuLate &&
+                  reason.find("GPU 15.8 ms over the 11.1 ms budget, CPU 7.7 ms") != std::string::npos &&
+                  row(osd_rows(user, us), L"Limited by")->value == L"GPU",
+              "late, not held, the GPU's 15.8 ms past the budget and the CPU's 7.7: limited by the GPU");
+        std::printf("osd gate gpu-late: bound=%d rule=%d reason=\"%s\" -> %s\n", static_cast<int>(us.bound),
+                    static_cast<int>(us.rule), reason.c_str(),
+                    us.bound == OsdBound::Gpu && us.rule == OsdRule::GpuLate ? "PASS" : "CHECK (not GPU late)");
+        const OsdSummary fgLate = osd_summary(measured(30, 9, 12, 0.3, 90, 40));
+        check(fgLate.bound == OsdBound::Gpu && fgLate.rule == OsdRule::GpuLate,
+              "frame generation on: 27 ms of GPU against the 22.2 ms budget, late and not held: GPU");
+        // The GPU past the budget too, but the CPU's work the longer: still the CPU.
+        const OsdSummary cpuLonger = osd_summary(at90(20, 7, 18.5, 0.2, 70, 40));
+        check(cpuLonger.bound == OsdBound::Cpu && cpuLonger.rule == OsdRule::CpuLate,
+              "the GPU's 14 ms past the budget, the CPU's 18.5 the longer: CPU, rule CpuLate");
+        std::printf("osd gate gpu-late control: bound=%d rule=%d (CPU the longer) -> %s\n",
+                    static_cast<int>(cpuLonger.bound), static_cast<int>(cpuLonger.rule),
+                    cpuLonger.bound == OsdBound::Gpu ? "CHECK (read GPU)" : "FAIL as it must");
+        const OsdSummary full = osd_summary(measured(22.222, 9, 12.5, 9.7, 98, 60));
+        check(full.bound == OsdBound::Gpu && full.rule == OsdRule::GpuFull && !osd_bound_reason(full).empty(),
+              "98% busy: GPU, rule GpuFull");
+        const OsdSummary held = osd_summary(measured(26, 9, 12, 13, 80, 60));
+        check(held.bound == OsdBound::Pacing && held.rule == OsdRule::PacingHeld &&
+                  osd_bound_reason(held).find("held 13.0 ms in xrWaitFrame") == 0,
+              "held in xrWaitFrame and past the budget: pacing, rule PacingHeld");
+        const OsdSummary neither = osd_summary(measured(22.222, 9, 12, 10, 70, 60));
+        check(neither.bound == OsdBound::None && neither.rule == OsdRule::None && osd_bound_reason(neither).empty(),
+              "neither: no rule, no reason");
+        const OsdSummary cpuLate = osd_summary(measured(26, 9, 25.5, 0.3, 80, 60));
+        check(cpuLate.rule == OsdRule::CpuLate, "the CPU-late case keeps its rule");
+        // What the GPU must do inside one budget: the game's own per frame plus the rest's per refresh (gpu_need.h).
+        check(close_to(gpu_need_ms(90, 84, 17.6, 11.111), 15.45, 0.01) &&
+                  close_to(gpu_need_ms(90, -1, 17.6, 11.111), 0.9 * 17.6, 1e-9) &&
+                  gpu_need_ms(-1, 84, 17.6, 11.111) == -1 && gpu_need_ms(90, 84, 0, 11.111) == -1 &&
+                  close_to(gpu_need_ms(50, 80, 20, 10), gpu_need_ms(50, 50, 20, 10), 1e-9) &&
+                  close_to(gpu_need_ms(60, 40, 11.111, 11.111), 0.6 * 11.111, 1e-9),
+              "gpu need: the game's share per frame, the rest's per budget; unknown share the whole time; capped");
+        // The user's case with the game's own share known (84% of the 90%): still the GPU, its two parts named.
+        OsdInput userShare = user;
+        userShare.gpuGamePercent = 84;
+        const OsdSummary uss = osd_summary(userShare);
+        check(uss.bound == OsdBound::Gpu && uss.rule == OsdRule::GpuLate &&
+                  osd_bound_reason(uss).find("GPU 15.5 ms over the 11.1 ms budget (the game's 14.8 ms a frame + the "
+                                             "rest's 0.7 ms a budget), CPU 7.7 ms") != std::string::npos,
+              "the user's case with the game's share: GPU late, the game's and the rest's parts in the reason");
+        // A CPU-limited game at two refreshes a frame: the whole GPU's 12.1 ms a frame counts the compositor twice; the
+        // GPU's need inside one budget is 9.1 ms, under it: the CPU.
+        OsdInput twoRefreshes = at90(22.222, 8, 10, 0.3, 54.5, 45);
+        twoRefreshes.gpuGamePercent = 27.3;
+        const OsdSummary tr = osd_summary(twoRefreshes);
+        check(close_to(tr.gpuMs, 0.545 * 22.222, 0.01) && close_to(tr.gpuNeedMs, 9.09, 0.01) &&
+                  tr.bound == OsdBound::Cpu && tr.rule == OsdRule::CpuLate,
+              "a late CPU-limited frame: the compositor counted once a budget, the GPU's need under it: CPU");
+        OsdInput twoNoShare = twoRefreshes;
+        twoNoShare.gpuGamePercent = -1;
+        const OsdSummary tn = osd_summary(twoNoShare);
+        check(tn.bound == OsdBound::Gpu && tn.rule == OsdRule::GpuLate,
+              "control: the game's share not known, the whole GPU's 12.1 ms a frame is used: GPU");
+        std::printf("osd gate gpu-need control: bound=%d (the game's share not known) -> %s\n",
+                    static_cast<int>(tn.bound), tn.bound == OsdBound::Gpu ? "FAIL as it must" : "CHECK (read not GPU)");
+        // No CPU time at all (no render thread work, no busiest thread): never GPU late, the CPU as before.
+        const OsdSummary noCpu = osd_summary(at90(17.6, -1, -1, 0.0, 90, -1));
+        check(noCpu.cpuFrameMs < 0 && noCpu.rule != OsdRule::GpuLate && noCpu.bound == OsdBound::Cpu,
+              "no CPU measure: no GPU-late verdict");
+    }
     {
         OsdInput in = measured(22.222, 9, 12, 10, 70, 60);
         for (int i = 0; i < 10; ++i)
@@ -589,6 +729,54 @@ int SIM_QVFR_TEST_MAIN() {
         s.fps = 0;
         check(osd_menu_line(s, bad).empty(), "menu line: nothing before the overlay has frames");
     }
+    {  // Only a measured views4 submission can exclude a window. Other reporting paths keep their stints.
+        SceneWindow window;
+        SessionStint st;
+        const std::vector<float> fast(900, 10), slow(900, 30);
+        int published = 0;
+        const auto report = [&](const std::vector<float>& frames, bool menuOpen = false) {
+            const uint64_t skipped = window.take();
+            const bool exclude = scene_window_excluded(menuOpen, skipped);
+            st.add(0, exclude, StintWindow{&frames, 10});
+            if (!exclude && st.known())
+                ++published;
+            return skipped;
+        };
+        check(report(fast) == 0 && st.known(), "scene: an unsupported submission path retains baseline reporting");
+        window.submit(true, SceneEvidence::Present);
+        check(report(slow, true) == 0 && published == 1 && st.numbers().seconds == 9,
+              "scene: the headset menu alone preserves the last record even with valid projections");
+        for (int i = 0; i < 900; ++i)
+            window.submit(true, SceneEvidence::Absent);
+        check(report(slow) == 900 && st.numbers().seconds == 9, "scene: loading is left out of the stint");
+        for (int i = 0; i < 899; ++i)
+            window.submit(true, SceneEvidence::Present);
+        window.submit(true, scene_record(true, true));
+        check(report(slow) == 1 && st.numbers().seconds == 9, "scene: one eyes-only transition drops the window");
+        window.submit(false, SceneEvidence::Absent);
+        window.submit(true, scene_record(false, false));
+        window.submit(true, scene_record(true, false));
+        check(report(fast) == 0 && st.numbers().seconds == 18, "scene: a clean window recovers after the transition");
+        const float atlas[4][4] = {{0, 0, .5f, .5f}, {.5f, 0, .5f, .5f},
+                                    {0, .5f, .5f, .5f}, {.5f, .5f, .5f, .5f}};
+        const float menu[4][4] = {{0, 0, .5f, 1}, {.5f, 0, .5f, 1},
+                                   {.1f, .2f, .3f, .6f}, {.6f, .2f, .3f, .6f}};
+        const float unknown[4][4] = {};
+        check(scene_atlas(atlas) == SceneEvidence::Present && scene_atlas(menu) == SceneEvidence::Absent &&
+                  scene_atlas(unknown) == SceneEvidence::Unknown,
+              "scene: separate focus cells vs menu crops of the eyes, keeping unknown layouts eligible");
+        SceneFrame fallback;
+        fallback.observe(SceneEvidence::Absent);
+        check(fallback.evidence == SceneEvidence::Absent, "scene: fixed-output eyes or a repeated image alone");
+        fallback.observe(SceneEvidence::Unknown);
+        window.submit(true, fallback.evidence);
+        check(report(fast) == 0 && published == 3 && st.numbers().seconds == 27,
+              "scene: an unfamiliar stereo layout keeps the window eligible");
+        fallback.observe(scene_record(true, false));
+        fallback.observe(SceneEvidence::Absent);
+        check(fallback.evidence == SceneEvidence::Present,
+              "scene: a valid stereo fallback counts even beside other projections");
+    }
     {  // The session record's stint: whole stints, the menu's windows left out, a settings change a new one
         SessionStint st;
         const std::vector<float> fast(900, 11.111f), slow(900, 22.222f);
@@ -623,6 +811,143 @@ int SIM_QVFR_TEST_MAIN() {
                   std::fabs(n.latePercent - 20) < 0.01 && std::fabs(n.frameP90 - 22.222) < 1e-3 &&
                   std::fabs(n.frameP50 - 11.111) < 1e-3,
               "stint: a long stint, its percentiles from an even sample");
+        check(std::fabs(n.budgetMs - 11.111) < 1e-6 && n.threadMs == -1,
+              "stint: without frame generation the budget is the display period; no thread time given, none");
+    }
+    {  // The session's verdict (session_limit): late frames whose GPU time passes the budget and the CPU's read GPU
+        StintNumbers u;
+        u.periodMs = u.budgetMs = 11.111;
+        u.latePercent = 45.3;
+        u.halfRatePercent = 0;
+        u.cpuMs = 7.57;
+        u.threadMs = 7.0;
+        u.gpuMs = 14.44;
+        u.gpuBusy = 88;
+        const SessionLimit ul = session_limit(u);
+        const std::string reason = session_limit_reason(u, ul);
+        check(ul == SessionLimit::GpuLate && std::wstring(session_limit_text(ul)) == L"GPU" &&
+                  reason.find("14.44") != std::string::npos && reason.find("11.11") != std::string::npos &&
+                  reason.find("7.57") != std::string::npos,
+              "session: 45% late, the GPU's 14.44 ms past the 11.11 ms budget and the CPU's 7.57: GPU");
+        std::printf("session gate gpu-late: limit=%d text=%ls reason=\"%s\" -> %s\n", static_cast<int>(ul),
+                    session_limit_text(ul), reason.c_str(),
+                    ul == SessionLimit::GpuLate ? "PASS" : "CHECK (not GPU late)");
+        const auto with = [&](auto change) {
+            StintNumbers s = u;
+            change(s);
+            return session_limit(s);
+        };
+        check(with([](StintNumbers& s) { s.gpuBusy = 96; }) == SessionLimit::Gpu, "session: 96% busy: GPU");
+        check(with([](StintNumbers& s) { s.cpuMs = 10.5; }) == SessionLimit::Cpu,
+              "session: the render thread 10.5 ms of 11.1: CPU");
+        check(with([](StintNumbers& s) { s.halfRatePercent = 8; }) == SessionLimit::HalfRate,
+              "session: half rate 8% with the GPU over the budget: half rate first");
+        const SessionLimit threadLonger = with([](StintNumbers& s) { s.threadMs = 16; });
+        check(threadLonger == SessionLimit::Pacing,
+              "session: the busiest thread's 16 ms past the GPU's: pacing, not GPU");
+        std::printf("session gate gpu-late control: limit=%d (thread the longer) -> %s\n",
+                    static_cast<int>(threadLonger),
+                    threadLonger == SessionLimit::GpuLate ? "CHECK (read GPU)" : "FAIL as it must");
+        check(with([](StintNumbers& s) {
+                  s.gpuMs = 10.5;
+                  s.latePercent = 20;
+              }) == SessionLimit::Pacing,
+              "session: the GPU within the budget, 20% late: pacing");
+        check(with([](StintNumbers& s) { s.latePercent = 2; }) == SessionLimit::None, "session: 2% late: neither");
+        check(with([](StintNumbers& s) { s.budgetMs = 0; }) == SessionLimit::GpuLate &&
+                  with([](StintNumbers& s) { s.budgetMs = 22.222; }) == SessionLimit::Pacing,
+              "session: no budget falls back to the period; a 22.2 ms budget the GPU's 14.4 ms fits");
+        check(
+            std::wstring(session_limit_text(SessionLimit::Cpu)) == L"CPU (render thread)" &&
+                std::wstring(session_limit_text(SessionLimit::HalfRate)) ==
+                    L"Pacing (the runtime ran the game at half rate)" &&
+                std::wstring(session_limit_text(SessionLimit::Pacing)) == L"Pacing (frames late, neither saturated)" &&
+                std::wstring(session_limit_text(SessionLimit::None)) == L"Neither (headroom)" &&
+                std::wstring(session_limit_text(SessionLimit::Gpu)) == L"GPU",
+            "session: the verdict's words unchanged (the launcher compares them)");
+        // The GPU's need inside one budget (gpu_need.h) in place of its whole time per frame, when known.
+        StintNumbers twoRefreshes = u;
+        twoRefreshes.latePercent = 100;
+        twoRefreshes.cpuMs = 8;
+        twoRefreshes.threadMs = 10;
+        twoRefreshes.gpuMs = 12.1;
+        twoRefreshes.gpuNeedMs = 9.09;
+        twoRefreshes.gpuBusy = 54.5;
+        StintNumbers noNeed = twoRefreshes;
+        noNeed.gpuNeedMs = -1;
+        StintNumbers noCpu = u;
+        noCpu.cpuMs = noCpu.threadMs = -1;
+        noCpu.gpuNeedMs = 14;
+        StintNumbers userNeed = u;
+        userNeed.gpuNeedMs = 13.9;
+        const std::string needReason = session_limit_reason(userNeed, session_limit(userNeed));
+        check(session_limit(twoRefreshes) == SessionLimit::Pacing && session_limit(noNeed) == SessionLimit::GpuLate &&
+                  session_limit(noCpu) == SessionLimit::Pacing && session_limit(userNeed) == SessionLimit::GpuLate &&
+                  needReason.find("GPU 13.90 ms over the 11.11 ms budget (all its work 14.44 ms a frame)") !=
+                      std::string::npos,
+              "session: the need under the budget is not GPU (the whole time without it is); no CPU measure never "
+              "GPU; the need and the whole time in the reason");
+        std::printf("session gate gpu-need control: limit=%d (no need known) -> %s\n",
+                    static_cast<int>(session_limit(noNeed)),
+                    session_limit(noNeed) == SessionLimit::GpuLate ? "FAIL as it must" : "CHECK (not GPU late)");
+    }
+    {  // Frame generation in the stint: one generated frame per game frame, the game's frames two periods on time
+        check(stint_frames_shown(450, 900) == 2 && stint_frames_shown(449, 900) == 1 &&
+                  stint_frames_shown(0, 900) == 1 && stint_frames_shown(0, 0) == 1,
+              "stint: frames shown 2 once half the window's frames or more are generated ones");
+        const std::vector<float> twice(900, 22.222f), thrice(900, 33.333f);
+        SessionStint fg2;
+        fg2.add(0, false, StintWindow{&twice, 11.111, 0, 12, 18, 80, 2, 10, 900});
+        StintNumbers n = fg2.numbers();
+        check(n.latePercent == 0 && std::fabs(n.budgetMs - 22.222) < 1e-6 && n.threadMs == 10 &&
+                  session_limit(n) == SessionLimit::None,
+              "stint at 2x: 22.2 ms frames on time, the budget 22.2 ms, GPU 18 and CPU 12: neither");
+        SessionStint fg3;
+        fg3.add(0, false, StintWindow{&thrice, 11.111, 0, 12, 28, 80, 2, 10, 900});
+        n = fg3.numbers();
+        check(n.latePercent == 100 && session_limit(n) == SessionLimit::GpuLate,
+              "stint at 2x: 33.3 ms frames late, the GPU's 28 ms past the 22.2 ms budget: GPU");
+        SessionStint plain;
+        plain.add(0, false, StintWindow{&twice, 11.111, 0, 12, 18, 80, 2, 10, 0});
+        check(plain.numbers().latePercent == 100 && std::fabs(plain.numbers().budgetMs - 11.111) < 1e-6,
+              "stint without generated frames: 22.2 ms frames late as before");
+        const std::vector<float> mixed{10, 10, 20, 20, 20, 30};
+        SessionStint transitioning;
+        transitioning.add(0, false, StintWindow{&mixed, 10, 0, 6, 10, 70, 2, 6, 2});
+        n = transitioning.numbers();
+        check(std::fabs(n.latePercent - 100.0 / 3) < 1e-6 && std::fabs(n.budgetMs - 40.0 / 3) < 1e-6,
+              "stint: two generated slots cover only two of three double intervals and never the triple interval");
+        SessionStint dropped;
+        dropped.add(0, false, StintWindow{&twice, 11.111, 0, 7, 15, 80, 2, 7, 899});
+        check(std::fabs(dropped.numbers().latePercent - 100.0 / 900) < 1e-6,
+              "stint: a missing generated frame still counts as a missed refresh in a 2x window");
+        OsdInput optimizer = steady(22.222, 7, 15);
+        optimizer.gpuBusyPercent = 80;
+        for (auto& frame : optimizer.frames)
+            frame.waitMs = 0;
+        optimizer_cadence(optimizer, stint_generated(0, 45, 90), 90);
+        const OsdSummary paced = osd_summary(optimizer);
+        check(std::fabs(paced.budgetMs - 2000.0 / 90) < 1e-6 && paced.bound == OsdBound::None,
+              "optimizer: paced 2x fits its two-refresh budget under 95 percent busy");
+        optimizer_cadence(optimizer, 0, 90);
+        check(osd_summary(optimizer).rule == OsdRule::GpuLate,
+              "optimizer: back at 1x the same work exceeds the budget");
+        optimizer_cadence(optimizer, 45, 0);
+        check(std::fabs(osd_summary(optimizer).budgetMs - 22.222) < 1e-6,
+              "optimizer: core 2x doubles the period when the display rate is unavailable");
+        // The stint's GPU need: per window from its busy shares, mean interval and budget.
+        const std::vector<float> late(900, 17.6f);
+        SessionStint withShare, withoutShare, need2x;
+        withShare.add(0, false, StintWindow{&late, 11.111, 0, 7.6, 15.8, 90, 2, 7, 0, 84});
+        withoutShare.add(0, false, StintWindow{&late, 11.111, 0, 7.6, 15.8, 90, 2, 7, 0, -1});
+        need2x.add(0, false, StintWindow{&twice, 11.111, 0, 12, 17.8, 80, 2, 10, 900, 70});
+        check(std::fabs(withShare.numbers().gpuNeedMs - 15.45) < 0.01 &&
+                  std::fabs(withoutShare.numbers().gpuNeedMs - 0.9 * 17.6) < 0.01 &&
+                  std::fabs(need2x.numbers().gpuNeedMs - (0.7 * 22.222 + 0.1 * 22.222)) < 0.01,
+              "stint: the GPU need from the game's share (15.45), the whole time without it (15.84), the 2x budget");
+        check(stint_generated(450, 0, 0) == 450 && stint_generated(0, 900, 1800) == 900 &&
+                  stint_generated(0, 900, 850) == 0 && stint_generated(10, 900, 905) == 15,
+              "stint: generated frames from the engines' window counts, the paced engine's never below 0");
     }
     {  // The compact card ([osd] style=compact): frame rate, GPU, CPU from the full card's tiles, toned by the budget
         const OsdInput in = steady(11.111, 5, 7);

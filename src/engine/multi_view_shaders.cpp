@@ -201,6 +201,7 @@ std::atomic<bool> shaderResources{false};
 std::atomic<uint64_t> resourcesGiven{0};
 // A mod's input echoes (SQVFR_MVS_INPUT_ECHO): every vertex shader examined carries what an input-echo probe needs.
 std::atomic<bool> inputEcho{false};
+std::atomic<bool> screenMarkTwins{false};  // mvr_probe_screen_mark_twins: LMU's dash digits asked for them
 std::atomic<uint64_t> inputEchoes{0};
 // A mod's seen marks (SQVFR_MVS_MARK_SEEN): every vertex and pixel shader whose creation the service examined carries
 // sqvfr::kMultiViewShaderSeen (a UINT 1), so the mod tells them from shaders made before it hooked or adopted the device.
@@ -402,6 +403,15 @@ std::unordered_map<uint64_t, bool> paintShaders;  // night car lighting: a car b
 std::unordered_map<uint64_t, bool> slotNormals;   // night car lighting: the slot twin writes the game's normal
 std::unordered_map<uint64_t, bool> slotAos;       // and its baked ambient occlusion
 std::unordered_map<uint64_t, bool> slotDetails;   // and the normal its normal maps bent
+// The slot twins' screen mark twins (dxbc::add_screen_mark; LMU's dash screens, engine/screen_changes.h): of the slot
+// twin, of the slot twin of the mip bias twin (either null), and where they look the change mask up (kPsScreenMarkGuid).
+struct MarkTwins {
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> plain, biased;
+    ScreenMarkInfo info;
+};
+std::unordered_map<uint64_t, MarkTwins> markTwins;
+uint64_t markTwinned = 0, markBiasTwinned = 0, markFailed = 0;
+std::map<std::string, uint64_t> markRefused;
 
 // Night car lighting: the texture register of the shader's ambient cube map (irradDiffuse), which it looks up with the
 // normal its normal maps bent (the paint's orange peel, the carbon's weave). ~0u: none.
@@ -1309,6 +1319,26 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
                 refusedWhy = s.error;
             else if (FAILED(pixel_original()(device, s.bytecode.data(), s.bytecode.size(), nullptr, &pair.first)))
                 ++failed;
+            MarkTwins mark;
+            const auto mark_twin = [&](const std::vector<uint8_t>& slotTwin,
+                                       Microsoft::WRL::ComPtr<ID3D11PixelShader>& out) {
+                if (slotTwin.empty()) return;
+                const dxbc::ScreenMark m = dxbc::add_screen_mark(slotTwin.data(), slotTwin.size());
+                if (m.bytecode.empty()) {
+                    std::lock_guard guard(statsMutex);
+                    ++markRefused[m.error];
+                    return;
+                }
+                if (FAILED(pixel_original()(device, m.bytecode.data(), m.bytecode.size(), nullptr, &out))) {
+                    std::lock_guard guard(statsMutex);
+                    ++markFailed;
+                    return;
+                }
+                mark.info.registers = m.registers;
+                std::memcpy(mark.info.samplers, m.samplers, sizeof(mark.info.samplers));
+            };
+            const bool marks = screenMarkTwins.load(std::memory_order_relaxed);
+            if (pair.first && marks) mark_twin(s.bytecode, mark.plain);
             normal = s.normal && pair.first;
             ao = normal && s.ao;
             detail = normal && s.detail;
@@ -1320,11 +1350,13 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
                 if (!sb.bytecode.empty() &&
                     FAILED(pixel_original()(device, sb.bytecode.data(), sb.bytecode.size(), nullptr, &pair.second)))
                     ++failed;
+                if (pair.second && marks) mark_twin(sb.bytecode, mark.biased);
                 normal = normal && (sb.bytecode.empty() || sb.normal);
                 ao = ao && normal && (sb.bytecode.empty() || sb.ao);
                 detail = detail && normal && (sb.bytecode.empty() || sb.detail);
             }
             std::lock_guard guard(twinMutex);
+            markTwins[id] = mark;
             slotTwins[id] = pair;
             slotNormals[id] = normal;
             slotAos[id] = ao;
@@ -1351,7 +1383,17 @@ HRESULT STDMETHODCALLTYPE create_pixel_shader(ID3D11Device* device, const void* 
             (*shader)->SetPrivateDataInterface(kMvrSlotTwinGuid, pair.first.Get());
         if (pair.second)
             (*shader)->SetPrivateDataInterface(kMvrSlotBiasTwinGuid, pair.second.Get());
+        MarkTwins mark;
+        {
+            std::lock_guard guard(twinMutex);
+            if (const auto it = markTwins.find(id); it != markTwins.end()) mark = it->second;
+        }
+        if (mark.plain) (*shader)->SetPrivateDataInterface(kMvrScreenMarkTwinGuid, mark.plain.Get());
+        if (mark.biased) (*shader)->SetPrivateDataInterface(kMvrScreenMarkBiasTwinGuid, mark.biased.Get());
+        if (mark.plain || mark.biased) (*shader)->SetPrivateData(kPsScreenMarkGuid, sizeof(mark.info), &mark.info);
         std::lock_guard guard(statsMutex);
+        markTwinned += mark.plain ? 1 : 0;
+        markBiasTwinned += mark.biased ? 1 : 0;
         stats.slotTwinned += pair.first ? 1 : 0;
         stats.slotBiasTwinned += pair.second ? 1 : 0;
         stats.slotFailed += static_cast<uint64_t>(failed);
@@ -2257,6 +2299,9 @@ uint64_t mvr_probe_seen_marked() { return seenMarked.load(std::memory_order_rela
 void mvr_probe_sample_scale_twins(bool on) { sampleScaleTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_shader_resources(bool on) { shaderResources.store(on, std::memory_order_relaxed); }
 void mvr_probe_input_echo(bool on) { inputEcho.store(on, std::memory_order_relaxed); }
+void mvr_probe_screen_mark_twins(bool on) { screenMarkTwins.store(on, std::memory_order_relaxed); }
+bool mvr_probe_screen_mark_twins_available() { return true; }
+bool mvr_probe_screen_mark_twins_asked() { return screenMarkTwins.load(std::memory_order_relaxed); }
 uint64_t mvr_probe_input_echoes() { return inputEchoes.load(std::memory_order_relaxed); }
 uint64_t mvr_probe_shader_resources_given() { return resourcesGiven.load(std::memory_order_relaxed); }
 void mvr_probe_dump_shaders(bool on) { dumpShaders.store(on, std::memory_order_relaxed); }
@@ -2585,6 +2630,15 @@ void mvr_probe_frame_end() {
                       slotWhy.c_str(), slotWhy.empty() ? "" : ")", static_cast<unsigned long long>(stats.slotFailed),
                       static_cast<unsigned long long>(stats.slotNormals), static_cast<unsigned long long>(stats.slotAos),
                       static_cast<unsigned long long>(stats.slotDetails));
+        std::string markWhy;
+        for (const auto& [why, count] : markRefused)
+            markWhy += (markWhy.empty() ? "" : ", ") + why + " x" + std::to_string(count);
+        simqvfr::logf(
+            "lmu mvr probe: screen marks (dash digits): %llu slot twins given a screen mark twin, %llu of "
+            "their mip bias twins%s%s%s, %llu not created",
+            static_cast<unsigned long long>(markTwinned), static_cast<unsigned long long>(markBiasTwinned),
+            markWhy.empty() ? "" : " (none for: ", markWhy.c_str(), markWhy.empty() ? "" : ")",
+            static_cast<unsigned long long>(markFailed));
     }
 }
 

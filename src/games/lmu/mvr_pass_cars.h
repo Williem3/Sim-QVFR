@@ -552,6 +552,7 @@ void slot_unbind() {
         dsv->Release();
     g.slotsBound = false;
     bind_slot_view(-1);
+    live_unbind();  // dash digits: our mask and selector off
     apply_blend();
     update_ps();
 }
@@ -854,6 +855,10 @@ int car_draw(UINT count, UINT start, INT base) {
     if (moved && g.carLightOn) {
         car_light_record(static_cast<unsigned>(slot));
         split.lap(g.time.carLightRecord);
+    }
+    if (moved && g.liveOn) {
+        live_learn(slot, key);  // dash digits: once per key (mvr_pass_live.h)
+        split.lap(g.time.carLive);
     }
     return moved ? slot : -1;  // the slot to bind (car slots): a part with a frame before
 }

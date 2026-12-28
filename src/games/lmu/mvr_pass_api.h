@@ -60,6 +60,9 @@ bool mvr_pass_install(ID3D11Device* device) {
             g.slotViews.clear();
             simqvfr::log_line("lmu mvr: car slots: their buffers, views or blend states couldn't be made; off");
         }
+        // Dash digits: the screens' compare made now, not at the first screen's frame (the slots feed DLSS's vectors).
+        if (g.slotsOn && g.slotsLevel >= 2 && !g.screens.prepare(device))
+            simqvfr::log_line("lmu dlss dash digits: off for the run: the screens' compare couldn't be made");
     }
     const D3D11_QUERY_DESC dq = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, tq = {D3D11_QUERY_TIMESTAMP, 0};
     for (GpuFrame& f : g.gpu) {
@@ -213,6 +216,7 @@ void mvr_pass_begin(int pass, const MvrPassView* view, bool sample, bool replace
     g.blitUnknown = g.blitKnownForTests >= 0 ? g.blitKnownForTests == 0 : !g.blitSeen && mvr_probe_final_blits() == 0;
     if (pass == 0)
         g.finalThisFrame[0] = g.finalThisFrame[1] = false;  // a new frame: its own focus finals
+    g.livePassMarks = false;                                // dash digits: this pass's own marks
     if (pass == 0 && cb_track()) {  // car (or view) tracking: the matrices drawn from now on are this frame's
         Timed carTimed(g.time.cars);
         ++g.carFrame;
@@ -319,6 +323,63 @@ void mvr_replay_lists_plain(bool on) {
         simqvfr::logf("lmu mvr: the game's command lists from now on executed %s",
                       on ? "plain (the two views off, their calls passed on: the fix)"
                          : "AS BEFORE THE FIX (the two views as they were, their calls handled as the game's)");
+}
+
+void mvr_dash_digits(int mode) {
+    mode = mode != 0 ? 1 : 0;
+    if (g.liveMode.exchange(mode) != mode)
+        simqvfr::logf("lmu dlss dash digits: lmu_dlss_dash_digits=%d: %s", mode,
+                      mode ? "on: the upscaler's history dropped where a dash screen's content changed, on that frame"
+                           : "OFF: the upscaler keeps its history on the screens, as before");
+}
+int mvr_dash_digits_mode() {
+    return g.liveMode.load(std::memory_order_relaxed);
+}
+bool mvr_live_on() {
+    return g.liveOn;
+}
+int mvr_live_register(int slot) {
+    return slot >= 0 && static_cast<size_t>(slot) < g.liveSlots.size() ? g.liveSlots[static_cast<size_t>(slot)].reg
+                                                                       : -1;
+}
+unsigned mvr_live_marked() {
+    return g.liveMarked;
+}
+unsigned mvr_live_lines(int cls) {
+    return cls >= 0 && cls < 3 ? g.liveTexturesLogged[cls] : 0;
+}
+uint64_t mvr_live_mark_draws() {
+    return g.liveMarkDraws;
+}
+uint32_t mvr_live_mark_bit() {
+    return live_mark_bit();
+}
+int64_t mvr_live_look_in(int slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= g.liveSlots.size() || !g.liveSlots[static_cast<size_t>(slot)].known)
+        return -1;
+    return static_cast<int64_t>(g.liveSlots[static_cast<size_t>(slot)].next) - static_cast<int64_t>(g.carFrame);
+}
+uint64_t mvr_live_kept_gaps() {
+    return g.liveKeptGaps;
+}
+int mvr_live_screens_watched() {
+    return g.screens.watched();
+}
+const simqvfr::ScreenChanges::Stats& mvr_live_screen_stats() {
+    return g.screens.stats();
+}
+void mvr_live_test_controls(bool keepAcrossLists, bool keyAtFrameEnd) {
+    liveTestKeepAcrossLists = keepAcrossLists;
+    liveTestKeyAtFrameEnd = keyAtFrameEnd;
+}
+void mvr_live_for_tests(bool anyCaller, bool withoutDlss) {
+    liveAnyCallerForTests = anyCaller;
+    g.liveForTests = withoutDlss;
+    live_decide();
+}
+
+void mvr_test_view_clip(bool on) {
+    g.viewClip.store(on, std::memory_order_relaxed);
 }
 
 void mvr_pass_end(int pass) {

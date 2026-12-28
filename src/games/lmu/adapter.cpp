@@ -20,6 +20,8 @@
 #include "dlss_flow_key.h"
 #include "dlss_inputs.h"
 #include "fixation.h"
+#include "car_slots_rule.h"
+#include "live_keys.h"
 #include "qvfr_frame.h"
 #include "game.h"
 #include "mvr_pass.h"
@@ -98,32 +100,29 @@ public:
             // car_vectors=0) and lmu_car_vectors=1 (the slots and a gate image) or 2 (DLSS takes them); 0 (the shipped
             // ini's): as the player's.
             {
-                const simqvfr::DlssSettings player = s.ini ? simqvfr::read_dlss_settings(s.ini) : simqvfr::DlssSettings{};
                 // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
                 // DLSS on, or frame generation's vectors with DLSS off (engine/framegen_wanted.h): with DLSS off too,
                 // so the other cars' motion (the player's [dlss] car_vectors) goes into them as it would into DLSS's.
-                // Without it every car is warped as if it stood still beside the track (doubled cars).
-                framegenVectors_ = simqvfr::framegen_wanted(s.ini);
-                const bool playerCars =
-                    (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);
+                // Without it every car is warped as if it stood still beside the track (doubled cars). The rule:
+                // car_slots_rule.h (the probe's install asks for the screen mark twins by it too).
+                const CarSlotsRule rule = car_slots_rule(s.ini);
+                framegenVectors_ = rule.framegenVectors;
+                const bool playerCars = rule.playerCars;
                 run.framegenCars = framegenVectors_ && playerCars;
                 run.framegenUiMask = framegenVectors_;
-                const int track = s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, s.ini))
-                                        : 0;
-                const int slots =
-                    s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, s.ini)) : 0;
+                const int track = rule.track, slots = rule.slots;
                 run.carForced = track > 0 || slots > 0;
                 // Night car lighting on at launch: the tracking and the slots for it too (they say which pixels are
                 // cars'), DLSS's motion or not. Off for the run while the optical flow takes the cars' motion
                 // (engine/flow_cars.h: the flow wins, so the tracking's CPU is really saved; car_light stays as saved).
-                run.carLight = s.ini && simqvfr::read_car_lighting_for_run(s.ini).on;
+                run.carLight = rule.carLight;
                 if (s.ini && !run.carLight && simqvfr::read_car_lighting(s.ini).on && dlss_flow_replaces_cars(s.ini))
                     simqvfr::log_line("lmu dlss flow: Game Lighting Enhancement off for this run: NVIDIA's optical flow "
                                       "takes the other cars' motion for DLSS, so the car tracking the lighting needs isn't "
                                       "installed ([quad] car_light stays on as saved; [dlss] car_motion=tracking brings "
                                       "it back at the next launch)");
                 run.carTrack = track > 0 || slots > 0 || playerCars || run.carLight;
-                run.carSlots = slots > 0 ? slots : playerCars ? 2 : run.carLight ? 1 : 0;
+                run.carSlots = rule.carSlots;
                 // lmu_car_vectors_ab=N (with them, a measurement): N frames with the cars' motion, N without, in turn.
                 run.carAb = s.ini ? (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment",
                                                                                          L"lmu_car_vectors_ab", 0, s.ini)))
@@ -315,6 +314,16 @@ public:
                           "before the car's glass (lmu_diag_list_fix_off=1, lmu_diag_glass_depth_off=1 in %ls turn them "
                           "off)",
                           diag_.ini().c_str());
+        // Live keys (live_keys.h): lmu_dlss_dash_digits=0 leaves DLSS's history on the dash screens, as before.
+        live_.start(s.ini, {{L"lmu_dlss_dash_digits", 1}});
+        mvr_dash_digits(live_.value(kLiveDashDigits));
+        simqvfr::logf("lmu dlss dash digits: lmu_dlss_dash_digits=%d at launch (read live from %ls%ls%ls); %s",
+                      live_.value(kLiveDashDigits), live_.ini(0).c_str(), live_.ini(1).empty() ? L"" : L" and ",
+                      live_.ini(1).c_str(),
+                      run.carSlots >= 2 && dlss.views
+                          ? "the screens found at the car parts' draws (the car slots on)"
+                          : "none this run: needs DLSS on the views and the car slots ([dlss] car_vectors); the "
+                            "upscaler's history as before");
         qvfr_ = qvfr_frame_start(run);
         // The views' launch sizes inside the layer (larger with the menus' floor, views4_menu_scale): from the first
         // frame, as a live change would set them.
@@ -509,6 +518,7 @@ public:
             simqvfr::logf("lmu: diagnostics: the multi-view shadow fix %s, DLSS's depth before the car's glass %s",
                           diag_.off(0) ? "OFF" : "on", diag_.off(1) ? "OFF (the depth as the pass ends it)" : "on");
         }
+        if (live_.poll()) mvr_dash_digits(live_.value(kLiveDashDigits));
         qvfr_frame_frame_end();
         double gpuMs = 0;
         if (mvr_gpu_frame_ms(gpuMs)) {
@@ -529,6 +539,19 @@ public:
         // (mvr_pass.h), its shaders named for the traces. The layer decides the same at xrCreateInstance (config.cpp).
         // lmu_mvr_probe=1 without it: every vertex shader converted and created through NVAPI, log only.
         const bool mvr = has_qvfr() && simqvfr::games::multi_view_on(&kGame, ini);
+        // Dash digits (mvr_pass_live.h): the slot twins' screen mark twins, whenever this run's car slots feed DLSS's
+        // vectors (car_slots_rule.h, as start() decides them), whatever lmu_dlss_dash_digits says now: it can go on
+        // live, and DLSS can go on live after a start with frame generation alone.
+        if (mvr && ini) {
+            const bool marks = car_slots_rule(ini).carSlots >= 2;
+            mvr_probe_screen_mark_twins(marks);
+            simqvfr::logf("lmu dlss dash digits: screen mark twins %s",
+                          !marks ? "not asked for: the car slots don't feed DLSS this run (DLSS or car_vectors off at "
+                                   "launch); none until the next launch"
+                          : mvr_probe_screen_mark_twins_available()
+                              ? "asked for (the car slots feed DLSS this run)"
+                              : "asked for, but this core has none (an older one): the screens go without");
+        }
         mvrProbe_ = (mvr || GetPrivateProfileIntW(L"experiment", L"lmu_mvr_probe", 0, ini) != 0) &&
                     mvr_probe_install(ini, mvr, mvr);
         // The YEBIS roles are the mod's own, by the checksums the probe names the shaders with (mvr, above).
@@ -585,6 +608,8 @@ private:
     bool flowReplacesCars_ = false;  // [experiment] lmu_dlss_flow: the optical flow takes the cars' motion (dlss_flow_key.h)
     simqvfr::NrSettings nrSettings_;
     simqvfr::games::DiagSwitches diag_;  // lmu_diag=1
+    LiveKeys live_;                      // [experiment] keys read again while the game runs
+    static constexpr std::size_t kLiveDashDigits = 0;
     bool dlssPossible_ = false, dlssRefusedLogged_ = false;
     bool brightUnusedLogged_ = false;  // bright_lights_unused said its line
     // Bright lights chosen ([dlss] light_glow 200) with none of Sim-QVFR's upscalers running the views (the game's own

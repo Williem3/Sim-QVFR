@@ -160,7 +160,7 @@ Card resolution_card() {
         if (game_has(&games::GameFeatures::peripheryTextureMatch))
             b.slider({kTextureMatch, tr(L"Periphery texture match"), app.s.textureMatch, L"%",
                       app.s.textureMatch == 0 ? tr(L"Off") : L""});
-        if (game_has(&games::GameFeatures::peripheryTextureDetail)) {
+        if (texture_detail_rows(games::launcher_game().features, render_path_shown(), app.s.aceFourViews)) {
             b.toggle(kDetailLower, tr(L"Lower periphery texture detail"), app.s.detailLower,
                      app.s.detailLower ? tr(L"The periphery samples coarser textures than the game; the focus keeps "
                                             L"the game’s detail. Assetto Corsa EVO’s multi-view path only.")

@@ -383,12 +383,12 @@ cbuffer CarLightLights : register(b1) {
 Texture2DMS<float> depthTex : register(t0);
 Texture2DMS<uint> slotTex : register(t1);
 float load_depth(int2 p) { return depthTex.Load(p, 0); }
-uint load_slot(int2 p) { return slotTex.Load(p, 0); }
+uint load_slot(int2 p) { return slotTex.Load(p, 0) & 0x7fff; }  // (a dash screen's change mark aside)
 #else
 Texture2D<float> depthTex : register(t0);
 Texture2D<uint> slotTex : register(t1);
 float load_depth(int2 p) { return depthTex.Load(int3(p, 0)); }
-uint load_slot(int2 p) { return slotTex.Load(int3(p, 0)); }
+uint load_slot(int2 p) { return slotTex.Load(int3(p, 0)) & 0x7fff; }
 #endif
 Buffer<uint4> slotInfo : register(t2);
 #if MS

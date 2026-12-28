@@ -386,6 +386,62 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
     done();
 }
 
+void W0::other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
+    if ((entry != SQVFR_D3D11_DRAW && entry != SQVFR_D3D11_DRAW_INDEXED) || (count != 3 && count != 4 && count != 6) ||
+        !boundRtv_ || !singleColourOnly_ || boundSamples_ != 1 || !boundW_ || !boundH_ || lastVpCount_ != 1 ||
+        lastVp_[0] != 0 || lastVp_[1] != 0 || lastVp_[2] != static_cast<float>(boundW_) ||
+        lastVp_[3] != static_cast<float>(boundH_) || candidate_shape(entry, count, instances))
+        return;  // Leave measured candidates, partial viewports and instanced or geometry passes alone.
+    ID3D11PixelShader* ps = nullptr;
+    context->PSGetShader(&ps, nullptr, nullptr);
+    if (!ps)
+        return;
+    const PsInfo psi = ps_info(ps);  // a copy: the cache may be cleared below
+    let_go(ps);
+    if (!psi.scaleTwin || psi.marked)
+        return;
+    Candidate k;
+    for (uint32_t slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+        if (((psi.scaleRegisters[slot / 32] >> (slot % 32)) & 1) == 0)
+            continue;
+        ID3D11ShaderResourceView* srv = nullptr;
+        context->PSGetShaderResources(slot, 1, &srv);
+        if (!srv)
+            continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        srv->GetDesc(&sd);
+        ID3D11Resource* res = nullptr;
+        srv->GetResource(&res);
+        const Widened w = widened_of(res);
+        if (w.widened && sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS) {
+            if (k.nSources == 4 || boundW_ != w.askedW / 2 || boundH_ != w.askedH / 2) {
+                let_go(res);
+                let_go(srv);
+                return;  // Never correct only part of a draw.
+            }
+            k.sources[k.nSources++] = {slot, res, w, static_cast<uint32_t>(sd.Format), one_channel(sd.Format)};
+        }
+        let_go(res);  // compared only from here (the view holds it while bound)
+        let_go(srv);
+    }
+    if (!k.nSources)
+        return;
+    const bool bound = bind_scale_twin(context, psi.scaleTwin, k);
+    scaleDraw_ = scaleDraw_ || bound;
+    const OtherScaleSaid said = {psi.hash, tracker_.eye(), boundW_, boundH_};
+    if (otherScaleSaid_.size() >= 24 ||
+        std::any_of(otherScaleSaid_.begin(), otherScaleSaid_.end(), [&](const OtherScaleSaid& s) {
+            return s.ps == said.ps && s.eye == said.eye && s.w == said.w && s.h == said.h;
+        }))
+        return;
+    otherScaleSaid_.push_back(said);
+    log(printf_string("session %u, frame %llu: another reader of a widened texture: PS %s, %s, into %s x%u %ux%u: its "
+                      "sample-scale twin %s",
+                      sessions_, static_cast<unsigned long long>(current_), hash_text(psi.identified, psi.hash).c_str(),
+                      pass_kind().c_str(), format_name(boundFormat_).c_str(), boundSamples_, boundW_, boundH_,
+                      bound ? "bound for its draws (the UV scaled to the eye's part)" : "NOT bound"));
+}
+
 bool W0::make_measure_tools() {
     if (measureTried_)
         return measurePs_ != nullptr;

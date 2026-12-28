@@ -69,6 +69,17 @@ void verdicts() {
     check(up_watchdog_verdict(w) == UpRefusal::Failing, "the service answering 0 every time: failing");
     w.evals = 1;
     check(up_watchdog_verdict(w) == UpRefusal::None, "one evaluation: running, never refused");
+    // The eyes left out on purpose (ac_upscale_eyes 0): the focus views' evaluations say it runs.
+    UpWatchdog left;
+    left.eyeScenes = left.resolves = 1200;
+    left.focusEvals = left.focusJittered = 1100;
+    check(up_watchdog_verdict(left) == UpRefusal::Failing, "its control: no eye evaluated, not left out: failing");
+    left.eyesLeftOut = true;
+    check(up_watchdog_verdict(left) == UpRefusal::None, "the eyes left out, the focus views evaluated: running");
+    check(up_watchdog_text(left).find("the focus views evaluated 1100, jittered 1100") != std::string::npos,
+          "the verdict's line counts the focus views");
+    left.focusEvals = 0;
+    check(up_watchdog_verdict(left) == UpRefusal::Failing, "the eyes left out, no focus view evaluated: failing");
     // The notice of each refusal; the log-only ones (an older core, QVFR off for the session) show none of their own.
     check(up_refusal_notice(UpRefusal::Msaa).line == kNoticeMsaa &&
               up_refusal_notice(UpRefusal::Resolve).line == kNoticeResolve &&

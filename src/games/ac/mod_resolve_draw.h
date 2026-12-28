@@ -28,12 +28,87 @@ inline void resolve_drop(T*& p) {
     p = nullptr;
 }
 
+// The game's 14 pixel constant buffers copied with the part of each it binds. A newer Custom Shaders Patch (0.3.2) binds
+// some as a range of a larger buffer (ID3D11DeviceContext1): the whole buffer is copied once for every slot of it, and
+// the range bound again at the replay, so the shader reads the game's values.
+struct CbRanges {
+    uint32_t mask = 0;  // the slots bound with a range
+    UINT first[14] = {}, num[14] = {};
+};
+
+// `own`: the copies (kept for the next record, made anew when a size changes); `use`: by slot, the copy to bind (null:
+// nothing bound there). False: a copy couldn't be made (or its range not read), not replayable.
+inline bool cb_snapshot(ID3D11Device* device, ID3D11DeviceContext* c, ID3D11Buffer* (&own)[14], uint32_t (&ownBytes)[14],
+                        ID3D11Buffer* (&use)[14], CbRanges& ranges) {
+    ranges = CbRanges();
+    ID3D11Buffer* cbs[14] = {};
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (SUCCEEDED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) && c1) {
+        c1->PSGetConstantBuffers1(0, 14, cbs, ranges.first, ranges.num);
+        c1->Release();
+    } else {
+        c->PSGetConstantBuffers(0, 14, cbs);
+    }
+    bool ok = true;
+    for (int k = 0; k < 14; ++k) {
+        use[k] = nullptr;
+        if (!cbs[k]) continue;
+        D3D11_BUFFER_DESC d = {};
+        cbs[k]->GetDesc(&d);
+        if (ranges.first[k] != 0 || (ranges.num[k] && ranges.num[k] * 16 < d.ByteWidth)) {
+            ranges.mask |= 1u << k;
+            ok = ok && ranges.num[k] != 0;
+        }
+        for (int j = 0; j < k && !use[k]; ++j)
+            if (cbs[j] == cbs[k]) use[k] = use[j];  // (another slot's part of the same buffer: copied already)
+        if (use[k]) continue;
+        if (!own[k] || ownBytes[k] != d.ByteWidth) {
+            resolve_drop(own[k]);
+            const D3D11_BUFFER_DESC kd = {d.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+            if (FAILED(device->CreateBuffer(&kd, nullptr, &own[k]))) own[k] = nullptr;
+            ownBytes[k] = own[k] ? d.ByteWidth : 0;
+        }
+        if (own[k]) {
+            c->CopyResource(own[k], cbs[k]);
+            use[k] = own[k];
+        } else {
+            ok = false;
+        }
+    }
+    for (ID3D11Buffer*& b : cbs) resolve_drop(b);
+    return ok;
+}
+
+// The copies bound for a replay, each with its range. The ranged slots are emptied first: a deferred context on a driver
+// without command lists keeps the old range when only the range of a bound buffer changes (Microsoft's own note on
+// PSSetConstantBuffers1). False: a range can't be bound here.
+inline bool cb_bind(ID3D11DeviceContext* c, ID3D11Buffer* const (&use)[14], const CbRanges& ranges, uint32_t mask) {
+    ID3D11Buffer* whole[14] = {};
+    for (int k = 0; k < 14; ++k) whole[k] = (mask >> k & 1u) ? nullptr : use[k];
+    c->PSSetConstantBuffers(0, 14, whole);
+    if (!mask) return true;
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (FAILED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) || !c1) return false;
+    for (UINT k = 0; k < 14; ++k)
+        if ((mask >> k & 1u) && use[k]) c1->PSSetConstantBuffers1(k, 1, &use[k], &ranges.first[k], &ranges.num[k]);
+    c1->Release();
+    return true;
+}
+
+// After a replay with ranges: no slot keeps one for the context's next draw.
+inline void cb_unbind(ID3D11DeviceContext* c, uint32_t mask) {
+    ID3D11Buffer* none[14] = {};
+    if (mask) c->PSSetConstantBuffers(0, 14, none);
+}
+
 // The game's resolve draw as last seen for an eye: what its replay binds.
 struct ResolveGameState {
     ID3D11PixelShader* ps = nullptr;
     ID3D11Buffer* cb[14] = {};  // snapshots of the game's constant buffers (owned, kept for the next record)
     uint32_t cbBytes[14] = {};
     bool cbBound[14] = {};
+    ID3D11Buffer* cbUse[14] = {};  // by slot, the snapshot to bind (cb's; not references) and its range
+    CbRanges cbRanges;
     ID3D11SamplerState* samplers[16] = {};
     ID3D11ShaderResourceView* srvs[16] = {};
     int inputSlot = -1;  // where the scene colour sits
@@ -56,6 +131,8 @@ struct ResolveGameState {
     void release() {
         drop_refs();
         for (ID3D11Buffer*& b : cb) resolve_drop(b);
+        std::memset(cbUse, 0, sizeof(cbUse));
+        cbRanges = CbRanges();
         std::memset(cbBytes, 0, sizeof(cbBytes));
     }
 };
@@ -71,42 +148,8 @@ inline bool resolve_record(ID3D11Device* device, ID3D11DeviceContext* c, const v
         s.why = "no pixel shader bound";
         return false;
     }
-    ID3D11Buffer* cbs[14] = {};
-    c->PSGetConstantBuffers(0, 14, cbs);
-    bool offsets = false;
-    ID3D11DeviceContext1* c1 = nullptr;
-    if (SUCCEEDED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) && c1) {
-        ID3D11Buffer* again[14] = {};
-        UINT first[14] = {}, num[14] = {};
-        c1->PSGetConstantBuffers1(0, 14, again, first, num);
-        for (int k = 0; k < 14; ++k) {
-            if (again[k]) {
-                D3D11_BUFFER_DESC d = {};
-                again[k]->GetDesc(&d);
-                offsets = offsets || first[k] != 0 || (num[k] && num[k] * 16 < d.ByteWidth);
-            }
-            resolve_drop(again[k]);
-        }
-        c1->Release();
-    }
-    bool copied = true;
-    for (int k = 0; k < 14; ++k) {
-        s.cbBound[k] = cbs[k] != nullptr;
-        if (!cbs[k]) continue;
-        D3D11_BUFFER_DESC d = {};
-        cbs[k]->GetDesc(&d);
-        if (!s.cb[k] || s.cbBytes[k] != d.ByteWidth) {
-            resolve_drop(s.cb[k]);
-            const D3D11_BUFFER_DESC kd = {d.ByteWidth, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-            if (FAILED(device->CreateBuffer(&kd, nullptr, &s.cb[k]))) s.cb[k] = nullptr;
-            s.cbBytes[k] = s.cb[k] ? d.ByteWidth : 0;
-        }
-        if (s.cb[k])
-            c->CopyResource(s.cb[k], cbs[k]);
-        else
-            copied = false;
-        resolve_drop(cbs[k]);
-    }
+    const bool copied = cb_snapshot(device, c, s.cb, s.cbBytes, s.cbUse, s.cbRanges);
+    for (int k = 0; k < 14; ++k) s.cbBound[k] = s.cbUse[k] != nullptr;
     c->PSGetSamplers(0, 16, s.samplers);
     c->PSGetShaderResources(0, 16, s.srvs);
     s.inputRes = nullptr;
@@ -151,8 +194,7 @@ inline bool resolve_record(ID3D11Device* device, ID3D11DeviceContext* c, const v
     c->RSGetViewports(&nv, vp);
     s.w = nv ? static_cast<uint32_t>(vp[0].Width) : 0;
     s.h = nv ? static_cast<uint32_t>(vp[0].Height) : 0;
-    s.why = offsets           ? "a constant buffer bound with an offset (not replayed)"
-            : !copied         ? "a constant buffer couldn't be copied"
+    s.why = !copied           ? "a constant buffer couldn't be copied"
             : s.inputSlot < 0 ? "the scene colour isn't among its shader resources"
                               : "";
     s.valid = s.why.empty();
@@ -368,20 +410,19 @@ void Tiles(uint3 gid : SV_GroupID, uint3 lt : SV_GroupThreadID, uint gi : SV_Gro
         if (!vs_ || !s.valid || !s.ps || !rtv || !w || !h || s.inputSlot < 0 || s.inputSlot > 15) return false;
         begin_draw(w, h);
         dc_->PSSetShader(s.ps, nullptr, 0);
-        ID3D11Buffer* cbs[14] = {};
-        for (int k = 0; k < 14; ++k) cbs[k] = s.cbBound[k] ? s.cb[k] : nullptr;
-        dc_->PSSetConstantBuffers(0, 14, cbs);
+        const bool bound = cb_bind(dc_, s.cbUse, s.cbRanges, s.cbRanges.mask);
         dc_->PSSetSamplers(0, 16, s.samplers);
         ID3D11ShaderResourceView* srvs[16];
         std::memcpy(srvs, s.srvs, sizeof(srvs));
         if (input) srvs[s.inputSlot] = input;
         dc_->PSSetShaderResources(0, 16, srvs);
         dc_->OMSetRenderTargets(1, &rtv, nullptr);
-        dc_->Draw(3, 0);
+        if (bound) dc_->Draw(3, 0);
+        cb_unbind(dc_, s.cbRanges.mask);
         ID3D11ShaderResourceView* none[16] = {};
         dc_->PSSetShaderResources(0, 16, none);
         dc_->OMSetRenderTargets(0, nullptr, nullptr);
-        return execute(immediate);
+        return execute(immediate) && bound;
     }
 
     void release() {

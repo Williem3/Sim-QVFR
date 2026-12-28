@@ -65,6 +65,10 @@ void refuse_for_tests(unsigned renderWidth, int preset);
 // Tests: start() answers false at once ("refused for a test") without touching NGX, while set (false: as always); and
 // how many times shutdown() was called in this process (counted in every build; nothing else changes).
 void refuse_start_for_tests(bool refuse);
+// Tests on a WARP device: NGX replaced by a fake while `hook` is set (null: the real one again): start() succeeds,
+// create() makes a feature without NGX, evaluate() hands its evaluation to `hook` (what DLSS would read) and succeeds.
+using EvaluateHookForTests = void (*)(ID3D11DeviceContext* context, const Evaluation& e);
+void fake_for_tests(EvaluateHookForTests hook);
 unsigned shutdown_calls();
 
 }  // namespace simqvfr::ngx

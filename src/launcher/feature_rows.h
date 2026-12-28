@@ -28,6 +28,11 @@ inline bool multi_view_rows(const games::GameFeatures& f) { return f.multiView |
 inline bool sharpening_rows(const games::GameFeatures& f) { return f.sharpening; }
 // The View & helmet card, with the crop's rows and the helmet's as the game has them.
 inline bool view_helmet_card(const games::GameFeatures& f) { return f.fovCrop || f.helmet; }
+// Lower periphery texture detail's rows: only where something applies it. For a game with the Render path card
+// (Assetto Corsa EVO) that is its Four views path; its classic replay carries no bias.
+inline bool texture_detail_rows(const games::GameFeatures& f, bool renderPathCard, bool fourViews) {
+    return f.peripheryTextureDetail && (!renderPathCard || fourViews);
+}
 
 // The Diagnostics pane's Detailed logs ([launcher] debug_logs): the launcher counts its launches down (main.cpp). A game
 // another program starts (GameInfo::externalStart: Assetto Corsa from Content Manager) has no launch of the launcher's

@@ -23,7 +23,7 @@
 //    double it): redrawn for the focus view, W3's compares PASS, the W5 verdict PASS naming the kind; with ac_w5=0 the
 //    plane is missing from the focus view: W3's scene compare FAILS and the indirect draw is counted eye alone.
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -414,10 +414,36 @@ struct Game {
     // issue 126: another setup's effect (PsEffect) 1 after the input pass, 2 before it; 3 PsVig after it; 4 PsEffect
     // after it as a side pass (its output read by nothing); 0 none
     int effectAt = 0;
+    // The resolve's and the brightness pass's constants as ranges of one larger buffer (ID3D11DeviceContext1), as Custom
+    // Shaders Patch 0.3.2 binds them: other values at the buffer's start, which a replay without the ranges reads.
+    bool cbRanges = false;
+    ComPtr<ID3D11Buffer> ring;
+    ComPtr<ID3D11DeviceContext1> c1;
+    void bind_data(const float (&v)[4], int which) {
+        ID3D11Buffer* b = g->cbData[which].Get();
+        if (!cbRanges) {
+            g->put(b, v, sizeof(v));
+            g->c->PSSetConstantBuffers(10, 1, &b);
+            return;
+        }
+        const UINT first = which ? 64 : 32, num = 16;
+        std::vector<float> all(1024, 7.0f);
+        std::memcpy(&all[first * 4], v, sizeof(v));
+        g->put(ring.Get(), all.data(), 4096);
+        b = ring.Get();
+        c1->PSSetConstantBuffers1(10, 1, &b, &first, &num);
+    }
     bool a2c = false;  // 0.9.17: the scene's planes drawn with alpha-to-coverage (a fence's state)
     ComPtr<ID3D11BlendState> a2cBlend;
     bool make() {
         ID3D11Device* d = g->d;
+        if (cbRanges) {
+            const D3D11_BUFFER_DESC rd = {
+                4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+            if (FAILED(g->c->QueryInterface(IID_PPV_ARGS(&c1))) || !c1 ||
+                FAILED(d->CreateBuffer(&rd, nullptr, &ring)) || !ring)
+                return false;
+        }
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         bool ok = g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, rs, scene) &&
                   g->texture(W, H, DXGI_FORMAT_R32_TYPELESS, 4, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, depth) &&
@@ -519,9 +545,7 @@ struct Game {
         if (a2c) c->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
         // The resolve (its weight in cbData at b10, a dynamic buffer the game maps for each draw), or ResolveSubresource.
         const float k[4] = {0.065f, 0, 0, 0}, bright[4] = {1.6f, 0, 0, 0};
-        g->put(g->cbData[0].Get(), k, sizeof(k));
-        ID3D11Buffer* cb10 = g->cbData[0].Get();
-        c->PSSetConstantBuffers(10, 1, &cb10);
+        bind_data(k, 0);
         if (hwResolve)
             c->ResolveSubresource(res.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
         target(resRtv.Get(), W, H);
@@ -534,9 +558,7 @@ struct Game {
             c->PSSetShaderResources(0, 4, none);
         }
         // The brightness pass (its own cbData).
-        g->put(g->cbData[1].Get(), bright, sizeof(bright));
-        cb10 = g->cbData[1].Get();
-        c->PSSetConstantBuffers(10, 1, &cb10);
+        bind_data(bright, 1);
         target(briRtv.Get(), W, H);
         c->PSSetShader(g->brightPs.Get(), nullptr, 0);
         c->PSSetShaderResources(0, 1, resSrv.GetAddressOf());
@@ -1238,6 +1260,33 @@ int SIM_QVFR_TEST_MAIN() {
                   sig_of(logx) == sig_of(log1) && !has(logx, "the post not replayed: the tone") && composed >= 155,
               what);
     }
+    // 12b. The resolve's and the brightness pass's constants bound as ranges of a larger buffer (Custom Shaders Patch
+    // 0.3.2): the known chain replayed with the ranges (its replay checks PASS), never W3's transfer for it.
+    {
+        WritePrivateProfileStringW(L"mod_ac", nullptr, nullptr, ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_w4_shaders", roles.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"mod_ac", L"ac_checks", L"1", ini.c_str());
+        const size_t logStartX = log_text().size();
+        Game gx;
+        gx.cbRanges = true;
+        composed = refused = 0;
+        const bool ready = session(gx);
+        check(ready, "the constant buffer ranges' session: Context1, buffer and targets");
+        if (ready) run(gx, 160);
+        a->session_destroyed();
+        const auto whole = log_text();
+        check(whole.size() > logStartX, "constant buffer ranges: a fresh session log");
+        const std::string logx = whole.size() > logStartX ? whole.substr(logStartX) : std::string();
+        std::printf("%s\n%s\n%s\n", line_of(logx, "W4 chain (session").c_str(),
+                    line_of(logx, "W4 replay check (frame").c_str(), line_of(logx, "resolve draw recorded").c_str());
+        check(has(logx, "(bytes 512+256 of 4096)"), "constant buffer ranges: the resolve's range said");
+        check(!has(logx, "resolve pass can't be replayed") && !has(logx, "NOT replayable"),
+              "constant buffer ranges: the resolve replayed");
+        std::snprintf(what, sizeof(what), "constant buffer ranges: the replay checks PASS, %d of 160 composed", composed);
+        check(has(logx, "W4 replay check (frame ") && !has(logx, "-> FAIL (") && !has(logx, "an exception in") &&
+                  composed >= 155,
+              what);
+    }
     // 13. (0.9.17) The fence cycle (ac_qvfr_ab=1, 30 frames a phase, the marker, the capture) on a clean [mod_ac]: every
     // phase a..i switched in turn, the measure's lines for the eye, its focus view's scene and its focus picture, the
     // marker drawn in the eye and in the focus picture (the box covers its place here), the control, nothing broken.
@@ -1283,7 +1332,7 @@ int SIM_QVFR_TEST_MAIN() {
               "the fence cycle: every phase measured (its lines), no read-back dropped");
         // The planes drawn with alpha-to-coverage: the census names their shader, doubled in most phases, redrawn in
         // phase c, left to the eye in phase h; sample mask 0xffffffff.
-        const std::string census = line_of(logx, "ac fence census (session 13, final): alpha-to-coverage pixel shader");
+        const std::string census = line_of(logx, ", final): alpha-to-coverage pixel shader");
         std::printf("%s\n", census.c_str());
         const auto count_of = [&](const char* what) {
             const size_t at = census.find(what);

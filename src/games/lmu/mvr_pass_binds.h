@@ -148,6 +148,8 @@ void log_pass_end_bind(int pass, ID3D11RenderTargetView* rtv) {
 
 void STDMETHODCALLTYPE om_set_render_targets(ID3D11DeviceContext* context, UINT n, ID3D11RenderTargetView* const* rtvs,
                                              ID3D11DepthStencilView* dsv) {
+    if (g.liveOn && context == g.context && !g.replaying)
+        live_note_targets(n, rtvs, dsv);  // dash digits: the textures drawn into lately (mvr_pass_live.h)
     ID3D11RenderTargetView* own[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
     if (context == g.context && !g.replaying && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         without_slot(n, rtvs, own);
@@ -205,6 +207,7 @@ void STDMETHODCALLTYPE om_set_render_targets_and_uavs(ID3D11DeviceContext* conte
                                                       ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv,
                                                       UINT uavStart, UINT uavCount,
                                                       ID3D11UnorderedAccessView* const* uavs, const UINT* counts) {
+    if (g.liveOn && context == g.context && !g.replaying) live_note_targets(n, rtvs, dsv);
     ID3D11RenderTargetView* own[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
     if (context == g.context && !g.replaying && n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         without_slot(n, rtvs, own);
@@ -634,6 +637,8 @@ void post_begins(ID3D11DeviceContext* context, ID3D11Resource* scene, ID3D11Reso
             dp.objectSlots = g.slotSrv.Get();
             dp.objectMotion = g.motionSrv.Get();
             dp.objectCount = kCarSlots;
+            dp.objectMarkBit = live_mark_bit();  // dash digits: the screens' changed pixels (mvr_pass_live.h)
+            dp.objectMarkArgs = dp.objectMarkBit ? g.screens.mark_args() : nullptr;
         }
         bool stereoOff = false;
         if (g.stereo && !g.instanced) {

@@ -46,6 +46,7 @@
 #include "sha256_file.h"
 #include "mod_api/mod.hpp"
 #include "mod_api/mod_multi_view.hpp"
+#include "engine/multi_view_shaders.h"
 #include "engine/multi_view_shaders_abi.h"
 #include "engine/context_hooks.h"
 #include "engine/upscale_service.h"

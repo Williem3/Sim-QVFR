@@ -63,6 +63,7 @@ void W0::on_targets(void* c, uint32_t count, void* const* rtvs, void* dsv) {
         note_writes(count, rtvs, dsv);
     w2_note_targets(count, rtvs);  // (W2: a game eye image drawn after OpenComposite copied it)
     boundRtv_ = rtv0;
+    singleColourOnly_ = colours == 1 && !dsv;
     boundResource_ = const_cast<void*>(colour.resource);
     boundFormat_ = colour.format;
     boundSamples_ = colour.samples;
@@ -327,6 +328,8 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             stretch_candidates(context, entry, drawCount, instances);
         else
             depth_copy_fix(context, entry, drawCount, instances);
+        if (settings_.sampleScale && boundKind_ != BindKind::Scene)
+            other_scale_reader(context, entry, drawCount, instances);
     }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
@@ -565,8 +568,7 @@ void W0::dims_check(ID3D11DeviceContext* context) {
     prevPs_ = ps;
     std::memcpy(prevInstances_, instances, sizeof(instances));
     prevInstanceCount_ = n;
-    prevCb_ = nullptr;
-    context->PSGetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    save_pixel_slot(context);
     context->PSSetConstantBuffers(kPixelSlot, 1, &dimsCb_);
     context->PSSetShader(info.twin, instances, n);
     swapped_ = true;
@@ -616,8 +618,7 @@ bool W0::bind_scale_twin(ID3D11DeviceContext* context, ID3D11PixelShader* twin, 
     prevPs_ = ps;
     std::memcpy(prevInstances_, instances, sizeof(instances));
     prevInstanceCount_ = n;
-    prevCb_ = nullptr;
-    context->PSGetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    save_pixel_slot(context);
     context->PSSetConstantBuffers(kPixelSlot, 1, &scaleCb_);
     context->PSSetShader(twin, instances, n);
     swapped_ = true;
@@ -949,9 +950,33 @@ void W0::save_mid(ID3D11DeviceContext* context) {
                       midReads_.c_str(), b ? "queued" : "NOT queued"));
 }
 
+void W0::save_pixel_slot(ID3D11DeviceContext* context) {
+    prevCb_ = nullptr;
+    prevCbFirst_ = prevCbCount_ = 0;
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&c1))) && c1) {
+        c1->PSGetConstantBuffers1(kPixelSlot, 1, &prevCb_, &prevCbFirst_, &prevCbCount_);
+        c1->Release();
+        if (prevCb_ && !prevCbFirst_ && prevCbCount_) {
+            D3D11_BUFFER_DESC desc = {};
+            prevCb_->GetDesc(&desc);
+            if (prevCbCount_ * 16 >= desc.ByteWidth) prevCbCount_ = 0;  // whole buffer: the legacy bind suffices
+        }
+    } else {
+        context->PSGetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    }
+}
+
 void W0::restore(ID3D11DeviceContext* context) {
     context->PSSetShader(prevPs_, prevInstances_, prevInstanceCount_);
-    context->PSSetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    // A legacy bind here would make the next draw read the start of the game's constant ring.
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (prevCb_ && prevCbCount_ && SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&c1))) && c1) {
+        c1->PSSetConstantBuffers1(kPixelSlot, 1, &prevCb_, &prevCbFirst_, &prevCbCount_);
+        c1->Release();
+    } else {
+        context->PSSetConstantBuffers(kPixelSlot, 1, &prevCb_);
+    }
     release(prevPs_);
     for (uint32_t i = 0; i < prevInstanceCount_ && i < 16; ++i)
         release(prevInstances_[i]);

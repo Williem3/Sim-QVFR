@@ -204,11 +204,16 @@ struct UpWatchdog {
     uint64_t inputsMissing = 0;  // the depth copy or the vectors not made for it
     uint64_t serviceZero = 0;    // handed over, the service answered 0
     uint64_t evals = 0;          // evaluated
-    std::string colourWhy;       // the last colour's description
+    // With ac_upscale_eyes 0 the eyes are left out on purpose, so the focus views' evaluations are the
+    // sign that the upscaler runs (jittered: of those, with a jitter that isn't 0, 0).
+    bool eyesLeftOut = false;
+    uint64_t focusEvals = 0, focusJittered = 0;
+    std::string colourWhy;  // the last colour's description
+    bool running() const { return evals || (eyesLeftOut && focusEvals); }
 };
 // The refusal at the verdict (None: running, or never asked).
 inline UpRefusal up_watchdog_verdict(const UpWatchdog& w) {
-    if (!w.eyeScenes || w.evals) return UpRefusal::None;
+    if (!w.eyeScenes || w.running()) return UpRefusal::None;
     if (!w.resolves) return UpRefusal::Resolve;
     if (w.colourBad >= w.resolves) return UpRefusal::Colour;
     if (w.inputsMissing >= w.resolves - w.colourBad) return UpRefusal::Inputs;
@@ -217,11 +222,17 @@ inline UpRefusal up_watchdog_verdict(const UpWatchdog& w) {
 inline std::string up_watchdog_text(const UpWatchdog& w) {
     return printf_string(
         "%llu eye scenes with the view on: the resolve recognised in %llu, the colour not usable in "
-        "place %llu%s, depth or vectors missing %llu, the service answering 0 %llu, evaluated %llu",
+        "place %llu%s, depth or vectors missing %llu, the service answering 0 %llu, evaluated %llu%s",
         static_cast<unsigned long long>(w.eyeScenes), static_cast<unsigned long long>(w.resolves),
         static_cast<unsigned long long>(w.colourBad), w.colourWhy.empty() ? "" : (" (" + w.colourWhy + ")").c_str(),
         static_cast<unsigned long long>(w.inputsMissing), static_cast<unsigned long long>(w.serviceZero),
-        static_cast<unsigned long long>(w.evals));
+        static_cast<unsigned long long>(w.evals),
+        w.eyesLeftOut ? printf_string("; the eyes left out (ac_upscale_eyes 0), the focus views evaluated %llu, "
+                                      "jittered %llu",
+                                      static_cast<unsigned long long>(w.focusEvals),
+                                      static_cast<unsigned long long>(w.focusJittered))
+                            .c_str()
+                      : "");
 }
 
 // ---- The surface gate: a run on the shipped defaults, proven from its log ----

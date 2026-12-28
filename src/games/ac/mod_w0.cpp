@@ -169,6 +169,7 @@ void W0::attach(ID3D11Device* device, ID3D11DeviceContext* context) {
     candidates_.clear();  // each session learns its candidates again
     nextCandidate_ = 1;
     candidatesFullSaid_ = false;
+    otherScaleSaid_.clear();
     measureCandidate_ = -1;
     measuresThisFrame_ = 0;
     measureFrameCounted_ = UINT64_MAX;

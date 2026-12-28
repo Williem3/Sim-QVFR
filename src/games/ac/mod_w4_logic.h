@@ -354,7 +354,7 @@ inline bool w4_chain_ok(const W4ChainSeen& c, W4Role upTo, std::string* why = nu
         if (!c.linked[r]) {
             w = r == static_cast<int>(W4Role::Resolve)
                     ? std::string("the resolve pass can't be replayed (it doesn't read the eye's widened multisampled "
-                                  "scene colour, or has no pixel-position twin, or binds a constant buffer with an offset)")
+                                  "scene colour, or has no pixel-position twin, or a constant buffer couldn't be copied)")
                     : printf_string("the %s pass doesn't read the output of the pass before it",
                                     w4_role_name(static_cast<W4Role>(r)));
             break;

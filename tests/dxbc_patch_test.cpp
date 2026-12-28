@@ -5,6 +5,7 @@
 // instance kept; one rasterized pair on a debug device. The checksum is checked against the compiler's.
 //
 //   sim_qvfr_tests dxbc_patch_test [folder of a game's VS_*.dxbc]   (also every shader there both ways; the game's code: local only)
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -1079,6 +1080,29 @@ void instanced_cases(Gpu& g, const std::vector<uint8_t>& plain, const std::vecto
         check(!picks.empty() && own.bytecode.empty(), "instanced: a shader that picks its viewport itself is refused");
     }
 
+    // A shader that lists SV_InstanceID and never reads it: in its signature without a declaration. The twin reads it, so
+    // it declares it (AMD's driver crashes on an undeclared input: Assetto Corsa's load, three of CSP's shaders).
+    for (const char* profile : {"vs_4_0", "vs_5_0"}) {
+        const std::vector<uint8_t> original =
+            compile("float4 main(float4 p : POSITION, uint id : SV_InstanceID) : SV_Position { return p; }", profile);
+        const dxbc::InstancedView iv = dxbc::add_instanced_view(original.data(), original.size());
+        const auto declarations = [&](const std::vector<uint8_t>& code) {
+            const uint32_t dcl[4] = {0x04000060u, 0x00101012u, iv.instanceRegister,
+                                     8u};  // dcl_input_sgv v<i>.x, instance_id
+            const auto* b = reinterpret_cast<const uint8_t*>(dcl);
+            int count = 0;
+            for (auto at = code.begin(); (at = std::search(at, code.end(), b, b + sizeof(dcl))) != code.end(); ++at)
+                ++count;
+            return count;
+        };
+        const std::string label = std::string("instanced ") + profile + " listing SV_InstanceID unread: ";
+        check(iv.hadInstance && declarations(original) == 0, (label + "listed, not declared by the compiler").c_str());
+        check(!iv.bytecode.empty() && declarations(iv.bytecode) == 1, (label + "the twin declares it once").c_str());
+        Microsoft::WRL::ComPtr<ID3D11VertexShader> twin;
+        check(!iv.bytecode.empty() &&
+                  SUCCEEDED(g.device->CreateVertexShader(iv.bytecode.data(), iv.bytecode.size(), nullptr, &twin)),
+              (label + "D3D11 creates it").c_str());
+    }
     // A shader that reads SV_InstanceID: it gets the game's own instance (id >> 1) in both views.
     {
         const char* source = R"(

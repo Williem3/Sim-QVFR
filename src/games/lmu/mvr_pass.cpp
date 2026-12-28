@@ -40,6 +40,7 @@
 namespace lmu { using namespace simqvfr::mvs; }
 #include "qvfr_frame.h"
 #include "tag_viewport.h"
+#include "view_clip.h"
 #include "view_pair.h"
 #include "yebis_shaders.h"
 
@@ -85,6 +86,8 @@ namespace {
 
 #include "mvr_pass_twins.h"
 
+#include "mvr_pass_live.h"
+
 #include "mvr_pass_cars.h"
 
 #include "mvr_pass_two_views.h"
@@ -120,6 +123,8 @@ std::string describe(ID3D11Resource* resource) {
 namespace {
 
 #include "mvr_pass_post.h"
+
+#include "mvr_pass_view_clip.h"
 
 #include "mvr_pass_doubling.h"
 

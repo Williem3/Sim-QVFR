@@ -38,11 +38,13 @@
 #include <vector>
 
 #include "../../engine/d3d11_state.h"
+#include "../../engine/screen_changes.h"
 #include "view_pair.h"
 #include "../../quad/focus_mask.h"
 #include "car_light.h"
 #include "car_motion.h"
 #include "focus_post.h"
+#include "live_screen.h"
 #include "mvr_pass.h"
 #include "yebis_shaders.h"
 
@@ -102,6 +104,11 @@ struct PsTwinEntry {
     ID3D11PixelShader* twin = nullptr;  // raw: the game's shader holds it
     ID3D11PixelShader* slot = nullptr;  // its slot twin, and the slot twin of its mip bias twin (car slots)
     ID3D11PixelShader* slotBias = nullptr;
+    // Their screen mark twins (dash digits: kMvrScreenMarkTwinGuid, kMvrScreenMarkBiasTwinGuid) and the texture
+    // registers they look the change mask up at (kPsScreenMarkGuid).
+    ID3D11PixelShader* mark = nullptr;
+    ID3D11PixelShader* markBias = nullptr;
+    uint32_t markRegisters = 0;
     uint32_t epoch = 0;
     bool paint = false;       // night car lighting: a car body's lacquer shader (kPsPaintGuid)
     bool slotNormal = false;  // its slot twin writes the game's normal to target 2 (kPsSlotNormalGuid)
@@ -139,10 +146,11 @@ struct HookTime {
     // Of carDraws (the same 1 in 16 draws, each less the timing's own ticks): the camera (keep_view_pair), the key and
     // the vertex buffer's check, the table (CarMotion::draw), night car lighting's record (car_light_record); the rest
     // is car_draw's checks before them.
-    uint64_t carCamera = 0, carKey = 0, carTable = 0, carLightRecord = 0;
+    uint64_t carCamera = 0, carKey = 0, carTable = 0, carLightRecord = 0, carLive = 0;
     // Car slots' (the calls they make included): the slot views bound per draw (1 in 16 timed), the target's binds and
     // the blend states' twins, the motions computed and uploaded.
     uint64_t slotViews = 0, slotState = 0, motion = 0;
+    uint64_t liveNotes = 0;  // dash digits' notes at the game's binds of render targets (live_note_targets)
     // The pass tracker's and the frame's shape's looks at the draws (copy_before, observe_post_draw and the like), the
     // calls they make included; not the draws passed on, nor the post-processing's start (`post`).
     uint64_t tracker = 0;
@@ -231,6 +239,18 @@ struct State {
     D3D11_VIEWPORT appliedVps[2] = {};
     D3D11_RECT appliedScs[2] = {};
     bool twoVpsApplied = false, twoScsApplied = false;
+    // The view clip (mvr_pass_view_clip.h; off only in tests): the two applied viewports are an overlay's moved by the
+    // jitter (`clipArmed`), and each view's own rectangle before the move (`clipRects`) scissors its draws.
+    std::atomic<bool> viewClip{true};
+    bool clipArmed = false;
+    D3D11_RECT clipRects[2] = {};
+    // The last game rasterizer state a clip looked at (held, so its address stays its own), its twin with the scissor
+    // on (raw: the game's state holds it through private data), and whether the game's has the scissor on already.
+    ComPtr<ID3D11RasterizerState> clipLookGame;
+    ID3D11RasterizerState* clipLookTwin = nullptr;
+    bool clipLookScissor = false, clipLookValid = false;
+    ComPtr<ID3D11RasterizerState> defaultClipRs;  // the default state's twin (no state bound)
+    bool clipLogged = false, clipFailLogged = false;
     // Instancing: the input layout last checked by a doubled draw (raw, while bound), its kind (0 unknown, 1 per-vertex,
     // 2 per-instance) and twin, valid for the probe's layout generation.
     ID3D11InputLayout* layoutChecked = nullptr;
@@ -434,6 +454,38 @@ struct State {
     ComPtr<ID3D11Buffer> motionBuffer;
     ComPtr<ID3D11ShaderResourceView> motionSrv;
     std::vector<float> motion;
+    // Dash digits ([experiment] lmu_dlss_dash_digits, live; mvr_pass_live.h, engine/screen_changes.h): the key, and the
+    // frame's answer (car slots feeding DLSS, DLSS on and not FSR); per car slot the draw key its answer is for, when
+    // it is looked at again, its screen's texture register (-1: none); this draw's wish for the screen mark twin (the
+    // mask and selector bound at t126 and t125), what is bound there (ours, raw), and whether a pass drew a mark.
+    std::atomic<int> liveMode{1};
+    bool liveOn = false, liveForTests = false;
+    struct LiveSlot {
+        CarDrawKey key{};
+        uint64_t next = 0;
+        int reg = -1;
+        bool known = false;
+        bool relook = false;  // looked at again early, asked by a bind of a texture it looked at (live_relook)
+    };
+    std::vector<LiveSlot> liveSlots;
+    // The gap lines (kept through a gap, picked up): those said, the frame the next may be said from once 16 were, and
+    // those left out since.
+    uint64_t liveGapLineNext = 0;
+    unsigned liveGapLines = 0, liveGapLinesQuiet = 0;
+    uint64_t liveKeptGaps = 0;  // screens kept through a gap, said or left out (the tests')
+    unsigned liveMarked = 0, liveLogged = 0;
+    bool liveWanted = false, liveTwinBound = false, livePassMarks = false;
+    int liveOffWhy = -1;          // the "not running" line's reason last said (said once per reason)
+    unsigned liveSecondSaid = 0;  // second screens in one part logged
+    ID3D11ShaderResourceView* liveMaskBound = nullptr;
+    ID3D11ShaderResourceView* liveSelectorBound = nullptr;
+    simqvfr::ScreenChanges screens;
+    // Counts (the 900-frame line): textures given a note, part looks, screen draws, those with the mark twin, those
+    // without (no twin for the register, or not that bias), the watches' verdicts; verdict lines per class (watched,
+    // with a depth target, the other refusals) and whether each cap was said.
+    uint64_t liveTargetsTracked = 0, livePartsLooked = 0, liveDraws = 0, liveMarkDraws = 0, liveNoTwin = 0;
+    unsigned liveVerdicts[7] = {}, liveTexturesLogged[3] = {};
+    bool liveLimitSaid[3] = {};
     uint64_t slotViewsThisPass = 0;
     uint64_t slotImageFrame = 0, slotImageAfter = 900;  // the gate image's frame (both eyes), the earliest next one
     bool slotImages = false;                             // mvr_car_slot_images
