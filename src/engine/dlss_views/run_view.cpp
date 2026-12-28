@@ -90,6 +90,64 @@ d3d11_state::Spec full_state() {
     return s;
 }
 
+// Screens' change marks (DlssPass::objectMarkBit, engine/screen_changes.h): after frame generation's, the gate's, the
+// optical flow's and the glow's use of the true vectors, right before the upscaler reads them. Not under FSR (untested).
+// DLSS-NR after the upscaler gets the true vectors back (a copy kept here, put back after the evaluation): true when the
+// view's vectors must be put back.
+bool screen_marks(ID3D11DeviceContext* context, Slot& s, const DlssPass& pass, int index, unsigned x, unsigned y,
+                  unsigned w, unsigned h, bool history) {
+    if (!pass.objectMarkBit || !pass.objectSlots || !history || !d.cfg.vectors) return false;
+    if (s.fsrView) {
+        if (!d.marksFsrSaid) {
+            d.marksFsrSaid = true;
+            say("screen marks: not under AMD FSR (untested): its history kept on the screens, as before");
+        }
+        return false;
+    }
+    if (!d.marks.usable(context)) return false;  // (its failure said once by the pass)
+    // DLSS-NR after the upscaler reads these vectors too: theirs kept as they are. A copy that couldn't be made is
+    // remembered at its size (said once): DLSS-NR then reads the far vectors there.
+    bool keep = false;
+    if (index >= 0 && index < 8 && nr_view_wanted(index) && !nr_before_dlss()) {
+        D3D11_TEXTURE2D_DESC vd{}, kd{};
+        s.vectors->GetDesc(&vd);
+        if (d.marksTrue[index]) d.marksTrue[index]->GetDesc(&kd);
+        const bool fits =
+            d.marksTrue[index] && kd.Width == vd.Width && kd.Height == vd.Height && kd.Format == vd.Format;
+        const bool failedHere = d.marksTrueFailed[index][0] == vd.Width && d.marksTrueFailed[index][1] == vd.Height;
+        if (!fits && !failedHere) {
+            ComPtr<ID3D11Device> device;
+            context->GetDevice(&device);
+            vd.BindFlags = 0, vd.MiscFlags = 0, vd.CPUAccessFlags = 0, vd.Usage = D3D11_USAGE_DEFAULT;
+            d.marksTrue[index].Reset();
+            if (FAILED(device->CreateTexture2D(&vd, nullptr, &d.marksTrue[index]))) {
+                d.marksTrue[index].Reset();
+                d.marksTrueFailed[index][0] = vd.Width, d.marksTrueFailed[index][1] = vd.Height;
+                say("screen marks: view %d (%ux%u): no copy of its true vectors for DLSS-NR after the upscaler "
+                    "(it reads the far ones at the screens' changes)",
+                    index, vd.Width, vd.Height);
+            }
+        }
+        keep = d.marksTrue[index] != nullptr && !failedHere;
+        if (keep) context->CopyResource(d.marksTrue[index].Get(), s.vectors.Get());
+    }
+    MarkVectorsInputs in;
+    in.indirect = pass.objectMarkArgs;
+    in.slots = pass.objectSlots;
+    in.x = x, in.y = y, in.width = w, in.height = h;
+    in.vectors = s.vectorsRtv.Get();
+    in.markBit = pass.objectMarkBit;
+    if (!d.marks.apply(context, in)) return false;
+    ++d.markViews;
+    if (!d.marksSaid) {
+        d.marksSaid = true;
+        say("screen marks: view %d (%ux%u): the vectors of the pixels marked changed point %.0f px off the view, so "
+            "the upscaler drops its history there on the frame of the change (frame generation's keep the true motion)",
+            index, w, h, screen_far_vector(w));
+    }
+    return keep;
+}
+
 void draw_triangle(ID3D11DeviceContext* context, ID3D11PixelShader* ps, unsigned w, unsigned h) {
     const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
     context->RSSetViewports(1, &vp);
@@ -427,6 +485,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         }
     }
 
+    const bool marksKept = screen_marks(context, s, pass, index, x, y, w, h, history);
+
     ++s.runs;
     // The jitter in render pixels, as it reached the projection (x right, y down): NGX's and FSR's convention alike
     // (FSR's sample puts it in as the clip shift 2 jx / w, -2 jy / h: dlss::clip_shift_for's).
@@ -505,6 +565,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
                       d.gtMeterUav.Get());
             ++d.gtWindowViews;
         }
+        if (marksKept)  // DLSS-NR after the upscaler: the true vectors, not the screens' far ones
+            context->CopyResource(s.vectors.Get(), d.marksTrue[index].Get());
         if (nr_view_wanted(index) && !nr_before_dlss())
             neural(ow, oh);
         ++d.evaluations;

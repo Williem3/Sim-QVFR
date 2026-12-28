@@ -113,6 +113,7 @@ Out ps(float4 pos : SV_Position) {
 #else
         uint word = slotsIn.Load(int3(p, 0));
 #endif
+        word &= 0x7fff;  // (the top bit: a screen's change mark, engine/screen_changes.h kSlotWordMark)
         if (word > 0 && word <= (uint)objects.x) {
             float4 w = mul(float4(ndc, d, 1), Inv);
             if (abs(w.w) > 1e-20) {
@@ -519,6 +520,7 @@ Out ps(float4 pos : SV_Position) {
 #else
     uint word = slotsIn.Load(int3(sp, 0));
 #endif
+    word &= 0x7fff;  // (a screen's change mark aside)
     Out o;
     o.cover = word > 0 ? 1 : 0;
     o.mask = 0;

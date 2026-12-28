@@ -23,6 +23,7 @@
 
 #include <openxr/openxr.h>
 
+struct ID3D11Buffer;
 struct ID3D11CommandList;
 struct ID3D11DepthStencilView;
 struct ID3D11DeviceContext;
@@ -265,6 +266,13 @@ struct DlssPass {
     // its history (the SCS games: their G-buffer's flag). Under AMD FSR the same mask is its reactive mask, where the
     // run asks for it (DlssRun::fsrReactive).
     ID3D11Texture2D* biasMaskScene = nullptr;
+    // Screens drawn as the game runs (engine/screen_changes.h): where an objectSlots word has this bit (the game's twin
+    // set it where a screen's content changed this frame), the upscaler's vectors point far off the view, so DLSS drops
+    // its history there; the slot is the word's other bits. 0: none (as before). Not under AMD FSR (untested there).
+    uint32_t objectMarkBit = 0;
+    // With it, the marked pixels' draw arguments (engine/screen_changes.h ScreenChanges::mark_args; null: drawn anyway):
+    // a frame whose screens didn't change costs no pixel work.
+    ID3D11Buffer* objectMarkArgs = nullptr;
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road

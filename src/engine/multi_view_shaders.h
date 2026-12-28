@@ -116,6 +116,14 @@ uint64_t mvr_probe_shader_resources_given();
 // how many given it.
 void mvr_probe_input_echo(bool on);
 uint64_t mvr_probe_input_echoes();
+// LMU's dash digits (engine/screen_changes.h), before mvr_probe_install: the slot twins made from then on get their
+// screen mark twins (kMvrScreenMarkTwinGuid). Off by default: no other game's slot twins get them. Reached by Sim-QVFR's
+// own mods through the sqvfr.screen_marks extension (mod_ext.h), not the SDK.
+void mvr_probe_screen_mark_twins(bool on);
+// The service can make them (a game mod: the core has the extension; an older core doesn't).
+bool mvr_probe_screen_mark_twins_available();
+// Whether they were asked for (the core's own; checks).
+bool mvr_probe_screen_mark_twins_asked();
 // A mod (SQVFR_MVS_KEEP_DEVICE_HOOKS), before mvr_probe_install: D3D11 device creation stays hooked past xrCreateSession
 // (mvr_probe_device leaves it) for the process's life; after the first session only a device made by the game's own
 // code is hooked (a module in the game's folder that exports no OpenXR runtime, API layer or OpenVR entry point, and

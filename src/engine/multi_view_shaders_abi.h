@@ -51,6 +51,18 @@ inline constexpr GUID kPsPaintGuid = {0x1d73a9e5, 0x42bc, 0x4f18, {0x96, 0x0d, 0
 // each; texture sharpening with the slots).
 inline constexpr GUID kMvrSlotTwinGuid = {0x7c41d2e9, 0x1b5a, 0x4e0f, {0x9d, 0x33, 0x58, 0xa6, 0x2e, 0xc1, 0x07, 0x94}};
 inline constexpr GUID kMvrSlotBiasTwinGuid = {0x2a96f0c3, 0x84d7, 0x4b21, {0xae, 0x15, 0x6f, 0x0b, 0xd2, 0x39, 0x7e, 0x58}};
+// LMU's dash screens (engine/screen_changes.h): those two slot twins' screen mark twins (engine/dxbc_patch.h
+// add_screen_mark; an ID3D11PixelShader each), and where they look the change mask up (a ScreenMarkInfo).
+inline constexpr GUID kMvrScreenMarkTwinGuid = {
+    0x4f1a8c36, 0x92e5, 0x4d70, {0xbb, 0x0c, 0x13, 0x6e, 0xa8, 0x47, 0xd2, 0x59}};
+inline constexpr GUID kMvrScreenMarkBiasTwinGuid = {
+    0x8e63b2d4, 0x1c79, 0x4a85, {0x96, 0x2f, 0xe0, 0x4b, 0x71, 0x3a, 0x5c, 0x18}};
+inline constexpr GUID kPsScreenMarkGuid = {
+    0xc2d94f17, 0x6b30, 0x4e58, {0xa3, 0x71, 0x0f, 0x8d, 0x26, 0xb9, 0x45, 0xe2}};
+struct ScreenMarkInfo {
+    std::uint32_t registers = 0;     // bit t: the twins look the mask up at texture register t's samples (t0-t31)
+    std::uint8_t samplers[32] = {};  // per register the sampler of its first such sample (0xff: none)
+};
 // An input layout with per-instance data: its twin with every per-instance step rate doubled (an ID3D11InputLayout).
 // A game shader's (vertex or pixel) declared size of the constant buffer in slot 0, in vectors (a UINT).
 inline constexpr GUID kCb0VectorsGuid = {0x64b0e3a9, 0x2f17, 0x4c58, {0xb4, 0x0a, 0x91, 0x7e, 0x3d, 0x52, 0xc6, 0x1f}};

@@ -126,6 +126,15 @@ typedef struct SqvfrExtNotice {
     void (*show)(const char* titleUtf8, const char* linesUtf8, uint32_t ms);
 } SqvfrExtNotice;
 
+/* LMU's dash digits (engine/screen_changes.h): the multi-view shader service's slot twins get their screen mark twins
+ * (engine/multi_view_shaders.h mvr_probe_screen_mark_twins), asked for before the service is installed. */
+#define SQVFR_EXT_SCREEN_MARKS "sqvfr.screen_marks"
+#define SQVFR_EXT_SCREEN_MARKS_VERSION 1u
+typedef struct SqvfrExtScreenMarks {
+    uint32_t size;
+    void (*want_twins)(int32_t on);
+} SqvfrExtScreenMarks;
+
 /* ==== mod -> core (SqvfrMod::extension): one game's features, each a table with the mod's `self` ==== */
 
 /* NVIDIA's multi-view vertex shaders a mod converts itself (engine/nvapi_stereo.h create_second_view_shader: ACC's

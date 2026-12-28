@@ -3,6 +3,7 @@
 #include "engine/dxbc_patch.h"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 #include <cstring>
 #include <map>
@@ -3249,6 +3250,248 @@ InputEcho make_input_echo(const uint8_t* data, size_t size) {
     Chunk shex = {fourcc("SHEX"), std::vector<uint8_t>(t.size() * 4)};
     std::memcpy(shex.data.data(), t.data(), t.size() * 4);
     r.bytecode = write_chunks({isgn, osgn, shex});
+    return r;
+}
+
+ScreenMark add_screen_mark(const uint8_t* data, size_t size, const ScreenMarkOptions& options) {
+    constexpr uint32_t kOpAdd = 0, kOpEndIf = 21, kOpIf = 31, kOpIEq = 32, kOpOr = 60, kSampler = 6, kDimTexture2D = 3,
+                       kReturnTypeFloat = 5;
+    ScreenMark r;
+    std::fill(std::begin(r.samplers), std::end(r.samplers), uint8_t{0xff});
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX")) program = &c;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (((version >> 4) & 0xf) > 5 || (((version >> 4) & 0xf) == 5 && (version & 0xf) > 0)) {
+        r.error = "shader model 5.1 or later";  // (its resources carry ranges)
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    // First pass: the declarations' ends, the 2D textures, the slot's load, the samples of a 2D texture.
+    struct Site {
+        size_t at;
+        uint32_t op, reg;
+        std::vector<Op> ops;
+    };
+    std::vector<Site> sites;
+    uint32_t temps = 0, texture2d[4] = {};
+    size_t tempsAt = 0, lastResourceDcl = 0, globalFlagsEnd = 2, firstInstruction = 0, slotAt = 0;
+    int slotWrites = 0;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (!firstInstruction && !is_declaration(op)) firstInstruction = i;
+        if (op == kOpDclTemps) {
+            if (n < 2) {
+                r.error = "malformed declaration";
+                return r;
+            }
+            temps = tokens[i + 1];
+            tempsAt = i;
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclResource || op == kOpDclConstantBuffer || op == 90 /* dcl_sampler */ ||
+                   (op >= 143 && op <= 162)) {
+            if ((op == kOpDclResource || op == 161 || op == 162) && n >= 3 &&
+                (tokens[i + 2] == options.maskResource || tokens[i + 2] == options.selectorResource)) {
+                r.error = "the mask's or the selector's resource is declared already";
+                return r;
+            }
+            if (op == kOpDclResource && n >= 3 && ((tokens[i] >> 11) & 0x1f) == kDimTexture2D && tokens[i + 2] < 128)
+                texture2d[tokens[i + 2] / 32] |= 1u << (tokens[i + 2] % 32);
+            lastResourceDcl = i + n;
+        } else if (op == kOpDclIndexRange) {
+            Operand o;
+            if (n >= 2 && read_operand(tokens + i + 1, n - 1, o) && o.type == kResource) {
+                r.error = "a resource index range";
+                return r;
+            }
+        } else if (!is_declaration(op) && operands_of(tokens + i, n, ops) && !ops.empty()) {
+            const bool writes = ops[0].o.type == kOutput && ops[0].o.index0Immediate &&
+                                ops[0].o.index0 == options.slotReg && op != kOpRet && op != kOpRetc;
+            if (writes) {
+                ++slotWrites;
+                if (op == kOpLd && mask_of(ops[0]) == 0x1 && !slotAt) slotAt = i;
+            }
+            const bool sampleKind = op == kOpSample || op == kOpSampleB || op == kOpSampleL || op == kOpSampleD ||
+                                    op == kOpSampleC || op == kOpSampleCLz || op == 109 || (op >= 126 && op <= 128);
+            if (sampleKind && ops.size() >= 3 && ops[2].o.type == kResource && ops[2].o.index0Immediate &&
+                ops[2].o.index0 < 128 && (texture2d[ops[2].o.index0 / 32] >> (ops[2].o.index0 % 32) & 1)) {
+                const bool site =
+                    (op == kOpSample && ops.size() == 4) || ((op == kOpSampleB || op == kOpSampleL) && ops.size() == 5);
+                if (site && ops[3].o.type == kSampler && ops[3].o.index0Immediate && ops[2].o.index0 < 32 &&
+                    n + 24 <= kMaxInstructionLength)
+                    sites.push_back({i, op, ops[2].o.index0, ops});
+                else
+                    ++r.leftAlone;
+            }
+        }
+        i += n;
+    }
+    if (!firstInstruction) {
+        r.error = "no instructions";
+        return r;
+    }
+    if (!slotAt || slotWrites != 1) {
+        r.error = slotAt ? "the slot output is written more than once" : "no slot output (not a slot twin)";
+        return r;
+    }
+    if (sites.empty()) {
+        r.error = "no sample of a Texture2D";
+        return r;
+    }
+    if (sites.front().at < slotAt) {
+        r.error = "a sample before the slot's load";
+        return r;
+    }
+    const uint32_t tempW = temps, tempM = temps + 1;  // W: the slot word (x), the selector (y); M: the mask's look
+    const uint32_t threshold = std::bit_cast<uint32_t>(options.threshold),
+                   lodBias = std::bit_cast<uint32_t>(options.lodBias);
+    const auto scalar = [](std::vector<uint32_t>& out, uint32_t value) {
+        out.push_back(operand(1, 0, 0, kImm32, 0));
+        out.push_back(value);
+    };
+    const auto select = [](std::vector<uint32_t>& out, uint32_t reg, uint32_t component) {
+        out.push_back(operand(2, 2, component, kTemp, 1));
+        out.push_back(reg);
+    };
+    const std::vector<uint32_t> declarations = {
+        instruction(kOpDclResource, 4) | (kDimTexture2D << 11),
+        operand(0, 0, 0, kResource, 1),
+        options.maskResource,
+        kReturnTypeFloat | (kReturnTypeFloat << 4) | (kReturnTypeFloat << 8) | (kReturnTypeFloat << 12),
+        instruction(kOpDclResource, 4) | (kResourceDimensionBuffer << 11),
+        operand(0, 0, 0, kResource, 1),
+        options.selectorResource,
+        kReturnTypeUint | (kReturnTypeUint << 4) | (kReturnTypeUint << 8) | (kReturnTypeUint << 12)};
+    // After the slot's load (now into W.x): ld W.y, l(0, 0, 0, 0), t<selector>.xxxx
+    const std::vector<uint32_t> selector = {instruction(kOpLd, 10),
+                                            operand(2, 0, 0x2, kTemp, 1),
+                                            tempW,
+                                            operand(2, 0, 0, kImm32, 0),
+                                            0u,
+                                            0u,
+                                            0u,
+                                            0u,
+                                            operand(2, 1, swizzle(0, 0, 0, 0), kResource, 1),
+                                            options.selectorResource};
+    std::vector<uint32_t> write;  // before each ret: mov o<slot>.x, W.x
+    write.push_back(instruction(kOpMov, 5));
+    dst(write, kOutput, options.slotReg, 0x1);
+    src_temp(write, tempW, swizzle(0, 0, 0, 0));
+    // A site: if (W.y == reg) { M.x = the mask at the sample's coordinates and sampler, lodBias mips coarser;
+    // W.x |= M.x > threshold ? markBit : 0 }.
+    const auto site_code = [&](const Site& s) {
+        std::vector<uint32_t> c;
+        c.push_back(instruction(kOpIEq, 7));
+        dst(c, kTemp, tempM, 0x1);
+        select(c, tempW, 1);
+        scalar(c, s.reg);
+        c.push_back(instruction(kOpIf, 3) | (1u << 18));  // if_nz
+        select(c, tempM, 0);
+        // The game's texel offset (aoffimmi: its sample-controls extended token) counts in texels of the mip it samples:
+        // carried to a look at that same mip (no lodBias there), it lands on the same texel.
+        uint32_t controls = 0;
+        for (size_t e = 1; e < s.ops[0].at; ++e)  // (the extended tokens between the opcode and its operands)
+            if ((tokens[s.at + e] & 0x3f) == 1 /* sample controls */) controls = tokens[s.at + e] & ~(1u << 31);
+        const uint32_t siteBias = controls ? 0u : lodBias;
+        if (s.op != kOpSample) {  // M.x = its bias or LOD + siteBias
+            const Op& b = s.ops[4];
+            std::vector<uint32_t> add = {0};
+            dst(add, kTemp, tempM, 0x1);
+            add.insert(add.end(), tokens + s.at + b.at, tokens + s.at + b.at + b.len);
+            scalar(add, siteBias);
+            add[0] = instruction(kOpAdd, static_cast<uint32_t>(add.size()));
+            c.insert(c.end(), add.begin(), add.end());
+        }
+        std::vector<uint32_t> look = {0};
+        if (controls) look.push_back(controls);
+        dst(look, kTemp, tempM, 0x1);
+        const Op& coord = s.ops[1];
+        const Op& sampler = s.ops[3];
+        look.insert(look.end(), tokens + s.at + coord.at, tokens + s.at + coord.at + coord.len);
+        look.push_back(operand(2, 1, swizzle(0, 0, 0, 0), kResource, 1));
+        look.push_back(options.maskResource);
+        look.insert(look.end(), tokens + s.at + sampler.at, tokens + s.at + sampler.at + sampler.len);
+        if (s.op == kOpSample)
+            scalar(look, siteBias);
+        else
+            select(look, tempM, 0);
+        look[0] = instruction(s.op == kOpSampleL ? kOpSampleL : kOpSampleB, static_cast<uint32_t>(look.size())) |
+                  (controls ? 1u << 31 : 0u);
+        c.insert(c.end(), look.begin(), look.end());
+        c.push_back(instruction(kOpLt, 7));
+        dst(c, kTemp, tempM, 0x1);
+        scalar(c, threshold);
+        select(c, tempM, 0);
+        c.push_back(instruction(kOpAnd, 7));
+        dst(c, kTemp, tempM, 0x1);
+        select(c, tempM, 0);
+        scalar(c, options.markBit);
+        c.push_back(instruction(kOpOr, 7));
+        dst(c, kTemp, tempW, 0x1);
+        select(c, tempW, 0);
+        select(c, tempM, 0);
+        c.push_back(instruction(kOpEndIf, 1));
+        return c;
+    };
+    const size_t resourceAt = lastResourceDcl ? lastResourceDcl : globalFlagsEnd;
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    size_t next = 0;
+    for (size_t i = 2; i < length;) {
+        if (i == resourceAt) out.insert(out.end(), declarations.begin(), declarations.end());
+        if (i == firstInstruction && !tempsAt) out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        if (next < sites.size() && sites[next].at == i) {
+            const std::vector<uint32_t> c = site_code(sites[next]);
+            out.insert(out.end(), c.begin(), c.end());
+            const Site& s = sites[next++];
+            ++r.sites;
+            for (size_t e = 1; e < s.ops[0].at; ++e) r.offsetSites += (tokens[s.at + e] & 0x3f) == 1 ? 1 : 0;
+            r.registers |= 1u << s.reg;
+            if (r.samplers[s.reg] == 0xff)
+                r.samplers[s.reg] = static_cast<uint8_t>(std::min<uint32_t>(s.ops[3].o.index0, 0xfe));
+        }
+        if (op == kOpRet || op == kOpRetc) out.insert(out.end(), write.begin(), write.end());
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (i == tempsAt) out[start + 1] = temps + 2;
+        if (i == slotAt) {  // its destination: W.x instead of o<slot>.x
+            operands_of(tokens + i, n, ops);
+            out[start + ops[0].at] = operand(2, 0, 0x1, kTemp, 1);
+            out[start + ops[0].at + 1] = tempW;
+            out.insert(out.end(), selector.begin(), selector.end());
+        }
+        i += n;
+    }
+    if (resourceAt >= length) out.insert(out.end(), declarations.begin(), declarations.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
     return r;
 }
 

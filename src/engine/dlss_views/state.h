@@ -17,6 +17,7 @@
 #include "../dlss_math.h"
 #include "../fsr_upscale.h"
 #include "../ngx_dlss.h"
+#include "../screen_changes.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -284,6 +285,12 @@ struct State {
     unsigned long long resizeWaits = 0;  // views left as drawn while a new size settled (ensure, kResizeSettleMs)
     unsigned long long resizedFrame = 0;  // the frame a view's feature was last made again for a new size: one a frame
     unsigned long long objectViews = 0;  // views whose vectors took moving objects' motion (DlssPass::objectSlots)
+    // Screens' change marks (DlssPass::objectMarkBit): the pass, the views it ran on since the last line, said once.
+    ScreenMarkVectors marks;
+    ComPtr<ID3D11Texture2D> marksTrue[8];  // per view, its true vectors for DLSS-NR after the upscaler
+    unsigned marksTrueFailed[8][2] = {};   // the size that copy couldn't be made at (said once)
+    unsigned long long markViews = 0;
+    bool marksSaid = false, marksFsrSaid = false;
     unsigned long long evaluationsTotal = 0, stretchedTotal = 0;
     PassMatricesFn matrices = nullptr;  // the game's (dlss_set_matrices)
     unsigned matricesMissing[2] = {};   // per eye, its passes in a row given none (kMatricesMissingLimit: off)

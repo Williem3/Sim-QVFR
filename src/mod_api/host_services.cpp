@@ -697,6 +697,15 @@ const SqvfrExtNotice& notice_table() {
     return t;
 }
 
+const SqvfrExtScreenMarks& screen_marks_table() {
+    static const SqvfrExtScreenMarks t = [] {
+        SqvfrExtScreenMarks c = sqvfr::sized<SqvfrExtScreenMarks>();
+        c.want_twins = [](int32_t on) { simqvfr::mvs::mvr_probe_screen_mark_twins(on != 0); };
+        return c;
+    }();
+    return t;
+}
+
 const SqvfrExtMultiViewCounters& multi_view_counters_table() {
     static const SqvfrExtMultiViewCounters t = [] {
         SqvfrExtMultiViewCounters c = sqvfr::sized<SqvfrExtMultiViewCounters>();
@@ -728,6 +737,8 @@ const Extension kExtensions[] = {
     {SQVFR_EXT_NVAPI_SHADERS, SQVFR_EXT_NVAPI_SHADERS_VERSION, true,
      [] { return static_cast<const void*>(&nvapi_shaders_table()); }},
     {SQVFR_EXT_NOTICE, SQVFR_EXT_NOTICE_VERSION, true, [] { return static_cast<const void*>(&notice_table()); }},
+    {SQVFR_EXT_SCREEN_MARKS, SQVFR_EXT_SCREEN_MARKS_VERSION, true,
+     [] { return static_cast<const void*>(&screen_marks_table()); }},
 };
 
 // Once per mod and name, so a mod asking every frame doesn't fill the log.

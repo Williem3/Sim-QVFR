@@ -307,6 +307,36 @@ struct SlotOutput {
 
 SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOptions& options = {});
 
+// add_screen_mark is for a screen the game draws into as it runs (a car's dash: engine/screen_changes.h): a slot twin
+// (add_slot_output's) that also marks, in its slot word, the pixels where the screen's content changed since the frame
+// before. At each sample of a Texture2D (sample, sample_b, sample_l) the twin looks up the change mask bound at
+// `maskResource` with the sample's own coordinates and sampler, `lodBias` mips coarser (negative: finer; -1 by default:
+// half a pixel's footprint, measured best for still text beside a change: tests/ngx_dash_check.cpp; at a site with a
+// texel offset, at the game's own mip, where the offset means the same texels), when that texture's register is the one
+// a uint buffer at `selectorResource` names (its first element; any other value: no look). Above `threshold`, `markBit` is ORed into the slot word. The slot word is kept in a temp from
+// the slot's load on and written to o<slotReg>.x before each ret; the shader's colour and everything else it writes stay
+// as they were. Refused: not a pixel shader, no slot load (o<slotReg>.x written once by an ld), no such sample, the
+// mask's or the selector's register declared, shader model 5.1. Other samples of a 2D texture (sample_d, comparisons,
+// gathers) mark nothing (`leftAlone`).
+struct ScreenMarkOptions {
+    uint32_t slotReg = 1;
+    uint32_t maskResource = 126;
+    uint32_t selectorResource = 125;
+    uint32_t markBit = 0x8000;
+    float threshold = 0.002f;
+    float lodBias = -1.0f;
+};
+struct ScreenMark {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int sites = 0;           // samples now also looking the mask up
+    int leftAlone = 0;       // other samples of a 2D texture
+    int offsetSites = 0;     // sites with a texel offset (looked up at the game's own mip)
+    uint32_t registers = 0;  // bit t: texture register t (t0-t31) has a site
+    uint8_t samplers[32];    // per texture register, the sampler its first site uses (0xff: none)
+};
+ScreenMark add_screen_mark(const uint8_t* data, size_t size, const ScreenMarkOptions& options = {});
+
 // A vertex shader that writes a normal's world-space x, y, z into the .z of its outputs TEXCOORD<first>, +1, +2 (one
 // register's x, y, z each: `mov o5.z, r3.x`, `mov o6.z, r3.y`, `mov o7.z, r3.z`), the layout add_slot_output's
 // normal reads. False: another layout, or not a vertex shader.

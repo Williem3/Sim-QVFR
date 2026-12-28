@@ -8,6 +8,7 @@
 namespace simqvfr::ngx::test_hooks {
 inline std::atomic<bool> refuseStart{false};
 inline std::atomic<unsigned> shutdownCalls{0};
+inline std::atomic<EvaluateHookForTests> fake{nullptr};
 }  // namespace simqvfr::ngx::test_hooks
 
 #ifdef SIM_QVFR_NGX
@@ -74,6 +75,10 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, const wchar_t* dataFo
         why = "refused for a test";
         return false;
     }
+    if (test_hooks::fake.load()) {
+        started = tried = true;
+        return true;
+    }
     if (tried) {
         why = failure;
         return started;
@@ -126,6 +131,10 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, const wchar_t* dataFo
 Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
                 unsigned outputHeight, bool depthInverted, int preset, unsigned& result, bool hdr) {
     result = static_cast<unsigned>(NVSDK_NGX_Result_Fail);
+    if (test_hooks::fake.load() && renderWidth && renderHeight) {
+        result = 0;
+        return new Feature;
+    }
     if (!started || !params || !renderWidth || !renderHeight || renderWidth > outputWidth || renderHeight > outputHeight)
         return nullptr;
     if (testRefuseWidth && renderWidth == testRefuseWidth && (testRefusePreset < 0 || testRefusePreset == preset)) {
@@ -183,6 +192,11 @@ void release(Feature* feature) {
 
 bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& v, unsigned& result) {
     result = static_cast<unsigned>(NVSDK_NGX_Result_Fail);
+    if (const EvaluateHookForTests hook = test_hooks::fake.load()) {
+        hook(context, v);
+        result = 0;
+        return feature != nullptr;
+    }
     if (!started || !params || !feature || !feature->handle)
         return false;
     NVSDK_NGX_D3D11_DLSS_Eval_Params e{};
@@ -207,8 +221,7 @@ bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& 
 
 void shutdown(ID3D11Device* device) {
     ++test_hooks::shutdownCalls;
-    if (started)
-        NVSDK_NGX_D3D11_Shutdown1(device);
+    if (started && !test_hooks::fake.load()) NVSDK_NGX_D3D11_Shutdown1(device);
     started = tried = false;  // a later session starts it again
     failure.clear();
     params = nullptr;
@@ -229,16 +242,23 @@ struct Feature {};
 
 bool built_in() { return false; }
 bool start(ID3D11Device*, const wchar_t*, const wchar_t*, std::string& why) {
+    if (test_hooks::fake.load()) return true;
     why = "this build has no NGX SDK (CMake: NGX_SDK_DIR)";
     return false;
 }
 Feature* create(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned, bool, int, unsigned& result, bool) {
     result = 0;
-    return nullptr;
+    return test_hooks::fake.load() ? new Feature : nullptr;
 }
-void release(Feature*) {}
-bool evaluate(ID3D11DeviceContext*, Feature*, const Evaluation&, unsigned& result) {
+void release(Feature* feature) {
+    delete feature;
+}
+bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& v, unsigned& result) {
     result = 0;
+    if (const EvaluateHookForTests hook = test_hooks::fake.load()) {
+        hook(context, v);
+        return feature != nullptr;
+    }
     return false;
 }
 void shutdown(ID3D11Device*) {
@@ -251,6 +271,10 @@ void refuse_for_tests(unsigned, int) {}
 #endif
 
 namespace simqvfr::ngx {
+
+void fake_for_tests(EvaluateHookForTests hook) {
+    test_hooks::fake.store(hook);
+}
 
 void refuse_start_for_tests(bool refuse) {
     test_hooks::refuseStart.store(refuse);
