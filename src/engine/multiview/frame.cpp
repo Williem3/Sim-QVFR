@@ -283,8 +283,8 @@ float focus_mip_frame(const Geometry& g) {
     return mip;
 }
 
-// [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads at the live
-// share (0: at the launch layout, as before that fix).
+// [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads and screen
+// reads by an index at the live share (0: at the launch layout, as before those fixes).
 std::atomic<bool> liveMaskFix{true};
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): the focus twins' screen-tile lookups at the live share
 // (row 15.xy; 0: at the launch layout, as before that fix).
@@ -446,6 +446,23 @@ void frame(const Geometry& given) {
                 static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(lookups),
                 static_cast<unsigned long long>(lookupsLeft), static_cast<unsigned long long>(shadersLeft),
                 static_cast<unsigned long long>(strays));
+        }
+    }
+    if (n % kTileSummaryFrames == 0) {  // (the twins' screen reads so far: a line when they changed)
+        uint64_t shaders = 0, reads = 0, shadersLeft = 0, left = 0, alike = 0, notAtPos = 0;
+        read_counts(shaders, reads, shadersLeft, left, alike, notAtPos);
+        static uint64_t readsSaid = 0;
+        if (const uint64_t sum =
+                shaders + (reads << 12) + (shadersLeft << 28) + (left << 36) + (alike << 44) + (notAtPos << 56);
+            sum != readsSaid) {
+            readsSaid = sum;
+            logf(
+                "d3d12 multiview: live mask fix: twins so far: %llu pixel shader(s) with screen reads by an index, "
+                "%llu read(s) rewritten, %llu read(s) left (in %llu shader(s)), %llu looked alike, %llu not at the "
+                "position",
+                static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(reads),
+                static_cast<unsigned long long>(left), static_cast<unsigned long long>(shadersLeft),
+                static_cast<unsigned long long>(alike), static_cast<unsigned long long>(notAtPos));
         }
     }
     static_assert(dxil::kMaskSlots <= 4 * (dxil::kTileLiveRow - dxil::kMaskValueRow),

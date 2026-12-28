@@ -22,5 +22,9 @@ void census_frame(uint64_t n);
 void log_hook_times();
 // Screen tiles (twin_shaders): the pixel shaders with lookups rewritten and their lookups, those with some left.
 void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, uint64_t& lookupsLeft, uint64_t& strays);
+// Screen reads (twin_shaders): the pixel shaders with reads by an index rewritten, their reads, those with some left,
+// reads left, looked alike, not at the position.
+void read_counts(uint64_t& shaders, uint64_t& reads, uint64_t& shadersLeft, uint64_t& left, uint64_t& alike,
+                 uint64_t& notAtPos);
 
 }  // namespace simqvfr::mv12

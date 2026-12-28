@@ -377,7 +377,7 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
     // (a producer: row 15.zw too; screen tiles: 15.xy)
-    return o.screenMasks || o.maskProducer || o.screenTiles ? kMaskRows : kRemapRows;
+    return o.screenMasks || o.maskProducer || o.screenTiles || o.screenReads ? kMaskRows : kRemapRows;
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -900,6 +900,46 @@ struct MaskSite {
     std::vector<std::pair<size_t, int>> users;  // its extractvalue lines (components 0-3)
 };
 
+// A bindless handle's index traced to a constant-buffer value, with only the range's own first register
+// (read.srvLower) added (once) and DXC's clamp (select of the value or 0 by a compare of it): its buffer and
+// register.component into `read`, the value as the buffer holds it into `index`. Any other arithmetic: false.
+bool cbuffer_index(const Module& m, const Entry& e, const Fn& fn, const std::string& handleIndex, MaskRead& read,
+                   std::string& index) {
+    std::string v = handleIndex;
+    bool found = false, based = false;
+    for (int depth = 0; depth < 8 && !found; ++depth) {
+        const auto d = fn.inst(v);
+        if (!d) break;
+        if (d->op == "add" && d->args.size() == 2 && !based &&
+            ((is_literal(d->args[1]) && std::atoll(d->args[1].c_str()) == read.srvLower) ||
+             (is_literal(d->args[0]) && std::atoll(d->args[0].c_str()) == read.srvLower))) {
+            v = is_literal(d->args[1]) ? d->args[0] : d->args[1];
+            based = true;
+        } else if (d->op == "select" && d->args.size() == 3 && !is_literal(d->args[1]) && d->args[2] == "0") {
+            const auto cmp = fn.inst(d->args[0]);  // (DXC's clamp: a compare of the value itself)
+            if (!cmp || cmp->op != "icmp" ||
+                std::find(cmp->args.begin(), cmp->args.end(), d->args[1]) == cmp->args.end())
+                break;
+            v = d->args[1];
+        } else if (d->op == "extractvalue" && d->args.size() == 2) {
+            const auto load = fn.inst(d->args[0]);
+            if (!load || load->fn != "dx.op.cbufferLoadLegacy.i32" || load->args.size() != 3 ||
+                !is_literal(load->args[2]))
+                break;
+            const auto cb = handle_of(fn, load->args[1]);
+            long long n = 0;
+            if (!cb || cb->cls != 2 || !range_binding(m, e, 2, cb->range, read.cbSpace, read.cbReg, n)) break;
+            read.reg = std::atoi(load->args[2].c_str());
+            read.comp = std::atoi(d->args[1].c_str());
+            index = v;
+            found = true;
+        } else {
+            break;
+        }
+    }
+    return found && (based || read.srvLower == 0);
+}
+
 // Every read of the shape; `skipped` says why a read of nearly that shape was left (the first few).
 void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn& fn, int posId,
                      std::vector<MaskSite>& out, std::string& skipped) {
@@ -960,41 +1000,7 @@ void find_mask_sites(const Module& m, const Entry& e, const Body& body, const Fn
             skip("a screen-space read whose range isn't a bindless one");
             continue;
         }
-        // The index: a constant-buffer value, with only the range's own first register added (once) and DXC's clamp
-        // (select of the value or 0 by a compare of it); any other arithmetic leaves the read the game's.
-        std::string v = h->index;
-        bool found = false, based = false;
-        for (int depth = 0; depth < 8 && !found; ++depth) {
-            const auto d = fn.inst(v);
-            if (!d) break;
-            if (d->op == "add" && d->args.size() == 2 && !based &&
-                ((is_literal(d->args[1]) && std::atoll(d->args[1].c_str()) == s.read.srvLower) ||
-                 (is_literal(d->args[0]) && std::atoll(d->args[0].c_str()) == s.read.srvLower))) {
-                v = is_literal(d->args[1]) ? d->args[0] : d->args[1];
-                based = true;
-            } else if (d->op == "select" && d->args.size() == 3 && !is_literal(d->args[1]) && d->args[2] == "0") {
-                const auto cmp = fn.inst(d->args[0]);  // (DXC's clamp: a compare of the value itself)
-                if (!cmp || cmp->op != "icmp" ||
-                    std::find(cmp->args.begin(), cmp->args.end(), d->args[1]) == cmp->args.end())
-                    break;
-                v = d->args[1];
-            } else if (d->op == "extractvalue" && d->args.size() == 2) {
-                const auto load = fn.inst(d->args[0]);
-                if (!load || load->fn != "dx.op.cbufferLoadLegacy.i32" || load->args.size() != 3 ||
-                    !is_literal(load->args[2]))
-                    break;
-                const auto cb = handle_of(fn, load->args[1]);
-                long long n = 0;
-                if (!cb || cb->cls != 2 || !range_binding(m, e, 2, cb->range, s.read.cbSpace, s.read.cbReg, n)) break;
-                s.read.reg = std::atoi(load->args[2].c_str());
-                s.read.comp = std::atoi(d->args[1].c_str());
-                s.index = v;
-                found = true;
-            } else {
-                break;
-            }
-        }
-        if (!found || (!based && s.read.srvLower != 0)) {
+        if (!cbuffer_index(m, e, fn, h->index, s.read, s.index)) {
             skip("a screen-space read whose index isn't a constant-buffer value plus its range's first register");
             continue;
         }
@@ -1507,6 +1513,447 @@ bool live_mask_coords(Module& m, const std::vector<MaskSite>& masks, Builder& b,
     }
     r.notes +=
         "screen masks: " + std::to_string(n) + " game read(s) at the live region's coordinates in a focus view; ";
+    return true;
+}
+
+// ---- screen reads (Options::screenReads): a texture by its index at SV_Position / k plus anything ----
+
+// A value's place on the way from SV_Position to a sample's coordinate: the raw position (an axis), a screen UV of one
+// axis (pos / k or pos x k, then offsets, selects, phis and clamps of it: `root` names its pos / k, `moved` past it),
+// or position-derived some other way.
+struct ScreenValue {
+    enum Kind { kPos, kScreen, kOther } kind = kOther;
+    int axis = 0;
+    int root = -1;
+    bool moved = false;
+};
+struct ScreenRoot {
+    bool div = true;  // pos / k (else pos x k)
+    std::string k;
+    size_t kLine = 0;
+    // k as a constant buffer's float (row.comp of the buffer `handle`, made in the entry block): read again where
+    // it's needed (k's own line may not dominate the read: ACE loads its target size after a branch)
+    std::string handle;
+    int row = -1, comp = -1;
+    bool entry = false;  // k's own line in the entry block (it dominates every read)
+};
+struct ScreenRead {
+    size_t line = 0;
+    int opcode = 0;
+    int root[2] = {-1, -1};
+    bool moved = false;
+    MaskRead read;
+};
+struct ScreenReads {
+    std::vector<ScreenRoot> roots;
+    std::vector<ScreenRead> reads;
+    int left = 0, alike = 0, notAtPos = 0;
+    std::string why;
+};
+
+// A phi's incoming values ("phi float [ %a, %1 ], [ %b, %2 ]").
+std::vector<std::string> phi_values(const std::string& rhs) {
+    std::vector<std::string> out;
+    for (size_t at = rhs.find('['); at != std::string::npos; at = rhs.find('[', at + 1)) {
+        const size_t comma = rhs.find(',', at);
+        if (comma == std::string::npos) break;
+        out.push_back(trim(rhs.substr(at + 1, comma - at - 1)));
+    }
+    return out;
+}
+
+// Every sample in the body (opcodes 60-65; gathers counted) by the kind of its coordinates. `maskLines`: reads the mask
+// rule rewrites (left to it).
+ScreenReads find_screen_reads(const Module& m, const Entry& e, const Body& body, const Fn& fn, int posId,
+                              const std::set<size_t>& maskLines) {
+    ScreenReads out;
+    auto note = [&](int& count, const std::string& why) {
+        ++count;
+        if (out.why.size() < 300 && out.why.find(why) == std::string::npos)
+            out.why += (out.why.empty() ? "" : "; ") + why;
+    };
+    std::map<std::string, ScreenValue> val;
+    std::map<std::string, int> rootOf;  // "div|%k" -> its place in out.roots
+    auto get = [&](const std::string& v) -> const ScreenValue* {
+        const auto it = val.find(v);
+        return it == val.end() ? nullptr : &it->second;
+    };
+    auto root_of = [&](bool div, const std::string& k) {
+        const std::string key = (div ? "div|" : "mul|") + k;
+        if (const auto it = rootOf.find(key); it != rootOf.end()) return it->second;
+        const auto d = fn.def.find(k);
+        out.roots.push_back({div, k, d == fn.def.end() ? 0 : d->second});
+        return rootOf[key] = static_cast<int>(out.roots.size()) - 1;
+    };
+    // (two screen values joined: the same axis and pos / k, else position-derived some other way)
+    auto join = [](const ScreenValue& a, const ScreenValue& b) {
+        if (a.kind != ScreenValue::kScreen || b.kind != ScreenValue::kScreen || a.axis != b.axis || a.root != b.root)
+            return ScreenValue{};
+        ScreenValue j = a;
+        j.moved = true;
+        return j;
+    };
+    // Each defining line: its value and the operands that carry a value (a select's condition and what a read returns
+    // don't: they aren't the coordinate).
+    struct Def {
+        std::string lhs, rhs;
+        Inst in;
+        bool phi = false, read = false;
+        std::vector<std::string> ins;
+    };
+    std::vector<Def> defs;
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const std::string t = trim(m.lines[i]);
+        if (t.size() < 2 || t[0] != '%') continue;
+        const size_t eq = t.find(" = ");
+        if (eq == std::string::npos) continue;
+        Def d;
+        d.lhs = t.substr(0, eq);
+        d.rhs = t.substr(eq + 3);
+        d.phi = starts_with(d.rhs, "phi ");
+        if (d.phi) {
+            d.ins = phi_values(d.rhs);
+        } else {
+            d.in = parse_inst(d.rhs);
+            d.ins = d.in.args;
+            if (d.in.op == "call" && !d.ins.empty()) d.ins.erase(d.ins.begin());
+            if (d.in.op == "select" && d.ins.size() == 3) d.ins.erase(d.ins.begin());
+            d.read = d.in.op == "call" &&
+                     (starts_with(d.in.fn, "dx.op.sample") || starts_with(d.in.fn, "dx.op.textureLoad") ||
+                      starts_with(d.in.fn, "dx.op.textureGather") || starts_with(d.in.fn, "dx.op.bufferLoad") ||
+                      starts_with(d.in.fn, "dx.op.rawBufferLoad"));
+        }
+        defs.push_back(std::move(d));
+    }
+    // First the values derived from SV_Position.xy at all, then what each is: a value waits until its operands
+    // from the position are known (a phi takes those known so far and goes up as more are).
+    std::set<std::string> tainted;
+    for (const Def& d : defs)
+        if (!d.phi && d.in.fn == "dx.op.loadInput.f32" && d.in.args.size() == 5 &&
+            int_of(d.in.args[1]).value_or(-1) == posId && int_of(d.in.args[3]).value_or(9) < 2)
+            tainted.insert(d.lhs);
+    for (bool again = true; again;) {
+        again = false;
+        for (const Def& d : defs)
+            if (!d.read && !tainted.count(d.lhs) &&
+                std::any_of(d.ins.begin(), d.ins.end(), [&](const std::string& a) { return tainted.count(a) > 0; }))
+                again = tainted.insert(d.lhs).second || again;
+    }
+    // (the lattice: unknown < a screen value < anything else; a value only goes up)
+    auto raise = [](const ScreenValue& had, const ScreenValue& now) {
+        if (had.kind == ScreenValue::kOther || now.kind == ScreenValue::kOther) return ScreenValue{};
+        if (had.kind != now.kind || had.axis != now.axis || had.root != now.root) return ScreenValue{};
+        ScreenValue j = had;
+        j.moved = had.moved || now.moved;
+        return j;
+    };
+    for (int pass = 0; pass < 64; ++pass) {
+        bool changed = false;
+        for (const Def& d : defs) {
+            if (!tainted.count(d.lhs)) continue;
+            const Inst& in = d.in;
+            const std::vector<std::string>& ins = d.ins;
+            std::optional<ScreenValue> now;
+            auto T = [&](const std::string& a) { return tainted.count(a) > 0; };
+            if (d.phi || in.op == "select") {
+                // (screen values of one axis and pos / k, or undef; a value not from the position beside them: not
+                // the form)
+                bool any = false, other = false;
+                ScreenValue acc;
+                for (const std::string& v : ins) {
+                    if (v == "undef") continue;
+                    if (!T(v)) {
+                        other = true;
+                        continue;
+                    }
+                    const ScreenValue* sv = get(v);
+                    if (!sv) continue;  // (not known yet)
+                    acc = any ? join(acc, *sv) : *sv;
+                    any = true;
+                }
+                if (!any) continue;
+                now = other || acc.kind != ScreenValue::kScreen ? ScreenValue{} : acc;
+                if (now->kind == ScreenValue::kScreen) now->moved = true;
+            } else {
+                if (std::any_of(ins.begin(), ins.end(), [&](const std::string& a) { return T(a) && !get(a); }) &&
+                    !(in.fn == "dx.op.loadInput.f32"))
+                    continue;  // (an operand from the position not known yet)
+                const long long dxop = in.op == "call" && !in.args.empty() ? int_of(in.args[0]).value_or(-1) : -1;
+                if (in.fn == "dx.op.loadInput.f32") {
+                    now = ScreenValue{ScreenValue::kPos, static_cast<int>(int_of(in.args[3]).value_or(0)), -1, false};
+                } else if ((in.op == "fpext" || in.op == "fptrunc") && ins.size() == 1) {
+                    now = *get(ins[0]);
+                } else if ((in.op == "fdiv" || in.op == "fmul") && ins.size() == 2) {
+                    const ScreenValue *a = get(ins[0]), *b = get(ins[1]);
+                    const bool posA = a && a->kind == ScreenValue::kPos && !T(ins[1]) && !is_literal(ins[1]);
+                    const bool posB =
+                        in.op == "fmul" && b && b->kind == ScreenValue::kPos && !T(ins[0]) && !is_literal(ins[0]);
+                    if (posA || posB)
+                        now = ScreenValue{ScreenValue::kScreen, (posA ? a : b)->axis,
+                                          root_of(in.op == "fdiv", ins[posA ? 1 : 0]), false};
+                    else
+                        now = ScreenValue{};
+                } else if ((in.op == "fadd" || in.op == "fsub") && ins.size() == 2) {
+                    const ScreenValue *a = get(ins[0]), *b = get(ins[1]);
+                    if (a && a->kind == ScreenValue::kScreen && !T(ins[1]))
+                        now = *a;
+                    else if (in.op == "fadd" && b && b->kind == ScreenValue::kScreen && !T(ins[0]))
+                        now = *b;
+                    else
+                        now = ScreenValue{};
+                    now->moved = now->kind == ScreenValue::kScreen;
+                } else if (in.fn == "dx.op.tertiary.f32" && dxop == 46 && ins.size() == 3) {  // FMad: a x b + c
+                    const ScreenValue* c = get(ins[2]);
+                    if (c && c->kind == ScreenValue::kScreen && !T(ins[0]) && !T(ins[1]))
+                        now = *c;
+                    else
+                        now = ScreenValue{};
+                    now->moved = now->kind == ScreenValue::kScreen;
+                } else if (in.fn == "dx.op.binary.f32" && (dxop == 35 || dxop == 36) && ins.size() == 2) {
+                    const ScreenValue *a = get(ins[0]), *b = get(ins[1]);  // FMax, FMin: a clamp
+                    now = a && b ? join(*a, *b) : *(a ? a : b);
+                    if (now->kind != ScreenValue::kScreen) now = ScreenValue{};
+                    now->moved = now->kind == ScreenValue::kScreen;
+                } else if (in.fn == "dx.op.unary.f32" && dxop == 7 && ins.size() == 1) {  // Saturate
+                    now = *get(ins[0]);
+                    if (now->kind != ScreenValue::kScreen) now = ScreenValue{};
+                    now->moved = now->kind == ScreenValue::kScreen;
+                } else {
+                    now = ScreenValue{};
+                }
+            }
+            const ScreenValue* had = get(d.lhs);
+            const ScreenValue next = had ? raise(*had, *now) : *now;
+            if (had && had->kind == next.kind && had->axis == next.axis && had->root == next.root &&
+                had->moved == next.moved)
+                continue;
+            val[d.lhs] = next;
+            changed = true;
+        }
+        if (!changed) break;
+    }
+    const std::vector<std::string> labels = block_labels(m, body);
+    const std::string entry = labels[body.begin];
+    std::vector<std::pair<MaskRead, size_t>> plain;  // reads by an index at a UV not from the position
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 5 || c->lhs.empty()) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        const bool gather = op == 73 || op == 74;
+        if (!(is_sample_op(op) && starts_with(c->fn, "dx.op.sample")) &&
+            !(gather && starts_with(c->fn, "dx.op.textureGather")))
+            continue;
+        const ScreenValue* x = get(last_word_of(c->args[3]));
+        const ScreenValue* y = get(last_word_of(c->args[4]));
+        MaskRead read;
+        std::string index;
+        auto indexed = [&] {
+            const auto h = handle_of(fn, last_word_of(c->args[1]));
+            long long count = 0;
+            return h && h->cls == 0 && !is_literal(h->index) &&
+                   range_binding(m, e, 0, h->range, read.srvSpace, read.srvLower, count) && count != 1 &&
+                   cbuffer_index(m, e, fn, h->index, read, index);
+        };
+        if (!x && !y) {
+            if (indexed()) plain.push_back({read, i});
+            continue;
+        }
+        if (maskLines.count(i)) continue;
+        const bool form = x && y && x->kind == ScreenValue::kScreen && y->kind == ScreenValue::kScreen &&
+                          x->axis == 0 && y->axis == 1;
+        if (!form) {
+            note(out.alike, "a read at a position-derived coordinate other than pos / size plus an offset");
+            continue;
+        }
+        if (gather) {
+            note(out.alike, "a gather at a screen UV (its 2 x 2 texels can't be clamped to the region)");
+            continue;
+        }
+        if (last_word_of(c->args[5]) != "undef") {
+            note(out.alike, "a screen read of a texture that isn't 2D");
+            continue;
+        }
+        if (!indexed()) {
+            note(out.alike, "a screen read of a texture not by a constant buffer's index");
+            continue;
+        }
+        bool sized = true;
+        for (const int ri : {x->root, y->root}) {
+            ScreenRoot& t = out.roots[static_cast<size_t>(ri)];
+            t.entry = t.kLine && labels[t.kLine] == entry;
+            if (const auto ev = fn.inst(t.k); ev && ev->op == "extractvalue" && ev->args.size() == 2)
+                if (const auto ld = fn.inst(ev->args[0]);
+                    ld && ld->fn == "dx.op.cbufferLoadLegacy.f32" && ld->args.size() == 3 && is_literal(ld->args[2]))
+                    if (const auto hd = fn.def.find(ld->args[1]); hd != fn.def.end() && labels[hd->second] == entry) {
+                        t.handle = ld->args[1];
+                        t.row = static_cast<int>(int_of(ld->args[2]).value_or(-1));
+                        t.comp = static_cast<int>(int_of(ev->args[1]).value_or(-1));
+                    }
+            sized = sized && (t.entry || (t.row >= 0 && t.comp >= 0 && t.comp < 4));
+        }
+        if (!sized) {
+            note(out.left, "a screen read whose target size is neither made in the entry block nor a constant");
+            continue;
+        }
+        ScreenRead s;
+        s.line = i;
+        s.opcode = op;
+        s.root[0] = x->root;
+        s.root[1] = y->root;
+        s.moved = x->moved || y->moved;
+        s.read = read;
+        out.reads.push_back(s);
+    }
+    for (const auto& [read, line] : plain)
+        if (std::any_of(out.reads.begin(), out.reads.end(), [&](const ScreenRead& s) {
+                return s.read.cbSpace == read.cbSpace && s.read.cbReg == read.cbReg && s.read.reg == read.reg &&
+                       s.read.comp == read.comp;
+            }))
+            note(out.notAtPos, "a read by the same index at a UV not from the position");
+    return out;
+}
+
+// A call's operands at `args` (by place) given new values: each operand keeps its type, its value replaced.
+bool replace_call_args(std::string& line, const std::map<size_t, std::string>& args) {
+    const size_t at = line.find("@dx.op.");
+    const size_t open = at == std::string::npos ? at : line.find('(', at);
+    if (open == std::string::npos) return false;
+    std::vector<std::pair<size_t, size_t>> spans;  // each operand's [begin, end)
+    int depth = 0;
+    size_t from = open + 1, close = std::string::npos;
+    for (size_t i = open; i < line.size() && close == std::string::npos; ++i) {
+        const char ch = line[i];
+        if (ch == '(' || ch == '[' || ch == '{' || ch == '<') ++depth;
+        if (ch == ')' || ch == ']' || ch == '}' || ch == '>') {
+            if (--depth == 0) {
+                spans.push_back({from, i});
+                close = i;
+            }
+        }
+        if (ch == ',' && depth == 1) {
+            spans.push_back({from, i});
+            from = i + 1;
+        }
+    }
+    if (close == std::string::npos) return false;
+    for (auto it = args.rbegin(); it != args.rend(); ++it) {
+        if (it->first >= spans.size()) return false;
+        const auto [b, e] = spans[it->first];
+        const std::string a = line.substr(b, e - b);
+        const size_t end = a.find_last_not_of(' ');
+        const size_t word = end == std::string::npos ? std::string::npos : a.rfind(' ', end);
+        if (word == std::string::npos) return false;
+        line.replace(b + word + 1, end - word, it->second);
+    }
+    return true;
+}
+
+// Each screen read, in a focus view while live: its coordinates c x the share (c - c x row 15.z / w), at most the
+// region's last texel centre at its mip (share - 2^lod / 2k for pos / k: where the launch size's clamp at the
+// target's edge would hold the read); SampleGrad's gradients x the share too. The eyes, and an axis at the launch
+// size (15.z / w 0), read c exactly. Run after every other rule that rewrites the line (the mip bias).
+bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows& rows, const std::string& focus,
+                       Edit& edit, std::vector<std::string>& decls, IrEdit& r) {
+    if (sr.reads.empty()) return true;
+    std::string share[2], on[2];
+    for (int a = 0; a < 2; ++a) {
+        const std::string z = rows.v[kProducerLiveRow][2 + a];
+        share[a] = b.emit("rs", "fsub float 1.000000e+00, " + z);
+        on[a] = b.emit("ron", "and i1 " + focus + ", " + b.emit("rnz", "fcmp une float " + z + ", 0.000000e+00"));
+    }
+    // Half a texel of a root's target at mip 0 (0.5 / k, or 0.5 x k): once after k where k dominates every read,
+    // else at the read from k's constant again.
+    auto half_of = [&](const ScreenRoot& t, const std::string& k, std::vector<std::string>& lines) {
+        const std::string h = b.tmp("rh");
+        lines.push_back("  " + h + " = " +
+                        (t.div ? "fdiv float 5.000000e-01, " + k : "fmul float " + k + ", 5.000000e-01"));
+        return h;
+    };
+    std::map<int, std::string> half;
+    for (const ScreenRead& s : sr.reads)
+        for (const int root : s.root) {
+            const ScreenRoot& t = sr.roots[static_cast<size_t>(root)];
+            if (!half.count(root) && t.entry) half[root] = half_of(t, t.k, edit.after[t.kLine]);
+        }
+    int n = 0, moved = 0;
+    for (const ScreenRead& s : sr.reads) {
+        const auto was = edit.replace.find(s.line);
+        if (was != edit.replace.end() && !was->second) continue;
+        std::string line = was != edit.replace.end() ? *was->second : m.lines[s.line];
+        const auto c = parse_call(line, "dx.op.sample");
+        if (!c || c->args.size() < 11) {
+            r.error = "a screen read not in the expected form (its live coordinates)";
+            return false;
+        }
+        std::vector<std::string>& pre = edit.before[s.line];
+        std::string mip;  // (SampleLevel: 2^max(lod, 0), the texel at its mip)
+        if (s.opcode == 62) {
+            const std::string lod = b.tmp("rl"), ex = b.tmp("re");
+            pre.push_back("  " + lod + " = call float @dx.op.binary.f32(i32 35, float " + value_of(c->args[10]) +
+                          ", float 0.000000e+00)");
+            pre.push_back("  " + ex + " = call float @dx.op.unary.f32(i32 21, float " + lod + ")");
+            mip = ex;
+        }
+        std::map<size_t, std::string> to;
+        for (int a = 0; a < 2; ++a) {
+            const std::string v = value_of(c->args[3 + static_cast<size_t>(a)]);
+            const std::string z = rows.v[kProducerLiveRow][2 + a];
+            const ScreenRoot& t = sr.roots[static_cast<size_t>(s.root[a])];
+            std::string h;
+            if (t.entry) {
+                h = half[s.root[a]];
+            } else {
+                const std::string ld = b.tmp("rk"), kv = b.tmp("rkv");
+                pre.push_back("  " + ld + " = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, " +
+                              "%dx.types.Handle " + t.handle + ", i32 " + std::to_string(t.row) + ")");
+                pre.push_back("  " + kv + " = extractvalue %dx.types.CBufRet.f32 " + ld + ", " +
+                              std::to_string(t.comp));
+                h = half_of(t, kv, pre);
+            }
+            if (!mip.empty()) {
+                const std::string hm = b.tmp("rm");
+                pre.push_back("  " + hm + " = fmul float " + h + ", " + mip);
+                h = hm;
+            }
+            const std::string lp = b.tmp("rp"), lv = b.tmp("rv"), lim = b.tmp("rx"), lc = b.tmp("rc"),
+                              out = b.tmp("rn");
+            pre.push_back("  " + lp + " = fmul float " + v + ", " + z);
+            pre.push_back("  " + lv + " = fsub float " + v + ", " + lp);
+            pre.push_back("  " + lim + " = fsub float " + share[a] + ", " + h);
+            pre.push_back("  " + lc + " = call float @dx.op.binary.f32(i32 36, float " + lv + ", float " + lim + ")");
+            pre.push_back("  " + out + " = select i1 " + on[a] + ", float " + lc + ", float " + v);
+            to[3 + static_cast<size_t>(a)] = out;
+            if (s.opcode == 63 && c->args.size() >= 16)  // (SampleGrad: ddx and ddy of this axis x the share)
+                for (const size_t g : {static_cast<size_t>(10 + a), static_cast<size_t>(13 + a)}) {
+                    const std::string gv = value_of(c->args[g]), gp = b.tmp("rgp"), gs = b.tmp("rgs"), go = b.tmp("rg");
+                    pre.push_back("  " + gp + " = fmul float " + gv + ", " + z);
+                    pre.push_back("  " + gs + " = fsub float " + gv + ", " + gp);
+                    pre.push_back("  " + go + " = select i1 " + on[a] + ", float " + gs + ", float " + gv);
+                    to[g] = go;
+                }
+        }
+        if (!replace_call_args(line, to)) {
+            r.error = "a screen read's coordinates not found (its live coordinates)";
+            return false;
+        }
+        edit.replace[s.line] = line;
+        r.readsAt.push_back(s.read);
+        ++n;
+        moved += s.moved ? 1 : 0;
+    }
+    if (n && !m.has("@dx.op.binary.f32(") && std::none_of(decls.begin(), decls.end(), [](const std::string& l) {
+            return l.find("@dx.op.binary.f32(") != std::string::npos;
+        }))
+        decls.push_back("declare float @dx.op.binary.f32(i32, float, float) nounwind readnone");
+    if (n && !m.has("@dx.op.unary.f32(") && std::none_of(decls.begin(), decls.end(), [](const std::string& l) {
+            return l.find("@dx.op.unary.f32(") != std::string::npos;
+        }))
+        decls.push_back("declare float @dx.op.unary.f32(i32, float) nounwind readnone");
+    r.readsLive = n;
+    r.readsMoved = moved;
+    r.notes += "screen reads: " + std::to_string(n) + " read(s) by an index at the live share in a focus view (" +
+               std::to_string(moved) + " past pos / size: an offset, a select or a clamp)" +
+               (r.readsLeft ? ", " + std::to_string(r.readsLeft) + " left (" + r.readsWhy + ")" : std::string()) + "; ";
     return true;
 }
 
@@ -3419,6 +3866,22 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         if ((o.screenMasks || o.maskProducer) && !rangeHandles)
             r.notes += "screen masks: shader model 6.6 handles not traced: no mask rule; ";
+        ScreenReads screen;  // (screen reads: a texture by its index at SV_Position / k plus anything)
+        if (o.screenReads && readsXy && rangeHandles) {
+            std::set<size_t> maskLines;
+            for (const MaskSite& ms : masks) maskLines.insert(ms.line);
+            screen = find_screen_reads(m, e, body, fn, pos->id, maskLines);
+        }
+        if (o.screenReads && readsXy && !rangeHandles)
+            r.notes += "screen reads: shader model 6.6 handles not traced: no screen-read rule; ";
+        r.readsLeft = screen.left;
+        r.readsAlike = screen.alike;
+        r.readsNotAtPos = screen.notAtPos;
+        r.readsWhy = screen.why;
+        if (screen.reads.empty() && (screen.left || screen.alike || screen.notAtPos))
+            r.notes += "screen reads: " + std::to_string(screen.left) + " left, " + std::to_string(screen.alike) +
+                       " looked alike, " + std::to_string(screen.notAtPos) + " not at the position (" + screen.why +
+                       "); ";
         TileLookups tiles;  // (screen tiles: the pixel / 16 lookups of a tile list)
         if (o.screenTiles && readsXy) tiles = tile_lookups(m.lines, body.begin, body.end, pos->id);
         r.tileLeft = tiles.left;
@@ -3465,6 +3928,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!biasLines.empty()) rowList.push_back(kFlagRow);
         if (!tiles.lookups.empty() && std::find(rowList.begin(), rowList.end(), kTileLiveRow) == rowList.end())
             rowList.push_back(kTileLiveRow);
+        if (!screen.reads.empty() && std::find(rowList.begin(), rowList.end(), kProducerLiveRow) == rowList.end())
+            rowList.push_back(kProducerLiveRow);  // (15.zw: 1 - the live share)
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -3565,6 +4030,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
         if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
+        if (!screen.reads.empty() && !live_screen_reads(m, screen, b, rows, focus, edit, decls, r)) return r;
         if (!tiles.lookups.empty()) scale_tile_divisions(m, tiles, b, rows, focus, mappedAt, edit, decls, r);
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
@@ -3853,6 +4319,13 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.tileLeft = edit.tileLeft;
     r.tileStray = edit.tileStray;
     r.tileWhy = edit.tileWhy;
+    r.readsLive = edit.readsLive;
+    r.readsMoved = edit.readsMoved;
+    r.readsLeft = edit.readsLeft;
+    r.readsAlike = edit.readsAlike;
+    r.readsNotAtPos = edit.readsNotAtPos;
+    r.readsWhy = edit.readsWhy;
+    r.readsAt = edit.readsAt;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());

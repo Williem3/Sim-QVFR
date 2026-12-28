@@ -883,8 +883,9 @@ int shadow_dump_not_read_for_tests();
 // "in force: set <n> ..." once a change is in force for a whole frame (leave_out.cpp).
 void set_leave_out(const char* text, bool dump, const char* fill);
 // [experiment] ace_multiview_live_mask_fix (live, 1 by default): 0 writes row 15.zw as 0 in the focus, no-mask and
-// per-eye rows, so a focus view's read of an unresolved mask slot lands at the launch coordinates (the behaviour
-// before that fix; no twin made again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
+// per-eye rows, so a focus view's read of an unresolved mask slot, and its screen reads by an index (dxil Options::
+// screenReads: water, glass), land at the launch coordinates (the behaviour before those fixes; no twin made
+// again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
 void set_live_mask_fix(bool on);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
@@ -1114,6 +1115,11 @@ struct TwinShaders {
     // twin was made without it (why). Also from the cache (a sidecar file beside the shaders).
     int tileLookups = 0, tileLeft = 0, tileStray = 0;
     std::string tileWhy, tileRefused;
+    // Screen reads (dxil Options::screenReads, the same sessions): reads rewritten (moved: past pos / size), left
+    // (a form the rule doesn't know), looked alike, not at the position, why; readsRefused as tileRefused. Also from
+    // the cache (a sidecar file).
+    int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
+    std::string readsWhy, readsRefused;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what

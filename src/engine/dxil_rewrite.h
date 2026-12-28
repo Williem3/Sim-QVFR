@@ -143,6 +143,12 @@ struct Options {
     // a row stride reads, in a focus view, the live pixel of its eye position (row 14): the eyes' lists are written
     // for the region while live. The eyes, and a focus view at the launch size, as before.
     bool screenTiles = false;
+    // kPixelFocusToEye, screen reads: a sample of a texture by a bindless index from a constant buffer whose UV is
+    // SV_Position / k (k not a literal) per axis plus anything not from the position (offsets, a select or phi of such
+    // UVs, a clamp) reads, in a focus view while live, at that UV x the live share (row 15.zw = 1 - share), clamped
+    // to the region's last texel at its mip (where the launch size's edge clamp would be): the texture is the eyes',
+    // drawn packed into the region. The eyes, the launch size, and a read the mask rule rewrote, as before.
+    bool screenReads = false;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
@@ -179,6 +185,13 @@ struct Result {
     // Options::screenTiles: the lookups rewritten, those left as the game's, the pixel / 16 values that aren't lookups
     int tileLookups = 0, tileLeft = 0, tileStray = 0;
     std::string tileWhy;
+    // Options::screenReads: the reads rewritten (of which `readsMoved` at more than pos / k: an offset, a select or
+    // phi, a clamp), those of the form left (a size not known where it is read: a form the rule doesn't know), reads
+    // at a position-derived UV that looked alike but aren't of the form (another binding, not 2D, other arithmetic),
+    // and reads at a UV not from the position through an index the shader also reads at a screen UV
+    int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
+    std::string readsWhy;
+    std::vector<MaskRead> readsAt;  // ... where each rewritten read's index is (slot unused)
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -196,6 +209,9 @@ struct IrEdit {
     int mipBiased = 0;
     int tileLookups = 0, tileLeft = 0, tileStray = 0;
     std::string tileWhy;
+    int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
+    std::string readsWhy;
+    std::vector<MaskRead> readsAt;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 

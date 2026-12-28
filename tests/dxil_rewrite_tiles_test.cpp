@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -305,12 +306,71 @@ void writer_checks() {
     check(ok && !n.found, "screen tiles: a tile list's writer found by its stores; not a store at the thread's index");
 }
 
+// Screen reads (Options::screenReads), as a deferred renderer's water and glass read the scene behind them: a texture
+// by its index in the frame's constants at pos / size, at pos / size minus a refraction offset, at a select of the
+// refracted and the plain UV (the plain one when the refracted leaves the screen), and with an explicit mip; beside
+// them reads that look alike and must be left: a material texture at its texcoord through the same index, a screen
+// read through a fixed binding, of a 3D texture, at the view's UV ((pos - offset) / size), at pos x a literal.
+constexpr char kReadsPs[] = R"(
+cbuffer Frame : register(b1) { float4 pad0[3]; float4 screen; float4 refr; uint4 idx; float4 view; };
+Texture2D<float4> bindless[] : register(t0, space1);
+Texture3D<float4> volumes[] : register(t0, space2);
+Texture2D<float4> fixedTex : register(t0);
+SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position, float2 tc : TEXCOORD0, float3 n : NORMAL) : SV_Target {
+    const float2 uv = pos.xy / screen.xy;
+    const float4 plain = bindless[NonUniformResourceIndex(idx.x)].SampleLevel(s, uv, 0);
+    const float2 off = n.xy * refr.xy / max(n.z, 1.0);
+    const float4 bent = bindless[NonUniformResourceIndex(idx.y)].SampleLevel(s, uv - off, refr.w);
+    float2 r = uv - refr.zw * n.xy;
+    if (any(r <= 0) || any(r >= 1)) r = uv;
+    const float4 water = bindless[NonUniformResourceIndex(idx.x)].SampleLevel(s, r, 0);
+    const float4 material = bindless[NonUniformResourceIndex(idx.x)].Sample(s, tc);
+    const float4 fixedRead = fixedTex.SampleLevel(s, uv, 0);
+    const float4 fog = volumes[NonUniformResourceIndex(idx.z)].SampleLevel(s, float3(uv, n.z), 0);
+    const float4 sky = bindless[NonUniformResourceIndex(idx.w)].SampleLevel(s, (pos.xy - view.xy) / view.zw, 0);
+    const float4 dither = bindless[NonUniformResourceIndex(idx.w)].SampleLevel(s, pos.xy * 0.125, 0);
+    return plain + bent * 0.5 + water * 0.25 + material * 0.125 + fixedRead + fog + sky + dither;
+}
+)";
+
+void read_checks() {
+    const auto ps = compile(kReadsPs, L"ps_6_5");
+    dxil::Options o = twin_options();
+    o.screenTiles = false;
+    o.screenReads = true;
+    const dxil::Result r = dxil::rewrite(ps.data(), ps.size(), o);
+    dxil::Options off = o;
+    off.screenReads = false;
+    const dxil::Result c = dxil::rewrite(ps.data(), ps.size(), off);
+    const std::string ir =
+        r.container.empty() ? std::string() : dxil::disassemble(r.container.data(), r.container.size());
+    const std::string cIr =
+        c.container.empty() ? std::string() : dxil::disassemble(c.container.data(), c.container.size());
+    // (each read's x and y through one select of ours; the index where the buffer holds it, b1's register 5)
+    const size_t selects = count_of(ir, "%sq.rn"), cSelects = count_of(cIr, "%sq.rn");
+    bool where = r.readsAt.size() == 3;
+    for (const dxil::MaskRead& m : r.readsAt) where = where && m.cbReg == 1 && m.reg == 5 && m.comp <= 1;
+    const bool ok = r.error.empty() && r.validated && r.readsLive == 3 && r.readsMoved == 2 && r.readsLeft == 0 &&
+                    r.readsAlike == 4 && r.readsNotAtPos == 1 && selects >= 6 && where;
+    say("dxil reads gate screen reads: validated=%d rewritten=%d (moved %d) left=%d looked alike=%d not at the "
+        "position=%d selects=%zu indexes at b1 5.x/y=%d (%s%s) -> %s\n",
+        r.validated ? 1 : 0, r.readsLive, r.readsMoved, r.readsLeft, r.readsAlike, r.readsNotAtPos, selects,
+        where ? 1 : 0, r.error.c_str(), r.notes.c_str(), ok ? "PASS" : "CHECK");
+    say("dxil reads gate screen reads control: the rule off, rewritten=%d selects=%zu -> %s\n", c.readsLive, cSelects,
+        c.error.empty() && c.readsLive == 0 && cSelects == 0 ? "FAIL as it must" : "CHECK (rewritten anyway)");
+    check(ok, "screen reads: plain, offset and select reads by an index rewritten (validated); the look-alikes left");
+    check(c.error.empty() && c.readsLive == 0 && cSelects == 0, "screen reads: the rule off leaves every read");
+}
+
 // Every container of a folder: the pixel shaders' lookups through the twin's real rewrite (with the masks' and the
 // mip bias's rules, as the core makes twins), the compute shaders' writers. Names each shader whose lookups were left.
 int tile_corpus(const char* folder) {
     int ps = 0, withLookups = 0, lookups = 0, leftShaders = 0, left = 0, stray = 0, refused = 0, unvalidated = 0,
         cs = 0, writers = 0;
-    std::string leftNames, writerNames, refusedNames;
+    int withReads = 0, reads = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
+    std::string leftNames, writerNames, refusedNames, readNames;
+    std::map<std::string, int> readsAt;  // b<reg> <row>.<comp> -> reads rewritten through an index there
     for (const auto& entry : std::filesystem::directory_iterator(folder)) {
         if (entry.path().extension() != ".dxil") continue;
         std::ifstream in(entry.path(), std::ios::binary);
@@ -333,7 +393,7 @@ int tile_corpus(const char* folder) {
         if (ir.find("!{!\"ps\", i32 6") == std::string::npos) continue;
         ++ps;
         dxil::Options o = twin_options();
-        o.screenMasks = o.mipBias = true;
+        o.screenMasks = o.mipBias = o.screenReads = true;
         const dxil::Result r = dxil::rewrite(b.data(), b.size(), o);
         if (!r.error.empty()) {
             ++refused;
@@ -345,6 +405,19 @@ int tile_corpus(const char* folder) {
         if (r.tileLookups) ++withLookups;
         lookups += r.tileLookups;
         stray += r.tileStray;
+        withReads += r.readsLive ? 1 : 0;
+        reads += r.readsLive;
+        readsMoved += r.readsMoved;
+        readsLeft += r.readsLeft;
+        readsAlike += r.readsAlike;
+        readsNotAtPos += r.readsNotAtPos;
+        for (const dxil::MaskRead& m : r.readsAt)
+            ++readsAt["b" + std::to_string(m.cbReg) + " " + std::to_string(m.reg) + "." + "xyzw"[m.comp & 3]];
+        if (r.readsLive || r.readsLeft)
+            readNames += "\n     reads " + digest + " (ps " + hash + "): " + std::to_string(r.readsLive) + " (moved " +
+                         std::to_string(r.readsMoved) + "), left " + std::to_string(r.readsLeft) + ", alike " +
+                         std::to_string(r.readsAlike) + ", not at the position " + std::to_string(r.readsNotAtPos) +
+                         (r.readsWhy.empty() ? std::string() : " (" + r.readsWhy + ")");
         if (r.tileLeft) {
             ++leftShaders;
             left += r.tileLeft;
@@ -357,6 +430,12 @@ int tile_corpus(const char* folder) {
         ps, withLookups, lookups, left, leftShaders, stray, refused, unvalidated, leftNames.c_str(),
         refusedNames.c_str());
     say("tile corpus: %d compute shaders: %d tile list writer(s):%s\n", cs, writers, writerNames.c_str());
+    std::string at;
+    for (const auto& [k, v] : readsAt) at += " " + k + " x" + std::to_string(v);
+    say("read corpus: %d pixel shaders: %d with screen reads, %d read(s) rewritten (%d past pos / size), %d left, %d "
+        "looked alike, %d not at the position; indexes:%s%s\n",
+        ps, withReads, reads, readsMoved, readsLeft, readsAlike, readsNotAtPos, at.c_str(),
+        GetEnvironmentVariableA("SIM_QVFR_READ_NAMES", nullptr, 0) ? readNames.c_str() : "");
     return ps ? 0 : 1;
 }
 
@@ -376,6 +455,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     lookup_checks();
     share_checks();
     writer_checks();
+    read_checks();
     char corpus[512] = {};
     if (GetEnvironmentVariableA("SIM_QVFR_TILE_CORPUS", corpus, sizeof(corpus)) && corpus[0])
         check(tile_corpus(corpus) == 0, "screen tiles: the corpus read");
