@@ -453,8 +453,13 @@ struct State {
         uint64_t next = 0;
         int reg = -1;
         bool known = false;
+        bool relook = false;  // looked at again early, asked by a bind of a texture it looked at (live_relook)
     };
     std::vector<LiveSlot> liveSlots;
+    // The gap lines (kept through a gap, picked up): those said, the frame the next may be said from once 16 were, and
+    // those left out since.
+    uint64_t liveGapLineNext = 0;
+    unsigned liveGapLines = 0, liveGapLinesQuiet = 0;
     unsigned liveMarked = 0, liveLogged = 0;
     bool liveWanted = false, liveTwinBound = false, livePassMarks = false;
     int liveOffWhy = -1;          // the "not running" line's reason last said (said once per reason)
