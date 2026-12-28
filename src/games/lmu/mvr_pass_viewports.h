@@ -53,6 +53,13 @@ D3D11_VIEWPORT unshifted(D3D11_VIEWPORT v, const double (&shift)[2]) {
     return v;
 }
 
+// The pixels viewport `v` covers, as a scissor (view_clip.h).
+D3D11_RECT view_clip_rect(const D3D11_VIEWPORT& v) {
+    const ClipRect r = viewport_pixels(v.TopLeftX, v.TopLeftY, v.Width, v.Height);
+    return {static_cast<LONG>(r.left), static_cast<LONG>(r.top), static_cast<LONG>(r.right),
+            static_cast<LONG>(r.bottom)};
+}
+
 // The game's scissor mapped like its viewport onto the focus viewport.
 D3D11_RECT focus_scissor(const D3D11_RECT& r) {
     const D3D11_VIEWPORT v = first_viewport();
@@ -220,7 +227,11 @@ void apply_viewports() {
         const D3D11_VIEWPORT first = first_viewport();
         D3D11_VIEWPORT two[2] = {first, focus_viewport(first)};
         update_bias_constants(&two[1]);
+        g.clipArmed = false;
         if (g.overlayTarget) {  // after the post: drawn moved back by the jitter DLAA took out
+            // Moved, each view would paint its neighbour's edge: its rectangle before the move clips its draws.
+            g.clipArmed = views_moved(g.view.overlayShift) && g.viewClip.load(std::memory_order_relaxed);
+            for (int k = 0; k < 2 && g.clipArmed; ++k) g.clipRects[k] = view_clip_rect(two[k]);
             two[0] = unshifted(two[0], g.view.overlayShift[0]);
             two[1] = unshifted(two[1], g.view.overlayShift[1]);
         }
@@ -233,6 +244,7 @@ void apply_viewports() {
             update_bias_constants(nullptr);
         realRSSetViewports(g.context, g.vpCount, g.vps);
         g.twoVpsApplied = false;
+        g.clipArmed = false;
     }
 }
 

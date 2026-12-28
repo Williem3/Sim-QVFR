@@ -378,6 +378,10 @@ void mvr_live_for_tests(bool anyCaller, bool withoutDlss) {
     live_decide();
 }
 
+void mvr_test_view_clip(bool on) {
+    g.viewClip.store(on, std::memory_order_relaxed);
+}
+
 void mvr_pass_end(int pass) {
     if (!g.context || g.pass < 0)
         return;

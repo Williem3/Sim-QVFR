@@ -239,6 +239,18 @@ struct State {
     D3D11_VIEWPORT appliedVps[2] = {};
     D3D11_RECT appliedScs[2] = {};
     bool twoVpsApplied = false, twoScsApplied = false;
+    // The view clip (mvr_pass_view_clip.h; off only in tests): the two applied viewports are an overlay's moved by the
+    // jitter (`clipArmed`), and each view's own rectangle before the move (`clipRects`) scissors its draws.
+    std::atomic<bool> viewClip{true};
+    bool clipArmed = false;
+    D3D11_RECT clipRects[2] = {};
+    // The last game rasterizer state a clip looked at (held, so its address stays its own), its twin with the scissor
+    // on (raw: the game's state holds it through private data), and whether the game's has the scissor on already.
+    ComPtr<ID3D11RasterizerState> clipLookGame;
+    ID3D11RasterizerState* clipLookTwin = nullptr;
+    bool clipLookScissor = false, clipLookValid = false;
+    ComPtr<ID3D11RasterizerState> defaultClipRs;  // the default state's twin (no state bound)
+    bool clipLogged = false, clipFailLogged = false;
     // Instancing: the input layout last checked by a doubled draw (raw, while bound), its kind (0 unknown, 1 per-vertex,
     // 2 per-instance) and twin, valid for the probe's layout generation.
     ID3D11InputLayout* layoutChecked = nullptr;

@@ -226,6 +226,10 @@ void mvr_use_instanced(bool on, bool fallback = true);
 bool mvr_instanced();
 // A twin attached to a shader that had none (tests: the probe attaches them at creation, which the cache sees itself).
 void mvr_twins_changed();
+// The view clip (mvr_pass_view_clip.h; always on): an overlay drawn with its two viewports moved back by the DLSS jitter
+// is scissored to each view's own rectangle, so neither paints the other's edge. Tests: false draws it unclipped (the
+// control).
+void mvr_test_view_clip(bool on);
 // The CPU in the context hooks timed (TSC) and logged with the counts; off by default (it costs a little itself).
 void mvr_time_hooks(bool on);
 // The focus post (focus_post.h; [experiment] lmu_focus_replay): in passes 0-1 that drew their focus view, YEBIS's copy and
@@ -439,6 +443,9 @@ struct MvrPassStats {
     // 0's Pre Render): inside a pass, with the two views on as they began, outside the passes; the hooked calls d3d11
     // made while executing them (a runtime that replays a list through the context's own functions).
     uint64_t listsInPass = 0, listsTwoViews = 0, listsOutside = 0, callsInLists = 0;
+    // The view clip (mvr_pass_view_clip.h): overlay draws with their viewports moved by the jitter scissored to each
+    // view's own rectangle; rasterizer twins (the scissor on) made; draws left unclipped (a twin couldn't be made).
+    uint64_t clippedDraws = 0, clipTwins = 0, clipFailed = 0;
 };
 MvrPassStats mvr_pass_stats();
 // Single-pass stereo was refused at a draw and instancing couldn't take over (off for the session since): no focus
