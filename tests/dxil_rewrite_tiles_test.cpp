@@ -9,6 +9,8 @@
 //   sim_qvfr_tests dxil_rewrite_tiles_test --tile-corpus <folder of a game's .dxil containers>   (local only: every
 //                  pixel shader's lookups and every compute shader's writer, counted and named; also run after the
 //                  checks when SIM_QVFR_TILE_CORPUS names such a folder)
+//   SIM_QVFR_TILE_COST=1 sim_qvfr_tests dxil_rewrite_tiles_test   (local only: the tile rule's cost to the eyes on the
+//                  first hardware adapter, by the GPU's timestamps; nothing else runs)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -21,12 +23,18 @@
 #include <vector>
 
 #include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
 
 #include "engine/d3d12_multiview_live_consts.h"
 #include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/dxil_tiles.h"
 #include "test_util.h"
+
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
 
 namespace dxil = simqvfr::dxil;
 namespace mv = simqvfr::mv12;
@@ -439,6 +447,230 @@ int tile_corpus(const char* folder) {
     return ps ? 0 : 1;
 }
 
+// ---- local only: what the tile rule costs the eyes (SIM_QVFR_TILE_COST=1; the first hardware adapter) ----
+// A pixel shader with 6 tile lookups drawn over 2496 x 1344 at 8x MSAA, as the eyes draw it: the game's, the focus twin
+// without the tile rule and with it (the eyes do the rule's integer maths and select the game's value), the GPU's
+// timestamps around each draw, the median of many draws taken in turn.
+constexpr char kCostVs[] = R"(
+struct O { float4 pos : SV_Position; uint vp : SV_ViewportArrayIndex; };
+O main(uint id : SV_VertexID) {
+    O o;
+    o.pos = float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.5, 1);
+    o.vp = 0;  // (the eye)
+    return o;
+})";
+constexpr char kCostGamePsVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.5, 1);
+})";
+constexpr char kCostPs[] = R"(
+cbuffer Frame : register(b0) { uint4 tiles; uint4 offs[6]; };
+ByteAddressBuffer list : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    uint sum = 0;
+    [unroll] for (uint k = 0; k < 6; ++k) {
+        const uint px = uint(pos.x) + offs[k].x, py = uint(pos.y) + offs[k].y;
+        const uint tx = uint(floor(float(px >> 4))), ty = uint(floor(float(py >> 4)));  // (as ACE's lookups)
+        sum += list.Load(((ty * tiles.x + tx) << 4) * 4 + k * 4);
+    }
+    return float4(sum & 255, (sum >> 8) & 255, 0, 255) / 255.0;
+})";
+
+int tile_cost() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 1;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        adapter->GetDesc1(&d);
+        if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            say("tile cost: adapter %ls\n", d.Description);
+            break;
+        }
+        adapter.Reset();
+    }
+    ComPtr<ID3D12Device> device;
+    if (!adapter || FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+        say("tile cost: no hardware device -> SKIP\n");
+        return 0;
+    }
+    std::string err;
+    const std::vector<std::wstring> vsArgs{L"-T", L"vs_6_0", L"-E", L"main", L"-O3"},
+        psArgs{L"-T", L"ps_6_0", L"-E", L"main", L"-O3"};
+    const auto vs = dxil::compile_hlsl(kCostVs, vsArgs, &err), gameVs = dxil::compile_hlsl(kCostGamePsVs, vsArgs, &err),
+               ps = dxil::compile_hlsl(kCostPs, psArgs, &err);
+    dxil::Options o = twin_options();
+    o.screenTiles = false;
+    const dxil::Result plain = dxil::rewrite(ps.data(), ps.size(), o);
+    o.screenTiles = true;
+    const dxil::Result tiled = dxil::rewrite(ps.data(), ps.size(), o);
+    if (vs.empty() || ps.empty() || !plain.error.empty() || !tiled.error.empty() || tiled.tileLookups != 6) {
+        say("tile cost: the shaders (%s%s%s, lookups %d, left %d, stray %d: %s) -> CHECK\n", err.c_str(),
+            plain.error.c_str(), tiled.error.c_str(), tiled.tileLookups, tiled.tileLeft, tiled.tileStray,
+            tiled.tileWhy.c_str());
+        if (GetEnvironmentVariableA("SIM_QVFR_TILE_COST_IR", nullptr, 0))
+            say("%s\n", dxil::disassemble(ps.data(), ps.size()).c_str());
+        return 1;
+    }
+    D3D12_ROOT_PARAMETER p[3] = {};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    p[2].Descriptor = {dxil::kRemapRegister, dxil::kRemapSpace};
+    const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob, errors;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+        return 1;
+    constexpr UINT kW = 2496, kH = 1344, kSamples = 8;
+    auto pso = [&](const std::vector<uint8_t>& v, const std::vector<uint8_t>& f) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.VS = {v.data(), v.size()};
+        d.PS = {f.data(), f.size()};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = kSamples;
+        ComPtr<ID3D12PipelineState> s;
+        device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&s));
+        return s;
+    };
+    const ComPtr<ID3D12PipelineState> psos[3] = {pso(gameVs, ps), pso(vs, plain.container), pso(vs, tiled.container)};
+    if (!psos[0] || !psos[1] || !psos[2]) {
+        say("tile cost: a pipeline wasn't made -> CHECK\n");
+        return 1;
+    }
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD},
+        back{D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 kW,
+                                 kH,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 {kSamples, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    constexpr UINT64 kListBytes = (UINT64{kW / 16 + 8} * (kH / 16 + 8) * 16 + 64) * 4;
+    auto buffer = [&](const D3D12_HEAP_PROPERTIES& h, UINT64 bytes, D3D12_RESOURCE_STATES st) {
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
+                                     0,
+                                     bytes,
+                                     1,
+                                     1,
+                                     1,
+                                     DXGI_FORMAT_UNKNOWN,
+                                     {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                     D3D12_RESOURCE_FLAG_NONE};
+        ComPtr<ID3D12Resource> r;
+        device->CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE, &bd, st, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    };
+    ComPtr<ID3D12Resource> target;
+    device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    IID_PPV_ARGS(&target));
+    // (the lists in an upload heap: their contents don't matter, only the reads; the remap rows' row 14 live)
+    const ComPtr<ID3D12Resource> lists = buffer(up, kListBytes, D3D12_RESOURCE_STATE_GENERIC_READ),
+                                 cb = buffer(up, 512, D3D12_RESOURCE_STATE_GENERIC_READ),
+                                 out = buffer(back, 8 * 2 * 3, D3D12_RESOURCE_STATE_COPY_DEST);
+    {
+        void* m = nullptr;
+        lists->Map(0, nullptr, &m);
+        for (UINT64 i = 0; i < kListBytes / 4; ++i)
+            static_cast<uint32_t*>(m)[i] = static_cast<uint32_t>(i * 2654435761u);
+        lists->Unmap(0, nullptr);
+        cb->Map(0, nullptr, &m);
+        std::memset(m, 0, 512);
+        static_cast<uint32_t*>(m)[0] = kW / 16 + 8;
+        for (uint32_t k = 0; k < 6; ++k)
+            static_cast<uint32_t*>(m)[4 + 4 * k] = 16 * k, static_cast<uint32_t*>(m)[5 + 4 * k] = 8 * k;
+        float* rows = reinterpret_cast<float*>(static_cast<uint8_t*>(m) + 256);
+        rows[dxil::kTileLiveRow * 4 + 0] = kW / 2.0f, rows[dxil::kTileLiveRow * 4 + 1] = kW / 4.0f;
+        rows[dxil::kTileLiveRow * 4 + 2] = float(kH), rows[dxil::kTileLiveRow * 4 + 3] = kH / 2.0f;
+        cb->Unmap(0, nullptr);
+    }
+    ComPtr<ID3D12DescriptorHeap> rtvs;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs));
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target.Get(), nullptr, rtv);
+    ComPtr<ID3D12QueryHeap> queries;
+    const D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 6, 0};
+    device->CreateQueryHeap(&qd, IID_PPV_ARGS(&queries));
+    ComPtr<ID3D12CommandQueue> queue;
+    const D3D12_COMMAND_QUEUE_DESC qdesc{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue));
+    UINT64 freq = 0;
+    queue->GetTimestampFrequency(&freq);
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
+    list->Close();
+    ComPtr<ID3D12Fence> fence;
+    device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    UINT64 fenceValue = 0;
+    const HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::vector<double> ms[3];
+    constexpr int kRounds = 400, kWarm = 40;
+    for (int round = 0; round < kRounds + kWarm; ++round) {
+        alloc->Reset();
+        list->Reset(alloc.Get(), nullptr);
+        list->SetGraphicsRootSignature(root.Get());
+        list->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(1, lists->GetGPUVirtualAddress());
+        list->SetGraphicsRootConstantBufferView(2, cb->GetGPUVirtualAddress() + 256);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        const D3D12_VIEWPORT v{0, 0, float(kW), float(kH), 0, 1};
+        const D3D12_RECT sc{0, 0, LONG(kW), LONG(kH)};
+        list->RSSetViewports(1, &v);
+        list->RSSetScissorRects(1, &sc);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        for (int k = 0; k < 3; ++k) {  // (the order turned each round)
+            const int which = (k + round) % 3;
+            list->SetPipelineState(psos[which].Get());
+            list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, which * 2);
+            list->DrawInstanced(3, 1, 0, 0);
+            list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, which * 2 + 1);
+        }
+        list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 6, out.Get(), 0);
+        list->Close();
+        ID3D12CommandList* ls[] = {list.Get()};
+        queue->ExecuteCommandLists(1, ls);
+        queue->Signal(fence.Get(), ++fenceValue);
+        fence->SetEventOnCompletion(fenceValue, done);
+        WaitForSingleObject(done, INFINITE);
+        if (round < kWarm) continue;
+        UINT64* t = nullptr;
+        const D3D12_RANGE all{0, 48};
+        out->Map(0, &all, reinterpret_cast<void**>(&t));
+        for (int k = 0; k < 3; ++k) ms[k].push_back(static_cast<double>(t[k * 2 + 1] - t[k * 2]) * 1000.0 / freq);
+        const D3D12_RANGE none{0, 0};
+        out->Unmap(0, &none);
+    }
+    CloseHandle(done);
+    double median[3];
+    for (int k = 0; k < 3; ++k) {
+        std::sort(ms[k].begin(), ms[k].end());
+        median[k] = ms[k][ms[k].size() / 2];
+    }
+    const double cost = median[2] - median[1];
+    say("tile cost: %ux%u, %ux MSAA, 6 lookups, %d draws each: the game's %.4f ms, the twin without the tile rule %.4f "
+        "ms, with it %.4f ms: the rule costs the eyes %.4f ms (the twin itself %.4f ms) -> %s\n",
+        kW, kH, kSamples, kRounds, median[0], median[1], median[2], cost, median[1] - median[0],
+        cost > 0.02 ? "MEASURABLE (> 0.02 ms)" : "below 0.02 ms");
+    return 0;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
@@ -449,6 +681,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--tile-corpus") == 0) return tile_corpus(argv[i + 1]);
+    if (GetEnvironmentVariableA("SIM_QVFR_TILE_COST", nullptr, 0)) return tile_cost();  // (local only: the GPU's time)
     char out[512] = {};
     if (GetEnvironmentVariableA("SIM_QVFR_TILE_REPORT", out, sizeof(out)) && out[0] && fopen_s(&report, out, "w"))
         report = nullptr;
