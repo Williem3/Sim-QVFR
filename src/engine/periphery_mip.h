@@ -30,6 +30,9 @@ void set_shadow_dump(bool on);
 void set_leave_out(const char* text, bool dump, const char* fill);
 // [experiment] ace_multiview_live_mask_fix (live): d3d12_multiview.h's.
 void set_live_mask_fix(bool on);
+// [experiment] ace_multiview_live_tile_fix, ace_multiview_live_tile_wipe (live): d3d12_multiview.h's.
+void set_live_tile_fix(bool on);
+void set_live_tile_wipe(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

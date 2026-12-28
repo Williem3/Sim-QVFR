@@ -20,5 +20,7 @@ extern std::atomic<bool> focusOn;
 void gate_frame();
 void census_frame(uint64_t n);
 void log_hook_times();
+// Screen tiles (twin_shaders): the pixel shaders with lookups rewritten and their lookups, those with some left.
+void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, uint64_t& lookupsLeft);
 
 }  // namespace simqvfr::mv12

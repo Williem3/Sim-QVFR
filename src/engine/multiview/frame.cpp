@@ -286,6 +286,10 @@ float focus_mip_frame(const Geometry& g) {
 // [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads at the live
 // share (0: at the launch layout, as before that fix).
 std::atomic<bool> liveMaskFix{true};
+// [experiment] ace_multiview_live_tile_fix (live, 1 by default): the focus twins' screen-tile lookups at the live share
+// (row 15.xy; 0: at the launch layout, as before that fix).
+std::atomic<bool> liveTileFix{true};
+constexpr uint64_t kTileSummaryFrames = 600;  // (the screen-tile summary line looked at every 600 frames)
 
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
@@ -416,8 +420,37 @@ void frame(const Geometry& given) {
         logf("d3d12 multiview: live mask fix: in force: %s (ace_multiview_live_mask_fix=%d, read live)",
              maskFix ? "on" : "off", maskFixSaid);
     }
-    static_assert(dxil::kMaskSlots <= 4 * (dxil::kProducerLiveRow - dxil::kMaskValueRow) + 2,
-                  "row 15.zw holds no slot's value");
+    const bool tileFix = liveTileFix.load(std::memory_order_relaxed);
+    const float tileX = tileFix ? liveX : 0.0f, tileY = tileFix ? liveY : 0.0f;
+    if (static int tileFixSaid = -1; tileFixSaid != (tileFix ? 1 : 0)) {
+        tileFixSaid = tileFix ? 1 : 0;
+        logf("d3d12 multiview: live tile fix: in force: %s (ace_multiview_live_tile_fix=%d, read live)",
+             tileFix ? "on" : "off", tileFixSaid);
+    }
+    if (n % kTileSummaryFrames == 0) {  // (the twins' screen-tile lookups so far: a line when they changed)
+        uint64_t shaders = 0, lookups = 0, shadersLeft = 0, lookupsLeft = 0;
+        tile_counts(shaders, lookups, shadersLeft, lookupsLeft);
+        static uint64_t tilesSaid = 0;
+        if (const uint64_t sum = shaders + (lookups << 16) + (shadersLeft << 32) + (lookupsLeft << 48);
+            sum != tilesSaid) {
+            tilesSaid = sum;
+            logf(
+                "d3d12 multiview: live tile fix: twins so far: %llu pixel shader(s) look up screen tiles, %llu "
+                "lookup(s) rewritten, %llu looked alike but left (in %llu shader(s))",
+                static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(lookups),
+                static_cast<unsigned long long>(lookupsLeft), static_cast<unsigned long long>(shadersLeft));
+        }
+    }
+    static_assert(dxil::kMaskSlots <= 4 * (dxil::kProducerLiveRow - dxil::kMaskValueRow),
+                  "row 15 holds no slot's value");
+    static_assert(dxil::kTileLiveRow == dxil::kProducerLiveRow, "row 15: .xy the tiles' share, .zw the masks'");
+    // (row 15: x, y the screen tiles' 1 - share, z, w the masks' or a producer's; mask_bits writes over all of it)
+    const auto live_row = [&rows, tileX, tileY](float x, float y) {
+        rows[dxil::kTileLiveRow * 4 + 0] = tileX;
+        rows[dxil::kTileLiveRow * 4 + 1] = tileY;
+        rows[dxil::kProducerLiveRow * 4 + 2] = x;
+        rows[dxil::kProducerLiveRow * 4 + 3] = y;
+    };
     for (int focus = 0; focus < 2; ++focus) {
         remap_rows(g, focus != 0, rows);
         comp_scale_rows(rows);
@@ -425,12 +458,12 @@ void frame(const Geometry& given) {
         if (focus) shift_pixel_rows(g, rows);     // (focus quality's shift: rows 2-5 with it)
         if (focusMip != 0.0f) focus_mip_rows(rows, focusMip);
         if (focus) {                              // (the flag-0 constants: none, the eye masks)
-            rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
-            rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
+            live_row(maskX, maskY);
             std::memcpy(constantsMapped + (next * kViewsPerFrame + kRowFocusNoMasks) * kCbvBytes, rows, sizeof(rows));
             mask_bits(rows, maskBits, maskValues);
-            rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
-            rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
+            live_row(maskX, maskY);
+        } else {
+            live_row(0.0f, 0.0f);  // (the eyes' own: never read in an eye; as remap_rows left them, 0)
         }
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
@@ -441,11 +474,9 @@ void frame(const Geometry& given) {
         comp_scale_rows(rows);
         // (a producer's reads at the eye-atlas UV of the eyes' own textures, and the game's mask reads in a focus
         // view: x the live region's share, 15.zw)
-        rows[dxil::kProducerLiveRow * 4 + 2] = maskX;
-        rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
+        live_row(maskX, maskY);
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 4 + e) * kCbvBytes, rows, sizeof(rows));
-        rows[dxil::kProducerLiveRow * 4 + 2] = liveX;  // (a producer's eye-size reads: always the live share)
-        rows[dxil::kProducerLiveRow * 4 + 3] = liveY;
+        live_row(liveX, liveY);  // (a producer's eye-size reads: always the live share)
         for (uint32_t u = 0; u < (1u << kMaskUnmappedPlaces); ++u) {  // (a producer's eye-resolution bindings)
             std::memcpy(&rows[31], &u, sizeof(u));
             std::memcpy(constantsMapped + (next * kViewsPerFrame + 6 + e * (1u << kMaskUnmappedPlaces) + u) * kCbvBytes,
@@ -453,8 +484,7 @@ void frame(const Geometry& given) {
         }
         rows[31] = 0;
         mask_bits(rows, maskBits, maskValues);
-        rows[dxil::kProducerLiveRow * 4 + 2] = maskX;  // (the game's mask reads in its focus view)
-        rows[dxil::kProducerLiveRow * 4 + 3] = maskY;
+        live_row(maskX, maskY);  // (the game's mask reads in its focus view)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
     // (focus textures: the set and the slot made for it published as one: a list reset takes both, new_list)
@@ -716,6 +746,9 @@ void frame(const Geometry& given) {
 
 void set_live_mask_fix(bool on) {
     liveMaskFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
+}
+void set_live_tile_fix(bool on) {
+    liveTileFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
 }
 
 }  // namespace simqvfr::mv12

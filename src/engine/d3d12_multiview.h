@@ -886,6 +886,15 @@ void set_leave_out(const char* text, bool dump, const char* fill);
 // per-eye rows, so a focus view's read of an unresolved mask slot lands at the launch coordinates (the behaviour
 // before that fix; no twin made again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
 void set_live_mask_fix(bool on);
+// [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
+// lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
+// twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.
+void set_live_tile_fix(bool on);
+// [experiment] ace_multiview_live_tile_wipe (live, 0 by default): while live, after each eye dispatch of a tile list's
+// writer (dxil tile_writer: its stores at (stride x groupId.y + groupId.x) << shift), every entry of the launch grid
+// outside the live grid set to 0 (nothing listed), so a read of a leftover shows. "d3d12 multiview: live tile wipe:
+// ..." lines (tile_wipe.cpp).
+void set_live_tile_wipe(bool on);
 // The tests: the frames of focus work seen before the list freezes (30 by default).
 void leave_out_collect_frames_for_tests(uint32_t frames);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
@@ -1100,6 +1109,10 @@ struct TwinShaders {
     bool biased = false;
     int biasedSamples = 0;
     std::string biasWhy;
+    // Screen tiles (dxil Options::screenTiles, every pixel shader twin): its lookups rewritten and those left (why),
+    // also from the cache (a sidecar file beside the shaders)
+    int tileLookups = 0, tileLeft = 0;
+    std::string tileWhy;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what

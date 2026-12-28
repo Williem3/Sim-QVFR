@@ -2,6 +2,7 @@
 // resources and shader flags as metadata (DxilMetadataHelper.cpp's layouts). Our values are named %sq.* so the
 // module's numbered values keep their numbers; the edits add lines and rewrite metadata nodes, nothing else.
 #include "engine/dxil_rewrite.h"
+#include "engine/dxil_tiles.h"
 
 #include <windows.h>
 #include <ole2.h>  // (IUnknown, IStream, BSTR: WIN32_LEAN_AND_MEAN leaves them out)
@@ -375,7 +376,8 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 // The remap rows a shader declares: row 7 too behind the focus screen masks' rules.
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
-    return o.screenMasks || o.maskProducer ? kMaskRows : kRemapRows;  // (a producer: row 15.zw too)
+    // (a producer: row 15.zw too; screen tiles: 15.xy)
+    return o.screenMasks || o.maskProducer || o.screenTiles ? kMaskRows : kRemapRows;
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -1506,6 +1508,60 @@ bool live_mask_coords(Module& m, const std::vector<MaskSite>& masks, Builder& b,
     r.notes +=
         "screen masks: " + std::to_string(n) + " game read(s) at the live region's coordinates in a focus view; ";
     return true;
+}
+
+// A value's name as a whole operand in `line` after `from` (not a prefix of a longer name).
+size_t operand_at(const std::string& line, const std::string& v, size_t from) {
+    for (size_t at = line.find(v, from); at != std::string::npos; at = line.find(v, at + 1)) {
+        const size_t after = at + v.size();
+        if (after >= line.size() ||
+            !(std::isalnum(static_cast<unsigned char>(line[after])) || line[after] == '.' || line[after] == '_'))
+            return at;
+    }
+    return std::string::npos;
+}
+
+// Screen tiles (Options::screenTiles): in a focus view, each division's eye-local pixel v becomes v - v x row 15.x / y
+// (1 - the live share; 0 at the launch size: v exactly, an integer pixel back through uitofp / fptoui unchanged). The
+// eyes' tile lists are written for the region while live, and the focus views' pixel is mapped at the launch layout:
+// a live region's whole 16-pixel blocks keep v x share below its last tile. A line another rule rewrote is left.
+void scale_tile_divisions(const Module& m, const TileLookups& t, Builder& b, const Rows& rows, const std::string& focus,
+                          Edit& edit, IrEdit& r) {
+    int n = 0;
+    for (const TileDivision& d : t.divisions) {
+        std::string line = m.lines[d.line];
+        const size_t at = operand_at(line, d.operand, line.find(" = ") + 3);
+        if (edit.replace.count(d.line) || at == std::string::npos) {
+            ++r.tileLeft;
+            r.tileWhy += std::string(r.tileWhy.empty() ? "" : "; ") + "a tile division rewritten by another rule";
+            continue;
+        }
+        const std::string& share = rows.v[kTileLiveRow][d.axis];
+        std::vector<std::string>& pre = edit.before[d.line];
+        const std::string scaled = b.tmp("ts");
+        std::string v = d.operand;
+        if (!d.isFloat) {
+            v = b.tmp("tf");
+            pre.push_back("  " + v + " = " + (d.isSigned ? "sitofp" : "uitofp") + " i32 " + d.operand + " to float");
+        }
+        const std::string part = b.tmp("tp"), less = b.tmp("tl");
+        pre.push_back("  " + part + " = fmul float " + v + ", " + share);
+        pre.push_back("  " + less + " = fsub float " + v + ", " + part);
+        std::string back = less;
+        if (!d.isFloat) {
+            back = b.tmp("ti");
+            pre.push_back("  " + back + " = " + (d.isSigned ? "fptosi" : "fptoui") + " float " + less + " to i32");
+        }
+        pre.push_back("  " + scaled + " = select i1 " + focus + ", " + (d.isFloat ? "float " : "i32 ") + back + ", " +
+                      (d.isFloat ? "float " : "i32 ") + d.operand);
+        line.replace(at, d.operand.size(), scaled);
+        edit.replace[d.line] = line;
+        ++n;
+    }
+    r.tileLookups = t.lookups;
+    r.notes += "screen tiles: " + std::to_string(t.lookups) + " lookup(s), " + std::to_string(n) +
+               " division(s) at the live share in a focus view" +
+               (r.tileLeft ? ", " + std::to_string(r.tileLeft) + " left (" + r.tileWhy + ")" : std::string()) + "; ";
 }
 
 bool declares(const Module& m, const std::string& fn) {  // fn: "@dx.op.sampleBias.f32("
@@ -3320,6 +3376,12 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         if ((o.screenMasks || o.maskProducer) && !rangeHandles)
             r.notes += "screen masks: shader model 6.6 handles not traced: no mask rule; ";
+        TileLookups tiles;  // (screen tiles: the pixel / 16 lookups of a tile list)
+        if (o.screenTiles && readsXy) tiles = tile_lookups(m.lines, body.begin, body.end, pos->id);
+        r.tileLeft = tiles.left;
+        r.tileWhy = tiles.why;
+        if (tiles.divisions.empty() && tiles.left)
+            r.notes += "screen tiles: " + std::to_string(tiles.left) + " left (" + tiles.why + "); ";
         // Texture detail per view (Options::mipBias): the implicit-LOD samples, by their opcodes (60 Sample, 61
         // SampleBias, 63 SampleGrad); SampleLevel, the comparisons, loads and gathers are left as the game wrote them.
         std::vector<size_t> biasLines;
@@ -3356,6 +3418,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
         if (!biasLines.empty()) rowList.push_back(kFlagRow);
+        if (!tiles.divisions.empty() && std::find(rowList.begin(), rowList.end(), kTileLiveRow) == rowList.end())
+            rowList.push_back(kTileLiveRow);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -3454,6 +3518,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
         if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
+        if (!tiles.divisions.empty()) scale_tile_divisions(m, tiles, b, rows, focus, edit, r);
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];
@@ -3737,6 +3802,9 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.producerUnmapped = edit.producerUnmapped;
     r.producerWhy = edit.producerWhy;
     r.mipBiased = edit.mipBiased;
+    r.tileLookups = edit.tileLookups;
+    r.tileLeft = edit.tileLeft;
+    r.tileWhy = edit.tileWhy;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());

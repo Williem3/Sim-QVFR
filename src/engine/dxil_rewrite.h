@@ -55,6 +55,10 @@ inline constexpr uint32_t kMaskRows = 16;
 // texture of the eyes' that isn't remade for the focus views: drawn packed into the region while live); 0 at the
 // launch size (the read as before). The producer's own rows (per_eye_producer_cbv) read no mask slot there.
 inline constexpr int kProducerLiveRow = 15;
+// The focus twins' screen-tile lookups (Options::screenTiles): row 15.xy = 1 - the live region's share (x, y) for the
+// eye-local pixel a lookup divides by the tile size; 0 at the launch size (the lookup as before). Rows 8-15 hold the
+// mask slots' values only up to slot kMaskSlots - 1 (rows 8 and 9): 15.xy is free.
+inline constexpr int kTileLiveRow = 15;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
 inline constexpr uint32_t kMaskSlots = 8;
@@ -135,6 +139,10 @@ struct Options {
     // kDivisorFromRow: the row whose uint components (bits 0-3) are divided by, and the row read instead.
     int divRow = 0, divSrcRow = 0;
     uint32_t divComps = 0;
+    // kPixelFocusToEye, screen tiles (dxil_tiles.h tile_lookups): a lookup of a screen-tile list at its pixel / 16 with
+    // a row stride reads, in a focus view, its eye-local pixel x the live region's share (v - v x row 15.x / y): the
+    // eyes' lists are written for the region while live. The eyes, and a focus view at the launch size, as before.
+    bool screenTiles = false;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
@@ -168,6 +176,9 @@ struct Result {
     std::vector<uint32_t> producerMapped, producerUnmapped;
     std::string producerWhy;  // a producer found but its reads not mapped: why (its twin stays a plain per-eye one)
     int mipBiased = 0;        // Options::mipBias: the samples given the per-view bias
+    // Options::screenTiles: the lookups rewritten, and what looked like one but was left as the game's (why)
+    int tileLookups = 0, tileLeft = 0;
+    std::string tileWhy;
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -183,6 +194,8 @@ struct IrEdit {
     std::vector<uint32_t> producerMapped, producerUnmapped;
     std::string producerWhy;
     int mipBiased = 0;
+    int tileLookups = 0, tileLeft = 0;
+    std::string tileWhy;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 

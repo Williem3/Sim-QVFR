@@ -4,6 +4,7 @@
 #include "multiview/dlss_root_logic.h"
 #include "multiview/warp_shared_logic.h"
 #include "multiview/screen_mask_ao.h"
+#include "multiview/screen_tiles_run.h"
 #include "multiview/live_eyes_dlaa_quality.h"
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/live_rows_queue.h"
@@ -244,6 +245,7 @@ bool service_checks() {
 #include "multiview/service_dlss_per_eye_lifetimes.inl"
     screen_mask_checks(r, errors);  // (before the refused twin below turns doubling off for the session)
     ao_dispatch_checks(r, errors);
+    screen_tile_checks(r, errors);
     mv::set_stages(0, true);        // (as the checks above left them)
     mv::set_post_chain(true);
     // All or none, in the service: (1) doubling on, a stereo pipeline made just now and drawn at once: its twin is made

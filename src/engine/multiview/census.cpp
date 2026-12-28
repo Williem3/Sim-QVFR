@@ -1,6 +1,7 @@
 // The census: draws and passes that get no focus pass, by pipeline and by their tables; the compute and state hooks
 // that feed it.
 #include "engine/multiview/census.h"
+#include "engine/multiview/tile_wipe.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -363,6 +364,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         UINT lx = x, ly = y;  // (live eyes: an eye's dispatch cut to the region, with its constants)
         live_dispatch_groups(s, lx, ly);
         live_call(l, s, true, [&] { dispatchOriginal(l, lx, ly, z); });
+        if (lx != x || ly != y) live_tile_wipe(l, s, x, y, lx, ly);  // ([experiment] ace_multiview_live_tile_wipe)
     }
     const UINT groups[3] = {x, y, z};
     if (aa_auto() && packingFound.load(std::memory_order_relaxed)) packing_capture(s);

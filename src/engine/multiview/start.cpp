@@ -154,6 +154,9 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // live2: the game's mask reads in a focus view x the live share, row 15.zw)
     if (mipBias)  // (the per-view mip bias: their own files)
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " mipbias-r1");
+    // (tiles1: every pixel shader twin's screen-tile lookups at the live share in a focus view, row 15.xy: no file
+    // made before it is read)
+    std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " tiles1");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -197,6 +200,56 @@ bool masks_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     return !(t.producer && t.producerMapped.empty());
 }
 
+// Screen tiles: a twin's lookups rewritten and left, beside its shaders ("tiles <rewritten> <left>", "why <text>").
+std::string tiles_text(const TwinShaders& t) {
+    return "tiles " + std::to_string(t.tileLookups) + " " + std::to_string(t.tileLeft) + "\nwhy " + t.tileWhy + "\n";
+}
+bool tiles_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
+    std::istringstream in(std::string(bytes.begin(), bytes.end()));
+    std::string word;
+    if (!(in >> word >> t.tileLookups >> t.tileLeft) || word != "tiles" || t.tileLookups < 0 || t.tileLeft < 0)
+        return false;
+    if (!(in >> word) || word != "why") return false;
+    std::getline(in, t.tileWhy);
+    if (!t.tileWhy.empty() && t.tileWhy[0] == ' ') t.tileWhy.erase(0, 1);
+    return true;
+}
+// Each pixel shader with screen-tile lookups named once a session (the lookups left as the game's: a warning, a form
+// the rule doesn't know, likely a game update), the counts kept for the frame's summary line.
+std::mutex tilesSaidLock;
+std::unordered_set<uint64_t> tilesSaid;
+std::atomic<uint64_t> tileShaders{0}, tileLookupsMade{0}, tileShadersLeft{0}, tileLookupsLeft{0};
+void note_tiles(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps) {
+    if ((!t.tileLookups && !t.tileLeft) || !ps.pShaderBytecode) return;
+    const uint64_t h = live_hash(ps.pShaderBytecode, ps.BytecodeLength);
+    {
+        std::lock_guard<std::mutex> lock(tilesSaidLock);
+        if (!tilesSaid.insert(h).second) return;
+    }
+    tileShaders.fetch_add(1, std::memory_order_relaxed);
+    tileLookupsMade.fetch_add(static_cast<uint64_t>(t.tileLookups), std::memory_order_relaxed);
+    if (t.tileLeft) {
+        tileShadersLeft.fetch_add(1, std::memory_order_relaxed);
+        tileLookupsLeft.fetch_add(static_cast<uint64_t>(t.tileLeft), std::memory_order_relaxed);
+        static std::atomic<int> leftSaid{0};
+        if (leftSaid.fetch_add(1) < 64)
+            logf(
+                "d3d12 multiview: live tile fix: WARNING: ps %016llx: %d screen-tile lookup(s) not in a form the rule "
+                "knows (%s): left as the game's, read at the launch layout's tile while live (a game update?)",
+                static_cast<unsigned long long>(h), t.tileLeft, t.tileWhy.c_str());
+    }
+    static std::atomic<int> madeSaid{0};
+    if (t.tileLookups && madeSaid.fetch_add(1) < 12)
+        logf("d3d12 multiview: live tile fix: ps %016llx: %d screen-tile lookup(s) rewritten for the focus views%s",
+             static_cast<unsigned long long>(h), t.tileLookups, t.fromCache ? " (from the disk cache)" : "");
+}
+void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, uint64_t& lookupsLeft) {
+    shaders = tileShaders.load(std::memory_order_relaxed);
+    lookups = tileLookupsMade.load(std::memory_order_relaxed);
+    shadersLeft = tileShadersLeft.load(std::memory_order_relaxed);
+    lookupsLeft = tileLookupsLeft.load(std::memory_order_relaxed);
+}
+
 // Texture detail per view: whether a cached twin's pixel shader carries the bias ("biased <samples>", or "without
 // <why>"), beside its shaders.
 bool bias_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
@@ -217,14 +270,16 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks, focusFlag, mipBias);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
-        std::vector<uint8_t> v, p, mk, bk;
+        std::vector<uint8_t> v, p, mk, bk, tk;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
+            read_file(dir / (key + ".tiles.txt"), tk) && tiles_parse(tk, t) &&
             dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
             (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t))) &&
             (!mipBias || (read_file(dir / (key + ".bias.txt"), bk) && bias_parse(bk, t)))) {
             t.vs = std::move(v);
             t.ps = std::move(p);
             t.fromCache = true;
+            note_tiles(t, ps);
             return t;
         }
         t = TwinShaders{};  // (a sidecar half read: a rewrite)
@@ -266,6 +321,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.screenMasks = screenMasks;
         po.maskProducer = screenMasks && perEye;  // (the producer is a per-eye pass)
         po.mipBias = mipBias;
+        po.screenTiles = true;
         dxil::Result p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, po);
         if (!p.error.empty() && mipBias) {  // (the bias refused: the twin as before, without it)
             t.biasWhy = p.error;
@@ -284,10 +340,14 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.producerUnmapped = p.producerUnmapped;
         t.producerWhy = p.producerWhy;
         t.biasedSamples = p.mipBiased;
+        t.tileLookups = p.tileLookups;
+        t.tileLeft = p.tileLeft;
+        t.tileWhy = p.tileWhy;
     } else if (mipBias) {
         t.biasWhy = "no pixel shader";
     }
     t.biased = mipBias && t.biasWhy.empty();
+    note_tiles(t, ps);
     if (!cacheDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -295,7 +355,9 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         const std::string mk = screenMasks ? masks_text(t) : std::string();
         const std::string bk =
             t.biased ? "biased " + std::to_string(t.biasedSamples) + "\n" : "without " + t.biasWhy + "\n";
-        if ((screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
+        const std::string tk = tiles_text(t);
+        if (!write_file(dir / (key + ".tiles.txt"), std::vector<uint8_t>(tk.begin(), tk.end())) ||
+            (screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
             (mipBias && !write_file(dir / (key + ".bias.txt"), std::vector<uint8_t>(bk.begin(), bk.end()))) ||
             !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
             logf("d3d12 multiview: the twin cache %ls isn't writable: twins are rewritten each launch",
