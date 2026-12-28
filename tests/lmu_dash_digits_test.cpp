@@ -178,14 +178,20 @@ int SIM_QVFR_TEST_MAIN() {
                       lmu::live_verdict_text(lmu::live_verdict(d, 1600, 1300, pausedDepth, 400)),
                       pausedDepth.drawnFrames, keptOk ? "PASS" : "CHECK");
         check(keptOk, what);
-        const bool bakedOk = !lmu::live_keep_earned(bakedScreen) &&
-                             lmu::live_verdict(d, 1600, 1300, bakedScreen, 17) == lmu::LiveVerdict::marked &&
-                             lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + 6) == lmu::LiveVerdict::rarely;
+        // (not earned: kept kLiveKeepNewFrames after its last bind, then let go)
+        const uint64_t keepNew = lmu::kLiveKeepNewFrames;
+        const bool bakedOk =
+            !lmu::live_keep_earned(bakedScreen) &&
+            lmu::live_verdict(d, 1600, 1300, bakedScreen, 17) == lmu::LiveVerdict::marked &&
+            lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + keepNew - 1) == lmu::LiveVerdict::marked &&
+            lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + keepNew) == lmu::LiveVerdict::rarely;
         std::snprintf(what, sizeof(what),
-                      "lmu gate dash_digits baked over 8 frames: frames drawn %u (keep from %u), 6 frames after: %s "
-                      "-> %s",
-                      bakedScreen.drawnFrames, lmu::kLiveKeepEarnFrames,
-                      lmu::live_verdict_text(lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + 6)),
+                      "lmu gate dash_digits baked over 8 frames: frames drawn %u (keep from %u), %llu frames after: "
+                      "%s, %llu after: %s -> %s",
+                      bakedScreen.drawnFrames, lmu::kLiveKeepEarnFrames, static_cast<unsigned long long>(keepNew - 1),
+                      lmu::live_verdict_text(lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + keepNew - 1)),
+                      static_cast<unsigned long long>(keepNew),
+                      lmu::live_verdict_text(lmu::live_verdict(d, 1600, 1300, bakedScreen, 17 + keepNew)),
                       bakedOk ? "PASS" : "CHECK");
         check(bakedOk, what);
         const bool neverKept = lmu::live_verdict(d, 1600, 1300, never, last + 300) == lmu::LiveVerdict::marked;
@@ -460,6 +466,7 @@ int SIM_QVFR_TEST_MAIN() {
         ComPtr<ID3D11RenderTargetView> rtv;
         ComPtr<ID3D11ShaderResourceView> srv;
         bool drawn = false, depth = false;
+        int every = 1;  // (drawn into in the frames this divides)
         float level = 0.3f, boxLevel = 0.9f;
         D3D11_RECT box = {0, 0, 0, 0};
     };
@@ -520,7 +527,7 @@ int SIM_QVFR_TEST_MAIN() {
             if (dashBox.right > dashBox.left && context1) context1->ClearView(r, boxLevel, &dashBox, 1);
         }
         for (const auto& t : targets) {
-            if (!t->drawn) continue;
+            if (!t->drawn || frameNo % t->every != 0) continue;
             ID3D11RenderTargetView* r = t->rtv.Get();
             context->OMSetRenderTargets(1, &r, t->depth ? dashDsv.Get() : nullptr);
             const float level[4] = {t->level, t->level, t->level, 1};
@@ -803,7 +810,11 @@ int SIM_QVFR_TEST_MAIN() {
     for (const int pause : {8, 300, 1000}) {
         dashBox = {0, 0, 0, 0};
         readWords = false;
-        for (int f = 0; pause == 300 && f < 700 && lmu::mvr_live_look_in(lateSlot) != 152; ++f) frame(gapParts);
+        constexpr int64_t kLookAtPauseStart = 152;  // (the 2 frames before the pause, then 150 into it)
+        constexpr int kMostFramesToAlign = 700;     // (more than a recheck: 300 + slot % 300)
+        for (int f = 0; pause == 300 && f < kMostFramesToAlign && lmu::mvr_live_look_in(lateSlot) != kLookAtPauseStart;
+             ++f)
+            frame(gapParts);
         readWords = true;
         frame(gapParts);
         frame(gapParts);
@@ -841,6 +852,33 @@ int SIM_QVFR_TEST_MAIN() {
                       next.marked, next.marked > 0 ? "CHECK" : "FAIL as it must");
         check(next.marked == 0, what);
     }
+
+    // "kept through a gap" only of a copy still compared with: its part drawn through the gap, said; its part not drawn
+    // either (its watch starts again from its new content), not said, and nothing marked on that first frame.
+    for (int partDrawn = 1; partDrawn >= 0; --partDrawn) {
+        dashBox = {0, 0, 0, 0};
+        frame(gapParts);
+        const uint64_t keptBefore = lmu::mvr_live_kept_gaps();
+        dashDrawn = false;
+        lateOn = partDrawn != 0;
+        readWords = false;
+        for (int f = 0; f < 20; ++f) frame(gapParts);
+        dashDrawn = lateOn = readWords = true;
+        dashBox = {0, 0, 8, 4};
+        dashBoxLevel = partDrawn ? 0.35f : 0.65f;
+        frame(gapParts);
+        const Marks onBack = late_marks();
+        const uint64_t said = lmu::mvr_live_kept_gaps() - keptBefore;
+        const bool ok =
+            partDrawn ? said == 1 && onBack.marked >= 16 * 16 && onBack.outside == 0 : said == 0 && onBack.marked == 0;
+        std::snprintf(what, sizeof(what),
+                      "lmu gate dash_digits kept line, its part %s through a gap: kept lines %llu, marked on the first "
+                      "frame %u (outside %u) -> %s",
+                      partDrawn ? "drawn" : "not drawn", static_cast<unsigned long long>(said), onBack.marked,
+                      onBack.outside, ok ? "PASS" : "CHECK");
+        check(ok, what);
+    }
+    dashBox = {0, 0, 0, 0};
 
     // The replay's jump: paused, then everything different on resume: all of it marked once, then nothing; not held (a
     // camera's rule: over half of it changed in 3 compares running), so a digit after it is marked.
@@ -1124,7 +1162,8 @@ int SIM_QVFR_TEST_MAIN() {
     dashBoxLevel = 0.4f;
     frame(gapParts);
     const Marks dashAfterBake = late_marks();
-    const bool bakedOk = bakedWatched >= 3 && letGoAfter >= 1 && letGoAfter <= 20 &&
+    const bool bakedOk = bakedWatched >= 3 && letGoAfter >= 1 &&
+                         letGoAfter <= static_cast<int>(lmu::kLiveKeepNewFrames + lmu::kLiveWindowFrames) &&
                          watchedAfter <= watchedBefore + 1 && dashAfterBake.marked >= 16 * 16 &&
                          dashAfterBake.outside == 0;
     std::snprintf(
@@ -1135,6 +1174,61 @@ int SIM_QVFR_TEST_MAIN() {
         kBaked, bakedWatched, letGoAfter, watchedAfter, watchedBefore, dashAfterBake.marked, dashAfterBake.outside,
         bakedOk ? "PASS" : "CHECK");
     check(bakedOk, what);
+    for (int i = 0; i < kBaked; ++i) moreParts[bakedParts[i]].on = false;
+
+    // A dash drawn into every 3rd frame (3 of 8 frames at two phases, 2 at the third), and one every 6th once watched
+    // (drawn every frame until then), before either earned the long keep: watched throughout 200 frames, no entry made
+    // again, every change marked, only its texels, nothing on the frames between.
+    for (const int every : {3, 6}) {
+        Target* slow = new_target();
+        slow->drawn = true;
+        slow->every = every == 3 ? 3 : 1;
+        slow->box = {0, 0, 8, 4};
+        const int partSlow = new_part(slow, nullptr, false);
+        moreParts[partSlow].on = true;
+        frame(gapParts);
+        const int slotSlow = slot_of(partSlow);
+        drawLast = partSlow;
+        int pickedSlow = -1;
+        for (int f = 1; f <= 30 && pickedSlow < 0; ++f) {
+            frame(gapParts);
+            if (lmu::mvr_live_register(slotSlow) == 0) pickedSlow = f;
+        }
+        slow->every = every;
+        frame(gapParts);  // (its first watch: its content kept)
+        const auto anew = [&]() {
+            const simqvfr::ScreenChanges::Stats& s = lmu::mvr_live_screen_stats();
+            return s.verdicts[static_cast<int>(simqvfr::ScreenWatch::first)] +
+                   s.verdicts[static_cast<int>(simqvfr::ScreenWatch::recreated)] +
+                   s.verdicts[static_cast<int>(simqvfr::ScreenWatch::resized)];
+        };
+        const uint64_t anewBefore = anew();
+        int watchedFrames = 0, changes = 0, changesOk = 0, quietWrong = 0, outside = 0;
+        constexpr int kSlowFrames = 200;
+        for (int f = 0; f < kSlowFrames; ++f) {
+            const bool drawnNow = frameNo % every == 0;
+            if (drawnNow) slow->boxLevel = slow->boxLevel > 0.5f ? 0.2f : 0.8f;
+            frame(gapParts);
+            const Marks m = marks_of(slotSlow);
+            watchedFrames += lmu::mvr_live_register(slotSlow) == 0 ? 1 : 0;
+            changes += drawnNow ? 1 : 0;
+            changesOk += drawnNow && m.marked >= 16 * 16 && m.outside == 0 ? 1 : 0;
+            quietWrong += !drawnNow && m.marked ? 1 : 0;
+            outside += m.outside;
+        }
+        const uint64_t anewDuring = anew() - anewBefore;
+        const bool ok = pickedSlow >= 1 && watchedFrames == kSlowFrames && anewDuring == 0 && changesOk == changes &&
+                        quietWrong == 0 && outside == 0;
+        std::snprintf(what, sizeof(what),
+                      "lmu gate dash_digits dash every %d frames: watched after %d, then %d/%d frames, entries made "
+                      "anew %llu, changes marked %d/%d, frames between marked %d, outside %d -> %s",
+                      every, pickedSlow, watchedFrames, kSlowFrames, static_cast<unsigned long long>(anewDuring),
+                      changesOk, changes, quietWrong, outside, ok ? "PASS" : "CHECK");
+        check(ok, what);
+        moreParts[partSlow].on = false;
+        slow->drawn = false;
+        drawLast = -1;
+    }
     context->Flush();
     return test_result();
 }

@@ -3,11 +3,12 @@
 // render targets each texture's binds are noted on the texture itself (RenderTargetNote, its private data); a car part
 // with a slot is looked at once per draw identity (its CarDrawKey, again about every kLiveRecheckFrames, staggered by
 // slot): a pixel shader input that is a plain 2D render target redrawn in several of the last frames, never with a depth
-// target, is its screen. A screen stays one while it isn't redrawn (kLiveKeepUndrawnFrames); a texture's binds ask the
-// part that looked at it last to look again at once when it becomes a screen or a screen is drawn with a depth target
-// (live_relook_wanted). At that part's draws the engine compares the screen with its last frame (once per texture and
-// frame), and the part draws with its screen mark twin, the mask and the selector bound. Included only by mvr_pass.cpp,
-// inside its anonymous namespace (lmu::<anonymous>), after mvr_pass_twins.h; no includes of its own: mvr_pass.cpp's.
+// target, is its screen. A screen stays one while it isn't redrawn (kLiveKeepUndrawnFrames once it earned that,
+// kLiveKeepNewFrames before); a texture's binds ask the parts that looked at it to look again at once when it becomes a
+// screen or a screen is drawn with a depth target (live_relook_wanted). At that part's draws the engine compares the
+// screen with its last frame (once per texture and frame), and the part draws with its screen mark twin, the mask and
+// the selector bound. Included only by mvr_pass.cpp, inside its anonymous namespace (lmu::<anonymous>), after
+// mvr_pass_twins.h; no includes of its own: mvr_pass.cpp's.
 #pragma once
 
 // The texture's RenderTargetNote (private data).
@@ -123,10 +124,13 @@ void live_note_targets(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthS
         const bool had = read_note(r, note);
         g.liveTargetsTracked += had ? 0 : 1;
         bool store = note_bound(note, g.carFrame, dsv != nullptr) || !had;  // (a later bind in the frame: no store)
-        // (said only of a screen the engine still holds a copy of, kept by the rule: not a part's second screen, nor one
-        // whose copy went back)
-        if (store && note.screen && note.undrawn && note.since == g.carFrame && !dsv && live_keep_earned(note) &&
-            note.undrawn < kLiveKeepUndrawnFrames && g.screens.kept(r) && live_gap_line_due()) {
+        // (said only of a screen the engine still holds a copy of that its next watch, in the next frame at the latest,
+        // compares with: kept by the rule; not a part's second screen, nor one whose copy went back or starts again)
+        const bool keptGap = store && note.screen && note.undrawn && note.since == g.carFrame && !dsv &&
+                             live_keep_earned(note) && note.undrawn < kLiveKeepUndrawnFrames &&
+                             g.screens.kept(r, g.carFrame + 1);
+        g.liveKeptGaps += keptGap ? 1 : 0;
+        if (keptGap && live_gap_line_due()) {
             UINT w = 0, h = 0;
             live_size(r, w, h);
             unsigned parts = 0;

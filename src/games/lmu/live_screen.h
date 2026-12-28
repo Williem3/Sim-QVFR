@@ -18,14 +18,15 @@ inline constexpr unsigned kLiveMinFrames = 3;        // ... of which it was a re
 inline constexpr uint64_t kLiveRecheckFrames = 300;  // a part's answer looked at again after this many frames
 inline constexpr unsigned kLiveTextureSlots = 32;    // the pixel shader inputs looked at (t0-t31: the twin's reach)
 inline constexpr unsigned kLiveLoggedTextures = 64;  // the textures whose verdict is logged (one line each, per class)
-// A watched screen not drawn into (a paused replay doesn't redraw the dash) stays watched this long (a minute at 90 Hz),
-// costing no compare, only its copy and mask (about 5 MB for a 1024x1024 screen); past it, they go back and the screen
-// is picked up again within a few frames of being drawn into.
+// A watched screen that was drawn into in kLiveKeepEarnFrames frames without a depth target (a live screen, not a livery
+// or decal baked over a few frames) stays watched while not drawn into (a paused replay doesn't redraw the dash) for
+// kLiveKeepUndrawnFrames (a minute at 90 Hz), costing no compare, only its copy and mask (about 5 MB for a 1024x1024
+// screen); past it, they go back and the screen is picked up again within a few frames of being drawn into. One that
+// hasn't earned that stays watched for kLiveKeepNewFrames after its last bind (two windows: a dash redrawn down to
+// about 6 Hz at 90 isn't let go between its draws), then is let go and gives its entry back.
 inline constexpr uint64_t kLiveKeepUndrawnFrames = 5400;
-// ... once it was drawn into this many frames without a depth target (a live screen, not a livery or decal baked over a
-// few frames); before that, a look lets it go as soon as it is drawn into in fewer than kLiveMinFrames of the last
-// kLiveWindowFrames.
 inline constexpr uint32_t kLiveKeepEarnFrames = 60;
+inline constexpr uint64_t kLiveKeepNewFrames = 16;
 // The car parts a texture's note names (live_relook_wanted asks each); a texture more parts look at: the others are
 // looked at again at their recheck only.
 inline constexpr unsigned kLiveNoteParts = 4;
@@ -153,9 +154,10 @@ inline LiveVerdict live_verdict(const D3D11_TEXTURE2D_DESC& d, unsigned sceneW, 
     if (frames_bound(n, frame, true)) return LiveVerdict::withDepth;
     const unsigned bound = frames_bound(n, frame);
     if (bound >= kLiveMinFrames) return d.SampleDesc.Count > 1 ? LiveVerdict::multisampled : LiveVerdict::marked;
-    // Watched at its last look, a live screen for a while, drawn into within kLiveKeepUndrawnFrames: still a screen,
-    // only not redrawn lately (a paused replay).
-    if (n.screen && live_keep_earned(n) && n.bits && frame >= n.frame && frame - n.frame < kLiveKeepUndrawnFrames)
+    // Watched at its last look and drawn into within kLiveKeepUndrawnFrames (a live screen for a while: a paused
+    // replay) or kLiveKeepNewFrames (not yet: a dash redrawn every few frames): still a screen, only not redrawn lately.
+    if (n.screen && n.bits && frame >= n.frame &&
+        frame - n.frame < (live_keep_earned(n) ? kLiveKeepUndrawnFrames : kLiveKeepNewFrames))
         return d.SampleDesc.Count > 1 ? LiveVerdict::multisampled : LiveVerdict::marked;
     return bound && n.looks < 2 ? LiveVerdict::notYet : LiveVerdict::rarely;
 }

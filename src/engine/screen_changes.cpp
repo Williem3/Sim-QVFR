@@ -458,9 +458,9 @@ bool ScreenChanges::held(ID3D11Resource* texture) const {
     return false;
 }
 
-bool ScreenChanges::kept(ID3D11Resource* texture) const {
+bool ScreenChanges::kept(ID3D11Resource* texture, uint64_t next) const {
     for (const Screen& s : screens_)
-        if (s.texture && s.texture == texture) return s.have;
+        if (s.texture && s.texture == texture) return s.have && next <= s.seen + 1;
     return false;
 }
 

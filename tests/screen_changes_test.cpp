@@ -1024,13 +1024,19 @@ void gap_checks() {
                   simqvfr::screen_watch_text(v),
                   afterShort == 1 && afterLong == 0 && v == ScreenWatch::first ? "PASS" : "CHECK");
     check(afterShort == 1 && afterLong == 0 && v == ScreenWatch::first, what);
+    // kept(): its copy compared with at a watch in the frame after its last watch, not after a gap (its watch then
+    // starts again if it was drawn into).
+    const uint64_t seen = last + simqvfr::ScreenChanges::kUnseenFrames + 2;
+    const bool keptNext = sc.kept(s.tex.Get(), seen + 1), keptLater = sc.kept(s.tex.Get(), seen + 2);
+    std::snprintf(what, sizeof(what), "screen changes gate kept: for the next frame %d, after a gap %d -> %s", keptNext,
+                  keptLater, keptNext && !keptLater ? "PASS" : "CHECK");
+    check(keptNext && !keptLater, what);
     // forget(): the game's side says it is no screen now: given back at once.
-    const bool keptBefore = sc.kept(s.tex.Get());
     sc.forget(s.tex.Get());
     std::snprintf(what, sizeof(what), "screen changes gate forget: kept %d before, %d after, watched %d -> %s",
-                  keptBefore, sc.kept(s.tex.Get()), sc.watched(),
-                  keptBefore && !sc.kept(s.tex.Get()) && sc.watched() == 0 ? "PASS" : "CHECK");
-    check(keptBefore && !sc.kept(s.tex.Get()) && sc.watched() == 0, what);
+                  keptNext, sc.kept(s.tex.Get(), seen + 1), sc.watched(),
+                  keptNext && !sc.kept(s.tex.Get(), seen + 1) && sc.watched() == 0 ? "PASS" : "CHECK");
+    check(keptNext && !sc.kept(s.tex.Get(), seen + 1) && sc.watched() == 0, what);
     sc.release();
     // Held (a camera page), then a gap of 300 frames neither watched (its part not drawn) nor drawn into: back, not
     // drawn into since; still held on its next change everywhere.

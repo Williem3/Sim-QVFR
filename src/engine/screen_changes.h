@@ -71,9 +71,9 @@ class ScreenChanges {
     // At a draw that samples `screen` (the game's view of a texture it draws into) in frame `frame`: the change mask
     // to bind at kScreenMaskRegister for that draw, or null (nothing to mark: `verdict` says why). `redrawn`: drawn into
     // at any time since the last watch of it, however many frames that gap spans (false: no compare, and after a gap
-    // its copy kept as what it still shows; true after a gap: kept anew). One compare per texture and frame; the context's compute state
-    // is put back. The copy of its content goes through CopySubresourceRegion: a caller whose hooks see that keeps
-    // them out. Render thread only.
+    // its copy kept as what it still shows; true after a gap: kept anew). One compare per texture and frame; the
+    // context's compute state is put back. The copy of its content goes through CopySubresourceRegion: a caller whose
+    // hooks see that keeps them out. Render thread only.
     ID3D11ShaderResourceView* watch(ID3D11DeviceContext* context, ID3D11ShaderResourceView* screen, uint64_t frame,
                                     bool redrawn, ScreenWatch* verdict = nullptr);
     // The selector naming texture register `reg` (t0-t31; dxbc::add_screen_mark), to bind at kScreenSelectorRegister.
@@ -102,8 +102,9 @@ class ScreenChanges {
     const Stats& stats() const { return stats_; }
     // Whether screen `texture` (the resource behind a watched view) is held now (false: not watched, or not held).
     bool held(ID3D11Resource* texture) const;
-    // Whether `texture` is watched with its content kept (its next change compared with that copy).
-    bool kept(ID3D11Resource* texture) const;
+    // Whether a watch of `texture` in frame `next` compares with the copy kept now: watched with its content kept, in
+    // `next` or the frame before (after a longer gap a redrawn screen's watch starts again).
+    bool kept(ID3D11Resource* texture, uint64_t next) const;
     // `texture` is no screen now (the game's side says so): its entry and textures given back at once.
     void forget(ID3D11Resource* texture);
     int watched() const;  // screens watched now

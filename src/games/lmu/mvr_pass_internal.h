@@ -460,6 +460,7 @@ struct State {
     // those left out since.
     uint64_t liveGapLineNext = 0;
     unsigned liveGapLines = 0, liveGapLinesQuiet = 0;
+    uint64_t liveKeptGaps = 0;  // screens kept through a gap, said or left out (the tests')
     unsigned liveMarked = 0, liveLogged = 0;
     bool liveWanted = false, liveTwinBound = false, livePassMarks = false;
     int liveOffWhy = -1;          // the "not running" line's reason last said (said once per reason)

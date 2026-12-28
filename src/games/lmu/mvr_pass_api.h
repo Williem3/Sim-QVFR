@@ -359,6 +359,9 @@ int64_t mvr_live_look_in(int slot) {
         return -1;
     return static_cast<int64_t>(g.liveSlots[static_cast<size_t>(slot)].next) - static_cast<int64_t>(g.carFrame);
 }
+uint64_t mvr_live_kept_gaps() {
+    return g.liveKeptGaps;
+}
 int mvr_live_screens_watched() {
     return g.screens.watched();
 }
