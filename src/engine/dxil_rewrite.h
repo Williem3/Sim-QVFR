@@ -59,6 +59,9 @@ inline constexpr int kProducerLiveRow = 15;
 // height, live height in pixels (whole numbers as floats); 0 at the launch size or with the key off (the lookup as
 // before). Rows 8-15 hold the mask slots' values only up to slot kMaskSlots - 1 (rows 8 and 9): row 14 is free.
 inline constexpr int kTileLiveRow = 14;
+// The focus twins' screen reads by an index (Options::screenReads): row 15.xy = 1 - the live share (x, y), its own
+// switch beside the masks' 15.zw (ace_multiview_live_read_fix); 0 at the launch size or with the key off.
+inline constexpr int kReadLiveRow = 15;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
 inline constexpr uint32_t kMaskSlots = 8;
@@ -145,7 +148,7 @@ struct Options {
     bool screenTiles = false;
     // kPixelFocusToEye, screen reads: a sample of a texture by a bindless index from a constant buffer whose UV is
     // SV_Position / k (k not a literal) per axis plus anything not from the position (offsets, a select or phi of such
-    // UVs, a clamp) reads, in a focus view while live, at that UV x the live share (row 15.zw = 1 - share), clamped
+    // UVs, a clamp) reads, in a focus view while live, at that UV x the live share (row 15.xy = 1 - share), clamped
     // to the region's last texel at its mip (where the launch size's edge clamp would be): the texture is the eyes',
     // drawn packed into the region. The eyes, the launch size, and a read the mask rule rewrote, as before.
     bool screenReads = false;

@@ -1848,7 +1848,7 @@ bool replace_call_args(std::string& line, const std::map<size_t, std::string>& a
     return true;
 }
 
-// Each screen read, in a focus view while live: its coordinates c x the share (c - c x row 15.z / w), held between the
+// Each screen read, in a focus view while live: its coordinates c x the share (c - c x row 15.x / y), held between the
 // region's first and last texel centres at its mip (h .. share - h, h = 2^ceil(lod) / 2k for pos / k: a clamping
 // sampler's edge moved to the region's; a wrapping one, as ACE's refraction's, would wrap past it); SampleGrad's
 // gradients x the share too. SampleLevel's mip from its LOD (ceil: trilinear reads the coarser mip too); Sample,
@@ -1859,7 +1859,7 @@ bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows&
     if (sr.reads.empty()) return true;
     std::string share[2], on[2];
     for (int a = 0; a < 2; ++a) {
-        const std::string z = rows.v[kProducerLiveRow][2 + a];
+        const std::string z = rows.v[kReadLiveRow][a];
         share[a] = b.emit("rs", "fsub float 1.000000e+00, " + z);
         on[a] = b.emit("ron", "and i1 " + focus + ", " + b.emit("rnz", "fcmp une float " + z + ", 0.000000e+00"));
     }
@@ -1900,7 +1900,7 @@ bool live_screen_reads(Module& m, const ScreenReads& sr, Builder& b, const Rows&
         std::map<size_t, std::string> to;
         for (int a = 0; a < 2; ++a) {
             const std::string v = value_of(c->args[3 + static_cast<size_t>(a)]);
-            const std::string z = rows.v[kProducerLiveRow][2 + a];
+            const std::string z = rows.v[kReadLiveRow][a];
             const ScreenRoot& t = sr.roots[static_cast<size_t>(s.root[a])];
             std::string h;
             if (t.entry) {
@@ -3932,8 +3932,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!biasLines.empty()) rowList.push_back(kFlagRow);
         if (!tiles.lookups.empty() && std::find(rowList.begin(), rowList.end(), kTileLiveRow) == rowList.end())
             rowList.push_back(kTileLiveRow);
-        if (!screen.reads.empty() && std::find(rowList.begin(), rowList.end(), kProducerLiveRow) == rowList.end())
-            rowList.push_back(kProducerLiveRow);  // (15.zw: 1 - the live share)
+        if (!screen.reads.empty() && std::find(rowList.begin(), rowList.end(), kReadLiveRow) == rowList.end())
+            rowList.push_back(kReadLiveRow);  // (15.xy: 1 - the live share)
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;

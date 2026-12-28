@@ -283,9 +283,12 @@ float focus_mip_frame(const Geometry& g) {
     return mip;
 }
 
-// [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads and screen
-// reads by an index at the live share (0: at the launch layout, as before those fixes).
+// [experiment] ace_multiview_live_mask_fix (live, 1 by default): the focus views' unresolved mask reads at the live
+// share (row 15.zw; 0: at the launch layout, as before that fix).
 std::atomic<bool> liveMaskFix{true};
+// [experiment] ace_multiview_live_read_fix (live, 1 by default): the focus twins' screen reads by an index at the live
+// share (row 15.xy; 0: at the launch layout, as before that fix).
+std::atomic<bool> liveReadFix{true};
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): the focus twins' screen-tile lookups at the live share
 // (row 15.xy; 0: at the launch layout, as before that fix).
 std::atomic<bool> liveTileFix{true};
@@ -421,6 +424,13 @@ void frame(const Geometry& given) {
         logf("d3d12 multiview: live mask fix: in force: %s (ace_multiview_live_mask_fix=%d, read live)",
              maskFix ? "on" : "off", maskFixSaid);
     }
+    const bool readFix = liveReadFix.load(std::memory_order_relaxed);
+    const float readX = readFix ? liveX : 0.0f, readY = readFix ? liveY : 0.0f;
+    if (static int readFixSaid = -1; readFixSaid != (readFix ? 1 : 0)) {
+        readFixSaid = readFix ? 1 : 0;
+        logf("d3d12 multiview: live read fix: in force: %s (ace_multiview_live_read_fix=%d, read live)",
+             readFix ? "on" : "off", readFixSaid);
+    }
     const bool tileFix = liveTileFix.load(std::memory_order_relaxed);
     // (row 14: the eye's launch and live sizes in pixels, x then y; all 0 at the launch size or with the key off)
     float tileRow[4] = {};
@@ -474,9 +484,11 @@ void frame(const Geometry& given) {
                   "rows 14 and 15 hold no slot's value");
     static_assert(dxil::kTileLiveRow + 1 == dxil::kProducerLiveRow, "row 14 the tiles', row 15.zw the masks'");
     // (row 14 the screen tiles' sizes, 15.zw the masks' or a producer's share; mask_bits writes over both)
-    const auto live_row = [&rows, &tileRow](float x, float y) {
+    // (15.xy the screen reads' share: every focus row, 0 in the eyes' own)
+    const auto live_row = [&rows, &tileRow, readX, readY](float x, float y, bool focusRow = true) {
         std::memcpy(&rows[dxil::kTileLiveRow * 4], tileRow, sizeof(tileRow));
-        rows[dxil::kProducerLiveRow * 4 + 0] = rows[dxil::kProducerLiveRow * 4 + 1] = 0.0f;
+        rows[dxil::kReadLiveRow * 4 + 0] = focusRow ? readX : 0.0f;
+        rows[dxil::kReadLiveRow * 4 + 1] = focusRow ? readY : 0.0f;
         rows[dxil::kProducerLiveRow * 4 + 2] = x;
         rows[dxil::kProducerLiveRow * 4 + 3] = y;
     };
@@ -492,7 +504,7 @@ void frame(const Geometry& given) {
             mask_bits(rows, maskBits, maskValues);
             live_row(maskX, maskY);
         } else {
-            live_row(0.0f, 0.0f);  // (the eyes' own: never read in an eye; as remap_rows left them, 0)
+            live_row(0.0f, 0.0f, false);  // (the eyes' own: never read in an eye; as remap_rows left them, 0)
         }
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
@@ -776,6 +788,9 @@ void frame(const Geometry& given) {
 
 void set_live_mask_fix(bool on) {
     liveMaskFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
+}
+void set_live_read_fix(bool on) {
+    liveReadFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
 }
 void set_live_tile_fix(bool on) {
     liveTileFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())

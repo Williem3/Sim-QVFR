@@ -883,10 +883,13 @@ int shadow_dump_not_read_for_tests();
 // "in force: set <n> ..." once a change is in force for a whole frame (leave_out.cpp).
 void set_leave_out(const char* text, bool dump, const char* fill);
 // [experiment] ace_multiview_live_mask_fix (live, 1 by default): 0 writes row 15.zw as 0 in the focus, no-mask and
-// per-eye rows, so a focus view's read of an unresolved mask slot, and its screen reads by an index (dxil Options::
-// screenReads: water, glass), land at the launch coordinates (the behaviour before those fixes; no twin made
-// again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
+// per-eye rows, so a focus view's read of an unresolved mask slot lands at the launch coordinates (the behaviour
+// before that fix; no twin made again). "d3d12 multiview: live mask fix: in force: ..." once a frame has used it.
 void set_live_mask_fix(bool on);
+// [experiment] ace_multiview_live_read_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen reads
+// by an index (dxil Options::screenReads: water, glass) land at the launch coordinates, as before that fix (no twin
+// made again). "d3d12 multiview: live read fix: in force: ..." once a frame has used it.
+void set_live_read_fix(bool on);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.

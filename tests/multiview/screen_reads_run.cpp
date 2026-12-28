@@ -79,11 +79,12 @@ ReadRun screen_read_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::set_post_chain(false);
     mv::set_focus_aa_for_tests(false, 0);
     mv::set_stages(mv::kStagePost | mv::kStagePerEye, false);
-    mv::set_screen_masks(false);
+    mv::set_screen_masks(rc.masks);
     mv::set_focus_textures(true);
     mv::focus_textures_settle_ms(0);
     if (!rc.focusTextures) mv::set_focus_cull(2, 0);
-    mv::set_live_mask_fix(rc.fix);
+    mv::set_live_read_fix(rc.fix);
+    mv::set_live_mask_fix(rc.maskFix);
     std::string err;
     const std::vector<std::wstring> vsArgs{L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"},
         psArgs{L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"};
@@ -426,7 +427,7 @@ ReadRun screen_read_run(Run& r, const std::function<int(const char*)>& errors, c
     out.liveOn = st.hold == 0 && (rc.share >= 1 || (st.liveW && st.liveW < st.launchW));
     char when[64];
     std::snprintf(when, sizeof(when), "screen reads %.2f%s%s%s", rc.share, rc.focusTextures ? " focus textures" : "",
-                  rc.fix ? "" : " fix off", rc.wrap ? " wrap" : "");
+                  rc.fix ? "" : " read fix off", rc.wrap ? " wrap" : "");
     out.errors = errors(when);
     mv::set_eye_region(1, 1);
     frames(4, false, 0);
@@ -434,6 +435,8 @@ ReadRun screen_read_run(Run& r, const std::function<int(const char*)>& errors, c
     mv::live_eyes_settle(30);
     mv::live_eyes_for_tests(false);
     mv::set_live_mask_fix(true);
+    mv::set_live_read_fix(true);
+    mv::set_screen_masks(false);
     if (!rc.focusTextures) mv::set_focus_cull(0, 0);
     {
         mv::set_focus_textures(false);
@@ -506,13 +509,13 @@ void screen_read_checks(Run& r, const std::function<int(const char*)>& errors) {
         "textures %d, twins' rewritten lines=%d -> %s\n",
         on.bad, on.runs, on.past, on.across, on.live, on.homes[0], on.homes[1], said,
         ok ? "PASS" : "CHECK (see the lines above)");
-    // Control: ace_multiview_live_mask_fix=0 (15.zw 0): the launch layout's texel while live; share 1 still right.
-    const int offLines0 = log_count_here("live mask fix: in force: off (ace_multiview_live_mask_fix=0");
+    // Control: ace_multiview_live_read_fix=0 (15.xy 0): the launch layout's texel while live; share 1 still right.
+    const int offLines0 = log_count_here("live read fix: in force: off (ace_multiview_live_read_fix=0");
     const Sum off = runs(false, false, false);
-    const int offLines = log_count_here("live mask fix: in force: off (ace_multiview_live_mask_fix=0") - offLines0;
+    const int offLines = log_count_here("live read fix: in force: off (ace_multiview_live_read_fix=0") - offLines0;
     const bool offFails =
         off.bad == off.liveRuns && off.wrong[0] > 0 && off.wrong[1] > 0 && off.wrong[2] > 0 && offLines > 0;
-    say("d3d12 multiview gate screen reads live control: ace_multiview_live_mask_fix=0, runs wrong=%d of %d (the "
+    say("d3d12 multiview gate screen reads live control: ace_multiview_live_read_fix=0, runs wrong=%d of %d (the "
         "%d live ones; share 1 right), wrong offset %d select %d plain %d, off lines=%d -> %s\n",
         off.bad, off.runs, off.liveRuns, off.wrong[0], off.wrong[1], off.wrong[2], offLines,
         offFails ? "FAIL as it must" : "CHECK");
@@ -529,12 +532,55 @@ void screen_read_checks(Run& r, const std::function<int(const char*)>& errors) {
         wrapOk ? "PASS" : "CHECK (see the lines above)");
     const Sum wrapOff = runs(false, false, true);
     const bool wrapOffFails = wrapOff.bad == wrapOff.liveRuns && wrapOff.wrong[0] > 0 && wrapOff.mipWrong > 0;
-    say("d3d12 multiview gate screen reads wrap and mips control: ace_multiview_live_mask_fix=0, wrap runs wrong=%d of "
+    say("d3d12 multiview gate screen reads wrap and mips control: ace_multiview_live_read_fix=0, wrap runs wrong=%d of "
         "%d (the %d live ones), wrong offset %d, mip %d -> %s\n",
         wrapOff.bad, wrapOff.runs, wrapOff.liveRuns, wrapOff.wrong[0], wrapOff.mipWrong,
         wrapOffFails ? "FAIL as it must" : "CHECK");
     check(wrapOk, "screen reads: a wrapping sampler held from below too; a fractional LOD held at the coarser mip");
     check(wrapOffFails, "screen reads: wrap and mips: the key at 0 reads outside the region");
+    // The two keys apart, the screen mask rules on (the plain read at pos / size the mask rule's, the offset, select
+    // and mip reads the screen-read rule's): each key off alone sends only its own reads wrong; both on, both off.
+    {
+        struct Keys {
+            bool read, mask;
+        };
+        int wrongBy[4][4] = {}, live[4] = {}, bad[4] = {};
+        const Keys keys[4] = {{true, true}, {false, true}, {true, false}, {false, false}};
+        const int readOff0 = log_count_here("live read fix: in force: off (ace_multiview_live_read_fix=0"),
+                  maskOff0 = log_count_here("live mask fix: in force: off (ace_multiview_live_mask_fix=0");
+        for (int k = 0; k < 4; ++k)
+            for (const bool home : {false, true})
+                for (size_t ci = 0; ci < cases.size(); ci += 2) {
+                    const One& c = cases[ci];
+                    ReadCase rc;
+                    rc.share = c.share, rc.focusTextures = home, rc.density = home ? 3.0 : 2.0;
+                    rc.fix = keys[k].read, rc.maskFix = keys[k].mask, rc.masks = true;
+                    rc.centre[0] = c.x, rc.centre[1] = c.y;
+                    const ReadRun t = screen_read_run(r, errors, rc);
+                    for (int q = 0; q < 3; ++q) wrongBy[k][q] += std::max(t.wrong[q], 0);
+                    wrongBy[k][3] += std::max(t.mipWrong, 0);
+                    live[k] += c.share < 1 ? 1 : 0;
+                    bad[k] += t.eyesWrong != 0 || t.errors != 0 || !t.liveOn || !t.pixels ? 1 : 0;
+                }
+        const int readOff = log_count_here("live read fix: in force: off (ace_multiview_live_read_fix=0") - readOff0,
+                  maskOff = log_count_here("live mask fix: in force: off (ace_multiview_live_mask_fix=0") - maskOff0;
+        auto reads = [&](int k) { return wrongBy[k][0] + wrongBy[k][1] + wrongBy[k][3]; };
+        const bool keysOk = bad[0] + bad[1] + bad[2] + bad[3] == 0 && reads(0) == 0 && wrongBy[0][2] == 0 &&
+                            wrongBy[1][0] > 0 && wrongBy[1][1] > 0 && wrongBy[1][3] > 0 && wrongBy[1][2] == 0 &&
+                            reads(2) == 0 && wrongBy[2][2] > 0 && wrongBy[3][0] > 0 && wrongBy[3][2] > 0 &&
+                            readOff > 0 && maskOff > 0;
+        say("d3d12 multiview gate live read and mask keys apart: wrong (offset, select, plain = the mask rule's, mip): "
+            "both on %d %d %d %d; read fix off %d %d %d %d; mask fix off %d %d %d %d; both off %d %d %d %d; runs "
+            "with eye or error faults %d; off lines read %d mask %d -> %s\n",
+            wrongBy[0][0], wrongBy[0][1], wrongBy[0][2], wrongBy[0][3], wrongBy[1][0], wrongBy[1][1], wrongBy[1][2],
+            wrongBy[1][3], wrongBy[2][0], wrongBy[2][1], wrongBy[2][2], wrongBy[2][3], wrongBy[3][0], wrongBy[3][1],
+            wrongBy[3][2], wrongBy[3][3], bad[0] + bad[1] + bad[2] + bad[3], readOff, maskOff,
+            keysOk ? "PASS" : "CHECK");
+        say("d3d12 multiview gate live read and mask keys apart control: both keys off, offset %d plain %d wrong -> "
+            "%s\n",
+            wrongBy[3][0], wrongBy[3][2], wrongBy[3][0] > 0 && wrongBy[3][2] > 0 ? "FAIL as it must" : "CHECK");
+        check(keysOk, "live keys: the read fix and the mask fix each switch only their own reads, live");
+    }
     // A shader both rules fail on still gets its twin (as before them); the bias too dropped last; every rewrite
     // failing (the control) refuses it.
     {

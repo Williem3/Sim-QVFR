@@ -7,10 +7,12 @@
 namespace mv12test {
 
 // One run's switches: the live share (x and y alike), the focus views' home (false: slice 1 by focus culling's split
-// at density 2; true: focus textures at density 3), the box centre (NDC, both eyes), ace_multiview_live_mask_fix.
+// at density 2; true: focus textures at density 3), the box centre (NDC, both eyes), ace_multiview_live_read_fix
+// (fix) and _live_mask_fix (maskFix); with `masks` the screen mask rules on (the plain read at pos / size is then the
+// mask rule's, the others the screen-read rule's).
 struct ReadCase {
     double share = 1, density = 2;
-    bool focusTextures = false, fix = true;
+    bool focusTextures = false, fix = true, maskFix = true, masks = false;
     // a wrapping sampler and the offset read's offset the other way (past the region's top and left edges, as ACE's
     // refraction with its wrap sampler)
     bool wrap = false;

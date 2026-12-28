@@ -160,8 +160,9 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // eyes can happen: a session without them keeps its twins and their files as they were)
     if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " tiles2");
     // (reads1: the twin's screen reads by an index at the live share in a focus view, row 15.zw; the same sessions)
-    // (reads2: clamped from below too, the coarser mip's texel, the indexes named in the sidecar)
-    if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " reads2");
+    // (reads3: clamped from below too, the coarser mip's texel, the indexes named in the sidecar; the share in row
+    // 15.xy, ace_multiview_live_read_fix's own)
+    if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " reads3");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
