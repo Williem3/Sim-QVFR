@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "d3d12_multiview_live_consts.h"
 #include "d3d12_multiview_logic.h"
 #include "dxil_rewrite.h"
 
@@ -139,6 +140,10 @@ struct Options {
     bool screenMasks = false;
     // The GPU profile ([experiment] mv12_gpu_profile=1, off by default; d3d12_gpu_profile.h): timestamps around our work
     // and the game's lists, the A/B phases (each list latches one at its reset), pipeline statistics on request.
+    // [experiment] mv12_aa_trace=1 (a diagnostic, off by default): each pass kept single that reads three or more
+    // textures and writes a texture of the eye's or the atlas's size, said once per pipeline with its bindings (the
+    // inputs of an upscaler the core has no call of, such as a game's FSR): "focus aa: trace:".
+    bool aaTrace = false;
     bool gpuProfile = false;
     bool gpuProfileStats = false;
     bool gpuProfileSplitPhases = false;  // (mv12_gpu_profile_split_phases=1: P4, P5 in the cycle)
@@ -176,6 +181,20 @@ struct Options {
     // reactive mask copied at the game's upscaler call (focus_aa_after_upscaler), the focus views' from focus_aa's
     // deferred list, each into a ring of 3 of ours, handed over by framegen_view.
     bool framegen = false;
+    // [experiment] mv12_framegen_vector_check (a diagnostic, off unless 1): every 5 s a patch of an eye's vectors and of
+    // its focus view's at the box's centre read back and compared (the line says PASS or CHECK).
+    bool framegenVectorCheck = false;
+    // Focus textures ([experiment] ace_multiview_focus_textures, 0 by default): 1, when the asked focus size doesn't fit
+    // slice 1 (the eye), each room of the eye atlas gets a one-slice texture of the focus views' own size (2 focusW x
+    // focusH) beside it, every stereo draw split (the eyes into the room as bound, the focus views into these), the
+    // focus views drawn at the asked size (8192 a view at most). A size that fits stays in slice 1 (nothing made); 0:
+    // slice 1 always, as before. Made past the memory guard (logged, SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD); a creation
+    // that fails falls back to slice 1's capped size (SQVFR_MV12_FOCUS_TEXTURES_FAILED). MSAA rooms: slice 1 for now.
+    bool focusTextures = false;
+    // Live eyes ([experiment] ace_multiview_live_eyes, with the mod's SqvfrD3D12MultiViewStart::liveEyes): the eyes
+    // drawn into a smaller region of the launch-size targets (set_eye_region; d3d12_multiview_live_eyes.h). Off: as
+    // before, byte for byte.
+    bool liveEyes = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -195,6 +214,69 @@ void frame_from(Geometry geometry, double scale, double scaleY, bool offAxis = f
 void eye_tangents(const float (&tan)[2][4]);
 // The geometry the image debug_image last answered was drawn with (the focus passes' frame, not the latest).
 bool debug_geometry(Geometry& out);
+// Live eyes (Options::liveEyes): the share of each launch eye the eyes are drawn into from now on, each way (1: the
+// launch size); taken once it has stood for 30 frames, at a frame's start (frame). True: taken for the settle, false:
+// the launch size holds (logged once with the reason: the key, the opt-in, frame generation). `modHold`: the mod's own
+// reason to hold (it logs that), the launch size meanwhile.
+bool set_eye_region(double shareX, double shareY, bool modHold = false);
+// The region the frame of the image debug_image last answered was drawn with: the share of each launch eye, from its
+// top left. False (1, 1): the launch size.
+bool drawn_eye_region(float& fx, float& fy);
+// Live eyes now (the headset menu, the launcher's note): offered (Options::liveEyes: the key and the mod's opt-in), seen
+// (a frame took it), the hold the last frame took (a LiveHold as int, 0 none: d3d12_multiview_live_eyes.h), the share
+// asked, the launch eye size and the eyes' size as drawn.
+struct LiveEyesState {
+    bool offered = false, seen = false;
+    int hold = 0;
+    float askedX = 1, askedY = 1;
+    uint32_t launchW = 0, launchH = 0, liveW = 0, liveH = 0;
+    // (hold kPass) the pass's cause holds still: not tried again at the next share, only once the eye atlas's rooms,
+    // the game's AA or post path or the rules change (a graphics setting); false: tried again at the next share
+    bool still = false;
+};
+LiveEyesState live_eyes_state();
+// The tests': the settle in frames (30 by default), and the counters (passes scaled, outside clears made).
+void live_eyes_settle(uint32_t frames);
+void live_eyes_for_tests(bool on);  // (Options::liveEyes switched after early: the tests' own A/B)
+void live_eyes_counts(uint64_t& scaled, uint64_t& cleared);
+// The region the game's work recorded on `list` is drawn with (latched at the list's first live use, the frame its
+// focus draws take): the launch eye size and the live size (0, 0: the launch size). False: not known (no geometry yet,
+// or live eyes off). The game's upscaler evaluation on that list is told by it (its jitter in the region's pixels).
+bool list_eye_region(void* list, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// The mod's scope around the game's own upscaler call on `list` (SqvfrD3D12MultiView::live_upscaler_scope): its
+// dispatches with no rule are let through while live (a room write still holds). False: live eyes off, no list, or a
+// close without an open.
+bool live_upscaler_scope(void* list, bool open);
+// The mod's upscaler knowingly waits for eye `eye`'s feature (why 1-4, HandWait): a focus-texture set's wait for its
+// first hand-back doesn't count this frame (bounded at kHandAllowMs).
+void focus_upscale_wait(int eye, int why);
+// (the tests' control) the mod's waits not allowed for: the hand-back clock as before.
+void focus_upscale_wait_off_for_tests(bool off);
+// The mod says the game's upscaler changed (its DLSS to its FSR, or back): both focus views' histories reset and the
+// "no FSR once the mod's upscaler worked" rule starts over (logged).
+void focus_aa_restart();
+// (the tests) the mod's upscaler worked on focus view `eye` (no FSR in its place while it is asked), and its history.
+bool focus_aa_mod_worked_for_tests(int eye, bool& history);
+// (the tests) the control: copies between a room and a texture of one of its eyes left as the game gave them; and the
+// counts of those moved and of eye textures cleared outside the region.
+void live_eye_copy_old_for_tests(bool on);
+void live_eye_counts(uint64_t& moved, uint64_t& cleared);
+// (the tests) live eyes' arming (set_eye_region's first live request the mod doesn't hold), and the work it gates:
+// lists that latched a region, ExecuteIndirects whose signature was looked up.
+void live_arm_for_tests(bool on);
+void live_work_counts(uint64_t& latches, uint64_t& indirectLooks);
+// (the tests' controls) the region decided before comp_frame (last frame's set), and the focus quality's too-small
+// share no longer making the set the live region wants; a refusal of the set in use, as a reader's.
+void live_order_old_for_tests(bool on);
+void focus_too_small_old_for_tests(bool on);
+void focus_textures_refuse_for_tests(const char* why);
+// Live eyes' constants (d3d12_multiview_live_consts.h): the mod's rules (replacing any before); the rules taken (each
+// one refused is logged with its reason).
+int32_t set_live_constants(const std::vector<LiveRule>& rules);
+// The tests': patches recorded (GPU copies), eye calls given patched arguments; the control (the focus twins given
+// the patched copy too).
+void live_consts_counts(uint64_t& copies, uint64_t& bound);
+void live_consts_control(bool focusPatched);
 // The serial of the image debug_image last answered: the debug copies recorded up to it (changes only with new ones).
 uint64_t debug_serial();
 // The debug image (both focus views side by side, R8G8B8A8_UNORM, tonemapped) and its state, recorded on the queue now.
@@ -285,6 +367,9 @@ struct FocusSource {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     int stateFrom = 0;
     const char* carriedWhy = "";
+    // The room texture traced (the key the core's books take): `room` itself, or the room whose focus texture `room`
+    // is when the list draws its focus views into focus textures (subresource 0 then, `rect` that texture's).
+    ID3D12Resource* key = nullptr;
 };
 bool focus_source(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, FocusSource& out);
 // Focus view `eye` of `source` copied out of slice 1 into `ours` at 0,0 (in `oursState`, put back after), on `list`:
@@ -308,7 +393,9 @@ enum : int32_t {
     kFocusAaDepthInverted = 2,
     kFocusAaReset = 4,
     kFocusAaAuto = 8,
-    kFocusAaModUpscaler = 16
+    kFocusAaModUpscaler = 16,
+    // the trigger is the game's own FSR dispatch: its told vector scale, the context's memory asked
+    kFocusAaGameFsr = 32
 };
 // One focus view for the mod's upscaler, recorded on `list` under the core's own-calls scope and focus_aa's lock: inputs
 // ours in NON_PIXEL_SHADER_RESOURCE (vectors RG16F in focus pixels, the box's move in), output ours in
@@ -326,6 +413,11 @@ struct FocusUpscale {
     // wasn't exact where the copy was recorded (`exposureWanted` then says the game gave one).
     ID3D12Resource* exposure = nullptr;
     bool exposureWanted = false;
+    // Focus quality: the size `output` takes (larger than width x height below DLAA; else the same).
+    uint32_t outWidth = 0, outHeight = 0;
+    // Focus quality: the core's shift of the focus pass this image was drawn with (focus pixels), in `jitter` already
+    // (0: none, the game's jitter alone).
+    float shift[2] = {};
 };
 using FocusUpscaleFn = bool (*)(void* context, const FocusUpscale& in);
 void set_focus_upscaler(FocusUpscaleFn fn, void* context);
@@ -364,6 +456,14 @@ struct FocusAaInputs {
     bool basesGiven = false;
     uint32_t inputSize[2] = {};
     bool sizeGiven = false;
+    // Focus quality (focus_aa's deferred list): the core's shift the focus image was drawn with (focus pixels), added
+    // to the jitter the upscaler is told (0: none).
+    float coreShift[2] = {};
+    // ... the jitter check's: the slot that shift came from (UINT32_MAX: none followed) and the eye's measured jitter
+    // at the trigger (eye px as drawn; `measuredKnown` false: none).
+    uint32_t shiftSlot = UINT32_MAX;
+    float measured[2] = {};
+    bool measuredKnown = false;
 };
 int focus_aa(const FocusAaInputs& in);
 // The game's upscaler call for `in.eye` just recorded on `in.list` (a mod's observer, after it returned): focus_aa runs
@@ -384,6 +484,7 @@ struct FramegenView {
     bool fresh = false;
     int32_t reactiveBits = 0;
     int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+    float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
 };
 bool framegen_view(int view, FramegenView& out);
 struct FramegenCaps {
@@ -402,6 +503,13 @@ FramegenCounts framegen_counts();
 uint64_t framegen_image_frame();
 // (the tests) view `view`'s newest ring entry as copied (depth too, whatever the depth terms), fresh or not.
 bool framegen_entry_for_tests(int view, FramegenView& out);
+// (the tests) restore_compute / restore_after_ours put back every table record, as before the heap generations (the
+// control), or (false) only those set under the heaps bound now.
+void set_stale_tables_for_tests(bool on);
+uint64_t stale_tables_skipped_for_tests();  // (records not put back as stale, since the process started)
+// (the tests) the device the eyes' scale pass's objects were made on (null: none), and a session's start on `d` for it.
+const void* framegen_scale_device_for_tests();
+void framegen_session_for_tests(ID3D12Device* d);
 // (the tests) focus_aa's switches as a mod and the player would set them; the deferred list's tallies so far.
 void set_focus_aa_for_tests(bool on, int32_t flags);
 void deferred_counts(uint64_t& deferredLists, uint64_t& finals, uint64_t& refused);
@@ -457,6 +565,175 @@ uint32_t focus_image_failures();
 // its copy (how many made), the counts put back.
 void focus_image_release();
 void vram_kinds(int& optionalRefused, int& focusImageMade);
+// (the tests) the bytes the memory guard counts for kind `what` (resource_guard.h's VramWhat) now; `bytes` of that kind
+// booked for `r` as vram_room_for books them, then counted while `r` lives (tracked: vram_alive) or as made (not).
+uint64_t vram_counted_for_tests(uint32_t what);
+void vram_book_for_tests(ID3D12Resource* r, uint32_t what, uint64_t bytes, bool tracked);
+// (the tests) focus aa's FSR context for `eye`: 1 alive, 0 none (`fsrOn`: FSR started); forget: each eye as a new
+// device's (its context let go, the mod's upscaler not worked there yet; its textures and history kept).
+int focus_aa_fsr_for_tests(int eye, bool& fsrOn);
+void focus_aa_forget_for_tests();
+// (the tests) focus textures: on or off live (Options::focusTextures), the time a new size must hold before they are
+// made (0: at once), the next `n` creations failing as a full heap answers; the focus texture of `room` in the set in
+// use (no reference; null: none), and the set's size per view (0: none in use).
+void set_focus_textures(bool on);
+// (the tests) a shader's declared rows for a cbuffer as live eyes' constants read them: queued as its pipeline is made,
+// then the render thread's first call that needs them; the disassemblies done on the worker and on the render thread.
+// workerOff: the control, every read on the render thread as before.
+uint32_t live_declared_for_tests(bool workerOff, const std::vector<uint8_t>& code, uint32_t space, uint32_t reg,
+                                 uint64_t& onWorker, uint64_t& onRender);
+// (the tests) the share the focus views are drawn at for a render scale asked, and the focus upscale gate's runs it made.
+float comp_share_for_tests(float renderScale, uint64_t& gateRuns);
+void focus_textures_settle_ms(uint32_t ms);
+// (the tests) video memory at a set's size change: 0 measured, 1 short (the old set let go first), 2 room; holdOff: the
+// control, the focus image not held while a drop-first change waits. drop_waiting: one waits now (the image held).
+void focus_textures_memory_for_tests(int shortOrRoom, bool holdOff);
+bool focus_textures_drop_waiting();
+void focus_textures_fail_next(uint32_t n);
+ID3D12Resource* focus_texture_of(ID3D12Resource* room);
+// The focus geometry the latest frame published (its focus size, capped, in focus textures); false: none yet.
+bool geometry_latest(Geometry& out);
+void focus_textures_size(uint32_t& w, uint32_t& h);
+// (the tests' control) the store scale (rows 3.w, 5.w) left at 1 with focus textures: reads by atlas UV off.
+void focus_textures_scale_off(bool off);
+// (the tests' control) a refusal applied whatever set the refusing list drew with (comp_frame's epoch check off).
+void focus_textures_refuse_any_epoch(bool on);
+// (the tests' control) the final pass over a focus texture drawn at the atlas's viewport (its UV over the atlas).
+void focus_textures_final_atlas_vp(bool on);
+// (the tests' control) no hold of the focus image for a set the upscaler hasn't handed back into yet.
+void focus_textures_hand_hold_off(bool off);
+// (the tests) focus textures' lifetime: lists executed again without a reset after their set was let go; the sets alive
+// now; the control: every list keeps its set to its next reset.
+uint64_t focus_textures_reexecuted();
+uint32_t focus_textures_sets_alive();
+void focus_textures_keep_list_sets(bool on);
+// (the tests) the set in use's epoch (0: none) and the sets asked for so far; the eye the next rooms are made for (its
+// last value out; 0, 0: the size offered); the controls, each bit the rule before it: 1 rooms of every size counted,
+// 2 no set kept when every texture is reused, 4 past the guard with nothing new, 8 the hold by the set's epoch alone.
+uint64_t focus_textures_epoch();
+uint64_t focus_textures_makes();
+void focus_textures_room_eye(uint32_t w, uint32_t h, uint32_t& oldW, uint32_t& oldH);
+void focus_textures_old_rooms_rule(uint32_t bits);
+// (the tests) the per-second line's skip count named `name` (kCompSkipNames) so far. Old-rule bits continued: 16 every
+// dispatch with a set counted as a mask depth fill under MSAA, 32 a room read only through a 2D view of its top mip.
+uint64_t focus_textures_skipped(const char* name);
+// Focus groups ([experiment] ace_multiview_focus_group, on unless 0; live: each list takes it at its reset): with focus
+// textures, a pass's focus draws recorded and drawn after its eyes' draws in one bind of the focus textures' targets
+// (0: one bind and one restore per focus draw, as before). Says a line when it changes.
+void set_focus_group(bool on);
+// Focus quality ([experiment], live, on unless 0): ace_multiview_focus_upscale (0: always DLAA, whatever the mod's
+// render scale), ace_multiview_focus_jitter (0: ACE's jitter for the focus views), ace_multiview_focus_mip (0: no
+// texture detail bias for the drawn size). Says a line when one changes.
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
+// (the tests) focus quality: our output texture's size now (0: none); the control: the deferred redraw reads the scene
+// copy (the drawn size) in its place.
+void focus_upscale_texture_size(uint32_t& w, uint32_t& h);
+void focus_upscale_scene_for_tests(bool on);
+// (the tests) focus quality's controls, the old rules: an eye not upscaled holds the image until both are (no current
+// frame's views after kUpHoldFrames); every frame counted as drawn (a pause counts as a drop); the gate not run while
+// DLAA is asked (stale when a lower mode comes back). Resets the look. And the current frame's images published.
+void focus_upscale_hold_rules_for_tests(bool holdForever, bool idleRuleOff, bool staleGate);
+uint64_t focus_upscale_current_images();
+// (the tests) our deferred list's close taken as failed (nothing submitted); ranAtRecord: the control, each eye's run
+// stored for the gate as its focus AA is recorded (the old rule) instead of at the submission.
+void focus_aa_close_fail_for_tests(bool fail, bool ranAtRecord);
+// (the tests) focus quality's control: the game's list publishes below DLAA too (no hold for it).
+void focus_upscale_game_publish_for_tests(bool on);
+// (the tests) the final pass's focus-textures line and the deferred redraw's said again (their budget spent by a gate).
+void focus_upscale_said_reset_for_tests();
+// (the tests) focus quality's gate open (below DLAA without focus AA running: sizes alone).
+void focus_upscale_gate_open_for_tests(bool on);
+// (the tests) below DLAA the game list's final pass isn't drawn again (only the deferred redraw publishes): the times
+// skipped; the comparison: drawn again as before; the control: the deferred redraw's capture skipped too.
+uint64_t focus_upscale_final_skipped();
+// (the tests) focus quality: images held below DLAA so far by why (UpHold, d3d12_multiview_logic.h).
+uint64_t focus_upscale_held(int why);
+void focus_upscale_game_final_for_tests(bool on);
+void focus_upscale_capture_skip_for_tests(bool on);
+// (the tests) focus quality's MSAA control: multisampled rooms not looked for (focus textures, a share below 1).
+void focus_upscale_msaa_check_off_for_tests(bool on);
+// Focus quality now, as the core decided it this frame (the headset menu's Focus views line): the share the mod asked,
+// what is drawn and output a view, and what keeps a share below 1 from running (kNone: it runs).
+enum class UpscaleOff : uint8_t {
+    kNone,
+    kDlaaAsked,        // the mod asked 1 (or sends no render scale)
+    kKeyOff,           // [experiment] ace_multiview_focus_upscale=0
+    kTexturesOff,      // ace_multiview_focus_textures=0
+    kNoDevice,         // no session yet
+    kMsaa,             // the game's MSAA rooms
+    kTexturesRefused,  // a reader can't take focus textures
+    kTexturesFailed,   // focus textures not made at that size (memory)
+    kTexturesNotMade,  // focus textures for the size not made yet (their settle time)
+    kNoFocusAa,        // focus AA hasn't run on both eyes for over a second
+    kSettling,         // both eyes' focus AA runs, for less than a second
+    kBackoff,          // focus AA stopped and came back: a wait before below DLAA again (UpscaleGateRules)
+    kCapped,           // below DLAA too often this minute or session: DLAA (protects NVIDIA's driver)
+    kTooSmall,         // the focus views too small to draw smaller (upscale_pair)
+};
+struct UpscaleState {
+    bool seen = false;  // a frame decided it
+    float asked = 1.0f;
+    UpscaleOff off = UpscaleOff::kDlaaAsked;
+    uint32_t drawnW = 0, drawnH = 0, outW = 0, outH = 0;
+    // The focus views drawn smaller than asked (no focus textures: slice 1 holds at most the eye's size), the size asked
+    // a view, and whether the eye rooms are multisampled (the game's MSAA, whatever share is asked).
+    bool capped = false;
+    uint32_t askedW = 0, askedH = 0;
+    bool msaa = false;
+};
+UpscaleState focus_upscale_state();
+// (the tests) the newest slot's constants of view `view` (0 the flag-0 rows, 1 the focus rows, 4-5 a per-eye eye's):
+// false before a frame made them.
+bool slot_rows(uint32_t view, float (&rows)[kRows * 4]);
+// (the tests) the eyes' measured jitter as if read back: `n` frames from `first` (+1, as the service counts) of a
+// sequence `xy` (eye pixels) repeated; 0 clears it.
+void jitter_sequence_for_tests(uint64_t first, const float (*xy)[2], size_t period, size_t n);
+// (the tests) focus quality's slot watch: images drawn with two slots so far, and whether the game's jitter is back
+// for the session; `reset` starts it again.
+void focus_shift_watch(uint64_t& mixed, bool& fallback, bool reset = false);
+// (the tests) the focus-flag and per-eye twins made from now on carry the focus views' mip bias (as early() decides).
+void set_focus_mip_twins(bool on);
+// (the tests) focus groups' counts so far: groups drawn, focus draws in them, the replays by what called them (the
+// GroupWhy order: targets, barrier, copy, resolve, clear, dispatch, draw, query, heaps, bundle, immediate, raster,
+// ours, close, full, vertex buffer slots past 15), stereo draws kept per draw by why (GroupKeep: off, render pass,
+// two viewports, UAV, stream output, broken, indirect not followed, indirect of another root signature); target binds
+// (each bind or restore of the focus textures' targets).
+struct FocusGroupCounts {
+    uint64_t groups = 0, draws = 0, binds = 0;
+    uint64_t flushes[16] = {};
+    uint64_t kept[8] = {};
+    uint64_t viewsBack = 0;  // root views the put-back set again
+};
+FocusGroupCounts focus_group_counts();
+// (the tests' controls) bits 0-15: those reasons don't replay the group (close and full always do); 1 << 24 / 1 << 25:
+// a replayed ExecuteIndirect's resets not marked (root views / constants and buffers); 1 << 26: the replay's put-back
+// left out; 1 << 28: a render pass's end not followed (the list stays "in a render pass"); 1 << 29:
+// the bindings an ExecuteIndirect leaves reset not followed; 1 << 30: the root constants not replayed; 1 << 31: the
+// draws replayed in reverse order.
+void focus_group_test(uint32_t bits);
+// (the tests) the state hooks out and in again, the groups' flush hooks refused when `refuse` (groups off, the state
+// hooks in); true when the state hooks are in.
+bool focus_group_rehook(bool refuse);
+// (the tests) the group flush hook at `index` (group_hooks' order) refused as it goes in, the later ones never reached
+// as at a first install; -1 none. The control: a slot never hooked taken as "left in" going out (the old rule).
+void focus_group_refuse_slot(int index);
+void focus_group_null_left_rule(bool on);
+bool focus_group_hooks_in();
+int focus_group_slots_ours(int& total);  // group slots holding our hook (of `total`)
+// (the tests) EndRenderPass as refused at instance creation (its slot the runtime's again), or hooked again: the state
+// hooks go out and in; true when focus groups' hooks are in.
+bool focus_group_end_pass_refused(bool refused);
+// (the tests) [experiment] mv12_aa_trace on or off ("focus aa: trace:" lines).
+void focus_aa_trace_for_tests(bool on);
+// (the tests) the wait for a set's first hand-back: its time part (1000 ms by default); the control: the count before it
+// (frames with inputs taken and none handed back in a row, any other frame starting it over; the hold on each one).
+void focus_textures_no_hand_ms(uint32_t ms);
+uint64_t focus_textures_holds();  // final passes whose focus image was held for want of a hand-back
+void focus_textures_old_hand_rule(bool on);
+// (the tests) the count of packing passes found (a frame without one then gets no focus AA): set, the old one back.
+uint32_t packing_found_for_tests(uint32_t set);
+// (the tests) the guard's kept pixel shaders not read yet (their bytes) and the answers kept.
+void focus_textures_kept(size_t& shaders, uint64_t& bytes, size_t& answers);
 bool vram_shedding();  // the guard shedding (over the OS's budget a while, or at once for the focus views' own)
 // (the tests) whether `room` is booked as holding focus views this frame or last (every target of a pass with focus
 // draws: scene_composite's inputs), and whether the debug source's tallies (each pass's first render target) have it.
@@ -539,6 +816,8 @@ void set_records_forget(bool on);
 uint64_t mask_records_forgotten();
 void mask_test_name(ID3D12Resource* r);
 bool mask_test_named(ID3D12Resource* r);
+// The tests: `r` held as a mask our producer wrote is (a reference in maskProduced, let go only by the frames' trim).
+void mask_test_hold(ID3D12Resource* r);
 // Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
 // frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
 // made and the lists recorded from now on (the tests).
@@ -552,6 +831,48 @@ void set_rain_switches(bool flagsWidth, bool oitComposite);
 // eyes by the game's own pipeline (as without multi-view) and for the focus views by the pipeline's focus-flag twin
 // (made for every stereo pipeline while on); 0: drawn by the doubled twin as before. Logged on a change.
 void set_flags_eyes_game(bool on);
+// [experiment] ace_multiview_live_slice1 (live, 1 by default): a live periphery with the focus fitting slice 1 keeps
+// the focus views there, the eyes drawn by their own call (every stereo draw split), no focus textures made for the
+// region; 0: the focus textures for the region as before (d3d12_multiview_live_eyes.h live_slice1_refused). Logged
+// on a change.
+void set_live_slice1(bool on);
+// [experiment] ace_multiview_live_census (live, 0 by default): every dispatch and every draw into room textures judged
+// as live periphery would judge it, at any size and with live periphery never asked, nothing drawn changed: each shader
+// that would hold the launch size named once a session ("live eyes: census: would hold: ..."). Logged on a change.
+void set_live_census(bool on);
+// [experiment] ace_multiview_live_compute_pass (live, 1 by default): a dispatch with no rule doesn't hold a live
+// periphery when its recorded tables prove it touches no eye's image (d3d12_multiview_live_eyes.h live_unruled_verdict);
+// 0: every one holds, as before. Only where live eyes are opted in. Logged on a change.
+void set_live_compute_pass(bool on);
+// [experiment] ace_multiview_live_holds_off (live, 0 by default): a diagnostic. A pass's hold (kPass) is logged once a
+// kind and not applied: the eyes stay live, the picture may be wrong. A hold never changes the frame it is found in,
+// so going on draws what the game gave, within its own targets. Not skipped: frame generation, MSAA rooms, the mod's
+// hold, the key and the opt-in (frame and composition state, not a pass's), and our ring of constants running out
+// (kConstRoom: an eye call would read a constant not written).
+void set_live_holds_off(bool on);
+// The four views under the game's MSAA (recon: ace/multiview-msaa), live, 0 by default, each change logged:
+// [experiment] ace_multiview_resolve_census: each distinct ResolveSubresource / ResolveSubresourceRegion of the game's
+// named once ("d3d12 multiview: resolve census: first: ...", a fixed table, "table full" once) and a count each second.
+// [experiment] ace_multiview_msaa_trace: a refusal of the game's resolve made again for the focus views, or of the MSAA
+// depth fill, named once a reason with what the list had bound ("d3d12 multiview: msaa trace: ...").
+// [experiment] ace_multiview_live_slice1_msaa (1 by default, an off switch): slice-1 mode takes multisampled rooms (the
+// eyes live under the game's MSAA); 0 holds the launch size with multisampled rooms on every route (LiveHold::kMsaaOff:
+// no focus textures for the region either). Nothing of these adds work to the game's lists.
+void set_resolve_census(bool on);
+void set_msaa_trace(bool on);
+void set_live_slice1_msaa(bool on);
+// [experiment] ace_multiview_focus_textures_msaa (live, 1 by default, an off switch): multisampled rooms take focus
+// textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the
+// focus image by our box resolve); 0 keeps the focus views in slice 1 at its capped size, as before. Logged on a change.
+void set_focus_textures_msaa(bool on);
+// [experiment] ace_multiview_shadow_dump (live, 0 by default): a diagnostic. Twice a session, a mask producer's mask,
+// the depth and normals its focus redraw reads (each eye's and the focus views' versions) read back on our own list
+// after the frame and written into logs\captures (shadow_dump.cpp).
+void set_shadow_dump(bool on);
+// The tests: the dump asked now (1 the launch one, 2 the live one; 3 the live one read after the frame only, 4 the live
+// one with no read after a refused producer's eye draw: the controls), and how many of its shots came back not read.
+void shadow_dump_for_tests(int when);
+int shadow_dump_not_read_for_tests();
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
@@ -595,8 +916,13 @@ struct PeripheryMipCounts {
     uint64_t samples = 0;   // samples biased in the rewritten ones
     uint64_t without = 0;   // twins whose pixel shader refused the bias (made without it: the log says why)
     uint64_t eyeDraws = 0;  // split draws whose eyes the focus-flag twin drew
+    // Twins whose biased pipeline D3D12 refused: made again without the bias, that failing too, and made without it
+    // from the start (refused in an earlier launch: the twin cache remembers).
+    uint64_t retried = 0, retryFailed = 0, skipped = 0;
 };
 PeripheryMipCounts periphery_mip_counts();
+// (the tests) every biased twin's pipeline refused as if by D3D12 (`refuse`), and the unbiased retry on or off.
+void twin_bias_refusal_for_tests(bool refuse, bool retry);
 // What it did so far, and the last sample read (the tests read the samples pending now, after the GPU is idle).
 struct FocusCullCounts {
     uint64_t cullPipes = 0, finalizePipes = 0, dispatches = 0, dual = 0, finalizes = 0, barriers = 0, copies = 0,
@@ -710,6 +1036,14 @@ enum Count : uint32_t {
     kFocusCopies,      // F1b stage 3: focus views copied out of slice 1 for the mod's upscaler (focus_copy)
     kFocusAa,          // focus views anti-aliased by FSR and handed back (focus_aa)
     kFocusAaResets,    // ... their histories reset (a first frame, a size or density change, a box jump, the game's)
+    // Focus textures (Options::focusTextures): sets of them made (a set: one per room of the atlas), sets made past the
+    // memory guard (the mod's notice: "may stutter"), creations that failed (slice 1's capped size used instead).
+    kFocusTexturesMade,
+    kFocusTexturesPastGuard,
+    kFocusTexturesFailed,
+    kFocusUpscaled,      // focus views upscaled by focus AA from a smaller drawn size (Geometry::renderScale below 1)
+    kGameMsaaResolves,   // the game's own MSAA resolve dispatches seen (msaa_resolve_seen: its MSAA running now)
+    kFocusFsrPastGuard,  // focus AA's FSR contexts made past the memory guard (AMD's query over what it allows)
     kCounts
 };
 uint64_t count(Count which);
@@ -760,7 +1094,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                          bool focusFlag = false, bool mipBias = false);
 // The cache's file stem: both containers' hashes, the twin rewrite's version (raise kTwinRewriteVersion with every change
 // to the twin transforms: the old files are then never read) and a hash of the options the rewrite runs with.
-inline constexpr uint32_t kTwinRewriteVersion = 5;  // (5: a producer's reads mapped per binding)
+inline constexpr uint32_t kTwinRewriteVersion = 7;  // (7: mask reads scaled by rows 3.w, 5.w)
 // mipBias: the pixel shader's per-view mip bias (its own files; without it the names stay as they were).
 std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space,
                            uint32_t reg, uint32_t version = kTwinRewriteVersion, bool perEye = false,

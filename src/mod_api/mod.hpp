@@ -57,6 +57,17 @@ template <class T> const T* sized_at(const T* array, uint32_t i) {
 template <class T> T* sized_at(T* array, uint32_t i) {
     return reinterpret_cast<T*>(reinterpret_cast<char*>(array) + static_cast<std::size_t>(i) * array->size);
 }
+// A sized table the core handed over (its first field `size`) holds `field`, and it is set: the reader for an entry
+// appended after the core you may run on was built (an older core's table ends before it). Added 2026-12-22.
+template <class T, class F>
+bool reaches(const T* table, F T::* field) {
+    return table &&
+           static_cast<std::size_t>(reinterpret_cast<const char*>(&(table->*field)) -
+                                    reinterpret_cast<const char*>(table)) +
+                   sizeof(F) <=
+               table->size &&
+           table->*field;
+}
 
 // The mod's own setting `key` (settings.json, set on the launcher's Game tab), as text: false when it isn't set (use
 // your default) or the core is older than this service.

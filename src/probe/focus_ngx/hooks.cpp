@@ -5,10 +5,12 @@
 #include "state.h"
 
 #include <windows.h>
+#include <dxgi1_4.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cmath>
+#include <mutex>
 #include <algorithm>
 #include <utility>
 #include <string>
@@ -18,6 +20,133 @@
 #include "../../log.h"
 
 namespace simqvfr::focus_ngx {
+
+// ---- one budget for every NGX feature of ours in this process (ngx_budget.h) ----
+namespace {
+std::mutex budgetLock;
+CreationBudget budget;
+BudgetRules budgetRules;
+BudgetWait budgetSaid = BudgetWait::kNone;
+const char* use_name(BudgetUse use) {
+    return use == BudgetUse::kMode ? "a focus mode" : use == BudgetUse::kSize ? "a focus size" : "other";
+}
+void expire_holds(uint64_t now) {  // (budgetLock held)
+    for (int u = 0; u < kBudgetHolders; ++u) {
+        const BudgetHold h = budget.holds[u];
+        if (!h.n || now < h.atMs + budgetRules.holdMs) continue;
+        budget.holds[u] = {};
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: not used in %llu ms (%u still kept in all)",
+             h.n, use_name(static_cast<BudgetUse>(u)), static_cast<unsigned long long>(budgetRules.holdMs),
+             budget.held());
+    }
+}
+void say_wait(BudgetWait w, unsigned n, const char* who, uint64_t now) {  // (budgetLock held)
+    if (budgetSaid == w) return;
+    budgetSaid = w;
+    logf(
+        "focus dlss: budget: %u creation(s) for %s wait: %u made this minute (of %u, the last %u kept for a focus "
+        "mode), %u this session (of %u), %u kept for decisions: %s (one budget for every NGX feature of ours in this "
+        "process; what runs stays drawn)",
+        n, who ? who : "?", budget.this_minute(now), budgetRules.perMinute, budgetRules.modeRoom, budget.made,
+        budgetRules.perSession, budget.held(),
+        w == BudgetWait::kMinute ? "until the minute frees one" : "until the next launch");
+}
+}  // namespace
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait, bool dlaa, bool focus) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    const uint64_t now = GetTickCount64();
+    expire_holds(now);
+    // A focus view's feature uses a creation a decision kept (no new look at the room: the decision had it).
+    if (focus && n == 1 && budget.held()) {
+        if (wait) *wait = BudgetWait::kNone;
+        if (charge) budget.use_hold(now), budgetSaid = BudgetWait::kNone;
+        return true;
+    }
+    uint64_t freeAt = 0;
+    const BudgetWait w = budget.room_for(n, now, BudgetUse::kOther, budgetRules, &freeAt, dlaa);
+    if (wait) *wait = w;
+    if (w == BudgetWait::kNone) {
+        if (charge) budget.charge(n, now);
+        if (charge) budgetSaid = BudgetWait::kNone;
+        return true;
+    }
+    say_wait(w, n, who, now);
+    (void)freeAt;
+    return false;
+}
+bool creation_reserve(BudgetUse use, unsigned n, const char* who, BudgetWait* wait, bool dlaa) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    const uint64_t now = GetTickCount64();
+    expire_holds(now);
+    const uint32_t had = budget.holds[static_cast<int>(use)].n;
+    const BudgetWait w = budget.reserve(use, n, now, budgetRules, nullptr, dlaa);
+    if (wait) *wait = w;
+    if (w != BudgetWait::kNone) {
+        if (had)
+            logf("focus dlss: budget: %u creation(s) kept for %s given back: superseded by a decision that waits", had,
+                 use_name(use));
+        say_wait(w, n, who, now);
+        return false;
+    }
+    budgetSaid = BudgetWait::kNone;
+    if (n)
+        logf(
+            "focus dlss: budget: %u creation(s) kept for %s (%s%u given back): %u made this minute (of %u), %u this "
+            "session (of %u), %u kept in all",
+            n, who ? who : use_name(use), had ? "replacing its earlier ones, " : "", had, budget.this_minute(now),
+            budgetRules.perMinute, budget.made, budgetRules.perSession, budget.held());
+    else if (had)
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: its decision needs none", had, use_name(use));
+    return true;
+}
+void creation_give_back(BudgetUse use, const char* why) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    if (const uint32_t n = budget.give_back(use))
+        logf("focus dlss: budget: %u creation(s) kept for %s given back: %s (%u still kept in all)", n, use_name(use),
+             why ? why : "?", budget.held());
+}
+BudgetState budget_state() {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    BudgetState s;
+    s.made = budget.made;
+    s.thisMinute = budget.this_minute(GetTickCount64());
+    s.rules = budgetRules;
+    s.held = budget.held();
+    return s;
+}
+void budget_reset_for_tests(const BudgetRules& rules) {
+    std::lock_guard<std::mutex> hold(budgetLock);
+    budget = {};
+    budgetRules = rules;
+    budgetSaid = BudgetWait::kNone;
+}
+bool video_memory(ID3D12Device* device, uint64_t& usage, uint64_t& budgetBytes) {
+    usage = budgetBytes = 0;
+    if (!device) return false;
+    static std::mutex cacheLock;
+    static LUID cachedLuid{};
+    static IDXGIAdapter3* cached = nullptr;  // (kept for the process: one adapter)
+    const LUID luid = device->GetAdapterLuid();
+    std::lock_guard<std::mutex> hold(cacheLock);
+    if (!cached || cachedLuid.LowPart != luid.LowPart || cachedLuid.HighPart != luid.HighPart) {
+        IDXGIFactory4* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory)
+            return false;
+        IDXGIAdapter3* adapter = nullptr;
+        const HRESULT hr =
+            factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter));
+        factory->Release();
+        if (FAILED(hr) || !adapter) return false;
+        if (cached) cached->Release();
+        cached = adapter;
+        cachedLuid = luid;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (FAILED(cached->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) return false;
+    usage = m.CurrentUsage;
+    budgetBytes = m.Budget;
+    return true;
+}
 
 #if !defined(SIM_QVFR_NGX)
 
@@ -42,8 +171,16 @@ bool latest(int, EyeEval&) { return false; }
 CreateInfo create_info() { return {}; }
 uint64_t game_evaluations() { return 0; }
 struct Feature {};
-Feature* make(ID3D12GraphicsCommandList*, unsigned, unsigned, int, unsigned, unsigned) { return nullptr; }
+Feature* make(ID3D12GraphicsCommandList*, unsigned, unsigned, int, unsigned, unsigned, bool*) {
+    return nullptr;
+}
+uint64_t feature_bytes(const Feature*) {
+    return 0;
+}
 void release(Feature*) {}
+bool optimal_query(Feature*, unsigned, unsigned, int, OptimalAnswer&) {
+    return false;
+}
 bool alive(const Feature*) { return false; }
 uint64_t lifetime() { return 0; }
 bool in_lifetime(uint64_t life, const std::function<void()>& run) {
@@ -66,6 +203,10 @@ bool right_own_inputs() { return false; }
 bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void set_eye_live_out(uint64_t) {}
+void set_live_region(LiveRegionOf) {}
+LiveDlssStats live_dlss_stats() {
+    return {};
+}
 void set_release_observer(ReleaseObserver) {}
 void set_after_evaluation(AfterEvaluation) {}
 bool evaluate(ID3D12GraphicsCommandList*, Feature*, const Inputs&) { return false; }
@@ -105,9 +246,7 @@ std::atomic<float> jitterX{1.0f};        // set_options
 // From a release of the game's (its settings menu, a rebuild) to its next DLSS feature: the right eye as the game gave it.
 std::atomic<bool> ownPaused{false};
 std::atomic<bool> peripheryDlaa{false};  // set_options
-using OptimalFn = NVSDK_NGX_Result (*)(Bag*);
 using ParametersFn = NVSDK_NGX_Result (*)(Bag**);
-OptimalFn optimalOriginal = nullptr;
 ParametersFn capabilityOriginal = nullptr;
 std::atomic<bool> optimalHooked{false};
 std::atomic<int> optimalLogged{0};
@@ -125,20 +264,6 @@ std::string describe(ID3D12Resource* r) {
 ID3D12Resource* get_res(const Bag* b, const char* k) {
     ID3D12Resource* r = nullptr;
     return ok(b->Get(k, &r)) ? r : nullptr;
-}
-int get_i(const Bag* b, const char* k, bool* has = nullptr) {
-    int v = 0;
-    const bool h = ok(b->Get(k, &v));
-    if (has)
-        *has = h;
-    return h ? v : 0;
-}
-float get_f(const Bag* b, const char* k, bool* has = nullptr) {
-    float v = 0;
-    const bool h = ok(b->Get(k, &v));
-    if (has)
-        *has = h;
-    return h ? v : 0;
 }
 
 // NGX's DLSS optimal-settings query (the callback a parameter bag hands out): the game asks it for its render size in
@@ -292,6 +417,75 @@ NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int e
     return r;
 }
 
+// Live eyes with the game's own DLSS (set_live_region): each eye's last evaluated region, and the counts.
+std::atomic<LiveRegionOf> liveRegionOf{nullptr};
+SRWLOCK liveSeenLock = SRWLOCK_INIT;
+live_dlss::EyeSeen liveSeen[2];  // (under liveSeenLock)
+std::atomic<uint64_t> liveEvals{0}, liveLive{0}, liveCorrected{0}, liveResets{0}, liveMvUv{0}, liveMvUnknown{0};
+// The game's parameter bag as live_dlss reads it (its keys to NGX's names).
+struct LiveBag {
+    Bag* b;
+    static const char* name(live_dlss::Key k) {
+        switch (k) {
+            case live_dlss::kJitterX:
+                return NVSDK_NGX_Parameter_Jitter_Offset_X;
+            case live_dlss::kJitterY:
+                return NVSDK_NGX_Parameter_Jitter_Offset_Y;
+            case live_dlss::kMvScaleX:
+                return NVSDK_NGX_Parameter_MV_Scale_X;
+            case live_dlss::kMvScaleY:
+                return NVSDK_NGX_Parameter_MV_Scale_Y;
+            case live_dlss::kReset:
+                return NVSDK_NGX_Parameter_Reset;
+        }
+        return NVSDK_NGX_Parameter_Reset;
+    }
+    void set_f(live_dlss::Key k, float v) { b->Set(name(k), v); }
+    void set_i(live_dlss::Key k, int v) { b->Set(name(k), v); }
+};
+// Each of the game's evaluations with a region known: counted; one line per eye when its region starts or changes
+// (the sizes, the jitter told before and after, the vectors' unit, the reset, the boxes the core copies).
+void live_note(int eye, const live_dlss::Region& r, const live_dlss::Told& t, const live_dlss::Fix& f) {
+    liveEvals.fetch_add(1, std::memory_order_relaxed);
+    if (f.region) liveLive.fetch_add(1, std::memory_order_relaxed);
+    if (f.setJitter) liveCorrected.fetch_add(1, std::memory_order_relaxed);
+    if (f.setReset) liveResets.fetch_add(1, std::memory_order_relaxed);
+    if (f.setMv) liveMvUv.fetch_add(1, std::memory_order_relaxed);
+    if (f.region && f.unit == live_dlss::MvUnit::kUnknown) {
+        liveMvUnknown.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 2)
+            logf(
+                "focus dlss: live region: eye %d: the game's MV scale %.6g,%.6g is neither 1,1 (pixels) nor its launch "
+                "eye %ux%u (uv): left as told (the mod holds the launch size)",
+                eye, t.mvScale[0], t.mvScale[1], r.launchW, r.launchH);
+    }
+    static std::atomic<uint64_t> saidKey[2] = {};
+    const uint64_t key = (uint64_t{r.on() ? r.w : 0} | uint64_t{r.on() ? r.h : 0} << 16 | uint64_t{r.launchW} << 32 |
+                          uint64_t{r.launchH} << 48) +
+                         1;
+    if (saidKey[eye & 1].exchange(key) == key) return;
+    if (!f.region) {
+        logf(
+            "focus dlss: live region: eye %d: the launch size %ux%u again: the game's values as told (jitter "
+            "%.4f,%.4f), reset %d -> %d",
+            eye, r.launchW, r.launchH, t.jitter[0], t.jitter[1], t.reset, f.setReset ? f.reset : t.reset);
+        return;
+    }
+    const unsigned lw = r.w, lh = r.h;
+    logf(
+        "focus dlss: live region: eye %d: launch %ux%u -> live %ux%u (%.1f%% x %.1f%%): jitter told %.4f,%.4f -> "
+        "%.4f,%.4f; vectors %s, MV scale %.6g,%.6g -> %.6g,%.6g; reset %d -> %d; evaluated: the game's %ux%u inputs as "
+        "it copied them (the eyes drawn packed into the atlas, each region %ux%u at x eye x %u of it: the core's "
+        "'live eyes' lines say whether it left the game's halves as given or moved them to the top left); the game's "
+        "values put back after its call",
+        eye, r.launchW, r.launchH, lw, lh, r.fx() * 100, r.fy() * 100, t.jitter[0], t.jitter[1],
+        f.setJitter ? f.jitter[0] : t.jitter[0], f.setJitter ? f.jitter[1] : t.jitter[1],
+        live_dlss::mv_unit_name(f.unit), t.mvScale[0], t.mvScale[1], f.setMv ? f.mvScale[0] : t.mvScale[0],
+        f.setMv ? f.mvScale[1] : t.mvScale[1], t.reset, f.setReset ? f.reset : t.reset, r.launchW, r.launchH, lw, lh,
+        lw);
+}
+
 thread_local int evaluateDepth = 0;  // this thread inside the game's NGX evaluation (our observer's calls included)
 struct EvaluateScope {
     EvaluateScope() { ++evaluateDepth; }
@@ -395,9 +589,32 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                      e.exposureScale, e.sharpness, e.hasFrameTime ? "" : "(unset) ", e.frameTime, e.reset,
                      describe(e.transparency).c_str(), describe(e.bias).c_str());
             }
+            // Live eyes with the game's own DLSS: its evaluation of a region drawn smaller than the launch size told
+            // in that region's pixels (live_dlss.h), the game's values put back after its call. Not with the replay's
+            // own live feature (eyeLiveState).
+            live_dlss::Told gameTold;
+            live_dlss::Fix liveFix;
+            const LiveRegionOf regionOf = liveRegionOf.load(std::memory_order_acquire);
+            if (regionOf && !eyeLiveState.load(std::memory_order_relaxed)) {
+                live_dlss::Region r;
+                if (regionOf(l, r)) {
+                    gameTold.jitter[0] = e.jitter[0];
+                    gameTold.jitter[1] = e.jitter[1];
+                    gameTold.mvScale[0] = e.motionScale[0];
+                    gameTold.mvScale[1] = e.motionScale[1];
+                    gameTold.reset = e.reset;
+                    AcquireSRWLockExclusive(&liveSeenLock);
+                    liveFix = live_dlss::plan(r, gameTold, liveSeen[eye], {}, jitterX.load());
+                    ReleaseSRWLockExclusive(&liveSeenLock);
+                    live_note(eye, r, gameTold, liveFix);
+                }
+            }
             // The horizontal jitter NGX is told, as really drawn (set_options): the kept evaluation holds the game's.
-            if (const float sx = jitterX.load(); sx != 1.0f)
+            if (const float sx = jitterX.load(); sx != 1.0f && !liveFix.setJitter)
                 const_cast<Bag*>(bag)->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, e.jitter[0] * sx);
+            // (applied now; the game's own values put back when this detour returns to the game, after its call)
+            LiveBag liveBag{const_cast<Bag*>(bag)};
+            const live_dlss::Restore<LiveBag> liveRestore(liveBag, gameTold, liveFix);  // (tests/ace_live_eyes_test)
             bool fresh = false;
             // The live periphery: the eye is drawn smaller, into the top left of its targets: the regions NGX is given,
             // and a feature of ours of that size. (The kept evaluation `e` holds the game's own values.)
@@ -535,6 +752,20 @@ NVSDK_NGX_Result releaseHook(NVSDK_NGX_Handle* h) {
 }
 
 }  // namespace
+
+void set_live_region(LiveRegionOf region) {
+    liveRegionOf.store(region, std::memory_order_release);
+}
+LiveDlssStats live_dlss_stats() {
+    LiveDlssStats st;
+    st.evaluations = liveEvals.load();
+    st.live = liveLive.load();
+    st.corrected = liveCorrected.load();
+    st.resets = liveResets.load();
+    st.mvUv = liveMvUv.load();
+    st.mvUnknown = liveMvUnknown.load();
+    return st;
+}
 
 namespace focus_ngx_impl {
 

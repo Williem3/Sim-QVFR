@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "engine/d3d12_multiview.h"
+#include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/upscale_service.h"
 #include "engine/vectors_service.h"
 #include "games/qvfr_off.h"
@@ -98,6 +99,24 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     // launch (the 18:38 run: none in over two minutes); five seconds in, the layer attaches its own.
     if (experiment.replayCompose && endFrames == 450)
         gaze_attach_alone(session);
+    // For the launcher's Resolution card: ACE's Four views keep the periphery at its launch size until the next launch
+    // (0), or with the core's live eyes take it live from there down (1), the launch size held now (2: the headset
+    // menu says why). Said on each change, looked at every 90 frames.
+    if (experiment.replayCompose && (endFrames == 1 || endFrames % 90 == 0) && mv12::running()) {
+        const mv12::LiveEyesState st = mv12::live_eyes_state();
+        const int peripheryLive = !st.offered ? 0 : st.seen && st.hold == 0 ? 1 : 2;
+        static int told = -1;
+        if (peripheryLive != told) {
+            told = peripheryLive;
+            runtime_info(L"launch_periphery_live", std::to_wstring(peripheryLive));
+            logf("frame: four views: the periphery %s (told the launcher)",
+                 peripheryLive == 0   ? "stays at its launch size until the next launch"
+                 : peripheryLive == 1 ? "is live below its launch size (above it: the next launch)"
+                             : (std::string("is live below its launch size once nothing holds it; held now: ") +
+                                (st.seen ? mv12::live_hold_name(static_cast<mv12::LiveHold>(st.hold)) : "no frame yet"))
+                                   .c_str());
+        }
+    }
     if (experiment.pixCaptureFrame || experiment.pixCaptureHotkey)
         pix_capture_frame(endFrames);
     if (sampled(endFrames)) {

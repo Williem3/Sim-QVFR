@@ -364,9 +364,24 @@ struct LiveSettings {
     // multi-view service's rain switches (mv12::set_rain_switches); 0 restores the behaviour before them.
     bool mvFlagsWidth = true, mvOitComposite = true;
     bool mvFlagsEyesGame = true;  // [experiment] ace_multiview_flags_eyes_game (mv12::set_flags_eyes_game)
+    bool mvLiveSlice1 = true;     // [experiment] ace_multiview_live_slice1 (mv12::set_live_slice1)
+    bool mvLiveCensus = false;    // [experiment] ace_multiview_live_census (mv12::set_live_census)
+    bool mvLiveComputePass = true;  // [experiment] ace_multiview_live_compute_pass (mv12::set_live_compute_pass)
+    bool mvLiveHoldsOff = false;    // [experiment] ace_multiview_live_holds_off (mv12::set_live_holds_off)
+    // [experiment] ace_multiview_resolve_census, _msaa_trace (dev keys, live, 0 by default), _live_slice1_msaa (live, 1
+    // by default: an off switch)
+    bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
+    bool mvFocusTexturesMsaa = true;  // [experiment] ace_multiview_focus_textures_msaa (live, 1: an off switch)
+    bool mvShadowDump = false;      // [experiment] ace_multiview_shadow_dump (mv12::set_shadow_dump)
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
     // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
     bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
+    // [experiment] ace_multiview_focus_group (live, 1 by default): focus textures' focus draws drawn in one bind per
+    // pass (mv12::set_focus_group).
+    bool mvFocusGroup = true;
+    // [experiment] ace_multiview_focus_upscale / _focus_jitter / _focus_mip (live, 1 by default): the focus views' DLSS
+    // mode below DLAA, our own jitter for them, their texture detail bias (mv12::set_focus_quality_keys).
+    bool mvFocusUpscale = true, mvFocusJitter = true, mvFocusMip = true;
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)

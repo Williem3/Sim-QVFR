@@ -803,7 +803,7 @@ int verdict(const char* step, bool ran, const char* extra = "") {
     return clean ? 0 : 1;
 }
 
-// deferred (no NGX; WARP or the GPU): the core's deferred focus work (d3d12_multiview.cpp aa_deferred) as ACE's
+// deferred (no NGX; WARP or the GPU): the core's deferred focus work (engine/multiview/ aa_deferred) as ACE's
 // batches need it. Two game lists recorded on two threads (A draws the scene colour room: SHADER_RESOURCE ->
 // RENDER_TARGET; B copies out of it as the game does and leaves it SHADER_RESOURCE) and submitted in one call; ours
 // recorded against the queue's book (mv12::StateBook) with both lists' end states applied and submitted right after:

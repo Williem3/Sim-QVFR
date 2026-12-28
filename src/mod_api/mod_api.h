@@ -551,6 +551,26 @@ typedef struct SqvfrD3D12MultiViewStart {
      * vectors, depth and reactive mask, copied there), the focus views' from focus_aa. Needs stage POST and focusAa
      * SQVFR_FOCUS_AA_AUTO (the log says when it stays off). 0 (and a mod built before it): none. */
     int32_t framegen;
+    /* Appended to ABI 1 (2026-12-21): 1, the mod takes focus textures (used only with the player's [experiment]
+     * ace_multiview_focus_textures=1): a focus size past what the eye holds is drawn into one texture of the focus
+     * views' own size per room, and SqvfrD3D12MultiViewSource then means: `room` that focus texture (one slice, not the
+     * room texture), `subresource` 0, `rect` past the eye's size (size the upscaler's buffers from `rect`), `state` its
+     * state in the list and `stateFrom` 1. The core moves a focus texture itself: the mod never barriers one, and hands
+     * the source back to focus_copy / focus_hand_back as it got it. With multisampled eye textures (the game's MSAA)
+     * that focus texture is multisampled at its room's sample count (one slice, one mip): size and view what you hand
+     * your upscaler or focus_hand_back by it. 0 (and a mod built before it): the key is ignored for it (logged), the
+     * focus views stay in slice 1 at its capped size, as before. */
+    int32_t focusTextures;
+    /* Appended to ABI 1 (2026-12-22): 1, live eyes (used only with the player's [experiment]
+     * ace_multiview_live_eyes=1): the mod may call SqvfrD3D12MultiView::set_eye_region to have the game's eyes drawn
+     * into a smaller region of its launch-size targets (each eye at x = eye x the region's width, from the top left),
+     * and reads the region a composed frame was drawn with from drawn_eye_region. The mod resizes what the core
+     * can't (the game's own constants, dispatch sizes, its upscaler) or holds the launch size. On a game with
+     * multisampled eye textures (its MSAA) the eyes are drawn live there too: give rules for its MSAA resolves (a
+     * per-eye viewport offset and size) or keep a hold of your own while its MSAA runs (the player's [experiment]
+     * ace_multiview_live_slice1_msaa=0 holds it in the core). 0 (and a mod built before it): the eyes at their launch
+     * size, as before. */
+    int32_t liveEyes;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 
@@ -568,14 +588,20 @@ typedef struct SqvfrD3D12MultiViewFrame {
      * the focus pass, in focus pixels (x right, y down): the mod's own jitter for its focus views' upscaler in place of
      * the eye's (0, and a mod built before it: none). */
     float focusShift[2][2];
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale, the share of their size each way the game draws
+     * before the core's focus AA upscales them to the size asked (1 DLAA, 0.67 Quality, 0.58 Balanced, 0.5
+     * Performance; clamped to 0.5..1). 0, and a mod built before it: 1, drawn at the size asked as before. The core
+     * goes below 1 only while it upscales both eyes' focus views itself (the log says why not). */
+    float renderScale;
 } SqvfrD3D12MultiViewFrame;
 
 /* Stage SQVFR_MV12_STAGE_DLSS (appended to ABI 1, 2026-12-15): where a texture the game hands its upscaler has its
  * focus views (SqvfrD3D12MultiView::focus_source). */
 typedef struct SqvfrD3D12MultiViewSource {
     uint32_t size;
-    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them */
-    uint32_t subresource; /* that slice's mip 0 */
+    void* room;           /* the room texture (ID3D12Resource*) whose second array slice holds them (a mod that set
+                             SqvfrD3D12MultiViewStart::focusTextures: their focus texture while one is in use) */
+    uint32_t subresource; /* that slice's mip 0 (a focus texture: 0) */
     int32_t state;        /* its D3D12_RESOURCE_STATES in the list as the game's barriers left it (0: not seen) */
     int32_t how;          /* 1 the texture itself, 2 copied from the room texture, 3 made by a pass that read it,
                              4 the only single-sample room texture of its format */
@@ -601,7 +627,7 @@ typedef struct SqvfrFocusAaInputs {
     void* gameOutput; /* where the game's AA output for that eye goes (focus_hand_back's gameOutput) */
     float jitter[2];  /* the eye's projection jitter this frame, in eye render pixels (0, 0: none) */
     float motionScale[2]; /* the game's vectors times this are eye render pixels to where the texel was (0: 1) */
-    int32_t flags;        /* SQVFR_FOCUS_AA_* */
+    int32_t flags;        /* SQVFR_FOCUS_AA_* (other bits reserved: set 0) */
     float frameMs;        /* since the last frame (0: 11.1) */
     float cameraNear, cameraFar, fovY; /* metres, radians (0: 0.1, 10000, 1.5) */
     /* Appended to ABI 1 (2026-12-17): the game's exposure texture (1x1) its upscaler reads, or null. The core copies
@@ -627,7 +653,19 @@ enum {
     /* Appended to ABI 1 (2026-12-17), SqvfrD3D12MultiViewStart::focusAa: the mod's own upscaler (set_focus_upscaler)
      * in place of FSR, FSR its fallback; exact states only: a room texture's state carried from a closed list, or a
      * hand-back that would wait for a later list, is refused (the log says so). */
-    SQVFR_FOCUS_AA_MOD_UPSCALER = 16
+    SQVFR_FOCUS_AA_MOD_UPSCALER = 16,
+    /* Appended to ABI 1 (2026-12-22), focus_aa_after_upscaler only (the direct focus_aa drops it): the trigger is the
+     * game's own FSR upscale dispatch
+     * (an observer of its ffxDispatch, after AMD's call returned): `motionScale` is the vector scale the game told FSR
+     * (FSR's convention, the core's: render pixels towards the frame before) and is used for this eye in place of
+     * SqvfrD3D12MultiViewStart::focusAaMotionScale; `jitter` in eye render pixels as the eye draws it (the game's
+     * told FSR jitter in that convention: mind its sign); the core's FSR does the focus view (the mod's upscaler, if
+     * set, is still asked first), its context sized by AMD's memory query and under the core's memory guard. Without
+     * it (and a mod built before it): the start's scale, as before. Its meaning carried to frame generation
+     * (2026-12-23, with SqvfrD3D12MultiViewStart::framegen): such an arm's eye vectors are also converted by the told
+     * `motionScale` into render pixels for SqvfrD3D12MultiView::framegen_view, and its `frameMs` (between 2 and 100 ms)
+     * handed as SqvfrFramegenView::frameTimeMs; without it, the plain copy and no frame delta, as before. */
+    SQVFR_FOCUS_AA_GAME_FSR = 32
 };
 
 /* Appended to ABI 1 (2026-12-17): one focus view for the mod's upscaler (SqvfrD3D12MultiView::set_focus_upscaler),
@@ -656,12 +694,72 @@ typedef struct SqvfrFocusUpscale {
      * where the copy was recorded (exposureWanted 1 then: decline rather than guess one). */
     void* exposure;
     int32_t exposureWanted;
+    /* Appended to ABI 1 (2026-12-22): the size `output` takes, width then height: the focus view as asked, larger
+     * than width x height below DLAA (SqvfrD3D12MultiViewFrame::renderScale). A core before it: width x height. */
+    uint32_t outWidth, outHeight;
+    /* Appended to ABI 1 (2026-12-22): the core's own sub-pixel shift of the focus pass this image was drawn with, in
+     * focus pixels (x right, y down), below DLAA ([experiment] ace_multiview_focus_jitter): already in `jitter`, which
+     * stays the jitter to tell the upscaler. 0 (and a core before it): none, `jitter` is the game's alone. */
+    float shift[2];
 } SqvfrFocusUpscale;
 /* 1: `output` upscaled; 0: FSR does this one. */
 typedef int32_t (*SqvfrFocusUpscaleFn)(void* context, const SqvfrFocusUpscale* in);
 
 struct SqvfrFramegenView; /* (below: frame generation's structs, named by the table's framegen entries) */
 struct SqvfrFramegenCaps;
+/* Appended to ABI 1 (2026-12-22), with SqvfrD3D12MultiView::set_live_constants (live eyes): a value in a game's
+ * constant buffer that holds the launch eye size, and what the live region makes of it. The eyes' draws and dispatches
+ * read a patched copy; the focus views read the values as the game wrote them. A shader with no rule that runs while
+ * the eyes are live is the mod's to name (a KEEP rule says it was reviewed). Sized: the core reads each rule up to its
+ * `size` (the array's stride is the first rule's size). */
+typedef struct SqvfrLiveConstantRule {
+    uint32_t size;  /* sizeof as the mod was built */
+    uint32_t stage; /* SQVFR_LIVE_STAGE_*: VS and PS may be or'ed; CS alone */
+    /* The shader: FNV-1a 64 of its bytecode, as the core's logs print it (%016llx). 0: every shader of `stage` that
+     * binds the cbuffer (a shader with rules of its own for that cbuffer takes only those for it). */
+    uint64_t shader;
+    uint32_t space, reg; /* the cbuffer: register(b<reg>, space<space>); root constants at that register count too */
+    uint32_t rows;       /* the cbuffer's size in 16-byte rows (its reflection's): what is copied */
+    uint32_t row;        /* the row patched (root constants: 32-bit values row x 4 + component) */
+    uint32_t components; /* bit 0 x, 1 y, 2 z, 3 w */
+    uint32_t op;         /* SQVFR_LIVE_OP_* */
+    uint32_t type;       /* SQVFR_LIVE_TYPE_*: how the value is read */
+    /* ADD_X/Y, COPY, DIVISOR: the source row (as the game wrote it), its component (0-3, or 4: the same component as
+     * the one patched), an add's coefficient (SQVFR_LIVE_COEF_*). */
+    uint32_t srcRow;
+    uint32_t srcComp;
+    uint32_t coef;
+} SqvfrLiveConstantRule;
+enum { SQVFR_LIVE_STAGE_VS = 1, SQVFR_LIVE_STAGE_PS = 2, SQVFR_LIVE_STAGE_CS = 4 };
+/* KEEP: reviewed, nothing changes; SCALE_X/Y: x the region's share of the launch eye (a width, an x offset of eye x
+ * the launch width); INV_X/Y: / the share (a reciprocal size); SCALE_AREA: x both (a pixel count); HOLD: the launch
+ * size holds while this shader runs (a pass the region can't serve yet). Integers are rounded to the nearest. */
+enum {
+    SQVFR_LIVE_OP_KEEP = 0,
+    SQVFR_LIVE_OP_SCALE_X = 1,
+    SQVFR_LIVE_OP_SCALE_Y = 2,
+    SQVFR_LIVE_OP_INV_X = 3,
+    SQVFR_LIVE_OP_INV_Y = 4,
+    SQVFR_LIVE_OP_SCALE_AREA = 5,
+    SQVFR_LIVE_OP_HOLD = 6,
+    /* A matrix remapped: v += c x the source (c from the x or the y share); COPY: v = the source. */
+    SQVFR_LIVE_OP_ADD_X = 7,
+    SQVFR_LIVE_OP_ADD_Y = 8,
+    SQVFR_LIVE_OP_COPY = 9,
+    /* A compute shader's float divisors made from (row, components) read srcRow's same components instead, in a twin
+     * of the shader the core makes and runs for the eyes only while live (row/components: what the shader divides by). */
+    SQVFR_LIVE_OP_DIVISOR = 10,
+    /* A dispatch that isn't by pixel (by particle, by item): its groups as the game gave them. */
+    SQVFR_LIVE_OP_WHOLE_GROUPS = 11
+};
+enum {
+    SQVFR_LIVE_COEF_F_MINUS_1 = 0,
+    SQVFR_LIVE_COEF_1_MINUS_F = 1,
+    SQVFR_LIVE_COEF_1_MINUS_INV = 2,
+    SQVFR_LIVE_COEF_INV_MINUS_1 = 3
+};
+/* FLOAT_PIXELS: a float holding whole pixels (rounded to the nearest whole after the operation). */
+enum { SQVFR_LIVE_TYPE_FLOAT = 0, SQVFR_LIVE_TYPE_INT = 1, SQVFR_LIVE_TYPE_UINT = 2, SQVFR_LIVE_TYPE_FLOAT_PIXELS = 3 };
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
     /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
@@ -727,6 +825,48 @@ typedef struct SqvfrD3D12MultiView {
      * copied for that view. framegen_caps: what it can answer now. */
     int32_t (*framegen_view)(int32_t view, struct SqvfrFramegenView* out);
     void (*framegen_caps)(struct SqvfrFramegenCaps* out);
+    /* Appended to ABI 1 (2026-12-22), with SqvfrD3D12MultiViewStart::liveEyes: the share of each launch eye the eyes
+     * are drawn into from the next frames on, each way (1: the launch size; 0.25 at least), taken once it has stood
+     * for 30 frames. `hold` 1: the mod's own reason to keep the launch size (it logs that). 1 taken, 0 held (the core's
+     * log says why: the key, the opt-in, frame generation). */
+    int32_t (*set_eye_region)(double shareX, double shareY, int32_t hold);
+    /* Appended to ABI 1 (2026-12-22): the share of each launch eye that the frame of the image debug_image last
+     * answered was drawn into (hand it to the compositor with that image: SqvfrFocusImages::eye_region). 1 and the
+     * share, or 0 and 1, 1: the launch size. */
+    int32_t (*drawn_eye_region)(float* fx, float* fy);
+    /* Appended to ABI 1 (2026-12-22), with liveEyes: the rules for the game's constants under live eyes (replaces any
+     * given before; count 0 clears them). Returns the rules taken (a bad one is refused and logged). A core before it:
+     * no entry; hold the launch size (set_eye_region's hold 1). */
+    int32_t (*set_live_constants)(const SqvfrLiveConstantRule* rules, uint32_t count);
+    /* Appended to ABI 1 (2026-12-22), with liveEyes: the region the game's work recorded on `list` (an
+     * ID3D12GraphicsCommandList*) is drawn with, for the mod's upscaler call on that list (call it while recording,
+     * on that thread): out[0..1] the launch eye size, out[2..3] the live size (0, 0: the launch size). The list keeps
+     * one region (latched at its first live use: the frame its draws take), so inputs drawn on it and the call agree.
+     * 1 answered, 0 not known (no geometry yet, live eyes off). A core before it: no entry; hold the launch size. */
+    int32_t (*list_eye_region)(void* list, uint32_t* out);
+    /* Appended to ABI 1 (2026-12-22): your upscaler (set_focus_upscaler) declined `eye` now while its own feature is
+     * knowingly on the way (why: SQVFR_FOCUS_WAIT_*). A focus-texture set waits for its first hand-back 30 frames and
+     * 1 s, then is refused (the focus views back in slice 1 at their capped size); frames you report don't count, the
+     * clock starts again after them, up to 10 s from the set's first use. Call it from your upscaler, each declined
+     * call. 1 taken, 0 a bad eye or why. A core before it: no entry (the 1 s rule as it was). */
+    int32_t (*focus_upscale_wait)(int32_t eye, int32_t why);
+    /* Appended to ABI 1 (2026-12-22): the game's upscaler changed (for example from its DLSS to its FSR, or back): both
+     * focus views' histories reset, and the rule that FSR never takes over a focus view once your upscaler
+     * (set_focus_upscaler) worked there starts over, so the core's FSR runs while yours declines. Your upscaler stays
+     * set; one view is still done by one upscaler a frame. Call it once per change, from any thread. 1 taken. A core
+     * before it: no entry (FSR stays off after your upscaler worked, until the next launch). */
+    int32_t (*focus_aa_restart)(void);
+    /* Appended to ABI 1 (2026-12-23), with liveEyes: the commands `list` (an ID3D12GraphicsCommandList*) records from
+     * `open` 1 until `open` 0 are the game's own upscaler call for one eye at its native size (its own eye-size
+     * textures in and out, its render size the launch eye's: an identity in the eye's pixels). Call it on the thread
+     * recording `list`, right before and right after the game's call. Live eyes then judges none of that call's
+     * dispatches by shader (they run as recorded, groups as given, nothing patched; reads, unseen writes and tables
+     * aren't checked); only a write seen into a room texture holds, and your set_live_constants rules still apply.
+     * Pair them (close only an open that answered 1): one left open lasts until the list's Reset. Tell the upscaler the
+     * region's values yourself (list_eye_region) and reset it when the region changes. 1 taken, 0 not (live eyes off,
+     * no list, a close without an open). A mod that never calls it: every dispatch judged as before. A core before it:
+     * no entry; hold the launch size while the game's upscaler runs. */
+    int32_t (*live_upscaler_scope)(void* list, int32_t open);
 } SqvfrD3D12MultiView;
 
 enum {
@@ -801,7 +941,26 @@ enum {
     SQVFR_MV12_FOCUS_COPIES = 52,
     /* Appended to ABI 1 (2026-12-17): focus views anti-aliased by the core (focus_aa), and their histories reset. */
     SQVFR_MV12_FOCUS_AA = 53,
-    SQVFR_MV12_FOCUS_AA_RESETS = 54
+    SQVFR_MV12_FOCUS_AA_RESETS = 54,
+    /* Appended to ABI 1 (2026-12-21): focus textures ([experiment] ace_multiview_focus_textures): sets made (the focus
+     * views in textures of their own size, past what the eye holds), sets made past the memory guard (a mod may tell
+     * the player the focus size needs more video memory than is free), creations that failed (slice 1's capped size
+     * used instead). 0 from a core before them. */
+    SQVFR_MV12_FOCUS_TEXTURES_MADE = 55,
+    SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD = 56,
+    SQVFR_MV12_FOCUS_TEXTURES_FAILED = 57,
+    /* Appended to ABI 1 (2026-12-22): focus views upscaled by the core's focus AA from a smaller drawn size
+     * (SqvfrD3D12MultiViewFrame::renderScale below 1). 0 from a core before it. */
+    SQVFR_MV12_FOCUS_UPSCALED = 58,
+    /* Appended to ABI 1 (2026-12-22): the game's own MSAA resolve dispatches seen (stage SQVFR_MV12_STAGE_POST finds
+     * them: a dispatch that reads a multisampled room texture and writes another texture). Rising: the game's MSAA
+     * runs now. 0 from a core before it. */
+    SQVFR_MV12_GAME_MSAA_RESOLVES = 59,
+    /* Appended to ABI 1 (2026-12-22): focus AA's FSR contexts made past the memory guard (AMD's memory query said
+     * more than the guard allows; made all the same: the focus views need them). A mod may tell the player the focus
+     * size needs more video memory than is free, as for SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD. 0 from a core before
+     * it. */
+    SQVFR_MV12_FOCUS_FSR_PAST_GUARD = 60
 };
 
 /* A widened texture's sizes (SqvfrHost::texture_widened; an out struct). */
@@ -846,6 +1005,10 @@ typedef struct SqvfrFocusImage {
      * serial didn't change since the last composed frame is held a few frames, then faded out (the eyes alone), never
      * a stale focus for long (sdk/AGENTS.md). */
     uint64_t serial;
+    /* Appended to ABI 1 (2026-12-22): the box `image` was drawn with, when it is larger than `box` (the size asked
+     * waits): the core composes only `box`'s part of it, the part around the same centre (`offset`), so a smaller
+     * focus size shows at once. 0 (and a mod built before it): `image` covers `box` exactly, as before. */
+    double drawnBox, drawnBoxY;
 } SqvfrFocusImage;
 
 /* What DLSS runs for the eyes and the focus views (the headset menu's note). */
@@ -856,7 +1019,52 @@ typedef struct SqvfrFocusDlssState {
     uint32_t width, height, outWidth, outHeight;  /* the eyes' feature as made */
     int32_t eyePreset, focusPreset;
     int32_t focusRunning;
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale (SqvfrD3D12MultiViewFrame::renderScale) whose
+     * upscaler the mod couldn't make (e.g. NVIDIA's NGX refused it): the mod draws at 1 (DLAA) until the player asks
+     * another mode, never retrying it on a timer; the headset menu says so. 0, and a mod built before it: none. */
+    float focusRefusedScale;
+    /* Appended to ABI 1 (2026-12-22): why the mod keeps the game's eyes at their launch size while the player asks a
+     * smaller periphery (SqvfrD3D12MultiView::set_eye_region's modHold), for the headset menu's words: one of
+     * SQVFR_LIVE_HOLD_*. 0, and a mod built before it: no reason given (the menu says the mod holds it). */
+    int32_t liveHold;
+    /* Appended to ABI 1 (2026-12-22): the focus views' render scale the player asked that waits for the mod's own budget
+     * on its DLSS feature creations (the mode in use still drawn; the one asked sent once there is room), and which
+     * limit holds it: 1 this minute's, 2 this session's (until the next launch); plus 4 when it is the focus size the
+     * player asked that waits (focusWaitScale then the mode asked now); plus 8 (appended 2026-12-22) with 4 when the
+     * size and the mode asked wait together, to be sent at once. The headset menu says so. 0, and a mod built
+     * before them: none. */
+    float focusWaitScale;
+    int32_t focusWaitWhy;
+    /* Appended to ABI 1 (2026-12-22): the game's own anti-aliasing as the mod sees it now, one of SQVFR_GAME_AA_*, for
+     * the headset menu's words (the Focus views row and its note). 0, and a mod built before it: not said. The menu
+     * still reads what the core sees itself: on the D3D12 multi-view service, multisampled eye rooms give the MSAA row
+     * and note (and the core's focus cap its note and notice) whatever this says, for an older mod too. */
+    int32_t gameAa;
 } SqvfrFocusDlssState;
+#define SQVFR_GAME_AA_UNKNOWN 0    /* not said */
+#define SQVFR_GAME_AA_DLSS 1       /* the game's DLSS evaluates */
+#define SQVFR_GAME_AA_MSAA 2       /* the game's MSAA */
+#define SQVFR_GAME_AA_FSR 3        /* the game's FSR (no DLSS evaluating) */
+/* Appended to ABI 1 (2026-12-22): the game's FSR with its upscale dispatches handed to the core's focus AA
+ * (SQVFR_FOCUS_AA_GAME_FSR): at its native size (the focus views' own FSR, their mode the player's), or below it (the
+ * focus views stop, the mod's notice says why). A core before them: not said. */
+#define SQVFR_GAME_AA_FSR_NATIVE 4
+#define SQVFR_GAME_AA_FSR_BELOW 5
+#define SQVFR_LIVE_HOLD_NONE 0     /* none, or not said */
+#define SQVFR_LIVE_HOLD_PASSES 1   /* the game's own passes aren't resized for a smaller region yet */
+#define SQVFR_LIVE_HOLD_MSAA 2     /* the game's MSAA (its resolves and history at the launch size) */
+#define SQVFR_LIVE_HOLD_FSR 3      /* the game's FSR (its render size isn't resized) */
+#define SQVFR_LIVE_HOLD_FRAMEGEN 4 /* frame generation (its inputs at the launch size) */
+/* Appended to ABI 1 (2026-12-22): the game's DLSS in a mode below DLAA (its render size isn't resized), and no DLSS
+ * evaluation of the game's seen (its upscaler unknown: the launch size until it evaluates). A core before them names
+ * them as the mod holding it. */
+#define SQVFR_LIVE_HOLD_DLSS_MODE 5
+#define SQVFR_LIVE_HOLD_NO_DLSS 6
+/* Appended to ABI 1 (2026-12-22): why SqvfrD3D12MultiView::focus_upscale_wait's feature is on the way. */
+#define SQVFR_FOCUS_WAIT_SIZE_RESTS 1   /* a new size rests before its feature is made */
+#define SQVFR_FOCUS_WAIT_OLD_RELEASED 2 /* video memory short: the old features released first */
+#define SQVFR_FOCUS_WAIT_BUDGET 3       /* the mod's own cap on feature creations */
+#define SQVFR_FOCUS_WAIT_MAKING 4       /* its creation submitted, not completed yet */
 
 /* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye
  * its half), the mod draws both focus views into an image of its own, and the core composes the two. The core takes

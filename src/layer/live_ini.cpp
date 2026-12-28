@@ -30,6 +30,7 @@
 #include "quad/size_sweep.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/periphery_mip.h"
 #include "engine/upscale_service.h"
 #include "layer/framegen_paced/hooks.h"
@@ -240,7 +241,18 @@ void live_apply(const LiveSettings& l) {
     mv12::set_rain_switches(l.mvFlagsWidth,
                             l.mvOitComposite);  // (logs a change itself: "d3d12 multiview: rain switches")
     mv12::set_flags_eyes_game(l.mvFlagsEyesGame);  // (logs a change itself: "d3d12 multiview: flags eyes")
+    mv12::set_live_slice1(l.mvLiveSlice1);         // (logs a change itself: "d3d12 multiview: live eyes: slice 1")
+    mv12::set_live_census(l.mvLiveCensus);         // (logs a change itself: "d3d12 multiview: live eyes: census")
+    mv12::set_live_compute_pass(l.mvLiveComputePass);  // (logs a change itself: "... live eyes: compute pass")
+    mv12::set_live_holds_off(l.mvLiveHoldsOff);        // (logs a change itself: "... live eyes: holds")
+    mv12::set_resolve_census(l.mvResolveCensus);       // (each logs a change itself)
+    mv12::set_msaa_trace(l.mvMsaaTrace);
+    mv12::set_live_slice1_msaa(l.mvLiveSlice1Msaa);
+    mv12::set_focus_textures_msaa(l.mvFocusTexturesMsaa);
+    mv12::set_shadow_dump(l.mvShadowDump);             // (logs a change itself: "... shadow dump")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)
+    mv12::set_focus_group(l.mvFocusGroup);  // (logs a change itself: "d3d12 multiview: focus groups")
+    mv12::set_focus_quality_keys(l.mvFocusUpscale, l.mvFocusJitter, l.mvFocusMip);  // (logs a change itself)
     mv12::set_ghost_probe(l.mvGhostProbe);
     mv12::set_ghost_bisect(l.mvGhostBisect);
     if (experiment.sharpen.exchange(l.sharpen) != l.sharpen)
@@ -356,6 +368,7 @@ void live_apply(const LiveSettings& l) {
             const double bx = std::clamp(boxX, 0.05, 0.6), by = std::clamp(boxY, 0.05, 0.6);
             images->set_size(std::clamp(wanted.focus / experiment.replayEyeShareX / bx, 0.5, 12.0) * bx,
                              std::clamp(wanted.focusHeight / experiment.replayEyeShareY / by, 0.5, 12.0) * by, 0);
+            live_density_sent(static_cast<int>(std::lround(wanted.density * 100)));
         }
         images->set_box(boxX, boxY);
         // Periphery texture match; [experiment] replay_periphery_mip_bias (development builds) sets the mip levels
@@ -376,10 +389,25 @@ void live_apply(const LiveSettings& l) {
         const double launchOuter = experiment.eyeScale > 0 ? experiment.eyeScale : 1.0;
         const double share = std::clamp(wanted.outer / launchOuter, 0.25, 1.0);
         images->set_eye_scale(share);
-        logf("live: API path: the focus box and focus density apply now; the periphery at %.0f%% of its launch size (%.0f%% of "
-             "the native eye, launched at %.0f%%)%s",
-             share * 100, wanted.outer * 100, launchOuter * 100,
-             wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
+        if (mv12::running() && mv12::live_eyes_state().offered)  // ACE's Four views with the core's live eyes
+            logf(
+                "live: API path (four views): the focus box and focus density apply now; the periphery at %.0f%% of "
+                "its "
+                "launch size (%.0f%% of the native eye, launched at %.0f%%) through the core's live eyes (their lines "
+                "say when the launch size holds)%s",
+                share * 100, wanted.outer * 100, launchOuter * 100,
+                wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
+        else if (mv12::running())  // ACE's Four views: its eyes stay at their launch size (its mod ignores the share)
+            logf(
+                "live: API path (four views): the focus box and focus density apply now; the periphery stays at its "
+                "launch size (%.0f%% of the native eye) until the next launch (asked %.0f%%)",
+                launchOuter * 100, wanted.outer * 100);
+        else
+            logf(
+                "live: API path: the focus box and focus density apply now; the periphery at %.0f%% of its launch size "
+                "(%.0f%% of the native eye, launched at %.0f%%)%s",
+                share * 100, wanted.outer * 100, launchOuter * 100,
+                wanted.outer > launchOuter + 1e-6 ? ": above the launch size needs the next launch" : "");
     }
     if (experiment.views4 && game_features().liveResolution)
         live_resolution(l);

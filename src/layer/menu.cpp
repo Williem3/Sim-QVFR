@@ -11,6 +11,8 @@
 
 #include "probe/frame_parts.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
+#include "engine/d3d12_multiview_live_eyes.h"
 #include "engine/dlss_settings.h"
 #include "engine/fsr_upscale.h"
 #include "engine/ngx_dlss.h"
@@ -32,6 +34,7 @@
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
+#include "layer/config.h"
 #include "layer/framegen_paced/hooks.h"
 #include "layer/layer.h"
 #include "layer/menu_features.h"
@@ -42,6 +45,137 @@ namespace simqvfr::layer {
 namespace {
 
 constexpr MenuKey kMenuKeyOf[] = {MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right};
+
+// ACE's Four views: the Focus views mode as the core runs it (mv12::focus_upscale_state), for the mode the player
+// asked (percent). The mod's render scale is the core's `asked`: one that isn't the player's hasn't been taken yet (its
+// slider settle time, or a mod without it).
+// ACE's Four views with live eyes: why the periphery keeps its launch size now, from the core's hold (mv12::LiveHold)
+// and, when the mod holds it, the mod's reason (FocusDlssState::liveHold, SQVFR_LIVE_HOLD_*; 0: none given).
+PeripheryHold menu_periphery_hold(const FocusDlssState& d) {
+    const mv12::LiveEyesState st = mv12::live_eyes_state();
+    if (!st.seen) return PeripheryHold::Starting;
+    using H = mv12::LiveHold;
+    switch (static_cast<H>(st.hold)) {
+        case H::kNone:
+        case H::kKeyOff:
+        case H::kNotOpted:
+            return PeripheryHold::None;
+        case H::kNoEyeSize:
+        case H::kWaitSet:
+            return PeripheryHold::Starting;
+        case H::kFramegen:
+            return PeripheryHold::Framegen;
+        case H::kNoSlots:
+            return PeripheryHold::FocusTexturesOff;
+        case H::kMod:
+            return d.liveHold == 1   ? PeripheryHold::ModPasses
+                   : d.liveHold == 2 ? PeripheryHold::ModMsaa
+                   : d.liveHold == 3 ? PeripheryHold::ModFsr
+                   : d.liveHold == 4 ? PeripheryHold::Framegen
+                   : d.liveHold == 5 ? PeripheryHold::ModDlssMode
+                   : d.liveHold == 6 ? PeripheryHold::ModNoDlss
+                                     : PeripheryHold::Mod;
+        case H::kPass:  // (a pass with no rule holds still: no retry promised for it)
+            return st.still ? PeripheryHold::PassStill : PeripheryHold::Pass;
+        case H::kConstRoom:
+            return PeripheryHold::ConstRoom;
+        case H::kNoSet:
+            return PeripheryHold::NoSet;
+        case H::kMsaaOff:  // (the core's MSAA off switch: the game's MSAA words)
+            return PeripheryHold::ModMsaa;
+    }
+    return PeripheryHold::Mod;
+}
+
+MenuFocusMode menu_focus_mode(int askedPercent, const FocusDlssState& d) {
+    const mv12::UpscaleState u = mv12::focus_upscale_state();
+    MenuFocusMode m;
+    if (!u.seen) return m;
+    m.drawnW = static_cast<int>(u.drawnW), m.drawnH = static_cast<int>(u.drawnH);
+    m.outW = static_cast<int>(u.outW), m.outH = static_cast<int>(u.outH);
+    m.capped = u.capped && u.askedW > 0 && u.askedH > 0;
+    m.capMsaa = m.capped && u.msaa;
+    m.askedW = static_cast<int>(u.askedW), m.askedH = static_cast<int>(u.askedH);
+    using A = MenuFocusMode::GameAa;
+    m.gameAa = u.msaa || d.gameAa == SQVFR_GAME_AA_MSAA ? A::Msaa
+               : d.gameAa == SQVFR_GAME_AA_FSR          ? A::Fsr
+               : d.gameAa == SQVFR_GAME_AA_FSR_NATIVE   ? A::FsrNative
+               : d.gameAa == SQVFR_GAME_AA_FSR_BELOW    ? A::FsrBelow
+               : d.gameAa == SQVFR_GAME_AA_DLSS         ? A::Dlss
+                                                        : A::Unknown;
+    {  // (the menu's words follow it: one line when it changes)
+        static A said = A::Unknown;
+        if (m.gameAa != said) {
+            said = m.gameAa;
+            static const char* const kAa[] = {"not said (the menu's words as before)",
+                                              "DLSS",
+                                              "MSAA (the Focus views row shows it, fixed)",
+                                              "FSR (the held note says focus modes need its DLSS)",
+                                              "FSR at Native AA, handed to the core's focus AA (the notes say FSR)",
+                                              "FSR below Native AA (the note asks for Native AA)"};
+            logf(
+                "settings menu: focus views: the game's anti-aliasing reads as %s (the core's multisampled rooms %d, "
+                "the mod's word %d)",
+                kAa[static_cast<int>(said)], u.msaa ? 1 : 0, d.gameAa);
+        }
+    }
+    const double asked = askedPercent / 100.0;
+    using O = mv12::UpscaleOff;
+    // The mode asked waits for the mod's budget on its DLSS creations (SqvfrFocusDlssState::focusWaitScale; 0 from a mod
+    // without it): the mode before still runs, the one asked follows once there is room.
+    if (d.focusWaitScale > 0 && std::fabs(d.focusWaitScale - asked) < 0.006) {
+        m.off = FocusModeOff::Waiting;
+        m.waitWhy = d.focusWaitWhy;
+        return m;
+    }
+    // The mod couldn't make this mode's upscaler (SqvfrFocusDlssState::focusRefusedScale; 0 from a mod without it):
+    // DLAA until another mode is asked, no timed retry.
+    if (asked < 1.0 && d.focusRefusedScale > 0 && std::fabs(d.focusRefusedScale - asked) < 0.006) {
+        m.off = FocusModeOff::Refused;
+        return m;
+    }
+    if (asked < 1.0 && std::fabs(u.asked - asked) > 0.006) {
+        m.off = FocusModeOff::ModNotAsked;
+        return m;
+    }
+    switch (u.off) {
+        case O::kNone:
+            m.off = FocusModeOff::None;
+            break;
+        case O::kKeyOff:
+            m.off = FocusModeOff::KeyOff;
+            break;
+        case O::kTexturesOff:
+            m.off = FocusModeOff::TexturesOff;
+            break;
+        case O::kMsaa:
+            m.off = FocusModeOff::Msaa;
+            break;
+        case O::kTexturesRefused:
+        case O::kTexturesFailed:
+            m.off = FocusModeOff::TexturesRefused;
+            break;
+        case O::kNoFocusAa:
+            m.off = FocusModeOff::NoFocusAa;
+            break;
+        case O::kBackoff:
+            m.off = FocusModeOff::Backoff;
+            break;
+        case O::kCapped:
+            m.off = FocusModeOff::Capped;
+            break;
+        case O::kTooSmall:
+            m.off = FocusModeOff::TooSmall;
+            break;
+        case O::kDlaaAsked:
+            m.off = asked < 1.0 ? FocusModeOff::ModNotAsked : FocusModeOff::None;
+            break;
+        default:
+            m.off = FocusModeOff::Settling;
+            break;  // (no device yet, textures being made, the gate settling)
+    }
+    return m;
+}
 
 }  // namespace
 
@@ -101,8 +235,14 @@ MenuLaunch menu_launch_sizes() {
     m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
     m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
     m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
-    if (experiment.replayCompose)
+    if (experiment.replayCompose && simqvfr::mv12::running()) {  // ACE's Four views: the focus sizes live
+        m.liveResolution = m.peripheryNextStart = true;          // (the periphery at its launch size: next launch)
+        m.apiMultiView = true;
+        if (mv12::live_eyes_state().offered)  // ... unless the core's live eyes are offered: from the launch size down
+            m.peripheryNextStart = false, m.peripheryDown = true;
+    } else if (experiment.replayCompose) {
         m.liveResolution = m.peripheryNextStart = false;  // periphery and density: the next launch
+    }
     if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
         m.liveResolution = true;
         m.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path
@@ -300,11 +440,20 @@ void menu_open(int64_t now) {
             menu.model.launch.apiFocusScale = menu.model.values.dlss.focusScale;
         }
         menu.model.dlssState.clear();
+        menu.model.focusMode = {};
+        menu.model.peripheryHold = PeripheryHold::None;
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
             FocusDlssState d;
             if (FocusImages* images = focus_images())
                 images->dlss_state(d);
+            // The Focus views mode as the core runs it now (the row and its note).
+            if (menu.model.launch.apiMultiView) {
+                menu.model.focusMode = menu_focus_mode(menu.model.values.dlss.focusScale, d);
+                menu.model.focusMode.densitySent = live_density_sent();
+            }
+            if (menu.model.launch.peripheryDown)  // why the periphery keeps its launch size now (its row and note)
+                menu.model.peripheryHold = menu_periphery_hold(d);
             // The panel's note (settings_menu.cpp menu_notes), in the player's language; never logged.
             const auto letter = [](int preset) {
                 return preset > 0 && preset <= 26 ? std::wstring(1, static_cast<wchar_t>(L'A' + preset - 1))
@@ -319,8 +468,16 @@ void menu_open(int64_t now) {
                 menu.model.dlssState = lang::tr(L"DLSS: off in the game: periphery and focus without DLSS");
             } else {
                 const bool dlaa = d.width == d.outWidth && d.height == d.outHeight;
+                const MenuFocusMode& fm = menu.model.focusMode;
+                const bool held = menu.model.launch.apiMultiView && fm.off != FocusModeOff::None;
+                // (waiting: the mode before still runs, the nearest mode to what is drawn)
+                int inUse = 100;
+                if (fm.off == FocusModeOff::Waiting && fm.outW > 0 && fm.drawnW > 0)
+                    for (const int p : {67, 58, 50})
+                        if (std::abs(fm.drawnW * 100 / fm.outW - p) < std::abs(fm.drawnW * 100 / fm.outW - inUse))
+                            inUse = p;
                 const std::wstring focusMode =
-                    lang::tr(dlss_choice_name(kDlssFocusModes, experiment.replayDlssFocusScale));
+                    lang::tr(dlss_choice_name(kDlssFocusModes, held ? inUse : experiment.replayDlssFocusScale));
                 if (!dlaa)  // the game renders its eyes smaller in its other modes, and the focus views with them
                     menu.model.dlssState = lang::trf(
                         L"Set the game's DLSS to DLAA (now {mode}): the focus mode is picked here", {{L"mode", mode}});
@@ -777,6 +934,7 @@ AbPixels ab_pixels(const MenuValues& values) {
     SettingsMenu m;
     m.launch = menu_launch_sizes();
     m.values = values;
+    m.focusMode = menu.model.focusMode;  // (ACE's Four views: the core's cap, for the density it was given)
     const MenuStats s = menu_stats(m);
     AbPixels p;
     p.stockPixels = s.nativePixels;  // Stock: both eyes at the native size

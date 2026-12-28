@@ -105,6 +105,599 @@ void game_pages_checks() {
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
         }
         {
+            // ACE's Four views (the API path on the core's multi-view service): its focus views at DLAA, so no Focus
+            // views mode row, the two presets kept with a note saying when they apply; the periphery at its launch
+            // size until the next launch: the next-launch note and "(N% now)". ACE's replay route (API path, no
+            // multi-view) and ACC (its DLSS on four views) keep their rows and notes as before.
+            SettingsMenu ace = c;
+            ace.launch.apiPath = ace.launch.apiDlss = true;
+            ace.launch.liveResolution = ace.launch.peripheryNextStart = false;  // the replay route (menu.cpp)
+            SettingsMenu four = ace;
+            four.launch.apiMultiView = four.launch.liveResolution = four.launch.peripheryNextStart = true;
+            SettingsMenu accDlss = c;
+            accDlss.launch.apiDlss = true;
+            const auto noted = [](const SettingsMenu& m, const wchar_t* text) {
+                bool found = false;
+                for (const std::wstring& n : menu_notes(m)) found |= n.find(text) != std::wstring::npos;
+                return found;
+            };
+            const auto dlssPage = [&](SettingsMenu m, bool& mode, bool& presets, bool& dlaaNote, bool& stutterNote) {
+                go(m, MenuPage::Picture);
+                mode = has(m, MenuItem::DlssFocusMode);
+                presets = has(m, MenuItem::DlssFocusPreset) && has(m, MenuItem::DlssEyePreset);
+                pick(m, MenuItem::DlssFocusPreset);
+                dlaaNote = noted(m, L"A preset applies a moment after you pick it");
+                stutterNote = noted(m, L"restarts DLSS for a moment");
+            };
+            bool fMode, fPresets, fDlaa, fStutter, rMode, rPresets, rDlaa, rStutter, aMode, aPresets, aDlaa, aStutter;
+            dlssPage(four, fMode, fPresets, fDlaa, fStutter);
+            dlssPage(ace, rMode, rPresets, rDlaa, rStutter);
+            dlssPage(accDlss, aMode, aPresets, aDlaa, aStutter);
+            const wchar_t* kNext = L"Periphery resolution applies at the next launch in this game";
+            SettingsMenu fourLow = four, aceLow = ace;
+            fourLow.values.periphery = aceLow.values.periphery = 30;
+            go(fourLow, MenuPage::Picture);
+            go(aceLow, MenuPage::Picture);
+            const std::wstring fourValue = line_of(fourLow, MenuItem::Periphery).value,
+                               aceValue = line_of(aceLow, MenuItem::Periphery).value;
+            const bool fourNotes = noted(fourLow, kNext) && !noted(fourLow, L"applies now up to its launch value");
+            const bool aceNotes = !noted(aceLow, kNext) && noted(aceLow, L"applies now up to its launch value");
+            std::printf(
+                "settings menu gate four views: mode row %d presets %d DLAA note %d stutter note %d; periphery 30%% "
+                "shows '%ls', next-launch note %d -> %s\n",
+                fMode, fPresets, fDlaa, fStutter, fourValue.c_str(), fourNotes,
+                fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes ? "PASS"
+                                                                                                       : "CHECK");
+            std::printf(
+                "settings menu gate four views control: the replay route mode row %d stutter note %d, periphery '%ls' "
+                "live note %d; ACC mode row %d -> %s\n",
+                rMode, rStutter, aceValue.c_str(), aceNotes, aMode,
+                rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa
+                    ? "FAIL as it must (as before)"
+                    : "CHECK");
+            check(fMode && fPresets && fDlaa && !fStutter && fourValue == L"30%  (50% now)" && fourNotes,
+                  "four views: the Focus views mode row, the presets with their note, the periphery held at its "
+                  "launch size with the next-launch note");
+            // The Focus views row in each state the core reports: below DLAA running (the drawn and the asked size),
+            // held at DLAA with the reason and the size drawn instead ("(DLAA now)" on the row), nothing decided yet.
+            // Control: the old rule (the row hidden in four views) fails it.
+            struct Want {
+                FocusModeOff off;
+                int scale;
+                const wchar_t* value;
+                bool capped;
+                const wchar_t* why;  // a note holding this (null: none of the reasons)
+                const wchar_t* size;
+            };
+            const Want wants[] = {
+                {FocusModeOff::None, 67, L"Quality (67%)", false, nullptr, L"drawn at 1098x1098, upscaled by DLSS"},
+                {FocusModeOff::None, 100, L"DLAA", false, nullptr, L"drawn at the size asked, 1640x1640"},
+                {FocusModeOff::Unknown, 67, L"Quality (67%)", false, nullptr, nullptr},
+                {FocusModeOff::ModNotAsked, 67, L"Quality (67%)  (DLAA now)", true, L"hasn't taken this mode",
+                 L"Drawn at DLAA for now: 1640x1640 each"},
+                {FocusModeOff::Refused, 50, L"Performance (50%)  (DLAA now)", true, L"until you pick another mode",
+                 L"Drawn at DLAA for now: 1640x1640 each"},
+                {FocusModeOff::KeyOff, 67, L"Quality (67%)  (DLAA now)", true, L"ace_multiview_focus_upscale=0",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TexturesOff, 67, L"Quality (67%)  (DLAA now)", true, L"ace_multiview_focus_textures=0",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TexturesRefused, 58, L"Balanced (58%)  (DLAA now)", true, L"refused or not made",
+                 L"Drawn at DLAA for now"},
+                // (the game's MSAA: the row shows it, fixed, and the note says why; no "Drawn at DLAA")
+                {FocusModeOff::Msaa, 67, L"MSAA (the game's)", false, L"DLSS modes don't apply", nullptr},
+                {FocusModeOff::NoFocusAa, 67, L"Quality (67%)  (DLAA now)", true, L"is FSR, or off",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Settling, 67, L"Quality (67%)  (DLAA now)", true, L"Starting the lower mode",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Backoff, 50, L"Performance (50%)  (DLAA now)", true, L"waiting before the lower mode",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::Capped, 58, L"Balanced (58%)  (DLAA now)", true, L"to spare NVIDIA's driver",
+                 L"Drawn at DLAA for now"},
+                {FocusModeOff::TooSmall, 50, L"Performance (50%)  (DLAA now)", true, L"too small to draw smaller",
+                 L"Drawn at DLAA for now"},
+                // (the mod's budget on its DLSS creations: the mode before still runs, DLAA asked too)
+                {FocusModeOff::Waiting, 50, L"Performance (50%)  (waits)", true, L"your mode follows within a minute",
+                 L"The mode before still runs: each focus view drawn at 1640x1640, output 1640x1640"},
+                {FocusModeOff::Waiting, 100, L"DLAA  (waits)", true, L"your mode follows at the next launch",
+                 L"The mode before still runs"},
+                {FocusModeOff::Waiting, 58, L"Balanced (58%)  (waits)", true,
+                 L"your focus size follows within a minute", L"The focus size before still runs"},
+            };
+            int rowsWrong = 0;
+            for (const Want& want : wants) {
+                SettingsMenu m = four;
+                m.values.dlss.focusScale = want.scale;
+                m.focusMode.off = want.off;
+                m.focusMode.waitWhy = want.off == FocusModeOff::Waiting ? (want.scale == 100  ? 2
+                                                                           : want.scale == 58 ? 5
+                                                                                              : 1)
+                                                                        : 0;
+                if (want.off != FocusModeOff::Unknown) {
+                    const bool below = want.off == FocusModeOff::None && want.scale < 100;
+                    m.focusMode.outW = m.focusMode.outH = 1640;
+                    m.focusMode.drawnW = m.focusMode.drawnH = below ? 1098 : 1640;
+                }
+                go(m, MenuPage::Picture);
+                pick(m, MenuItem::DlssFocusMode);
+                const MenuLine row = line_of(m, MenuItem::DlssFocusMode);
+                const bool ok = row.value == want.value && row.capped == want.capped &&
+                                (!want.why || noted(m, want.why)) && (!want.size || noted(m, want.size)) &&
+                                noted(m, L"A preset applies a moment after you pick it") &&
+                                (want.why || !noted(m, L"Drawn at DLAA for now"));
+                rowsWrong += ok ? 0 : 1;
+                std::printf("     focus views row: off %d at %d%%: '%ls' capped %d notes:", static_cast<int>(want.off),
+                            want.scale, row.value.c_str(), row.capped ? 1 : 0);
+                for (const std::wstring& n : menu_notes(m)) std::printf(" [%ls]", n.c_str());
+                std::printf("%s\n", ok ? "" : "  <- CHECK");
+            }
+            std::printf("settings menu gate four views focus mode rows: %zu states, %d wrong -> %s\n", std::size(wants),
+                        rowsWrong, rowsWrong == 0 ? "PASS" : "CHECK");
+            std::printf(
+                "settings menu gate four views focus mode rows control: the old rule (the row hidden in four views) "
+                "row shown=%d -> %s\n",
+                fMode ? 1 : 0, !fMode ? "CHECK (the row hidden)" : "FAIL as it must");
+            check(rowsWrong == 0, "four views: the Focus views row and its note in each state the core reports");
+            // The game's anti-aliasing and the core's cap (2026-12-22): under MSAA (the core's rooms or the mod's word)
+            // the row reads "MSAA (the game's)", dim, and the keys don't change it; capped, Focus density shows what is
+            // drawn and the note says capped and why, never "at the size asked"; under the game's FSR the held note
+            // says what is drawn. Control: the same states not said (a mod without gameAa, a core cap not seen) give
+            // today's words.
+            {
+                const auto state = [&](MenuFocusMode::GameAa aa, FocusModeOff off, int scale, bool capped) {
+                    SettingsMenu m = four;
+                    m.values.dlss.focusScale = scale;
+                    m.values.density = 100;  // (fits the launch: the menu's own fit says nothing)
+                    m.focusMode.off = off;
+                    m.focusMode.gameAa = aa;
+                    m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 2064;
+                    m.focusMode.capped = capped;
+                    m.focusMode.capMsaa = capped && aa == MenuFocusMode::GameAa::Msaa;  // (the off switch's cap)
+                    m.focusMode.askedW = m.focusMode.askedH = capped ? 2400 : 0;
+                    m.focusMode.densitySent = 100;  // (the value the core was given: the menu's)
+                    return m;
+                };
+                using A = MenuFocusMode::GameAa;
+                const auto keyed = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                    const int before = m.values.dlss.focusScale;
+                    menu_key(m, MenuKey::Right);
+                    return m.values.dlss.focusScale != before;
+                };
+                SettingsMenu msaa = state(A::Msaa, FocusModeOff::None, 100, true);
+                go(msaa, MenuPage::Picture);
+                pick(msaa, MenuItem::DlssFocusMode);
+                const MenuLine msaaRow = line_of(msaa, MenuItem::DlssFocusMode);
+                const bool msaaNotes =
+                    noted(msaa,
+                          L"The game's anti-aliasing is MSAA: the focus views use it too, and DLSS modes don't "
+                          L"apply. Lower Focus density to draw fewer pixels.") &&
+                    noted(msaa,
+                          L"MSAA: the focus views can't be larger than the eye's own size yet. Drawn at "
+                          L"2064x2064.") &&
+                    !noted(msaa, L"the size asked");
+                {  // MSAA with multisampled focus textures: a cap that stands for memory isn't said to be MSAA's
+                    SettingsMenu memCap = state(A::Msaa, FocusModeOff::None, 100, true);
+                    memCap.focusMode.capMsaa = false;
+                    go(memCap, MenuPage::Picture);
+                    pick(memCap, MenuItem::DlssFocusMode);
+                    const bool general =
+                        noted(memCap, L"can't be larger than the eye's own size now (the log says why)");
+                    const bool msaaYet = noted(memCap, L"can't be larger than the eye's own size yet");
+                    SettingsMenu noCap = state(A::Msaa, FocusModeOff::None, 100, false);
+                    go(noCap, MenuPage::Picture);
+                    pick(noCap, MenuItem::DlssFocusMode);
+                    const bool noCapQuiet = !noted(noCap, L"can't be larger than the eye's own size");
+                    const bool ok = general && !msaaYet && noCapQuiet;
+                    std::printf(
+                        "settings_menu gate msaa cap note: a memory cap under MSAA says the general note=%d, MSAA's "
+                        "'yet'=%d; no cap: quiet=%d -> %s\n",
+                        general ? 1 : 0, msaaYet ? 1 : 0, noCapQuiet ? 1 : 0, ok ? "PASS" : "CHECK");
+                    check(ok, "settings menu: under MSAA the cap note only when a cap stands, MSAA's only for its own");
+                    std::printf(
+                        "settings_menu gate msaa cap note control: the off switch's cap says MSAA's 'yet'=%d -> %s\n",
+                        noted(msaa, L"can't be larger than the eye's own size yet") ? 1 : 0,
+                        noted(msaa, L"can't be larger than the eye's own size yet") ? "FAIL as it must" : "CHECK");
+                }
+                const bool msaaKey = keyed(msaa);
+                pick(msaa, MenuItem::Density);
+                const std::wstring msaaDensity = line_of(msaa, MenuItem::Density).value;
+                SettingsMenu pending = msaa;  // (a live density change not given to the core yet: no figure)
+                pending.values.density = 90;
+                const std::wstring pendingDensity = line_of(pending, MenuItem::Density).value;
+                SettingsMenu dlaaCap = state(A::Dlss, FocusModeOff::None, 100, true);
+                go(dlaaCap, MenuPage::Picture);
+                pick(dlaaCap, MenuItem::DlssFocusMode);
+                const bool capNote = noted(dlaaCap,
+                                           L"can't be larger than the eye's own size now (the log says why). "
+                                           L"Drawn at 2064x2064.") &&
+                                     !noted(dlaaCap, L"the size asked");
+                SettingsMenu fsrPlain = state(A::Fsr, FocusModeOff::NoFocusAa, 67, false);
+                go(fsrPlain, MenuPage::Picture);
+                pick(fsrPlain, MenuItem::DlssFocusMode);
+                const bool fsrNote = noted(fsrPlain,
+                                           L"The game's anti-aliasing is FSR: focus modes need its DLSS "
+                                           L"(DLAA) for now, and the focus views are drawn without "
+                                           L"anti-aliasing.") &&
+                                     !noted(fsrPlain, L"Drawn at DLAA for now");
+                SettingsMenu fsrOther = state(A::Fsr, FocusModeOff::Backoff, 67, false);
+                go(fsrOther, MenuPage::Picture);
+                pick(fsrOther, MenuItem::DlssFocusMode);
+                const bool fsrOtherNote = noted(fsrOther, L"waiting before the lower mode") &&
+                                          noted(fsrOther, L"focus modes need its DLSS (DLAA) for now.") &&
+                                          !noted(fsrOther, L"drawn without anti-aliasing") &&
+                                          !noted(fsrOther, L"Drawn at DLAA for now");
+                const bool ok = msaaRow.value == L"MSAA (the game's)" && msaaRow.disabled && !msaaRow.capped &&
+                                msaaNotes && !msaaKey && msaaDensity == L"100%  (86% now)" &&
+                                pendingDensity == L"90%" && capNote && fsrNote && fsrOtherNote;
+                std::printf(
+                    "settings menu gate four views game aa: MSAA row '%ls' dim=%d key changed=%d notes=%d density "
+                    "'%ls' (a change not given yet '%ls'); DLAA capped note=%d; FSR plain note=%d, FSR held note=%d "
+                    "-> %s\n",
+                    msaaRow.value.c_str(), msaaRow.disabled ? 1 : 0, msaaKey ? 1 : 0, msaaNotes ? 1 : 0,
+                    msaaDensity.c_str(), pendingDensity.c_str(), capNote ? 1 : 0, fsrNote ? 1 : 0, fsrOtherNote ? 1 : 0,
+                    ok ? "PASS" : "CHECK");
+                // Nothing said (gameAa 0 from an older mod, and no MSAA rooms or cap seen by the core: with MSAA rooms
+                // the core's own word gives the MSAA row to any mod): today's row, key, notes and density.
+                SettingsMenu old = state(A::Unknown, FocusModeOff::None, 100, false);
+                go(old, MenuPage::Picture);
+                pick(old, MenuItem::DlssFocusMode);
+                const MenuLine oldRow = line_of(old, MenuItem::DlssFocusMode);
+                const bool oldNote = noted(old, L"DLAA: each focus view drawn at the size asked, 2064x2064");
+                const bool oldKey = keyed(old);
+                pick(old, MenuItem::Density);
+                const std::wstring oldDensity = line_of(old, MenuItem::Density).value;
+                SettingsMenu oldFsr = state(A::Unknown, FocusModeOff::NoFocusAa, 67, false);
+                go(oldFsr, MenuPage::Picture);
+                pick(oldFsr, MenuItem::DlssFocusMode);
+                const bool oldFsrNote = noted(oldFsr, L"Drawn at DLAA for now: 2064x2064 each");
+                const bool asBefore = oldRow.value == L"DLAA" && !oldRow.disabled && oldNote && oldKey &&
+                                      oldDensity == L"100%" && oldFsrNote;
+                std::printf(
+                    "settings menu gate four views game aa older mod: not said: row '%ls' key changed=%d size-asked "
+                    "note=%d density '%ls' DLAA-for-now note=%d -> %s\n",
+                    oldRow.value.c_str(), oldKey ? 1 : 0, oldNote ? 1 : 0, oldDensity.c_str(), oldFsrNote ? 1 : 0,
+                    asBefore ? "PASS" : "CHECK (today's words changed)");
+                // Control: the rule before (the size note from the output size, whatever the core drew) in the MSAA
+                // capped state: it says "the size asked" for 2064x2064 while 2400x2400 was asked.
+                const MenuFocusMode& cm = msaa.focusMode;
+                const std::wstring oldRule = L"DLAA: each focus view drawn at the size asked, " +
+                                             std::to_wstring(cm.outW) + L"x" + std::to_wstring(cm.outH);
+                const bool oldTrue = cm.outW == cm.askedW && cm.outH == cm.askedH;
+                std::printf(
+                    "settings menu gate four views game aa control: the rule before says '%ls' (asked %dx%d, "
+                    "drawn %dx%d): true=%d -> %s\n",
+                    oldRule.c_str(), cm.askedW, cm.askedH, cm.drawnW, cm.drawnH, oldTrue ? 1 : 0,
+                    !oldTrue ? "FAIL as it must" : "CHECK");
+                check(ok && asBefore && !oldTrue,
+                      "four views: the game's MSAA and FSR and the core's cap said truly; not said: as "
+                      "before");
+                // The game's FSR handed to the core's focus AA (2026-12-22): at Native AA the modes run and every word
+                // says FSR / Native AA, never DLAA; below Native AA the note asks for Native AA. Control: the same
+                // states said as plain FSR (a mod without the handover) give the DLAA words.
+                const auto row_of = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                    return line_of(m, MenuItem::DlssFocusMode).value;
+                };
+                const auto notes_of = [&](SettingsMenu& m) {
+                    go(m, MenuPage::Picture);
+                    pick(m, MenuItem::DlssFocusMode);
+                };
+                SettingsMenu fsrRuns = state(A::FsrNative, FocusModeOff::None, 67, false);
+                fsrRuns.focusMode.drawnW = fsrRuns.focusMode.drawnH = 1383;
+                notes_of(fsrRuns);
+                const bool runsNote =
+                    noted(fsrRuns, L"Each focus view drawn at 1383x1383, upscaled by FSR to the size asked, 2064x2064");
+                const bool runsKey = keyed(fsrRuns);
+                SettingsMenu fsrNative = state(A::FsrNative, FocusModeOff::None, 100, false);
+                const std::wstring nativeRow = row_of(fsrNative);
+                notes_of(fsrNative);
+                const bool nativeNote =
+                    noted(fsrNative, L"Native AA by FSR: each focus view drawn at the size asked, 2064x2064");
+                SettingsMenu fsrHeld = state(A::FsrNative, FocusModeOff::Settling, 67, false);
+                const std::wstring heldRow = row_of(fsrHeld);
+                notes_of(fsrHeld);
+                const bool heldNote = noted(fsrHeld, L"FSR must run on both focus views first") &&
+                                      noted(fsrHeld, L"Drawn at Native AA for now: 2064x2064 each") &&
+                                      !noted(fsrHeld, L"Drawn at DLAA") && !noted(fsrHeld, L"DLSS must run");
+                SettingsMenu fsrBelow = state(A::FsrBelow, FocusModeOff::NoFocusAa, 67, false);
+                const std::wstring belowRow = row_of(fsrBelow);
+                notes_of(fsrBelow);
+                const bool belowNote = noted(fsrBelow, L"the game's FSR isn't at Native AA. Set it to Native AA") &&
+                                       !noted(fsrBelow, L"Drawn at DLAA");
+                SettingsMenu fsrRefused = state(A::FsrNative, FocusModeOff::Refused, 67, false);
+                notes_of(fsrRefused);
+                const bool refusedNote =
+                    noted(fsrRefused, L"its upscaler couldn't be made") && !noted(fsrRefused, L"NVIDIA DLSS refused");
+                const bool fsrOk = refusedNote && runsNote && runsKey && nativeRow == L"Native AA" && nativeNote &&
+                                   heldRow == L"Quality (67%)  (Native AA now)" && heldNote &&
+                                   belowRow == L"Quality (67%)  (off now)" && belowNote;
+                std::printf(
+                    "settings menu gate four views game fsr handed: runs note=%d key=%d; Native AA row '%ls' note=%d; "
+                    "held row '%ls' note=%d; below row '%ls' note=%d; refused note=%d -> %s\n",
+                    runsNote ? 1 : 0, runsKey ? 1 : 0, nativeRow.c_str(), nativeNote ? 1 : 0, heldRow.c_str(),
+                    heldNote ? 1 : 0, belowRow.c_str(), belowNote ? 1 : 0, refusedNote ? 1 : 0,
+                    fsrOk ? "PASS" : "CHECK");
+                check(fsrOk, "four views: the game's FSR handed over said as FSR and Native AA, never DLAA");
+                SettingsMenu plainHeld = state(A::Fsr, FocusModeOff::Settling, 67, false);
+                const std::wstring plainRow = row_of(plainHeld);
+                std::printf("settings menu gate four views game fsr handed control: plain FSR's held row '%ls' -> %s\n",
+                            plainRow.c_str(),
+                            plainRow.find(L"(DLAA now)") != std::wstring::npos ? "FAIL as it must" : "CHECK");
+                check(plainRow.find(L"(DLAA now)") != std::wstring::npos,
+                      "four views control: without the handover the held row says DLAA now");
+                // The 100% step: "Native AA" under the game's FSR (Native AA or below it), "DLAA" under its DLSS and
+                // when not said (an older mod); the other steps keep their names.
+                const std::wstring belowFull = row_of(state(A::FsrBelow, FocusModeOff::NoFocusAa, 100, false));
+                const std::wstring dlssFull = row_of(state(A::Dlss, FocusModeOff::None, 100, false));
+                const std::wstring unsaidFull = row_of(state(A::Unknown, FocusModeOff::None, 100, false));
+                const std::wstring nativeLow = row_of(state(A::FsrNative, FocusModeOff::None, 50, false));
+                const bool fullOk = belowFull == L"Native AA" && dlssFull == L"DLAA" && unsaidFull == L"DLAA" &&
+                                    nativeLow == L"Performance (50%)";
+                std::printf(
+                    "settings menu gate four views focus 100%% step (pins the row's existing words, no control): FSR "
+                    "below '%ls', DLSS '%ls', not said '%ls', FSR at 50%% '%ls' -> %s\n",
+                    belowFull.c_str(), dlssFull.c_str(), unsaidFull.c_str(), nativeLow.c_str(),
+                    fullOk ? "PASS" : "CHECK");
+                check(fullOk, "four views: the 100% step says Native AA under the game's FSR, DLAA under its DLSS");
+                // Focus density above the launch's (the MSAA drive: 200% asked, launched at less): multisampled focus
+                // textures drawing 100% of asked show no "(N% now)"; capped in slice 1 (2064 of 2400 drawn) the true
+                // share, 172%. Control: the launch layout's fit (the rule before, here a path without the core's
+                // multi-view) shows a "now" figure for the same 200%.
+                const auto density_of = [&](SettingsMenu m) {
+                    go(m, MenuPage::Picture);
+                    return line_of(m, MenuItem::Density).value;
+                };
+                SettingsMenu texFull = state(A::Msaa, FocusModeOff::None, 100, false);
+                texFull.values.density = 200, texFull.focusMode.densitySent = 200;
+                SettingsMenu sliceCap = state(A::Msaa, FocusModeOff::None, 100, true);
+                sliceCap.values.density = 200, sliceCap.focusMode.densitySent = 200;
+                SettingsMenu launchRule = texFull;
+                launchRule.launch.apiMultiView = false;
+                const std::wstring texDensity = density_of(texFull), capDensity = density_of(sliceCap),
+                                   ruleDensity = density_of(launchRule);
+                const bool densityOk = texDensity == L"200%" && capDensity == L"200%  (172% now)";
+                std::printf(
+                    "settings menu gate four views density now: MSAA focus textures at 100%% of asked '%ls', capped in "
+                    "slice 1 '%ls' -> %s\n",
+                    texDensity.c_str(), capDensity.c_str(), densityOk ? "PASS" : "CHECK");
+                const bool ruleNow = ruleDensity.find(L"now)") != std::wstring::npos;
+                std::printf("settings menu gate four views density now control: the launch fit says '%ls' -> %s\n",
+                            ruleDensity.c_str(), ruleNow ? "FAIL as it must" : "CHECK");
+                check(densityOk && ruleNow,
+                      "four views: Focus density says '(N% now)' only when the core draws the focus smaller");
+                // The Periphery line beside it (live eyes, the periphery at its launch size): the focus views take no
+                // room from it on four views, so no "(N% now)" and no "lower Focus density to make room" note; the
+                // stats under the core's cap count what is drawn (centre PPD and pixels at 172%, not 200%). Control:
+                // the rule before (views4_fit with the launch-clamped focus, as 033fa039 ran it) caps the periphery by
+                // room, and its stats took the asked 200%.
+                const auto live_eyes = [](SettingsMenu m) {
+                    m.launch.peripheryNextStart = false, m.launch.peripheryDown = true;
+                    m.peripheryHold = PeripheryHold::None;
+                    m.values.periphery = static_cast<int>(m.launch.outer);
+                    m.launch.nativePpd = 20, m.launch.nativeWidth = m.launch.nativeHeight = 2000;
+                    return m;
+                };
+                SettingsMenu perTex = live_eyes(texFull), perCap = live_eyes(sliceCap);
+                go(perTex, MenuPage::Picture);
+                pick(perTex, MenuItem::Periphery);
+                const std::wstring perLine = line_of(perTex, MenuItem::Periphery).value;
+                const bool roomNote = noted(perTex, L"to make room");
+                const MenuStats texStats = menu_stats(perTex), capStats = menu_stats(perCap);
+                const bool perOk = perLine == std::to_wstring(perTex.values.periphery) + L"%" && !roomNote &&
+                                   texStats.centerPpd == 40 && capStats.centerPpd == 34 &&
+                                   capStats.renderedPixels < texStats.renderedPixels;
+                std::printf(
+                    "settings menu gate four views periphery beside it: periphery '%ls', make-room note=%d; centre PPD "
+                    "%d at 100%% of asked, %d capped in slice 1; rendered %.2f MP vs %.2f MP -> %s\n",
+                    perLine.c_str(), roomNote ? 1 : 0, texStats.centerPpd, capStats.centerPpd,
+                    texStats.renderedPixels / 1e6, capStats.renderedPixels / 1e6, perOk ? "PASS" : "CHECK");
+                const MenuLaunch& pl = perTex.launch;
+                const MenuValues& pv = perTex.values;
+                const Views4Fit before =
+                    views4_fit(views4_layout(pl.outer / 100, pl.focusWidth / 100, pl.focusHeight / 100,
+                                             pl.cropWidth / 100, pl.cropHeight / 100),
+                               pv.periphery / 100.0, pv.density * pv.width / 1e4, pv.density * pv.height / 1e4,
+                               pv.crop_width() / 100, pv.crop_height() / 100);
+                const int beforePpd = static_cast<int>(std::lround(pl.nativePpd * pv.density / 100));
+                const bool beforeWrong = before.outerCapped && before.outerByRoom && beforePpd != capStats.centerPpd;
+                std::printf(
+                    "settings menu gate four views periphery beside it control: the rule before caps the periphery at "
+                    "%.0f%% by room=%d, centre PPD %d under the core's cap -> %s\n",
+                    before.outer * 100, before.outerByRoom ? 1 : 0, beforePpd,
+                    beforeWrong ? "FAIL as it must" : "CHECK");
+                check(perOk && beforeWrong,
+                      "four views: the periphery keeps its room beside a large focus; stats count what is drawn");
+            }
+            // The cap's rule (engine/multiview/focus_cap.h): published and logged at each change, the headset notice
+            // the first MSAA cap of a session only; a cap while focus textures are being made ("passing") counts only
+            // once it stood 5 s. Control: the rule before (every cap published at once, a notice at each MSAA change)
+            // on the same frames.
+            {
+                using simqvfr::mv12::focus_cap_step;
+                struct Frame {
+                    uint64_t ms;
+                    bool capped, passing;
+                    uint32_t asked, drawn;
+                    bool msaa;
+                };
+                const Frame frames[] = {
+                    {0, false, false, 1600, 1600, false},     // (at the size asked)
+                    {100, true, false, 2400, 2064, true},     // (MSAA caps: published, logged, the notice)
+                    {200, true, false, 2400, 2064, true},     // (the same: nothing)
+                    {300, false, false, 2000, 2000, false},   // (density lowered: off)
+                    {400, true, false, 2600, 2064, true},     // (MSAA again: logged, no second notice)
+                    {500, false, false, 2000, 2000, false},   // (off)
+                    {1000, true, true, 2400, 2064, false},    // (a live size change: its textures being made)
+                    {1600, false, false, 2400, 2400, false},  // (made 0.6 s later: never a cap)
+                    {2000, true, true, 2600, 2064, false},    // (textures that don't come: passing ...)
+                    {6900, true, true, 2600, 2064, false},    // (... 4.9 s: not yet)
+                    {7000, true, true, 2600, 2064, false},    // (... 5 s: it stands, published and logged)
+                };
+                simqvfr::mv12::FocusCapState cs;
+                int notices = 0, changes = 0, published = 0, oldNotices = 0, oldPublished = 0, oldChanges = 0;
+                bool okEach = true, oldCapped = false;
+                const bool wantChanged[] = {false, true, false, true, true, true, false, false, false, false, true};
+                for (size_t i = 0; i < std::size(frames); ++i) {
+                    const Frame& f = frames[i];
+                    const auto st =
+                        focus_cap_step(cs, f.capped, f.passing, f.asked, f.asked, f.drawn, f.drawn, f.msaa, f.ms);
+                    notices += st.notice, changes += st.changed, published += st.capped;
+                    okEach = okEach && st.changed == wantChanged[i];
+                    const bool oldNow = f.capped;  // (the rule before)
+                    oldChanges += oldNow != oldCapped, oldPublished += oldNow, oldNotices += oldNow && f.msaa;
+                    oldCapped = oldNow;
+                }
+                const bool ok = okEach && notices == 1 && changes == 5 && published == 4;
+                std::printf("settings menu gate focus cap: changes=%d notices=%d frames published capped=%d -> %s\n",
+                            changes, notices, published, ok ? "PASS" : "CHECK");
+                std::printf(
+                    "settings menu gate focus cap control: the rule before on the same frames: changes=%d notices=%d "
+                    "published capped=%d (the textures' moment among them) -> %s\n",
+                    oldChanges, oldNotices, oldPublished,
+                    oldNotices > 1 && oldPublished > published ? "FAIL as it must" : "CHECK");
+                check(ok && oldNotices > 1 && oldPublished > published,
+                      "focus cap: a moment's cap never published, one MSAA notice a session");
+            }
+            // A focus size that waits: "(waits)" on Focus width, height and density with the reason on that page; the
+            // size and mode together (+8): one line for both, on both pages. Control: the mode alone waits (1): the
+            // size rows unmarked.
+            {
+                const auto sized = [&](int why, MenuPage page, MenuItem item) {
+                    SettingsMenu m = four;
+                    m.values.dlss.focusScale = 100;
+                    m.focusMode.off = FocusModeOff::Waiting;
+                    m.focusMode.waitWhy = why;
+                    m.focusMode.outW = m.focusMode.outH = m.focusMode.drawnW = m.focusMode.drawnH = 1640;
+                    go(m, page);
+                    pick(m, item);
+                    return std::make_pair(line_of(m, item), m);
+                };
+                const auto [width, mw] = sized(5, MenuPage::Foveation, MenuItem::Width);
+                const auto [height, mh] = sized(5, MenuPage::Foveation, MenuItem::Height);
+                const auto [density, md] = sized(5, MenuPage::Picture, MenuItem::Density);
+                const auto [both, mb] = sized(13, MenuPage::Foveation, MenuItem::Width);
+                const auto [bothDlss, mbd] = sized(13, MenuPage::Picture, MenuItem::DlssFocusMode);
+                const auto [alone, ma] = sized(1, MenuPage::Foveation, MenuItem::Width);
+                const bool ok = width.value.find(L"%  (waits)") != std::wstring::npos && width.capped &&
+                                height.capped && height.value.find(L"(waits)") != std::wstring::npos &&
+                                density.value.find(L"(waits)") != std::wstring::npos &&
+                                noted(mw, L"your focus size follows within a minute") &&
+                                noted(md, L"your focus size follows within a minute") &&
+                                noted(mb, L"your focus size and Focus views mode follow together within a minute") &&
+                                noted(mbd, L"your focus size and Focus views mode follow together within a minute") &&
+                                !noted(mb, L"your focus size follows within a minute");
+                std::printf(
+                    "settings menu gate four views focus size waits: width '%ls', height '%ls', density '%ls'; the "
+                    "reason on the Foveation page=%d, on the Resolution card=%d; both together, one line=%d (DLSS "
+                    "page=%d) -> %s\n",
+                    width.value.c_str(), height.value.c_str(), density.value.c_str(),
+                    noted(mw, L"your focus size follows within a minute") ? 1 : 0,
+                    noted(md, L"your focus size follows within a minute") ? 1 : 0,
+                    noted(mb, L"follow together within a minute") ? 1 : 0,
+                    noted(mbd, L"follow together within a minute") ? 1 : 0, ok ? "PASS" : "CHECK");
+                std::printf(
+                    "settings menu gate four views focus size waits control: the mode alone waits: width '%ls' -> %s\n",
+                    alone.value.c_str(),
+                    alone.value.find(L"(waits)") == std::wstring::npos ? "FAIL as it must" : "CHECK");
+                check(
+                    ok && alone.value.find(L"(waits)") == std::wstring::npos,
+                    "four views: a focus size that waits is said on its own rows and page, both together in one line");
+            }
+            // Four views with the core's live eyes (launch.peripheryDown): the Periphery row live from the launch size
+            // (50%) down, saying the launch size and that above it needs a relaunch; held, the row stays with
+            // "(launch size now)" and the reason from the core's state. Control: the old text (no live eyes).
+            {
+                struct Hold {
+                    PeripheryHold hold;
+                    int periphery;
+                    const wchar_t* value;
+                    bool capped;
+                    const wchar_t* note;
+                };
+                const Hold holds[] = {
+                    {PeripheryHold::None, 30, L"30%", false,
+                     L"Periphery applies now up to its launch size (50%); above "
+                     L"it needs a relaunch"},
+                    {PeripheryHold::None, 50, L"50%", false, L"above it needs a relaunch"},
+                    {PeripheryHold::None, 70, L"70%  (50% now)", true, L"relaunch to use it"},
+                    {PeripheryHold::ModPasses, 70, L"70%  (50% now)", true, L"relaunch to use it"},
+                    {PeripheryHold::ModPasses, 50, L"50%", false, L"above it needs a relaunch"},
+                    {PeripheryHold::Starting, 30, L"30%  (launch size now)", true, L"being made"},
+                    {PeripheryHold::ModPasses, 30, L"30%  (launch size now)", true,
+                     L"Periphery stays at its launch size (50%) now: the game's own passes don't draw smaller yet"},
+                    {PeripheryHold::ModMsaa, 30, L"30%  (launch size now)", true, L"MSAA works at the launch size"},
+                    {PeripheryHold::ModFsr, 30, L"30%  (launch size now)", true, L"FSR works at the launch size"},
+                    {PeripheryHold::Framegen, 30, L"30%  (launch size now)", true, L"frame generation works"},
+                    {PeripheryHold::Mod, 30, L"30%  (launch size now)", true, L"the game's mod keeps it there"},
+                    {PeripheryHold::FocusTexturesOff, 30, L"30%  (launch size now)", true, L"focus textures are off"},
+                    {PeripheryHold::Pass, 30, L"30%  (launch size now)", true, L"change it again to retry"},
+                    {PeripheryHold::PassStill, 30, L"30%  (launch size now)", true,
+                     L"held until the game's graphics settings change"},
+                    {PeripheryHold::ConstRoom, 30, L"30%  (launch size now)", true, L"constants ran out of room"},
+                    {PeripheryHold::NoSet, 30, L"30%  (launch size now)", true, L"couldn't be made"},
+                    {PeripheryHold::ModDlssMode, 30, L"30%  (launch size now)", true, L"DLSS isn't at DLAA"},
+                    {PeripheryHold::ModNoDlss, 30, L"30%  (launch size now)", true, L"DLSS hasn't run yet"},
+                };
+                int wrong = 0;
+                for (const Hold& h : holds) {
+                    SettingsMenu m = four;
+                    m.launch.peripheryNextStart = false;
+                    m.launch.peripheryDown = true;
+                    m.peripheryHold = h.hold;
+                    m.values.periphery = h.periphery;
+                    go(m, MenuPage::Picture);
+                    const MenuLine row = line_of(m, MenuItem::Periphery);
+                    const bool ok =
+                        row.value == h.value && row.capped == h.capped && noted(m, h.note) && !noted(m, kNext);
+                    wrong += ok ? 0 : 1;
+                    std::printf("     periphery row: hold %d at %d%%: '%ls' capped %d notes:", static_cast<int>(h.hold),
+                                h.periphery, row.value.c_str(), row.capped ? 1 : 0);
+                    for (const std::wstring& n : menu_notes(m)) std::printf(" [%ls]", n.c_str());
+                    std::printf("%s\n", ok ? "" : "  <- CHECK");
+                }
+                std::printf("settings menu gate four views live periphery rows: %zu states, %d wrong -> %s\n",
+                            std::size(holds), wrong, wrong == 0 ? "PASS" : "CHECK");
+                {  // A pass that holds still promises no retry. Control: the Pass text (the one before) does.
+                    SettingsMenu m = four;
+                    m.launch.peripheryNextStart = false;
+                    m.launch.peripheryDown = true;
+                    m.values.periphery = 30;
+                    m.peripheryHold = PeripheryHold::PassStill;
+                    go(m, MenuPage::Picture);
+                    const bool stillOk = !noted(m, L"retry") && noted(m, L"graphics settings");
+                    m.peripheryHold = PeripheryHold::Pass;
+                    go(m, MenuPage::Picture);
+                    const bool oldPromise = noted(m, L"retry");
+                    std::printf(
+                        "settings menu gate four views pass hold still: no retry promised=%d -> %s; control: the "
+                        "retried hold's text promises a retry=%d -> %s\n",
+                        stillOk ? 1 : 0, stillOk ? "PASS" : "CHECK", oldPromise ? 1 : 0,
+                        oldPromise ? "FAIL as it must" : "CHECK");
+                    check(stillOk && oldPromise,
+                          "four views with live eyes: a pass that holds still says so, no retry promised");
+                }
+                SettingsMenu old = four;  // (no live eyes: the next launch, as before)
+                old.peripheryHold = PeripheryHold::ModPasses;
+                old.values.periphery = 30;
+                go(old, MenuPage::Picture);
+                const std::wstring oldValue = line_of(old, MenuItem::Periphery).value;
+                const bool oldText = oldValue == L"30%  (50% now)" && noted(old, kNext) &&
+                                     !noted(old, L"needs a relaunch") && !noted(old, L"stays at its launch size");
+                std::printf(
+                    "settings menu gate four views live periphery rows control: the old text '%ls', next-launch note "
+                    "%d -> %s\n",
+                    oldValue.c_str(), noted(old, kNext) ? 1 : 0,
+                    oldText ? "FAIL as it must (no live periphery said)" : "CHECK");
+                check(wrong == 0 && oldText,
+                      "four views with live eyes: the Periphery row live down from the launch size, held with the "
+                      "reason; without them the next-launch text as before");
+            }
+            check(rMode && rStutter && !rDlaa && aceValue == L"30%" && aceNotes && aMode && aStutter && !aDlaa,
+                  "the replay route and ACC: the mode row, the stutter note and the live periphery as before");
+        }
+        {
             // Auto-fit to headset rate measures each step it writes, so only a game whose views resize live offers it
             // (menu_game_features): a mod's game without liveResolution has no Optimize row; every built-in game with
             // live resolution keeps it.

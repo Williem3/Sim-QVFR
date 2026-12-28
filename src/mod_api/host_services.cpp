@@ -882,7 +882,7 @@ int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
 
 // The D3D12 multi-view service's sized structs as far as their `size`: a field beyond it takes its default (the eye
 // size offered, no debug image; a density of 1, the box's height as its width).
-mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
+mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wchar_t* iniOverride) {
     const SqvfrD3D12MultiViewStart st = sqvfr::read_sized(start);
     mv12::Options o;
     o.eyeW = st.eyeWidth;
@@ -904,7 +904,7 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.focusAaMotionScale[c] =
             std::isfinite(st.focusAaMotionScale[c]) && st.focusAaMotionScale[c] != 0 ? st.focusAaMotionScale[c] : 1.0f;
     // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
-    if (const wchar_t* ini = host_ini_path(); *ini) {
+    if (const wchar_t* ini = iniOverride ? iniOverride : host_ini_path(); *ini) {
         o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
         o.ringByFrames = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ring_by_frames", 0, ini) != 0;
         o.heapTail = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_tail", 1, ini) != 0;
@@ -919,16 +919,28 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         o.vramGuardPercent =
             std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
         o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
+        // Focus textures (0 unless 1): the focus views at the asked size in textures of their own past what the eye
+        // holds; only for a mod that opted in (focus_source's fields then name a focus texture: SDK section on them).
+        const bool ftKey = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures", 0, ini) != 0;
+        o.focusTextures = ftKey && st.focusTextures != 0;
+        if (ftKey && !o.focusTextures)
+            log_line(
+                "d3d12 multiview: focus textures asked for by the key (ace_multiview_focus_textures=1) but the mod "
+                "hasn't opted in (SqvfrD3D12MultiViewStart::focusTextures 0, or a mod built before it): ignored, the "
+                "focus views stay in slice 1 as before");
         // The focus views' temporal AA (focus_aa): on unless 0; on, the upscaler inputs' tracing (stage 3's) runs.
         o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 1, ini) != 0;
         o.focusAaJumpPercent =
             std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
         o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
+        o.framegenVectorCheck = GetPrivateProfileIntW(L"experiment", L"mv12_framegen_vector_check", 0, ini) != 0;
         // (only for a mod that asked the core to trigger it: no other mod sees any change)
         if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
         // Focus screen masks: the mod's opt-in and the player's key (on unless 0).
         o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 1, ini) != 0;
         // The GPU profile (a diagnostic, off unless 1): its A/B phases' timing and pipeline statistics on request.
+        o.aaTrace =
+            GetPrivateProfileIntW(L"experiment", L"mv12_aa_trace", 0, ini) != 0;  // (a diagnostic, off unless 1)
         o.gpuProfile = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile", 0, ini) != 0;
         o.gpuProfileStats = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_stats", 0, ini) != 0;
         o.gpuProfileSplitPhases = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_split_phases", 0, ini) != 0;
@@ -949,6 +961,18 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
         // Lower periphery texture detail: the mod's opt-in, unless the core's bisect switch takes it out (on unless 0).
         o.peripheryMip =
             st.peripheryMip != 0 && GetPrivateProfileIntW(L"experiment", L"ace_multiview_periphery_mip", 1, ini) != 0;
+        // Live eyes: the mod's opt-in and the player's key (experimental: on by default only with focus textures on).
+        const bool liveKey =
+            GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_eyes", o.focusTextures ? 1 : 0, ini) != 0;
+        o.liveEyes = liveKey && st.liveEyes != 0;
+        if (liveKey && !o.liveEyes)
+            log_line(
+                "d3d12 multiview: live eyes: asked for by the key (ace_multiview_live_eyes=1) but the mod hasn't opted "
+                "in (SqvfrD3D12MultiViewStart::liveEyes 0, or a mod built before it): the eyes stay at the launch "
+                "size");
+        else
+            logf("d3d12 multiview: live eyes: %s (ace_multiview_live_eyes=%d, the mod %s)", o.liveEyes ? "on" : "off",
+                 liveKey ? 1 : 0, st.liveEyes ? "opted in" : "didn't opt in");
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
         o.peripheryMip = st.peripheryMip != 0;
@@ -969,6 +993,7 @@ bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, d
     for (int e = 0; e < 2; ++e)      // (0 from a mod built before it: no shift)
         for (int c = 0; c < 2; ++c)
             g.shift[e][c] = std::isfinite(f.focusShift[e][c]) ? std::clamp(f.focusShift[e][c], -4.0f, 4.0f) : 0.0f;
+    g.renderScale = mv12::render_scale(f.renderScale);  // (0 from a mod built before it: 1, DLAA)
     return true;
 }
 
@@ -1105,7 +1130,8 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
         f.jitter[c] = std::isfinite(a.jitter[c]) ? a.jitter[c] : 0.0f;
         f.motionScale[c] = std::isfinite(a.motionScale[c]) ? a.motionScale[c] : 0.0f;
     }
-    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET);
+    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET |
+                         SQVFR_FOCUS_AA_GAME_FSR);  // (_GAME_FSR appended 2026-12-22: never set by an older mod)
     auto pos = [](float v) { return std::isfinite(v) && v > 0 ? v : 0.0f; };
     f.frameMs = pos(a.frameMs);
     f.cameraNear = pos(a.cameraNear);
@@ -1122,10 +1148,15 @@ mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
     if (f.sizeGiven) std::memcpy(f.inputSize, a.inputSize, sizeof(f.inputSize));
     return f;
 }
+mv12::FocusAaInputs mv12_focus_aa_direct_args(const SqvfrFocusAaInputs* in) {
+    mv12::FocusAaInputs f = mv12_focus_aa_args(in);
+    f.flags &= ~SQVFR_FOCUS_AA_GAME_FSR;  // (a trigger's flag: focus_aa_after_upscaler only)
+    return f;
+}
 int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
     if (!in) return 0;
     try {
-        return mv12::focus_aa(mv12_focus_aa_args(in));
+        return mv12::focus_aa(mv12_focus_aa_direct_args(in));
     } catch (...) {
         return 0;
     }
@@ -1152,6 +1183,9 @@ bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
     in.gameList = const_cast<void*>(u.gameList);
     in.exposure = u.exposure;
     in.exposureWanted = u.exposureWanted ? 1 : 0;
+    in.outWidth = u.outWidth ? u.outWidth : u.width;  // (the same as the input's at DLAA)
+    in.outHeight = u.outHeight ? u.outHeight : u.height;
+    in.shift[0] = u.shift[0], in.shift[1] = u.shift[1];  // (focus quality's shift, in `jitter` already)
     // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
     return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
 }
@@ -1190,13 +1224,15 @@ static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
                   int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
                   int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
                   int{SQVFR_FOCUS_AA_AUTO} == int{mv12::kFocusAaAuto} &&
+                  int{SQVFR_FOCUS_AA_GAME_FSR} == int{mv12::kFocusAaGameFsr} &&
                   int{SQVFR_MV12_FOCUS_AA} == int{mv12::kFocusAa} &&
                   int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets},
               "the ABI's focus AA flags and counters are mv12's");
 static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
                   int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
-                  int{SQVFR_MV12_FOCUS_AA_RESETS} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{mv12::kFocusFsrPastGuard} &&
                   int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
                   int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
                   int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
@@ -1207,7 +1243,13 @@ static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
                   int{SQVFR_MV12_STAGE_DLSS} == int{mv12::kStageDlss} &&
                   int{SQVFR_MV12_FRAMES_HELD} == int{mv12::kFramesHeld} &&
                   int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
-                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
+                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_MADE} == int{mv12::kFocusTexturesMade} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD} == int{mv12::kFocusTexturesPastGuard} &&
+                  int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} == int{mv12::kFocusTexturesFailed} &&
+                  int{SQVFR_MV12_FOCUS_UPSCALED} == int{mv12::kFocusUpscaled} &&
+                  int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{mv12::kGameMsaaResolves},
               "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
 uint64_t mv12_count(uint32_t which) {
     return mv12::count(static_cast<mv12::Count>(which));
@@ -1238,8 +1280,95 @@ int32_t mv12_framegen_view(int32_t view, SqvfrFramegenView* out) {
     o.jitter[0] = v.jitter[0];
     o.jitter[1] = v.jitter[1];
     o.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    o.frameTimeMs = v.frameTimeMs;  // (the game's FSR frame delta for an eye, 2-100 ms; 0: none)
     sqvfr::write_sized(out, o);
     return 1;
+}
+int32_t mv12_set_eye_region(double shareX, double shareY, int32_t hold) {
+    try {
+        return mv12::set_eye_region(shareX, shareY, hold != 0) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t mv12_drawn_eye_region(float* fx, float* fy) {
+    float x = 1, y = 1;
+    bool on = false;
+    try {
+        on = mv12::drawn_eye_region(x, y);
+    } catch (...) {
+    }
+    if (fx) *fx = on ? x : 1.0f;
+    if (fy) *fy = on ? y : 1.0f;
+    return on ? 1 : 0;
+}
+// Live eyes' constants: each rule read up to its own size (the first's size is the stride), then the core's check.
+int32_t mv12_set_live_constants(const SqvfrLiveConstantRule* rules, uint32_t count) {
+    try {
+        std::vector<mv12::LiveRule> taken;
+        if (rules && count && rules->size >= offsetof(SqvfrLiveConstantRule, type)) {
+            taken.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                const SqvfrLiveConstantRule r = sqvfr::read_sized(sqvfr::sized_at(rules, i));
+                mv12::LiveRule m;
+                m.stage = r.stage;
+                m.shader = r.shader;
+                m.space = r.space;
+                m.reg = r.reg;
+                m.rows = r.rows;
+                m.row = r.row;
+                m.components = r.components;
+                m.op = static_cast<uint8_t>(r.op > 255 ? 255 : r.op);
+                m.type = static_cast<uint8_t>(r.type > 255 ? 255 : r.type);
+                m.srcRow = r.srcRow;
+                const bool sourced = sqvfr::sized_at(rules, i)->size >= offsetof(SqvfrLiveConstantRule, coef) + 4;
+                m.srcComp = static_cast<uint8_t>(!sourced ? mv12::kLiveSameComp : r.srcComp > 255 ? 255 : r.srcComp);
+                m.coef = static_cast<uint8_t>(r.coef > 255 ? 255 : r.coef);
+                taken.push_back(m);
+            }
+        }
+        return mv12::set_live_constants(taken);
+    } catch (...) {
+        return 0;
+    }
+}
+// The region a list's work is drawn with (live eyes): launch then live sizes into out[4].
+int32_t mv12_list_eye_region(void* list, uint32_t* out) {
+    if (!out) return 0;
+    uint32_t v[4] = {};
+    bool known = false;
+    try {
+        known = mv12::list_eye_region(list, v[0], v[1], v[2], v[3]);
+    } catch (...) {
+    }
+    std::memcpy(out, v, sizeof(v));
+    return known ? 1 : 0;
+}
+// The mod's upscaler knowingly waits for an eye's feature (a set's hand-back clock doesn't count it).
+int32_t mv12_focus_upscale_wait(int32_t eye, int32_t why) {
+    if (eye < 0 || eye > 1 || why < SQVFR_FOCUS_WAIT_SIZE_RESTS || why > SQVFR_FOCUS_WAIT_MAKING) return 0;
+    try {
+        mv12::focus_upscale_wait(eye, why);
+    } catch (...) {
+        return 0;
+    }
+    return 1;
+}
+static int32_t mv12_focus_aa_restart() {
+    try {
+        mv12::focus_aa_restart();
+    } catch (...) {
+        return 0;
+    }
+    return 1;
+}
+// The mod's scope around the game's own upscaler call on a list (live eyes judge none of its dispatches by shader).
+static int32_t mv12_live_upscaler_scope(void* list, int32_t open) {
+    try {
+        return mv12::live_upscaler_scope(list, open != 0) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
@@ -1272,7 +1401,14 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_list_state,
                                               mv12_focus_aa_after_upscaler,
                                               mv12_framegen_view,
-                                              mv12_framegen_caps};
+                                              mv12_framegen_caps,
+                                              mv12_set_eye_region,
+                                              mv12_drawn_eye_region,
+                                              mv12_set_live_constants,
+                                              mv12_list_eye_region,
+                                              mv12_focus_upscale_wait,
+                                              mv12_focus_aa_restart,
+                                              mv12_live_upscaler_scope};
     return &table;
 }
 

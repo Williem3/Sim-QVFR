@@ -189,8 +189,8 @@ void push_live() {
         return;
     // QVFR resolution applies live up to the launch size; more at the next launch (and the periphery's at the next start
     // for a game that makes its eye images once per start: GameFeatures::peripheryNextStart).
-    app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path()),
-                           !games::launcher_game().features.peripheryNextStart)
+    const LaunchSizes launch = load_launch_sizes(runtime_info_path());
+    app.live = fits_launch(app.s, launch, !games::launcher_game().features.peripheryNextStart && launch.peripheryLive)
                    ? Live::Applied
                    : Live::NextLaunch;
 }

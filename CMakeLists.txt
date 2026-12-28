@@ -230,6 +230,8 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/mod_entry.cpp src/probe/focus_ngx/eye_features.cpp
   src/probe/focus_ngx/framegen_inputs.cpp src/probe/focus_ngx/hooks.cpp src/probe/focus_ngx/own_feature.cpp
   src/probe/focus_ngx/state.cpp)
+# [experiment] ace_fsr_watch: the watch of ACE's own ffx-api calls (probe/game_fsr.h), a diagnostic off by default.
+list(APPEND SIM_QVFR_ACE_SOURCES src/probe/game_fsr.cpp)
 
 # Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
 # The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
@@ -275,7 +277,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/d3d12_multiview.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -733,17 +735,36 @@ target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
 # Offline check of the DXIL edits by semantics (gate F0 of the four-view stereo route): fixtures compiled with dxcompiler,
 # validated with dxil.dll, drawn on WARP (tests/dxil_rewrite_test.cpp).
 # The D3D12 multi-view service (gate F1a): its pure parts, the root signature append, the twin cache, and the service
-# end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/d3d12_multiview_test.cpp).
+# end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/multiview/).
 # Frame generation's inputs from the D3D12 multi-view service: its pure rules (tests/d3d12_multiview_framegen_test.cpp).
 sim_qvfr_test(d3d12_multiview_framegen_test tests/d3d12_multiview_framegen_test.cpp)
 target_include_directories(d3d12_multiview_framegen_test PRIVATE src)
 target_compile_definitions(d3d12_multiview_framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_framegen_test PRIVATE /W4 /permissive- /utf-8)
-sim_qvfr_test(d3d12_multiview_test tests/d3d12_multiview_test.cpp)
-target_include_directories(d3d12_multiview_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(d3d12_multiview_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# The focus views' home beyond slice 1 (report only): its pure rules (tests/focus_home_test.cpp).
+sim_qvfr_test(focus_home_test tests/focus_home_test.cpp)
+target_include_directories(focus_home_test PRIVATE src)
+target_compile_definitions(focus_home_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_home_test PRIVATE /W4 /permissive- /utf-8)
+# Where a room texture's focus views are stored (the focus store): subresources and views (tests/focus_store_test.cpp).
+sim_qvfr_test(focus_store_test tests/focus_store_test.cpp)
+target_include_directories(focus_store_test PRIVATE src)
+target_compile_definitions(focus_store_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(focus_store_test PRIVATE /W4 /permissive- /utf-8)
+# Its files are tests/multiview/ (main.cpp first: the one test program reads its entry from the first source); they
+# share one failure count (SIM_QVFR_TEST_SHARED_COUNT, tests/test_util.h).
+sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_copy_holds.cpp tests/multiview/live_rows_queue.cpp tests/multiview/msaa_census.cpp tests/multiview/service.cpp)
+target_include_directories(d3d12_multiview_test PRIVATE src tests ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(d3d12_multiview_test PRIVATE SIM_QVFR_TEST_SHARED_COUNT UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(d3d12_multiview_test PRIVATE sim_qvfr_core d3d12 dxgi)
+# The multi-view at a process's end: children that exit holding a game texture in its globals (recon:
+# ace/multiview-exit-crash; tests/d3d12_multiview_exit_test.cpp).
+sim_qvfr_test(d3d12_multiview_exit_test tests/d3d12_multiview_exit_test.cpp)
+target_include_directories(d3d12_multiview_exit_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(d3d12_multiview_exit_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d12_multiview_exit_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d12_multiview_exit_test PRIVATE sim_qvfr_core d3d12 dxgi)
 # The multi-view service's GPU profile (mv12_gpu_profile): its phase cycle and filters, its timestamps read on WARP
 # (tests/d3d12_multiview_gpu_profile_test.cpp).
 sim_qvfr_test(d3d12_multiview_gpu_profile_test tests/d3d12_multiview_gpu_profile_test.cpp)
@@ -906,6 +927,22 @@ target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND
 target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
+# Offline check of the game FSR watch: desc chains, what is logged, ours told apart, detours passing calls through
+# untouched on this program's own stub exports (tests/game_fsr_watch_test.cpp).
+set(_game_fsr_watch_sources tests/game_fsr_watch_test.cpp)
+if(SIM_QVFR_ACE_AS_MOD)  # (else the core holds the watch already)
+  list(APPEND _game_fsr_watch_sources src/probe/game_fsr.cpp)
+endif()
+sim_qvfr_test(game_fsr_watch_test ${_game_fsr_watch_sources})
+target_include_directories(game_fsr_watch_test PRIVATE src)
+target_compile_definitions(game_fsr_watch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(game_fsr_watch_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(game_fsr_watch_test PRIVATE sim_qvfr_core d3d12)
+if(SIM_QVFR_FFX)  # the mirrored layouts checked against AMD's headers
+  target_include_directories(game_fsr_watch_test PRIVATE
+    "${FFX_SDK_DIR}/Kits/FidelityFX/api/include" "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include")
+  target_compile_definitions(game_fsr_watch_test PRIVATE SIM_QVFR_FFX)
+endif()
 # Offline check of the mirror heap's bookkeeping: our reserved blocks and CopyDescriptors' runs (tests/ace_mirror_test.cpp).
 sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
 target_include_directories(ace_mirror_test PRIVATE src)
@@ -958,11 +995,47 @@ sim_qvfr_test(ace_dlaa_notice_test tests/ace_dlaa_notice_test.cpp)
 target_include_directories(ace_dlaa_notice_test PRIVATE src)
 target_compile_definitions(ace_dlaa_notice_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_dlaa_notice_test PRIVATE /W4 /permissive- /utf-8)
+# ACE's own FSR handed to the core's focus AA (ace_focus_fsr): its eye, conversion, gate, switches (tests/ace_fsr_focus_test.cpp).
+sim_qvfr_test(ace_fsr_focus_test tests/ace_fsr_focus_test.cpp)
+target_include_directories(ace_fsr_focus_test PRIVATE src)
+target_compile_definitions(ace_fsr_focus_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_fsr_focus_test PRIVATE /W4 /permissive- /utf-8)
+# Live eyes' pure rules: the region, its viewports, the settle, the holds (tests/ace_live_eyes_test.cpp).
+sim_qvfr_test(ace_live_eyes_test tests/ace_live_eyes_test.cpp)
+target_include_directories(ace_live_eyes_test PRIVATE src)
+target_compile_definitions(ace_live_eyes_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_live_eyes_test PRIVATE /W4 /permissive- /utf-8)
+# The four views under MSAA: the resolve census table, the trial switches (tests/ace_msaa_diag_test.cpp).
+sim_qvfr_test(ace_msaa_diag_test tests/ace_msaa_diag_test.cpp)
+target_include_directories(ace_msaa_diag_test PRIVATE src)
+target_compile_definitions(ace_msaa_diag_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_msaa_diag_test PRIVATE /W4 /permissive- /utf-8)
+# ACE's live eyes rules for passes outside the eyes, the held-still decision, the captured shaders (tests/ace_live_rules_test.cpp).
+sim_qvfr_test(ace_live_rules_test tests/ace_live_rules_test.cpp)
+target_include_directories(ace_live_rules_test PRIVATE src)
+target_compile_definitions(ace_live_rules_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_live_rules_test PRIVATE /W4 /permissive- /utf-8)
+# The twin workers' priority rule and the headset notice while stereo draws wait (tests/twin_boost_test.cpp).
+sim_qvfr_test(twin_boost_test tests/twin_boost_test.cpp)
+target_include_directories(twin_boost_test PRIVATE src)
+target_compile_options(twin_boost_test PRIVATE /W4 /permissive- /utf-8)
 # ACE's multi-view live focus size: the density from the asked share and the new box (tests/ace_live_focus_size_test.cpp).
 sim_qvfr_test(ace_live_focus_size_test tests/ace_live_focus_size_test.cpp)
 target_include_directories(ace_live_focus_size_test PRIVATE src)
 target_compile_definitions(ace_live_focus_size_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_live_focus_size_test PRIVATE /W4 /permissive- /utf-8)
+# ACE's focus quality: the focus views' DLSS mode debounced, our feature made again per settled change
+# (tests/ace_focus_quality_test.cpp).
+sim_qvfr_test(ace_focus_quality_test tests/ace_focus_quality_test.cpp)
+target_include_directories(ace_focus_quality_test PRIVATE src)
+target_compile_definitions(ace_focus_quality_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_focus_quality_test PRIVATE /W4 /permissive- /utf-8)
+# ACE's focus mode budget: the run of 2026-12-22 replayed, reservations, caps, spares and the memory peak
+# (tests/ace_focus_budget_test.cpp).
+sim_qvfr_test(ace_focus_budget_test tests/ace_focus_budget_test.cpp)
+target_include_directories(ace_focus_budget_test PRIVATE src)
+target_compile_definitions(ace_focus_budget_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_focus_budget_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
 target_include_directories(ace_framegen_copy_test PRIVATE src)
 target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2374,7 +2447,7 @@ set_tests_properties(load_test turbo_test framegen_paced_presenter_test PROPERTI
 set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
-  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test

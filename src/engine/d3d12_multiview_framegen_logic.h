@@ -52,6 +52,86 @@ inline void fg_content_px(const float (&ndc)[2], float eyeW, float eyeH, const f
     px[1] = -ndc[1] * eyeH * 0.5f * density[1];
 }
 
+// The scale an eye's copied vectors are handed with: frame generation takes render pixels towards the frame before.
+// Only the game's own FSR trigger (SQVFR_FOCUS_AA_GAME_FSR) says its vectors need one (FSR's motionVectorScale: a game
+// that hands UV vectors tells the render size); every other arm keeps the plain copy, as before (the start's
+// focusAaMotionScale isn't applied to the eyes' copies). `convert` false: copy as they are.
+struct FgEyeScale {
+    bool convert = false;
+    float scale[2] = {1, 1};
+};
+inline FgEyeScale fg_eye_scale(bool gameFsr, const float (&told)[2]) {
+    FgEyeScale s;
+    if (!gameFsr || !std::isfinite(told[0]) || !std::isfinite(told[1]) || told[0] == 0 || told[1] == 0) return s;
+    s.scale[0] = told[0], s.scale[1] = told[1];
+    s.convert = told[0] != 1 || told[1] != 1;
+    return s;
+}
+// ... the rule before it (the tests' control): every arm a plain copy.
+inline FgEyeScale fg_eye_scale_before(bool, const float (&)[2]) {
+    return {};
+}
+// One texel as the scale pass writes it (kFgEyeScaleCs): the game's vector times the scale.
+inline void fg_scaled_value(const float (&in)[2], const float (&scale)[2], float (&out)[2]) {
+    for (int c = 0; c < 2; ++c) out[c] = in[c] * scale[c];
+}
+// The scale pass: the eye's region of the game's vectors (at `base`) times `scale` into ours at 0,0 (RG16F). Root
+// constants b0: scale.xy, base.xy (uint), size.xy (uint); t0 the game's vectors, u0 ours.
+inline constexpr char kFgEyeScaleCs[] = R"(
+cbuffer c : register(b0) { float2 scale; uint2 base; uint2 size; };
+Texture2D<float2> src : register(t0);
+RWTexture2D<float2> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= size.x || id.y >= size.y) return;
+    dst[id.xy] = src[id.xy + base] * scale;
+}
+)";
+
+// The frame delta handed with an eye's vectors (SqvfrFramegenView::frameTimeMs): the game's own FSR dispatch's
+// frameTimeDelta when it is one frame generation takes (2 to 100 ms, its own window), else 0 (the core's median).
+inline float fg_frame_ms(bool gameFsr, float ms) {
+    return gameFsr && std::isfinite(ms) && ms >= 2.0f && ms <= 100.0f ? ms : 0.0f;
+}
+
+// The vector check ([experiment] mv12_framegen_vector_check): the median vector of one 16x16 patch of an eye's ring at
+// its focus box's centre against the focus view's (less the box's move, over the density: eye pixels) at its centre.
+// Both see the same scene there, so the two agree when the eye's vectors are in render pixels the right way round: their
+// lengths within 0.8 to 1.25 of each other, and each axis whose motion is over the "still" threshold the same sign on
+// its own (so a y sign error isn't hidden by a larger x motion).
+enum class FgVectorVerdict { kStill, kPass, kCheck };
+inline constexpr float kFgVectorStillPx = 0.25f;  // both under this: nothing to compare (standing still)
+inline FgVectorVerdict fg_vector_verdict(const float (&eye)[2], const float (&focus)[2], float& ratio) {
+    const float le = std::sqrt(eye[0] * eye[0] + eye[1] * eye[1]);
+    const float lf = std::sqrt(focus[0] * focus[0] + focus[1] * focus[1]);
+    ratio = lf > 1e-6f ? le / lf : 0.0f;
+    if (!std::isfinite(le) || !std::isfinite(lf)) return FgVectorVerdict::kCheck;
+    if (le < kFgVectorStillPx && lf < kFgVectorStillPx) return FgVectorVerdict::kStill;
+    for (int c = 0; c < 2; ++c)
+        if (std::fabs(focus[c]) >= kFgVectorStillPx && !(eye[c] * focus[c] > 0)) return FgVectorVerdict::kCheck;
+    return ratio >= 0.8f && ratio <= 1.25f ? FgVectorVerdict::kPass : FgVectorVerdict::kCheck;
+}
+// ... the rule before it (the tests' control): the two vectors' dot product only.
+inline FgVectorVerdict fg_vector_verdict_dot(const float (&eye)[2], const float (&focus)[2], float& ratio) {
+    const float le = std::sqrt(eye[0] * eye[0] + eye[1] * eye[1]);
+    const float lf = std::sqrt(focus[0] * focus[0] + focus[1] * focus[1]);
+    ratio = lf > 1e-6f ? le / lf : 0.0f;
+    if (le < kFgVectorStillPx && lf < kFgVectorStillPx) return FgVectorVerdict::kStill;
+    const bool sameWay = eye[0] * focus[0] + eye[1] * focus[1] > 0;
+    return sameWay && ratio >= 0.8f && ratio <= 1.25f ? FgVectorVerdict::kPass : FgVectorVerdict::kCheck;
+}
+// A texel of a half-float channel (RG16F's), as the check's read-back decodes it.
+inline float fg_half(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, mant = h & 0x3ff;
+    float v;
+    if (exp == 0)
+        v = std::ldexp(static_cast<float>(mant), -24);
+    else if (exp == 31)
+        v = mant ? NAN : INFINITY;
+    else
+        v = std::ldexp(static_cast<float>(mant | 0x400), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+
 // Why a view's inputs are not fresh (the per-second line counts each).
 enum FgWhy : int {
     kFgFresh = 0,

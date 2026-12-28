@@ -116,6 +116,7 @@ void stop_writer() {
 }
 
 std::atomic<bool> processEnding{false};  // log_process_ending
+std::atomic<bool> moduleEnding{false};   // log_process_ending or log_module_unloading: the globals go next
 
 // At a process's end (DllMain's DLL_PROCESS_DETACH with the process ending, log_process_ending) the other threads are
 // gone, perhaps holding a mutex: nothing waited for. The writer's thread detached, what it left written only if the
@@ -201,17 +202,65 @@ void line(const char* message) {
 
 void log_line(const char* message) { line(message); }
 
+bool module_ending() {
+    return moduleEnding.load();
+}
+
+// Only plain values of this file's (the handle, the opened flag) are read: they stay as they were after its destructors.
+void log_at_exit(const char* message) {
+    if (!moduleEnding.load() || !logOpened || logFile == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char text[512];
+    int n = log_prefix(text, sizeof(text), t, GetCurrentThreadId());
+    const int m = n > 0 ? std::snprintf(text + n, sizeof(text) - static_cast<size_t>(n), "%s\r\n", message) : -1;
+    if (m < 0) return;
+    n += m;
+    if (n >= static_cast<int>(sizeof(text))) {  // cut: the line still ends
+        n = static_cast<int>(sizeof(text)) - 1;
+        std::memcpy(text + n - 8, " [cut]\r\n", 8);
+    }
+    DWORD written = 0;
+    WriteFile(logFile, text, static_cast<DWORD>(n), &written, nullptr);
+}
+
 void log_process_ending() {
     processEnding.store(true);
+    moduleEnding.store(true);
     std::unique_lock lock(logMutex, std::try_to_lock);
     std::unique_lock file(fileMutex, std::try_to_lock);
-    if (!lock.owns_lock() || !file.owns_lock() || logFile == INVALID_HANDLE_VALUE) return;
+    if (logFile == INVALID_HANDLE_VALUE) return;
+    if (!lock.owns_lock() || !file.owns_lock()) {
+        // A thread that ended held the log: the line still written (this is the only thread left), the queue lost.
+        log_at_exit(
+            "process ending: the game exited by itself (the log was held by a thread that ended: lines "
+            "queued before are lost)");
+        return;
+    }
     // Past the size limit too: one short line, and the last.
     SYSTEMTIME t;
     GetLocalTime(&t);
     char text[96];
     const int p = log_prefix(text, sizeof(text), t, GetCurrentThreadId());
     std::snprintf(text + p, sizeof(text) - static_cast<size_t>(p), "process ending: the game exited by itself\r\n");
+    writer.pending += text;
+    DWORD written = 0;
+    WriteFile(logFile, writer.pending.data(), static_cast<DWORD>(writer.pending.size()), &written, nullptr);
+    writer.pending.clear();
+}
+
+void log_module_unloading() {
+    moduleEnding.store(true);
+    std::unique_lock lock(logMutex, std::try_to_lock);
+    std::unique_lock file(fileMutex, std::try_to_lock);
+    if (!lock.owns_lock() || !file.owns_lock() || logFile == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char text[192];
+    const int p = log_prefix(text, sizeof(text), t, GetCurrentThreadId());
+    std::snprintf(text + p, sizeof(text) - static_cast<size_t>(p),
+                  "module unloading: the layer's DLL let go while the process lives (FreeLibrary): its globals go "
+                  "next\r\n");
     writer.pending += text;
     DWORD written = 0;
     WriteFile(logFile, writer.pending.data(), static_cast<DWORD>(writer.pending.size()), &written, nullptr);

@@ -56,6 +56,9 @@ LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo) {
     l.crop = read_string(runtimeInfo, L"runtime", L"launch_crop");
     if (l.crop.empty())
         l.crop = L"0,0,0,0";  // a layer from before the crop
+    const int peripheryLive = read_int(runtimeInfo, L"runtime", L"launch_periphery_live", 1);
+    l.peripheryLive = peripheryLive == 1;
+    l.peripheryHeld = peripheryLive == 2;
     return l;
 }
 

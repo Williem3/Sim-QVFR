@@ -15,6 +15,7 @@
 
 #include "png_test_util.h"
 #include "quad/compositor.h"
+#include "quad/focus_images.h"
 #include "quad/focus_turn.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
@@ -926,6 +927,111 @@ int SIM_QVFR_TEST_MAIN() {
             controlComposed && std::abs(oldFocus - oldEye) > 20 ? "FAIL as it must" : "CHECK (the control passed)");
         check(ok && controlComposed && std::abs(oldFocus - oldEye) > 20,
               "focus encoding: a focus image in the eyes' format is read as the eyes are, in every format");
+    }
+
+    // A smaller focus size shown at once (FocusImage::drawnBox, focus_crop): an image drawn for a box of 0.5 (its
+    // middle half green, the rest magenta) composed at the 0.25 asked, the gaze off centre (0.2, -0.1) in both eyes:
+    // inside the asked box only green (no magenta), the feather and the outline on the asked box's edge, nothing past
+    // it; then the image drawn at the size asked (all green) without a crop: the same output (the image doesn't move).
+    // Control: the drawn box ignored (the whole image over the asked box): magenta inside it.
+    {
+        auto cropOuter = make_image(gpu, kAppW, kAppH), drawnImg = make_image(gpu, kAppW, kAppH),
+             realImg = make_image(gpu, kAppW, kAppH);
+        const float magenta[4] = {1, 0, 1, 1};
+        clear_eyes(gpu, cropOuter.Get(), red, blue);
+        const D3D12_RECT middle[2] = {{16, 8, 48, 24}, {80, 8, 112, 24}};
+        const float greens[2][4] = {{0, 1, 0, 1}, {0, 1, 0, 1}};
+        clear_rects(gpu, drawnImg.Get(), magenta, middle, greens, 2);
+        clear_eyes(gpu, realImg.Get(), green, green);
+        FocusImage f;
+        f.box = f.boxY = 0.25;
+        f.drawnBox = f.drawnBoxY = 0.5;
+        const float gaze[2] = {0.2f, -0.1f};
+        FocusCrop cut;
+        const bool cropOn = focus_crop(f, cut);
+        const auto eyesFor = [&](bool crop, bool feather, bool border, EyeComposition(&ec)[2]) {
+            for (int e = 0; e < 2; ++e) {
+                ec[e] = {};
+                const float outerTan[4] = {-1, 1, 1, -1}, identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                std::memcpy(ec[e].outerTan, outerTan, sizeof(outerTan));
+                std::memcpy(ec[e].rotation, identity, sizeof(identity));
+                offset_focus_tangents(ec[e].outerTan, 0.25, 0.25, gaze, ec[e].focusTan);
+                const float outer[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
+                std::memcpy(ec[e].outerSource, outer, sizeof(outer));
+                std::memcpy(ec[e].focusSource, outer, sizeof(outer));
+                if (crop) focus_crop_source(e, cut.fx, cut.fy, ec[e].focusSource);
+                ec[e].feather = feather ? 0.1f : 0.0f;
+                ec[e].border = border ? 0.2f : 0.0f;  // (a share of the box: 0.2 of 0.25, ~3 px here)
+                const float teal[4] = {0, 0.352f, 0.352f, 1};
+                std::memcpy(ec[e].borderColor, teal, sizeof(teal));
+            }
+        };
+        // The asked box in output uv: tangents x 0.2 +- 0.25, y -0.1 +- 0.25 (up first) over -1..1.
+        const float u0 = 0.475f, u1 = 0.725f, vTop = 0.425f, vBottom = 0.675f;
+        const auto magentaIn = [&](const Pixels& px, int e) {  // magenta: blue in eye 0 (red outer), red in eye 1
+            int n = 0;
+            for (UINT y = static_cast<UINT>(vTop * kOutH) + 1; y < static_cast<UINT>(vBottom * kOutH); ++y)
+                for (UINT x = static_cast<UINT>(u0 * (kOutW / 2)) + 1; x < static_cast<UINT>(u1 * (kOutW / 2)); ++x) {
+                    const uint8_t* c = px.at(e * (kOutW / 2) + x, y);
+                    n += (e == 0 ? c[2] : c[0]) > 40 && c[0] > 40 && c[2] > 40 ? 1 : 0;
+                }
+            return n;
+        };
+        EyeComposition ec[2];
+        eyesFor(true, true, false, ec);
+        const bool composed =
+            compositor.capture_outer(cropOuter.Get()) && compositor.compose(drawnImg.Get(), output.Get(), ec);
+        const Pixels cropPx = read_back(gpu, output.Get());
+        eyesFor(true, false, true, ec);
+        const bool outlined = compositor.compose(drawnImg.Get(), output.Get(), ec);
+        const Pixels edgePx = read_back(gpu, output.Get());
+        eyesFor(false, true, false, ec);
+        const bool real = compositor.compose(realImg.Get(), output.Get(), ec);
+        const Pixels realPx = read_back(gpu, output.Get());
+        eyesFor(false, true, false, ec);  // (control: the drawn image, its whole over the asked box)
+        const bool ctlComposed = compositor.compose(drawnImg.Get(), output.Get(), ec);
+        const Pixels ctlPx = read_back(gpu, output.Get());
+        int magentaCrop = 0, magentaCtl = 0, moved = 0, outlineOk = 0, centreOk = 0, featherOk = 0, outsideOk = 0;
+        for (int e = 0; e < 2; ++e) {
+            magentaCrop += magentaIn(cropPx, e);
+            magentaCtl += magentaIn(ctlPx, e);
+            for (UINT y = 0; y < kOutH; ++y)
+                for (UINT x = 0; x < kOutW / 2; ++x) {
+                    const uint8_t *a = cropPx.at(e * (kOutW / 2) + x, y), *b2 = realPx.at(e * (kOutW / 2) + x, y);
+                    moved += std::abs(a[0] - b2[0]) > 8 || std::abs(a[1] - b2[1]) > 8 || std::abs(a[2] - b2[2]) > 8;
+                }
+            const UINT cy = static_cast<UINT>(0.55f * kOutH), half = kOutW / 2;
+            const uint8_t* centre = cropPx.at(e * half + static_cast<UINT>(0.6f * half), cy);
+            centreOk += centre[1] == 255 && centre[0] == 0 && centre[2] == 0 ? 1 : 0;
+            const uint8_t* edge = cropPx.at(e * half + static_cast<UINT>((u0 + 0.004f) * half) + 1, cy);
+            featherOk += edge[1] > 0 && edge[1] < 255 ? 1 : 0;  // (a blend with the outer view at the asked edge)
+            const uint8_t* past = cropPx.at(e * half + static_cast<UINT>((u0 - 0.03f) * half), cy);
+            outsideOk += past[1] == 0 ? 1 : 0;  // (just outside the asked box: the outer view)
+            const uint8_t* line = edgePx.at(e * half + static_cast<UINT>((u0 + 0.004f) * half) + 1, cy);
+            const uint8_t* drawnEdge =
+                edgePx.at(e * half + static_cast<UINT>(0.35f * half) + 1, cy);  // (the drawn box's)
+            outlineOk += line[0] == 0 && std::abs(line[1] - 160) <= 3 && std::abs(line[2] - 160) <= 3 &&
+                                 !(drawnEdge[0] == 0 && std::abs(drawnEdge[1] - 160) <= 3)
+                             ? 1
+                             : 0;
+            std::printf(
+                "     focus crop eye %d: at the asked box's left edge (x %u) %u,%u,%u; outline there %u,%u,%u\n", e,
+                e * half + static_cast<UINT>((u0 + 0.004f) * half) + 1, edge[0], edge[1], edge[2], line[0], line[1],
+                line[2]);
+        }
+        const bool ok = cropOn && composed && outlined && real && magentaCrop == 0 && centreOk == 2 && featherOk == 2 &&
+                        outsideOk == 2 && outlineOk == 2 && moved == 0;
+        std::printf(
+            "compositor gate focus crop: drawn 0.5 shown at 0.25 (gaze 0.2,-0.1), both eyes: magenta inside=%d, centre "
+            "green=%d/2, feather at the asked edge=%d/2, outer just past it=%d/2, outline on it=%d/2; the image drawn "
+            "at "
+            "the size asked: %d pixel(s) moved -> %s\n",
+            magentaCrop, centreOk, featherOk, outsideOk, outlineOk, moved, ok ? "PASS" : "CHECK (see the numbers)");
+        std::printf("compositor gate focus crop control: the drawn box ignored: magenta inside=%d -> %s\n", magentaCtl,
+                    ctlComposed && magentaCtl > 0 ? "FAIL as it must" : "CHECK");
+        check(ok && ctlComposed && magentaCtl > 0,
+              "focus crop: only the asked box's part of a larger image composed, its edges right; the real size lands "
+              "on the same pixels");
     }
 
     compositor.shutdown();

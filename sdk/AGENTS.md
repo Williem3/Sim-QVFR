@@ -382,7 +382,13 @@ pass and switches them in. What each side does:
   eye's forward axis, in half spans), and the core places it with the FOV it located the game's views with, exactly
   where the compositor places a focus image (an asymmetric, canted eye's axis is not NDC 0). With the debug image, fill
   `SqvfrFocusImage`'s box, boxY and offset from `debug_frame` (appended 2026-12-15): the frame that image was drawn
-  with, not the latest. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
+  with, not the latest. **A smaller size at once:** while a smaller focus box you asked isn't drawn yet (your own
+  upscaler's feature still on the way), put the asked box in `box`, `boxY` and the box the image was drawn with in
+  `drawnBox`, `drawnBoxY` (appended to ABI 1 2026-12-22; 0, and a mod built before them: the image covers `box`, as
+  before): the core composes only the asked box's part of it, around the same centre (`offset`), the outline, feather
+  and shape on the asked box. Larger than drawn is cut to the drawn box that way. The focus layer path places the whole
+  image (no cut there: a line says so). Lines: `replay compose: crop: the focus image drawn for a box of ... shown at
+  the ... asked ...` and `replay compose: crop ended ...`. Each second `d3d12 multiview: rect:` logs both eyes' drawn and composed rectangles in tangents
   and how far apart they are; the first frame logs `d3d12 multiview: hooks before the first frame` (our hooks' own time on
   the game's threads at launch, and what took the time instead). Its log lines start `d3d12 multiview:` (each decision,
   and a summary each second); `count` (`SQVFR_MV12_*`) gives the same numbers. Safe by design: a twin is bound only
@@ -469,6 +475,300 @@ pass and switches them in. What each side does:
   made again from its next culling`); a third shed within a minute holds the next restore 30 s more (`FLAPPING`). A
   frame or two past it (the OS's budget dipping as other processes take video memory) changes nothing. The rooms
   stay (they can't be shrunk live). Every 10 s `memory: ours: rooms' second slices N MB (R rooms, ...), <textures made through the guard>`.
+  **Focus textures** (`[experiment] ace_multiview_focus_textures`, 0 by default; appended 2026-12-21, for a mod that
+  opts in with `SqvfrD3D12MultiViewStart.focusTextures` = 1, appended to ABI 1 2026-12-21). A mod that leaves it 0 (and
+  every mod built before it) is untouched: the key is ignored for it (`focus textures asked for by the key
+  (ace_multiview_focus_textures=1) but the mod hasn't opted in ...`) and the focus views stay in slice 1 at its capped
+  size, as before. Opting in, the mod takes on: `focus_source` may hand out a focus texture in place of a room texture
+  (below: `room` that texture, one slice, `subresource` 0, `rect` past the eye's size, `stateFrom` 1), so it sizes its
+  upscaler's buffers from `rect`, never from the eye or the room; it never barriers a focus texture (the core moves
+  them in each list and puts them back in COMMON at its close); it hands a source back to `focus_copy` /
+  `focus_hand_back` as it got it. With the key 1, a focus size the eye can't hold (`focus_size`'s cap, "the asked density didn't fit the room") is
+  drawn at its size (8192 px a view at most) into one texture of the focus views' own size per room of the eye atlas
+  (2 x focusW x focusH, one slice), and every stereo draw is split: the eyes into the room as bound, the focus views by
+  the focus-flag twin into those textures (row 6.w of the twins' constants: the focus views' array slice, 1 in slice
+  1, 0 in a texture of their own). A size that fits stays in slice 1 (nothing made). A new size is acted on once it
+  held 0.5 s; rooms of the eye atlas made or released make the set again at once (every room has its texture, or none
+  is used; rooms of another size change nothing; a check that finds every texture reused and no room added or removed
+  keeps the set and its epoch: `focus textures: rooms checked again: every texture of set N reused, ...`). They
+  are made past the memory guard, never smaller: `focus textures: on|off: <why> (asked WxH per view, eye WxH, N
+  rooms, M MB, past the guard yes|no; S sample(s))` (past the guard only when something new was made; S the eye
+  atlas's rooms' most samples). Multisampled rooms (the game's MSAA; appended 2026-12-22, `[experiment]
+  ace_multiview_focus_textures_msaa`, live, 1 by default) get focus textures at their own sample count (one mip, no
+  UAV, their format and flags), drawn into as into the rooms; copies and resolves between rooms and slice-1 fills are
+  made between their textures, and the focus image is our box resolve of the set. The texture handed as
+  `SqvfrD3D12MultiViewSource.room` (and the one your upscaler or `focus_hand_back` gets) is then multisampled at the
+  room's sample count (one slice, one mip). A live sample-count change is a rooms change: the set is made again at
+  the new count (both room generations' textures while the game keeps both; with video memory short the old set is
+  let go first, as at a size change: `focus textures: memory short at a sample-count change (N -> M sample(s)) ...`).
+  A ResolveSubresourceRegion between rooms isn't made between their textures (`focus textures: a
+  ResolveSubresourceRegion of room ... isn't made between their focus textures ...`, once a session).
+  The game's own resolve made again for the focus views ((b)) and the MSAA depth fill aren't made inside focus
+  textures yet: with a set in use the focus views get the box resolve and the eye's screen masks. With the key 0 the
+  focus views stay in slice 1 at its capped size under MSAA, as before. Counted in `SQVFR_MV12_FOCUS_TEXTURES_MADE` and `_PAST_GUARD` (a mod may tell
+  the player the focus size needs more video memory than is free: the ACE mod's headset notice). A creation that
+  fails lets the whole set go and draws slice 1 at its capped size (`focus textures: NOT made (<why>, hr 0x...) ...`,
+  `SQVFR_MV12_FOCUS_TEXTURES_FAILED`, once per failed size), asked again at a size change, when the eye atlas's rooms
+  change, when the process's usage dropped by what the set needs, else after 5 s, 15 s, then every 60 s; a larger set
+  that failed while a smaller one was in use is asked again once that one is freed (`focus textures: the set let go
+  for the failed WxH is held by nothing now ...`). Each of the game's lists holds the set in use at its reset only as
+  long as it may need it: to its close when it used none of it, else to its submission (the textures then kept
+  kGraveFrames, 16 frames, for the GPU); a list that used a set and is closed but never submitted keeps it, said 64
+  frames after the set was replaced (`focus textures: set N (WxH a view, M MB) replaced 64 frames ago is still held
+  by L list(s) closed and not submitted ...`); a list executed again without a reset after its set was let go can't
+  be made right (`focus textures: list <p> executed again without a reset after set N was let go ...`). While a set is
+  in use:
+  `focus textures: last second: N focus draws into them, B target binds, S skipped (<reasons>), C copies, R barriers
+  mirrored; ...`. **Focus groups** (`[experiment] ace_multiview_focus_group`, on unless 0; live, each list takes it
+  at its reset; appended 2026-12-21): a pass's focus draws are recorded and drawn after its eyes' draws, in the same
+  list, in one bind of the focus textures' targets instead of a bind and a restore each (each switch of targets costs
+  the GPU ~5 us). A mod sees no change: the focus draws land in the same textures, in their own order, with the state
+  each was recorded with. Anything a focus draw can't be moved across draws the group first: render targets or a
+  render pass, any barrier, copies, resolves, clears and discards, dispatches, queries and predication, heaps set, a
+  bundle, an immediate write, raster state the core doesn't follow (viewports, scissors, depth bounds, ...), another
+  draw, the core's own work on the list (`focus_source`, `focus_copy`, `focus_hand_back` included) and the list's
+  close, and a vertex buffer set at slot 16 or past. An ExecuteIndirect whose command signature sets root constants,
+  root views, vertex or index buffers before its draw is grouped too: after the call the core takes those bindings as
+  D3D12 leaves them (constants 0, null views and buffers: DirectX-Specs, Indirect Drawing, "State leakage"), so a draw
+  after it gets what it would have got per draw; set them again after an ExecuteIndirect before a draw that reads them,
+  as D3D12 requires anyway. A stereo draw whose pipeline declares a UAV (or whose shaders don't say), under stream
+  output, inside a render pass, after a bundle or ClearState in that list, or an ExecuteIndirect whose signature sets
+  more than the core follows or was made for another root signature than the bound one stays per draw. Lines: `focus
+  groups ON|off (ace_multiview_focus_group=N): <why>` once and on a change; while groups are drawn: `focus groups:
+  last second N groups of M focus draws (X a group; drawn at: <the most common reasons>), B target binds; K stereo
+  draws kept per draw (<why>); CPU: replays T ms, records U us a draw`; once a session, at the first second with split
+  draws: `focus groups: [WARNING: only ]P% of the split draws grouped (G of S in the last second); per draw: <the most
+  common reasons>` (the warning under 90%); `focus groups: a flush hook refused: focus groups off ...` when a hook
+  they need can't go in (nothing else is turned off). Focus screen masks follow: a mask's focus views are drawn into its room's focus texture (a mask
+  that isn't a room: into ours, one slice of the focus views' size), and the readers' reads at an atlas UV are scaled to
+  that store by rows 3.w and 5.w (exactly 1 in slice 1); a slot whose mask was written for another set reads the eye
+  mask that frame (`a mask written for another set` among the skip reasons). With the post chain off, the final pass
+  and the scene colour's composite are drawn again over the whole focus texture (viewport = scissor = 2 x focusW by
+  focusH, a texture of ours that size for the final pass): its room reads take the focus textures, the colour one the
+  scene copy, and the veil is resampled with a target UV over the focus texture. Only once a guard proves it: every
+  binding the core replaces is either sampled at a TEXCOORD exactly as interpolated (no arithmetic, no offset, no size
+  query), or loaded at the target's own pixel (TextureLoad at the converted SV_Position x and y, mip 0, no offset; the
+  texture bound there of the target's size); SV_Position is used for nothing else, and no texture the core doesn't
+  replace is loaded at the pixel. Read once per pipeline (`focus textures: guard read pipeline <p> (vs <hash> ps
+  <hash>): ...`, both forms counted; when drawn: `focus textures: the final pass's|the composite's pipeline <p> drawn
+  WxH over its list's set N ...`). With the upscaler or focus AA in use, a set's image is held (the last good one
+  shown) until the first hand-back into that set (one into its textures under a set made earlier for a room change
+  counts): `focus textures: focus image held: no hand-back into set N yet ...`; after it, a frame without a hand-back
+  is drawn as slice 1 draws it. A set that gets none in 30 frames and 1 s (both) from its first use is refused. A pass the guard can't prove, a per-eye viewport, a display tail, or a post chain pass with
+  the chain on refuses the set (`focus textures: refused by pipeline <p> (vs <hash> ps <hash>), set N: <why>`, then the
+  `off: a reader can't take them` line; a room read through a view other than a 2D one of its top mip adds `(binding
+  t<r> space <s>: view dimension, format, first mip, mips, slices, desc; room <p> format, mips, samples: <why>)`). The
+  views taken besides a 2D one of the top mip: a multisampled view of a single-sample room, a 2D view of the game's
+  plane, and a 2D view covering lower mips only where every read of it is a same-pixel load of mip 0 (the focus
+  texture has one mip): `focus textures: pipeline <p> reads a room through <binding ...>: remade over its focus
+  texture as ...`; that frame's focus image is held, never slice 1's stale views. A refusal
+  counts only for the set the refusing list drew with (`a refusal by a list of set N ... ignored` otherwise). Readers
+  still not made for focus textures are skipped while a set is in use, each reason said once (`focus textures:
+  skipped: <reason> (first time; ...)`) and counted: the slice probe and the box-edge check. The upscaler's path (stage DLSS) reads the focus textures: `focus_source` hands
+  out the list's focus texture as `room` (subresource 0, `state` that texture's in the list, `stateFrom` 1) and `rect`
+  at the size the focus views are drawn at, so a mod sizes its upscaler from `rect` as before; `focus_copy` and
+  `focus_hand_back` take it from there (a mod hands the struct back as it got it; one of another list's set is
+  refused). The core moves a focus texture itself and puts it back in COMMON when the list closes: a mod never
+  barriers it. Focus AA's input copies and the chain-off scene copy are taken from the focus textures too. All or
+  nothing: when the upscaler or focus AA can't take them (a format that doesn't copy, FSR or a texture of ours not
+  made at that size, or no hand-back into the set 30 frames and 1 s from its first use) every focus view goes back to slice 1 at
+  its capped size until the asked size changes (`focus textures: off: a reader can't take them (<why>): ...`).
+  Multisampled rooms stay in slice 1 for now (`focus textures: off: multisampled rooms: ...`). A core
+  before them answers 0 for the three counters.
+  **Live eyes** (`[experiment] ace_multiview_live_eyes`, on by default only with focus textures on, experimental;
+  appended to ABI 1 2026-12-22, for a mod that opts in with `SqvfrD3D12MultiViewStart.liveEyes` = 1). The periphery
+  changed live, downward from the launch size, with no relaunch: the game keeps its launch-size targets and the core
+  draws the eyes into a smaller region of them. The mod calls `set_eye_region(shareX, shareY, hold)` with the share of
+  each launch eye (1: the launch size, 0.25 at least); the core takes a new share once it has stood 30 frames, rounds
+  each side down to whole 16-pixel blocks (at least a quarter of the launch size), and from that frame on scales the
+  viewports and scissors of every pass into room textures by the share (eye e lands at x = e x the region's width, from
+  the top left: the compositor's `eye_region` layout), clears what lies outside the region (colour 0, depth 0) once per
+  room per region at the pass's first draw (each room in its own pixels, half and quarter resolution ones too; again
+  after frames at the launch size), and leaves the focus views at the launch size's constants (their image is
+  the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
+  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
+  resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
+  does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
+  culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended
+  2026-12-22, `[experiment] ace_multiview_live_slice1`, live, 1 by default): no focus textures are made for it. Where a
+  draw can't split (the doubled route's one call, the key 0) the focus textures for the region, as before,
+  until the rooms, the post path or the rules change. Lines: `... live eyes: slice 1: the eyes by their own call ...`,
+  `... live eyes: slice 1 can't serve the live region (<why>): the focus textures for it, as before`, `... live eyes:
+  slice 1: a stereo draw (shader H) drawn as one call ...`, `... live eyes: slice 1 tried again: ...`.
+  Live eyes and multisampled eye textures: a mod that sets `liveEyes` on a game with multisampled eye textures (the
+  game's MSAA) gets live eyes there too, in slice-1 mode and with a focus past the eye's size through multisampled
+  focus textures (the eyes are drawn into the region of the multisampled targets, their outside cleared by
+  render-target and depth clears: a multisampled texture has no UAV; the focus views at the launch size's
+  constants). Give rules for the game's MSAA resolves like any other pass (a per-eye viewport offset and size), or
+  keep a hold of your own (`set_eye_region`'s `hold` 1) while its MSAA runs. The player's `[experiment]
+  ace_multiview_live_slice1_msaa=0` (live, 1 by default) holds the launch size in the core whenever the eye atlas's
+  rooms are multisampled, on every route (hold reason "the game's MSAA: ace_multiview_live_slice1_msaa=0"). Lines:
+  `... live eyes: slice 1 under MSAA on|off (ace_multiview_live_slice1_msaa=K)`, `... live eyes: held at the launch
+  size WxH (asked ...): the game's MSAA: ...`.
+  Say your reason for the headset menu in `SqvfrFocusDlssState.liveHold` (appended to ABI 1 2026-12-22) from your
+  focus-image table's `dlss_state`: `SQVFR_LIVE_HOLD_PASSES` (your game's own passes not resized yet), `_MSAA`, `_FSR`,
+  `_FRAMEGEN`, and (appended 2026-12-22) `_DLSS_MODE` (5: your game's DLSS below DLAA) and `_NO_DLSS` (6: no DLSS
+  evaluation of the game's seen yet); 0 (and a mod built before it) lets the menu say only that the mod holds it. The menu's Periphery row then
+  reads `(launch size now)` with the reason in plain words; with nothing held it is live from the launch size down and
+  says that above it needs a relaunch. The launcher's Resolution card follows the layer's `launch_periphery_live` (0
+  next launch, 1 live, 2 held now); the layer logs `frame: four views: the periphery ... (told the launcher)` on each
+  change.
+  A mod that leaves `liveEyes` 0 (and every mod built before it) is untouched: the eyes at the launch size, as before;
+  a core before the entries doesn't reach them. Log: `d3d12 multiview: live eyes: on (launch WxH -> live wxh, x% x
+  y%)`, `... off (the launch size WxH)`, `... held at the launch size WxH (asked ...): <why>`, each second `... last
+  second: passes scaled N, outside clears N`, and at the start `... live eyes: on|off (ace_multiview_live_eyes=K, the
+  mod opted in|didn't opt in)`.
+  **Live eyes' constants** (`SqvfrD3D12MultiView::set_live_constants`, appended to ABI 1 2026-12-22): the game's
+  shaders that read the launch eye size from a constant buffer, as rules (`SqvfrLiveConstantRule`, sized; the first
+  rule's `size` is the stride): a shader by the FNV-1a 64 hash of its bytecode (the `%016llx` the core's logs print;
+  0: every shader of that stage that binds the cbuffer, unless it has rules of its own for that same cbuffer), its
+  stage, the cbuffer's
+  `register(b<reg>, space<space>)` and size in rows, a row, components (bits 0-3) and an operation: `KEEP` (reviewed,
+  nothing changes), `SCALE_X/Y` (x the region's share: a width, an x offset of eye x the launch width), `INV_X/Y` (a
+  reciprocal size), `SCALE_AREA` (a pixel count), `HOLD` (the launch size while that shader runs). Value types: float,
+  int, uint, and float of whole pixels (rounded after). The core finds each cbuffer in the bound root signature: a
+  root CBV is copied into a buffer of ours and patched on the GPU in the game's list right before the eyes' call that
+  first reads it (so it sees what that call sees, however and whenever the game wrote it), then the game's address put
+  back; root constants are patched as set and put back. A copy is read only as far as the game's buffer goes (a
+  buffer made while live eyes are on, CreateCommittedResource3 included; one the core didn't see made is bounded by
+  the size the bound shader's own reflection declares for that cbuffer, which the game must back: read once per shader
+  from its disassembly, `... shader H declares cbuffer bR spaceS as N row(s)` and `... pipeline P: cbuffer bR spaceS's
+  buffer wasn't seen made: our copy reads the N row(s) its shader declares`; neither known holds the launch size,
+  named), is reused for the list's later eye calls until a copy in that list writes the buffer again (then made
+  again; a compute shader's write into a constant buffer between two eye calls of one list isn't seen), and lives in
+  a ring of ours freed as the core's other rings are (our fence on the queue, or 8 frames with
+  `ace_multiview_ring_by_frames=1`). Nothing of ours is recorded inside a render pass, in a bundle or on a copy list
+  (the launch size holds, named); a compute list takes patches and compute rooms' clears. The core does no per-list or
+  per-call work for live eyes until the first `set_eye_region` below 1 without `hold` (log `... live eyes: armed by
+  the first live request (x% x y%, not held by the mod) ...`). The focus views always read the game's values. A cbuffer
+  behind a descriptor table, an ExecuteIndirect whose commands set a patched argument, or a stereo draw drawn as one
+  call for the eyes and the focus views (the focus views fit the targets' second slice: no focus textures) can't be
+  patched: the launch size holds from the next frame on until the share is asked again. Rules only apply to graphics
+  passes into room textures and to dispatches; at the launch size nothing runs. Read your shaders' reflection for
+  rows and fields. A matrix remapped for the region (a projection whose uv must land at the share x its launch uv,
+  or an inverse fed the region's NDC) takes `ADD_X/Y`: the value += c x a source (`srcRow`, `srcComp` 0-3 or 4 for
+  the same component) as the game wrote it, c one of `SQVFR_LIVE_COEF_*` (f - 1, 1 - f, 1 - 1/f, 1/f - 1, f the
+  axis's share); a forward projection's x row takes `SCALE_X` plus `ADD_X` (f - 1) of its w row, y (NDC y up) `SCALE_Y`
+  plus `ADD_Y` (1 - f). `COPY` sets the value to a source's bits. A dispatch that isn't by pixel (by particle) takes
+  `WHOLE_GROUPS`: its groups as given (otherwise they are cut by the share). Ops apply in the rules' order; a source
+  is always read as the game wrote it. `DIVISOR` (compute only): the shader's float divisors made from (row,
+  components) as uint (uitofp, used only as a divisor: 1 / size) read `srcRow`'s same components in a twin the core
+  makes from the bytecode at the first live dispatch (rules given before the pipeline is made) and runs for the eyes
+  only while live; pair it with a `COPY` that fills that row (for a bound test at the region's size and a uv at the
+  launch size's). Log: `... pipeline P (cs H): its eyes' twin made (N divisor(s) from row R read from row S), used
+  only while live` or `... its eyes' twin can't be made (<why>)` (the launch size then holds).
+  Log: `d3d12 multiview: live eyes: constants: N rule(s) taken (...), R refused`, `... rule I (shader H) refused:
+  <why>`, `... pipeline P (shader|cs H): N parameter(s) patched for the eyes`, `... our patch ready ...` or `... our
+  patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on
+  (<reason>)`, `... pipeline P: root parameter N (a CBV its rules patch) not bound as one at an eye call`, and each
+  second `... constants last second: copies N (K KB), eye calls patched N, root constant words N, copies refused for
+  room N; dispatches cut N, rect clears scaled N, twin dispatches N; copies made again after a copy wrote their buffer
+  N, released pipelines forgotten N`. A core before the entry: hold the launch size (`set_eye_region`'s `hold` 1).
+  With rules given, the rest of the eyes' frame: a dispatch of a shader with rules is cut to the region (its grid,
+  one pixel a thread, matched to a texture of one eye or both at the launch size or 1/2, 1/4, 1/8 of it, then as few
+  groups as cover the region's part; a grid that matches none: each axis by the region's share, rounded up); rect
+  clears of a room are scaled as the viewports are. Held (the launch size from the next frame on, the shader or reason
+  named once): a dispatch with no rule, unless its recorded tables prove it touches no eye's image (appended
+  2026-12-22, `[experiment] ace_multiview_live_compute_pass`, live, 1 by default; 0: every dispatch with no rule holds,
+  as before): it writes no room, every write of it is seen, it reads no room, no table of it is unbounded, bindless or
+  unrecorded, and no output of it is eye-shaped (one eye or both at the launch size or the live region's, or 1/2 to
+  1/64 of either, rounded either way; a buffer of one element of 1-64 bytes a pixel or tile of those). Such a pass runs
+  whole with the game's constants: `... live eyes: no rule, let through: cs H (pipeline P) dispatch XxYxZ: ...; reads
+  ...; writes ...`; a held one's line says which condition failed (give a pass that isn't an eye pass a `WHOLE_GROUPS`
+  rule, which also says "nothing to patch"), a
+  dispatch whose rules are `WHOLE_GROUPS` alone (nothing patched) that writes a room all the same, a draw into room
+  textures whose pixel shader has no rule (a draw without one writes depth by NDC and is served), an indirect dispatch
+  of a pass with rules that cut its groups (its group count is the GPU's; a `WHOLE_GROUPS` pass is served), a part of
+  a room copied to or from a texture that isn't a room, a room's mip
+  past 0 copied by part, a box that doesn't move to whole pixels at the share, a pass with room and other targets at
+  once. A shader with no rule holds still (appended 2026-12-22): a new share asked isn't tried again, and no focus
+  textures are made for a try, until the eye atlas's rooms, the game's AA or post path or your rules change. Each
+  distinct shader with no rule met in the eyes' frame is named once a session with its call (the hold stops at the
+  first, the rest of that frame's lists name the others): `... live eyes: no rule: cs H (pipeline P) dispatch XxYxZ,
+  threads AxBxC: <why>; writes <texture P WxHxD fmt F (a room) | buffer P N B, ...> (each shader named once a
+  session)`, `... live eyes: no rule: ps H (vs V, pipeline P): a draw into room textures; draws into <rooms> ...`,
+  `... live eyes: a new share asked (x% x y%): held still at the launch size, no new try (...)` and `... live eyes:
+  shader H's pass tried again: ...`. To find every shader your rules miss in one drive, set `[experiment]
+  ace_multiview_live_census=1` (live, 0 by default; appended 2026-12-22): each dispatch and each draw into room
+  textures is judged as live periphery would judge it, at any size and with live periphery never asked, nothing drawn
+  changed and nothing held, and each shader that would hold is named once a session: `... live eyes: census: would
+  hold: cs H (pipeline P) dispatch XxYxZ, threads AxBxC: <why>; writes a room=0|1: ...` and `... live eyes: census:
+  would hold: ps H (vs V, pipeline P): <why>; draws into <rooms> ...`. The census also judges copies, binds and
+  clears (appended 2026-12-22): `... live eyes: census: would hold: a copy: <why>; from P WxH fmt F sub S (a room |
+  a swapchain image | not a room), box l,t-r,b at x,y into P WxH fmt F sub S (...)` and `... census: would hold: cs|ps
+  H (pipeline P): <why>; <objects>` for a draw doubled in one call, constants set by an ExecuteIndirect's commands, an
+  indirect dispatch, targets mixing rooms and other textures, and our patch or clear refused where the call is
+  recorded (a render pass, a bundle). Every hold line names its objects on the line itself. A part of a swapchain
+  image copied out (after the eyes' frame: a mirror or the desktop) never holds: `... live eyes: a part of a swapchain
+  image copied out (not an eye's input ...): left as it is, the region not held; <the copy> (said once)`. A half of a texture of the atlas's
+  size that isn't a room copied into an eye-size texture while an eye-size result is copied back at a half of such a
+  texture (this frame or the last: a game's per-eye upscale out of its atlas and back) is left as the game gave it: the
+  round trip is an identity in the atlas's coordinates, the eyes' packed regions go through it where they lie: `...
+  live eyes: a half of P copied into an eye-size texture, left as the game gave it: ...` (once a texture); a half of a
+  room copied into an eye-size texture (the same evaluation's depth) is then left as given too, so every input of it
+  lies under the others. The first copy back is named once a session: `... live eyes: an eye-size result copied back
+  at an atlas half: from P WxH fmt F into P WxH fmt F at X,0 (the left|right eye's half): ...`. Without such
+  a copy back it holds, its line naming the writer seen this frame (`; its writer this frame: pipeline ... (its rules
+  cut it to the region | its rules hold or leave its groups whole | no rule)`, or `; no writer seen this frame`).
+  The game's own upscaler at its native size (appended to ABI 1 2026-12-23, `SqvfrD3D12MultiView::
+  live_upscaler_scope(list, open)`): an upscaler that runs per eye over the halves the game copies out and back (the
+  round trip above) is an identity in the atlas's coordinates, but its passes are shaders of a vendor DLL with no rule
+  of yours (and other hashes in each version). Call `live_upscaler_scope(list, 1)` right before the game's upscaler
+  call on `list` and `live_upscaler_scope(list, 0)` right after it, on the same thread and the same list, closing only
+  an open that answered 1 (decide once per call; a key of yours read in between must not unpair them). Inside the
+  scope the core checks much less than for other unruled dispatches: reads of rooms, writes it doesn't see and
+  bindless or unbounded tables are not checked; only a write the core sees into a room holds (`... live eyes: no rule:
+  cs H ...: the game's upscaler call (the mod's scope) writes a room texture; writes ...`). A shader your
+  `set_live_constants` rules name keeps its rules inside it. A scope left open lasts until that list's Reset (every
+  unruled dispatch on it let through until then): pair them. Tell the upscaler the region yourself, from
+  `list_eye_region` on that list: its jitter x the region's share each way (the game's NDC jitter moves the geometry
+  by its told pixels x the share), a vector scale that is the launch eye's (uv vectors) x the share (pixel vectors
+  stay 1, 1), and its render size as told. Reset its history whenever the region its list is drawn with changes,
+  the way back to the launch size included (its history holds the region's layout): once per context, on the first
+  call at the new region. Only call the scope, and change what the game tells its upscaler, where the upscaler really
+  runs at its native size (render = upscale = the launch eye); otherwise hold the launch size. Sim-QVFR's ACE mod hands
+  AMD's ffx-api a copy of the game's description while live, one copy with reset 1 on the way back, and the game's own
+  description byte for byte otherwise. A mod that never calls it gets every dispatch judged as before; on a core
+  before the entry, hold the launch size while the game's upscaler runs. Lines: `... live eyes: the game's upscaler
+  call (the mod's scope): cs H (pipeline P) dispatch XxYxZ let through: ...` (once a shader; `census: ` before it
+  under the census) and each second `... live eyes: upscaler calls last second: N scope(s), D dispatch(es) let
+  through, H held (a room written)`.
+  The census also names what live periphery never judges, once a pipeline: `... census: not judged: cs pipeline ...
+  dispatch XxYxZ: the post stage left it before its verdict ...` and `... census: not judged: draw pipeline ... into a
+  target that isn't a room (P WxH fmt F) ...` (at most 128). A mask producer's twin (a per-eye pass the core makes again
+  for the focus views) reads a texture of the eyes' that isn't remade for them (ACE's normals) at the eye-atlas UV x the
+  live region's share while the eyes are live (the eyes' texture holds them packed there); at the launch size the read
+  is as before. To see every
+  hold of a drive at once, set `[experiment] ace_multiview_live_holds_off=1` (live, 0 by default, a diagnostic): a
+  pass's hold is logged once a kind and not applied, the eyes stay live and the picture may be wrong: `... live eyes:
+  holds not applied (...)` when set, then `... live eyes: hold not applied (ace_multiview_live_holds_off=1: the
+  picture may be wrong): shader H: <why and objects> (...)`. Frame generation, MSAA rooms, the mod's hold, the key, the
+  opt-in and our constants' ring running out still hold. A part copied between two rooms is moved into the region (each x by its eye: e x the room's live eye width +
+  its x in the eye x the share; y x the share); the focus views' copy keeps the launch size's box. Log: `... live
+  eyes: shader H: <why>: the launch size held from the next frame on`, the second's line's `dispatches cut N, rect
+  clears scaled N` and `... live eyes: last second: passes scaled N, outside clears N (compute rooms N), copies moved
+  N`. A room a dispatch writes through a UAV (found by the post stage) is cleared outside the region at that mip once
+  per region and room, right after the first eye dispatch that writes it there (a copy from 4 MB of zeros of the
+  core's: `... compute rooms' outside clear ready`): a filter's taps past the region's edge read 0 there.
+  **Live eyes with the game's own upscaler** (appended to ABI 1 2026-12-22): a part copied between a room and a
+  texture of one of its eyes (half the room's width, all its height: an upscaler's per-eye inputs and output, ACE's
+  `dlss_*_viewN`) is moved: out of the room, the eye's region (at e x the live width) into the texture's top left; back
+  in, the texture's top left into the room at e x the live width. The texture copied into is cleared outside the
+  region to 0 (colour black, an inverted depth's far, no motion) right after the game's copy, once per region (kept on
+  the texture: one made again at the same address is cleared again), so an upscaler that reads the whole launch-size
+  texture never pulls in an older region. An eye-atlas texture that isn't a room copied out by part holds the launch
+  size. `SqvfrD3D12MultiView::list_eye_region(list, out[4])` (call it while recording, on the list's thread) answers
+  the region the work on `list` is drawn with (launch then live sizes; 0, 0: the launch size): the list keeps one
+  region, so the inputs drawn on it and the upscaler call agree. Keep the game's own upscaler feature and its own call;
+  in your evaluate detour tell it, for that call only, the jitter x the region's share each way (the game's NDC jitter
+  moves the geometry by its told pixels x the share), the vectors' scale x the share when the game hands them in uv
+  (a scale of its launch eye; 1, 1 pixels need nothing once its packing pass runs at the region's resolution), and a
+  reset on the call the region changed for (each eye once), then put the game's values back right after its call.
+  `SQVFR_MV12_GAME_MSAA_RESOLVES` counts the game's MSAA resolve dispatches (the post stage finds them): rising, the
+  game's MSAA runs now. Log: `d3d12 multiview: live eyes: eye texture copies out of a room|back into a room: box
+  ... to x,y (launch WxH -> live wxh ...)`, `... eye texture P (WxH fmt F) cleared outside its wxh region ...`, the
+  per-second line's `eye texture copies moved N, eye textures cleared outside N`. A core before the entry: hold the
+  launch size.
   **Focus image format:** `debug_image` hands an image in the submitted swap chain image's own format, holding the bytes
   the game's final pass wrote; the compositor reads it by the same rule as the eyes (`post: focus image handed as fmt
   F (the submitted image's fmt S; ...)`, `compositor: focus image fmt F read as R, eyes fmt E read as R2 ...: decoded
@@ -688,7 +988,42 @@ pass and switches them in. What each side does:
   every 600 frames) and the game's exposure texture (`in.exposure`, appended 2026-12-17): the core copies it into a 1x1
   of its own in the deferred list from the state the queue's book holds and hands it to your upscaler as
   `in->exposure` (appended 2026-12-17); null with `exposureWanted` 1 when that state isn't exact (`focus aa: deferred:
-  the game's exposure not copied: ...`): decline rather than guess one. Once your upscaler has done a focus view, FSR
+  the game's exposure not copied: ...`): decline rather than guess one. **Focus quality** (appended to ABI 1 2026-12-22):
+  `SqvfrD3D12MultiViewFrame.renderScale` is the share of the focus size the game draws each way before your focus AA
+  upscales it to the size asked (1 DLAA, 0.67 Quality, 0.58 Balanced, 0.5 Performance; clamped to 0.5..1; 0, and a mod
+  built before it: 1, drawn at the size asked as before). Below 1 the focus views always go to focus textures (even
+  where the drawn size fits slice 1), drawn at the share of the size asked (even, at least 16, rounded to nearest by the
+  core: not NGX's own query); `SqvfrFocusUpscale.outWidth`/`outHeight` (appended the same day; a core before them:
+  `width` x `height`) is the size your upscaler writes `output` at, larger than the inputs' `width` x `height` below
+  DLAA. Upscaled views are counted in `SQVFR_MV12_FOCUS_UPSCALED` (58). `[experiment] ace_multiview_focus_upscale=0`
+  (live) keeps DLAA whatever you ask. Lines: `focus upscale: on: drawn WxH -> WxH a view (P% asked, ...)`, `focus
+  upscale: off: <why> (asked P%; drawn at the full WxH a view)` (the key off, focus textures off, the game's MSAA, the
+  focus textures refused or not made yet), `focus upscale: keys ...` when a key changes. Below DLAA the core runs your
+  upscaler only in its deferred list (the chain off, "ours in, ours out"): `output` is a texture of the core's at
+  `outWidth` x `outHeight`, put into its output texture (`focus upscale: our output texture WxH fmt F made ...`) that
+  the final pass drawn again there reads (`focus upscale: deferred: the final pass drawn again at WxH ...`). Only that
+  redraw is shown below DLAA, and only with both eyes upscaled; otherwise the last image is held. The game's own list
+  then doesn't draw the final pass again (`focus upscale: the game list's final pass not drawn again below DLAA`;
+  counted in the per-second line); its capture for the redraw is still taken. The core goes below
+  DLAA only once both eyes' focus AA has run for a second (a session starts at DLAA), and back to DLAA once an eye has
+  not run for over a second and 30 frames (no trigger, e.g. the game's own FSR, or your upscaler declining an eye):
+  `focus upscale: gate: below DLAA: ...` / `focus upscale: gate: DLAA: <why>`. Each drop and return makes your
+  upscaler's features (both eyes) and the focus textures again, so after a drop the core waits 1, 4, 16 then 60 s
+  before going below DLAA again (`gate: DLAA: backing off: ...`; a minute with focus AA running throughout starts it
+  over), and goes below DLAA at most 4 times a minute and 16 a session (`gate: DLAA: capped this minute: ...` /
+  `capped for this session: ...`; the menu says so). While the gate has dropped and the focus textures drawn below DLAA
+  are still in use (until DLAA's are made), the image is held and the line says `focus upscale: off: <why> (... the set
+  in use still drawn WxH -> WxH, the last image held ...)`. A share whose drawn size no DLSS mode takes (under 32 px a
+  side) stays at DLAA (`focus upscale: off: too small to draw smaller ...`). Once a second while anything happens below
+  DLAA: `focus upscale: last second N focus view(s) upscaled, N image(s) published from our deferred list; the game
+  list's final pass N held, N not drawn again ...; images held: <count why, ...> ...; longest gap between published
+  images N ms` (a why for each image not published: an eye not upscaled, the final pass not captured, its descriptors
+  rewritten, the capture frames old, no list of ours or our ring busy, a read not exact, our list not reset or
+  closed). Keep a feature you replaced for a while (the ACE mod keeps the newest per eye ~20 s): when the gate drops
+  and returns, take it again instead of making one. Your upscaler keys its feature on all four
+  sizes (`width`, `height`, `outWidth`, `outHeight`): DLAA at one output and a lower mode at a larger one can draw the
+  same input size. Send the player's mode once their slider rests (the ACE mod waits 500 ms, the core's focus-texture
+  settle time), and fall back to 1 when your feature for a mode can't be made (the core then draws the full size); say which mode in `SqvfrFocusDlssState.focusRefusedScale` (appended 2026-12-22; 0 none) from your focus-image table's `dlss_state`, and keep it refused until the player asks another mode (no timed retry): the headset menu's Focus views row says so. If your mod limits how often it makes upscaler features (each mode needs one per eye; making and releasing them many times a minute is what to avoid: keep the ones made for modes the player may go back to and take them again, and keep a budget a minute and a session), a mode the player asks that doesn't fit it waits, the mode in use still drawn: keep sending the old render scale and say which mode waits in `SqvfrFocusDlssState.focusWaitScale` and the limit in `focusWaitWhy` (1 this minute's, 2 this session's; appended 2026-12-22, 0 none); the row shows `(waits)` and a note in plain words, and you send the mode once there is room, never dropping it. The core shows the last image at most 3 of its lists while an eye isn't upscaled, then the current frame's own focus views at the output size until both eyes are upscaled 15 lists running (`focus upscale: an eye not upscaled 4 lists running` / `both eyes upscaled 15 lists running: focus AA's output published again`), and frames where your game draws no focus views (a pause, a loading screen) are no drop of focus AA (`focus upscale: gate: the game draws no focus views`). Say your game's own anti-aliasing in `SqvfrFocusDlssState.gameAa` (appended to ABI 1 2026-12-22; 0, and a mod built before it: not said): with `SQVFR_GAME_AA_MSAA` the Focus views row reads `MSAA (the game's)` and can't be changed, and with `SQVFR_GAME_AA_FSR` the held note says focus modes need the game's DLSS (and, while the core's focus AA doesn't run, that the focus views are drawn without anti-aliasing). Say FSR only from the game's own FSR calls, never from an FSR DLL being loaded (the core's own focus AA loads one). The core also looks for itself: on the D3D12 multi-view service, multisampled eye rooms give the MSAA row and note whatever your mod says, a mod built before `gameAa` too. Where the core draws the focus views smaller than asked (no focus textures: MSAA rooms, the key off, refused or not made yet) the Focus density row shows `(N% now)` and the note says so, with one headset notice per session for the MSAA case (`d3d12 multiview: focus cap: on: ...` / `off: ...`); a cap while the focus textures for a new size are still being made counts only once it has stood 5 s. The menu reads the rest from the core: `(DLAA now)` on the row and a note naming why (your mod hasn't sent the mode, the key off, focus textures off or refused, the game's MSAA, no focus AA, starting). Below DLAA the core draws the focus views with a jitter of its own (`[experiment] ace_multiview_focus_jitter`, live, on unless 0): the phases your upscaler wants for the share (18, 24, 32 at 67, 58, 50%), the game's predicted jitter taken out; the `jitter` you are told already holds it and `SqvfrFocusUpscale.shift` (appended to ABI 1 2026-12-22; 0, and a core before it: none) says how much of it is the core's, so a check of `jitter` against your game's own skips while it isn't 0. Nothing to do on your side. Lines: `focus upscale: jitter: ours, N phases ...`, `focus upscale: jitter: the game's kept: <why>` (the key 0, the game's jitter not predicted yet, or images drawn with two constant slots: past 8 the game's for the session), `focus upscale: an image drawn with two constant slots ...`. The focus views drawn below DLAA also sample their textures log2(drawn / asked) mip levels sharper (`ace_multiview_focus_mip`, live, on unless 0; the focus-flag and per-eye twins carry the bias, the eyes keep theirs): `focus upscale: texture detail: focus -1.00 mip level(s) ...`. Once your upscaler has done a focus view, FSR
   isn't used in its place for that eye (no switching); a frame the work didn't run in resets the history.
   Camera motion: a game whose vectors room holds object motion only (zero for static geometry) and makes the camera
   motion in a packing pass from depth is found by that pass's compute shader structure (where a texel is zero: a
@@ -701,7 +1036,20 @@ pass and switches them in. What each side does:
   (or with a constant buffer that isn't a root CBV) gets no focus AA, and says why.
   Line, every second: `focus aa: last second trigger sites (seen / done): after the game's upscaler call N / N, the
   game's output copy into a room N / N, the first draw after its inputs' copies N / N; armed but no draw before the
-  list closed N[; NO trigger site seen ...]`.
+  list closed N[; NO trigger site seen ...]`. With no trigger the tail says why: `no trigger site: the game's MSAA
+  resolve made again for the focus views (N time(s)) is their anti-aliasing`, or `NO trigger site seen: the game's
+  upscaler wasn't called (...) and the final-pass site waits for the mod's upscaler (N final pass(es), input a room|not
+  a room ...)` (a mod with `SQVFR_FOCUS_AA_MOD_UPSCALER` whose game anti-aliases another way). `[experiment]
+  mv12_aa_trace=1` (off by default) names, once per pipeline, each pass kept single that reads three or more textures
+  and writes one of the eye's or the atlas's size, with every binding: `focus aa: trace: dispatch|draw <p> (vs/cs <hash>
+  ps <hash>) GxGxG kept single (<why>); reads N: [t<r> space <s>: <p> WxH fmt F view fmt V, a room|copied from a
+  room|made from a room by a pass|not a room[, the final pass's input]] ...; writes: [...]`. With it on, the compute
+  shaders made are kept (64 MB at most) and a dispatch it names has its DXIL saved once beside the session log
+  (`focus aa: trace shader: cs <hash> (<why>) N B saved to logs\mv12-aa-trace\cs_<hash>.dxil`, or `... not saved: its
+  bytes weren't kept ...`), its root arguments said once (`focus aa: trace args: cs <hash> (pipeline <p>) root
+  arguments at its dispatch #N: [p<i> table|constants|CBV|SRV|UAV ...]`) and its root CBVs' rows 0-3 copied on the GPU
+  and said a few frames later (`focus aa: trace cb values: pipeline <p> (cs <hash>) ..., root CBV param <i> va <a>,
+  rows 0-3: r0 = (...) ...`); the hash is the FNV-1a of the shader's bytes, as the trace line prints it.
   The jitter: the core finds, in each stereo vertex shader, the projection SV_Position is drawn with (and, where the
   shader has one, another output that shares every matrix but the last); once a frame its dispatch copies those rows
   out of the game's constant buffer (a root CBV, by GPU address) into a readback buffer of its own and reads them three
@@ -733,7 +1081,11 @@ pass and switches them in. What each side does:
   newer core's is longer; an older one's shorter: decline what you can't read). It runs under the core's own-calls
   scope (your D3D12 calls there pass the core's hooks as they are) and its lock (one at a time, any render thread):
   never call `set_focus_upscaler` from inside it (the lock is held), and keep it short. Return 1 when `output` holds
-  your result; return 0 having recorded nothing, and FSR does that focus view. The call goes through your mod's crash
+  your result; return 0 having recorded nothing, and FSR does that focus view until your upscaler has done it once
+  (then no FSR in its place: switching pops). Once it has, that view's FSR context is let go (appended 2026-12-22: its
+  video memory back; made again only if FSR is wanted there, say you remove your upscaler; lines `focus aa: focus view
+  E: FSR context made (...): about N MB ...`, `... FSR context released (...)`, `focus aa: N FSR context(s) destroyed:
+  ...`). The call goes through your mod's crash
   guard like every other callback. **Ordering:** anything your upscaler needs made first (an NGX feature) goes on a
   list of your own; the game's list given to you is submitted later, possibly on another queue, so use it only once
   your list has completed (your fence's completed value on the CPU), and decline until then. With the flag the core
@@ -750,6 +1102,69 @@ pass and switches them in. What each side does:
   upscaler (`ace multiview: focus dlss: ...` lines). ACE's mod defaults both to 1 when its multi-view path can start,
   and drops those defaults (not a key the player set) when it then doesn't, so the replay runs as before
   (`ace multiview: defaults: ...`, `ace multiview: focus aa: its default ... dropped ...`).
+  **Saying your upscaler waits** (`focus_upscale_wait(eye, why)`, appended to ABI 1 2026-12-22): a focus-texture set
+  waits 30 frames and 1 s for its first hand-back, then is refused (the focus views back in slice 1 at their capped
+  size until the size changes). If you decline while your own feature is knowingly on the way, call
+  `focus_upscale_wait(eye, SQVFR_FOCUS_WAIT_*)` from your upscaler on each such call (`_SIZE_RESTS` a new size you let
+  rest first, `_OLD_RELEASED` old features you release first, `_BUDGET` your own cap on creations, `_MAKING` its
+  creation not completed yet): those frames don't count and the clock starts again after them, up to 10 s from the
+  set's first use. Lines: `focus textures: set WxH handed back N ms after its first use; M ms of it allowed for the
+  mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
+  entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
+  **Handing over the game's own FSR** (appended to ABI 1 2026-12-22): a game that runs AMD's FSR (ffx-api) at its
+  native size can have the core's FSR anti-alias and upscale each focus view the same way as after its DLSS. The
+  ffx-api hook is not an SDK service: your mod brings its own observer of the game's `ffxDispatch` (after AMD's
+  function returned, every argument and result passed through untouched, Sim-QVFR's own FSR calls told apart and
+  skipped), and hands each dispatch over through the public entry: for each upscale dispatch call `focus_aa_after_upscaler`
+  on its command list with `colour`, `depth`, `motion` and `gameOutput` as the dispatch names them, `flags` with
+  `SQVFR_FOCUS_AA_GAME_FSR` (that entry only: the direct `focus_aa` drops it; every other bit of `flags` is reserved:
+  set 0), `motionScale` the `motionVectorScale` the game told FSR (FSR's convention is the core's:
+  texel x scale = render pixels towards the frame before; a game that hands UV vectors tells the render size), and
+  `jitter` in the core's convention (eye render pixels as the eye draws it, as an NGX evaluation is told): mind the
+  sign and any share your game doesn't draw. ACE draws half of x and the sign it tells FSR, so its mod hands
+  `x * 0.5, y`; the core's `focus aa: focus view E
+  jitter: told ... measured ...` line (every 600th) checks it against the drawn projections. Tell which eye a game
+  context serves from evidence (its textures' debug names in ACE, `_view0` / `_view1`), never from the order the
+  contexts were made; one you can't tell is not handed, and two live contexts claiming one eye hand neither (decide
+  again when one is destroyed: a game may make its new context before it destroys the old one). Hand nothing while the game's FSR renders below its output
+  (its `maxRenderSize` below `maxUpscaleSize`, or `renderSize` below the output): the focus views have no render-size
+  targets there; say so to the player. With the flag the core asks AMD's runtime what the context will take
+  (`FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2`, about 68 bytes an output pixel when it gives no answer),
+  books it with the memory guard (made past it all the same: `SQVFR_MV12_FOCUS_FSR_PAST_GUARD` counts those, for your
+  notice) and releases the booking with the context. When the game's upscaler changes in a session (its DLSS to its
+  FSR or back), call `focus_aa_restart()` (appended 2026-12-22) once: both focus views' histories reset and the
+  rule that FSR never takes over a view once your upscaler worked there starts over (your upscaler stays set and is
+  still asked first: decline it while the game's FSR runs). A core before it: check the table's `size` (no restart:
+  FSR stays off after your upscaler worked). Your own NGX budget isn't needed for focus sizes or modes while FSR does
+  the work. The menu: `SqvfrFocusDlssState::gameAa` `SQVFR_GAME_AA_FSR_NATIVE` (the Focus views notes and row say FSR
+  and Native AA) or `SQVFR_GAME_AA_FSR_BELOW` (the note asks for Native AA). Lines: `d3d12 multiview: focus aa: focus
+  view E: FSR context WxH -> OxP: AMD's memory query says N MB, booked with the memory guard (...)`, `focus aa: focus
+  view E's trigger is the game's own FSR dispatch: its vectors x X,Y ...`, `focus aa: the mod says the game's upscaler
+  changed: ...`. ACE's mod: `[experiment] ace_focus_fsr` (on by default, `0` turns it off with its FSR hooks;
+  ACE's FSR jitter handed as told, which equals the jitter the core measures from the drawn projections;
+  `ace_focus_fsr_jitter_flip=1` negates it, the sign before), lines `ace focus fsr: ...`. Your game's sign: compare `told` and `measured` in the core's `focus aa: focus
+  view E jitter: told X,Y eye px, measured X,Y` line; they must agree.
+  The same hand-over gives frame generation its eyes' inputs on this path (start `framegen` 1, see "Frame
+  generation's inputs from the service"): the core copies the dispatch's depth and vectors at that call and, for an arm
+  with `SQVFR_FOCUS_AA_GAME_FSR`, makes the vectors render pixels by the told `motionScale` (a compute pass on the
+  game's list right after its FSR dispatch returned, into an RG16F texture of its own; the list's descriptor heaps,
+  compute root signature, arguments and pipeline put back as the game's calls left them, and of its tables only those
+  set under the heaps bound then: a table set under earlier heaps is stale and stays unset); every other arm stays the
+  plain copy. Its objects are made at the session, for that session's device. Set `frameMs` to the dispatch's `frameTimeDelta`: between 2 and 100 ms it is handed as the eyes'
+  `SqvfrFramegenView::frameTimeMs`, else 0 (the core's median). Hand nothing else for frame generation; an FSR
+  dispatch with no reactive mask gives the eyes none. Lines: `d3d12 multiview: framegen: eye E's vectors made render px
+  by the game's FSR told scale X,Y (...)` (once per eye), `framegen: eye E's inputs not copied this frame: its vectors
+  (the game's FSR, told scale X,Y) not made render px: <why>` (the list's heaps, pipeline or compute root signature not
+  known: they couldn't be put back; or the pass not made at the session: `framegen: the eyes' scale pass NOT made at
+  the session (<why>)`), `framegen: the scale pass's descriptor pair N written again M frame(s) after its last use ...`
+  (once: more passes a frame than one an eye). ACE's mod: with frame generation on its FSR is still handed (`ace
+  framegen: multi-view: the core supplies frame generation's inputs (... ACE's FSR vectors and depth copied at its
+  dispatch at Native AA ...)`); with `focus_aa_dlss=0` on a PC with an NVIDIA adapter the start stays as before (the
+  replay by default), and ACE's FSR hand-over alone gives the eyes' inputs only on a PC with none (`ace framegen: no
+  NVIDIA adapter among this PC's (DXGI): ...`). Its notice `Frame generation: no frames now` shows, once, when neither
+  ACE's DLSS evaluates nor its FSR is handed at Native AA, or when no eye inputs reach the core (the core's
+  `framegen_caps`), whatever ACE runs: `ace framegen: notice: no frame generation inputs for 6 s while the multi-view
+  draws: <why>`.
   **Focus screen masks** (`SqvfrD3D12MultiViewStart.screenMasks`, appended to ABI 1 2026-12-17; on when the mod
   sets 1, unless the player's `[experiment] focus_screen_masks=0` (on by default since 2026-12-20); needs stages POST and PER_EYE). Many deferred renderers
   light their materials with screen-space masks (shadows, ambient occlusion) read at `SV_Position / k` through a
@@ -913,12 +1328,18 @@ pass and switches them in. What each side does:
   rings let go ...`, `... restored ...`); frame generation then repeats the real frame. No eye copied within 90
   frames: no focus view is copied either (`framegen: focus view E's copy skipped: eye N not copied within 90 frames
   ...`). The reactive
-  mask is copied there and then (a game may clear its flags at the frame's end). The focus views' (views 2-3): focus_aa's
+  mask is copied there and then (a game may clear its flags at the frame's end). An arm with `SQVFR_FOCUS_AA_GAME_FSR`
+  (the game's own FSR, its told vector scale) has its vectors made render pixels into an RG16F ring texture instead of
+  copied ("Handing over the game's own FSR"); a start whose `focusAaMotionScale` isn't 1,1 still hands the eyes'
+  vectors as the game gives them (said once: `framegen: the start's focusAaMotionScale X,Y isn't 1,1 ...`). The
+  focus views' (views 2-3): focus_aa's
   own vectors (RG16F, focus pixels, towards the frame before with the box's move in: they end in the previous box) and
   depth, copied in its deferred list right after it ran; a frame whose focus history was reset (a box jump, a size
   change) is never fresh. Each view is handed over by the table's `framegen_view(view, &v)` (appended after
   `focus_aa_after_upscaler`): `api` 1, the core's textures, `width` x `height` the eye's render size or the focus
-  view's, `fresh` 1 only for the copy of the frame the focus image handed to the compositor was drawn in, and only
+  view's as drawn (below DLAA smaller than the focus image, which is at the output's size: lay the vectors over the
+  view by its tangents or UV, never by the image's pixels; their values and `jitter` are in the drawn size's pixels),
+  `fresh` 1 only for the copy of the frame the focus image handed to the compositor was drawn in, and only
   once; `jitter` the content's shift (where the unjittered point is drawn) in the view's texels, from each eye's drawn
   projection offsets (x by the eye pair, y less that eye's own mean: an eye whose y jitter runs the other way keeps
   it), times the density for a focus view; `depthTerms` from the drawn projection's z and w rows (`depth = t0 + t1 /
@@ -1122,7 +1543,7 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 | `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
 | `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
 | `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
-| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu. |
+| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu (`focusRefusedScale`, appended 2026-12-22: a focus mode your upscaler couldn't make; `liveHold`, appended 2026-12-22: why you hold the live periphery; `focusWaitScale`, `focusWaitWhy`, appended 2026-12-22: a mode that waits for your own budget on upscaler features; `gameAa`, appended 2026-12-22: your game's own anti-aliasing now, `SQVFR_GAME_AA_DLSS`, `_MSAA` or `_FSR`, 0 not said). |
 | `set_stock` | optional | The showcase's Stock: no focus views. |
 | `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
 
@@ -2297,6 +2718,7 @@ Put these under `[experiment]` in `sim-qvfr.ini` beside the launcher:
 | `framegen_debug=2` | Shows the push itself as colour (red across, green up and down). |
 | `framegen_capture=1` | **Ctrl+Alt+F** saves the generated eyes and the real frame beside them, plus the log's numbers. |
 | `framegen_automatic=0` | Fixed 2x: every other frame generated. Use it while you debug; Automatic switches on its own. |
+| `mv12_framegen_vector_check=1` | D3D12 multi-view path (where the head removal check of the D3D11 warp doesn't run): every 5 s one 16x16 patch of an eye's vectors at its focus box's centre is read back beside its focus view's, once our list's fence passed (`framegen: vector check ...: \|eye\| / \|focus\| R, each moving axis's sign compared on its own -> PASS \| CHECK \| still`). |
 
 | Tint (`framegen_debug=1`) | Meaning |
 | --- | --- |
@@ -2660,6 +3082,23 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   `[experiment] framegen_copy_before_release=1` / `0` forces it on or off for an A/B. Your own mod's reads of the
   game's swapchain images have the same trap: read the game's own render targets, never a released swapchain image.
 - **Field:** none.
+
+### Generated frames barely move, or drag: UV vectors taken as pixels (likely; under the game's FSR)
+
+Likely, not yet seen in a headset: found offline while bringing frame generation to AC EVO's FSR.
+
+- **See it:** frame generation runs, but the generated frames hardly move with the scene (the warp pushes by almost
+  nothing) or drag where the real frame moved.
+- **Log:** `framegen: the vectors are zero: no pixel moved over these slots ...` while driving, a low share
+  `moved` in `framegen: extrapolation: ...`, or on the D3D12 multi-view path `framegen: vector check ...: |eye| /
+  |focus| 0.0006 -> CHECK`.
+- **Cause:** FSR's vectors are scaled by the `motionVectorScale` the game tells it; a game that hands UV vectors tells
+  the render size (AC EVO: 1816,1458). Copied as they are, they are taken as render pixels: about a thousandth of
+  their real length.
+- **Fix:** hand the told scale (`SqvfrFocusAaInputs::motionScale` with `SQVFR_FOCUS_AA_GAME_FSR` on the multi-view
+  path: the core converts the eyes' copies); a mod answering `framegen_view` itself multiplies its vectors by the
+  scale before it hands them.
+- **Field:** `SqvfrFocusAaInputs::motionScale`, `SQVFR_FOCUS_AA_GAME_FSR`; `SqvfrFramegenView::motion` (render px).
 
 ## 12. When working on this as an agent
 

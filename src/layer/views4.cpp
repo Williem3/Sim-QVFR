@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -505,7 +506,27 @@ void replay_compose() {
     }
     ID3D12Resource* focusImage = focus.image;
     const D3D12_RESOURCE_STATES focusState = static_cast<D3D12_RESOURCE_STATES>(focus.state);
-    const double box = focus.box, boxY = focus.boxY;
+    // A smaller focus size waiting for its features: only the asked box's part of the image drawn at the size before
+    // (FocusImage::drawnBox), around the same centre, so the box shows at the size asked at once (focus_crop).
+    FocusCrop crop;
+    const bool cropped = focus_crop(focus, crop);
+    static bool cropSaid = false;
+    static double saidBox[4] = {};
+    const double drawnX = focus.drawnBox > 0 ? focus.drawnBox : focus.box,
+                 drawnY = focus.drawnBoxY > 0 ? focus.drawnBoxY : drawnX;
+    if (cropped && (!cropSaid || saidBox[0] != crop.box || saidBox[1] != crop.boxY || saidBox[2] != drawnX ||
+                    saidBox[3] != drawnY)) {
+        logf(
+            "replay compose: crop: the focus image drawn for a box of %.3f x %.3f shown at the %.3f x %.3f asked (its "
+            "middle %.0f%% x %.0f%%), until the size asked is drawn",
+            drawnX, drawnY, crop.box, crop.boxY, crop.fx * 100, crop.fy * 100);
+        cropSaid = true, saidBox[0] = crop.box, saidBox[1] = crop.boxY, saidBox[2] = drawnX, saidBox[3] = drawnY;
+    } else if (!cropped && cropSaid) {
+        logf("replay compose: crop ended: the focus image drawn at the box shown (%.3f x %.3f)", crop.box, crop.boxY);
+        cropSaid = false;
+    }
+    const double drawnBoxX = drawnX, drawnBoxY = focus.drawnBox > 0 ? drawnY : focus.boxY > 0 ? focus.boxY : focus.box;
+    const double box = cropped ? crop.box : focus.box, boxY = cropped ? crop.boxY : focus.boxY;
     const float (&gazeNdc)[2][2] = focus.offset;  // each eye's box centre off its forward axis, as this frame was drawn
     // The live periphery: the share of ACE's eye image this frame was drawn into (its top left).
     float eyeX = 1, eyeY = 1;
@@ -523,7 +544,8 @@ void replay_compose() {
         offset_focus_tangents(c.outerTan, box, boxY > 0 ? boxY : box, gazeNdc[e], c.focusTan);
         const XrQuaternionf none{0, 0, 0, 1};
         to_matrix(none, c.rotation);
-        const float half[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
+        float half[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
+        if (cropped) focus_crop_source(e, crop.fx, crop.fy, half);
         const float outer[4] = {0.5f * static_cast<float>(e) * eyeX, 0, 0.5f * eyeX, eyeY};
         std::memcpy(c.outerSource, outer, sizeof(outer));
         std::memcpy(c.focusSource, half, sizeof(half));
@@ -536,7 +558,8 @@ void replay_compose() {
         color_grade_constants(color_grade_from_bits(experiment.colorGrade.load(std::memory_order_relaxed)), c.color);
         c.focusOpacity = held.opacity;
         quad.v4Extent[e] = extent;
-        views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity, focusTexels);
+        views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity,
+                          cropped ? focusTexels * crop.fx : focusTexels);
     }
     // (the trace's record of this frame, both paths: views4_submit's 'layer trace' lines)
     for (int e = 0; e < 2; ++e) {
@@ -547,8 +570,23 @@ void replay_compose() {
     quad.layerBox[0] = box;
     quad.layerBox[1] = boxY;
     ++quad.composeFrames;
-    if (replay_focus_layer(images, focusImage, focusState, eyes, eyeX, eyeY))
+    // The focus layer copies the whole image and places it by the drawn box: no crop there (the box at the size before
+    // until the size asked is drawn).
+    EyeComposition layerEyes[2] = {eyes[0], eyes[1]};
+    if (cropped)
+        for (int e = 0; e < 2; ++e) {
+            offset_focus_tangents(layerEyes[e].outerTan, drawnBoxX, drawnBoxY, gazeNdc[e], layerEyes[e].focusTan);
+            const float whole[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
+            std::memcpy(layerEyes[e].focusSource, whole, sizeof(whole));
+        }
+    if (replay_focus_layer(images, focusImage, focusState, cropped ? layerEyes : eyes, eyeX, eyeY)) {
+        static bool layerSaid = false;
+        if (cropped && !std::exchange(layerSaid, true))
+            log_line(
+                "views4 d3d12: focus_layer: no crop on the focus layer (it places the whole image): a smaller focus "
+                "size shows once it is drawn");
         return;  // two layers this frame: nothing composed at native size
+    }
     if (!quad.outChain) {
         // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
         // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.

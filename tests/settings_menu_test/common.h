@@ -26,6 +26,8 @@
 #include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
+#include "quad/views4_layout.h"
+#include "engine/multiview/focus_cap.h"
 #include "../test_util.h"
 
 namespace settings_menu_test_impl {

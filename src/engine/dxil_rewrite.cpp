@@ -375,7 +375,7 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 // The remap rows a shader declares: row 7 too behind the focus screen masks' rules.
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
-    return o.screenMasks ? kMaskRows : o.maskProducer ? kRemapRows + 1 : kRemapRows;
+    return o.screenMasks || o.maskProducer ? kMaskRows : kRemapRows;  // (a producer: row 15.zw too)
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -1280,7 +1280,17 @@ bool map_producer_reads(const Module& m, const Entry& e, const Fn& fn, const Tex
                 after.push_back("  " + f + " = fdiv float " + d + ", " + inv[c]);
                 after.push_back("  " + fp + " = fadd float " + fo[c] + ", " + f);
                 after.push_back("  " + uv + " = fdiv float " + fp + ", " + as);
-                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + uv + ", float " + v);
+                // (x the store's scale: 1 in slice 1, the atlas over a focus texture's size in one: rows 3.w, 5.w)
+                const std::string su = b.tmp("ug");
+                after.push_back("  " + su + " = fmul float " + uv + ", " + rows.v[c ? 5 : 3][3]);
+                // (a binding left at the eye-atlas UV, in a focus view: x the live region's share, 1 - row 15.z / w;
+                // 0 at the launch size: v - v x 0 is v, the read as before. The eyes' texture holds them packed into
+                // the region, at the atlas's coordinates x the share.)
+                const std::string lp = b.tmp("uh"), lv = b.tmp("ui"), lf = b.tmp("uj");
+                after.push_back("  " + lp + " = fmul float " + v + ", " + rows.v[kProducerLiveRow][2 + c]);
+                after.push_back("  " + lv + " = fsub float " + v + ", " + lp);
+                after.push_back("  " + lf + " = select i1 " + focus + ", float " + lv + ", float " + v);
+                after.push_back("  " + sel + " = select i1 " + fm->second + ", float " + su + ", float " + lf);
                 it = mapped[c].emplace(std::make_pair(v, bit), sel).first;
             }
             to[c] = it->second;
@@ -1389,8 +1399,10 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
         std::string xy[2];
         for (int c = 0; c < 2; ++c) {
             xy[c] = "%sq.mc" + id + "_" + std::to_string(c);
-            before.push_back("  " + xy[c] + " = " + s.coordOp[c] + " float " +
+            before.push_back("  " + xy[c] + "a = " + s.coordOp[c] + " float " +
                              (s.posFirst[c] ? raw[c] + ", " + s.k[c] : s.k[c] + ", " + raw[c]));
+            // (a UV over the atlas made one over the store: x 1 in slice 1, x atlas / size in a focus texture)
+            before.push_back("  " + xy[c] + " = fmul float " + xy[c] + "a, " + rows.v[c ? 5 : 3][3]);
         }
         const std::string tail = ", %dx.types.Handle " + h + ", %dx.types.Handle " + s.sampler + ", float " + xy[0] +
                                  ", float " + xy[1] + ", float undef, float undef, i32 0, i32 0, i32 undef, float ";
@@ -1453,6 +1465,46 @@ bool rewrite_mask_reads(Module& m, Entry& e, const Options& o, const Body& body,
             "float, float, float, float, i32, i32, i32, float) nounwind readonly");
     r.notes +=
         "screen masks: " + std::to_string(n) + " read(s) of a mask by its bindless index rewritten (" + slots + "); ";
+    return true;
+}
+
+// The game's own read at each mask site, in a focus view: its coordinates x the live region's share (v - v x row
+// 15.z / w, 1 - the share; 0 at the launch size: the read as before). The focus views' SV_Position is mapped to the
+// eyes' pixels at the launch layout, but the texture an unresolved index names is the eyes', drawn packed into the
+// region while live. Run after every other rule that rewrites the line (the mip bias).
+bool live_mask_coords(Module& m, const std::vector<MaskSite>& masks, Builder& b, const Rows& rows,
+                      const std::string& focus, Edit& edit, IrEdit& r) {
+    int n = 0;
+    for (const MaskSite& s : masks) {
+        const auto was = edit.replace.find(s.line);
+        if (was != edit.replace.end() && !was->second) continue;
+        std::string line = was != edit.replace.end() ? *was->second : m.lines[s.line];
+        const auto c = parse_call(line, "dx.op.sample");
+        if (!c || c->args.size() < 5) {
+            r.error = "a screen mask's read not in the expected form (its live coordinates)";
+            return false;
+        }
+        const std::string from = c->args[3] + ", " + c->args[4];
+        const size_t at = line.find(from);
+        if (at == std::string::npos) {
+            r.error = "a screen mask's read coordinates not found (its live coordinates)";
+            return false;
+        }
+        std::string to[2];
+        std::vector<std::string>& pre = edit.before[s.line];
+        for (int k = 0; k < 2; ++k) {
+            const std::string v = value_of(c->args[3 + k]), lp = b.tmp("ml"), lv = b.tmp("mm");
+            to[k] = b.tmp("mn");
+            pre.push_back("  " + lp + " = fmul float " + v + ", " + rows.v[kProducerLiveRow][2 + k]);
+            pre.push_back("  " + lv + " = fsub float " + v + ", " + lp);
+            pre.push_back("  " + to[k] + " = select i1 " + focus + ", float " + lv + ", float " + v);
+        }
+        line.replace(at, from.size(), "float " + to[0] + ", float " + to[1]);
+        edit.replace[s.line] = line;
+        ++n;
+    }
+    r.notes +=
+        "screen masks: " + std::to_string(n) + " game read(s) at the live region's coordinates in a focus view; ";
     return true;
 }
 
@@ -2275,6 +2327,139 @@ ProducerShape producer_shape(const std::string& ir) {
     return shape;
 }
 
+FinalPassReads final_pass_reads(const std::string& ir) {
+    FinalPassReads out;
+    Module m;
+    m.load(ir);
+    Entry e;
+    if (!read_entry(m, e, out.why)) return out;
+    if (e.stage != "ps") return out.why = "not a pixel shader", out;
+    Body body;
+    if (!find_body(m, e, body, out.why)) return out;
+    const Fn fn(m, body);
+    auto texcoord = [](const std::string& name) {
+        std::string u = name;
+        for (char& ch : u) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return u == "TEXCOORD";
+    };
+    const Element* pos = find_kind(e.in, kKindPosition);
+    std::map<std::string, std::pair<int, int>> tc;  // a TEXCOORD's loads (row 0): value -> (element, column)
+    std::map<std::string, int> posAt;               // SV_Position's x and y loads: value -> column
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.loadInput.");
+        if (!c || c->args.size() != 5) continue;
+        const int id = static_cast<int>(int_of(c->args[1]).value_or(-1));
+        if (pos && id == pos->id) {
+            const long long col = int_of(c->args[3]).value_or(-1);
+            if (c->lhs.empty() || (col != 0 && col != 1))
+                out.readsPosition = true;  // (z, w, or a load whose value isn't named: refused)
+            else
+                posAt[c->lhs] = static_cast<int>(col);
+            continue;
+        }
+        if (c->lhs.empty() || c->fn != "dx.op.loadInput.f32" || int_of(c->args[2]).value_or(-1) != 0) continue;
+        for (const Element& el : e.in)
+            if (el.id == id && el.kind == 0 && texcoord(el.name))
+                tc[c->lhs] = {id, static_cast<int>(int_of(c->args[3]).value_or(-1))};
+    }
+    // SV_Position's x and y may only become a TextureLoad's pixel: (fptosi|fptoui)(x) at the x coordinate, (same)(y)
+    // at y, a floor (Round_ni) before the conversion allowed. Any other use of either: read (refused as before).
+    auto usesOf = [&](const std::string& v, size_t defLine) {
+        std::vector<size_t> at;
+        for (size_t i = body.begin; i < body.end; ++i) {
+            if (i == defLine) continue;
+            const std::string& t = m.lines[i];
+            for (size_t k = t.find(v); k != std::string::npos; k = t.find(v, k + 1)) {
+                const size_t end = k + v.size();
+                const bool word = end >= t.size() ||
+                                  !(std::isalnum(static_cast<unsigned char>(t[end])) || t[end] == '_' || t[end] == '.');
+                if (word && (k == 0 || t[k - 1] != '%')) {
+                    at.push_back(i);
+                    break;
+                }
+            }
+        }
+        return at;
+    };
+    auto defOf = [&](const std::string& v) {
+        const auto it = fn.def.find(v);
+        return it == fn.def.end() ? size_t(-1) : it->second;
+    };
+    auto lhsOf = [&](size_t line) {
+        const std::string t = trim(m.lines[line]);
+        const size_t eq = t.find(" = ");
+        return eq == std::string::npos || t.empty() || t[0] != '%' ? std::string() : t.substr(0, eq);
+    };
+    std::map<std::string, int> pixelAt;  // the converted x and y: value -> column
+    for (const auto& [pv, col] : posAt) {
+        std::vector<std::pair<std::string, size_t>> work{{pv, defOf(pv)}};  // (the load, then a floor of it)
+        for (size_t w = 0; w < work.size() && !out.readsPosition; ++w)
+            for (const size_t line : usesOf(work[w].first, work[w].second)) {
+                const std::string t = trim(m.lines[line]), lhs = lhsOf(line);
+                const auto cv = parse_call(m.lines[line], "dx.op.unary.f32");
+                const bool conv =
+                    !lhs.empty() && (t.find(" = fptosi float " + work[w].first + " to i32") != std::string::npos ||
+                                     t.find(" = fptoui float " + work[w].first + " to i32") != std::string::npos);
+                if (conv) {
+                    pixelAt[lhs] = col;
+                } else if (w == 0 && cv && cv->args.size() == 2 && int_of(cv->args[0]).value_or(-1) == 27 &&
+                           last_word_of(cv->args[1]) == work[w].first && !cv->lhs.empty()) {
+                    work.push_back({cv->lhs, line});  // (floor: its conversion follows)
+                } else {
+                    out.readsPosition = true;
+                    break;
+                }
+            }
+    }
+    for (const auto& [xv, col] : pixelAt) {  // (each converted value: a TextureLoad's own coordinate, nothing else)
+        for (const size_t line : usesOf(xv, defOf(xv))) {
+            const auto c = parse_call(m.lines[line], "dx.op.textureLoad.");
+            int hits = 0;
+            if (c)
+                for (size_t k = 0; k < c->args.size(); ++k) hits += last_word_of(c->args[k]) == xv ? 1 : 0;
+            if (!c || c->args.size() < 9 || hits != 1 || last_word_of(c->args[3 + static_cast<size_t>(col)]) != xv) {
+                out.readsPosition = true;
+                break;
+            }
+        }
+    }
+    auto add = [](std::vector<uint32_t>& v, uint32_t b) {
+        if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
+    };
+    for (size_t i = body.begin; i < body.end; ++i) {
+        const auto c = parse_call(m.lines[i], "dx.op.");
+        if (!c || c->args.size() < 2) continue;
+        const int op = static_cast<int>(int_of(c->args[0]).value_or(-1));
+        // Sample*, TextureLoad, GetDimensions, TextureGather(Cmp), CalculateLOD
+        const bool sample = is_sample_op(op);
+        if (!sample && op != 66 && op != 72 && op != 73 && op != 74 && op != 81) continue;
+        const auto h = handle_of(fn, last_word_of(c->args[1]));
+        uint32_t space = 0, lower = 0;
+        long long n = 0;
+        if (!h || h->cls != 0 || !is_literal(h->index) || !range_binding(m, e, 0, h->range, space, lower, n)) {
+            ++out.unknown;
+            continue;
+        }
+        const uint32_t b = space << 16 | static_cast<uint32_t>(std::atoll(h->index.c_str()));
+        auto noOffset = [&](size_t k) {
+            const std::string w = c->args.size() > k ? last_word_of(c->args[k]) : "0";
+            return w == "0" || w == "undef";
+        };
+        const auto x = sample && c->args.size() > 9 ? tc.find(last_word_of(c->args[3])) : tc.end();
+        const auto y = sample && c->args.size() > 9 ? tc.find(last_word_of(c->args[4])) : tc.end();
+        const bool atUv = x != tc.end() && y != tc.end() && x->second.first == y->second.first &&
+                          x->second.second == 0 && y->second.second == 1 && noOffset(7) && noOffset(8);
+        const auto px = op == 66 && c->args.size() >= 9 ? pixelAt.find(last_word_of(c->args[3])) : pixelAt.end();
+        const auto py = op == 66 && c->args.size() >= 9 ? pixelAt.find(last_word_of(c->args[4])) : pixelAt.end();
+        const std::string mip = op == 66 && c->args.size() >= 9 ? last_word_of(c->args[2]) : "";
+        const bool atPixel = px != pixelAt.end() && py != pixelAt.end() && px->second == 0 && py->second == 1 &&
+                             (mip == "0" || mip == "undef") && noOffset(5) && noOffset(6) && noOffset(7) && noOffset(8);
+        if (atPixel) ++out.pixelLoads;
+        add(atUv ? out.direct : atPixel ? out.pixel : out.other, b);
+    }
+    return out;
+}
+
 // Where a sample's texture comes from: its register (a literal index is the register), else the constant-buffer value
 // its index is (directly, or plus the range's first register).
 static ComputeProducerShape::Read compute_read_of(const Module& m, const Entry& e, const Fn& fn, const HandleOf& h) {
@@ -2772,6 +2957,111 @@ MsaaResolveShape msaa_resolve_shape(const std::string& ir, bool mip0Only) {
     return out;
 }
 
+// kDivisorFromRow: line by line on the IR text (one CBV handle, createHandle). Each uitofp of an extractvalue of the
+// row's i32 load, in a component asked, whose every use is an fdiv's divisor, takes a load of divSrcRow instead
+// (inserted before it). Refused unless every component asked has at least one.
+IrEdit divisor_from_row(const std::string& ir, const Options& o) {
+    IrEdit r;
+    if (ir.find("%sq.") != std::string::npos) {
+        r.error = "already rewritten (%sq. values present)";
+        return r;
+    }
+    std::vector<std::string> lines;
+    {
+        std::istringstream in(ir);
+        for (std::string line; std::getline(in, line);) lines.push_back(line);
+    }
+    auto def = [](const std::string& line) {  // "%x = ..." -> "%x"
+        const size_t a = line.find_first_not_of(' ');
+        if (a == std::string::npos || line[a] != '%') return std::string();
+        const size_t e = line.find(' ', a);
+        return e != std::string::npos && line.compare(e, 3, " = ") == 0 ? line.substr(a, e - a) : std::string();
+    };
+    auto uses = [&](const std::string& v, size_t self) {  // every line naming v as an operand
+        std::vector<size_t> at;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i == self) continue;
+            for (size_t p = lines[i].find(v); p != std::string::npos; p = lines[i].find(v, p + 1)) {
+                const size_t e = p + v.size();
+                if (e >= lines[i].size() || !(std::isalnum(static_cast<unsigned char>(lines[i][e])) ||
+                                              lines[i][e] == '.' || lines[i][e] == '_')) {
+                    at.push_back(i);
+                    break;
+                }
+            }
+        }
+        return at;
+    };
+    std::string handle;
+    int handles = 0;
+    for (const std::string& line : lines)
+        if (line.find("@dx.op.createHandle(i32 57, i8 2,") != std::string::npos) handle = def(line), ++handles;
+    if (handles != 1 || handle.empty()) {
+        r.error = handles ? "more than one constant buffer handle" : "no constant buffer made by createHandle";
+        return r;
+    }
+    const std::string load =
+        "@dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle " + handle + ", i32 " + std::to_string(o.divRow) + ")";
+    uint32_t done = 0;
+    int edits = 0;
+    std::vector<std::pair<size_t, std::string>> inserts;  // (before line, text)
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find(load) == std::string::npos) continue;
+        const std::string row = def(lines[i]);
+        for (size_t j : uses(row, i)) {
+            const std::string& ev = lines[j];
+            const std::string head = "extractvalue %dx.types.CBufRet.i32 " + row + ", ";
+            const size_t at = ev.find(head);
+            if (at == std::string::npos) continue;
+            const int comp = std::atoi(ev.c_str() + at + head.size());
+            if (comp < 0 || comp > 3 || !(o.divComps >> comp & 1)) continue;
+            const std::string val = def(ev);
+            for (size_t k : uses(val, j)) {
+                const std::string conv = "uitofp i32 " + val + " to float";
+                const size_t cp = lines[k].find(conv);
+                if (cp == std::string::npos) continue;
+                const std::string f = def(lines[k]);
+                bool divisorOnly = true;
+                const std::vector<size_t> fu = uses(f, k);
+                for (size_t u : fu) {
+                    const std::string& t = lines[u];
+                    const size_t comma = t.rfind(", " + f);
+                    divisorOnly = divisorOnly && t.find(" fdiv ") != std::string::npos && comma != std::string::npos &&
+                                  comma + 2 + f.size() == t.size();
+                }
+                if (!divisorOnly || fu.empty()) continue;
+                const std::string n = std::to_string(edits);
+                inserts.push_back({k, "  %sq.dl" + n +
+                                          " = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, "
+                                          "%dx.types.Handle " +
+                                          handle + ", i32 " + std::to_string(o.divSrcRow) + ")"});
+                inserts.push_back({k, "  %sq.dv" + n + " = extractvalue %dx.types.CBufRet.i32 %sq.dl" + n + ", " +
+                                          std::to_string(comp)});
+                lines[k].replace(cp, conv.size(), "uitofp i32 %sq.dv" + n + " to float");
+                done |= 1u << comp;
+                ++edits;
+            }
+        }
+    }
+    if (!o.divComps || (done & o.divComps) != o.divComps) {
+        r.error = "a divisor from row " + std::to_string(o.divRow) + " not found in every component asked";
+        return r;
+    }
+    std::stable_sort(inserts.begin(), inserts.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t q = 0; q < inserts.size();) {  // (each line's inserts in the order made, from the last line up)
+        size_t e = q;
+        while (e < inserts.size() && inserts[e].first == inserts[q].first) ++e;
+        for (size_t t = e; t > q; --t)
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(inserts[q].first), inserts[t - 1].second);
+        q = e;
+    }
+    for (const std::string& line : lines) r.ir += line + "\n";
+    r.changed = true;
+    r.notes = std::to_string(edits) + " divisor(s) from row " + std::to_string(o.divRow) + " read from row " +
+              std::to_string(o.divSrcRow);
+    return r;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
@@ -2781,6 +3071,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
     if (o.transform == Transform::kNone) {
         r.ir = ir;
         return r;
+    }
+    if (o.transform == Transform::kDivisorFromRow) {
+        if (e.stage != "cs") {
+            r.error = "a " + e.stage + " shader for this transform";
+            return r;
+        }
+        return divisor_from_row(ir, o);
     }
     if (m.has("%sq.")) {
         r.error = "already rewritten (%sq. values present)";
@@ -2865,7 +3162,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!check_valver(m, o, r.notes, r.error)) return r;
 
         std::vector<int> rowList = stereo ? std::vector<int>{0, 1} : std::vector<int>{0};
-        if (o.focusFromFlag) rowList.push_back(kFlagRow);
+        if (o.focusFromFlag || rtId >= 0) rowList.push_back(kFlagRow);  // (6.x the flag, 6.w the focus views' slice)
         emit_cbuffer(b, e, o, rangeId, rowList, rows);
         // (the instance is read only where it says the eye or the original id: a per-eye shader with the focus from
         // the flag reads none, and an unused loadInput declaration fails validation)
@@ -2918,11 +3215,18 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                     edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(viewId) +
                                              ", i32 0, i8 0, i32 " + view + ")");
         }
-        if (rtId >= 0)
+        if (rtId >= 0) {
+            // The focus views' array slice is row 6.w's (1: slice 1 of the targets; 0: a focus texture of one slice):
+            // a focus vertex writes focus x (6.w != 0), never an index past a one-slice target.
+            const std::string inSlice1 = b.emit(
+                "slice1",
+                "zext i1 " + b.emit("slice1", "fcmp une float " + rows.v[kFlagRow][3] + ", 0.000000e+00") + " to i32");
+            const std::string rtIndex = b.emit("rtindex", "and i32 " + focusI + ", " + inSlice1);
             for (size_t i = body.begin; i < body.end; ++i)
                 if (trim(m.lines[i]) == "ret void")
                     edit.before[i].push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(rtId) +
-                                             ", i32 0, i8 0, i32 " + focusI + ")");
+                                             ", i32 0, i8 0, i32 " + rtIndex + ")");
+        }
         int vpStores = 0;
         if (stereo) {
             const std::string add2 = viewInst ? std::string() : b.emit("vpadd", "shl i32 " + focusI + ", 1");
@@ -2971,13 +3275,13 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (viewInst) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, readsInstance, false, true, true, viewInst);
         char notes[200];
-        std::snprintf(notes, sizeof(notes),
-                      "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
-                      viewInst ? "stereo->quad by view instancing (focus = SV_ViewID)"
-                      : stereo ? "stereo->quad"
-                               : "per-eye->pair",
-                      o.focusFromFlag ? " (focus from the pass flag)" : "",
-                      rtId >= 0 ? " (focus in array slice 1)" : "", loads, vpStores, remapped);
+        std::snprintf(
+            notes, sizeof(notes), "%s%s%s: instance reads %d, viewport stores %d, position stores remapped %d; ",
+            viewInst ? "stereo->quad by view instancing (focus = SV_ViewID)"
+            : stereo ? "stereo->quad"
+                     : "per-eye->pair",
+            o.focusFromFlag ? " (focus from the pass flag)" : "",
+            rtId >= 0 ? " (focus in array slice 6.w: 1, or 0 in a focus texture)" : "", loads, vpStores, remapped);
         r.notes += notes;
     } else {  // kPixelFocusToEye
         const Element* pos = find_kind(e.in, kKindPosition);
@@ -3046,6 +3350,8 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         std::vector<int> rowList = {2, 3, 4, 5};
         if (!masks.empty() || producer) rowList.push_back(kMaskRow);
+        if (producer || !masks.empty())  // (15.zw: the live region's scale, its eye-size reads; the game's mask reads)
+            rowList.push_back(kProducerLiveRow);
         for (const MaskSite& ms : masks)  // (each read's value row)
             if (std::find(rowList.begin(), rowList.end(), kMaskValueRow + (ms.read.slot & 31) / 4) == rowList.end())
                 rowList.push_back(kMaskValueRow + (ms.read.slot & 31) / 4);
@@ -3147,6 +3453,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             return r;
         if (o.screenMasks && !maskSkipped.empty()) r.notes += "screen masks: left: " + maskSkipped + "; ";
         if (!biasLines.empty() && !bias_samples(m, biasLines, b, rows, focus, edit, decls, r)) return r;
+        if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
         add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
         char notes[240];

@@ -3,6 +3,7 @@
 // that a round trip keeps every field).
 #pragma once
 
+#include <cmath>
 #include <cstring>
 
 #include "../xr.h"
@@ -350,6 +351,8 @@ inline SqvfrFocusImage to_c(const FocusImage& f) {
     c.boxY = f.boxY;
     std::memcpy(c.offset, f.offset, sizeof(c.offset));
     c.serial = f.serial;
+    c.drawnBox = f.drawnBox;
+    c.drawnBoxY = f.drawnBoxY;
     return c;
 }
 
@@ -361,6 +364,9 @@ inline FocusImage from_c(const SqvfrFocusImage& c) {
     f.boxY = c.boxY;
     std::memcpy(f.offset, c.offset, sizeof(f.offset));
     f.serial = c.serial;  // (0 from a mod built before it: not checked)
+    // (read only within the size the struct says: a mod built before them leaves them 0, the image as it is)
+    if (c.size >= offsetof(SqvfrFocusImage, drawnBoxY) + sizeof(c.drawnBoxY))
+        f.drawnBox = c.drawnBox, f.drawnBoxY = c.drawnBoxY;
     return f;
 }
 
@@ -376,6 +382,11 @@ inline SqvfrFocusDlssState to_c(const FocusDlssState& d) {
     c.eyePreset = d.eyePreset;
     c.focusPreset = d.focusPreset;
     c.focusRunning = to_c(d.focusRunning);
+    c.focusRefusedScale = d.focusRefusedScale;
+    c.liveHold = d.liveHold;
+    c.focusWaitScale = d.focusWaitScale;
+    c.focusWaitWhy = d.focusWaitWhy;
+    c.gameAa = d.gameAa;
     return c;
 }
 
@@ -391,6 +402,16 @@ inline FocusDlssState from_c(const SqvfrFocusDlssState& c) {
     d.eyePreset = c.eyePreset;
     d.focusPreset = c.focusPreset;
     d.focusRunning = c.focusRunning != 0;
+    // (0 from a mod built before it: the core's struct starts zeroed and the mod writes only its own size)
+    d.focusRefusedScale = std::isfinite(c.focusRefusedScale) && c.focusRefusedScale > 0 ? c.focusRefusedScale : 0;
+    d.liveHold = c.liveHold;  // (0 from an older mod, as above; a code the core doesn't know: the menu's general words)
+    const bool waits = std::isfinite(c.focusWaitScale) && c.focusWaitScale > 0 && c.focusWaitScale <= 1;
+    d.focusWaitScale = waits ? c.focusWaitScale : 0;
+    const int why = c.focusWaitWhy & ~4;  // (+4: the focus size waits, not the mode)
+    d.focusWaitWhy = waits && (why == 1 || why == 2) ? c.focusWaitWhy : 0;
+    // (0 from an older mod, as above; a value the core doesn't know: not said)
+    d.gameAa =
+        c.gameAa >= SQVFR_GAME_AA_UNKNOWN && c.gameAa <= SQVFR_GAME_AA_FSR_BELOW ? c.gameAa : SQVFR_GAME_AA_UNKNOWN;
     return d;
 }
 

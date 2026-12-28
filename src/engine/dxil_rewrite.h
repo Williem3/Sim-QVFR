@@ -18,8 +18,14 @@
 //   3: the left focus view's inverse scale (invScale.x, invScale.y, unused, unused)
 //   4, 5: the right focus view's, as 2 and 3
 //   3.z: behind a view-instanced twin (kStereoToQuadViewId), the x where the right focus view starts in slice 1
+//   3.w, 5.w: the focus views' store scale, x and y (focus screen masks: their reads and the mask producer's): a UV over
+//      the eye atlas times it is the UV over the store the focus views are read from. 1 in slice 1 (the atlas's own
+//      size); the atlas's size over the focus texture's (2 x focusW, focusH) in one of its own
+//      (ace_multiview_focus_textures). Integer loads at pixel coordinates need none (same pixels in both).
 //   6: x the focus pass flag (Options::focusFromFlag: a per-eye draw made again with 1; else unused); y, z (Options::
-//      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples
+//      mipBias) the mip levels added to the eyes' (y) and the focus views' (z) implicit-LOD texture samples; w (Options::
+//      arrayIndex) the focus views' array slice: 1 in the targets' slice 1, 0 in a focus texture of one slice of their
+//      own (ace_multiview_focus_textures). A focus vertex writes SV_RenderTargetArrayIndex = focus x (w != 0).
 //   7: (focus screen masks only: Options::screenMasks or maskProducer) the atlas size (x, y), and the mask slots
 //      resolved this frame (z: their bits, as a float's bit pattern; w: a mask producer's bindings, by their place in
 //      producerMapped, the caller found aren't room textures at its draw: read at the eye-atlas UV, as a bit pattern)
@@ -29,6 +35,7 @@
 // that draw's eye. A view-instanced twin (kStereoToQuadViewId) reads rows 0 and 1; its pixel shader 2-5.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -44,6 +51,10 @@ inline constexpr uint32_t kRemapBytes = kRemapRows * 16;
 inline constexpr int kMaskRow = 7;
 inline constexpr int kMaskValueRow = 8;  // rows 8-15: 32 index values
 inline constexpr uint32_t kMaskRows = 16;
+// A mask producer's twin: row 15.zw = 1 - the live region's share (x, y) for its reads left at the eye-atlas UV (a
+// texture of the eyes' that isn't remade for the focus views: drawn packed into the region while live); 0 at the
+// launch size (the read as before). The producer's own rows (per_eye_producer_cbv) read no mask slot there.
+inline constexpr int kProducerLiveRow = 15;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
 inline constexpr uint32_t kMaskSlots = 8;
@@ -70,6 +81,11 @@ enum class Transform {
     // ExecuteIndirect's GPU-written counts untouched. No output is added (viewOutput doesn't apply): kPixelFocusToEye
     // behind it reads SV_ViewID itself (view 1: a focus view) and takes the right eye from SV_Position.x >= row 3.z.
     kStereoToQuadViewId,
+    // A shader that makes a float divisor from a uint constant (uitofp of a cbuffer load, used only as fdiv's divisor:
+    // 1 / size): those divisors from row divRow's components divComps read divSrcRow's same components instead; every
+    // other use of the row (a bound test) stays. Keyed by a game's fingerprint (its caller's rule), not by semantics:
+    // live eyes' histogram, whose flags uv must stay over the launch size while its bound test takes the region's.
+    kDivisorFromRow,
 };
 
 enum class Hash {
@@ -90,7 +106,8 @@ struct Options {
     // The vertex transforms: focus from row 6.x (1 in the focus pass, the draw made twice by the caller) instead of from
     // the instance's bits; the game's instances are then left as they are (no doubled instances, no step-rate edit).
     bool focusFromFlag = false;
-    // The vertex transforms: SV_RenderTargetArrayIndex = focus too (the focus views in the targets' second slice).
+    // The vertex transforms: SV_RenderTargetArrayIndex = focus x (row 6.w != 0) too (the focus views in the targets'
+    // second slice, or slice 0 of a focus texture of their own when 6.w is 0).
     bool arrayIndex = false;
     // The vertex transforms: the view (0-3: eye + 2 x focus; per-eye: focus) also written to a plain nointerpolation
     // output SQVFR_VIEW at row max(viewRow, its first free output row), which kPixelFocusToEye then reads (its
@@ -115,6 +132,9 @@ struct Options {
     // LODs (SampleLevel: depth pyramids, LUTs, chosen mips), comparisons (shadow maps), loads and gathers stay the
     // game's. A pixel shader without SV_Position reads is rewritten for it too (the view read from the twin).
     bool mipBias = false;
+    // kDivisorFromRow: the row whose uint components (bits 0-3) are divided by, and the row read instead.
+    int divRow = 0, divSrcRow = 0;
+    uint32_t divComps = 0;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
@@ -271,6 +291,28 @@ struct MsaaResolveShape {
 };
 // mip0Only (always, but for the tests' control): its depth and history read at mip 0 only, as our one-mip copies are.
 MsaaResolveShape msaa_resolve_shape(const std::string& csIr, bool mip0Only = true);
+
+// A full-screen pass's pixel shader read for a focus texture of another size than the atlas (ACE's tonemap, its
+// transparency composite): per fixed SRV binding, whether every read of it is
+//   direct: a sample at a TEXCOORD's x and y exactly as interpolated (no arithmetic, no texel offset: a UV over the
+//           viewport whatever the target's size), or
+//   pixel:  a TextureLoad at exactly (fptosi|fptoui)(SV_Position.x), (same)(.y), a floor before allowed, mip (or sample)
+//           0, no offsets (the target's own pixel: right when the texture bound there has the target's size),
+// or anything else (a Load elsewhere, a gather, its size). readsPosition: SV_Position used otherwise (its z or w,
+// arithmetic, a sample coordinate, a comparison, an output). `unknown`: texture reads whose binding can't be named.
+struct FinalPassReads {
+    std::string why;  // empty: read
+    bool readsPosition = false;
+    std::vector<uint32_t> direct, pixel, other;  // space << 16 | register
+    int unknown = 0;
+    int pixelLoads = 0;
+    bool in(const std::vector<uint32_t>& v, uint32_t b) const { return std::find(v.begin(), v.end(), b) != v.end(); }
+    // Every read of `b` at TEXCOORD (drawn at any size it reads the same UV).
+    bool at_uv_only(uint32_t b) const { return in(direct, b) && !in(pixel, b) && !in(other, b); }
+    // Every read of `b` at the target's own pixel.
+    bool at_pixel_only(uint32_t b) const { return in(pixel, b) && !in(direct, b) && !in(other, b); }
+};
+FinalPassReads final_pass_reads(const std::string& psIr);
 
 // dxcompiler.dll (and dxil.dll beside it), loaded once: from `folder` when given, else SIM_QVFR_DXC_DIR, else the core's
 // own folder (a shipped copy), else the newest Windows SDK's bin\<version>\x64 (developer PCs).

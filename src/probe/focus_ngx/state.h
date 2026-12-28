@@ -105,6 +105,10 @@ extern std::vector<OldFeature> oldFeatures;
 extern const char* const kPresetKeys[6];
 bool ok(NVSDK_NGX_Result r);
 unsigned get_ui(const Bag* b, const char* k);
+int get_i(const Bag* b, const char* k, bool* has = nullptr);
+float get_f(const Bag* b, const char* k, bool* has = nullptr);
+using OptimalFn = NVSDK_NGX_Result (*)(Bag*);
+extern OptimalFn optimalOriginal;  // NGX's optimal-settings query, not our detour (hooks.cpp, optimal_query)
 
 const NVSDK_NGX_Handle* eye_feature(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* h, bool& fresh);
 bool guarded_release(NVSDK_NGX_Handle* handle, Bag* bag);

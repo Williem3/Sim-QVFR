@@ -272,6 +272,11 @@ struct LaunchSizes {
     bool known = false;
     int outer = 0, focusWidth = 0, focusHeight = 0;
     std::wstring crop;  // the FOV crop launched with, "top,bottom,outer,inner" percent (crop_key)
+    // The periphery changes while the game runs (launch_periphery_live 1; a layer from before it: true). False: ACE's Four
+    // views, its eyes at the launch size until the next launch (0), or live eyes held at the launch size now (2:
+    // `peripheryHeld`, the headset menu says why; lower values apply once nothing holds it).
+    bool peripheryLive = true;
+    bool peripheryHeld = false;
 };
 // A crop as the layer reports it at launch: "top,bottom,outer,inner" percent, all 0 without one.
 std::wstring crop_key(const Settings& settings);

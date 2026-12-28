@@ -2,6 +2,8 @@
 
 #include "common.h"
 
+#include "engine/d3d12_multiview_framegen_logic.h"
+
 using namespace mod_api_test_impl;
 
 // The D3D12 multi-view service (appended 2026-12-20): an older core's table (2.0.4's, ending at texture_widened, or
@@ -100,6 +102,36 @@ void d3d12_multiview_append() {
     sqvfr::write_sized(&cutImage, oldImage);
     check(cutImage.serial == 0 && simqvfr::mod_api::from_c(oldImage).serial == 77,
           "focus image: a mod's struct cut before serial leaves it 0 (no stale check); a new one carries it");
+    {  // SqvfrFocusImage::drawnBox/drawnBoxY (appended 2026-12-22): a mod's struct cut before them is never read past
+        // its size (the image as it is, no crop); a new one carries them; a new mod writing into an older core's struct
+        // stops at that core's size. Control: the fields read whatever the size says.
+        SqvfrFocusImage olderMod = sqvfr::sized<SqvfrFocusImage>();
+        olderMod.drawnBox = olderMod.drawnBoxY = 0.45;  // (bytes past an older mod's struct, never its own)
+        olderMod.size = static_cast<uint32_t>(offsetof(SqvfrFocusImage, drawnBox));
+        SqvfrFocusImage newer = sqvfr::sized<SqvfrFocusImage>();
+        newer.box = 0.25, newer.drawnBox = newer.drawnBoxY = 0.45;
+        SqvfrFocusImage olderCore = sqvfr::sized<SqvfrFocusImage>();
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrFocusImage, drawnBox));
+        olderCore.drawnBox = olderCore.drawnBoxY = -7.0;  // (past an older core's struct: not to be touched)
+        sqvfr::write_sized(&olderCore, newer);
+        const simqvfr::FocusImage fromOlder = simqvfr::mod_api::from_c(olderMod),
+                                  fromNewer = simqvfr::mod_api::from_c(newer);
+        const bool appended =
+            offsetof(SqvfrFocusImage, drawnBox) == offsetof(SqvfrFocusImage, serial) + sizeof(uint64_t) &&
+            offsetof(SqvfrFocusImage, drawnBoxY) + sizeof(double) == sizeof(SqvfrFocusImage);
+        const bool ok = appended && fromOlder.drawnBox == 0 && fromOlder.drawnBoxY == 0 && fromNewer.drawnBox == 0.45 &&
+                        fromNewer.drawnBoxY == 0.45 && olderCore.drawnBox == -7.0 && olderCore.box == 0.25;
+        std::printf(
+            "mod_api gate focus-image drawn box: appended=%d; an older mod's cut struct read %.2f x %.2f; a new one "
+            "%.2f x %.2f; written into an older core's struct: past it untouched=%d, box %.2f -> %s\n",
+            appended ? 1 : 0, fromOlder.drawnBox, fromOlder.drawnBoxY, fromNewer.drawnBox, fromNewer.drawnBoxY,
+            olderCore.drawnBox == -7.0 ? 1 : 0, olderCore.box, ok ? "PASS" : "CHECK");
+        std::printf("mod_api gate focus-image drawn box control: read past the size: %.2f -> %s\n", olderMod.drawnBox,
+                    olderMod.drawnBox != 0 ? "FAIL as it must" : "CHECK");
+        check(
+            ok && olderMod.drawnBox != 0,
+            "focus image: drawnBox appended; never read past an older mod's size; never written past an older core's");
+    }
     SqvfrD3D12MultiViewFrame none{sizeof(none)};
     check(t && t->debug_frame(&none) == 0, "d3d12_multiview: debug_frame answers 0 before any image");
     // Stage DLSS (appended 2026-12-15): focusShift after centreOffAxis (a frame cut before it: no shift); focus_source
@@ -115,6 +147,76 @@ void d3d12_multiview_append() {
               offsetof(SqvfrD3D12MultiViewFrame, focusShift) ==
                   offsetof(SqvfrD3D12MultiViewFrame, centreOffAxis) + sizeof(shifted.centreOffAxis),
           "d3d12_multiview: focusShift appended (a NaN read as 0); a frame cut before it shifts nothing");
+    // Focus quality (appended 2026-12-22): renderScale after focusShift (a frame cut before it, a mod built before
+    // it: 1, DLAA; 0 or NaN: 1; clamped to 0.5..1); SqvfrFocusUpscale's outWidth/outHeight after exposureWanted; the
+    // drawn size's rounding. Control: the cut frame read past its size (as a core ignoring `size` would).
+    {
+        SqvfrD3D12MultiViewFrame q{sizeof(SqvfrD3D12MultiViewFrame), 0.23, 0.2, {}, 2.0, 0.0, 1};
+        q.renderScale = 0.67f;
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float asked = g.renderScale;
+        q.renderScale = std::nanf("");
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float nanRead = g.renderScale;
+        q.renderScale = 0.3f;
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float low = g.renderScale;
+        q.renderScale = 0.5f;  // (left in the memory past the cut: a mod built before it never wrote it)
+        q.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewFrame, renderScale));
+        simqvfr::mod_api::mv12_frame_args(&q, g, scale, scaleY, offAxis);
+        const float cutBefore = g.renderScale;
+        // (the control: the same reader run on the cut frame as if its size were whole, as a core ignoring `size`)
+        SqvfrD3D12MultiViewFrame naive = q;
+        naive.size = sizeof(naive);
+        simqvfr::mod_api::mv12_frame_args(&naive, g, scale, scaleY, offAxis);
+        const float naiveRead = g.renderScale;
+        uint32_t w67 = 0, h67 = 0, w58 = 0, h58 = 0, w50 = 0, h50 = 0, w100 = 0, h100 = 0, wMin = 0, hMin = 0;
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.67f, w67, h67);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.58f, w58, h58);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 0.5f, w50, h50);
+        simqvfr::mv12::focus_drawn_size(3282, 2634, 1.0f, w100, h100);
+        simqvfr::mv12::focus_drawn_size(20, 18, 0.5f, wMin, hMin);
+        const bool layout =
+            offsetof(SqvfrD3D12MultiViewFrame, renderScale) ==
+                offsetof(SqvfrD3D12MultiViewFrame, focusShift) + sizeof(q.focusShift) &&
+            offsetof(SqvfrFocusUpscale, outWidth) == offsetof(SqvfrFocusUpscale, exposureWanted) + sizeof(int32_t) &&
+            offsetof(SqvfrFocusUpscale, outHeight) == offsetof(SqvfrFocusUpscale, outWidth) + 4 &&
+            int{SQVFR_MV12_FOCUS_UPSCALED} == int{SQVFR_MV12_FOCUS_TEXTURES_FAILED} + 1;
+        const bool sizesOk = w67 == 2198 && h67 == 1764 && w58 == 1904 && h58 == 1528 && w50 == 1640 && h50 == 1316 &&
+                             w100 == 3282 && h100 == 2634 && wMin == 16 && hMin == 16;
+        const bool ok = asked == 0.67f && nanRead == 1.0f && low == 0.5f && cutBefore == 1.0f && layout && sizesOk;
+        std::printf(
+            "mod_api gate focus quality: renderScale read=%.2f nan=%.2f 0.3->%.2f cut_before=%.2f layout=%d drawn of "
+            "3282x2634: 67%% %ux%u, 58%% %ux%u, 50%% %ux%u, 100%% %ux%u; 20x18 at 50%% %ux%u -> %s\n",
+            asked, nanRead, low, cutBefore, layout ? 1 : 0, w67, h67, w58, h58, w50, h50, w100, h100, wMin, hMin,
+            ok ? "PASS" : "CHECK (see the numbers)");
+        std::printf(
+            "mod_api gate focus quality control: the reader run past the cut frame's size, renderScale=%.2f -> %s\n",
+            naiveRead, naiveRead != 1.0f ? "FAIL as it must" : "CHECK (it read 1)");
+        // ACE's mod reading a core's SqvfrFocusUpscale cut before outWidth (a core before focus quality): DLAA, the
+        // input's size. Control: the same struct read whole (the memory past the cut holds a larger size).
+        SqvfrFocusUpscale up = sqvfr::sized<SqvfrFocusUpscale>();
+        up.width = 1640, up.height = 1316, up.outWidth = 3282, up.outHeight = 2634;
+        const size_t outEnd = offsetof(SqvfrFocusUpscale, outHeight) + sizeof(up.outHeight);
+        unsigned ow = 0, oh = 0, fow = 0, foh = 0, cow = 0, coh = 0;
+        ace::upscale_out_size(up, outEnd, fow, foh);
+        up.size = static_cast<uint32_t>(offsetof(SqvfrFocusUpscale, outWidth));
+        ace::upscale_out_size(up, outEnd, ow, oh);
+        SqvfrFocusUpscale whole = up;
+        whole.size = sizeof(whole);
+        ace::upscale_out_size(whole, outEnd, cow, coh);
+        const bool upOk = ow == 1640 && oh == 1316 && fow == 3282 && foh == 2634;
+        std::printf(
+            "mod_api gate focus quality ace input: a core's struct cut before outWidth: output %ux%u (DLAA at "
+            "1640x1316); whole: %ux%u -> %s\n",
+            ow, oh, fow, foh, upOk ? "PASS" : "CHECK");
+        std::printf("mod_api gate focus quality ace input control: the cut struct read whole: %ux%u -> %s\n", cow, coh,
+                    cow != 1640 ? "FAIL as it must" : "CHECK (DLAA without the size check)");
+        check(upOk && cow != 1640, "ACE's mod: a core before outWidth asks DLAA (the input's size)");
+        check(ok && naiveRead != 1.0f,
+              "d3d12_multiview: renderScale appended after focusShift (a frame cut before it: DLAA), SqvfrFocusUpscale "
+              "outWidth/outHeight after exposureWanted, SQVFR_MV12_FOCUS_UPSCALED 58; drawn sizes even, at least 16");
+    }
     SqvfrD3D12MultiViewSource source{sizeof(source)};
     check(t && t->focus_source && t->focus_hand_back &&
               offsetof(SqvfrD3D12MultiView, focus_source) ==
@@ -300,7 +402,8 @@ void d3d12_multiview_append() {
             t->framegen_view && t->framegen_caps &&
             offsetof(SqvfrD3D12MultiView, framegen_view) ==
                 offsetof(SqvfrD3D12MultiView, focus_aa_after_upscaler) + sizeof(t->focus_aa_after_upscaler) &&
-            offsetof(SqvfrD3D12MultiView, framegen_caps) + sizeof(t->framegen_caps) == sizeof(SqvfrD3D12MultiView) &&
+            offsetof(SqvfrD3D12MultiView, framegen_caps) + sizeof(t->framegen_caps) ==
+                offsetof(SqvfrD3D12MultiView, set_eye_region) &&
             t->framegen_view(0, &noView) == 0 && t->framegen_view(2, nullptr) == 0;
         t->framegen_caps(&noCaps);
         const bool startOk =
@@ -348,6 +451,309 @@ void d3d12_multiview_append() {
         check(offStill && noneHanded,
               "framegen provider: asked but no session: no vectors, nothing handed (a mod without vectors keeps "
               "frame generation off as before)");
+    }
+    {  // focusTextures (appended 2026-12-21) after framegen: with the player's key on, a start cut before it (every mod
+        // built before it) and a new one that leaves it 0 get no focus textures (the key ignored, said); one that sets
+        // it gets them; the key off, none.
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-ft-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyOff = (dir / L"off.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"0", keyOff.c_str());
+        SqvfrD3D12MultiViewStart ft{sizeof(SqvfrD3D12MultiViewStart)};
+        ft.focusTextures = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&ft, keyOn.c_str()).focusTextures;
+        const bool optedOff = simqvfr::mod_api::mv12_start_options(&ft, keyOff.c_str()).focusTextures;
+        SqvfrD3D12MultiViewStart ftZero{sizeof(SqvfrD3D12MultiViewStart)};
+        const bool zeroOn = simqvfr::mod_api::mv12_start_options(&ftZero, keyOn.c_str()).focusTextures;
+        SqvfrD3D12MultiViewStart ftOld = ft;  // (an older mod: cut where the opt-in starts, its byte past the size)
+        ftOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusTextures));
+        const bool oldOn = simqvfr::mod_api::mv12_start_options(&ftOld, keyOn.c_str()).focusTextures;
+        const bool appended = offsetof(SqvfrD3D12MultiViewStart, focusTextures) ==
+                                  offsetof(SqvfrD3D12MultiViewStart, framegen) + sizeof(ft.framegen) &&
+                              offsetof(SqvfrD3D12MultiViewStart, focusTextures) + sizeof(ft.focusTextures) ==
+                                  offsetof(SqvfrD3D12MultiViewStart, liveEyes);
+        const bool ok = optedOn && !optedOff && !zeroOn && !oldOn && appended;
+        std::printf(
+            "mod_api gate focus-textures opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; "
+            "appended=%d -> %s\n",
+            optedOn ? 1 : 0, zeroOn ? 1 : 0, oldOn ? 1 : 0, optedOff ? 1 : 0, appended ? 1 : 0,
+            ok ? "PASS" : "CHECK (an older or unopted mod got them, or the field moved)");
+        check(ok,
+              "d3d12_multiview: focusTextures appended after framegen; with the key on only a mod that set it gets "
+              "focus textures (an older mod, cut at its size, and a 0 get slice 1 as before)");
+        // Control: the older start's bytes read whole (its size ignored): the byte past it would opt in.
+        SqvfrD3D12MultiViewStart ftWhole = ftOld;
+        ftWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&ftWhole, keyOn.c_str()).focusTextures;
+        std::printf("mod_api gate focus-textures opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in");
+        fs::remove_all(dir, ec);
+    }
+    {  // Live eyes (appended 2026-12-22): SqvfrD3D12MultiViewStart::liveEyes after focusTextures, the table's
+        // set_eye_region and drawn_eye_region after framegen_caps. With the key on, a start cut before liveEyes (every
+        // mod built before it) and one that leaves it 0 keep the launch size; one that sets it gets live eyes; the key
+        // off, none. A core's table cut before the entries doesn't reach them (the mod keeps the launch size), and
+        // with nothing started set_eye_region holds and drawn_eye_region answers the launch size (1, 1).
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-live-eyes-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyOff = (dir / L"off.ini").wstring(),
+                           keyNone = (dir / L"none.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"0", keyOff.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_focus_textures", L"1", keyNone.c_str());
+        SqvfrD3D12MultiViewStart le{sizeof(SqvfrD3D12MultiViewStart)};
+        le.liveEyes = 1;
+        le.focusTextures = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&le, keyOn.c_str()).liveEyes;
+        const bool optedOff = simqvfr::mod_api::mv12_start_options(&le, keyOff.c_str()).liveEyes;
+        const bool byDefault = simqvfr::mod_api::mv12_start_options(&le, keyNone.c_str()).liveEyes;  // (textures on)
+        SqvfrD3D12MultiViewStart leZero{sizeof(SqvfrD3D12MultiViewStart)};
+        const bool zeroOn = simqvfr::mod_api::mv12_start_options(&leZero, keyOn.c_str()).liveEyes;
+        SqvfrD3D12MultiViewStart leOld = le;
+        leOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, liveEyes));
+        const bool oldOn = simqvfr::mod_api::mv12_start_options(&leOld, keyOn.c_str()).liveEyes;
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_eye_region));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) <= olderCore.size;
+        float fx = 0, fy = 0;
+        const bool idle = t->set_eye_region && t->drawn_eye_region && t->set_eye_region(0.5, 0.5, 0) == 0 &&
+                          t->drawn_eye_region(&fx, &fy) == 0 && fx == 1.0f && fy == 1.0f;
+        const bool appended =
+            offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(le.liveEyes) == sizeof(SqvfrD3D12MultiViewStart) &&
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) ==
+                offsetof(SqvfrD3D12MultiView, set_eye_region) + sizeof(t->set_eye_region) &&
+            offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) ==
+                offsetof(SqvfrD3D12MultiView, set_live_constants);
+        const bool ok = optedOn && !optedOff && byDefault && !zeroOn && !oldOn && !olderReaches && idle && appended;
+        std::printf(
+            "mod_api gate live-eyes opt-in: key on: opted=%d zero=%d older(cut)=%d; key off: opted=%d; default with "
+            "focus textures=%d; older core reaches=%d; idle set/drawn=%d (%.1f, %.1f); appended=%d -> %s\n",
+            optedOn ? 1 : 0, zeroOn ? 1 : 0, oldOn ? 1 : 0, optedOff ? 1 : 0, byDefault ? 1 : 0, olderReaches ? 1 : 0,
+            idle ? 1 : 0, fx, fy, appended ? 1 : 0, ok ? "PASS" : "CHECK (an older or unopted mod got live eyes)");
+        check(ok,
+              "d3d12_multiview: liveEyes appended after focusTextures, set_eye_region / drawn_eye_region after "
+              "framegen_caps; only a mod that set it gets live eyes; an older mod and an older core keep the launch "
+              "size");
+        // Control: the older start's bytes read whole (its size ignored): the byte past it would opt in.
+        SqvfrD3D12MultiViewStart leWhole = leOld;
+        leWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&leWhole, keyOn.c_str()).liveEyes;
+        std::printf("mod_api gate live-eyes opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to live eyes");
+        fs::remove_all(dir, ec);
+    }
+    {  // Live constants (appended 2026-12-22): set_live_constants after drawn_eye_region, the table's new end. A core's
+        // table cut before it (every core up to drawn_eye_region) doesn't reach it (the mod holds the launch size). A
+        // rule is read up to its own size (the first's is the stride); a bad one is refused; count 0 clears them.
+        // (t: the core's table, above)
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_live_constants));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) ==
+                              offsetof(SqvfrD3D12MultiView, list_eye_region);
+        SqvfrLiveConstantRule rules[3] = {};
+        for (SqvfrLiveConstantRule& r : rules) {
+            r.size = sizeof(SqvfrLiveConstantRule);
+            r.stage = SQVFR_LIVE_STAGE_PS;
+            r.reg = 1;
+            r.rows = 128;
+            r.row = 98;
+            r.components = 4;
+            r.op = SQVFR_LIVE_OP_INV_X;
+        }
+        rules[1].shader = 0x1234;
+        rules[1].op = SQVFR_LIVE_OP_KEEP;
+        rules[2].row = 500;  // (past its 128 rows: refused)
+        const int32_t taken = t->set_live_constants ? t->set_live_constants(rules, 3) : -1;
+        const int32_t cleared = t->set_live_constants ? t->set_live_constants(nullptr, 0) : -1;
+        const bool ok = !olderReaches && appended && taken == 2 && cleared == 0;
+        std::printf(
+            "mod_api gate live-constants: older core reaches=%d; appended=%d; 3 rules taken=%d (one past its rows); "
+            "cleared=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, taken, cleared, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: set_live_constants appended after drawn_eye_region; an older core doesn't reach it; "
+              "rules checked one by one");
+        // Control: the same table read whole by an older core's size would reach it.
+        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, set_live_constants) + sizeof(t->set_live_constants) <=
+                                  static_cast<size_t>(t->size);
+        std::printf("mod_api gate live-constants control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches set_live_constants");
+    }
+    {  // An evaluation's region (appended 2026-12-22): list_eye_region after set_live_constants, the table's new end.
+        // A core's table cut before it (every core up to set_live_constants) doesn't reach it: the mod holds the launch
+        // size (ACE's DLAA can't be told the region). With live eyes off it answers 0 and zeros; null out: 0. The
+        // game's MSAA resolves counter after SQVFR_MV12_FOCUS_UPSCALED; the hold codes 5 and 6 after FRAMEGEN.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, list_eye_region));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) ==
+                              offsetof(SqvfrD3D12MultiView, focus_upscale_wait);  // (the next append follows it)
+        uint32_t out[4] = {7, 7, 7, 7};
+        const int32_t idle = t->list_eye_region ? t->list_eye_region(nullptr, out) : -1;
+        const int32_t noOut = t->list_eye_region ? t->list_eye_region(nullptr, nullptr) : -1;
+        const bool zeros = out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0;
+        const bool counter = int{SQVFR_MV12_GAME_MSAA_RESOLVES} == int{SQVFR_MV12_FOCUS_UPSCALED} + 1 &&
+                             t->count(SQVFR_MV12_GAME_MSAA_RESOLVES) != UINT64_MAX;
+        const bool codes = SQVFR_LIVE_HOLD_DLSS_MODE == SQVFR_LIVE_HOLD_FRAMEGEN + 1 &&
+                           SQVFR_LIVE_HOLD_NO_DLSS == SQVFR_LIVE_HOLD_DLSS_MODE + 1;
+        const bool ok = !olderReaches && appended && idle == 0 && noOut == 0 && zeros && counter && codes;
+        std::printf(
+            "mod_api gate list-eye-region: older core reaches=%d; appended=%d; idle answer=%d zeros=%d, null out=%d; "
+            "msaa resolves counter 59=%d; hold codes 5,6=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, idle, zeros ? 1 : 0, noOut, counter ? 1 : 0, codes ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: list_eye_region appended after set_live_constants; an older core doesn't reach it; "
+              "nothing started answers 0; the MSAA resolves counter and the hold codes appended");
+        const bool wholeReaches =
+            offsetof(SqvfrD3D12MultiView, list_eye_region) + sizeof(t->list_eye_region) <= static_cast<size_t>(t->size);
+        std::printf("mod_api gate list-eye-region control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches list_eye_region");
+    }
+    {  // The mod's upscaler waits (appended 2026-12-22): focus_upscale_wait after list_eye_region, the table's new end.
+        // A core's table cut before it (every core up to list_eye_region) doesn't reach it: the mod doesn't call it and
+        // the core's 1 s hand-back rule stands as it was. Bad eye or why: 0; a good one: 1.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_upscale_wait));
+        const bool olderReaches =
+            offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) <= olderCore.size;
+        const bool appended = offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) ==
+                              offsetof(SqvfrD3D12MultiView, focus_aa_restart);  // (the next append follows it)
+        const int32_t good = t->focus_upscale_wait ? t->focus_upscale_wait(0, SQVFR_FOCUS_WAIT_BUDGET) : -1;
+        const int32_t badEye = t->focus_upscale_wait ? t->focus_upscale_wait(2, SQVFR_FOCUS_WAIT_BUDGET) : -1;
+        const int32_t badWhy = t->focus_upscale_wait ? t->focus_upscale_wait(1, 9) : -1;
+        const bool whys = SQVFR_FOCUS_WAIT_SIZE_RESTS == 1 && SQVFR_FOCUS_WAIT_MAKING == 4;
+        const bool ok = !olderReaches && appended && good == 1 && badEye == 0 && badWhy == 0 && whys;
+        std::printf(
+            "mod_api gate focus-upscale-wait: older core reaches=%d; appended=%d; good=%d bad eye=%d bad why=%d; whys "
+            "1..4=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, good, badEye, badWhy, whys ? 1 : 0, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: focus_upscale_wait appended after list_eye_region; an older core doesn't reach it; bad "
+              "arguments refused");
+        const bool wholeReaches = offsetof(SqvfrD3D12MultiView, focus_upscale_wait) + sizeof(t->focus_upscale_wait) <=
+                                  static_cast<size_t>(t->size);
+        std::printf("mod_api gate focus-upscale-wait control: the table read at this core's size reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_upscale_wait");
+    }
+    {  // The game's FSR handed over (appended 2026-12-22): focus_aa_restart after focus_upscale_wait, the table's new
+        // end; SQVFR_FOCUS_AA_GAME_FSR (32) kept by this core's reading of the inputs, never set by an older mod (its
+        // struct, cut before `flags` or with the flags it knew, reads as before: no bit, the start's vector scale);
+        // the FSR past-guard counter after the MSAA resolves counter (60); the menu's FSR words 4 and 5 after FSR.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_aa_restart));
+        // (the mod's own reader, mod.hpp's reaches: what ACE's mod checks before it calls the entry)
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::focus_aa_restart);
+        const bool appended = offsetof(SqvfrD3D12MultiView, focus_aa_restart) + sizeof(t->focus_aa_restart) ==
+                              offsetof(SqvfrD3D12MultiView, live_upscaler_scope);  // (the next append follows it)
+        const int32_t restarted = t->focus_aa_restart ? t->focus_aa_restart() : -1;
+        SqvfrFocusAaInputs fsrIn{sizeof(SqvfrFocusAaInputs)};
+        fsrIn.eye = 1;
+        fsrIn.flags = SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_GAME_FSR;
+        fsrIn.motionScale[0] = 1816.0f, fsrIn.motionScale[1] = 1458.0f;
+        SqvfrFocusAaInputs olderMod = fsrIn;  // (what a mod built before it sends: the flags it knew)
+        olderMod.flags = SQVFR_FOCUS_AA_HDR;
+        const auto readFsr = simqvfr::mod_api::mv12_focus_aa_args(&fsrIn);
+        const auto readOlder = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        // (the direct focus_aa entry drops it: the flag is focus_aa_after_upscaler's)
+        const auto readDirect = simqvfr::mod_api::mv12_focus_aa_direct_args(&fsrIn);
+        const bool flag = (readFsr.flags & simqvfr::mv12::kFocusAaGameFsr) != 0 &&
+                          (readOlder.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
+                          (readDirect.flags & simqvfr::mv12::kFocusAaGameFsr) == 0 &&
+                          (readDirect.flags & simqvfr::mv12::kFocusAaHdr) != 0 && readFsr.motionScale[0] == 1816.0f;
+        const bool counter = int{SQVFR_MV12_FOCUS_FSR_PAST_GUARD} == int{SQVFR_MV12_GAME_MSAA_RESOLVES} + 1 &&
+                             t->count(SQVFR_MV12_FOCUS_FSR_PAST_GUARD) == 0;
+        SqvfrFocusDlssState native = sqvfr::sized<SqvfrFocusDlssState>(), below = native, junk = native;
+        native.gameAa = SQVFR_GAME_AA_FSR_NATIVE, below.gameAa = SQVFR_GAME_AA_FSR_BELOW, junk.gameAa = 6;
+        const bool words = SQVFR_GAME_AA_FSR_NATIVE == SQVFR_GAME_AA_FSR + 1 &&
+                           SQVFR_GAME_AA_FSR_BELOW == SQVFR_GAME_AA_FSR_NATIVE + 1 &&
+                           simqvfr::mod_api::from_c(native).gameAa == SQVFR_GAME_AA_FSR_NATIVE &&
+                           simqvfr::mod_api::from_c(below).gameAa == SQVFR_GAME_AA_FSR_BELOW &&
+                           simqvfr::mod_api::from_c(junk).gameAa == SQVFR_GAME_AA_UNKNOWN;
+        const bool ok = !olderReaches && appended && restarted == 1 && flag && counter && words;
+        std::printf(
+            "mod_api gate focus-aa-restart: older core reaches=%d (the mod's reader); appended=%d; restart=%d; game "
+            "fsr flag kept=%d (an older mod's read without it, the direct focus_aa drops it); past-guard counter "
+            "60=%d; "
+            "menu words 4,5=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, restarted, flag ? 1 : 0, counter ? 1 : 0, words ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: focus_aa_restart appended after focus_upscale_wait; an older core doesn't reach it; "
+              "the game FSR flag read only when set (an older mod's inputs as before); the counter and words appended");
+        // Frame generation's eye copies (no append: the flag's meaning carried to them): an older mod's inputs (no
+        // GAME_FSR bit) keep the plain copy and hand no frame delta, as before; the flag's (ACE's FSR) are converted.
+        namespace mv = simqvfr::mv12;
+        fsrIn.frameMs = olderMod.frameMs = 11.1f;
+        const auto readFsrMs = simqvfr::mod_api::mv12_focus_aa_args(&fsrIn);
+        const auto readOlderMs = simqvfr::mod_api::mv12_focus_aa_args(&olderMod);
+        const bool olderFsr = (readOlderMs.flags & mv::kFocusAaGameFsr) != 0;
+        const bool newerFsr = (readFsrMs.flags & mv::kFocusAaGameFsr) != 0;
+        const mv::FgEyeScale olderScale = mv::fg_eye_scale(olderFsr, readOlderMs.motionScale);
+        const mv::FgEyeScale newerScale = mv::fg_eye_scale(newerFsr, readFsrMs.motionScale);
+        const bool olderSame = !olderScale.convert && mv::fg_frame_ms(olderFsr, readOlderMs.frameMs) == 0;
+        std::printf(
+            "mod_api gate framegen-older-mod: an older mod's arm (scale 1816,1458, no GAME_FSR): convert=%d frame ms "
+            "%g (plain copy, none, as before) -> %s\n",
+            olderScale.convert ? 1 : 0, mv::fg_frame_ms(olderFsr, readOlderMs.frameMs), olderSame ? "PASS" : "CHECK");
+        check(olderSame, "framegen: an older mod's arm keeps the plain eye copy and no frame delta");
+        const bool newerConverts = newerScale.convert && mv::fg_frame_ms(newerFsr, readFsrMs.frameMs) == 11.1f;
+        std::printf(
+            "mod_api gate framegen-older-mod control: the same arm with GAME_FSR (a mod that sets it): convert=%d "
+            "frame "
+            "ms %g -> %s\n",
+            newerScale.convert ? 1 : 0, mv::fg_frame_ms(newerFsr, readFsrMs.frameMs),
+            newerConverts ? "FAIL as it must (the flag is what changes it)" : "CHECK");
+        check(newerConverts, "framegen control: the flag set, the eye copy is converted");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::focus_aa_restart);
+        std::printf("mod_api gate focus-aa-restart control: the mod's reader on this core's table reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_aa_restart");
+    }
+    {  // The game's upscaler call scope (appended 2026-12-23): live_upscaler_scope after focus_aa_restart, the table's
+        // new end. A core's table cut before it (every core up to focus_aa_restart) doesn't reach it: the mod keeps
+        // its hold while the game's upscaler runs. A mod that never calls it changes nothing. With live eyes off (as
+        // here: nothing started) every call answers 0: no list, an open, a close.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, live_upscaler_scope));
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::live_upscaler_scope);
+        const bool appended = offsetof(SqvfrD3D12MultiView, live_upscaler_scope) + sizeof(t->live_upscaler_scope) ==
+                              sizeof(SqvfrD3D12MultiView);
+        int fakeList = 0;
+        const int32_t noList = t->live_upscaler_scope ? t->live_upscaler_scope(nullptr, 1) : -1;
+        const int32_t offOpen = t->live_upscaler_scope ? t->live_upscaler_scope(&fakeList, 1) : -1;
+        const int32_t offClose = t->live_upscaler_scope ? t->live_upscaler_scope(&fakeList, 0) : -1;
+        const bool ok = !olderReaches && appended && noList == 0 && offOpen == 0 && offClose == 0;
+        std::printf(
+            "mod_api gate live-upscaler-scope: older core reaches=%d (the mod's reader); appended=%d; live eyes off: "
+            "no list=%d open=%d close=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, noList, offOpen, offClose, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: live_upscaler_scope appended after focus_aa_restart; an older core doesn't reach it; "
+              "with live eyes off nothing is taken");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::live_upscaler_scope);
+        std::printf(
+            "mod_api gate live-upscaler-scope control: the mod's reader on this core's table reaches=%d -> %s\n",
+            wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches live_upscaler_scope");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as
@@ -398,6 +804,7 @@ void d3d12_multiview_append() {
     u.gameList = reinterpret_cast<const void*>(0x60);
     u.exposure = reinterpret_cast<ID3D12Resource*>(0x70);
     u.exposureWanted = true;
+    u.shift[0] = 0.125f, u.shift[1] = -0.375f;  // (focus quality's shift, appended 2026-12-22)
     t->set_focus_upscaler(fake, &seen);
     const bool done1 = simqvfr::mod_api::mv12_upscale(&seen, u);
     const bool marshalled =
@@ -406,7 +813,10 @@ void d3d12_multiview_append() {
         seen.in.output == u.output && seen.in.width == 640 && seen.in.height == 480 && seen.in.density[0] == 5.0f &&
         seen.in.density[1] == 4.5f && seen.in.jitter[0] == 0.25f && seen.in.jitter[1] == -0.5f && seen.in.reset == 1 &&
         seen.in.gameList == reinterpret_cast<void*>(0x60) && seen.in.exposure == reinterpret_cast<void*>(0x70) &&
-        seen.in.exposureWanted == 1 && offsetof(SqvfrFocusUpscale, exposure) > offsetof(SqvfrFocusUpscale, gameList);
+        seen.in.exposureWanted == 1 && offsetof(SqvfrFocusUpscale, exposure) > offsetof(SqvfrFocusUpscale, gameList) &&
+        seen.in.shift[0] == 0.125f && seen.in.shift[1] == -0.375f &&
+        offsetof(SqvfrFocusUpscale, shift) == offsetof(SqvfrFocusUpscale, outHeight) + sizeof(uint32_t) &&
+        offsetof(SqvfrFocusUpscale, shift) + sizeof(seen.in.shift) <= sizeof(SqvfrFocusUpscale);
     seen.answer = 0;
     const bool done0 = simqvfr::mod_api::mv12_upscale(&seen, u);
     seen.answer = 2;
@@ -451,4 +861,12 @@ void d3d12_multiview_append() {
     check(SQVFR_MV12_PER_EYE_UAV_KEPT == SQVFR_MV12_HAND_BACKS_DROPPED + 1 && SQVFR_MV12_FOCUS_COPIES == 52 &&
               t->count(SQVFR_MV12_FOCUS_COPIES) == 0 && t->count(SQVFR_MV12_POST_HELD) == 0,
           "d3d12_multiview: counters appended after HAND_BACKS_DROPPED, 0 in a process where nothing started");
+    // Focus textures' counters (appended 2026-12-21): after FOCUS_AA_RESETS, 0 with nothing run; the old numbers and
+    // an unknown one unchanged (a mod built before them never asks; an older core answers 0 for them, no notice).
+    check(SQVFR_MV12_FOCUS_TEXTURES_MADE == 55 && SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD == 56 &&
+              SQVFR_MV12_FOCUS_TEXTURES_FAILED == 57 && t->count(SQVFR_MV12_FOCUS_TEXTURES_MADE) == 0 &&
+              t->count(SQVFR_MV12_FOCUS_TEXTURES_PAST_GUARD) == 0 && t->count(SQVFR_MV12_FOCUS_TEXTURES_FAILED) == 0 &&
+              t->count(SQVFR_MV12_FOCUS_AA_RESETS) == 0 && t->count(58) == 0,
+          "d3d12_multiview: the focus textures' counters appended after FOCUS_AA_RESETS (55-57), 0 with nothing run; "
+          "an unknown counter 0");
 }

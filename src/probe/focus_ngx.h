@@ -11,6 +11,9 @@
 #include <functional>
 #include <string>
 
+#include "live_dlss.h"
+#include "ngx_budget.h"
+
 namespace simqvfr::focus_ngx {
 
 // One of the game's DLSS evaluations, as its parameter bag held it.
@@ -94,9 +97,47 @@ struct Feature;
 // Our SuperSampling feature at the focus size (render = output: DLAA), with the game's flags, quality and presets.
 // Recorded into `list`; nullptr (result logged) when NGX refuses.
 // outWidth / outHeight (0: as the render size): the output size of a feature that upscales, its mode by the ratio.
-Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags = 0, unsigned outWidth = 0,
-              unsigned outHeight = 0);
+// overBudget: set when creation_budget held it back (nullptr returned, NGX not asked: wait, it isn't a refusal).
+Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags = 0,
+              unsigned outWidth = 0, unsigned outHeight = 0, bool* overBudget = nullptr);
 void release(Feature* f);
+// NGX's optimal-settings answer for `quality` (NVSDK_NGX_PerfQuality_Value) at an output of outW x outH: the render
+// size it advises, and the dynamic range a feature of that mode takes (NGX_DLSS_GET_OPTIMAL_SETTINGS's). Asked through
+// the callback NGX gave the game, on our feature's own parameters, every key it touches that was set put back after
+// (a key it sets for the first time stays: the bag can't remove one): no creation,
+// no budget, nothing else. Call it where that feature is never evaluated meanwhile. False: not asked (no callback seen,
+// a feature of another lifetime) or refused (`result`, NGX's).
+struct OptimalAnswer {
+    int result = 0;
+    unsigned w = 0, h = 0, maxW = 0, maxH = 0, minW = 0, minH = 0;
+};
+bool optimal_query(Feature* f, unsigned outW, unsigned outH, int quality, OptimalAnswer& a);
+// Every NGX feature creation of ours in this process asks here first, whoever makes it (one owner, one budget:
+// BudgetRules, ngx_budget.h). charge: `n` counted when there is room (true); false: nothing counted, the caller waits
+// (`wait`: which limit), what it runs stays. charge false: the room looked at only. One line when a wait starts.
+// dlaa: DLAA features (render = output), never held by the session's limit (DLAA always reachable).
+// focus: a focus view's feature, which may use a creation a decision kept (creation_reserve); anything else never does
+// and leaves the last BudgetRules::modeRoom free for a focus mode.
+bool creation_budget(unsigned n, const char* who, bool charge, BudgetWait* wait = nullptr, bool dlaa = false,
+                     bool focus = false);
+// A decision (a focus mode or size sent) keeps the `n` creations it needs now, replacing what that holder kept before:
+// true when kept (the decision goes ahead), false: it waits (`wait`: which limit; one line when a wait starts). The
+// creations then use them; what isn't used in BudgetRules::holdMs is given back (a line says so).
+bool creation_reserve(BudgetUse use, unsigned n, const char* who, BudgetWait* wait = nullptr, bool dlaa = false);
+// What `use` kept, given back (a decision superseded or not needing it); `why` for its line (none when nothing kept).
+void creation_give_back(BudgetUse use, const char* why);
+struct BudgetState {
+    uint32_t made = 0, thisMinute = 0;
+    BudgetRules rules;
+    uint32_t held = 0;  // kept by decisions, not made yet
+};
+BudgetState budget_state();
+void budget_reset_for_tests(const BudgetRules& rules);  // (the tests) emptied, with these rules
+// The device's adapter's video memory: this process's usage and the OS's budget for it (false: not known).
+bool video_memory(ID3D12Device* device, uint64_t& usage, uint64_t& budget);
+// About what a feature of ours took at its creation (the adapter's usage before and after it; 0: not known; NGX may
+// take more at its first evaluation).
+uint64_t feature_bytes(const Feature* f);
 // The live periphery: the game's own DLSS evaluations run on the region of its eye targets in use (lw | lh << 16 |
 // ew << 32 | eh << 48: each eye drawn lw x lh of its ew x eh, eye 1 right beside eye 0; 0: off), by a feature of ours
 // of that size in place of the game's.
@@ -104,6 +145,21 @@ void set_eye_live(uint64_t packed);
 // With it, when the game upscales: the region at the output size, ow | oh << 16 | outW << 32 | outH << 48 (0: the
 // output x the same share as the render size).
 void set_eye_live_out(uint64_t packed);
+// Live eyes with the game's own DLSS (live_dlss.h): `region` answers the region the game's work on a list is drawn
+// with (the core's list_eye_region; false: not known). While a region below the launch size is drawn for one of the
+// game's evaluations, the evaluate detour tells NGX the jitter in the region's pixels (and the vectors' scale when
+// they are in uv), a reset on the evaluation the region changed for, and puts the game's values back after its call.
+// No feature of ours, no handle swapped. Null: off (the game's evaluations as before).
+using LiveRegionOf = bool (*)(ID3D12GraphicsCommandList* list, live_dlss::Region& out);
+void set_live_region(LiveRegionOf region);
+struct LiveDlssStats {
+    uint64_t evaluations = 0;          // the game's evaluations seen with `region` set
+    uint64_t live = 0;                 // ... drawn with a region below the launch size
+    uint64_t corrected = 0;            // ... whose jitter NGX was told in the region's pixels
+    uint64_t resets = 0;               // ... told a reset for a region change
+    uint64_t mvUv = 0, mvUnknown = 0;  // live evaluations whose vectors' scale was uv (put right), or not understood
+};
+LiveDlssStats live_dlss_stats();
 // False once NGX has been shut down since the feature was made (the game does that on an upscaling change): the
 // feature is dead and must be made again.
 bool alive(const Feature* f);

@@ -148,6 +148,9 @@ const NVSDK_NGX_Handle* eye_feature(ID3D12GraphicsCommandList* l, const NVSDK_NG
     if (g.preset == want)
         return g.ours ? g.ours : h;
     NVSDK_NGX_Handle* created = nullptr;
+    const bool eyeDlaa = feature_is_dlaa(g.info.width, g.info.height, g.info.outWidth, g.info.outHeight);
+    if (want != g.basePreset && !creation_budget(1, "the eyes' preset", true, nullptr, eyeDlaa))
+        return g.ours ? g.ours : h;  // (the one budget: tried again at a later evaluation, what runs stays)
     if (want != g.basePreset) {
         const LifeShared life;  // a shutdown on another thread must not free NGX under the create
         Bag* b = nullptr;
@@ -257,6 +260,8 @@ const NVSDK_NGX_Handle* live_feature(ID3D12GraphicsCommandList* l, const NVSDK_N
         return g.live;
     if (g.liveW == w && g.liveH == hgt && g.liveOutW == ow && g.liveOutH == oh && g.livePreset == want)
         return nullptr;  // refused at this size before: not tried again until it changes
+    if (!creation_budget(1, "the live periphery", true))
+        return nullptr;  // (the one budget: the game's own evaluation runs, tried again once there is room)
     NVSDK_NGX_Handle* created = nullptr;
     Bag* b = nullptr;
     life_enter();

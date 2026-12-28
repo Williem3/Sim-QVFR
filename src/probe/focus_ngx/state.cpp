@@ -115,6 +115,21 @@ unsigned get_ui(const Bag* b, const char* k) {
     unsigned v = 0;
     return ok(b->Get(k, &v)) ? v : 0;
 }
+int get_i(const Bag* b, const char* k, bool* has) {
+    int v = 0;
+    const bool h = ok(b->Get(k, &v));
+    if (has)
+        *has = h;
+    return h ? v : 0;
+}
+float get_f(const Bag* b, const char* k, bool* has) {
+    float v = 0;
+    const bool h = ok(b->Get(k, &v));
+    if (has)
+        *has = h;
+    return h ? v : 0;
+}
+OptimalFn optimalOriginal = nullptr;
 
 }  // namespace focus_ngx_impl
 

@@ -11,9 +11,28 @@ void set_periphery_mip(float eyeLevels);
 void set_rain_switches(bool flagsWidth, bool oitComposite);
 // [experiment] ace_multiview_flags_eyes_game (live): d3d12_multiview.h's.
 void set_flags_eyes_game(bool on);
+// [experiment] ace_multiview_live_slice1 (live): d3d12_multiview.h's.
+void set_live_slice1(bool on);
+// [experiment] ace_multiview_live_census (live): d3d12_multiview.h's.
+void set_live_census(bool on);
+// [experiment] ace_multiview_live_compute_pass (live): d3d12_multiview.h's.
+void set_live_compute_pass(bool on);
+// [experiment] ace_multiview_live_holds_off (live): d3d12_multiview.h's.
+void set_live_holds_off(bool on);
+// [experiment] ace_multiview_resolve_census, _msaa_trace, _live_slice1_msaa (live): d3d12_multiview.h's.
+void set_resolve_census(bool on);
+void set_msaa_trace(bool on);
+void set_live_slice1_msaa(bool on);
+void set_focus_textures_msaa(bool on);
+// [experiment] ace_multiview_shadow_dump (live): d3d12_multiview.h's.
+void set_shadow_dump(bool on);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);
 void set_flags_fixes(bool wholeClear, bool twoViewports);
+// [experiment] ace_multiview_focus_group (live): d3d12_multiview.h's.
+void set_focus_group(bool on);
+// [experiment] ace_multiview_focus_upscale, _focus_jitter, _focus_mip (live): d3d12_multiview.h's.
+void set_focus_quality_keys(bool upscale, bool jitter, bool mip);
 
 }  // namespace simqvfr::mv12

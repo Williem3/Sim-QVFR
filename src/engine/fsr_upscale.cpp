@@ -558,6 +558,30 @@ View12* create12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeig
     return v;
 }
 
+bool memory12(ID3D12Device* device, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
+              unsigned outputHeight, bool depthInverted, bool hdr, uint64_t& bytes, unsigned& result) {
+    bytes = 0;
+    result = FFX_API_RETURN_ERROR;
+    if (!d12.started || !device || !rt.ffx.Query || !renderWidth || !renderHeight || !outputWidth || !outputHeight)
+        return false;
+    FfxApiEffectMemoryUsage usage{};
+    ffxQueryDescUpscaleGetGPUMemoryUsageV2 q{};
+    q.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2;
+    q.device = device;
+    q.maxRenderSize = {renderWidth, renderHeight};
+    q.maxUpscaleSize = {outputWidth, outputHeight};
+    q.flags = (hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u) |
+              (depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);  // (create12's)
+    q.gpuMemoryUsageUpscaler = &usage;
+    ffxOverrideVersion over{};  // (the provider create12 asks for)
+    over.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    over.versionId = s.overrideId;
+    q.header.pNext = s.overrideId ? &over.header : nullptr;
+    result = rt.ffx.Query(nullptr, &q.header);
+    bytes = usage.totalUsageInBytes;
+    return result == FFX_API_RETURN_OK && bytes != 0;
+}
+
 bool evaluate12(ID3D12GraphicsCommandList* list, View12* v, const Resources12& res, const Evaluation& e,
                 unsigned& result) {
     result = FFX_API_RETURN_ERROR;
@@ -612,6 +636,13 @@ void collect12(unsigned long long frame) {
     }
 }
 
+unsigned due12(unsigned long long frame) {
+    std::lock_guard<std::mutex> lock(d12.lock);
+    unsigned n = 0;
+    for (const View12* v : d12.retired) n += v->retireAt <= frame ? 1u : 0u;
+    return n;
+}
+
 }  // namespace simqvfr::fsr
 
 #else  // no FSR SDK headers in this build
@@ -656,12 +687,20 @@ View12* create12(ID3D12Device*, unsigned, unsigned, unsigned, unsigned, bool, bo
     result = 0;
     return nullptr;
 }
+bool memory12(ID3D12Device*, unsigned, unsigned, unsigned, unsigned, bool, bool, uint64_t& bytes, unsigned& result) {
+    bytes = 0;
+    result = 0;
+    return false;
+}
 bool evaluate12(ID3D12GraphicsCommandList*, View12*, const Resources12&, const Evaluation&, unsigned& result) {
     result = 0;
     return false;
 }
 void release12(View12*, unsigned long long) {}
 void collect12(unsigned long long) {}
+unsigned due12(unsigned long long) {
+    return 0;
+}
 
 }  // namespace simqvfr::fsr
 

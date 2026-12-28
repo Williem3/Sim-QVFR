@@ -295,6 +295,12 @@ struct MenuLaunch {
     // size, quad/output_density.h); above it the density only antialiases. 0: no such cap (the runtime composes).
     double outputCap = 0;
     bool apiDlss = false;  // the API path with DLSS: the two presets on the settings page ([dlss] eye_preset, focus_preset)
+    // The API path on the core's multi-view service (ACE's Four views): its Focus views mode live (MenuFocusMode says
+    // what runs), a preset applies a moment after it is picked, its periphery at the launch size until the next launch.
+    bool apiMultiView = false;
+    // ... with the core's live eyes offered (the key and the mod's opt-in): the periphery live from its launch size down
+    // (above it at the next launch); SettingsMenu::peripheryHold says when the launch size holds anyway, and why.
+    bool peripheryDown = false;
     // The game's adapter makes QVFR at the D3D11 level (GameAdapter::adapter_qvfr: RF2) and the menu steers it: periphery,
     // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
     // helmet or optimizer (the layer has no views of its own there).
@@ -310,6 +316,58 @@ struct MenuMod {
     std::vector<mod_api::ModSetting> settings;
     mod_api::ModValues values;  // by key (mod_api::mod_values)
 };
+// ACE's Four views: what the Focus views mode does now (layer/menu.cpp, from the core's state each draw). A mode below
+// DLAA runs only when `off` is None; else the focus views are drawn at DLAA for the reason named.
+enum class FocusModeOff : uint8_t {
+    None,             // drawn at the mode's share, upscaled to the size asked
+    Unknown,          // nothing decided yet (no frame)
+    ModNotAsked,      // the game's mod hasn't sent this mode (still settling, or a mod without it)
+    Refused,          // NVIDIA DLSS refused this mode's feature: DLAA until another mode is picked
+    KeyOff,           // [experiment] ace_multiview_focus_upscale=0
+    TexturesOff,      // [experiment] ace_multiview_focus_textures=0
+    TexturesRefused,  // focus textures refused or not made (memory)
+    Msaa,             // the game's anti-aliasing is MSAA
+    NoFocusAa,        // no DLSS on the focus views (the game's FSR, or its DLSS off)
+    Settling,         // starting: the focus views' DLSS runs a second first, or their textures are being made
+    Backoff,          // the focus views' DLSS stopped and came back: a wait before the lower mode again
+    Capped,           // the lower mode left too often this minute or session: DLAA (protects NVIDIA's driver)
+    TooSmall,         // the focus views too small to draw smaller
+    Waiting,          // the mode asked waits for the mod's budget on its DLSS creations: the mode before still runs
+};
+struct MenuFocusMode {
+    FocusModeOff off = FocusModeOff::Unknown;
+    int drawnW = 0, drawnH = 0, outW = 0, outH = 0;  // a focus view as drawn and as output (0: not known)
+    int waitWhy = 0;  // Waiting: 1 this minute's limit, 2 this session's (until the next launch); +4 the focus size
+    // The game's anti-aliasing as the core sees it (multisampled eye rooms) or the mod says (SqvfrFocusDlssState::gameAa):
+    // under MSAA the row shows it and can't be changed, under FSR the held note says what is drawn. Unknown: as before.
+    // FsrNative: the game's FSR handed to the core's focus AA at Native AA (the modes run, FSR upscales: the notes say
+    // FSR, never DLAA); FsrBelow: handed but below Native AA (the focus views stop: the note says to set Native AA).
+    enum class GameAa : uint8_t { Unknown, Dlss, Msaa, Fsr, FsrNative, FsrBelow } gameAa = GameAa::Unknown;
+    // The focus views drawn smaller than asked (no focus textures: at most the eye's size), the size asked a view.
+    bool capped = false;
+    bool capMsaa = false;  // the cap's reason the game's MSAA (focus textures under MSAA off): else memory or another
+    int askedW = 0, askedH = 0;
+    int densitySent = 0;  // the focus density (percent) the core was last given (0: not known): "(N% now)" only for it
+};
+// ACE's Four views with live eyes (MenuLaunch::peripheryDown): why the periphery keeps its launch size now (layer/menu.cpp,
+// from the core's hold and the mod's reason each draw). None: drawn at the size asked.
+enum class PeripheryHold : uint8_t {
+    None,
+    Starting,          // no frame taken yet, or the focus textures for the smaller region being made
+    ModPasses,         // the mod: the game's own passes aren't resized for a smaller region yet
+    ModMsaa,           // the mod: the game's MSAA
+    ModFsr,            // the mod: the game's FSR
+    Framegen,          // frame generation (the core's or the mod's reason)
+    Mod,               // the mod holds it, no reason given (a mod built before it says)
+    FocusTexturesOff,  // [experiment] ace_multiview_focus_textures=0
+    Pass,              // a pass that can't draw smaller ran (the log names it): until the periphery is asked again
+    ConstRoom,         // the game's patched constants ran out of room: until asked again
+    NoSet,             // the focus textures the region needs couldn't be made
+    ModDlssMode,       // the mod: the game's DLSS in a mode below DLAA
+    ModNoDlss,         // the mod: no DLSS evaluation of the game's seen yet
+    PassStill,         // a pass with no rule ran (the log names it): held until the game's graphics settings change
+};
+
 // Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
 bool menu_mod_has_page(const MenuMod& mod);
 
@@ -331,6 +389,8 @@ struct SettingsMenu {
     // (the periphery under native quad views couldn't be graded), 2 not applied in this mode (focus_layer).
     int colorState = 0;
     std::wstring dlssState;  // the API path: what DLSS runs on the periphery and the focus views (empty: nothing to say)
+    PeripheryHold peripheryHold = PeripheryHold::None;  // MenuLaunch::peripheryDown: why the launch size holds now
+    MenuFocusMode focusMode;   // ACE's Four views: what the Focus views mode does now
     std::wstring dlssWaiting;  // why the own DLSS isn't running though on (GameAdapter::qvfr_dlss_waiting; translated)
     std::wstring notice;  // a passing message under the title of any page (a CPU capture running or done; empty: none)
     // The frame times beside the title (osd_menu_line; with the overlay off, how to see them), and whether they're over
@@ -401,6 +461,9 @@ struct MenuFit {
     // Asked other than the launch's in a game whose periphery waits for its next start (MenuLaunch::peripheryNextStart:
     // Assetto Corsa): the launch's in effect until then (smaller asks too; a larger one is capped by the fit already).
     bool peripheryHeld = false;
+    // ACE's Four views: the core draws the focus smaller than asked (MenuFocusMode's cap, for the density it was given):
+    // focusWidth/Height and densityX/Y are what it draws (the stats'), the asked value stays the menu's.
+    bool focusCoreCapped = false;
     double periphery = 0, focusWidth = 0, focusHeight = 0;  // in effect
     double densityX = 0, densityY = 0;                      // in effect, percent of native
     double wantFocusWidth = 0, wantFocusHeight = 0;         // density x box

@@ -30,6 +30,7 @@
 #include "games/qvfr_off.h"
 #include "layer/framegen.h"
 #include "engine/d3d12_multiview.h"
+#include "games/ace/focus_quality.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"

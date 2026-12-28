@@ -101,10 +101,23 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvFlagsWidth = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_width", 1, ini) != 0;
     l.mvOitComposite = GetPrivateProfileIntW(L"experiment", L"ace_multiview_oit_composite", 1, ini) != 0;
     l.mvFlagsEyesGame = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_eyes_game", 1, ini) != 0;
+    l.mvLiveSlice1 = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1", 1, ini) != 0;
+    l.mvLiveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_census", 0, ini) != 0;
+    l.mvLiveComputePass = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_compute_pass", 1, ini) != 0;
+    l.mvLiveHoldsOff = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_holds_off", 0, ini) != 0;
+    l.mvResolveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_resolve_census", 0, ini) != 0;
+    l.mvMsaaTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_trace", 0, ini) != 0;
+    l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 1, ini) != 0;
+    l.mvFocusTexturesMsaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures_msaa", 1, ini) != 0;
+    l.mvShadowDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_shadow_dump", 0, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
     l.mvFlagsTwoVp = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_two_viewports", 0, ini) != 0;
+    l.mvFocusGroup = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_group", 1, ini) != 0;
+    l.mvFocusUpscale = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_upscale", 1, ini) != 0;
+    l.mvFocusJitter = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_jitter", 1, ini) != 0;
+    l.mvFocusMip = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_mip", 1, ini) != 0;
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
     if (features.showcase)
@@ -182,6 +195,16 @@ std::atomic<int> sweepDensity{0};  // the scripted size sweep's focus density (q
 }  // namespace
 
 void size_sweep_density(int percent) { sweepDensity.store(percent); }
+
+namespace {
+std::atomic<int> densitySent{0};
+}
+void live_density_sent(int percent) {
+    densitySent.store(percent, std::memory_order_relaxed);
+}
+int live_density_sent() {
+    return densitySent.load(std::memory_order_relaxed);
+}
 
 Views4Sizes views4_sizes(const wchar_t* ini, double focusFraction, double focusFractionY) {
     const double eyeScale = ini_int(ini, kEyeScale) / 100.0;
@@ -620,7 +643,18 @@ void load_experiment() {
     mv12::set_periphery_mip(settings.peripheryDetail);  // (stored for the multi-view service; live from here on)
     mv12::set_rain_switches(settings.mvFlagsWidth, settings.mvOitComposite);
     mv12::set_flags_eyes_game(settings.mvFlagsEyesGame);
+    mv12::set_live_slice1(settings.mvLiveSlice1);
+    mv12::set_live_census(settings.mvLiveCensus);
+    mv12::set_live_compute_pass(settings.mvLiveComputePass);
+    mv12::set_live_holds_off(settings.mvLiveHoldsOff);
+    mv12::set_resolve_census(settings.mvResolveCensus);
+    mv12::set_msaa_trace(settings.mvMsaaTrace);
+    mv12::set_live_slice1_msaa(settings.mvLiveSlice1Msaa);
+    mv12::set_focus_textures_msaa(settings.mvFocusTexturesMsaa);
+    mv12::set_shadow_dump(settings.mvShadowDump);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
+    mv12::set_focus_group(settings.mvFocusGroup);
+    mv12::set_focus_quality_keys(settings.mvFocusUpscale, settings.mvFocusJitter, settings.mvFocusMip);
     mv12::set_ghost_probe(settings.mvGhostProbe);
     mv12::set_ghost_bisect(settings.mvGhostBisect);
     experiment.colorGrade = color_grade_bits(settings.color);
@@ -717,6 +751,7 @@ void load_experiment() {
     // (set at launch: ACE sizes its targets once); the focus views take focus_percent and focus_density.
     if (experiment.replayCompose) {
         experiment.eyeScale = sizes.outer;
+        live_density_sent(static_cast<int>(std::lround(sizes.density * 100)));
         logf("experiment: API path: ACE's two eyes at the periphery's %.0f%% of the native eye; focus views %.0f%% x %.0f%% "
              "of the native eye (box %.0f%%, density from focus_density)",
              sizes.outer * 100, sizes.focus * 100, sizes.focus * 100, experiment.focusFraction.load() * 100);
@@ -782,6 +817,7 @@ void load_experiment() {
     runtime_info(L"launch_outer", std::to_wstring(std::lround((experiment.views4 ? sizes.outer : experiment.eyeScale) * 100)));
     runtime_info(L"launch_focus_width", std::to_wstring(std::lround(sizes.focus * 100)));
     runtime_info(L"launch_focus_height", std::to_wstring(std::lround(sizes.focusHeight * 100)));
+    runtime_info(L"launch_periphery_live", L"1");  // (0 once ACE's Four views run: frame.cpp)
     {
         const FovCrop& c = launchCrop;
         const auto percent = [](double share) { return std::to_wstring(std::lround(share * 100)); };

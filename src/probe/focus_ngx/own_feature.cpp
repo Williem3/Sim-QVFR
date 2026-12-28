@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 
+#include "../../engine/d3d12_multiview_logic.h"
 #include "../../log.h"
 
 #if defined(SIM_QVFR_NGX)
@@ -20,7 +21,11 @@ struct Feature {
     NVSDK_NGX_Handle* handle = nullptr;
     Bag* bag = nullptr;
     uint64_t generation = 0;  // NGX's lifetime it was made in
+    uint64_t bytes = 0;       // about what its creation took (the adapter's usage before and after)
 };
+uint64_t feature_bytes(const Feature* f) {
+    return f ? f->bytes : 0;
+}
 
 State state() {
     const CreateInfo c = create_info();
@@ -46,20 +51,38 @@ State state() {
 }
 
 Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, int extraFlags, unsigned outWidth,
-              unsigned outHeight) {
+              unsigned outHeight, bool* overBudget) {
+    if (overBudget) *overBudget = false;
     if (!outWidth || !outHeight) {
         outWidth = width;
         outHeight = height;
     }
-    // the mode by the ratio (NGX refuses UltraQuality: the LMU work), DLAA at render = output
-    const double ratio = static_cast<double>(width) / outWidth;
-    const int mode = (width == outWidth && height == outHeight) ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA)
-                     : ratio >= 0.62                            ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality)
-                     : ratio >= 0.54                            ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced)
-                                                                : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    // The mode by both sizes (NGX refuses UltraQuality: the LMU work), DLAA at render = output; none (sizes no mode
+    // takes: too small, or not one share both ways) never reaches NGX.
+    const char* notMode = nullptr;
+    const mv12::UpscalePair pair = mv12::upscale_pair(width, height, outWidth, outHeight, notMode);
+    if (pair == mv12::UpscalePair::kNone) {
+        static std::atomic<int> notModeLogged{0};
+        if (notModeLogged.fetch_add(1) < 8)
+            logf("focus dlss: our feature %ux%u -> %ux%u not made: %s (NGX not asked)", width, height, outWidth,
+                 outHeight, notMode);
+        return nullptr;
+    }
+    const int mode = pair == mv12::UpscalePair::kDlaa       ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA)
+                     : pair == mv12::UpscalePair::kQuality  ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality)
+                     : pair == mv12::UpscalePair::kBalanced ? static_cast<int>(NVSDK_NGX_PerfQuality_Value_Balanced)
+                                                            : static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxPerf);
     if (!hooked.load())
         return nullptr;
+    if (!creation_budget(1, "a focus feature", true, nullptr, pair == mv12::UpscalePair::kDlaa, true)) {  // (waits)
+        if (overBudget) *overBudget = true;
+        return nullptr;
+    }
     const CreateInfo c = create_info();
+    ID3D12Device* device = nullptr;
+    uint64_t usedBefore = 0, budgetBytes = 0;
+    if (list && SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && !video_memory(device, usedBefore, budgetBytes))
+        usedBefore = 0;
     auto* f = new Feature;
     life_enter();
     f->generation = generation.load();
@@ -89,6 +112,9 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
                 b->Set(kPresetKeys[i], c.presets[i]);
         }
         r = createOriginal(list, NVSDK_NGX_Feature_SuperSampling, b, &f->handle);
+        uint64_t usedAfter = 0;
+        if (usedBefore && video_memory(device, usedAfter, budgetBytes) && usedAfter > usedBefore)
+            f->bytes = usedAfter - usedBefore;
         static std::atomic<int> refusedLogged{0};  // (a caller retrying a refused creation: the first few logged)
         const bool created = ok(r) && f->handle;
         if (created || refusedLogged.fetch_add(1) < 8)
@@ -104,6 +130,7 @@ Feature* make(ID3D12GraphicsCommandList* list, unsigned width, unsigned height, 
             logf("focus dlss: NGX parameters not allocated (0x%08x)", static_cast<unsigned>(r));
     }
     life_leave();
+    if (device) device->Release();
     if (!ok(r) || !f->handle) {
         release(f);
         return nullptr;
@@ -144,6 +171,49 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
     return true;
 }
 
+bool optimal_query(Feature* f, unsigned outW, unsigned outH, int quality, OptimalAnswer& a) {
+    a = {};
+    const LifeShared life;  // (a shutdown would free the bag)
+    if (!f || !f->bag || f->generation != generation.load() || !optimalOriginal || !outW || !outH) return false;
+    Bag* b = f->bag;
+    const char* const uiKeys[] = {NVSDK_NGX_Parameter_Width,
+                                  NVSDK_NGX_Parameter_Height,
+                                  NVSDK_NGX_Parameter_OutWidth,
+                                  NVSDK_NGX_Parameter_OutHeight,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width,
+                                  NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height};
+    // Only the keys set before the call are put back (Get says whether one is). NGX's bag can't remove a key, so one
+    // the call set for the first time (the dynamic range, RTXValue, Sharpness: answers, never read by an evaluation)
+    // keeps the query's value.
+    unsigned saved[8] = {};
+    bool had[8] = {};
+    for (int i = 0; i < 8; ++i) had[i] = ok(b->Get(uiKeys[i], &saved[i]));
+    bool hadQuality = false, hadRtx = false, hadSharp = false;
+    const int savedQuality = get_i(b, NVSDK_NGX_Parameter_PerfQualityValue, &hadQuality),
+              savedRtx = get_i(b, NVSDK_NGX_Parameter_RTXValue, &hadRtx);
+    const float savedSharp = get_f(b, NVSDK_NGX_Parameter_Sharpness, &hadSharp);
+    b->Set(NVSDK_NGX_Parameter_Width, outW);
+    b->Set(NVSDK_NGX_Parameter_Height, outH);
+    b->Set(NVSDK_NGX_Parameter_PerfQualityValue, quality);
+    b->Set(NVSDK_NGX_Parameter_RTXValue, 0);
+    const NVSDK_NGX_Result r = optimalOriginal(b);  // (NGX's own, not our detour)
+    a.result = static_cast<int>(r);
+    if (ok(r)) {
+        a.w = get_ui(b, NVSDK_NGX_Parameter_OutWidth), a.h = get_ui(b, NVSDK_NGX_Parameter_OutHeight);
+        a.maxW = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width);
+        a.maxH = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height);
+        a.minW = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width);
+        a.minH = get_ui(b, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height);
+    }
+    for (int i = 0; i < 8; ++i)
+        if (had[i]) b->Set(uiKeys[i], saved[i]);
+    if (hadQuality) b->Set(NVSDK_NGX_Parameter_PerfQualityValue, savedQuality);
+    if (hadRtx) b->Set(NVSDK_NGX_Parameter_RTXValue, savedRtx);
+    if (hadSharp) b->Set(NVSDK_NGX_Parameter_Sharpness, savedSharp);
+    return ok(r);
+}
 bool evaluate(ID3D12GraphicsCommandList* list, Feature* f, const Inputs& in) {
     // held from the generation check to the end of the evaluation: a shutdown in between would free the bag and handle
     const LifeShared life;
