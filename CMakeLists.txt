@@ -997,6 +997,13 @@ target_include_directories(lmu_focus_post_roles_test PRIVATE src ${THIRD_PARTY}/
 target_compile_definitions(lmu_focus_post_roles_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_focus_post_roles_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_focus_post_roles_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Offline check of LMU MVR's view clip (overlays moved by the DLSS jitter kept in each view's rectangle) on a WARP device
+# (tests/lmu_view_clip_test.cpp).
+sim_qvfr_test(lmu_view_clip_test tests/lmu_view_clip_test.cpp)
+target_include_directories(lmu_view_clip_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(lmu_view_clip_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_view_clip_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_view_clip_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the shared D3D11 state guard on a WARP device (tests/d3d11_state_test.cpp).
 sim_qvfr_test(d3d11_state_test tests/d3d11_state_test.cpp)

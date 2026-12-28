@@ -321,6 +321,10 @@ void mvr_replay_lists_plain(bool on) {
                          : "AS BEFORE THE FIX (the two views as they were, their calls handled as the game's)");
 }
 
+void mvr_test_view_clip(bool on) {
+    g.viewClip.store(on, std::memory_order_relaxed);
+}
+
 void mvr_pass_end(int pass) {
     if (!g.context || g.pass < 0)
         return;

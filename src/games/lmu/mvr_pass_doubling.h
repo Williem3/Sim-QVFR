@@ -81,7 +81,7 @@ void doubled_draw(ID3D11DeviceContext* context, ID3D11InputLayout* layout, ID3D1
 // The game's draw H in a pass as it reaches d3d11: doubled with instancing while two views are on (its layout
 // allowing), else as it was; a draw that can't be doubled with the game's own shader, into the eye's viewport alone.
 template <int H, typename... A>
-void game_draw(ID3D11DeviceContext* context, A... a) {
+void game_draw_views(ID3D11DeviceContext* context, A... a) {
     if (!(g.instanced && g.on && ours(context))) {
         call_real<H>(context, a...);
         return;
@@ -97,6 +97,16 @@ void game_draw(ID3D11DeviceContext* context, A... a) {
     }
     if (layout)
         layout->Release();
+}
+
+// game_draw_views, inside each view's own rectangle while the viewports are an overlay's moved by the jitter
+// (mvr_pass_view_clip.h).
+template <int H, typename... A>
+void game_draw(ID3D11DeviceContext* context, A... a) {
+    ViewClip clip;
+    const bool clipped = view_clip_armed(context) && view_clip_begin(context, g.clipRects, g.appliedVps, clip);
+    game_draw_views<H>(context, a...);
+    if (clipped) view_clip_end(context, clip);
 }
 
 // mvr_ui_mips: for the panel's canvas `canvas` (the draw's pixel shader input 0), a copy of it with its mips, made once a
@@ -316,8 +326,13 @@ bool double_outside(ID3D11DeviceContext* context, A... a) {
     bool doubled = false;
     if (g.instanced || g.twoViews(context, true) == 0) {
         const D3D11_VIEWPORT first = overlay_viewport(eye, v, vps[0]);
-        const D3D11_VIEWPORT two[2] = {unshifted(first, v.overlayShift[0]),
-                                       unshifted(focus_viewport_of(v, first, true), v.overlayShift[1])};
+        const D3D11_VIEWPORT focus = focus_viewport_of(v, first, true);
+        const D3D11_VIEWPORT two[2] = {unshifted(first, v.overlayShift[0]), unshifted(focus, v.overlayShift[1])};
+        // Moved by the jitter, each view's own rectangle clips it (mvr_pass_view_clip.h).
+        const D3D11_RECT own[2] = {view_clip_rect(first), view_clip_rect(focus)};
+        ViewClip clip;
+        const bool clipped = views_moved(v.overlayShift) && g.viewClip.load(std::memory_order_relaxed) &&
+                             view_clip_begin(context, own, two, clip);
         ID3D11ShaderResourceView* canvas = nullptr;
         context->PSGetShaderResources(0, 1, &canvas);
         ID3D11ShaderResourceView* mipped = ui_canvas_with_mips(context, canvas);
@@ -334,6 +349,7 @@ bool double_outside(ID3D11DeviceContext* context, A... a) {
             if (g.twoViews(context, false) != 0)
                 stereo_off_failed("after an overlay's doubled draw");
         }
+        if (clipped) view_clip_end(context, clip);
         realVSSetShader(context, vs, instanceCount ? instances : nullptr, instanceCount);
         realRSSetViewports(context, n, vps);
         if (mipped)

@@ -161,9 +161,12 @@ void STDMETHODCALLTYPE undoubled_draw(ID3D11DeviceContext* context, A... a) {
                       "counted from now on)",
                       g.pass, kHookName[H]);
     }
+    ViewClip clip;  // into the eye's viewport alone, moved by the jitter for an overlay: inside its own rectangle
+    const bool clipped = view_clip_armed(context) && view_clip_begin(context, g.clipRects, g.appliedVps, clip);
     realVSSetShader(context, g.gameVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
     call_real<H>(context, a...);
     realVSSetShader(context, g.boundVs, g.instanceCount ? g.instances : nullptr, g.instanceCount);
+    if (clipped) view_clip_end(context, clip);
 }
 
 void read_bindings();
