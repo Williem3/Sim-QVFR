@@ -126,6 +126,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveReadFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_read_fix", 1, ini) != 0;
     l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 1, ini) != 0;
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
+    l.mvLivePatchAhead = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead", 0, ini) != 0;
     l.mvLiveTileFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_fix", 1, ini) != 0;
     l.mvLiveTileWipe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_wipe", 0, ini) != 0;
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
@@ -675,6 +676,7 @@ void load_experiment() {
     mv12::set_live_read_fix(settings.mvLiveReadFix);
     mv12::set_live_mirror_fix(settings.mvLiveMirrorFix);
     mv12::set_focus_hold_size(settings.mvFocusHoldSize);
+    mv12::set_live_patch_ahead(settings.mvLivePatchAhead);
     mv12::set_live_tile_fix(settings.mvLiveTileFix);
     mv12::set_live_tile_wipe(settings.mvLiveTileWipe);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);

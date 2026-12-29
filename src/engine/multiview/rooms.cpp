@@ -3,6 +3,7 @@
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
+#include "engine/multiview/live_ahead.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -181,6 +182,7 @@ HRESULT STDMETHODCALLTYPE committedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
     if (SUCCEEDED(hr) && out && desc) {
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hp ? hp->Type : D3D12_HEAP_TYPE(0));
     }
     return hr;
 }
@@ -197,6 +199,7 @@ HRESULT STDMETHODCALLTYPE committed1Hook(ID3D12Device4* d, const D3D12_HEAP_PROP
     if (SUCCEEDED(hr) && out && desc) {
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hp ? hp->Type : D3D12_HEAP_TYPE(0));
     }
     return hr;
 }
@@ -213,6 +216,7 @@ HRESULT STDMETHODCALLTYPE committed2Hook(ID3D12Device8* d, const D3D12_HEAP_PROP
     if (SUCCEEDED(hr) && out && desc) {
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hp ? hp->Type : D3D12_HEAP_TYPE(0));
     }
     return hr;
 }
@@ -228,7 +232,10 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
                 [&] { return committed3Original(d, hp, hf, x, layout, cv, ps, nf, formats, riid, out); });
         });
     // (live eyes' copy bounds: a buffer made with an initial layout counts as the others do; DESC1 starts as DESC)
-    if (SUCCEEDED(hr) && out && desc) live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));
+    if (SUCCEEDED(hr) && out && desc) {
+        live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hp ? hp->Type : D3D12_HEAP_TYPE(0));
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 offset, const D3D12_RESOURCE_DESC* desc,
@@ -239,6 +246,7 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     if (SUCCEEDED(hr) && out && desc) {
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE(0));
     }
     if (SUCCEEDED(hr) && room_wanted(desc, D3D12_HEAP_FLAG_NONE, _ReturnAddress()) && say(kSayPlaced, 8))
         logf(

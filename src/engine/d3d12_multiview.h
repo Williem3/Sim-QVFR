@@ -908,6 +908,13 @@ bool focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh);
 void set_focus_hold_size(bool on);
 uint64_t focus_held_frames();
 void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
+// [experiment] ace_multiview_live_patch_ahead (live, 0 by default): a live constant patch whose source is in an upload
+// heap made in a list of ours run right before the game's list, all of its patches under one barrier pair, not between
+// its draws; others in place. Each list takes the key at its first patch. "d3d12 multiview: live eyes: patches by
+// source last second: ..." (with the key either way). (the tests) our list after the game's (the control); counts.
+void set_live_patch_ahead(bool on);
+void live_ahead_after_for_tests(bool on);
+void live_ahead_counts(uint64_t& ahead, uint64_t& inPlace, uint64_t& preLists, uint64_t& upload);
 // (the tests) the mirror passes drawn so far; the control: our compute state left bound after the pass.
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);

@@ -255,7 +255,8 @@ void live_apply(const LiveSettings& l) {
     mv12::set_live_mask_fix(l.mvLiveMaskFix);  // (its line once a frame used it: "... live mask fix: in force")
     mv12::set_live_read_fix(l.mvLiveReadFix);  // (its line once a frame used it: "... live read fix: in force")
     mv12::set_live_mirror_fix(l.mvLiveMirrorFix);
-    mv12::set_focus_hold_size(l.mvFocusHoldSize);  // (logs a change itself: "... focus textures: hold size")  // (its line on each change: "... live mirror fix: in force")
+    mv12::set_focus_hold_size(l.mvFocusHoldSize);  // (logs a change itself: "... focus textures: hold size")
+    mv12::set_live_patch_ahead(l.mvLivePatchAhead);  // (logs a change itself: "... live eyes: patch ahead")  // (its line on each change: "... live mirror fix: in force")
     mv12::set_live_tile_fix(l.mvLiveTileFix);  // (its line once a frame used it: "... live tile fix: in force")
     mv12::set_live_tile_wipe(l.mvLiveTileWipe);  // (its line once a dispatch used it: "... live tile wipe: in force")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)

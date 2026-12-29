@@ -24,6 +24,7 @@
 #include "engine/multiview/deferred_camera.h"
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/live_gpu_time.h"
+#include "engine/multiview/live_ahead.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -556,7 +557,8 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     // The game's whole submission as it made it, then focus_aa's deferred list (before our fence's signal: the ring
     // slots our redraw's tables use stay ours until it ran).
     const auto run = [&] {
-        executeOriginal(q, n, cmds);
+        // ([experiment] ace_multiview_live_patch_ahead: our list of patches before each list that recorded them)
+        if (!live_ahead_submit(q, n, cmds)) executeOriginal(q, n, cmds);
         aa_deferred(q, n, cmds);
     };
     if (focusCullMode.load(std::memory_order_relaxed) == 1) cull_submitted(n, cmds);  // (stage 3's order check)

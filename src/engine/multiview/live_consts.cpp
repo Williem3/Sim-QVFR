@@ -9,6 +9,7 @@
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/focus_frame.h"
 #include "engine/multiview/live_gpu_time.h"
+#include "engine/multiview/live_ahead.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -390,15 +391,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         return 0;
     }
     if (!live_gpu_ready(l)) return 0;
-    if (k.type < 0) k.type = l->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0;
-    uint32_t at = 0;
     const uint32_t slots = (rows * 16 + kLiveSlotBytes - 1) / kLiveSlotBytes;
-    if (!ring_take(s, livePatchRing[k.type], slots, at)) {
-        liveRoomShort.fetch_add(1, std::memory_order_relaxed);
-        return 0;
-    }
-    ID3D12Resource* buf = livePatchBuf[k.type].Get();
-    const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + uint64_t{at} * kLiveSlotBytes;
     const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
     uint32_t c[kLivePatchConsts] = {};
     std::memcpy(c + 0, &fa.fx, 4);
@@ -411,6 +404,22 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         c[8 + 2 * i] = p.ops[i].packed();
         c[9 + 2 * i] = p.ops[i].packedSource();
     }
+    // ([experiment] ace_multiview_live_patch_ahead: an upload heap's source patched in our list before the game's)
+    if (D3D12_GPU_VIRTUAL_ADDRESS ahead = 0; live_ahead_patch(l, s, src, rows, c, slots, ahead)) {
+        if (k.plans.empty() || k.plans.back() != k.plan) k.plans.push_back(k.plan);
+        k.uses.push_back({src, ahead, &p, rows});
+        liveCopies.fetch_add(1, std::memory_order_relaxed);
+        liveCopyBytes.fetch_add(uint64_t{rows} * 16, std::memory_order_relaxed);
+        return ahead;
+    }
+    if (k.type < 0) k.type = l->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE ? 1 : 0;
+    uint32_t at = 0;
+    if (!ring_take(s, livePatchRing[k.type], slots, at)) {
+        liveRoomShort.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    ID3D12Resource* buf = livePatchBuf[k.type].Get();
+    const D3D12_GPU_VIRTUAL_ADDRESS dst = buf->GetGPUVirtualAddress() + uint64_t{at} * kLiveSlotBytes;
     const uint32_t timed = lg_begin(l);  // (live gpu time: the patch, from the end of the work before it)
     {
         Own own;
@@ -444,6 +453,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
 // UAV write into a constant buffer between two eye calls of one list isn't seen (none in ACE's passes).
 std::atomic<uint64_t> liveCopiesStale{0};
 void live_written(ListState& s, ID3D12Resource* dst, UINT64 offset, UINT64 bytes) {
+    live_ahead_written(s, dst, offset, bytes);  // (the patches' source line: a default-heap source written in its list)
     if (!s.liveK || s.liveK->uses.empty() || !dst) return;
     const D3D12_GPU_VIRTUAL_ADDRESS va = dst->GetGPUVirtualAddress();  // (0: a texture)
     if (!va) return;

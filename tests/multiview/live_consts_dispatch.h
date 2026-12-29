@@ -13,6 +13,8 @@ void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
 void live_copy_gate(Run& r, const mv::Geometry& g,
                     const std::function<int(const char*)>& errors);  // (live_copy_holds.cpp)
 void focus_hold_gate(Run& r, const mv::Geometry& g);  // (focus_hold.cpp)
+void live_ahead_gate(Run& r, const mv::Geometry& g,
+                     const std::function<int(const char*)>& errors);  // (live_ahead.cpp)
 void live_mirror_gate(Run& r, const mv::Geometry& g,
                       const std::function<int(const char*)>& errors);  // (live_mirror.cpp)
 

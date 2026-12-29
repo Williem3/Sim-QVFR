@@ -56,15 +56,16 @@ ComPtr<ID3DBlob> compile(const char* src, const char* target) {
     return code;
 }
 
-enum Case { kNone, kSpread30, kSpread120, kTogether120, kNoBarriers120, kBarriersOnly120, kEmpty, kCases };
+enum Case { kNone, kSpread30, kSpread120, kTogether120, kNoBarriers120, kBarriersOnly120, kAhead120, kEmpty, kCases };
 constexpr const char* kNames[kCases] = {"no patches",
                                         "30 patches spread",
                                         "120 patches spread",
                                         "120 patches all before the draws",
                                         "120 spread: dispatch and switches, no barrier",
                                         "120 spread: barriers alone",
+                                        "120 in a list of ours before it (its own submission)",
                                         "no draws (the timer's own)"};
-constexpr int kPatches[kCases] = {0, 30, 120, 120, 120, 120, 0};
+constexpr int kPatches[kCases] = {0, 30, 120, 120, 120, 120, 120, 0};
 
 // One pass of every case: draws covering `size` of the target each, `loops` iterations a pixel (0: ACE's smallest
 // draws; the weight is raised until the plain list takes `aimMs`, when given).
@@ -183,11 +184,14 @@ int cost(float size, uint32_t loops, double aimMs) {
     device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue));
     UINT64 freq = 0;
     queue->GetTimestampFrequency(&freq);
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12CommandAllocator> alloc, preAlloc;
+    ComPtr<ID3D12GraphicsCommandList> list, pre;
     device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
     device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list));
     list->Close();
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&preAlloc));
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, preAlloc.Get(), nullptr, IID_PPV_ARGS(&pre));
+    pre->Close();
     ComPtr<ID3D12Fence> fence;
     device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     UINT64 fenceValue = 0;
@@ -222,6 +226,28 @@ int cost(float size, uint32_t loops, double aimMs) {
     bool ok = true;
     // One list of case `c` recorded, run and timed whole (ms; -1 when it failed).
     auto timed = [&](int c) {
+        if (c == kAhead120) {  // (our list: every patch under one barrier pair, submitted on its own first)
+            preAlloc->Reset();
+            pre->Reset(preAlloc.Get(), comp.Get());
+            pre->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {ring.Get(), 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            pre->ResourceBarrier(1, &b);
+            pre->SetComputeRootSignature(csRoot.Get());
+            const float f[4] = {0.5f, 0.75f, 2.0f, 1.0f};
+            for (int p = 0; p < kPatches[c]; ++p) {
+                pre->SetComputeRootConstantBufferView(0, src->GetGPUVirtualAddress());
+                pre->SetComputeRoot32BitConstants(1, 4, f, 0);
+                pre->SetComputeRootUnorderedAccessView(2, ring->GetGPUVirtualAddress() + 256ull * p);
+                pre->Dispatch(1, 1, 1);
+            }
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            pre->ResourceBarrier(1, &b);
+            if (FAILED(pre->Close())) return -1.0;
+            ID3D12CommandList* ps[] = {pre.Get()};
+            queue->ExecuteCommandLists(1, ps);
+        }
         alloc->Reset();
         list->Reset(alloc.Get(), gfx.Get());
         list->SetGraphicsRootSignature(gfxRoot.Get());
@@ -230,7 +256,7 @@ int cost(float size, uint32_t loops, double aimMs) {
         list->RSSetViewports(1, &v);
         list->RSSetScissorRects(1, &sc);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (c != kAhead120) list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         const int n = kPatches[c];
         const bool barriers = c != kNoBarriers120, dispatch = c != kBarriersOnly120;
         if (c == kTogether120)
@@ -239,7 +265,12 @@ int cost(float size, uint32_t loops, double aimMs) {
         const int every = n ? draws / n : 0;
         int slot = 0;
         for (int d = 0; d < draws; ++d) {
-            if (c != kTogether120 && n && d % every == every / 2 && slot < n) patch(slot++, barriers, dispatch);
+            if (c != kTogether120 && n && d % every == every / 2 && slot < n) {
+                if (c == kAhead120)  // (the draws read our copies, made before the list: nothing between them)
+                    list->SetGraphicsRootConstantBufferView(0, ring->GetGPUVirtualAddress() + 256ull * slot++);
+                else
+                    patch(slot++, barriers, dispatch);
+            }
             const float at[2] = {(d % 61) / 61.0f * (1 - size), (d / 61 % 61) / 61.0f * (1 - size)};
             uint32_t k4[4] = {};
             std::memcpy(k4, at, sizeof(at));

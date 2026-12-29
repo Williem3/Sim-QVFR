@@ -36,6 +36,8 @@ void set_live_read_fix(bool on);
 void set_live_mirror_fix(bool on);
 // [experiment] ace_multiview_focus_hold_size (live): d3d12_multiview.h's.
 void set_focus_hold_size(bool on);
+// [experiment] ace_multiview_live_patch_ahead (live): d3d12_multiview.h's.
+void set_live_patch_ahead(bool on);
 // Calls into the OpenXR runtime marked on their thread: d3d12_multiview.h's.
 void runtime_call(bool enter);
 int runtime_call_depth();  // (the tests: the marks on this thread now)

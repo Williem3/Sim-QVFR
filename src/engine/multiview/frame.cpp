@@ -33,6 +33,7 @@
 #include "engine/multiview/focus_frame.h"
 #include "engine/multiview/msaa_diag.h"
 #include "engine/multiview/live_gpu_time.h"
+#include "engine/multiview/live_ahead.h"
 #include "engine/d3d12_multiview_msaa_diag.h"
 
 namespace simqvfr::mv12 {
@@ -176,6 +177,7 @@ void live_consts_second() {
 }
 void live_second() {
     live_consts_second();
+    live_ahead_second();  // (the patches by source, and how many went ahead)
     live_upscaler_second();
     static uint64_t lastScaled = 0, lastCleared = 0;
     const uint64_t sc = liveScaledPasses.load(std::memory_order_relaxed),

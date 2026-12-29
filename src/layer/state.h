@@ -381,6 +381,7 @@ struct LiveSettings {
     bool mvLeaveOutDump = false;
     bool mvLiveMaskFix = true;  // [experiment] ace_multiview_live_mask_fix (live, 1: on; mv12::set_live_mask_fix)
     bool mvLiveReadFix = true;  // [experiment] ace_multiview_live_read_fix (live, 1: on; mv12::set_live_read_fix)
+    bool mvLivePatchAhead = false;  // [experiment] ace_multiview_live_patch_ahead (live, 0: off; mv12::set_live_patch_ahead)
     bool mvFocusHoldSize = true;  // [experiment] ace_multiview_focus_hold_size (live, 1: on; mv12::set_focus_hold_size)
     bool mvLiveMirrorFix = true;  // [experiment] ace_multiview_live_mirror_fix (live, 1: on; mv12::set_live_mirror_fix)
     bool mvLiveTileFix = true;  // [experiment] ace_multiview_live_tile_fix (live, 1: on; mv12::set_live_tile_fix)
