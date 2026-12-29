@@ -930,6 +930,8 @@ void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType);
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
 void live_mirror_own_heap_for_tests(bool on);  // (off: no heap of our own for a list without our tail, as before)
+void live_mirror_any_hook_gen_for_tests(bool on);  // (the control: heaps taken as known though the hooks moved)
+bool state_hooks_for_tests(bool on);  // (the state hooks put in or taken out: lists begun before don't follow theirs)
 void live_mirror_opt_for_tests(bool on);  // (Options::liveMirror switched after early)
 // (the tests) the writing list's region taken as not known (list_geometry's refusal); a new session's reset on `d`
 // (what session() calls); our pass made for device `d` (the old one's objects retired; null: retired, no device); the

@@ -353,6 +353,8 @@ float4 main() : SV_Target { return c; })";
         bool unlatched = false;      // (the game's write into the image again, by a list whose region isn't known)
         bool onlyUnlatched = false;  // (... its only write this frame)
         ID3D12CommandQueue* queue = nullptr;
+        std::function<void()> beforeHeaps, beforeCopy;  // (the state hooks moved mid-list)
+        bool noDispatch = false;                        // (no game dispatch after the copy)
     };
     const D3D12_VIEWPORT vpImage{0, 0, float(W), float(H), 0, 1}, vpDrawn{0, 0, 16, 16, 0, 1};
     const D3D12_RECT scImage{0, 0, LONG(W), LONG(H)}, scDrawn{0, 0, 16, 16};
@@ -383,6 +385,7 @@ float4 main() : SV_Target { return c; })";
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             l->ResourceBarrier(1, &b);
         }
+        if (c.beforeHeaps) c.beforeHeaps();
         if (c.heaps) {
             ID3D12DescriptorHeap* hs[] = {c.heap ? c.heap : big.Get()};
             l->SetDescriptorHeaps(1, hs);
@@ -403,11 +406,12 @@ float4 main() : SV_Target { return c; })";
             l->SetPipelineState(gfxPso.Get());
             l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
+        if (c.beforeCopy) c.beforeCopy();
         D3D12_TEXTURE_COPY_LOCATION at{c.from ? c.from : image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         l->CopyTextureRegion(c.into, 0, 0, 0, &at, c.box);
         if (c.drawAfter)
             l->DrawInstanced(3, 1, 0, 0);
-        else if (c.heaps)
+        else if (c.heaps && !c.noDispatch)
             l->Dispatch(2, 2, 1);
         if (c.runtime) mv::runtime_call(false);
         l->Close();
@@ -892,6 +896,40 @@ float4 main() : SV_Target { return c; })";
             "%s\n",
             kept2Wrong, kept2Wrong > 0 ? "FAIL as it must" : "CHECK");
         check(kept2Wrong > 0, "live mirror: the control: without the heaps set back the game's dispatch goes wrong");
+        // The state hooks going in after the list began (its heaps set while they were out: not known): the copy
+        // left as it is (its own reason), the game's dispatch after it right. Control: the heaps taken as known (as
+        // before): our pass drawn and "none" set back on a list that had the game's heap.
+        Rec mid = otherHeap;
+        mid.k = 71;
+        mid.beforeHeaps = [] { mv::state_hooks_for_tests(false); };
+        mid.beforeCopy = [] { mv::state_hooks_for_tests(true); };
+        const char* kMid = "its heaps aren't known from its start";
+        const int mid0 = log_count(kMid);
+        const uint64_t midD0 = mv::live_mirror_draws();
+        frames(0.5, 0.75, 32, 48, [&] { record(mid); });
+        const uint64_t midDrawn = mv::live_mirror_draws() - midD0;
+        const int midWrong = uWrong(71), midErrors = errors("live mirror hooks mid-list");
+        const bool midSaid = log_count(kMid) > mid0;
+        const bool midOk = midDrawn == 0 && midWrong == 0 && midSaid && midErrors == 0;
+        std::printf(
+            "d3d12 multiview gate live-mirror hooks mid-list: drawn=%llu, the game's dispatch after it wrong=%d, its "
+            "reason said=%d, debug errors %d -> %s\n",
+            static_cast<unsigned long long>(midDrawn), midWrong, midSaid ? 1 : 0, midErrors, midOk ? "PASS" : "CHECK");
+        check(midOk, "live mirror: a list whose heaps aren't known from its start: the copy left as it is");
+        Rec midTrust = mid;
+        midTrust.noDispatch = true;  // (the list left with no heap: no game dispatch after it here)
+        mv::live_mirror_any_hook_gen_for_tests(true);
+        const uint64_t trustD0 = mv::live_mirror_draws();
+        mv::frame_from(g, 3.0, 0);
+        record(midTrust);
+        mv::live_mirror_any_hook_gen_for_tests(false);
+        errors("live mirror hooks mid-list control (expected)");
+        const uint64_t trustDrawn = mv::live_mirror_draws() - trustD0;
+        std::printf(
+            "d3d12 multiview gate live-mirror hooks mid-list control: heaps taken as known, drawn=%llu (the game's "
+            "heap replaced by none) -> %s\n",
+            static_cast<unsigned long long>(trustDrawn), trustDrawn > 0 ? "FAIL as it must" : "CHECK");
+        check(trustDrawn > 0, "live mirror: the control: heaps taken as known, our pass drawn on that list");
     }
     // (a format our pass doesn't view: UINT; that image written by the game's copy into it, its region recorded there)
     ComPtr<ID3D12Resource> uimage =

@@ -183,8 +183,9 @@ void new_list(List* l, ID3D12PipelineState* initial) {
         // Focus groups: with a set, the key on, and the hooks that follow the graphics state in before this recording.
         s.grp.on = s.comp && groupKey.load(std::memory_order_relaxed) && aaStateHooked && groupHooksIn &&
                    recording.load(std::memory_order_relaxed) && l->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
-        s.grp.hookGen = stateHookGen.load(std::memory_order_relaxed);
     }
+    // (the state hooks as this recording began: its heaps and tables followed from its start only if they stay so)
+    s.grp.hookGen = stateHookGen.load(std::memory_order_relaxed);
 }
 
 // ---- our fence on each queue the game submits our work on: the heap tail's slots and the probes freed by it ----

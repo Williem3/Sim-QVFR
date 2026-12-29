@@ -565,6 +565,9 @@ bool focus_group_rehook(bool refuse) {
     grpTest.store(was);
     return ok;
 }
+bool state_hooks_for_tests(bool on) {
+    return aa_state_hooks(on);
+}
 void focus_group_refuse_slot(int index) {
     grpRefuseSlotForTests.store(index);
 }

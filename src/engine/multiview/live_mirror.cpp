@@ -23,6 +23,7 @@ std::string live_name_copy(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT 
 std::atomic<bool> liveMirrorFix{true};
 std::atomic<bool> liveMirrorKeepState{false};  // (the tests' control: our compute state left bound)
 std::atomic<bool> liveMirrorOwnHeap{true};     // (the tests' control off: no heap of our own, as before)
+std::atomic<bool> liveMirrorAnyHookGen{false};  // (the tests' control: heaps taken as known though the hooks moved)
 std::atomic<uint64_t> liveMirrorDraws{0};
 
 namespace {
@@ -471,6 +472,13 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
                 "no heap with a tail of ours on this list and its heaps aren't followed (the state hooks "
                 "aren't in): ours can't be set and theirs put back",
                 dst, x, y, src, box);
+        // (the hooks went in or out after this list began: heaps it set before them aren't known, so "none" isn't)
+        if (s.grp.hookGen != stateHookGen.load(std::memory_order_relaxed) &&
+            !liveMirrorAnyHookGen.load(std::memory_order_relaxed))
+            return say_left(
+                "no heap with a tail of ours on this list, and its heaps aren't known from its start (the state "
+                "hooks went in after it began): ours can't be set and theirs put back",
+                dst, x, y, src, box);
         heap = own_heap(d.Get());
         if (!heap)
             return say_left("no heap with a tail of ours on this list and our own heap couldn't be made", dst, x, y,
@@ -573,6 +581,9 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
 
 void set_live_mirror_fix(bool on) {
     impl::liveMirrorFix.store(on, std::memory_order_relaxed);
+}
+void live_mirror_any_hook_gen_for_tests(bool on) {
+    impl::liveMirrorAnyHookGen.store(on, std::memory_order_relaxed);
 }
 void live_mirror_own_heap_for_tests(bool on) {
     impl::liveMirrorOwnHeap.store(on, std::memory_order_relaxed);
