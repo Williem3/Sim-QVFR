@@ -32,8 +32,21 @@ std::atomic<uint32_t> skyGridsN{0}, skyDrawsN{0};
 extern SRWLOCK liveBufLock;  // (live_consts.cpp: the game's buffers as made, while live eyes are on)
 std::atomic<bool> skyLog{false};
 std::atomic<uint64_t> skyCopies{0};
+// [experiment] ace_multiview_sky_eye_fix: as now (live), and as at launch (the measuring and the twins' rule then).
+std::atomic<bool> skyFix{false};
+std::atomic<int> skyFixAtLaunch{-1};  // (-1: not set yet)
+std::atomic<bool> skyRemapping{false};
 bool sky_eye_log_on() {
-    return skyLog.load(std::memory_order_relaxed);
+    return skyLog.load(std::memory_order_relaxed) || skyFixAtLaunch.load(std::memory_order_relaxed) == 1;
+}
+bool sky_eye_fix_on() {
+    return skyFix.load(std::memory_order_relaxed);
+}
+bool sky_eye_rule_asked() {
+    return skyFixAtLaunch.load(std::memory_order_relaxed) == 1;
+}
+bool sky_eye_remapping() {
+    return skyRemapping.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -72,19 +85,30 @@ RWByteAddressBuffer o : register(u0);
 )";
 constexpr uint32_t kSkyConstants = 20;  // idx[4], info
 constexpr uint32_t kSkySlots = 8, kSkySlotBytes = 512, kSkyLag = 3;
-constexpr uint32_t kGridAt = 0, kGridRows = 3, kEyeAt = 64, kEyeRows = 14;
+// Up to kGridCopies dispatches of a grid's writer a frame count copied (a shader may also draw other maps: a
+// paraboloid by a switch row), each its 3 rows and its switch row, then a stamp.
+constexpr uint32_t kGridCopies = 3, kGridRows = 4, kGridCopyBytes = (kGridRows + 1) * 16;
+constexpr uint32_t kEyeAt = 256, kEyeRows = 14;
+static_assert(kGridCopies * kGridCopyBytes <= kEyeAt && kEyeAt + (kEyeRows + 1) * 16 <= kSkySlotBytes, "a slot");
 constexpr uint32_t kStampMagic = 0x45594b53u;
 // Frames in a row with a sky drawn and no grid read before the line says so (the grid assumed the left eye's).
 constexpr uint32_t kNoGridFrames = 60;
 
+struct GridCopy {
+    uint32_t w = 0, h = 0, groups[2] = {};  // (w, h 0: its map not in a table we follow)
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+};
 struct Slot {
     uint64_t gridFrame = 0, eyeFrame = 0;  // the frame (+1) each copy was recorded for; 0: none
-    uint32_t w = 0, h = 0, groups[2] = {}, threads[2] = {};
+    uint32_t threads[2] = {};
     uint64_t cs = 0;
     std::pair<uint64_t, uint64_t> draw{};
     dxil::RayGridShape grid;
     dxil::EyeUvShape uv;
-    uint32_t gridDispatches = 0, gridDistinct = 0;  // ... in that frame, so far
+    GridCopy copies[kGridCopies];
+    uint32_t gridDispatches = 0, gridCopied = 0;  // ... in that frame count, so far
+    // (as measured) the copy taken, and how many of them were rays (the switch row says)
+    uint32_t w = 0, h = 0, groups[2] = {}, rayGrids = 0;
 };
 struct Cap {
     std::mutex setupLock;
@@ -98,9 +122,9 @@ struct Cap {
     std::mutex lock;  // what follows
     Slot slot[kSkySlots];
     uint64_t eyeOf[kSkySlots] = {};  // (slots_in_frame_order's view: the eye copies' frames)
-    D3D12_GPU_VIRTUAL_ADDRESS gridVa[4] = {};
-    uint64_t countFrame = 0;
     uint32_t noGrid = 0;
+    float h[2][8] = {};  // the rows the twins read (sky_eye_rows): each eye's remap, [0] 0 the game's read
+    std::string rowsSaid;
     SkyLine line;   // the line's numbers over the last measurements, and as last said
     Slot gridSlot;  // the last grid measured (its dispatch's counts, sizes and rows)
 };
@@ -194,7 +218,6 @@ void not_read(const char* what, const char* why) {
     seen.push_back(key);
     logf("d3d12 multiview: sky eye: %s not read here: %s", what, why);
 }
-
 
 // Where list `l` can take our dispatch and copy, and the root CBV of (space, reg) the reading stage sees (compute: all
 // of them; the sky: one visible to the vertex shader) bound now; 0: none (`why` set), or its buffer known to end
@@ -351,44 +374,34 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
     if (!g) return;
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     const uint32_t slot = static_cast<uint32_t>(f % kSkySlots);
-    const int rows[kGridRows] = {g->shape.originRow, g->shape.dxRow, g->shape.dyRow};
+    // (the switch row copied too: a dispatch of the same shader drawing its other map says so there)
+    const int rows[kGridRows] = {g->shape.originRow, g->shape.dxRow, g->shape.dyRow,
+                                 g->shape.switched ? g->shape.switchRow : g->shape.originRow};
     const char* why = nullptr;
     const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, true, g->shape.cbSpace, g->shape.cbReg, rows, kGridRows, why);
-    bool first = false;
+    int copy = -1;
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         Slot& sl = cap.slot[slot];
-        if (cap.countFrame != f) {  // (this frame count's dispatches of a grid's writer: how many, how many buffers)
-            cap.countFrame = f;
-            std::fill(std::begin(cap.gridVa), std::end(cap.gridVa), 0);
-            if (sl.gridFrame != f) sl.gridDispatches = sl.gridDistinct = 0;
-        }
         if (sl.gridFrame != f && sl.eyeFrame != f) sl = Slot{};
+        if (sl.gridFrame != f) sl.gridDispatches = sl.gridCopied = 0;
+        sl.gridFrame = f;
         ++sl.gridDispatches;
-        bool distinct = va != 0;
-        for (const D3D12_GPU_VIRTUAL_ADDRESS v : cap.gridVa) distinct = distinct && v != va;
-        if (distinct) {
-            ++sl.gridDistinct;
-            for (D3D12_GPU_VIRTUAL_ADDRESS& v : cap.gridVa)
-                if (!v) {
-                    v = va;
-                    break;
-                }
-        }
-        first = va && sl.gridFrame != f;
-        if (first) {
-            sl.gridFrame = f;
+        if (va && sl.gridCopied < kGridCopies) {
+            copy = static_cast<int>(sl.gridCopied++);
+            GridCopy& c = sl.copies[copy];
             const PassEntry tables = scan_tables(s.computeRoot, s.computeTables);
-            sl.w = tables.otherUavW, sl.h = tables.otherUavH;  // (0: its map not in a table we follow)
-            sl.groups[0] = x, sl.groups[1] = y;
+            c.w = tables.otherUavW, c.h = tables.otherUavH;
+            c.groups[0] = x, c.groups[1] = y;
+            c.va = va;
             sl.threads[0] = g->threads[0], sl.threads[1] = g->threads[1];
             sl.cs = g->hash;
             sl.grid = g->shape;
         }
     }
     if (!va) return not_read("a ray grid's constants", why);
-    if (!first || !cap_setup()) return;
-    copy_rows(l, s, va, rows, kGridRows, slot, kGridAt, f);
+    if (copy < 0 || !cap_setup()) return;
+    copy_rows(l, s, va, rows, kGridRows, slot, static_cast<uint32_t>(copy) * kGridCopyBytes, f);
 }
 
 void sky_eye_draw(List* l, ListState& s) {
@@ -453,28 +466,60 @@ bool left_eye_grid(const SkyEyeProjection& left, SkyGrid& own) {
     return true;
 }
 
+// The grid copies of a slot that are rays (their switch row says so, or the shader has none): how many, the first
+// one's index; two that differ in their rows: -2 (which one the sky reads isn't known).
+int ray_copy(const Slot& gs, const uint8_t* p, uint64_t f, uint32_t& rays) {
+    rays = 0;
+    int first = -1;
+    for (uint32_t k = 0; k < gs.gridCopied; ++k) {
+        const uint8_t* c = p + k * kGridCopyBytes;
+        if (!stamped(c + kGridRows * 16, f)) continue;
+        float sw[4];
+        std::memcpy(sw, c + 3 * 16, sizeof(sw));
+        const bool ray = !gs.grid.switched || ((sw[gs.grid.switchComp & 3] == 0.0f) == gs.grid.rayWhenZero);
+        if (!ray) continue;
+        ++rays;
+        if (first < 0)
+            first = static_cast<int>(k);
+        else if (std::memcmp(c, p + first * kGridCopyBytes, 3 * 16) != 0)
+            first = -2;  // (another grid's rays in the same count)
+    }
+    return first;
+}
+
 // One measurement (a frame count's): what was read, and the numbers the line gives.
-SkyMeasure measure(const Slot& sl, const Slot* gridSlot, const uint8_t* gridRows, const SkyEyeProjection (&eyes)[2]) {
+SkyMeasure measure(const Slot& sl, Slot* gridSlot, const uint8_t* gridBytes, uint64_t gf,
+                   const SkyEyeProjection (&eyes)[2], SkyGrid& grid) {
     SkyMeasure m;
-    if (!gridSlot) {
+    uint32_t rays = 0;
+    const int k = gridSlot ? ray_copy(*gridSlot, gridBytes, gf, rays) : -1;
+    if (!gridSlot || k == -1) {
         m.kind = SkyMeasure::kNoGrid;
         SkyGrid own;
         if (left_eye_grid(eyes[0], own)) m.edges = sky_edges(own, eyes);
         return m;
     }
-    m.dispatches = gridSlot->gridDispatches, m.buffers = gridSlot->gridDistinct;
+    m.dispatches = gridSlot->gridDispatches, m.buffers = rays;
     m.gridEarlier = gridSlot != &sl;
-    if (!gridSlot->w || !gridSlot->h) {
+    const GridCopy& c = gridSlot->copies[k < 0 ? 0 : k];
+    gridSlot->w = c.w, gridSlot->h = c.h, gridSlot->groups[0] = c.groups[0], gridSlot->groups[1] = c.groups[1];
+    gridSlot->rayGrids = rays;
+    if (k == -2) {
+        m.kind = SkyMeasure::kGrid;
+        m.ok[0] = m.ok[1] = false;
+        m.why[0] = m.why[1] = "rays of more than one grid in one frame count";
+        return m;
+    }
+    if (!c.w || !c.h) {
         m.kind = SkyMeasure::kNoSize;
         SkyGrid own;
         if (left_eye_grid(eyes[0], own)) m.edges = sky_edges(own, eyes);
         return m;
     }
-    SkyGrid grid;
     float r[3][4];
-    std::memcpy(r, gridRows, sizeof(r));
-    for (int c = 0; c < 3; ++c) grid.origin[c] = r[0][c], grid.dx[c] = r[1][c], grid.dy[c] = r[2][c];
-    grid.w = gridSlot->w, grid.h = gridSlot->h;
+    std::memcpy(r, gridBytes + k * kGridCopyBytes, sizeof(r));
+    for (int a = 0; a < 3; ++a) grid.origin[a] = r[0][a], grid.dx[a] = r[1][a], grid.dy[a] = r[2][a];
+    grid.w = c.w, grid.h = c.h;
     m.kind = SkyMeasure::kGrid;
     m.edges = sky_edges(grid, eyes);
     for (int e = 0; e < 2; ++e) {
@@ -483,6 +528,38 @@ SkyMeasure measure(const Slot& sl, const Slot* gridSlot, const uint8_t* gridRows
         if (!rm.ok) m.why[e] = rm.why;
     }
     return m;
+}
+
+// The rows the twins read from this measurement (the sky eye fix): an eye whose read is off by kSkyFitTexels or more
+// gets its remap where the grid is understood (one eye's, or the centre's); every other case the game's read, said once
+// on a change.
+std::string set_rows(const SkyMeasure& m, const SkyGrid& grid, const SkyEyeProjection (&eyes)[2]) {
+    if (!sky_eye_rule_asked()) return {};  // (the measuring alone: no twin reads the rows, nothing said of them)
+    const std::string verdict = sky_verdict_of(m);
+    const bool understood = m.kind == SkyMeasure::kGrid && m.ok[0] && m.ok[1] &&
+                            (verdict.find("it is the left eye's") != std::string::npos ||
+                             verdict.find("it is the right eye's") != std::string::npos ||
+                             verdict.find("it is the centre's") != std::string::npos ||
+                             verdict.find("the grid fits each eye") != std::string::npos);
+    std::string text = "d3d12 multiview: sky eye fix: rows: ";
+    bool any = false;
+    for (int e = 0; e < 2; ++e) {
+        const SkyRemap r = understood ? sky_remap(grid, eyes[e]) : SkyRemap{};
+        const bool remap = understood && r.ok && m.shift[e] >= kSkyFitTexels;
+        for (int k = 0; k < 8; ++k) cap.h[e][k] = remap ? r.h[k] : 0.0f;
+        any = any || remap;
+        text += e ? ", right eye " : "left eye ";
+        text += remap ? "remapped" : "the game's read";
+    }
+    if (!understood)
+        text += m.kind == SkyMeasure::kNoGrid ? " (no ray grid read: the game's own sky left as it is)"
+                : m.kind == SkyMeasure::kNoSize
+                    ? " (the grid's map size not known: the game's own sky left as it is)"
+                    : " (" + (m.ok[0] ? verdict : m.why[0]) + ": the game's own sky left as it is)";
+    skyRemapping.store(any, std::memory_order_relaxed);
+    if (text == cap.rowsSaid) return {};
+    cap.rowsSaid = text;
+    return text;  // (text by the caller, outside the lock)
 }
 
 // The line for an averaged measurement (whose verdict sky_verdict_of gives from the averaged numbers).
@@ -511,15 +588,13 @@ std::string line_of(const SkyMeasure& m, const Slot& gs) {
                       "; the grid from the frame count before the sky's");
     if (m.buffers > 1)
         std::snprintf(notes + std::strlen(notes), sizeof(notes) - std::strlen(notes),
-                      "; %u buffers in one frame count: the first one's grid measured (two frames' grids in one "
-                      "count, or more than one grid)",
-                      m.buffers);
+                      "; %u dispatches of its rays in one frame count with the same rows: one measured", m.buffers);
     for (int k = 0; k < 2; ++k)
         if (!m.ok[k])
             std::snprintf(notes + std::strlen(notes), sizeof(notes) - std::strlen(notes), "; %s eye refused: %s",
                           k ? "right" : "left", m.why[k].c_str());
     std::snprintf(line, sizeof(line),
-                  "d3d12 multiview: sky eye: grid: %u dispatch(es) a frame count with %u buffer(s) (cs %016llx, %ux%u "
+                  "d3d12 multiview: sky eye: grid: %u dispatch(es) a frame count, %u of its rays (cs %016llx, %ux%u "
                   "groups of %ux%u, map %ux%u, cb space%u b%u rows %d/%d/%d); edges in the left eye's view (degrees, "
                   "left right top bottom, over %d frames): grid %.2f %.2f %.2f %.2f, left eye %.2f %.2f %.2f %.2f, "
                   "right eye %.2f %.2f %.2f %.2f; each eye's read off by left %.2f right %.2f map texels, past the "
@@ -537,7 +612,7 @@ std::string line_of(const SkyMeasure& m, const Slot& gs) {
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
-    std::string say;  // (written after the lock: the recording threads take it)
+    std::string say, rows;  // (written after the lock: the recording threads take it)
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         for (const uint32_t slot : slots_in_frame_order(cap.eyeOf, now, kSkyLag)) {
@@ -549,23 +624,28 @@ void sky_eye_frame() {
             const SkyEyeProjection eyes[2] = {eye_of(p + kEyeAt, sl.uv, 0), eye_of(p + kEyeAt, sl.uv, 1)};
             // (the grid of the same frame count, else of the count before: a game may record its grid for the next
             // frame before the frame is counted)
-            const Slot* gs = nullptr;
+            Slot* gs = nullptr;
             const uint8_t* gp = nullptr;
+            uint64_t gf = 0;
             const uint32_t before = static_cast<uint32_t>((f - 1) % kSkySlots);
-            const uint8_t* pb = cap.mapped + uint64_t(before) * kSkySlotBytes;
-            if (sl.gridFrame == f && stamped(p + kGridAt + kGridRows * 16, f))
-                gs = &sl, gp = p + kGridAt;
-            else if (cap.slot[before].gridFrame == f - 1 && stamped(pb + kGridAt + kGridRows * 16, f - 1))
-                gs = &cap.slot[before], gp = pb + kGridAt;
+            uint32_t rays = 0;
+            if (sl.gridFrame == f && ray_copy(sl, p, f, rays) != -1)
+                gs = &sl, gp = p, gf = f;
+            else if (cap.slot[before].gridFrame == f - 1 &&
+                     ray_copy(cap.slot[before], cap.mapped + uint64_t(before) * kSkySlotBytes, f - 1, rays) != -1)
+                gs = &cap.slot[before], gp = cap.mapped + uint64_t(before) * kSkySlotBytes, gf = f - 1;
             if (gs) cap.noGrid = 0;
+            SkyGrid grid;
+            const SkyMeasure m = measure(sl, gs, gp, gf, eyes, grid);
+            if (const std::string r = set_rows(m, grid, eyes); !r.empty()) rows = r;
             if (!gs && ++cap.noGrid < kNoGridFrames) continue;
-            const SkyMeasure m = measure(sl, gs, gp, eyes);
             if (gs) cap.gridSlot = *gs;
             SkyMeasure avg;
             if (cap.line.add(m, GetTickCount64(), avg)) say = line_of(avg, cap.gridSlot);
         }
     }
     if (!say.empty()) log_line(say.c_str());
+    if (!rows.empty()) log_line(rows.c_str());
 }
 
 void sky_eye_reset_for(ID3D12Device* d) {
@@ -581,6 +661,20 @@ void sky_eye_reset_for(ID3D12Device* d) {
     ReleaseSRWLockExclusive(&skyLock);
 }
 
+void sky_eye_rows(float (&h)[2][8]) {
+    const bool on = skyFix.load(std::memory_order_relaxed);
+    if (static int saidFix = -1; saidFix != (on ? 1 : 0)) {
+        saidFix = on ? 1 : 0;
+        logf(
+            "d3d12 multiview: sky eye fix: in force: %s (ace_multiview_sky_eye_fix=%d, read live)%s", on ? "on" : "off",
+            saidFix,
+            on && !sky_eye_rule_asked() ? ": the key was 0 at launch: no twin carries the rule, nothing remapped" : "");
+    }
+    std::lock_guard<std::mutex> lock(cap.lock);
+    for (int e = 0; e < 2; ++e)
+        for (int k = 0; k < 8; ++k) h[e][k] = on ? cap.h[e][k] : 0.0f;
+}
+
 }  // namespace impl
 
 void set_sky_eye_log(bool on) {
@@ -590,6 +684,14 @@ void set_sky_eye_log(bool on) {
     saidOn = on ? 1 : 0;
     logf("d3d12 multiview: sky eye: measuring %s (ace_multiview_sky_eye_log=%d)%s", on ? "on" : "off", saidOn,
          on ? ": the sky's shared ray grid against both eyes, a copy of its rows once a frame" : "");
+}
+void set_sky_eye_fix(bool on) {
+    impl::skyFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: sky_eye_rows)
+    int unset = -1;  // (the first call is the launch's: the measuring and the twins' rule follow it)
+    if (impl::skyFixAtLaunch.compare_exchange_strong(unset, on ? 1 : 0) && on)
+        log_line(
+            "d3d12 multiview: sky eye fix: asked at launch (ace_multiview_sky_eye_fix=1): the sky's grid "
+            "measured, the twins' sky reads remapped per eye where one eye's grid serves both");
 }
 uint64_t sky_eye_copies_for_tests() {
     return impl::skyCopies.load(std::memory_order_relaxed);

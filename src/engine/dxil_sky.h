@@ -19,6 +19,11 @@ struct RayGridShape {
     std::string why;
     uint32_t cbSpace = 0, cbReg = 0;
     int originRow = -1, dxRow = -1, dyRow = -1;
+    // The ray taken on one arm of a branch on a constant against 0 (another projection on the other: a paraboloid
+    // map by the same shader): the constant's row and component, and whether the ray is the arm where it is 0.
+    bool switched = false;
+    int switchRow = -1, switchComp = -1;
+    bool rayWhenZero = true;
 };
 RayGridShape ray_grid_shape(const std::string& csIr);
 

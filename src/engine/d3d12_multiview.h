@@ -895,6 +895,11 @@ void set_live_read_fix(bool on);
 // 0 none of it. "d3d12 multiview: sky eye: measuring on|off" when set. The tests: the copies recorded so far.
 void set_sky_eye_log(bool on);
 uint64_t sky_eye_copies_for_tests();
+// [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
+// (rows 10-13) where the measured grid is one eye's and the other eye's read is off by a texel or more; it also turns the
+// measuring on. On at launch: the twins carry the rule; off live: every eye's rows the game's read. "d3d12 multiview:
+// sky eye fix: in force: ..." once a frame has used it.
+void set_sky_eye_fix(bool on);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.
@@ -1134,12 +1139,16 @@ struct TwinShaders {
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy, readsRefused;
     std::vector<dxil::MaskRead> readsAt;  // (where each rewritten read's index is: buffer, register, component)
+    // The sky eye fix (dxil Options::skyEye): the samples at the eye's screen UV remapped per eye (0: none, skyWhy
+    // says why); skyRefused as tileRefused. Also from the cache (a sidecar file).
+    int skySamples = 0;
+    std::string skyWhy, skyRefused;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).
 // screenMasks: the pixel shader's focus screen masks rules too (dxil screenMasks; a per-eye one maskProducer too), what
 // they did in its mask fields (also from the cache: a sidecar file beside the shaders).
 // (the tests) a pixel shader rewrite made to fail whenever it runs with a rule: bit 0 the screen-read rule, 1 the
-// tile rule, 2 the mip bias, 3 every rewrite; 0 off
+// tile rule, 2 the mip bias, 3 every rewrite, 4 the sky eye rule; 0 off
 void twin_rule_faults_for_tests(uint32_t bits);
 TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t space, uint32_t reg,
                          const std::wstring& cacheDir, bool perEye = false, bool screenMasks = false,

@@ -2,6 +2,7 @@
 // resources and shader flags as metadata (DxilMetadataHelper.cpp's layouts). Our values are named %sq.* so the
 // module's numbered values keep their numbers; the edits add lines and rewrite metadata nodes, nothing else.
 #include "engine/dxil_rewrite.h"
+#include "engine/dxil_sky.h"
 #include "engine/dxil_tiles.h"
 
 #include <windows.h>
@@ -377,7 +378,7 @@ void or_shader_flags(Module& m, Entry& e, uint64_t flags) {
 uint32_t declared_rows(const Options& o) {
     if (o.transform != Transform::kPixelFocusToEye) return kRemapRows;
     // (a producer: row 15.zw too; screen tiles: 15.xy)
-    return o.screenMasks || o.maskProducer || o.screenTiles || o.screenReads ? kMaskRows : kRemapRows;
+    return o.screenMasks || o.maskProducer || o.screenTiles || o.screenReads || o.skyEye ? kMaskRows : kRemapRows;
 }
 
 // Declares the remap constant buffer (b<reg> space<space>) in the module's resources; its range id for createHandle.
@@ -3612,6 +3613,54 @@ IrEdit divisor_from_row(const std::string& ir, const Options& o) {
     return r;
 }
 
+// The sky eye fix (Options::skyEye): each sample at the eye's screen UV reads at its eye's remap of it, rows kSkyRow-13
+// (the right eye's where `eye1`; a per-eye twin's only rows: its draw's eye). Row 10.x (12.x) 0: the UV as it was, so
+// a remap the core finds the identity reads bit for bit as the game. The denominator is held at 1/1024 or more: a
+// direction behind the grid's plane reads its edge, never through it. Composed onto a line another rule rewrote.
+bool sky_eye_reads(Module& m, const EyeUvSamples& sites, int inputId, const Options& o, Builder& b, const Rows& rows,
+                   const std::string& eye1, Edit& edit, std::vector<std::string>& decls, IrEdit& r) {
+    std::string c[8];
+    for (int k = 0; k < 8; ++k) {
+        const std::string& left = rows.v[kSkyRow + k / 4][k % 4];
+        c[k] = eye1.empty() ? left
+                            : b.emit("skc", "select i1 " + eye1 + ", float " + rows.v[kSkyRow + 2 + k / 4][k % 4] +
+                                                ", float " + left);
+    }
+    auto load = [&](int comp) {
+        return b.emit("sku", "call float @dx.op.loadInput.f32(i32 4, i32 " + std::to_string(inputId) + ", i32 0, i8 " +
+                                 std::to_string(comp) + ", i32 undef)");
+    };
+    const std::string u = load(o.skyUvX), v = load(o.skyUvY);
+    auto sum = [&](const std::string& a, const std::string& bb, const std::string& k) {
+        return b.emit("sks", "fadd float " +
+                                 b.emit("sks", "fadd float " + b.emit("skm", "fmul float " + a + ", " + u) + ", " +
+                                                   b.emit("skm", "fmul float " + bb + ", " + v)) +
+                                 ", " + k);
+    };
+    const std::string on = b.emit("skon", "fcmp une float " + c[0] + ", 0.000000e+00");
+    const std::string den = b.emit("skd", "call float @dx.op.binary.f32(i32 35, float " +
+                                              sum(c[6], c[7], "1.000000e+00") + ", float 9.765625e-04)");
+    const std::string nu = b.emit("skn", "fdiv float " + sum(c[0], c[1], c[2]) + ", " + den),
+                      nv = b.emit("skn", "fdiv float " + sum(c[3], c[4], c[5]) + ", " + den);
+    const std::string ru = b.emit("skr", "select i1 " + on + ", float " + nu + ", float " + u),
+                      rv = b.emit("skr", "select i1 " + on + ", float " + nv + ", float " + v);
+    for (const size_t i : sites.lines) {
+        std::string line = edit.replace.count(i) && edit.replace[i] ? *edit.replace[i] : m.lines[i];
+        if (!replace_call_args(line, {{3, ru}, {4, rv}})) {
+            r.error = "sky eye: a sample's coordinates can't be replaced";
+            return false;
+        }
+        edit.replace[i] = line;
+        ++r.skySamples;
+    }
+    if (!declares(m, "@dx.op.binary.f32("))
+        decls.push_back("declare float @dx.op.binary.f32(i32, float, float) nounwind readnone");
+    char notes[96];
+    std::snprintf(notes, sizeof(notes), "sky eye: %d sample(s) at the eye's UV remapped per eye; ", r.skySamples);
+    r.notes += notes;
+    return true;
+}
+
 IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& linkedVsIr) {
     IrEdit r;
     Module m;
@@ -3908,7 +3957,23 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
                     biasLines.push_back(i);
             }
         }
-        if (!readsXy && !producer && biasLines.empty()) {
+        // The sky eye fix: the samples at exactly the eye's screen UV input (the linked stages' register and name).
+        EyeUvSamples skySites;
+        int skyInput = -1;
+        if (o.skyEye) {
+            for (const Element& in : e.in)
+                if (in.name == o.skyUvName && in.row == o.skyUvRow && in.col == o.skyUvCol) skyInput = in.id;
+            if (skyInput >= 0) skySites = eye_uv_samples(m.lines, body.begin, body.end, skyInput, o.skyUvX, o.skyUvY);
+            r.skyWhy = skyInput < 0             ? "the eye's screen UV isn't an input of the pixel shader"
+                       : skySites.lines.empty() ? "no sample at exactly the eye's screen UV"
+                                                : "";
+            if (!skySites.lines.empty() && viewIdVs) {
+                r.error = "sky eye: behind a view-instanced twin a periphery pixel's eye isn't known";
+                return r;
+            }
+            if (!r.skyWhy.empty()) r.notes += "sky eye: " + r.skyWhy + "; ";
+        }
+        if (!readsXy && !producer && biasLines.empty() && skySites.lines.empty()) {
             r.ir = ir;
             r.notes += "no SV_Position.xy read: unchanged";
             return r;
@@ -3934,6 +3999,9 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
             rowList.push_back(kTileLiveRow);
         if (!screen.reads.empty() && std::find(rowList.begin(), rowList.end(), kReadLiveRow) == rowList.end())
             rowList.push_back(kReadLiveRow);  // (15.xy: 1 - the live share)
+        const bool skyStereo = o.firstFocusViewport != 1;  // (a per-eye twin's buffer holds its draw's eye)
+        if (!skySites.lines.empty())
+            for (int k = 0; k < (skyStereo ? 4 : 2); ++k) rowList.push_back(kSkyRow + k);
         const Element* vp = viewIdVs ? nullptr : find_kind(e.in, kKindViewportIndex);
         int vpId = vp ? vp->id : -1;
         bool viaView = false;
@@ -3986,7 +4054,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         }
         if (!add_remap_cbuffer(m, e, o, rangeId, r.error)) return r;
         if (!check_valver(m, o, r.notes, r.error)) return r;
-        std::string focus, right;
+        std::string focus, right, viewIndex;
         if (viewIdVs) {
             // Behind a view-instanced twin: view 1 (SV_ViewID != 0) is the focus views, the right one from row 3.z's x
             // on (its left edge in slice 1). No signature element added: the pixel shader's inputs stay the game's
@@ -4000,6 +4068,7 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         } else {
             const std::string index = b.emit("vpi", "call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(vpId) +
                                                         ", i32 0, i8 0, i32 undef)");
+            viewIndex = index;
             focus = b.emit("focus", "icmp uge i32 " + index + ", " + std::to_string(o.firstFocusViewport));
             const std::string eyeI = b.emit("eyei", "sub i32 " + index + ", " + std::to_string(o.firstFocusViewport));
             right = b.emit("right", "icmp eq i32 " + eyeI + ", 1");
@@ -4036,8 +4105,16 @@ IrEdit transform_ir(const std::string& ir, const Options& o, const std::string& 
         if (!masks.empty() && !live_mask_coords(m, masks, b, rows, focus, edit, r)) return r;
         if (!screen.reads.empty() && !live_screen_reads(m, screen, b, rows, focus, edit, decls, r)) return r;
         if (!tiles.lookups.empty()) scale_tile_divisions(m, tiles, b, rows, focus, mappedAt, edit, decls, r);
+        if (!skySites.lines.empty()) {  // (after the bias: its SampleBias lines get the remapped UV too)
+            // (eye = the view's bit 0: viewports 0-1 the eyes, 2-3 their focus views; SQVFR_VIEW eye + 2 x focus)
+            const std::string eye1 =
+                skyStereo ? b.emit("ske", "icmp ne i32 " + b.emit("ske", "and i32 " + viewIndex + ", 1") + ", 0")
+                          : std::string();
+            if (!sky_eye_reads(m, skySites, skyInput, o, b, rows, eye1, edit, decls, r)) return r;
+        }
         if (viewIdVs) or_shader_flags(m, e, kFlagViewId);
-        add_declarations(m, e, !viewIdVs, readsXy || viewIdVs, false, false, viewIdVs, declared_rows(o), types, decls);
+        add_declarations(m, e, !viewIdVs, readsXy || viewIdVs || !skySites.lines.empty(), false, false, viewIdVs,
+                         declared_rows(o), types, decls);
         char notes[240];
         std::snprintf(notes, sizeof(notes), "pixel focus->eye: SV_Position.xy reads %d, view %s (element %d); ", loads,
                       viewIdVs  ? "from SV_ViewID, the eye from row 3.z"
@@ -4330,6 +4407,8 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.readsNotAtPos = edit.readsNotAtPos;
     r.readsWhy = edit.readsWhy;
     r.readsAt = edit.readsAt;
+    r.skySamples = edit.skySamples;
+    r.skyWhy = edit.skyWhy;
     if (!edit.error.empty()) {
         r.error = edit.error;
         logd("dxil rewrite: %s refused: %s", r.stage.c_str(), r.error.c_str());

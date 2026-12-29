@@ -254,6 +254,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_leave_out(l.mvLeaveOut.c_str(), l.mvLeaveOutDump, l.mvLeaveOutFill.c_str());
     mv12::set_live_mask_fix(l.mvLiveMaskFix);  // (its line once a frame used it: "... live mask fix: in force")
     mv12::set_live_read_fix(l.mvLiveReadFix);  // (its line once a frame used it: "... live read fix: in force")
+    mv12::set_sky_eye_fix(l.mvSkyEyeFix);      // (its line once a frame used it: "... sky eye fix: in force")
     mv12::set_live_tile_fix(l.mvLiveTileFix);  // (its line once a frame used it: "... live tile fix: in force")
     mv12::set_live_tile_wipe(l.mvLiveTileWipe);  // (its line once a dispatch used it: "... live tile wipe: in force")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)

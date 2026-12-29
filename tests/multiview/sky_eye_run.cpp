@@ -98,6 +98,7 @@ struct SkyOpts {
     const SkyEyeSpec* gridAfter = nullptr;
     bool second = false;
     bool bufferMap = false;
+    bool paraboloid = false;  // a second dispatch of the grid's shader drawing its other map (its switch row 1)
 };
 // Frames of one setup: the grid made for `gridEye` (or none dispatched), the eyes `eyes`; at least 80 frames and
 // 2 s (the line says itself at most once a second; WARP draws a frame in a few ms), and as long again after a switch.
@@ -178,7 +179,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
                            {1, 0},
                            D3D12_TEXTURE_LAYOUT_UNKNOWN,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-    ComPtr<ID3D12Resource> map, colour, cb, vb, mapBuffer;
+    ComPtr<ID3D12Resource> map, colour, cb, vb, mapBuffer, paraCb;
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                       IID_PPV_ARGS(&map));
     {
@@ -211,6 +212,17 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
                                  D3D12_RESOURCE_FLAG_NONE};
     r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&cb));
+    {  // (the paraboloid's constants: row 5.x 1, its rays elsewhere)
+        D3D12_RESOURCE_DESC pd = bd;
+        pd.Width = 256;
+        r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                          IID_PPV_ARGS(&paraCb));
+        float* m = nullptr;
+        paraCb->Map(0, nullptr, reinterpret_cast<void**>(&m));
+        std::memset(m, 0, 256);
+        m[0] = 7, m[8] = 0.5f, m[13] = 0.25f, m[20] = 1, m[21] = 32;
+        paraCb->Unmap(0, nullptr);
+    }
     // The constants: both eyes' rows (jittered: the projections' offset terms by an 8-frame pattern), the grid's.
     mv::SkyGrid gridNow{};
     auto fill = [&](const SkyEyeSpec* gridFor, int frame) {
@@ -280,6 +292,10 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
             else
                 l->SetComputeRootDescriptorTable(1, gpu0);
             l->Dispatch((gridW + 7) / 8, (kGridH + 7) / 8, 1);
+            if (so.paraboloid) {  // (its other map: the same shader, other constants, its switch row on)
+                l->SetComputeRootConstantBufferView(0, paraCb->GetGPUVirtualAddress());
+                l->Dispatch(1, 1, 1);
+            }
             if (so.second) {  // (the map cleared, then the game's second dispatch with the arguments it set before ours)
                 const float zero[4] = {};
                 l->ClearUnorderedAccessViewFloat(gpu0, cpuHeap->GetCPUDescriptorHandleForHeapStart(), map.Get(), zero,
@@ -402,7 +418,7 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
         double gridE[4] = {}, rightE[4] = {};
         const bool edges = edges_of(run.line, "grid ", gridE) && edges_of(run.line, "right eye ", rightE);
         const bool ok =
-            run.found && run.line.find("grid: 1 dispatch(es) a frame count with 1 buffer(s)") != std::string::npos &&
+            run.found && run.line.find("grid: 1 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
             run.line.find("it is the left eye's") != std::string::npos && edges && std::fabs(gridE[0] + 55.08) < 0.3 &&
             std::fabs(gridE[1] - 45.54) < 0.3 && std::fabs(rightE[0] + 45.54) < 0.05 &&
             std::fabs(rightE[1] - 55.08) < 0.05 && run.line.find("map 40x32") != std::string::npos;
@@ -411,6 +427,26 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
             "line \"%s\" -> %s\n",
             run.found, gridE[0], gridE[1], rightE[0], rightE[1], run.line.c_str(), ok ? "PASS" : "CHECK");
         check(ok, "sky eye: the left eye's grid measured and named on WARP");
+    }
+    // The sky eye fix asked (this process's first call: as at launch): the left eye's grid gives the right eye a remap
+    // and the left eye the game's read. Then the grid's checks as with the log key alone.
+    {
+        const char* kRows = "d3d12 multiview: sky eye fix: rows: left eye the game's read, right eye remapped";
+        const int rows0 = log_count(kRows);
+        mv::set_sky_eye_fix(true);
+        const SkyRun run = sky_run(r, uneven, &left, kGridW);
+        const bool ok = log_count(kRows) == rows0 + 1;
+        std::printf("d3d12 multiview gate sky eye fix rows: \"%s\" said %d -> %s\n", kRows, log_count(kRows) - rows0,
+                    ok ? "PASS" : "CHECK");
+        check(ok, "sky eye fix: the right eye remapped, the left eye the game's read");
+        mv::set_sky_eye_fix(false);
+        const char* kOff = "d3d12 multiview: sky eye fix: in force: off";
+        const int off0 = log_count(kOff);
+        (void)sky_run(r, uneven, &left, kGridW);
+        const bool offSaid = log_count(kOff) == off0 + 1;
+        std::printf("d3d12 multiview gate sky eye fix rows control: the key off live, its line said %d -> %s\n",
+                    offSaid, offSaid ? "FAIL as it must" : "CHECK");
+        check(offSaid, "sky eye fix: the key off live is said");
     }
     // The centre's grid (both eyes' span), and symmetric eyes (the grid fits both).
     {
@@ -459,12 +495,24 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
         const bool samePixels = !on.pixels.empty() && on.pixels.size() == off.pixels.size() &&
                                 std::memcmp(on.pixels.data(), off.pixels.data(), on.pixels.size() * 4) == 0;
         const bool second = on.mapWrong == 0 && off.mapWrong == 0 &&
-                            on.line.find("2 dispatch(es) a frame count with 1 buffer(s)") != std::string::npos;
+                            on.line.find("2 dispatch(es) a frame count, 2 of its rays") != std::string::npos;
         std::printf(
             "d3d12 multiview gate sky eye picture: bytes the same on and off %d, the game's second dispatch "
             "wrong texels on %d off %d, line \"%s\" -> %s\n",
             samePixels, on.mapWrong, off.mapWrong, on.line.c_str(), samePixels && second ? "PASS" : "CHECK");
         check(samePixels && second, "sky eye: the picture and the game's later dispatch as without the measuring");
+    }
+    // The grid's shader dispatched again for its other map (a paraboloid, its switch row 1, as ACE's three a frame):
+    // that dispatch isn't a grid of rays; the grid stays the left eye's.
+    {
+        SkyOpts so;
+        so.paraboloid = true;
+        const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
+        const bool ok = run.line.find("2 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
+                        run.line.find("it is the left eye's") != std::string::npos;
+        std::printf("d3d12 multiview gate sky eye paraboloid beside: \"%s\" -> %s\n", run.line.c_str(),
+                    ok ? "PASS" : "CHECK");
+        check(ok, "sky eye: the shader's other map (its switch row on) not taken for the grid");
     }
     // A grid whose map is a buffer through a root UAV: its size isn't known, and the line says that.
     {

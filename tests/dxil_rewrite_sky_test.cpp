@@ -7,6 +7,8 @@
 //   sim_qvfr_tests dxil_rewrite_sky_test
 //   sim_qvfr_tests dxil_rewrite_sky_test --dis <cs.txt> <vs.txt> <ps.txt>   (local only: a game's disassembled grid
 //                  writer, sky vertex and pixel shaders read as the service reads them; never in the repository)
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -14,11 +16,23 @@
 #include <string>
 #include <vector>
 
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include "engine/d3d12_multiview.h"
 #include "engine/dxil_rewrite.h"
+#include "engine/multiview/logic_sky_eye.h"
 #include "engine/dxil_sky.h"
 #include "test_util.h"
 
 namespace dxil = simqvfr::dxil;
+namespace mv = simqvfr::mv12;
+using Microsoft::WRL::ComPtr;
+
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
 
 namespace {
 
@@ -98,6 +112,48 @@ float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArray
     return map.Sample(s, uv * 0.5 + 0.25) + float4(dir, 0);
 })";
 
+// The WARP draw's sky: one map at the eye's UV, its value the direction (the input layout as the stereo VS's).
+constexpr char kSkyPs1[] = R"(
+Texture2D<float4> map : register(t0);
+SamplerState s : register(s1);
+float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArrayIndex, float3 dir : TEXCOORD2,
+            float2 uv : TEXCOORD0) : SV_Target {
+    return float4(map.Sample(s, uv).xyz, 1);
+})";
+
+// A WARP device, queue and list.
+struct Gpu {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0;
+    bool make() {
+        ComPtr<IDXGIFactory4> f;
+        ComPtr<IDXGIAdapter> warp;
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
+               SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) &&
+               SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+               SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+               SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                                   IID_PPV_ARGS(&list))) &&
+               SUCCEEDED(list->Close()) &&
+               SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    }
+    void run() {
+        list->Close();
+        ID3D12CommandList* ls[] = {list.Get()};
+        queue->ExecuteCommandLists(1, ls);
+        queue->Signal(fence.Get(), ++value);
+        const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fence->SetEventOnCompletion(value, e);
+        WaitForSingleObject(e, INFINITE);
+        CloseHandle(e);
+    }
+};
+
 std::string ir_of(const std::string& source, const wchar_t* profile) {
     std::string err;
     const std::vector<uint8_t> c = dxil::compile_hlsl(source, {L"-T", profile, L"-E", L"main"}, &err);
@@ -155,12 +211,14 @@ void eye_checks() {
         }
     // Controls: a UV whose y runs up (another convention), and no UV at all, refused with their reasons.
     const dxil::EyeUvShape up = dxil::eye_uv_shape(ir_of(sky_vs(true, "cy / cw * 0.5 + 0.5"), L"vs_6_0"));
-    const dxil::EyeUvShape far = dxil::eye_uv_shape(ir_of(sky_vs(true, "0.5"), L"vs_6_0"));
-    const bool refused = !up.found && !far.found && up.why.find("another convention") != std::string::npos;
-    std::printf("dxil sky gate eye uv control: y up \"%s\", no UV \"%s\" -> %s\n", up.why.c_str(), far.why.c_str(),
+    const dxil::EyeUvShape noUv = dxil::eye_uv_shape(ir_of(sky_vs(true, "0.5"), L"vs_6_0"));
+    const bool refused = !up.found && !noUv.found && up.why.find("another convention") != std::string::npos;
+    std::printf("dxil sky gate eye uv control: y up \"%s\", no UV \"%s\" -> %s\n", up.why.c_str(), noUv.why.c_str(),
                 refused ? "FAIL as it must" : "CHECK");
     check(refused, "sky: a UV of another convention, or none, refused");
 }
+
+#include "dxil_rewrite_sky_warp.inl"
 
 }  // namespace
 
@@ -190,5 +248,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     grid_checks();
     eye_checks();
+    mv::set_sky_eye_fix(true);  // (as at launch: the twins carry the sky rule)
+    sky_warp_checks();
     return test_result();
 }

@@ -336,6 +336,7 @@ struct Twin {
     std::atomic<ID3D12PipelineState*> flagPso{nullptr};
     std::atomic<bool> flagRefused{false};
     int writesUav = -1;  // (focus groups) its shaders declare a UAV: 1, 0, or -1 not known (set before flagPso)
+    int flagSky = 0;     // (the sky eye fix) the samples its focus-flag twin remaps (set before flagPso)
 };
 extern SRWLOCK twinLock;
 extern std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Twin>> twins;

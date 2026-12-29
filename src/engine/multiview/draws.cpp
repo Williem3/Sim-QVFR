@@ -17,10 +17,26 @@
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/mask_scaled.h"
 #include "engine/multiview/leave_out.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
 
+// A split draw's eyes by the flag twin too (its flag-0 constants): for the texture detail's per-view bias, and for a
+// twin that remaps sky reads per eye (the sky eye fix: all four views get it or none; the game's pipeline would leave
+// the eyes unremapped beside remapped focus views).
+bool eyes_by_twin(const ListState& s) {
+    if (s.splitEyesTwin) return true;
+    // (only while a remap is in force: an eye the game's read draws by the game's own pipeline, as before)
+    if (!s.splitTwinSky || !sky_eye_fix_on() || !sky_eye_remapping()) return false;
+    static std::atomic<bool> saidOnce{false};
+    if (!saidOnce.load(std::memory_order_relaxed) && !saidOnce.exchange(true))
+        logf(
+            "d3d12 multiview: sky eye fix: a split draw (pipeline %p) whose focus-flag twin remaps its sky: its eyes "
+            "drawn by that twin too (flag-0 constants), so all four views are remapped, never the focus views alone",
+            static_cast<void*>(s.gamePso));
+    return true;
+}
 void game_pipeline(List* l, ListState& s) {  // the game's own pipeline back where a twin was left bound
     if (!s.boundTwin) return;
     psoOriginal(l, s.gamePso);
@@ -75,7 +91,7 @@ void split_eye_masks_note(const ListState& s) {
 template <class Eyes, class Focus>
 bool split_draw(List* l, ListState& s, Eyes eyes, Focus focusDraw) {  // (false: the focus call not made)
     bool ok;
-    if (s.splitEyesTwin) {
+    if (eyes_by_twin(s)) {
         ok = focus_pass(l, s, s.splitTwin);  // (the twin, its mask table when it reads one)
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
         eyes();
@@ -141,7 +157,7 @@ void comp_group_draw(List* l, ListState& s, Eyes eyes, GroupDraw d, Prep prep) {
     const bool timed = (++grpRecordN & 63) == 0;  // (one in 64 timed: the clock costs more than a record)
     const int64_t t0 = timed ? ticks() : 0;
     bool ok;
-    if (s.splitEyesTwin) {  // (the eyes by the flag twin with the flag-0 constants, as split_draw)
+    if (eyes_by_twin(s)) {  // (the eyes by the flag twin with the flag-0 constants, as split_draw)
         ok = focus_pass(l, s, s.splitTwin);
         l->SetGraphicsRootConstantBufferView(s.rootIndex, cbv_at(s.focusSlot, false));
         eyes();
@@ -451,7 +467,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     // where the flag twin draws the eyes)
     const bool out =
         twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
-    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool splitOut = out && eyes_by_twin(s) && (s.comp || s.split || s.flagsSplit);
     const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);
@@ -512,7 +528,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     // (leave out: as drawHook)
     const bool out =
         twin && s.doubling && !prof::phase_draws_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
-    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool splitOut = out && eyes_by_twin(s) && (s.comp || s.split || s.flagsSplit);
     const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);
@@ -582,7 +598,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
     // (leave out: as drawHook)
     const bool out = twin && s.doubling && !prof::phase_ei_eyes_only(s.profPhase) && leave_out_doubled(l, s, s.gamePso);
-    const bool splitOut = out && s.splitEyesTwin && (s.comp || s.split || s.flagsSplit);
+    const bool splitOut = out && eyes_by_twin(s) && (s.comp || s.split || s.flagsSplit);
     const bool eyesOnly = prof::phase_ei_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);

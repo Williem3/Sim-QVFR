@@ -684,6 +684,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         ReleaseSRWLockShared(&twinLock);
         s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
         s.splitTwinUav = s.splitTwin ? t->writesUav : -1;  // (written before flagPso was published)
+        s.splitTwinSky = s.splitTwin && t->flagSky > 0;
         if (flagsOnly) {
             s.flagsSplit = s.splitTwin != nullptr;
             s.flagsTwinRecord = t != nullptr;

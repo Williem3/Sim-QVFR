@@ -32,6 +32,15 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);
 void sky_eye_draw(List* l, ListState& s);
 // Each frame: the slots due read, the grid measured against both eyes, the verdict logged once and on a change.
 void sky_eye_frame();
+// [experiment] ace_multiview_sky_eye_fix (0 by default; live, its rule in the twins only when on at launch): the twins'
+// sky reads at each eye's remap.
+bool sky_eye_fix_on();
+// ... asked at launch (the measuring and the twins' rule follow it), and a remap now in force for either eye.
+bool sky_eye_rule_asked();
+bool sky_eye_remapping();
+// Each eye's remap rows (logic_sky_eye.h SkyRemap::h; [0] 0: the game's read) as frame() writes them in rows 10-13,
+// and the line for a change of the key.
+void sky_eye_rows(float (&h)[2][8]);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

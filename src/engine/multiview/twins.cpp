@@ -318,6 +318,7 @@ void make_flag_twin(Job& job) {
     AcquireSRWLockExclusive(&twinLock);
     if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
         job.twin->writesUav = vsUav == 1 || psUav == 1 ? 1 : vsUav == 0 && psUav == 0 ? 0 : -1;
+        job.twin->flagSky = f.skySamples;  // (split draws: their eyes by this twin too, sky eye fix)
         job.twin->flagPso.store(pso, std::memory_order_release);
         published = true;
     }

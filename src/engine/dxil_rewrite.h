@@ -62,6 +62,10 @@ inline constexpr int kTileLiveRow = 14;
 // The focus twins' screen reads by an index (Options::screenReads): row 15.xy = 1 - the live share (x, y), its own
 // switch beside the masks' 15.zw (ace_multiview_live_read_fix); 0 at the launch size or with the key off.
 inline constexpr int kReadLiveRow = 15;
+// The sky eye fix (Options::skyEye): rows 10-11 the left eye's remap of its screen UV, 12-13 the right eye's
+// (a, b, c, d), (e, f, g, h): u' = (a u + b v + c) / (g u + h v + 1), v' = (d u + e v + f) / the same; a per-eye
+// twin reads 10-11 (the draw's eye). a = 0: the game's read. Rows 10-13 hold no mask slot's value (kMaskSlots 8).
+inline constexpr int kSkyRow = 10;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
 inline constexpr uint32_t kMaskSlots = 8;
@@ -152,6 +156,14 @@ struct Options {
     // to the region's last texel at its mip (where the launch size's edge clamp would be): the texture is the eyes',
     // drawn packed into the region. The eyes, the launch size, and a read the mask rule rewrote, as before.
     bool screenReads = false;
+    // kPixelFocusToEye, the sky eye fix: each sample of a 2D texture at exactly the eye's screen UV (the input of the
+    // linked vertex shader's output skyUvName at register skyUvRow.skyUvCol, components skyUvX and skyUvY:
+    // dxil_sky.h EyeUvShape) reads, in every view, at its eye's remap of that UV (rows kSkyRow-13; its denominator
+    // held at 1/1024 or more); a = 0 the game's read. Behind a view-instanced twin refused (a periphery pixel's eye
+    // isn't known there).
+    bool skyEye = false;
+    std::string skyUvName;
+    int skyUvRow = -1, skyUvCol = -1, skyUvX = -1, skyUvY = -1;
 };
 
 // A read rewritten by Options::screenMasks: the constant buffer and the register.component its bindless index comes
@@ -195,6 +207,8 @@ struct Result {
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy;
     std::vector<MaskRead> readsAt;  // ... where each rewritten read's index is (slot unused)
+    int skySamples = 0;             // Options::skyEye: the samples remapped, or why none
+    std::string skyWhy;
 };
 
 // The pure text step: a disassembly (as Disassemble returns it) edited by `options.transform`. Empty `error` on success;
@@ -215,6 +229,8 @@ struct IrEdit {
     int readsLive = 0, readsMoved = 0, readsLeft = 0, readsAlike = 0, readsNotAtPos = 0;
     std::string readsWhy;
     std::vector<MaskRead> readsAt;
+    int skySamples = 0;
+    std::string skyWhy;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});
 

@@ -416,6 +416,30 @@ RayGridShape ray_grid_shape(const std::string& text) {
                                         int_literal(use.args[0]).value_or(-1) == 25 && use.args[1] == v);
     }
     if (!normalized) return out.why = "the ray isn't normalized (no dot with itself under a rsqrt)", out;
+    // A branch around it: a phi takes the ray from one block, its branch's condition a constant compared with 0.
+    for (const auto& [v, in] : ir.defs) {
+        if (in.op != "phi" || out.switched) continue;
+        for (const auto& [val, block] : in.incoming) {
+            if (val != ray[0]) continue;
+            for (const auto& [b, br] : ir.branchOf) {
+                const auto& [cond, yes, no] = br;
+                if (yes != block && no != block) continue;
+                const Ins* c = ir.of(cond);
+                if (!c || c->op != "fcmp" || c->args.size() != 2) continue;
+                const bool une = starts(c->full, "fcmp fast une ") || starts(c->full, "fcmp une ") ||
+                                 c->full.find(" une ") != std::string::npos,
+                           oeq = c->full.find(" oeq ") != std::string::npos;
+                int k = zero(c->args[1]) ? 0 : zero(c->args[0]) ? 1 : -1;
+                const auto cb = k < 0 ? std::nullopt : plain_cb(ir, c->args[k]);
+                if (!cb || (!une && !oeq)) continue;
+                // (une: true where the constant isn't 0; the ray on the arm `block`)
+                const bool rayOnTrue = yes == block;
+                out.rayWhenZero = une ? !rayOnTrue : rayOnTrue;
+                out.switched = true;
+                out.switchRow = cb->row[0], out.switchComp = cb->comp[0];
+            }
+        }
+    }
     out.found = true;
     out.cbSpace = space, out.cbReg = reg;
     out.originRow = rows[0], out.dxRow = rows[1], out.dyRow = rows[2];
