@@ -14,6 +14,7 @@
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/mask_scaled.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -386,6 +387,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (opts.screenMasks) ao_dispatch(l, s, x, y, z);  // (focus screen masks: a compute producer's dispatch named)
     if (mask_writers_on()) mask_writer_dispatch(l, s);
     if (opts.aaTrace) aa_trace_dispatch(l, s);  // (a traced or asked-for compute pass: its shader and arguments)
+    if (skyGridsN.load(std::memory_order_relaxed)) sky_grid_dispatch(l, s, x, y);  // (a ray grid's rows copied)
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);

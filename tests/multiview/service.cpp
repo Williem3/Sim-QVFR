@@ -6,6 +6,7 @@
 #include "multiview/screen_mask_ao.h"
 #include "multiview/screen_tiles_run.h"
 #include "multiview/screen_reads_run.h"
+#include "multiview/sky_eye_run.h"
 #include "multiview/live_eyes_dlaa_quality.h"
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/live_rows_queue.h"
@@ -248,6 +249,7 @@ bool service_checks() {
     ao_dispatch_checks(r, errors);
     screen_tile_checks(r, errors);
     screen_read_checks(r, errors);
+    sky_eye_run_checks(r, errors);
     mv::set_stages(0, true);        // (as the checks above left them)
     mv::set_post_chain(true);
     // All or none, in the service: (1) doubling on, a stereo pipeline made just now and drawn at once: its twin is made

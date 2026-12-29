@@ -31,6 +31,7 @@
 #include "engine/multiview/frame_checks.h"
 #include "engine/multiview/focus_frame.h"
 #include "engine/multiview/msaa_diag.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/d3d12_multiview_msaa_diag.h"
 
 namespace simqvfr::mv12 {
@@ -297,6 +298,7 @@ constexpr uint64_t kTileSummaryFrames = 600;  // (the screen-tile summary line l
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
+    sky_eye_frame();                     // (the sky's grid against both eyes: its line once and on a change)
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
     leave_out_frame(n);  // ([experiment] ace_multiview_leave_out: the set asked taken, its confirmation line)

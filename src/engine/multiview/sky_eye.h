@@ -1,0 +1,31 @@
+// What other files use from sky_eye.cpp: the sky's shared ray grid measured against both eyes' projections.
+#pragma once
+
+#include "engine/multiview/common.h"
+#include "engine/multiview/core.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace simqvfr::mv12 {
+namespace impl {
+
+// The pipelines found by structure (dxil_sky.h), each a count so the hooks skip it all while there are none.
+extern std::atomic<uint32_t> skyGridsN, skyDrawsN;
+// (the packing worker) a compute pipeline's shader read: a ray grid's writer, by its constants' rows.
+void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
+                    const std::function<const std::string&()>& ir);
+void sky_grid_forget(const void* pso);
+// (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
+// it: the rows each eye projects with.
+void sky_draw_check(ID3D12PipelineState* pso, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps);
+// After a dispatch of a ray grid's writer, and before a stereo draw of a sky pipeline: their rows copied out (once a
+// frame each) by a dispatch of ours, read kSkyLag frames later.
+void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);
+void sky_eye_draw(List* l, ListState& s);
+// Each frame: the slots due read, the grid measured against both eyes, the verdict logged once and on a change.
+void sky_eye_frame();
+
+}  // namespace impl
+}  // namespace simqvfr::mv12

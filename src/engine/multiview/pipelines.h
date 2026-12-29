@@ -28,6 +28,7 @@ struct PackingWork {
     bool masks = false;            // (focus screen masks: a compute producer recognised, logged)
     bool msaa = false;             // (a compute shader reading a multisampled texture: an MSAA resolve by structure?)
     uint64_t cullSeq = 0;          // (focus culling: its pending reflection, read here unless a dispatch read it first)
+    bool sky = false;              // (the sky eye fix: a writer of a grid of view rays, by structure)
 };
 void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir);  // (focus culling)
 bool cull_claim(const void* pso, uint64_t seq);
