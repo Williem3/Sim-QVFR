@@ -1054,13 +1054,13 @@ FgLeaseCounts framegen_lease_counts() {
     return fgLeaseCounts;
 }
 
-void framegen_ring_for_tests(int view, ID3D12Device* device, int next) {
+void framegen_ring_for_tests(int view, ID3D12Device* on, int next) {
     if (view < 0 || view > 3) return;
     std::lock_guard<std::mutex> lock(fg.lock);
     FgView& v = fg.views[view];
     v = FgView{};
     std::memset(fgHandedSeq[view], 0, sizeof(fgHandedSeq[view]));
-    if (!device) return;
+    if (!on) return;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1070,10 +1070,10 @@ void framegen_ring_for_tests(int view, ID3D12Device* device, int next) {
     for (int i = 0; i < kFgRing; ++i) {
         FgEntry& e = v.ring[i];
         d.Format = DXGI_FORMAT_R16G16_FLOAT;
-        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        on->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         nullptr, IID_PPV_ARGS(&e.motion));
         d.Format = DXGI_FORMAT_R32_FLOAT;
-        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        on->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         nullptr, IID_PPV_ARGS(&e.depth));
         e.w = e.h = 8;
         e.tag.made = true;
