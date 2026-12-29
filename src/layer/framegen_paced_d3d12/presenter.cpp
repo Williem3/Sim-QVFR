@@ -177,9 +177,14 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         Chain& c = *u.chain;
         // The frame's own content, once: a stand-in let go after its copy (memory short) is the game's again, and what
         // it draws there now is no fence of this frame's.
-        const uint64_t content = faults.copyRedrawn ? c.images[u.image].content : u.content;
+        uint64_t now = 0;
+        {
+            std::lock_guard lock(g.m);  // (the game's release writes it)
+            now = c.images[u.image].content;
+        }
+        const uint64_t content = faults.copyRedrawn ? now : u.content;
         if (!m.eye(i) && c.filled && c.shown == content && !c.moved && c.heldIndex < 0) continue;
-        if (c.images[u.image].content != content) {
+        if (now != content) {
             static std::atomic<int> logs{0};
             if (logs++ < 5)
                 logf(
@@ -399,12 +404,21 @@ bool shown_already(const Frame& f) {
 bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t period, XrTime time, int64_t begunNs,
                Move& m) {
     FramePicture* p = f.picture.get();
-    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken)
+    bool memory = true, own = true;  // own: the stand-ins still hold this frame's content (the game writes it under g.m)
+    {
+        std::lock_guard lock(g.m);
+        memory = g.memory;
+        own = std::all_of(f.uses.begin(), f.uses.end(),
+                          [](const Frame::Use& u) { return u.chain->images[u.image].content == u.content; });
+    }
+    // Memory short: no frame is moved on (its stand-in may be the game's again once copied).
+    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken || !memory)
         return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
     m.p = p;
-    m.prepare = !f.prepared;
+    // The tone reads the eyes' stand-ins: only while they hold this frame's content.
+    m.prepare = !f.prepared && own;
     m.asDrawn = true;
     const int64_t past = slot - f.at.due;
     if (!past) return true;  // its own slot: as drawn, with the game's poses

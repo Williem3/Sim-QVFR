@@ -258,11 +258,18 @@ struct Session {
     }
     // The game's side of a chain's stand-ins (rules.h). Under g.m. `releaseCopied` (memory short, one stand-in a
     // chain): a stand-in whose content the runtime's image already has is free again, though its frame is still shown;
-    // frame generation is off then, so nothing needs it a second time.
+    // frame generation is off then, so nothing needs it a second time. Not one a frame with a picture uses, nor one
+    // whose image holds a moved picture: those are read again.
     std::vector<StandIn> stand_ins(const Chain& c, bool releaseCopied = false) const {
         std::vector<StandIn> out(c.images.size());
         for (int i = 0; i < (int)c.images.size(); ++i) {
-            const bool copied = releaseCopied && c.filled && c.heldIndex < 0 && c.shown == c.images[i].content;
+            const bool pictured = releaseCopied && any_frame([&](const Frame& f) {
+                return f.picture && std::any_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) {
+                           return u.chain.get() == &c && u.image == i;
+                       });
+            });
+            const bool copied = releaseCopied && c.filled && c.heldIndex < 0 && c.shown == c.images[i].content &&
+                                !c.moved && !pictured;
             out[i] = {uses(&c, i) && !copied, i == c.published && c.images.size() > 1, c.images[i].read};
         }
         return out;
