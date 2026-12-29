@@ -983,10 +983,11 @@ void live_sizes() {
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
-    char only[64] = {};  // SQVFR_HOOKUP_ONLY=<scene>: that scene alone (and the warm-up)
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(only, scene) != 0 &&
-        std::strcmp(scene, "warm_up") != 0)
-        return;
+    char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(scene, "warm_up") != 0) {
+        const std::string list = "," + std::string(only) + ",";
+        if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
+    }
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
