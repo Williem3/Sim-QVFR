@@ -368,9 +368,9 @@ struct Warp::Impl {
         bool due = false, done = false, ok = false;
         std::vector<ID3D12Resource*> old;  // (identity) the pair let go: read no more once it left `retired`
         bool failSaid = false;
+        uint64_t retryAtMs = 0, retryMs = 5000;  // a pair that couldn't be made: asked again then (doubling)
     } slots[3];
     mutable std::mutex sizesLock;
-    std::atomic<int> making{0};
     bool byWorker = false;
     ComPtr<ID3D12Fence> fence;
     bool sharp = true;
@@ -566,12 +566,23 @@ bool Warp::Impl::sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa,
                 counts.bytes += a.bytes + b.bytes;
                 sl.made[0] = sl.made[1] = Map{};
             }
+            if (sl.ok) {
+                sl.retryMs = 5000;
+            } else {
+                sl.retryAtMs = GetTickCount64() + sl.retryMs;
+                sl.retryMs = std::min<uint64_t>(sl.retryMs * 2, 80000);
+            }
             if (sl.plan.made(sl.making, sl.ok)) {
                 sl.making = sl.plan.to_make();
                 sl.formats[0] = fa, sl.formats[1] = fb, sl.uav[0] = ua, sl.uav[1] = ub;
                 sl.due = true;
             }
         }
+    }
+    if (sl.plan.failed() && sl.retryAtMs && GetTickCount64() >= sl.retryAtMs) {  // (a failed size asked again)
+        sl.plan.forget_failed();
+        sl.failSaid = false;
+        sl.retryAtMs = 0;
     }
     if (sl.plan.letting_go()) {
         bool read = false;
@@ -1039,8 +1050,8 @@ bool Warp::sizes_wanted() const {
 }
 
 void Warp::make_sizes() {
+    const std::lock_guard whole(sizesMutex_);  // (first: then this object's state, which release() won't swap meanwhile)
     Impl& p = *impl_;
-    ++p.making;
     for (Impl::SizeSlot& sl : p.slots) {
         mv12::SizeKey key;
         DXGI_FORMAT f[2];
@@ -1061,7 +1072,6 @@ void Warp::make_sizes() {
         sl.due = false;
         sl.done = true;
     }
-    --p.making;
 }
 
 int Warp::sizes_alive_for_tests() const {
@@ -1071,8 +1081,7 @@ int Warp::sizes_alive_for_tests() const {
 }
 
 void Warp::release() {
-    // (the warp maker may be making maps: it finishes first, a few textures)
-    for (int i = 0; i < 2000 && impl_->making.load(); ++i) Sleep(1);
+    const std::lock_guard whole(sizesMutex_);  // (a make in progress finishes first, a few textures)
     const bool byWorker = impl_->byWorker;
     const bool sharp = impl_->sharp;
     const Faults faults = impl_->faults;

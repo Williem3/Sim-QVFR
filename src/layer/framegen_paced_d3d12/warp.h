@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "layer/framegen_paced/warp.h"
 
@@ -156,6 +157,9 @@ class Warp {
 
   private:
     bool ready_for(ID3D12GraphicsCommandList* list);  // ready() for the list's device
+    // Held by make_sizes for the whole make and by release() before it lets the object's state go: a make that is
+    // starting finishes first (no state swapped under it).
+    std::mutex sizesMutex_;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
