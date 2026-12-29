@@ -170,7 +170,12 @@ void msaa_again(List* l, ListState& s) {
     if (!pipe || !pipe->shape.found) return;  // (its msaa line said why at its recognition)
     // (counted only for a recognised resolve, never for every dispatch; with multisampled focus textures in use not made
     // again for them yet: (a) our box resolve of the set stands in; recon: ace/multiview-msaa)
-    if (s.comp) return comp_skip(kCompSkipMsaaResolve);
+    if (s.comp) {  // (the path line names this reason, not an older refusal's)
+        std::lock_guard<std::mutex> lock(msaaF.lock);
+        msaaF.why =
+            "focus textures in use (the game's resolve isn't made again for them yet: our box resolve stands in)";
+        return comp_skip(kCompSkipMsaaResolve);
+    }
     const dxil::MsaaResolveShape& r = pipe->shape;
     ID3D12Resource* traceScene = nullptr;  // (the trace: the multisampled scene colour once its binding is read)
     const auto refuse = [&](const char* why) {
