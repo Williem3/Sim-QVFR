@@ -27,7 +27,7 @@ namespace simqvfr::mv12 {
 namespace impl {
 
 std::atomic<bool> liveVeilFix{false}, liveSpecksLog{false};
-std::atomic<int> liveResolveClear{1};
+std::atomic<int> liveResolveClear{0};
 bool live_zero_ready(List* l);  // (live_passes.cpp)
 
 namespace {
@@ -195,6 +195,10 @@ void diag_shot(List* l, ListState& s, uint32_t slot, ID3D12Resource* tex, DXGI_F
 // The resolve's output: cleared once per region change (key 1) or every frame (2), by texture, mip and region.
 std::mutex clearLock;
 std::map<std::pair<const void*, UINT>, LiveCleared> cleared;
+// Each resource made at an address (forget_address): its generation, so one made again there with the same desc after
+// a live MSAA switch is cleared again.
+std::map<const void*, uint64_t> made;
+std::atomic<bool> madeAny{false};
 // What the clear decided, said once per texture, region and answer.
 void clear_said(const void* tex, const LiveEyes& le, const std::string& what) {
     static std::mutex saidLock;
@@ -210,6 +214,13 @@ void clear_said(const void* tex, const LiveEyes& le, const std::string& what) {
 }
 
 }  // namespace
+
+std::atomic<bool> liveResolveKnown{false};
+void live_specks_made(const void* resource) {
+    if (!madeAny.load(std::memory_order_relaxed)) return;  // (no resolve output followed yet: nothing to count)
+    std::lock_guard<std::mutex> g(clearLock);
+    if (const auto it = made.find(resource); it != made.end()) ++it->second;  // (only a resolve output's address)
+}
 
 void live_veil_said(ID3D12Resource* veil, const LiveEyes& le, bool mapped, const float (&launch)[20],
                     const float (&c)[20]) {
@@ -249,11 +260,14 @@ void live_specks_veil(List* l, ListState& s, ID3D12Resource* veil, DXGI_FORMAT f
 void live_resolve_after(List* l, ListState& s) {
     const int mode = liveResolveClear.load(std::memory_order_relaxed);
     const bool log = liveSpecksLog.load(std::memory_order_relaxed);
-    if ((!mode && !log) || ownCalls || !opts.liveEyes || !s.gamePso || !s.computeRoot) return;
-    const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
-    if (!pipe || !pipe->shape.found) return;
+    // (the cheap checks first: the keys, a resolve ever recognised, the list live; then the pipeline's lookup)
+    if ((!mode && !log) || ownCalls || !opts.liveEyes || !s.gamePso || !s.computeRoot ||
+        !liveResolveKnown.load(std::memory_order_relaxed))
+        return;
     LiveEyes le;
     if (!live_list(s, le)) return;  // (the launch size: nothing)
+    const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
+    if (!pipe || !pipe->shape.found) return;
     // Its output: the view at its UAV binding (u<uavReg>) in the tables bound now.
     const dxil::MsaaResolveShape& r = pipe->shape;
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
@@ -276,6 +290,8 @@ void live_resolve_after(List* l, ListState& s) {
         return clear_said(tex, le, "not a single-sampled 2D texture of the eye atlas's size: left");
     const UINT written =
         out.hasDesc && out.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D ? out.uav.Texture2D.MipSlice : 0;
+    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kUavClear))
+        return clear_said(tex, le, std::string("not cleared nor read: ") + why);
     if (log) {  // (the diagnostics: mips 0 and 1 before our clear, readable by a compute shader for the read)
         std::lock_guard<std::mutex> g(diagLock);
         diag_region(le);
@@ -304,13 +320,16 @@ void live_resolve_after(List* l, ListState& s) {
         }
     }
     if (!mode) return;
-    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kUavClear))
-        return clear_said(tex, le, std::string("not cleared: ") + why);
     const uint64_t region = le.w | static_cast<uint64_t>(le.h) << 32;
     const uint64_t epoch = liveClearEpoch.load(std::memory_order_relaxed);
-    // (the texture's desc as its generation: one made again at the address with another size, format or mips)
-    const uint64_t gen = d.Width * 1000003ull ^ static_cast<uint64_t>(d.Height) << 20 ^
-                         static_cast<uint64_t>(d.Format) << 8 ^ d.MipLevels;
+    // (the texture's generation: each one made at its address counts, and its desc)
+    uint64_t gen = d.Width * 1000003ull ^ static_cast<uint64_t>(d.Height) << 20 ^ static_cast<uint64_t>(d.Format) << 8 ^
+                   d.MipLevels;
+    {
+        std::lock_guard<std::mutex> g(clearLock);
+        madeAny.store(true, std::memory_order_relaxed);
+        gen ^= made[tex] * 0x9E3779B97F4A7C15ull;
+    }
     std::string done, skipped;
     ComPtr<ID3D12Device> dev;
     if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev)))) return;
@@ -397,6 +416,7 @@ void live_specks_frame() {
 }  // namespace impl
 
 void live_resolve_pipe_for_tests(const void* pso, unsigned ms, unsigned depth, unsigned history, unsigned uav) {
+    impl::liveResolveKnown.store(true, std::memory_order_relaxed);
     auto p = std::make_shared<impl::MsaaPipe>();
     p->shape.found = true;
     p->shape.msReg = ms, p->shape.depthReg = depth, p->shape.historyReg = history, p->shape.uavReg = uav;

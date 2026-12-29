@@ -94,6 +94,60 @@ void map_checks() {
     check(unchanged, "veil fix: at the launch size the map leaves the constants as they are");
 }
 
+// An odd region, 54x43 of a 90x72 eye (both eyes 180x72): the veil map lands on the same scene place, and the rooms'
+// outside rects (live_outside_room, what the resolve clear copies zeros into) at mips 0-2 take every texel lying wholly
+// outside the region and none with any part of it inside. Control: rects rounded down at mip 2 (the region's floor)
+// would clear texels the region still covers.
+void odd_checks() {
+    mv::LiveEyes le;
+    le.launchW = 90, le.launchH = 72, le.w = 54, le.h = 43;
+    float c[20] = {180, 72, 30, 20, 0, 10, 40, 0, 30, 90 + 12, 40, 0, 0.9f, 0.9f, 0.9f, 0.9f, 180, 72, 0, 0};
+    float m[20];
+    std::memcpy(m, c, sizeof(m));
+    mv::veil_live_map(m, 90, 72, 54, 43);
+    double worst = 0;
+    for (double ay = 0.5; ay < 20; ay += 1)
+        for (double ax = 0.5; ax < 60; ax += 1) {
+            double px, py, qx, qy, u0, v0, u1, v1;
+            int e0, e1;
+            eye_pixel(c, ax, ay, px, py, e0);
+            eye_pixel(m, ax, ay, qx, qy, e1);
+            scene_of(px, py, e0, 90, 72, u0, v0);
+            scene_of(qx, qy, e1, 54, 43, u1, v1);
+            worst = std::max({worst, std::fabs(u0 - u1), std::fabs(v0 - v1)});
+        }
+    int missed = 0, over = 0, overFloor = 0;
+    for (uint32_t mip = 0; mip <= 2; ++mip) {
+        D3D12_RECT out[2] = {};
+        const uint32_t n = mv::live_outside_room(le, 180, 72, mip, out);
+        const uint32_t w = 180 >> mip, h = 72 >> mip, s = 1u << mip;
+        const uint32_t rw = mv::live_move_x(le, 180, 180), rh = mv::live_move_y(le, 72, 72);  // (the region, px)
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                bool in = false;
+                for (uint32_t k = 0; k < n; ++k)
+                    in = in || (static_cast<LONG>(x) >= out[k].left && static_cast<LONG>(x) < out[k].right &&
+                                static_cast<LONG>(y) >= out[k].top && static_cast<LONG>(y) < out[k].bottom);
+                const bool whollyOut = x * s >= rw || y * s >= rh;
+                missed += whollyOut && !in ? 1 : 0;
+                over += !whollyOut && in ? 1 : 0;
+                if (mip == 2) overFloor += !whollyOut && (x >= rw / s || y >= rh / s) ? 1 : 0;
+            }
+    }
+    const bool ok = worst < 1e-5 && missed == 0 && over == 0;
+    std::printf(
+        "ace_msaa_specks gate odd region 54x43 of 90x72: veil map off by %.2e; outside rects at mips 0-2: texels "
+        "wholly "
+        "outside missed=%d, texels with a part inside taken=%d -> %s\n",
+        worst, missed, over, ok ? "PASS" : "CHECK");
+    check(ok, "odd region: the veil map and the outside rects at a region of no whole block");
+    std::printf(
+        "ace_msaa_specks gate odd region control: rects rounded down at mip 2 would take %d texel(s) the region "
+        "covers -> %s\n",
+        overFloor, overFloor > 0 ? "FAIL as it must" : "CHECK");
+    check(overFloor > 0, "odd region: the control: a floor at the region's edge clears texels it still covers");
+}
+
 // WARP: the core's veil resample over a veil as the live eyes leave it at 30% (each texel the scene place it shows,
 // 50 outside the region): with the mapped constants every focus pixel reads its launch place and no garbage; control:
 // the launch constants read the garbage below the region.
@@ -285,6 +339,7 @@ void warp_checks() {
 
 int SIM_QVFR_TEST_MAIN() {
     map_checks();
+    odd_checks();
     warp_checks();
     return test_result();
 }

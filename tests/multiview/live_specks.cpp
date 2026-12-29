@@ -21,7 +21,8 @@ RWTexture2D<float4> output : register(u0);
 // At 50%: the output's mips 0 and 1 hold 9 everywhere (garbage) before the pass; the pass writes 1 in the region of
 // mip 0. With the key at 1: outside the region 0 in both mips, the region's mip 0 1, mip 1's region kept (the pass
 // doesn't write it); a second pass at the same region with 9 written again outside: kept (once per region change),
-// with the key at 2: 0 again. Control: the key 0, the garbage stays outside.
+// with the key at 2: 0 again; made again at the same address with the same desc, at 1: cleared again. Control: the
+// key 0, the garbage stays outside.
 void live_resolve_clear_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
     D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
                                         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
@@ -96,14 +97,18 @@ void live_resolve_clear_gate(Run& r, const mv::Geometry& g, const std::function<
     nullSrv.Texture2D.MipLevels = 1;
     for (UINT i = 0; i < 3; ++i)
         both(i, [&](D3D12_CPU_DESCRIPTOR_HANDLE h) { r.device->CreateShaderResourceView(nullptr, &nullSrv, h); });
-    for (UINT mip = 0; mip < 2; ++mip) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-        uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        uv.Texture2D.MipSlice = mip;
-        both(3 + mip,
-             [&](D3D12_CPU_DESCRIPTOR_HANDLE h) { r.device->CreateUnorderedAccessView(out.Get(), nullptr, &uv, h); });
-    }
+    auto output_views = [&]() {  // (the output's UAVs, made again with it)
+        for (UINT mip = 0; mip < 2; ++mip) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+            uv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            uv.Texture2D.MipSlice = mip;
+            both(3 + mip, [&](D3D12_CPU_DESCRIPTOR_HANDLE h) {
+                r.device->CreateUnorderedAccessView(out.Get(), nullptr, &uv, h);
+            });
+        }
+    };
+    output_views();
     auto handles = [&](UINT i, D3D12_GPU_DESCRIPTOR_HANDLE& gh, D3D12_CPU_DESCRIPTOR_HANDLE& ch) {
         gh = heap->GetGPUDescriptorHandleForHeapStart();
         ch = cpuHeap->GetCPUDescriptorHandleForHeapStart();
@@ -194,24 +199,46 @@ void live_resolve_clear_gate(Run& r, const mv::Geometry& g, const std::function<
     mv::frame_from(g, 3.0, 0);
     pass();
     const int every = wrong(mip0, 0, le.w, le.h, 1, 0);
+    // Made again at the same address with the same desc (as after a live MSAA switch), the key at 1: cleared again
+    // though the region and desc are the same. (Released and placed again in its heap until the address recurs.)
+    mv::set_live_specks(false, 1, false);
+    const void* was = out.Get();
+    int tries = 0;
+    for (; tries < 8; ++tries) {
+        out.Reset();
+        r.device->CreatePlacedResource(place.Get(), 0, &od, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                       IID_PPV_ARGS(&out));
+        if (out.Get() == was) break;
+    }
+    const bool sameAddress = out.Get() == was;
+    output_views();
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    const int remade = wrong(mip0, 0, le.w, le.h, 1, 0);
     const int errs = errors("live resolve clear");
-    const bool ok = notRoom && w0 == 0 && w1 == 0 && once == 0 && every == 0 && said && errs == 0;
+    const bool ok =
+        notRoom && w0 == 0 && w1 == 0 && once == 0 && every == 0 && said && sameAddress && remade == 0 && errs == 0;
     std::printf(
         "d3d12 multiview gate live-resolve clear 50%%: output %ux%u (not a room=%d), garbage outside after the clear: "
         "mip 0 wrong=%d, mip 1 wrong=%d; named=%d; the same region again (once per change): garbage kept as designed "
-        "wrong=%d; every frame (2): wrong=%d; debug errors=%d -> %s\n",
-        kAtlasW, kEye, notRoom ? 1 : 0, w0, w1, said ? 1 : 0, once, every, errs, ok ? "PASS" : "CHECK");
+        "wrong=%d; every frame (2): wrong=%d; made again at the same address (%d, after %d tries) at 1: wrong=%d; "
+        "debug errors=%d -> %s\n",
+        kAtlasW, kEye, notRoom ? 1 : 0, w0, w1, said ? 1 : 0, once, every, sameAddress ? 1 : 0, tries, remade, errs,
+        ok ? "PASS" : "CHECK");
     check(ok, "live resolve clear: the resolve's output outside the region 0 in each mip whose state is known");
     mv::set_live_specks(false, 0, false);
     mv::frame_from(g, 3.0, 0);
     pass();
     const int kept = wrong(mip0, 0, le.w, le.h, 1, 9);
-    std::printf("d3d12 multiview gate live-resolve clear control: the key 0, the garbage outside kept wrong=%d -> %s\n",
-                kept, kept == 0 ? "FAIL as it must" : "CHECK");
+    std::printf(
+        "d3d12 multiview gate live-resolve clear control: the key 0, the garbage outside kept wrong=%d; the same "
+        "texture "
+        "not made again at 1 (above): kept wrong=%d -> %s\n",
+        kept, once, kept == 0 && once == 0 ? "FAIL as it must" : "CHECK");
     check(kept == 0, "live resolve clear: the control: with the key off the garbage outside stays");
     if (!ok) log_print("d3d12 multiview: live resolve clear", 0);
     errors("live resolve clear controls");
-    mv::set_live_specks(false, 1, false);
+    mv::set_live_specks(false, 0, false);  // (the default)
     mv::live_resolve_pipe_for_tests(pso.Get(), ~0u, 0, 0, 0);
     mv::set_stages(0, true);
     mv::set_live_constants({});

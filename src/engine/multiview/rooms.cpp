@@ -1,5 +1,6 @@
 // Room textures: the creations the service gives a second slice.
 #include "engine/multiview/rooms.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -61,6 +62,7 @@ void forget_address(void* out) {  // a resource made at an address a room textur
     forget_records(static_cast<ID3D12Resource*>(out), "made at its address");
     note_live(out);
     sky_texture_made(out);  // (the sky eye fix: a texture of the grid's map there before is that no more)
+    live_specks_made(out);  // (live eyes under MSAA: a resolve output made again there is cleared again)
 }
 
 thread_local const D3D12_CLEAR_VALUE* roomClear = nullptr;  // (the creation being made: its clear value, for note_room)

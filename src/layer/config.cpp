@@ -131,7 +131,7 @@ LiveSettings read_live(const wchar_t* ini) {
     // change logged by the core: "d3d12 multiview: live specks: ...")
     mv12::set_live_specks(
         GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_veil_fix", 0, ini) != 0,
-        static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_resolve_clear", 1, ini)),
+        static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_resolve_clear", 0, ini)),
         GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_specks_log", 0, ini) != 0);
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
     l.mvLivePatchAhead = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead", 0, ini) != 0;

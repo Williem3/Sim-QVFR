@@ -15,6 +15,10 @@ extern std::atomic<int> liveResolveClear;
 inline bool live_veil_fix_on() {
     return liveVeilFix.load(std::memory_order_relaxed);
 }
+// A compute pipeline was ever recognised as a game's MSAA resolve (msaa_pipe_set): live_resolve_after's cheap gate.
+extern std::atomic<bool> liveResolveKnown;
+// A resource made at `resource`'s address (forget_address): a resolve output's clear counts it as a new one.
+void live_specks_made(const void* resource);
 // The veil resample's constants for `veil` (as the game's launch layout gives them, and as recorded): one line per
 // region and veil, and the diagnostics' veil rows when its key is on.
 void live_veil_said(ID3D12Resource* veil, const LiveEyes& le, bool mapped, const float (&launch)[20],

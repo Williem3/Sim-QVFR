@@ -562,7 +562,7 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
     computeRootSigOriginal(l, post.root.Get());
     // ([experiment] ace_multiview_live_veil_fix) live: each eye's pixel at its place in the packed region
     LiveEyes le;
-    const bool liveMap = live_veil_fix_on() && live_list(s, le);
+    const bool liveMap = live_list(s, le) && live_veil_fix_on();  // (le filled either way: the off line too)
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t w = std::max(1u, rec.w >> (m0 + i)), h = std::max(1u, rec.h >> (m0 + i));
         const float* e0 = rows + 8;
