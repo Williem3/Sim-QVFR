@@ -78,7 +78,9 @@ XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
 
 XrResult XRAPI_CALL destroy_instance_hook(XrInstance instance) {
     sessionOurs = false;
-    if (session_gone()) {  // (as at xrDestroySession: the instance would take the session with it)
+    // As at xrDestroySession: the instance would take the session with it, also one kept at an earlier
+    // xrDestroySession (g.s gone by then: the flag stays).
+    if (session_gone() || runtime_session_kept()) {
         log_line(
             "framegen paced d3d12: the runtime's instance kept, not destroyed: our queue still writes into its "
             "session's swapchain images");
