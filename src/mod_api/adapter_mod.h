@@ -110,6 +110,7 @@ public:
     void qvfr_set_live_layout(const SqvfrLayout& live) override { a_.qvfr_set_live_layout(from_c(live)); }
     int32_t qvfr_live_resolution() override { return to_c(a_.qvfr_live_resolution()); }
     int32_t qvfr_periphery_next_start() override { return to_c(a_.qvfr_periphery_next_start()); }
+    int32_t framegen_paced_d3d12() override { return to_c(a_.framegen_paced_d3d12()); }
     void qvfr_set_live(double fx, double fy, double cull, bool gaze) override { a_.qvfr_set_live(fx, fy, cull, gaze); }
     void qvfr_set_focus_mask(bool on, const SqvfrFocusArea& area, int32_t margin) override {
         a_.qvfr_set_focus_mask(on, from_c(area), margin);

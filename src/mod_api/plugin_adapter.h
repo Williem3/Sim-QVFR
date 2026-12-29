@@ -52,6 +52,7 @@ public:
     void qvfr_set_live_layout(const Views4Layout& live) override;
     bool qvfr_live_resolution() const override;
     bool qvfr_periphery_next_start() const override;
+    bool framegen_paced_d3d12() const override;
     void qvfr_set_live(double focusFraction, double focusFractionY, double cullScale, bool gaze) override;
     void qvfr_set_focus_mask(bool on, const FocusArea& area, int marginTexels) override;
     void qvfr_set_focus_visible(const float (&visible)[4]) override;

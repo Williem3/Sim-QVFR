@@ -190,6 +190,7 @@ void online_path_fails_closed();
 void multi_view_remap_maths();
 void fixation_aim_through_the_tables();
 void periphery_next_start_through_the_tables();
+void framegen_paced_d3d12_through_the_tables();
 void framegen_through_the_tables();
 void host_d3d11_copy_hooks_on_warp();
 void d3d12_multiview_append();

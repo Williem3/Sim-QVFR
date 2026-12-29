@@ -493,6 +493,10 @@ public:
     // makes its eye targets once (the periphery and the eye scale apply at its next start, the focus sizes live); the
     // headset menu says so. kDefault: 0.
     virtual int32_t qvfr_periphery_next_start() { return kDefault; }
+
+    // The paced frame generator on Direct3D 12 (appended to ABI 1 on 2026-12-29): 1 lets the core pace the game's frames
+    // with its own presenter and queue when the player turns framegen_engine_d3d12 to paced. kDefault: 0, never.
+    virtual int32_t framegen_paced_d3d12() { return kDefault; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -690,6 +694,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         as_mod(s).qvfr_set_fixation_aim(*reinterpret_cast<const float(*)[2]>(tan ? tan : none), tan && valid != 0);
     };
     t.qvfr_periphery_next_start = [](void* s) { return as_mod(s).qvfr_periphery_next_start(); };
+    t.framegen_paced_d3d12 = [](void* s) { return as_mod(s).framegen_paced_d3d12(); };
     return t;
 }
 

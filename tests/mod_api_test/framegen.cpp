@@ -202,6 +202,54 @@ void periphery_next_start_through_the_tables() {
     simqvfr::games::IdentityAdapter plain(&test_game());
     check(!plain.qvfr_periphery_next_start(), "periphery next start: a built-in game's default is no");
 }
+// The paced frame generator on D3D12 (SqvfrMod::framegen_paced_d3d12, appended 2026-12-29): a mod's 1 reaches the core
+// and a first-party adapter behind AdapterMod; a table from before the entry, a mod that doesn't answer and every
+// built-in game answer no, so nothing of the engine runs for them.
+class PacedD3d12Mod final : public sqvfr::Mod {
+  public:
+    int32_t answer = kDefault;
+    int calls = 0;
+    int32_t framegen_paced_d3d12() override {
+        ++calls;
+        return answer;
+    }
+};
+class PacedD3d12Adapter final : public simqvfr::games::IdentityAdapter {
+  public:
+    PacedD3d12Adapter() : IdentityAdapter(&test_game()) {}
+    bool framegen_paced_d3d12() const override { return true; }
+};
+void framegen_paced_d3d12_through_the_tables() {
+    std::string why;
+    PacedD3d12Mod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "paced d3d12: the table is taken");
+    if (!a) return;
+    check(!a->framegen_paced_d3d12() && mod.calls == 1, "paced d3d12: a mod that doesn't answer: no");
+    mod.answer = 1;
+    check(a->framegen_paced_d3d12(), "paced d3d12: the mod's 1 reaches the core");
+    mod.answer = 0;
+    check(!a->framegen_paced_d3d12(), "paced d3d12: its 0 too");
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, framegen_paced_d3d12));
+    mod.answer = 1;
+    const int before = mod.calls;
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->framegen_paced_d3d12() && mod.calls == before,
+          "paced d3d12: an older mod's table (cut before the entry) is never asked: no");
+    // The control: the same table at its full size is asked, so the cut is what kept the older one out.
+    auto full = PluginAdapter::create(&test_game(), &t, why);
+    check(full && full->framegen_paced_d3d12() && mod.calls == before + 1,
+          "paced d3d12 control: the full table with the entry is asked");
+    PacedD3d12Adapter game;
+    simqvfr::mod_api::AdapterMod gameMod(game);
+    const SqvfrMod gt = sqvfr::mod_table(gameMod, "testgame");
+    auto ga = PluginAdapter::create(&test_game(), &gt, why);
+    check(ga && ga->framegen_paced_d3d12(), "paced d3d12: a first-party adapter built as a mod");
+    simqvfr::games::IdentityAdapter plain(&test_game());
+    check(!plain.framegen_paced_d3d12(), "paced d3d12: a built-in game's default is no");
+}
 void framegen_through_the_tables() {
     using simqvfr::layer::FramegenBlock;
     std::string why;
