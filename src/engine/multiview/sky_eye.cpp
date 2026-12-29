@@ -971,7 +971,7 @@ void sky_texture_gone(const void* resource) {
     drop_pairs(resource, "released or made again");
 }
 void sky_note_placed(const void* resource) {
-    if (!sky_own_rule_asked()) return;
+    if (!sky_own_rule_asked() || ownCalls || module_ending()) return;  // (as sky_note_created)
     AcquireSRWLockExclusive(&followLock);
     if (placedSet.size() < kMadeMost) placedSet.insert(resource);
     ReleaseSRWLockExclusive(&followLock);
@@ -996,7 +996,9 @@ void sky_rows_test_hook() {
 }
 
 void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags) {
-    if (!sky_own_rule_asked() || !(flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return;
+    // (never our own work's, frame generation's included; never while the process ends: these tables may be gone)
+    if (!sky_own_rule_asked() || !(flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || ownCalls || module_ending())
+        return;
     AcquireSRWLockExclusive(&madeLock);
     const bool room = madeAge.size() < kMadeMost;
     if (room) madeAge[resource] = view_age_tick();

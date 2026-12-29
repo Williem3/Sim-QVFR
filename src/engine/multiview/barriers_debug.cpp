@@ -302,7 +302,7 @@ void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER
     grp_flush(l, kGrpBarrier);
     flush_writes(state_of(l));  // (the draws before it wrote first: a write window it closes saw them)
     if (opts.liveEyes) live_note_barriers(state_of(l), n, b);  // (live eyes: the UAV writes a barrier ends)
-    sky_note_barriers(l, n, b);  // (the sky's own map: the states of the chain's textures, while any is watched)
+    if (!ownCalls) sky_note_barriers(l, n, b);  // (the sky's own map: the game's barriers only, never our own work's)
     // Each transition of one subresource of a room texture (slice 0's, as the game knows it) mirrored to slice 1's same
     // mip: slice 1 follows slice 0's states. ALL_SUBRESOURCES covers both already.
     D3D12_RESOURCE_BARRIER local[16];
