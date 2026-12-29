@@ -87,6 +87,7 @@ struct Faults {
     bool selectIgnoresKey = false;  // the launch's choice without [experiment] framegen_engine_d3d12
     bool holdCopied = false;        // memory short: a stand-in held while its frame is shown, though already copied
     bool copyRedrawn = false;       // a stand-in copied whenever its content changed, though the game draws in it again
+    bool keepOnEmpty = false;       // every frame without layers keeps the picture before, on purpose or not
 };
 void set_faults(const Faults& f);
 

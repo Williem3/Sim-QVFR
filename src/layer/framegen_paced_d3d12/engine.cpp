@@ -30,6 +30,7 @@ constexpr int64_t kHoldNs = 2'000'000'000;  // xrBeginFrame for a free stand-in 
 constexpr int kMismatchLogs = 5;
 constexpr double kMemoryShare = 0.85;  // of the card's budget: the stand-ins only below it
 constexpr DWORD kGameCopiesMs = 2000;  // the session's end: the game's queue done with our copies of the inputs
+constexpr int64_t kUnseenGraceNs = 250'000'000;  // after the runtime asks for pictures again: the game's first frames
 
 std::mutex settingsMutex;
 Settings now;
@@ -491,6 +492,10 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         armed = g.armed;
         render = in.shouldRender;
         memory = g.memory;
+        const int64_t now = clock_ns();
+        if (!render) s->unseenNs = now;
+        f->keepsPicture = !info->layerCount &&
+                          (g.faults.keepOnEmpty || !render || (s->unseenNs && now - s->unseenNs < kUnseenGraceNs));
         if (info->displayTime != in.at.time) {
             ++g.stats.mismatched;
             if (mismatchLogs++ < kMismatchLogs)

@@ -151,6 +151,7 @@ struct Plan {
     int remakeAt = 0;                 // at this frame the eyes' swapchains are destroyed and made again
     int restartAt = 0;                // at this frame the session is ended and begun again
     int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
+    int emptyFrom = 0, emptyFrames = 0;  // the game ends so many frames from this one with no layers (a blank screen)
     int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
     UINT chainW = kW, chainH = kH;    // the eyes' swapchain
     double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
@@ -225,7 +226,9 @@ class Game {
         seen.beginMaxNs = std::max<int64_t>(seen.beginMaxNs, (std::chrono::steady_clock::now() - beginFrom).count());
         seen.doubled += fg::frames_per_game_frame() == 2;
         if (began_) began_();
-        const bool render = state.shouldRender == XR_TRUE;
+        const bool empty = plan_.emptyFrames && seen.frames >= plan_.emptyFrom &&
+                           seen.frames < plan_.emptyFrom + plan_.emptyFrames;
+        const bool render = state.shouldRender == XR_TRUE && !empty;
         if (render) {
             for (Chain& c : chains_) {
                 if (!c.early && !acquire(c, seen)) return;
@@ -678,6 +681,23 @@ void unreleased_layer() {
             "the whole frame blanked for it: blank " + n(c.blank) + ", pictures " + n(c.pictures));
 }
 
+// A game that ends frames without layers on purpose (loading, a blank screen) while the runtime asks for pictures: the
+// headset shows them empty, as it does without the engine; the race picture before does not stay.
+void empty_on_purpose() {
+    Plan p;
+    p.frames = 100;
+    p.emptyFrom = 40;
+    p.emptyFrames = 30;
+    const Seen s = play(p);
+    gate("empty_on_purpose", !s.errors && !s.violations && s.blank >= p.emptyFrames && s.pictureAfterOff == 0 &&
+                                 s.pictures > 0,
+         "30 frames without layers: blank refreshes " + n(s.blank) + "; " + summary(s));
+    p.faults.keepOnEmpty = true;
+    const Seen c = play(p);
+    control("empty_on_purpose", c.blank < p.emptyFrames,
+            "every frame without layers keeps the picture before: blank refreshes " + n(c.blank));
+}
+
 void headset_off() {
     Plan p;
     p.frames = 120;
@@ -902,6 +922,7 @@ int SIM_QVFR_TEST_MAIN() {
     acquire_early();
     unreleased_layer();
     headset_off();
+    empty_on_purpose();
     remade_chain();
     restarted();
     memory_sizes();

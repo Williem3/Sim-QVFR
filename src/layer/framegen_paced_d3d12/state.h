@@ -136,6 +136,9 @@ struct Frame {
     std::vector<Use> uses;
     int64_t ready = 0;  // the slot it was found finished in before it was due, 0: not before
     int64_t stepNs = 0;  // the game's time between the start of the frame before and this one's (0: not known)
+    // Without layers while the runtime asked for no picture (or just after): the picture before stays. Without layers
+    // on purpose otherwise (loading, a blank screen): shown empty, as without the engine.
+    bool keepsPicture = false;
     // The generated pictures' inputs (picture.h), null: shown as drawn. `pictureUses`: `uses` as the picture names them.
     std::vector<PictureUse> pictureUses;
     FramePicturePtr picture;
@@ -192,6 +195,7 @@ struct Session {
     uint64_t plannedBytes = 0;  // what the start planned for them (memory.h)
     QueueDelay delay;           // the presenter's
     int64_t lastStartNs = 0;    // under g.m
+    int64_t unseenNs = 0;       // under g.m: the game's last xrEndFrame of a frame the runtime asked no picture for
     // The generated pictures' (picture.h; its own lock, taken before g.m, never under it). `pictureWanted`: the
     // render thread's, inputs taken at the last xrEndFrame.
     SessionPicture picture;
