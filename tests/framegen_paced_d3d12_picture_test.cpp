@@ -40,6 +40,7 @@
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/dump.h"
+#include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/layer.h"
@@ -823,6 +824,11 @@ struct Resized {
 };
 Resized resize_held(bool retire) {
     fg::picture_retire_for_tests(retire);
+    // (sizes change every frame here on purpose: the live eyes' rule would show each such frame twice and copy nothing,
+    // so it is set aside for this scene, which is about the copy slots' textures, not that rule)
+    fg::Faults sizes;
+    sizes.ignoreSizeChange = true;
+    fg::set_faults(sizes);
     simqvfr::layer::game = &mod;
     for (int e = 0; e < 2; ++e) {
         mod.motion[e] = texture(1024, 768, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
@@ -867,6 +873,7 @@ Resized resize_held(bool retire) {
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     fg::picture_retire_for_tests(true);
+    fg::set_faults({});
     simqvfr::layer::game = nullptr;
     return r;
 }
