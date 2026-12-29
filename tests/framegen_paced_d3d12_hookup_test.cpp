@@ -1136,7 +1136,7 @@ void own_rate() {
 // Automatic (framegen_automatic=1): a light game goes to the full rate after the hold, a heavy one back to 2x; no
 // repeated picture, step back or frame never shown at either change; frames_per_game_frame right in both.
 struct AutoTrack {
-    int phase = 0, inPhase = 0;
+    int phase = -1, inPhase = 0;
     int64_t toFullNs = 0, heavyNs = 0, toTwoNs = 0;
     int cap = 0;  // the first phase ends here (the controls)
 };
@@ -1145,6 +1145,9 @@ bool automatic_step(int, int& work) {
     const bool two = fg::frames_per_game_frame() == 2;
     ++track.inPhase;
     switch (track.phase) {
+        case -1:  // the session's first frames at the game's own rate, until the picture's inputs are there
+            if (two) track.phase = 0, track.inPhase = 0;
+            break;
         case 0:  // light: 2x until the hold has passed and its needs fit
             if (!two) {
                 track.phase = 1, track.inPhase = 0, track.toFullNs = steady_ns();
@@ -1259,13 +1262,21 @@ void switch_live() {
     r.switchEvery = 20;
     const Seen s = play(r);
     const Bars b = bars(s);
-    int around = 0;
-    for (const int64_t at : s.switchNs) around += bars(s, at, at + 12 * kPeriod, 0).repeats;
+    // At a switch the frames on either side are due one or three slots apart, not two: the shared move_on
+    // (framegen_paced/pace.h) clamps their share to 0.7 of the plan there, a picture off the half step (counted apart).
+    int around = 0, offAtSwitch = 0;
+    for (const int64_t at : s.switchNs) {
+        const Bars w = bars(s, at, at + 12 * kPeriod, 0);
+        around += w.repeats;
+        offAtSwitch += w.other;
+    }
     const int pp = count_of(s.log, "warped, picture perfect"), ll = count_of(s.log, "warped, lowest latency");
     gate("switch_live",
-         !s.errors && !s.debug && b.moved > 0 && !b.other && !b.back && !b.skipped && around <= 2 && pp >= 2 && ll >= 2,
+         !s.errors && !s.debug && b.moved > 0 && b.other == offAtSwitch && offAtSwitch <= (int)s.switchNs.size() &&
+             !b.back && !b.skipped && around <= 2 && pp >= 2 && ll >= 2,
          n((int64_t)s.switchNs.size()) + " switches: " + b.text() + "; repeated near a switch " + n(around) +
-             "; lines picture perfect " + n(pp) + ", lowest latency " + n(ll));
+             ", off the half step near a switch " + n(offAtSwitch) + " (elsewhere " + n(b.other - offAtSwitch) +
+             "); lines picture perfect " + n(pp) + ", lowest latency " + n(ll));
     Run c = r;
     c.faults.switchHoldsGame = true;
     const Seen k = play(c);

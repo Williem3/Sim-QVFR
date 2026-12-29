@@ -249,8 +249,7 @@ void refresh_change() {
         upwardBroken |= paceOff && pr[1] > pr[0];
         automaticDiffers |= paceOff != autoOff;
     }
-    std::printf("framegen_paced_d3d12 refresh_change measured: %s
-", text.c_str());
+    std::printf("framegen_paced_d3d12 refresh_change measured: %s\n", text.c_str());
     // An observation that the fault is real (for the changes named), and only downward, the same in both rules.
     gate("refresh_change_real", anyBroken && !upwardBroken && !automaticDiffers,
          "2x broken after: " + (broken.empty() ? std::string("none") : broken) + "; upward broken " +
