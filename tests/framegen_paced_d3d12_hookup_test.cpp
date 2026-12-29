@@ -849,8 +849,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("memory_short_moving", 90, memory_short_moving);
     within("session_end_pending", 60, end_with_copies_pending);
     within("late_frame", 90, late_frame);
-    // Needs picture.cpp to hold no lock across the mod's call (the stage 2 branch); SQVFR_HOOKUP_FAULT=1 runs it.
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_FAULT", nullptr, 0)) within("fault_in_the_mod", 120, fault_in_the_mod);
+    within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();
 }
