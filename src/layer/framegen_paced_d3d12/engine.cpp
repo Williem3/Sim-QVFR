@@ -66,6 +66,14 @@ bool copy_layer(const XrCompositionLayerBaseHeader& from, Kept::Layer& to) {
     }
 }
 
+void picture_broke(Session& s, const char* where) {
+    if (!s.pictureBroken.exchange(true))
+        logf(
+            "framegen paced d3d12: ERROR: an exception in the picture (%s): its lock may be held; no generated "
+            "pictures for this session, every frame shown as drawn",
+            where);
+}
+
 void show(Block b) {
     if (b == g.shown) return;
     g.shown = b;
@@ -393,7 +401,7 @@ void session_gone() {
         framesPerGameFrame = 1;
     }
     gone.clear();
-    mv12::framegen_leases_end();
+    if (!s->pictureBroken) mv12::framegen_leases_end();
     // The picture's objects (an abandoned presenter may still use them: they stay). The game's queue may still have our
     // copies of the inputs: their allocators go once it is past them.
     if (alone) {
@@ -401,9 +409,24 @@ void session_gone() {
             log_line(
                 "framegen paced d3d12: the game's queue did not finish our copies of the picture's inputs in 2 s: "
                 "they are kept, not freed");
-        else
-            protect("picture release", [&] { release_picture(s->picture); });
+        else if (s->pictureBroken)
+            log_line("framegen paced d3d12: picture: its objects are kept at the session's end (its lock may be held)");
+        else if (!protect("picture release", [&] { release_picture(s->picture); }))
+            picture_broke(*s, "the session's end");
     }
+}
+
+bool picture_lock_held_for_tests() {
+    const SessionPtr s = own();
+    if (!s) return false;
+    if (!s->picture.m.try_lock()) return true;
+    s->picture.m.unlock();
+    return false;
+}
+
+bool picture_broken_for_tests() {
+    const SessionPtr s = own();
+    return s && s->pictureBroken;
 }
 
 void session_released() {
@@ -481,6 +504,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     if (!s || !info) return XR_ERROR_HANDLE_INVALID;
     if (s->lost) return XR_ERROR_SESSION_LOST;
     const FramePtr f = std::make_shared<Frame>();
+    f->pictureBroken = s->pictureBrokenShared;
     bool whole = f->kept.copy(*info);
     bool armed = false, render = false, memory = true;
     {
@@ -493,10 +517,10 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         armed = g.armed;
         render = in.shouldRender;
         memory = g.memory;
-        const int64_t now = clock_ns();
-        if (!render) s->unseenNs = now;
+        const int64_t at = clock_ns();
+        if (!render) s->unseenNs = at;
         f->keepsPicture = !info->layerCount &&
-                          (g.faults.keepOnEmpty || !render || (s->unseenNs && now - s->unseenNs < kUnseenGraceNs));
+                          (g.faults.keepOnEmpty || !render || (s->unseenNs && at - s->unseenNs < kUnseenGraceNs));
         if (info->displayTime != in.at.time) {
             ++g.stats.mismatched;
             if (mismatchLogs++ < kMismatchLogs)
@@ -514,23 +538,37 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     }
     // The picture's inputs, with no lock of the engine's held (picture.h's order). Its copies of a mod's own textures go
     // on the game's queue before the Signal below, which marks them done.
-    const bool wanted = picture_settings().warps && memory && settings().on;
+    const bool wanted = picture_settings().warps && memory && settings().on && !s->pictureBroken;
     Input input = Input::Ready;
     bool taken = false, tried = false;
     if (std::exchange(s->pictureWanted, wanted) && !wanted) {  // turned off live, or memory short
-        forget_picture(s->picture);
-        mv12::framegen_leases_end();
+        if (!s->pictureBroken) {
+            forget_picture(s->picture);
+            mv12::framegen_leases_end();
+        }
         log_line("framegen paced d3d12: picture: inputs no longer taken (turned off, or graphics memory short)");
     }
     if (wanted && render && f->kept.info.layerCount) {
         tried = true;
         for (const Frame::Use& u : f->uses) f->pictureUses.push_back({u.chain.get(), u.image});
         const auto p = std::make_shared<FramePicture>();
+        bool raise = false;
+        {
+            std::lock_guard lock(g.m);
+            raise = std::exchange(g.faults.throwInPicture, false);
+        }
         taken = protect("picture inputs", [&] {
+            if (raise) {  // the planted defect: an exception with the picture's lock held
+                s->picture.m.lock();
+                RaiseException(0xE0000001, 0, 0, nullptr);
+            }
             input = take_picture(s->picture, s->device.Get(), s->gameQueue.Get(), s->gameFence.done(), s->ours.fence(),
                                  f->kept, f->pictureUses, f->at.time, armed, *p);
         });
-        if (!taken) input = Input::NoImage;
+        if (!taken) {
+            input = Input::NoImage;
+            picture_broke(*s, "its inputs at xrEndFrame");
+        }
         if (input == Input::Ready) f->picture = p;  // else its leases go now, with nothing read
         if (input != Input::Ready && !(inputLogged.fetch_or(1u << (int)input) & (1u << (int)input)))
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
@@ -538,7 +576,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     }
     // The game's queue gets this Signal (and the copies above) and nothing else.
     f->done = s->gameFence.signal(s->gameQueue.Get());
-    if (tried) picture_signalled(s->picture, f->done ? f->done : UINT64_MAX);  // (no Signal: the copies' list kept)
+    if (tried && !s->pictureBroken) picture_signalled(s->picture, f->done ? f->done : UINT64_MAX);  // (no Signal: the copies' list kept)
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);

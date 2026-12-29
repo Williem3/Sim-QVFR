@@ -147,6 +147,7 @@ struct FakeXr12 {
         bool render = true;           // the runtime had asked for a picture for it
         int red = -1, redRight = -1;  // each eye's first texel, -1 not read
         int64_t at = 0;               // steady_clock, ns: when it was handed over
+        float poseX = -1;             // the projection layer's left eye's position x (the tests write the frame's red)
     };
 
     FakeXr12(int64_t period, Blocks blocks) : frames(period, blocks) {}
@@ -255,6 +256,7 @@ struct FakeXr12 {
                 image_of(reinterpret_cast<const XrCompositionLayerQuad*>(info->layers[i])->subImage.swapchain);
             if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || !readBack) continue;
             auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
+            if (p->viewCount) f.poseX = p->views[0].pose.position.x;
             for (int e = 0; e < 2; ++e)
                 if (ID3D12Resource* t = image_of(p->views[e].subImage.swapchain))
                     (e ? f.redRight : f.red) = read_red(t, (UINT)p->views[e].subImage.imageRect.offset.x);

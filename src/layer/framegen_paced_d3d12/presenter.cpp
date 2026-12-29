@@ -119,6 +119,8 @@ struct Move {
     int moved = 0, failed = 0;  // eyes
     bool prepared = false;
     bool asDrawn = false;  // its eyes as the game drew them, its poses the game's
+    int64_t lateNs = 0;    // past this (clock_ns) no warp is recorded: the images are filled as drawn
+    bool late = false;
     bool eye(int i) const { return p && fraction != 0 && (p->eyeUse[0] == i || p->eyeUse[1] == i); }
 };
 
@@ -258,6 +260,11 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         cpuNs = clock_ns() - from;
         return ready;
     }
+    // Too late again after the image waits: the images acquired for the warp are filled as drawn instead.
+    if (m.fraction && m.lateNs && clock_ns() > m.lateNs) {
+        m.fraction = 0;
+        m.asDrawn = m.late = true;
+    }
     uint64_t value = 0;
     std::vector<bool> moved(copies.size());
     bool recorded = false;
@@ -346,10 +353,38 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     if (m.p && recorded) {  // once per list, with its value (0: not sent)
         picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction);
         if (m.moved && value) s.warped.push_back(value);
+        if (value) s.lastWarpValue = value;
+        s.warpHeld = true;
     }
     s.changed.notify_all();  // a stand-in may be free again (memory short)
     cpuNs = clock_ns() - from;
     return ok && ready;
+}
+
+// The frame's layers as the runtime's images now hold them: a layer whose swapchains all hold this frame's content
+// goes with this frame's poses; one that doesn't (its copy not made, its image given up on) goes as it was last shown,
+// poses, field of view and picture together, or not at all. Into `next` (the presenter's).
+void layers_to_show(const Session& s, const Frame& f, Kept& next) {
+    next.info = f.kept.info;
+    next.layers.clear();
+    for (const Kept::Layer& l : f.kept.layers) {
+        bool fresh = true;
+        for (const Frame::Use& u : f.uses)
+            if (layer_shows(l, u.chain->h)) fresh &= u.chain->filled && u.chain->shown == u.content;
+        if (fresh) {
+            next.layers.push_back(l);
+            continue;
+        }
+        XrSwapchain first = XR_NULL_HANDLE;
+        for (const Frame::Use& u : f.uses)
+            if (!first && layer_shows(l, u.chain->h)) first = u.chain->h;
+        for (const Kept::Layer& was : s.onShow.layers)
+            if (was.header.type == l.header.type && first && layer_shows(was, first)) {
+                next.layers.push_back(was);
+                break;
+            }
+    }
+    next.relink();
 }
 
 // Every use of the frame is in the runtime's images as its stand-in has it (moved on or not).
@@ -364,7 +399,8 @@ bool shown_already(const Frame& f) {
 bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t period, XrTime time, int64_t begunNs,
                Move& m) {
     FramePicture* p = f.picture.get();
-    if (!p || !p->moves || !picture_settings().warps || p->layer < 0) return true;  // as drawn, what changed
+    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken)
+        return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
     m.p = p;
@@ -378,7 +414,8 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         m.prepare = false;
         return !shown_already(f);
     }
-    const bool late = clock_ns() > begunNs + (int64_t)(kDrawShare * (double)period);
+    m.lateNs = begunNs + (int64_t)(kDrawShare * (double)period);
+    const bool late = clock_ns() > m.lateNs;
     bool ready = false;
     if (!late) {
         const mv12::OwnScope own;
@@ -411,6 +448,14 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
 void after_slot(Frame& f, const Move& m, bool copied) {
     if (!m.p) return;
     if (m.prepared) f.prepared = true;
+    if (m.late) {
+        {
+            std::lock_guard lock(g.m);
+            ++g.stats.tooLate;
+        }
+        log_not_moved(NotMoved::TooLate,
+                      "too late in the refresh for a warp: the picture before stays (a new frame: as drawn)");
+    }
     if (!copied) return;  // the images as they were: their poses too
     const bool moved = !m.asDrawn && m.moved && !m.failed;
     if (!moved) m.p->moved = 0;
@@ -460,19 +505,47 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     bool copied = true;
     if (f && render) {
         Move m;
-        copied = protect("copy", [&] {
+        const bool fine = protect("copy", [&] {
             // Planned to keep the picture before: nothing copied, the poses as they were.
             const bool copies = plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m);
             if (copies) copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
             after_slot(*f, m, copies && copied);
-        }) && copied;
+        });
+        if (!fine && !s.pictureBroken.exchange(true))  // (its lock or mv12's may be held now)
+            log_line(
+                "framegen paced d3d12: ERROR: an exception in the presenter's copy or warp: a lock may be held; no "
+                "generated pictures for this session, every frame shown as drawn");
+        copied = fine && copied;
+    }
+    // The picture turned off live: the warp's textures go once our queue is past its last list.
+    if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue) {
+        const uint64_t bytes = s.picture.warp.stats().bytes;
+        {
+            const mv12::OwnScope own;
+            s.picture.warp.release();
+        }
+        s.warpHeld = false;
+        logf("framegen paced d3d12: picture: the warp's textures let go (%.1f MB): the picture is turned off",
+             (double)bytes / 1e6);
     }
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     const bool picture =
         f && std::all_of(f->uses.begin(), f->uses.end(), [](const Frame::Use& u) { return u.chain->filled; });
-    if (picture && !(faults.blankUntilCopied && !taken)) info = f->kept.info;
+    if (picture && !(faults.blankUntilCopied && !taken)) {
+        if (faults.posesOfNewFrame) {  // the planted defect: the newest frame's poses over whatever the images hold
+            info = f->kept.info;
+        } else {
+            Kept next;
+            layers_to_show(s, *f, next);
+            std::lock_guard lock(g.m);
+            s.onShow.info = next.info;
+            s.onShow.layers = std::move(next.layers);
+            s.onShow.relink();
+            info = s.onShow.info;
+        }
+    }
     info.displayTime = state.predictedDisplayTime;
     const int64_t endNs = clock_ns();
     const XrResult r = api.end(s.h, &info);
@@ -496,17 +569,18 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         }
     }
     // The picture's GPU time and its second's line, under no engine lock (picture.h's order).
-    for (const double ms : warpMs) picture_gpu(s.picture, ms);
+    if (!s.pictureBroken)
+        for (const double ms : warpMs) picture_gpu(s.picture, ms);
     if (s.pictureLogNs == 0) s.pictureLogNs = endedNs;
-    if (ms_of(endedNs - s.pictureLogNs) >= kPictureLogMs) {
+    if (ms_of(endedNs - s.pictureLogNs) >= kPictureLogMs && !s.pictureBroken) {
         log_picture(s.picture, ms_of(endedNs - s.pictureLogNs) / 1000.0);
         s.pictureLogNs = endedNs;
     }
     std::lock_guard lock(g.m);
-    for (const Took& t : took) {
-        s.delay.add(t.at, t.delay);
-        g.stats.queueDelay.add(t.delay);
-        g.stats.copyGpu.add(t.gpu);
+    for (const Took& k : took) {
+        s.delay.add(k.at, k.delay);
+        g.stats.queueDelay.add(k.delay);
+        g.stats.copyGpu.add(k.gpu);
     }
     if (XR_FAILED(r)) {
         s.refused = r;
@@ -531,6 +605,11 @@ void hold_pictures_for_tests(bool on) {
     holdForTests = on;
 }
 
+uint64_t warp_bytes_for_tests() {
+    const SessionPtr s = own();
+    return s ? s->picture.warp.stats().bytes : 0;
+}
+
 void bury(Session& s, const Api& api, bool all) {
     std::vector<ChainPtr> chains;
     std::vector<XrSpace> spaces;
@@ -538,12 +617,13 @@ void bury(Session& s, const Api& api, bool all) {
         std::lock_guard lock(g.m);
         if (s.goneChains.empty() && s.goneSpaces.empty()) return;
         std::erase_if(s.goneChains, [&](const ChainPtr& c) {
-            if (!all && s.uses(c.get(), -1)) return false;
+            if (!all && (s.uses(c.get(), -1) || s.on_show(c->h))) return false;
             chains.push_back(c);
             return true;
         });
         std::erase_if(s.goneSpaces, [&](XrSpace h) {
-            if (!all && s.any_frame([&](const Frame& f) { return f.kept.uses(h); })) return false;
+            if (!all && (s.any_frame([&](const Frame& f) { return f.kept.uses(h); }) || s.onShow.uses(h)))
+                return false;
             spaces.push_back(h);
             return true;
         });
@@ -595,7 +675,7 @@ void present(SessionPtr held) {
         s.early.start(api.wait, s.h);
         refresh(s, api, state, begunNs, begunNs - beginFrom);
     }
-    if (XR_FAILED(r)) mv12::framegen_leases_end();  // (the device may be gone: nothing of ours reads them again)
+    if (XR_FAILED(r) && !s.pictureBroken) mv12::framegen_leases_end();  // (the device may be gone)
     std::lock_guard lock(g.m);
     if (XR_FAILED(r)) {
         s.error = r;

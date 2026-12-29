@@ -173,6 +173,7 @@ struct Seen {
     // checkEarly: when the game called xrEndFrame for each red (steady_clock ns); pictures handed over before it
     int64_t endAt[256] = {};
     int early = 0;
+    int poseMismatch = 0;  // pictures read back with another frame's poses
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
 };
@@ -245,6 +246,8 @@ class Game {
         const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_),
                                                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_)};
         if (plan_.checkEarly && render) seen.endAt[(number - 1) % 250 + 1] = steady_ns();
+        if (render)  // the frame's poses carry its red: the runtime must get them with its picture
+            for (auto& v : views_) v.pose.position.x = (float)((number - 1) % 250 + 1);
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = state.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -403,6 +406,7 @@ void judge(Seen& seen) {
         if (s.red > 0 && s.red < 256 && seen.endAt[0] && (!seen.endAt[s.red] || s.at < seen.endAt[s.red]))
             ++seen.early;
         if (s.red >= 0 && s.redRight >= 0 && s.red != s.redRight) ++seen.mixed;
+        if (s.red > 0 && s.poseX >= 0 && (int)s.poseX != s.red) ++seen.poseMismatch;
         if (s.red < 0) continue;
         if (s.red == last) {
             ++run;
@@ -660,6 +664,16 @@ void eyes_whole() {
     const Seen s = play(p);
     gate("eyes_whole", s.timeouts > 0 && !s.mixed && !s.chainErrors && !s.blank && !s.errors && s.pictures > 0,
          "the right eye's image timed out " + n(s.timeouts) + " times: " + summary(s));
+    gate("poses_with_pictures", s.timeouts > 0 && !s.poseMismatch && s.pictures > 0,
+         "copies not made (" + n(s.timeouts) + " timeouts): pictures with another frame's poses " + n(s.poseMismatch) +
+             " of " + n(s.pictures));
+    {
+        Plan r = p;
+        r.faults.posesOfNewFrame = true;
+        const Seen c = play(r);
+        control("poses_with_pictures", c.poseMismatch > 0,
+                "the newest frame's poses every refresh: pictures with another frame's poses " + n(c.poseMismatch));
+    }
     p.faults.releaseOnTimeout = true;
     const Seen c = play(p);
     control("eyes_whole", c.mixed > 0 || c.chainErrors > 0,
@@ -682,6 +696,15 @@ void image_never_ready() {
              in_log("no longer waited for") > 0,
          "the right eye's image not ready after 20 waits: timed out " + n(s.timeouts) + " times, asked for " +
              n(s.timeoutAskedNs / 1'000'000) + " ms in all (bound " + n(bound / 1'000'000) + "); " + summary(s));
+    gate("poses_with_pictures_held", !s.poseMismatch,
+         "an image given up on: pictures with another frame's poses " + n(s.poseMismatch) + " of " + n(s.pictures));
+    {
+        Plan r = p;
+        r.faults.posesOfNewFrame = true;
+        const Seen c = play(r);
+        control("poses_with_pictures_held", c.poseMismatch > 0,
+                "the newest frame's poses every refresh: pictures with another frame's poses " + n(c.poseMismatch));
+    }
     p.faults.neverGiveUp = true;
     const Seen c = play(p);
     control("image_never_ready", c.timeoutAskedNs > bound,

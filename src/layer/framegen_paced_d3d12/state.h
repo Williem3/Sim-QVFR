@@ -145,6 +145,15 @@ struct Frame {
     std::vector<PictureUse> pictureUses;
     FramePicturePtr picture;
     bool prepared = false;  // its tone recorded (prepare_picture): the presenter's
+    // Once the session's picture broke (an exception), a picture is never let go: its leases would take mv12's lock,
+    // which the exception may have left held.
+    std::shared_ptr<std::atomic<bool>> pictureBroken;
+    Frame() = default;
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    ~Frame() {
+        if (picture && pictureBroken && *pictureBroken) new FramePicturePtr(std::move(picture));
+    }
 };
 using FramePtr = std::shared_ptr<Frame>;
 
@@ -198,12 +207,21 @@ struct Session {
     uint64_t memoryBytes = 0;   // the stand-ins booked
     uint64_t plannedBytes = 0;  // what the start planned for them (memory.h)
     QueueDelay delay;           // the presenter's
+    // The layers last handed to the runtime, each with the poses of the frame whose picture its images hold (written by
+    // the presenter under g.m; its swapchains and spaces are not destroyed while it shows them).
+    Kept onShow;
     int64_t lastStartNs = 0;    // under g.m
     int64_t unseenNs = 0;       // under g.m: the game's last xrEndFrame of a frame the runtime asked no picture for
     // The generated pictures' (picture.h; its own lock, taken before g.m, never under it). `pictureWanted`: the
     // render thread's, inputs taken at the last xrEndFrame.
     SessionPicture picture;
     bool pictureWanted = false;
+    // An exception inside the picture's code may leave its lock held (SEH does not unwind): its lock is never taken
+    // again in the session, and every frame is shown as drawn.
+    std::shared_ptr<std::atomic<bool>> pictureBrokenShared = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool>& pictureBroken = *pictureBrokenShared;
+    uint64_t lastWarpValue = 0;  // the presenter's: our queue's value of the last list that used the warp
+    bool warpHeld = false;       // ... and the warp's textures are made
 
     // The presenter's thread.
     bool stuck = false;
@@ -225,6 +243,11 @@ struct Session {
     bool any_frame(F&& f) const {
         return (current && f(*current)) ||
                std::any_of(pending.begin(), pending.end(), [&](const FramePtr& p) { return f(*p); });
+    }
+    bool on_show(XrSwapchain h) const {
+        bool found = false;
+        onShow.each_chain([&](XrSwapchain c) { found |= c == h; });
+        return found;
     }
     bool uses(const Chain* c, int image) const {
         return any_frame([&](const Frame& f) {

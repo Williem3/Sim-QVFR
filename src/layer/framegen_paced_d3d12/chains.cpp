@@ -207,7 +207,7 @@ bool destroy_space(XrSpace space) {
     const SessionPtr s = own();
     if (!s || !s->thread.joinable()) return false;
     std::lock_guard lock(g.m);
-    if (!s->any_frame([&](const Frame& f) { return f.kept.uses(space); })) return false;
+    if (!s->any_frame([&](const Frame& f) { return f.kept.uses(space); }) && !s->onShow.uses(space)) return false;
     s->goneSpaces.push_back(space);
     return true;
 }
