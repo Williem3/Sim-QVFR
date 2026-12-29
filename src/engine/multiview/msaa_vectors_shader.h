@@ -1,0 +1,122 @@
+// [experiment] framegen_msaa_vectors: the GPU passes (msaa_vectors.cpp; the tests compile them on WARP). The maths is
+// logic_msaa_vectors.h's. (recon: framegen/ace-msaa-vectors)
+// The head's own motion (mvv_head, mvv_head_vector; the vectors pass's head part) follows the paced warp's head_of and
+// head_vector (layer/framegen_paced/warp.h, warp_shader.h), ported from AMS2 QVFR. PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+#pragma once
+
+#include <cstdint>
+
+namespace simqvfr::mv12 {
+
+// Our rows buffer: 4 slots (eye x 2 + the stamp's parity), each a header (stamp, R | I << 8 | P << 16 | yUp << 24,
+// rows | offset component << 8, 0) then 32 float4 rows of the resolve's constant buffer.
+inline constexpr uint32_t kMvvSlotBytes = 16 + 32 * 16;
+inline constexpr uint32_t kMvvRowsBytes = 4 * kMvvSlotBytes;
+
+// At the game's resolve, on its list: its constant buffer (its own root CBV address) into the eye's slot, the eye by
+// the viewport row's offset (past `half`: the right eye's). b1: stamp, packed indices, rows | component, half.
+inline constexpr char kMvvRowsCs[] = R"(
+cbuffer G : register(b0) { float4 g[32]; };
+cbuffer K : register(b1) { uint stamp; uint packed; uint rowsComp; float half_; };
+RWByteAddressBuffer o : register(u0);
+[numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    const uint R = packed & 255, comp = (rowsComp >> 8) & 3, n = rowsComp & 255;
+    const uint eye = g[R][comp] >= half_ ? 1 : 0;
+    const uint at = (eye * 2 + (stamp & 1)) * 528;
+    if (i == 0) o.Store4(at, uint4(stamp, packed, rowsComp, 0));
+    if (i < n) o.Store4(at + 16 + i * 16, asuint(g[i]));
+})";
+
+// At the frame's end, on our list: an eye's vectors (render px towards the frame before) and depth into the frame
+// generator's ring, and the proof's verdict (u2 at eye x 16: 1 proven, else the reasons' bits; the worst term; the
+// stamps found). Reasons: 2 now's rows not there, 4 the frame before's not there (a frame missing), 8 last frame's
+// inverse x this frame's previous not the identity within the limits (or not finite).
+inline constexpr char kMvvVectorsCs[] = R"(
+ByteAddressBuffer rows : register(t0);
+Texture2DArray<float> depthIn : register(t1);
+RWTexture2D<float2> vecOut : register(u0);
+RWTexture2D<float> depthOut : register(u1);
+RWByteAddressBuffer proof : register(u2);
+cbuffer K : register(b0) {
+    uint4 k0;   // stamp now, stamp before, eye, flags (1 the proof on, 2 depth terms known)
+    float4 k1;  // the eye's w, h; cockpit metres; the jitter terms' limit (NDC)
+    float4 k2;  // the other terms' limit; depth terms t0, t1 (depth = t0 + t1 / metres)
+    float4 tanNow, tanWas;
+    float4 hm0, hm1, hm2;  // the head's turn rows (now's frame -> before's), w: its move
+};
+float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r * 16)); }
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    const uint eye = k0.z;
+    const uint sn = eye * 2 + (k0.x & 1), sb = eye * 2 + (k0.y & 1);
+    const uint4 hn = rows.Load4(sn * 528), hb = rows.Load4(sb * 528);
+    const uint R = hn.y & 255, I = (hn.y >> 8) & 255, P = (hn.y >> 16) & 255, comp = (hn.z >> 8) & 3;
+    const bool yUp = ((hn.y >> 24) & 1) != 0;
+    uint why = 0;
+    if (hn.x != k0.x) why |= 2;
+    if (hb.x != k0.y) why |= 4;
+    float4 li[4], pv[4], inv[4];
+    [unroll] for (uint k = 0; k < 4; ++k) {
+        li[k] = row_at(sb, I + k);
+        pv[k] = row_at(sn, P + k);
+        inv[k] = row_at(sn, I + k);
+    }
+    float worst = 0;
+    bool ok = true;
+    float4 m[4];
+    [unroll] for (uint i = 0; i < 4; ++i) m[i] = li[i].x * pv[0] + li[i].y * pv[1] + li[i].z * pv[2] + li[i].w * pv[3];
+    const float s = m[3].w;
+    ok = abs(s) > 1e-12 && !isnan(s) && !isinf(s);
+    [unroll] for (uint r = 0; r < 4; ++r) {
+        [unroll] for (uint c = 0; c < 4; ++c) {
+            const float v = m[r][c] / s, off = abs(v - (r == c ? 1.0 : 0.0));
+            const bool jitterTerm = r == 3 && c < 2;
+            ok = ok && !isnan(v) && !isinf(v) && off <= (jitterTerm ? k1.w : k2.x);
+            if (!jitterTerm) worst = max(worst, off);
+        }
+    }
+    if (!ok) why |= 8;
+    if ((k0.w & 1) == 0) why = 0;  // (the tests' control: the proof off)
+    const bool proven = why == 0;
+    if (id.x == 0 && id.y == 0) proof.Store4(eye * 16, uint4(proven ? 1 : why, asuint(worst), hn.x, hb.x));
+    const float w = k1.x, h = k1.y;
+    if (id.x >= (uint)w || id.y >= (uint)h) return;
+    const float4 vp = row_at(sn, R);
+    const float2 offset = comp == 0 ? vp.xy : (comp == 1 ? vp.yz : vp.zw);
+    const float d = depthIn.Load(int4(int2(offset) + int2(id.xy), 0, 0));
+    depthOut[id.xy] = d;
+    const float2 px = float2(id.xy) + 0.5;
+    float2 cam = 0;
+    bool camOk = false;
+    float metresInv = 1e30;
+    const float4 ndc = float4(2 * px.x / w - 1, yUp ? 1 - 2 * px.y / h : 2 * px.y / h - 1, d, 1);
+    const float4 wh = ndc.x * inv[0] + ndc.y * inv[1] + ndc.z * inv[2] + inv[3];
+    if (wh.w > 1e-12) {
+        metresInv = 1 / wh.w;
+        const float3 world = wh.xyz / wh.w;
+        const float4 c = world.x * pv[0] + world.y * pv[1] + world.z * pv[2] + pv[3];
+        if (c.w > 1e-12) {
+            const float2 n = c.xy / c.w;
+            cam = float2((n.x * 0.5 + 0.5) * w, (yUp ? 0.5 - 0.5 * n.y : 0.5 * n.y + 0.5) * h) - px;
+            camOk = true;
+        }
+    }
+    // (the warp's own distance: the handed depth by its terms, none without them)
+    const bool terms = (k0.w & 2) != 0;
+    const float den = d - k2.y;
+    const float metres = terms && den > 1e-12 ? k2.z / den : 1e30;
+    const float nearBy = terms ? metres : metresInv;
+    const float3 dir = float3(tanNow.x + px.x / w * (tanNow.y - tanNow.x), tanNow.z - px.y / h * (tanNow.z - tanNow.w), -1);
+    float3 q = float3(dot(hm0.xyz, dir), dot(hm1.xyz, dir), dot(hm2.xyz, dir));
+    if (metres < 1e29) q += float3(hm0.w, hm1.w, hm2.w) / metres;
+    float2 head = 0;
+    if (q.z < -1e-6) {
+        const float2 t = q.xy / -q.z;
+        head = float2((t.x - tanWas.x) / (tanWas.y - tanWas.x) * w, (tanWas.z - t.y) / (tanWas.z - tanWas.w) * h) - px;
+    }
+    vecOut[id.xy] = proven && camOk && nearBy >= k1.z ? cam : head;
+})";
+inline constexpr uint32_t kMvvConsts = 32;  // (b0's dwords)
+
+}  // namespace simqvfr::mv12

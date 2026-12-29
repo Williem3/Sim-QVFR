@@ -1,0 +1,571 @@
+// Offline check of [experiment] framegen_msaa_vectors (engine/multiview/logic_msaa_vectors.h, msaa_vectors_shader.h):
+// the proof (last frame's inverse x this frame's previous = the identity whatever the car does, the jitter allowed);
+// the camera's vectors land a point on its place in the frame before; with the car still they equal the paced warp's
+// own head motion (layer/framegen_paced/warp.h), so the head's fill (cockpit, unproven frames) leaves pixels as drawn;
+// and both GPU passes on WARP (the rows pass from a root CBV, the vectors pass) against the CPU maths: a proven frame,
+// a frame missing, a wrong previous; control: the proof off hands the camera's vectors of a wrong frame.
+// (recon: framegen/ace-msaa-vectors)
+#include <windows.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "engine/multiview/logic_msaa_vectors.h"
+#include "engine/multiview/msaa_vectors_shader.h"
+#include "layer/framegen_paced/warp.h"
+#include "test_util.h"
+
+namespace {
+
+using namespace simqvfr::mv12;
+namespace fw = simqvfr::layer::framegen_paced::warp;
+using Microsoft::WRL::ComPtr;
+
+constexpr float kNear = 0.1f;  // reversed infinite depth: depth = near / metres (terms 0, near)
+
+struct D4 {
+    double m[4][4] = {};
+};
+D4 mul(const D4& a, const D4& b) {
+    D4 r;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k) r.m[i][j] += a.m[i][k] * b.m[k][j];
+    return r;
+}
+D4 inverse(const D4& a) {
+    double w[4][8];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 8; ++j) w[i][j] = j < 4 ? a.m[i][j] : (j - 4 == i ? 1 : 0);
+    for (int c = 0; c < 4; ++c) {
+        int p = c;
+        for (int r = c + 1; r < 4; ++r)
+            if (std::fabs(w[r][c]) > std::fabs(w[p][c])) p = r;
+        for (int j = 0; j < 8; ++j) std::swap(w[c][j], w[p][j]);
+        const double d = w[c][c];
+        for (int j = 0; j < 8; ++j) w[c][j] /= d;
+        for (int r = 0; r < 4; ++r)
+            if (r != c) {
+                const double f = w[r][c];
+                for (int j = 0; j < 8; ++j) w[r][j] -= f * w[c][j];
+            }
+    }
+    D4 r;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) r.m[i][j] = w[i][j + 4];
+    return r;
+}
+Mat4 f4(const D4& a) {
+    Mat4 r;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) r.r[i][j] = static_cast<float>(a.m[i][j]);
+    return r;
+}
+fw::Pose pose(float yawDeg, float pitchDeg, float x, float y, float z) {
+    const double a = yawDeg * 3.14159265358979 / 360, b = pitchDeg * 3.14159265358979 / 360;
+    const double qy[4] = {0, std::sin(a), 0, std::cos(a)}, qx[4] = {std::sin(b), 0, 0, std::cos(b)};  // q = qy qx
+    fw::Pose p;
+    p.q[0] = static_cast<float>(qy[3] * qx[0] + qy[0] * qx[3] + qy[1] * qx[2] - qy[2] * qx[1]);
+    p.q[1] = static_cast<float>(qy[3] * qx[1] - qy[0] * qx[2] + qy[1] * qx[3] + qy[2] * qx[0]);
+    p.q[2] = static_cast<float>(qy[3] * qx[2] + qy[0] * qx[1] - qy[1] * qx[0] + qy[2] * qx[3]);
+    p.q[3] = static_cast<float>(qy[3] * qx[3] - qy[0] * qx[0] - qy[1] * qx[1] - qy[2] * qx[2]);
+    p.p[0] = x, p.p[1] = y, p.p[2] = z;
+    return p;
+}
+// The camera's view-projection (row vectors: clip = (world, 1) x VP) from an eye's pose and tangents, reversed infinite
+// depth, NDC y up; `jitterPx` moves the picture by that many eye pixels in x (clip x += j w).
+D4 view_projection(const fw::Pose& p, const float (&t)[4], float w, double jitterPx = 0) {
+    float m[9];
+    fw::pose_matrix(p, m);  // (column vectors: world = m x eye + position)
+    D4 c;
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k) c.m[r][k] = m[k * 3 + r];
+    c.m[3][0] = p.p[0], c.m[3][1] = p.p[1], c.m[3][2] = p.p[2], c.m[3][3] = 1;
+    D4 pr;
+    pr.m[0][0] = 2 / (t[1] - t[0]);
+    pr.m[2][0] = (t[0] + t[1]) / (t[1] - t[0]);
+    pr.m[1][1] = 2 / (t[2] - t[3]);
+    pr.m[2][1] = (t[2] + t[3]) / (t[2] - t[3]);
+    pr.m[2][3] = -1;
+    pr.m[3][2] = kNear;
+    D4 j;
+    for (int i = 0; i < 4; ++i) j.m[i][i] = 1;
+    j.m[3][0] = jitterPx * 2 / w;
+    return mul(mul(inverse(c), pr), j);
+}
+// A world point's pixel (centre coordinates) in a w x h eye of `vp`.
+bool pixel_of(const D4& vp, const double (&x)[3], double w, double h, double (&px)[2], double& depth) {
+    double c[4] = {};
+    for (int j = 0; j < 4; ++j) c[j] = x[0] * vp.m[0][j] + x[1] * vp.m[1][j] + x[2] * vp.m[2][j] + vp.m[3][j];
+    if (c[3] <= 0) return false;
+    px[0] = (c[0] / c[3] * 0.5 + 0.5) * w, px[1] = (0.5 - 0.5 * c[1] / c[3]) * h, depth = c[2] / c[3];
+    return true;
+}
+
+void gate(const char* name, bool ok, const std::string& values) {
+    char what[600];
+    std::snprintf(what, sizeof(what), "msaa vectors gate %s: %s -> %s", name, values.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, what);
+}
+void control(const char* name, bool failed, const std::string& values) {
+    char what[600];
+    std::snprintf(what, sizeof(what), "msaa vectors gate %s control: %s -> %s", name, values.c_str(),
+                  failed ? "FAIL as it must" : "CHECK");
+    check(failed, what);
+}
+std::string num(double v) {
+    char t[32];
+    std::snprintf(t, sizeof(t), "%.3g", v);
+    return t;
+}
+
+const float kTan[4] = {-1.0f, 0.9f, 0.85f, -1.0f};  // (an off-axis eye)
+constexpr float kW = 64, kH = 48;
+
+void proof() {
+    const fw::Pose a = pose(0, 0, 0, 1.2f, 0), b = pose(2, 1, 0.05f, 1.2f, -0.4f);
+    const D4 vpA = view_projection(a, kTan, kW), vpB = view_projection(b, kTan, kW);
+    const float jitterNdc = 2 * 2 / kW;
+    // Frame B: its previous = A's view-projection; the frame before's inverse = A's own inverse.
+    float worst = 0;
+    const bool ok = mvv_proven(f4(inverse(vpA)), f4(vpA), jitterNdc, 1e-3f, &worst);
+    const bool jit1 = mvv_proven(f4(inverse(view_projection(a, kTan, kW, 1))), f4(vpA), jitterNdc, 1e-3f);
+    gate("proof", ok && jit1 && worst < 1e-5f,
+         "moved_car_identity=" + std::to_string(ok) + " worst_term=" + num(worst) +
+             " jitter_1px_proven=" + std::to_string(jit1));
+    // A frame missing: this frame's previous is B's, but the inverse kept is A's.
+    float off = 0;
+    const bool skipped = mvv_proven(f4(inverse(vpA)), f4(vpB), jitterNdc, 1e-3f, &off);
+    const bool jit3 = mvv_proven(f4(inverse(view_projection(a, kTan, kW, 3))), f4(vpA), jitterNdc, 1e-3f);
+    control("proof", !skipped && !jit3,
+            "a_frame_missing_proven=" + std::to_string(skipped) + " (worst " + num(off) +
+                ") jitter_3px_proven=" + std::to_string(jit3));
+}
+
+// A moving car: the camera's vector at a point's pixel lands on that point's pixel in the frame before.
+void lands() {
+    const fw::Pose was = pose(0, 0, 0, 1.2f, 0), now = pose(3, -1, 0.1f, 1.21f, -0.9f);
+    const D4 vpW = view_projection(was, kTan, kW), vpN = view_projection(now, kTan, kW);
+    const Mat4 inv = f4(inverse(vpN)), prev = f4(vpW);
+    double worst = 0;
+    int n = 0;
+    for (double z = -3; z >= -60; z *= 1.7)
+        for (double x = -0.5; x <= 0.5; x += 0.25) {
+            const double p[3] = {x * -z * 0.6, 1.0 + 0.1 * x, z};
+            double pn[2], pw[2], d, dw;
+            if (!pixel_of(vpN, p, kW, kH, pn, d) || !pixel_of(vpW, p, kW, kH, pw, dw)) continue;
+            float v[2], metres;
+            if (!mvv_camera_vector(inv, prev, static_cast<float>(pn[0]), static_cast<float>(pn[1]), kW, kH,
+                                   static_cast<float>(d), true, v, metres))
+                continue;
+            ++n;
+            worst = std::max({worst, std::fabs(pn[0] + v[0] - pw[0]), std::fabs(pn[1] + v[1] - pw[1])});
+        }
+    gate("lands", n > 20 && worst < 2e-3, "points=" + std::to_string(n) + " worst_px=" + num(worst));
+}
+
+// The car still, the head moving: the camera's vectors are the head's own motion as the paced warp computes it, and the
+// fill's twin is the warp's maths. Control: NDC y taken down.
+void head_is_warps() {
+    const fw::Pose was = pose(0, 0, 0.02f, 1.2f, 0.01f), now = pose(1.5f, 0.7f, 0.05f, 1.22f, -0.02f);
+    const float tanWas[4] = {-1.0f, 0.9f, 0.85f, -1.0f}, tanNow[4] = {-0.98f, 0.92f, 0.86f, -0.99f};
+    const D4 vpW = view_projection(was, tanWas, kW), vpN = view_projection(now, tanNow, kW);
+    const Mat4 inv = f4(inverse(vpN)), prev = f4(vpW);
+    const fw::Head h = fw::head_of(now, was);
+    const MvvHead mh = mvv_head(now.q, now.p, was.q, was.p);
+    double camOff = 0, twinOff = 0, flipped = 0;
+    for (float y = 0.5f; y < kH; y += 5)
+        for (float x = 0.5f; x < kW; x += 5)
+            for (const float metres : {0.6f, 3.0f, 40.0f}) {
+                const fw::Vec2 wv = fw::head_vector(h, tanNow, tanWas, kW, kH, x, y, metres);
+                float v[2], m, t[2], vf[2];
+                mvv_camera_vector(inv, prev, x, y, kW, kH, kNear / metres, true, v, m);
+                mvv_head_vector(mh, tanNow, tanWas, kW, kH, x, y, metres, t);
+                mvv_camera_vector(inv, prev, x, y, kW, kH, kNear / metres, false, vf, m);
+                camOff = std::max({camOff, std::fabs(v[0] - wv.x), std::fabs(v[1] - wv.y)});
+                twinOff = std::max({twinOff, std::fabs(t[0] - wv.x), std::fabs(t[1] - wv.y)});
+                flipped = std::max({flipped, std::fabs(vf[0] - wv.x), std::fabs(vf[1] - wv.y)});
+            }
+    gate("head_is_warps", camOff < 2e-3 && twinOff < 1e-4,
+         "camera_vs_warp_head_px=" + num(camOff) + " twin_vs_warp_px=" + num(twinOff));
+    control("head_is_warps", flipped > 0.5, "NDC y down, off by " + num(flipped) + " px");
+}
+
+// ---------------------------------------------------------------- the GPU passes on WARP
+
+struct Gpu {
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> q;
+    ComPtr<ID3D12CommandAllocator> al;
+    ComPtr<ID3D12GraphicsCommandList> l;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+    ComPtr<ID3D12RootSignature> rowsRoot, vecRoot;
+    ComPtr<ID3D12PipelineState> rowsPso, vecPso;
+    ComPtr<ID3D12Resource> cb, rows, depth, depthUp, vec[2], dep[2], proof, back, proofBack;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    UINT step = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    uint8_t* cbMapped = nullptr;
+    void run() {
+        l->Close();
+        ID3D12CommandList* lists[] = {l.Get()};
+        q->ExecuteCommandLists(1, lists);
+        q->Signal(fence.Get(), ++value);
+        while (fence->GetCompletedValue() < value) Sleep(1);
+        al->Reset();
+        l->Reset(al.Get(), nullptr);
+    }
+};
+
+ComPtr<ID3DBlob> compile(const char* src, size_t n, const char* name) {
+    ComPtr<ID3DBlob> code, err;
+    if (FAILED(D3DCompile(src, n, name, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &err))) {
+        std::printf("%s: %s\n", name, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+        return nullptr;
+    }
+    return code;
+}
+
+bool gpu_setup(Gpu& g) {
+    ComPtr<IDXGIFactory4> f;
+    ComPtr<IDXGIAdapter> warp;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) || FAILED(f->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g.dev))))
+        return false;
+    const ComPtr<ID3DBlob> rowsCs = compile(kMvvRowsCs, sizeof(kMvvRowsCs) - 1, "rows"),
+                           vecCs = compile(kMvvVectorsCs, sizeof(kMvvVectorsCs) - 1, "vectors");
+    if (!rowsCs || !vecCs) return false;
+    ComPtr<ID3DBlob> blob, err;
+    {  // (the core's root signatures, msaa_vectors.cpp mvv_setup)
+        D3D12_ROOT_PARAMETER p[3] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[1].Constants = {1, 0, 4};
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        const D3D12_ROOT_SIGNATURE_DESC rd{3, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+        g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.rowsRoot));
+    }
+    {
+        D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0},
+            uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1};
+        D3D12_ROOT_PARAMETER p[5] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[0].Constants = {0, 0, kMvvConsts};
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[2].DescriptorTable = {1, &srv};
+        p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[3].DescriptorTable = {1, &uav};
+        p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        p[4].Descriptor = {2, 0};
+        const D3D12_ROOT_SIGNATURE_DESC rd{5, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        blob.Reset();
+        D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+        g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.vecRoot));
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g.rowsRoot.Get();
+    pd.CS = {rowsCs->GetBufferPointer(), rowsCs->GetBufferSize()};
+    if (FAILED(g.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.rowsPso)))) return false;
+    pd.pRootSignature = g.vecRoot.Get();
+    pd.CS = {vecCs->GetBufferPointer(), vecCs->GetBufferSize()};
+    if (FAILED(g.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.vecPso)))) return false;
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD}, rb{D3D12_HEAP_TYPE_READBACK};
+    const auto buffer = [&](const D3D12_HEAP_PROPERTIES& hp, UINT64 bytes, D3D12_RESOURCE_FLAGS fl,
+                            D3D12_RESOURCE_STATES st, ComPtr<ID3D12Resource>& out) {
+        const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                     D3D12_TEXTURE_LAYOUT_ROW_MAJOR,  fl};
+        return SUCCEEDED(
+            g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, st, nullptr, IID_PPV_ARGS(&out)));
+    };
+    const D3D12_RESOURCE_FLAGS uavF = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!buffer(up, 8 * 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, g.cb) ||
+        !buffer(def, kMvvRowsBytes, uavF, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
+        !buffer(def, 32, uavF, D3D12_RESOURCE_STATE_COMMON, g.proof) ||
+        !buffer(rb, 32, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.proofBack) ||
+        !buffer(rb, 2 * 16384, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.back))
+        return false;
+    g.cb->Map(0, nullptr, reinterpret_cast<void**>(&g.cbMapped));
+    D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                           0,
+                           static_cast<UINT64>(2 * kW),
+                           static_cast<UINT>(kH),
+                           1,
+                           1,
+                           DXGI_FORMAT_R32_FLOAT,
+                           {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                           D3D12_RESOURCE_FLAG_NONE};
+    g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                   IID_PPV_ARGS(&g.depth));
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&td, 0, 1, 0, &g.fp, nullptr, nullptr, &total);
+    if (!buffer(up, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, g.depthUp)) return false;
+    td.Width = static_cast<UINT64>(kW);
+    td.Flags = uavF;
+    for (int e = 0; e < 2; ++e) {
+        td.Format = DXGI_FORMAT_R16G16_FLOAT;
+        g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                       IID_PPV_ARGS(&g.vec[e]));
+        td.Format = DXGI_FORMAT_R32_FLOAT;
+        g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                       IID_PPV_ARGS(&g.dep[e]));
+    }
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 6,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    g.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap));
+    g.step = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2DArray.MipLevels = 1;
+    sv.Texture2DArray.ArraySize = 1;
+    for (int e = 0; e < 2; ++e) {
+        D3D12_CPU_DESCRIPTOR_HANDLE c = g.heap->GetCPUDescriptorHandleForHeapStart();
+        c.ptr += static_cast<SIZE_T>(e) * 3 * g.step;
+        g.dev->CreateShaderResourceView(g.depth.Get(), &sv, c);
+        c.ptr += g.step;
+        g.dev->CreateUnorderedAccessView(g.vec[e].Get(), nullptr, nullptr, c);
+        c.ptr += g.step;
+        g.dev->CreateUnorderedAccessView(g.dep[e].Get(), nullptr, nullptr, c);
+    }
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.q));
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.al));
+    g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.al.Get(), nullptr, IID_PPV_ARGS(&g.l));
+    g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence));
+    return g.q && g.l && g.fence;
+}
+
+// The scene's depth, both eyes side by side: a near block (0.6 m, the cockpit) left of x 16 in each eye, the rest at
+// 4-40 m by row.
+float metres_at(int x, int y) {
+    return x % static_cast<int>(kW) < 16 ? 0.6f : 4.0f + 36.0f * static_cast<float>(y) / kH;
+}
+
+// The game's constant buffer for `eye` at slot `at` (512 bytes apart): viewport row 0, inverse 4-7, previous 8-11.
+void game_rows(Gpu& g, int at, int eye, const D4& inv, const D4& prev) {
+    float r[32][4] = {};
+    r[0][0] = eye * kW, r[0][1] = 0, r[0][2] = kW, r[0][3] = kH;
+    for (int k = 0; k < 4; ++k)
+        for (int c = 0; c < 4; ++c) {
+            r[4 + k][c] = static_cast<float>(inv.m[k][c]);
+            r[8 + k][c] = static_cast<float>(prev.m[k][c]);
+        }
+    std::memcpy(g.cbMapped + at * 512, r, sizeof(r));
+}
+void rows_pass(Gpu& g, int at, uint32_t stamp) {
+    const uint32_t packed = 0u | 4u << 8 | 8u << 16 | 1u << 24;
+    const float half = kW * 0.5f;
+    uint32_t k[4] = {stamp, packed, 32u, 0};
+    std::memcpy(&k[3], &half, 4);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Transition = {g.rows.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    g.l->ResourceBarrier(1, &b);
+    g.l->SetPipelineState(g.rowsPso.Get());
+    g.l->SetComputeRootSignature(g.rowsRoot.Get());
+    g.l->SetComputeRootConstantBufferView(0, g.cb->GetGPUVirtualAddress() + static_cast<UINT64>(at) * 512);
+    g.l->SetComputeRoot32BitConstants(1, 4, k, 0);
+    g.l->SetComputeRootUnorderedAccessView(2, g.rows->GetGPUVirtualAddress());
+    g.l->Dispatch(1, 1, 1);
+    b.Transition = {g.rows.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+    g.l->ResourceBarrier(1, &b);
+    g.run();
+}
+float half_to_float(uint16_t bits) {
+    const uint32_t s = bits >> 15, ex = (bits >> 10) & 31, mt = bits & 1023;
+    const float f = ex ? std::ldexp(static_cast<float>(mt | 1024), static_cast<int>(ex) - 25)
+                       : std::ldexp(static_cast<float>(mt), -24);
+    return s ? -f : f;
+}
+struct Out {
+    uint32_t proof[2][4] = {};
+    std::vector<float> v[2];  // x, y per pixel
+};
+struct Ks {
+    MvvConsts k[2];
+};
+Out vectors_pass(Gpu& g, const Ks& ks) {
+    D3D12_RESOURCE_BARRIER b[2] = {};
+    b[0].Transition = {g.rows.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    b[1].Transition = {g.proof.Get(), 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    g.l->ResourceBarrier(2, b);
+    ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
+    g.l->SetDescriptorHeaps(1, heaps);
+    g.l->SetPipelineState(g.vecPso.Get());
+    g.l->SetComputeRootSignature(g.vecRoot.Get());
+    g.l->SetComputeRootShaderResourceView(1, g.rows->GetGPUVirtualAddress());
+    g.l->SetComputeRootUnorderedAccessView(4, g.proof->GetGPUVirtualAddress());
+    for (int e = 0; e < 2; ++e) {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = g.heap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(e) * 3 * g.step;
+        g.l->SetComputeRoot32BitConstants(0, kMvvConsts, &ks.k[e], 0);
+        g.l->SetComputeRootDescriptorTable(2, h);
+        h.ptr += g.step;
+        g.l->SetComputeRootDescriptorTable(3, h);
+        g.l->Dispatch((static_cast<UINT>(kW) + 7) / 8, (static_cast<UINT>(kH) + 7) / 8, 1);
+    }
+    D3D12_RESOURCE_BARRIER to[4] = {};
+    to[0].Transition = {g.proof.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    to[1].Transition = {g.rows.Get(), 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+    to[2].Transition = {g.vec[0].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    to[3].Transition = {g.vec[1].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    g.l->ResourceBarrier(4, to);
+    g.l->CopyBufferRegion(g.proofBack.Get(), 0, g.proof.Get(), 0, 32);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT vf{};
+    const D3D12_RESOURCE_DESC vd = g.vec[0]->GetDesc();
+    g.dev->GetCopyableFootprints(&vd, 0, 1, 0, &vf, nullptr, nullptr, nullptr);
+    for (int e = 0; e < 2; ++e) {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT at = vf;
+        at.Offset = static_cast<UINT64>(e) * 16384;
+        const D3D12_TEXTURE_COPY_LOCATION dst{g.back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {at}};
+        const D3D12_TEXTURE_COPY_LOCATION src{g.vec[e].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        g.l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    D3D12_RESOURCE_BARRIER after[3] = {};
+    after[0].Transition = {g.proof.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+    after[1].Transition = {g.vec[0].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    after[2].Transition = {g.vec[1].Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    g.l->ResourceBarrier(3, after);
+    g.run();
+    Out o;
+    uint8_t* m = nullptr;
+    g.proofBack->Map(0, nullptr, reinterpret_cast<void**>(&m));
+    std::memcpy(o.proof, m, sizeof(o.proof));
+    g.proofBack->Unmap(0, nullptr);
+    g.back->Map(0, nullptr, reinterpret_cast<void**>(&m));
+    for (int e = 0; e < 2; ++e) {
+        o.v[e].resize(static_cast<size_t>(kW * kH * 2));
+        for (int y = 0; y < static_cast<int>(kH); ++y)
+            for (int x = 0; x < static_cast<int>(kW); ++x) {
+                const uint16_t* h =
+                    reinterpret_cast<const uint16_t*>(m + e * 16384 + y * vf.Footprint.RowPitch) + x * 2;
+                for (int c = 0; c < 2; ++c)
+                    o.v[e][(static_cast<size_t>(y) * static_cast<size_t>(kW) + x) * 2 + c] = half_to_float(h[c]);
+            }
+    }
+    g.back->Unmap(0, nullptr);
+    return o;
+}
+
+void gpu() {
+    Gpu g;
+    if (!gpu_setup(g)) {
+        check(false, "msaa vectors gate gpu: WARP or our passes not made -> CHECK");
+        return;
+    }
+    {  // the depth
+        uint8_t* m = nullptr;
+        g.depthUp->Map(0, nullptr, reinterpret_cast<void**>(&m));
+        for (int y = 0; y < static_cast<int>(kH); ++y)
+            for (int x = 0; x < static_cast<int>(2 * kW); ++x) {
+                const float d = kNear / metres_at(x, y);
+                std::memcpy(m + y * g.fp.Footprint.RowPitch + x * 4, &d, 4);
+            }
+        g.depthUp->Unmap(0, nullptr);
+        const D3D12_TEXTURE_COPY_LOCATION dst{g.depth.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION src{g.depthUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        src.PlacedFootprint = g.fp;
+        g.l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {g.depth.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        g.l->ResourceBarrier(1, &b);
+        g.run();
+    }
+    // The car drives on and turns, the head moves in it: three frames' camera poses, and the head's own (the layer's).
+    const fw::Pose head[3] = {pose(0, 0, 0, 1.2f, 0), pose(1, 0.5f, 0.01f, 1.2f, -0.01f),
+                              pose(2.5f, 1, 0.02f, 1.21f, -0.01f)};
+    const fw::Pose cam[3] = {pose(0, 0, 0, 1.2f, 0), pose(2, 0.5f, 0.02f, 1.2f, -0.5f),
+                             pose(4.5f, 1, 0.05f, 1.21f, -1.1f)};
+    D4 vp[3];
+    for (int f = 0; f < 3; ++f) vp[f] = view_projection(cam[f], kTan, kW);
+    const float terms[2] = {0, kNear};
+    const MvvHead h = mvv_head(head[2].q, head[2].p, head[1].q, head[1].p);
+    const auto consts = [&](uint32_t now, bool proofOn) {
+        Ks ks;
+        for (int e = 0; e < 2; ++e)
+            ks.k[e] = mvv_consts(now, static_cast<uint32_t>(e), proofOn, true, static_cast<uint32_t>(kW),
+                                 static_cast<uint32_t>(kH), 1.5f, 2, 1e-3f, terms, kTan, kTan, h);
+        return ks;
+    };
+    // The CPU's expectation: the camera's vector where proven and past the cockpit, else the head's own.
+    const auto compare = [&](const Out& o, bool proven, int& camPx, int& headPx) {
+        const Mat4 inv = f4(inverse(vp[2])), prev = f4(vp[1]);
+        double worst = 0;
+        camPx = headPx = 0;
+        for (int e = 0; e < 2; ++e)
+            for (int y = 0; y < static_cast<int>(kH); ++y)
+                for (int x = 0; x < static_cast<int>(kW); ++x) {
+                    const float px = x + 0.5f, py = y + 0.5f, metres = metres_at(x, y), d = kNear / metres;
+                    float cv[2], hv[2], m;
+                    const bool camOk = mvv_camera_vector(inv, prev, px, py, kW, kH, d, true, cv, m);
+                    mvv_head_vector(h, kTan, kTan, kW, kH, px, py, metres, hv);
+                    const bool useCam = proven && camOk && metres >= 1.5f;
+                    (useCam ? camPx : headPx) += 1;
+                    const float* want = useCam ? cv : hv;
+                    const float* got = &o.v[e][(static_cast<size_t>(y) * static_cast<size_t>(kW) + x) * 2];
+                    for (int c = 0; c < 2; ++c)
+                        worst = std::max(worst, std::fabs(got[c] - want[c]) / (0.05 + 0.002 * std::fabs(want[c])));
+                }
+        return worst;  // (1 or less: within RG16F's rounding)
+    };
+    int cam = 0, hd = 0;
+    // 1. Proven: frame 1's rows (stamp 10), then frame 2's (11, its previous = frame 1's view-projection).
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vp[1]), vp[0]);
+        rows_pass(g, e, 10);
+        game_rows(g, 2 + e, e, inverse(vp[2]), vp[1]);
+        rows_pass(g, 2 + e, 11);
+    }
+    const Out ok = vectors_pass(g, consts(11, true));
+    const double okOff = compare(ok, true, cam, hd);
+    gate("gpu_proven", ok.proof[0][0] == 1 && ok.proof[1][0] == 1 && okOff <= 1 && cam > 0 && hd > 0,
+         "proof=" + std::to_string(ok.proof[0][0]) + "," + std::to_string(ok.proof[1][0]) +
+             " by_camera_px=" + std::to_string(cam) + " cockpit_by_head_px=" + std::to_string(hd) +
+             " off_in_rounding_units=" + num(okOff));
+    // 2. A frame missing: only stamp 21's rows (the slot before holds stamp 10).
+    for (int e = 0; e < 2; ++e) rows_pass(g, 2 + e, 21);
+    const Out miss = vectors_pass(g, consts(21, true));
+    const double missOff = compare(miss, false, cam, hd);
+    gate("gpu_frame_missing", miss.proof[0][0] == 4 && miss.proof[1][0] == 4 && missOff <= 1 && cam == 0,
+         "proof_bits=" + std::to_string(miss.proof[0][0]) + "," + std::to_string(miss.proof[1][0]) +
+             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(missOff));
+    // 3. A wrong previous: the frame before's rows carry frame 0's inverse (frame 1 skipped).
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vp[0]), vp[0]);
+        rows_pass(g, e, 30);
+        game_rows(g, 2 + e, e, inverse(vp[2]), vp[1]);
+        rows_pass(g, 2 + e, 31);
+    }
+    const Out wrong = vectors_pass(g, consts(31, true));
+    const double wrongOff = compare(wrong, false, cam, hd);
+    gate("gpu_wrong_previous", wrong.proof[0][0] == 8 && wrong.proof[1][0] == 8 && wrongOff <= 1 && cam == 0,
+         "proof_bits=" + std::to_string(wrong.proof[0][0]) + "," + std::to_string(wrong.proof[1][0]) +
+             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(wrongOff));
+    // Control: the proof off: the camera's vectors handed for a frame whose rows don't prove.
+    const Out off = vectors_pass(g, consts(31, false));
+    const double offOff = compare(off, false, cam, hd);
+    control("gpu_wrong_previous", offOff > 1, "the proof off: off the head's fill by " + num(offOff) + " units");
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    proof();
+    lands();
+    head_is_warps();
+    gpu();
+    return test_result();
+}

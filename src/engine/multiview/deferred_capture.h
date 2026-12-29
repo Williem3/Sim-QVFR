@@ -129,6 +129,8 @@ inline bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out
     return found;
 }
 bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
+bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* queue, D3D12_RESOURCE_STATES& out,
+                           const char*& why);
 HRESULT STDMETHODCALLTYPE closeHook(List* l);
 
 // The game's submissions: lists that hold heap-tail slots or slice probes of ours get our fence's next value on that

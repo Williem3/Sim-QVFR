@@ -518,6 +518,26 @@ bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RES
     return c != nullptr;
 }
 
+// As closed_state_exact, for a list of ours run on `queue` (never submitted through the game's path).
+bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* queue, D3D12_RESOURCE_STATES& out,
+                           const char*& why) {
+    CarriedRecord rec;
+    rec.explicitBarrier = true;
+    const D3D12_RESOURCE_DESC d = real_desc(r);
+    rec.buffer = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    rec.simultaneous = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
+    AcquireSRWLockShared(&closedLock);
+    const ClosedState* c = nullptr;
+    if (const auto it = closedStates.find({r, sub}); it != closedStates.end())
+        c = &it->second;
+    else if (const auto all = closedStates.find({r, UINT_MAX}); all != closedStates.end())
+        c = &all->second;
+    if (c) out = c->state, rec.submitted = c->submitted, rec.queue = c->queue;
+    ReleaseSRWLockShared(&closedLock);
+    why = c ? carried_state_refusal(rec, queue) : "no closed list left it a state";
+    return c != nullptr;
+}
+
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {
     if (!ownCalls) aa_close(l);  // (an eye still armed with no draw after its trigger: declined, never run here)
     HookClock clock(kHookLists);

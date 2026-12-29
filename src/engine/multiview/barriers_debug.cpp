@@ -9,6 +9,7 @@
 #include "engine/multiview/census.h"
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/sky_eye.h"
+#include "engine/multiview/msaa_vectors.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -297,6 +298,8 @@ void freshness_barriers(const D3D12_RESOURCE_BARRIER* b, UINT n) {
     }
 }
 void STDMETHODCALLTYPE barrierHook(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (mvv_on() && b)  // ([experiment] framegen_msaa_vectors: the depth room aliased after the resolve)
+        for (UINT i = 0; i < n; ++i) mvv_aliasing(b[i]);
     HookClock clock(kHookLists);
     if (ownCalls || !b || !n) return barrierOriginal(l, n, b);
     grp_flush(l, kGrpBarrier);
