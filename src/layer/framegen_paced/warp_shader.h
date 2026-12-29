@@ -29,6 +29,12 @@ cbuffer Warp : register(b0) {
     float4 look;          // x 1: the pixels read sharp
     float4 area;          // xy the eye's corner in its texture (px), zw 1 / the texture's size
     float4 fturn0, fturn1, fturn2;  // the eye's frame -> the focus view's (rows)
+#ifdef SQVFR_PACED_D3D12
+    float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
+    float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
+    float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
+    float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone)
+#endif
 };
 // push_ps, one view.
 cbuffer Push : register(b1) {
@@ -56,6 +62,12 @@ Texture2D<float2> flowIn : register(t11);      // flow_cs's map: the push over t
 Texture2D<float> wantIn : register(t12);       // want_ps's map
 Texture2D<float> gameDepthIn : register(t13);  // warp_ps: the outer view's as the game drew it, without the flow's
 Texture2D<float> gameFocusDepthIn : register(t14);
+#ifdef SQVFR_PACED_D3D12
+Texture2D<float> reactiveIn : register(t15);       // the outer view's reactive mask, over its vectors' texels
+Texture2D<float> focusReactiveIn : register(t16);  // the focus view's
+Texture2DArray<float4> beforeIn : register(t17);   // the frame before's eye, as the warp kept it
+Texture2D<float2> rawIn : register(t18);           // the outer view's vectors as the game drew them
+#endif
 RWTexture2D<uint> landOut : register(u0);
 RWTexture2D<float2> flowOut : register(u1);
 SamplerState linearClamp : register(s0);
@@ -226,6 +238,55 @@ float distance_at(float2 q) {
 // The eye's image at pixel `at` of the eye, kept inside it by the caller.
 float4 colour_at(float2 at) { return colorIn.SampleLevel(linearClamp, float3((at + area.xy) * area.zw, 0), 0); }
 float4 read(float2 at) { return colour_at(clamp(at, float2(0.5, 0.5), size.xy - 0.5)); }
+#ifdef SQVFR_PACED_D3D12
+// The frame before's eye at its pixel `at` (Picture Perfect: what frame N uncovered stood there one frame earlier).
+float4 read_before(float2 at) {
+    return beforeIn.SampleLevel(linearClamp, float3((clamp(at, 0.5, size.xy - 0.5) + beforeArea.xy) * beforeArea.zw, 0), 0);
+}
+bool has_before() { return beforeArea.z > 0 && pushInfo.x < 0; }
+// Where frame N's pixel s stood in the frame before's picture: s plus its own vector as the game drew it (the head's
+// turn and move and the content's motion in it; the push has the head taken out and the eye's drift in, so it can't
+// say). Outside the picture: the vector at its edge.
+float2 raw_eye(float2 x) {  // the game's own vector at the eye's pixel x, in the eye's pixels
+    float2 uv = uv_in(outerTan, tangents(clamp(x, 0.5, size.xy - 0.5)));
+    int2 a = clamp(int2(floor(uv * size.zw + jit.xy)), int2(0, 0), int2(size.zw) - 1);
+    float2 v = rawIn.Load(int3(a, 0)) * vecUnit.xy;  // the view's pixels
+    float2 k = float2((outerTan.y - outerTan.x) / (outTan.y - outTan.x) * size.x / size.z,
+                      (outerTan.z - outerTan.w) / (outTan.z - outTan.w) * size.y / size.w);  // eye px a view pixel
+    return v * k;
+}
+float2 before_at(float2 s) { return s + raw_eye(s); }
+// The reactive mask's hold at the eye's pixel x, as the core engine's warp (flags_at): its flags (react.w 1-255, each
+// texel held fully where its byte has one, a one-texel bilinear feather), or its value over the threshold (react.w -1).
+uint mask_byte(Texture2D<float> m, int2 t, int2 last) { return uint(round(saturate(m.Load(int3(clamp(t, 0, last), 0))) * 255)); }
+float bits_hold(Texture2D<float> m, float2 tp, uint bits) {  // (tp in the mask's own texels)
+    uint2 dims;
+    m.GetDimensions(dims.x, dims.y);
+    int2 last = int2(dims) - 1, i = int2(floor(tp - 0.5));
+    float2 f = tp - 0.5 - floor(tp - 0.5);
+    float h00 = (mask_byte(m, i, last) & bits) ? 1 : 0, h10 = (mask_byte(m, i + int2(1, 0), last) & bits) ? 1 : 0;
+    float h01 = (mask_byte(m, i + int2(0, 1), last) & bits) ? 1 : 0, h11 = (mask_byte(m, i + int2(1, 1), last) & bits) ? 1 : 0;
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+float flags_at(float2 x) {
+    if (react.x <= 0 || react.w == 0) return 0;
+    float2 t = tangents(x), uv = uv_in(outerTan, t), fuv;
+    float fw = react.y > 0 ? focus_weight(t, fuv) : 0;
+    uint2 fd;
+    focusReactiveIn.GetDimensions(fd.x, fd.y);
+    float2 ftp = fuv * float2(fd) + jit.zw * float2(fd) / max(focus.zw, 1);  // (its own size: the focus maps may be reduced)
+    if (react.w > 0) {
+        uint bits = uint(react.w);
+        uint2 od;  // (the mask's own size, as the focus one's below)
+        reactiveIn.GetDimensions(od.x, od.y);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * float2(od) + jit.xy * float2(od) / size.zw, bits) : 0;
+        return fw > 0 ? lerp(h, bits_hold(focusReactiveIn, ftp, bits), fw) : h;
+    }
+    float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
+    if (fw > 0) r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, ftp / float2(fd), 0), fw);
+    return r > react.z ? saturate(r) : 0;
+}
+#endif
 // Catmull-Rom in five bilinear reads, held to the four pixels around: a bilinear read between two pixels blurs them, and
 // every other frame blurred shows as a flicker of the detail.
 float4 read_sharp(float2 at) {
@@ -331,6 +392,26 @@ float nearest_at(float2 q) {
 // moved on; where that reads the nearer one, its neighbour behind that one's way, or as far along as it reads the
 // background. Frame N has nothing that shows it there.
 float4 background(float2 q, float2 f, float2 n, float d) {
+#ifdef SQVFR_PACED_D3D12
+    // Picture Perfect: the background moved back from frame N stood in the frame before where its whole vector says;
+    // what frame N's nearer surface hid there, the frame before showed.
+    [branch] if (has_before()) {
+        // (the background's own vector and push where frame N shows it, as background() below finds it: at q - f
+        // frame N may show the nearer surface, whose vector isn't the background's)
+        float2 w = n - f, pb = q - f;
+        float2 c[5] = {q - f, q - f - w, q - f - w * 1.35, q - f * 0.66, q - f * 0.33};
+        bool seen = false;
+        [unroll] for (int j = 0; j < 5; ++j) {
+            [branch] if (!seen && nearest_at(c[j]) * thr.z > d) {
+                pb = c[j];
+                seen = true;
+            }
+        }
+        float2 fb = seen ? push(pb) : f;
+        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : q - fb + raw_eye(pb);
+        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+    }
+#endif
     float2 way = n - f;
     float2 p[5] = {q - f, q - f - way, q - f - way * 1.35, q - f * 0.66, q - f * 0.33};
     [unroll] for (int k = 0; k < 5; ++k) {
@@ -339,7 +420,8 @@ float4 background(float2 q, float2 f, float2 n, float d) {
     return read(q - f);
 }
 
-// Where the generated frame's surfaces at q are not just frame N's moved on together: a nearer one drives over q, stands
+)hlsl"
+    R"hlsl(// Where the generated frame's surfaces at q are not just frame N's moved on together: a nearer one drives over q, stands
 // beside a farther one there, or q's own went away and uncovered what is behind. False: one surface.
 bool layered(int view, float2 q, out float4 c) {
     c = float4(0, 0, 0, 0);
@@ -357,6 +439,74 @@ bool layered(int view, float2 q, out float4 c) {
     }
     float nearest = distance_of(max(max(g.x, g.y), max(g.z, g.w)));
     float farthest = distance_of(min(min(g.x, g.y), min(g.z, g.w)));
+#ifdef SQVFR_PACED_D3D12
+    // F2: a view coarser than the eye: a nearer surface's soft edge reaches pixels up to two texels from it whose own
+    // texels are all farther. Where such a surface went away (its push apart from here), the pixel's share of its colour
+    // (against the colour one texel beyond, on the far side) is what stays behind: there, what stands behind instead.
+    // A pixel holding less than a tenth of the two colours' difference keeps its own; the two must differ by 5% at all.
+    // Not where the nearer surface lands now (the land map within a texel: a thin one moving a pixel or two). Cost: nine
+    // gathers for every pixel with one surface in its four texels; the 25 loads and the rest only near an edge.
+    [branch] if (((uint)thin.x & 2) != 0 && view == 0 && size.z < size.x * 0.9 && farthest <= nearest * thr.z) {
+        float2 own = pushIn.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(size.zw) - 1), 0));
+        float2 sp;
+        [branch] if (view_texel(0, q - own, sp)) {
+            int2 last = int2(size.zw) - 1, a0 = clamp(int2(floor(sp)), int2(0, 0), last);
+            float dHere = distance_of(depthIn.Load(int3(a0, 0)));
+            // (first the nearest of the 6 x 6 texels around, in nine gathers: only edge pixels go on)
+            float2 guv = (float2(a0) + 0.5) / size.zw;
+            float nearDepth = 0;
+            [unroll] for (int gy = -2; gy <= 2; gy += 2)
+                [unroll] for (int gx = -2; gx <= 2; gx += 2) {
+                    float4 g4 = depthIn.GatherRed(pointClamp, guv, int2(gx, gy));
+                    nearDepth = max(nearDepth, max(max(g4.x, g4.y), max(g4.z, g4.w)));
+                }
+            [branch] if (distance_of(nearDepth) * thr.z < dHere) {
+                int2 na = a0;
+                float dNear = dHere;
+                [unroll] for (int k = 0; k < 25; ++k) {
+                    int2 a = clamp(a0 + int2(k % 5 - 2, k / 5 - 2), int2(0, 0), last);
+                    float dk = distance_of(depthIn.Load(int3(a, 0)));
+                    if (dk < dNear) {
+                        dNear = dk;
+                        na = a;
+                    }
+                }
+                // (an edge, not a slope: the push jumps by over a pixel right where the nearer surface ends, and
+                // the texel past it moves with this pixel's surface within a pixel)
+                int2 away = int2(sign(float2(a0 - na)));
+                int2 nb = clamp(na + away, int2(0, 0), last), fa = clamp(a0 + away, int2(0, 0), last);
+                float2 nPush = pushIn.Load(int3(na, 0)), bPush = pushIn.Load(int3(nb, 0));
+                bool lands = false;  // (the nearer surface lands within a texel of q: its pixels, not its remains)
+                int2 at = clamp(int2(floor(tp)), int2(0, 0), last);
+                [unroll] for (int j = 0; j < 9; ++j) {
+                    uint lv = landIn.Load(int3(clamp(at + int2(j % 3 - 1, j / 3 - 1), int2(0, 0), last), 0));
+                    lands = lands || (lv != kNowhere && float(lv >> 20) <= key_of(dNear * thr.z) + 1);
+                }
+                [branch] if (!lands && dNear * thr.z < dHere && length(nPush - bPush) > 1 && length(bPush - own) < 1 &&
+                             distance_of(depthIn.Load(int3(fa, 0))) * thr.z >= dHere) {
+                    float2 un = (float2(na) + 0.5 - jit.xy) / size.zw, uf = (float2(fa) + 0.5 - jit.xy) / size.zw;
+                    float3 cn = read(pixel_of(float2(outerTan.x + un.x * (outerTan.y - outerTan.x),
+                                                     outerTan.z - un.y * (outerTan.z - outerTan.w)))).rgb;
+                    float3 cf = read(pixel_of(float2(outerTan.x + uf.x * (outerTan.y - outerTan.x),
+                                                     outerTan.z - uf.y * (outerTan.z - outerTan.w)))).rgb;
+                    float3 e = cn - cf;
+                    float ee = dot(e, e);
+                    [branch] if (ee > 0.0025 && dot(read(q - own).rgb - cf, e) / ee > 0.1) {
+                        // (what stands behind: as far past this pixel as the far texel is past its own, away from the
+                        // nearer surface; depth alone would call this very pixel background)
+                        float2 ua = (float2(a0) + 0.5 - jit.xy) / size.zw;
+                        float2 pa = pixel_of(float2(outerTan.x + ua.x * (outerTan.y - outerTan.x),
+                                                    outerTan.z - ua.y * (outerTan.z - outerTan.w)));
+                        float2 pf = pixel_of(float2(outerTan.x + uf.x * (outerTan.y - outerTan.x),
+                                                    outerTan.z - uf.y * (outerTan.z - outerTan.w)));
+                        c = read(q - own + (pf - pa));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+#endif
     float4 keys = float4(v4 >> 20);
     if (farthest <= nearest * thr.z && all(keys >= key_of(nearest / thr.z)) &&
         any(keys <= key_of(nearest * thr.z) + 1))
@@ -581,10 +731,22 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 fuv;
     int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
     float4 edge;
+#ifdef SQVFR_PACED_D3D12
+    float rq = flags_at(q);  // (the reactive mask: held fully, frame N's own pixel)
+    if (rq >= 1) return read(q);
+#endif
     if (layered(view, q, edge)) return edge;
     float2 fq = push(q);
     if (length(fq) < kStill) return read(q);
     float2 p = q - fq;
+#ifdef SQVFR_PACED_D3D12
+    // Picture Perfect: content from outside frame N's picture (its first step leaves the eye) was inside the frame
+    // before's, a whole vector on.
+    [branch] if (has_before() && (any(p < 0) || any(p > size.xy))) {
+        float2 b = vecUnit.z > 0 ? p + fq / -pushInfo.x : before_at(p);
+        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+    }
+#endif
     float2 fp = push(p);
     float off = length(p + fp - q);
     [branch] if (off > 0.2) {
@@ -606,10 +768,17 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
         blend = max(unsettled, apart * farther);
     }
     blend = max(blend, max(mismatch(q, fq), mismatch(p, fp)));
+#ifdef SQVFR_PACED_D3D12
+    blend = max(blend, max(rq, flags_at(p)));  // (the reactive mask here or where the pixel came from: frame N's own)
+#endif
     float4 c = blend < 1 ? read_sharp(p) : read(q);
     if (blend > 0 && blend < 1) c = lerp(c, read(q), blend);
     return c;
 }
+#ifdef SQVFR_PACED_D3D12
+// Frame N's eye kept as it is, for the next frame's Picture Perfect.
+float4 keep_ps(float4 pos : SV_Position) : SV_Target0 { return read(pos.xy); }
+#endif
 )hlsl";
 
 }  // namespace simqvfr::layer::framegen_paced::warp

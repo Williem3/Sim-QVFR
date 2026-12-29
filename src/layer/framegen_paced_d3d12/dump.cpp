@@ -43,6 +43,9 @@ void describe(std::string& to, const std::string& view, const warp12::ViewSource
     append(to, (view + " prevTurn").c_str(), v.prevTurn, 9);
 }
 
+// An address in this module, for the writer's module reference.
+void writer_entry() {}
+
 }  // namespace
 
 bool Dump::add(ID3D12Device* device, ID3D12GraphicsCommandList* list, const char* name, ID3D12Resource* from,
@@ -114,6 +117,8 @@ bool Dump::record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const F
                   s.outer.w, s.outer.h);
         ok &= add(device, list, (eye + "_outer_depth").c_str(), s.outer.depth, s.outer.depthState, 0, 0, 0, s.outer.w,
                   s.outer.h);
+        ok &= add(device, list, (eye + "_outer_reactive").c_str(), s.outer.reactive, s.outer.reactiveState, 0, 0, 0,
+                  s.outer.w, s.outer.h);
         if (!s.hasFocus) continue;
         describe(text_, eye + " focus", s.focus);
         ok &= add(device, list, (eye + "_focus_vectors").c_str(), s.focus.motion, s.focus.motionState, 0, 0, 0,
@@ -152,7 +157,17 @@ bool Dump::write_when_done(uint64_t done) {
     if (written_) return true;
     if (!recorded_ || value_ == UINT64_MAX || done < value_) return false;
     written_ = true;
-    writer_ = std::thread([this] { write(); });
+    // (the writer holds a reference on our module until its very last instruction: a dump kept past the session's end
+    // may outlive the layer's FreeLibrary, and its code mustn't be unmapped under it. FreeLibraryAndExitThread drops the
+    // reference and ends the thread in one call, after which nothing of ours runs on it; DLL_THREAD_DETACH still
+    // cleans the CRT's per-thread data, and a join of the std::thread waits for that exit as for a return.)
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&writer_entry), &self))
+        self = nullptr;
+    writer_ = std::thread([this, self] {
+        write();  // (the last use of `this`: the dump may be let go once finished_ is set)
+        if (self) FreeLibraryAndExitThread(self, 0);
+    });
     return true;
 }
 

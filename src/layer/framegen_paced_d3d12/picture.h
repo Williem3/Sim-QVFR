@@ -44,7 +44,11 @@ struct PictureSettings {
     bool interpolate = false;        // framegen_mode=interpolate (Picture Perfect)
     bool sharp = true, head = true;  // the sharp reads, the eyes' own move: on in play
     uint64_t dumpFrame = 0;          // framegen_paced_dump
+    uint32_t dumpCount = 1;          // framegen_paced_dump_count: that many frames in a row (1-4)
     bool flow = false;               // framegen_flow: NVIDIA's optical flow where the card has it (flow.h)
+    bool thin = true;                // framegen_paced_d3d12_thin (warp.h set_thin; live)
+    bool reactive = true;            // framegen_paced_d3d12_reactive (warp.h set_reactive; live)
+    bool fromBefore = true;          // framegen_paced_d3d12_from_before (warp.h set_from_before; live)
 };
 // The start's keys (framegen_paced_picture, framegen_paced_dump) and the live mode (FramegenMode as an int).
 PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode);
@@ -88,7 +92,7 @@ struct EyeRecord {
 inline constexpr int kCopySlots = 3;
 struct CopySlot {
     struct View {
-        Microsoft::WRL::ComPtr<ID3D12Resource> motion, depth;
+        Microsoft::WRL::ComPtr<ID3D12Resource> motion, depth, reactive;
     } views[4];
     std::atomic<int> frames{0};
     std::atomic<uint64_t> read{0};    // our queue's last list that read it
@@ -125,6 +129,9 @@ struct SessionPicture {
     bool ready = false, misfitLogged = false, notShownLogged = false, formatLogged = false, copyLogged = false,
          firstLogged = false;
     uint64_t withInputs = 0;  // game frames with complete inputs (framegen_paced_dump counts them)
+    // framegen_paced_dump live: its value when last seen, and the first frame (withInputs) of the dump it asked for
+    uint64_t dumpAsked = 0, dumpFrom = 0;
+    bool reactiveSaid = false, reactiveLogged = false;  // the reactive mask's lines, once each
     std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
     // The copies' lists on the game's queue: an allocator each, free once the copy fence (ours, signalled on the game's
     // queue right after the list: a Signal, never a Wait) passed its value. Nothing of the caller's needed for it.
@@ -165,7 +172,7 @@ struct SessionPicture {
     int64_t backoffUntil = 0;  // a passing cause: no warp before this slot
     int backoffLogs = 0;
     bool broken = false;         // a fault: no warp until the game restarts
-    std::unique_ptr<Dump> dump;  // framegen_paced_dump's, once
+    std::vector<std::unique_ptr<Dump>> dumps;  // framegen_paced_dump's: dumpCount frames in a row, once
 };
 
 // What a game frame's generated pictures are made from. Its leases and its copy slot are let go when it goes (the last
@@ -179,6 +186,7 @@ struct FramePicture {
     void reset();      // ... and every field as a new one's (take_picture starts with it)
 
     bool moves = false, dump = false;
+    uint64_t dumpAt = 0;  // the game frame with inputs it is (framegen_paced_dump counts them)
     warp12::EyeSource eye[2];
     int eyeUse[2] = {-1, -1};       // into the frame's uses
     std::vector<int> useViews;      // per use: the layers' images in it

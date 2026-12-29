@@ -53,6 +53,12 @@ struct ViewSource {
     float turn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // rows: the eye's frame -> the view's
     float prevTurn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     bool headInVectors = true;
+    // The view's reactive mask (null: none), over the vectors' texels, resting in `reactiveState`, read by
+    // `reactiveBits` (1-255 its flags held fully, -1 by its value over the eye's threshold, 0 off; the core engine's
+    // warp_reactive_bits_effective).
+    ID3D12Resource* reactive = nullptr;
+    D3D12_RESOURCE_STATES reactiveState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    int reactiveBits = 0;
 };
 struct EyeSource {
     ID3D12Resource* colour = nullptr;  // holds the composed eye at `x`, `y` of its slice `slice`
@@ -66,14 +72,38 @@ struct EyeSource {
     Pose pose, before;
     float drift[3] = {};
     int64_t time = 0, beforeTime = 0;
+    float reactiveThreshold = 0.1f;  // framegen_reactive_threshold (the reactive mask by its value)
+    // (set by the warp's draw, the tests may: the frame before's eye as the warp kept it, its own w x h at 0, 0)
+    ID3D12Resource* beforeImage = nullptr;
+    uint32_t beforeW = 0, beforeH = 0;
 };
 
 // The cbuffers of warp_shader.h, laid out as the D3D11 warp's.
 struct WarpCb {
     float outTan[4], outerTan[4], focusTan[4], size[4], focus[4], jit[4], thr[4], pushInfo[4], hist[4];
     float hrot[3][4], drift[4], look[4], area[4], focusTurn[3][4];
+    float thin[4];        // (D3D12 only from here: warp_shader.h's SQVFR_PACED_D3D12 block) x: its bits
+    float react[4];       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1 by value)
+    float beforeArea[4];  // the frame before's eye kept: xy its corner, zw 1 / its texture's size (0: none)
+    float vecUnit[4];     // xy the outer view's vectors' texels per its pixel; z 1: the tests' planted defect
 };
-static_assert(sizeof(WarpCb) == 18 * 16);
+static_assert(sizeof(WarpCb) == 22 * 16);
+// [experiment] framegen_paced_d3d12_reactive (live, 1): the mod's reactive mask holds frame N's own pixels, as the core
+// engine's warp does. [experiment] framegen_paced_d3d12_from_before (live, 1): Picture Perfect takes uncovered pixels
+// and the border's from the frame before (a copy of each eye the warp keeps while it is on). Any thread.
+void set_reactive(bool on);
+bool reactive_on();
+void set_from_before(bool on);
+bool from_before_on();
+// (the tests' planted defect: the frame before read where the push alone says, the head's turn and move and the
+// eye's drift left in)
+void set_before_by_push_for_tests(bool on);
+// [experiment] framegen_paced_d3d12_thin (live, 1 by default; the D3D12 engine's only, the D3D11 warp's shader
+// unchanged): a thin surface's soft edge left behind where it stood (warp_shader.h F2). Any thread.
+void set_thin(bool on);
+bool thin_on();
+int thin_parts();                          // the shader's bits: 1 F1, 2 F2 (both on, none off)
+void set_thin_parts_for_tests(int parts);  // (the tests; -1: as the switch says)
 struct PushCb {
     float scale[4], viewTan[4], prevTan[4], viewSize[4], hm[3][4], unit[4], turn[3][4];
 };
@@ -135,6 +165,9 @@ class Warp {
     // Shaders and pipeline made for `device` (the shaders compiled once a process). A new device lets the old go.
     bool ready(ID3D12Device* device);
     void use_sharp(bool on);  // the moved pixels read by Catmull-Rom, not bilinear; on by default
+    // Picture Perfect with framegen_paced_d3d12_from_before: prepare() keeps a copy of each eye of frame N, the next
+    // frame's draw reads uncovered pixels from it. Off: none kept (the copies let go).
+    void keep_before(bool on);
     void set_faults(const Faults& f);
     // Optional, for both eyes before the first draw: frame N's tone (and with flow, stage 3, the flow's work).
     bool prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s, DXGI_FORMAT format);

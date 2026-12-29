@@ -16,6 +16,7 @@
 
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
+#include "layer/framegen/state.h"
 #include "layer/framegen_paced_d3d12/dump.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/framegen_warp.h"
@@ -110,7 +111,7 @@ EyeRecord record_of(const XrCompositionLayerProjectionView& v, XrSpace space, co
 struct Handed {
     bool got = false;
     games::FramegenView v;
-    D3D12_RESOURCE_DESC desc[2] = {};  // motion12's, depth12's
+    D3D12_RESOURCE_DESC desc[3] = {};  // motion12's, depth12's, reactive12's
 };
 struct Gathered {
     int layer = -1;  // the composed eyes' layer in the frame's Kept, -1 none
@@ -133,6 +134,7 @@ void gather(const Kept& kept, Gathered& mod) {
         if (!h.got) continue;
         if (h.v.motion12) h.desc[0] = h.v.motion12->GetDesc();
         if (h.v.depth12) h.desc[1] = h.v.depth12->GetDesc();
+        if (h.v.reactive12) h.desc[2] = h.v.reactive12->GetDesc();
     }
 }
 
@@ -141,11 +143,11 @@ struct CopyJob {
     ID3D12Resource* from = nullptr;
     D3D12_RESOURCE_DESC desc{};
     D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_COMMON;
-    int view = 0, which = 0;  // which: 0 vectors, 1 depth
+    int view = 0, which = 0;  // which: 0 vectors, 1 depth, 2 the reactive mask
     uint32_t w = 0, h = 0;
 };
 struct Plan {
-    CopyJob jobs[8];
+    CopyJob jobs[12];
     int count = 0;
     warp12::ViewSource* targets[4] = {};
 };
@@ -201,6 +203,32 @@ Why view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours
         to.jitter[i] = from.jitter[i];
     }
     to.headInVectors = !from.headRemoved;
+    // The reactive mask (framegen_paced_d3d12_reactive): leased or copied like the vectors; one that can't be read
+    // leaves the view without it (the frame still moves on), said once.
+    to.reactive = nullptr;
+    to.reactiveBits = warp_reactive_bits_effective(framegen_impl::warpSettings.reactiveBits, from.reactiveBits);
+    if (from.reactive12 && to.reactiveBits != 0 && picture_settings().reactive) {
+        const Why mask = input_of(out, plan, ours, view, 2, from.reactive12, handed.desc[2], from.reactiveState,
+                                  from.width, from.height, to.reactive, to.reactiveState);
+        const DXGI_FORMAT maskFormat = handed.desc[2].Format;
+        if (mask == Why::Complete && !warp12::read_format_of(maskFormat)) {  // (a leased one skips input_of's check)
+            to.reactive = nullptr;
+            if (!std::exchange(sp.reactiveLogged, true))
+                logf(
+                    "framegen paced d3d12: picture: view %d's reactive mask in a format the warp can't read (%d): its "
+                    "pixels move on",
+                    view, (int)maskFormat);
+        } else if (mask != Why::Complete) {
+            to.reactive = nullptr;
+            if (!std::exchange(sp.reactiveLogged, true))
+                logf("framegen paced d3d12: picture: view %d's reactive mask not read (%s): its pixels move on", view,
+                     why_text(mask));
+        } else if (!std::exchange(sp.reactiveSaid, true)) {
+            logf("framegen paced d3d12: picture: the mod's reactive mask in (view %d, bits %d%s, threshold %.3g, %s)",
+                 view, to.reactiveBits, to.reactiveBits < 0 ? " = by its value" : "",
+                 framegen_impl::warpSettings.reactiveThreshold, to.reactive ? "the core's ring, leased" : "copied");
+        }
+    }
     return Why::Complete;
 }
 
@@ -273,6 +301,7 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
     std::memcpy(to.focus.turn, now.focusTurn, sizeof(to.focus.turn));
     std::memcpy(to.focus.prevTurn, before.focusTurn, sizeof(to.focus.prevTurn));
     to.feather = mod.eyes.feather;
+    to.reactiveThreshold = framegen_impl::warpSettings.reactiveThreshold;
     return Why::Complete;
 }
 
@@ -321,7 +350,7 @@ struct Reserved {
     uint64_t slotCopied = 0;  // the slot's last copy before this one
     bool oldInFlight = false;      // ... not done yet
     uint64_t droppedInFlight = 0;  // (the tests' control: textures it would have let go while their copy ran)
-    ID3D12Resource* targets[8] = {};
+    ID3D12Resource* targets[12] = {};
     std::vector<ComPtr<ID3D12Resource>> retired;
 };
 constexpr uint64_t kInFlight = UINT64_MAX;
@@ -404,7 +433,9 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     if (faultInCopyForTests) *static_cast<volatile int*>(nullptr) = 0;
     for (int i = 0; i < plan.count; ++i) {
         const CopyJob& j = plan.jobs[i];
-        ComPtr<ID3D12Resource>& t = j.which ? r.slot->views[j.view].depth : r.slot->views[j.view].motion;
+        ComPtr<ID3D12Resource>& t = j.which == 2 ? r.slot->views[j.view].reactive
+                                    : j.which    ? r.slot->views[j.view].depth
+                                                 : r.slot->views[j.view].motion;
         if (!make_copy(device, j.desc, j.w, j.h, t, r.retired, r.oldInFlight, r.droppedInFlight)) {
             sp.gameList->Close();
             return false;
@@ -470,8 +501,8 @@ void finish_copy(SessionPicture& sp, const Plan& plan, Reserved& r, bool sent, F
     for (int i = 0; i < plan.count; ++i) {
         const CopyJob& j = plan.jobs[i];
         warp12::ViewSource& v = *plan.targets[j.view];
-        (j.which ? v.depth : v.motion) = r.targets[i];
-        (j.which ? v.depthState : v.motionState) = warp12::kShaderRead;
+        (j.which == 2 ? v.reactive : j.which ? v.depth : v.motion) = r.targets[i];
+        (j.which == 2 ? v.reactiveState : j.which ? v.depthState : v.motionState) = warp12::kShaderRead;
     }
     out.slot = std::move(r.slot);
 }
@@ -550,11 +581,19 @@ PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     s.warps = _wcsicmp(picture, L"copy") != 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
     s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
     s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
+    s.dumpCount =
+        std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump_count", 1, ini), 1, 4);
     s.flow = flow12::flow_setting_of(ini);
+    s.thin = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_thin", 1, ini) != 0;
+    s.reactive = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_reactive", 1, ini) != 0;
+    s.fromBefore = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_from_before", 1, ini) != 0;
     return s;
 }
 
 void set_picture_settings(const PictureSettings& to) {
+    warp12::set_thin(to.thin);  // (each says so on a change)
+    warp12::set_reactive(to.reactive);
+    warp12::set_from_before(to.fromBefore);
     std::lock_guard lock(settingsMutex);
     if (to.warps != current.warps || to.interpolate != current.interpolate || to.dumpFrame != current.dumpFrame)
         logf(
@@ -565,7 +604,12 @@ void set_picture_settings(const PictureSettings& to) {
                 : "warped, lowest latency (framegen_mode=extrapolate): the generated frame moved on from the game's "
                   "last",
             to.dumpFrame ? "; framegen_paced_dump: the inputs of game frame " : "",
-            to.dumpFrame ? std::to_string(to.dumpFrame).append(" with complete inputs written once").c_str() : "");
+            to.dumpFrame
+                ? std::to_string(to.dumpFrame)
+                      .append(to.dumpCount > 1 ? " and the " + std::to_string(to.dumpCount - 1) + " after it" : "")
+                      .append(" with complete inputs written once")
+                      .c_str()
+                : "");
     current = to;
 }
 
@@ -669,7 +713,20 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     const Input input = input_of_why(why);
     if (input == Input::Ready) {
         out.moves = armed;
-        out.dump = sp.withInputs++ + 1 == picture_settings().dumpFrame;
+        const uint64_t n = ++sp.withInputs;
+        const PictureSettings dumping = picture_settings();
+        // framegen_paced_dump: at the start the N-th frame with inputs on; a new value later (live) the next frames
+        if (dumping.dumpFrame != sp.dumpAsked) {
+            sp.dumpAsked = dumping.dumpFrame;
+            sp.dumpFrom = !dumping.dumpFrame ? 0 : n == 1 ? dumping.dumpFrame : n;
+            if (sp.dumpFrom && n > 1)
+                logf(
+                    "framegen paced d3d12: dump: asked live (framegen_paced_dump=%llu): the next %u frame(s) with "
+                    "inputs written, from frame %llu",
+                    (unsigned long long)dumping.dumpFrame, dumping.dumpCount, (unsigned long long)n);
+        }
+        out.dump = sp.dumpFrom && n >= sp.dumpFrom && n < sp.dumpFrom + dumping.dumpCount;
+        out.dumpAt = n;
         ++sp.counts.ready;
         sp.missingRow = 0;
         if (++sp.readyRow >= kReadyFrames) sp.ready = true;

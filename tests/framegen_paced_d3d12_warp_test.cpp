@@ -559,6 +559,7 @@ int SIM_QVFR_TEST_MAIN() {
         return d12->Release();
     };
     const ULONG before = refs();
+    w12::set_thin(false);  // (framegen_paced_d3d12_thin's block off: the D3D11 warp's picture, compared below)
     check(warp.ready(d12.Get()), "the D3D12 warp's shaders and pipeline made");
     head_motion();
     turned_focus();
