@@ -638,13 +638,14 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         float hz = 0;
         if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
         std::lock_guard lock(g.m);
-        const RefreshChange change = judge_refresh(lasting, s.pace.period(), hz);
+        const int64_t before = s.watch.steady() ? s.watch.steady() : s.pace.period();
+        const RefreshChange change = judge_refresh(lasting, before, hz);
         if (change == RefreshChange::Restart || g.faults.wholeRestarts) {
             shift = refresh_changed(s, state.predictedDisplayTime, lasting);
             slot = s.pace.now().index;
             period = s.pace.period();
         } else {
-            refresh_unconfirmed(lasting, s.pace.period(), hz);
+            refresh_unconfirmed(lasting, before, hz);
         }
     }
     // The picture's own slots (its eyes' places, a pause of the warp) carried over too.

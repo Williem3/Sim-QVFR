@@ -30,6 +30,7 @@ class RefreshWatch {
     bool refresh(int64_t reported, int64_t stepNs, int64_t paced, int64_t& to) {
         if (reported <= 0 || paced <= 0 || std::llabs(reported - paced) <= (int64_t)(kOff * (double)paced)) {
             candidate_ = seenNs_ = 0;  // the pace's own (a single odd one starts over)
+            if (reported > 0) steady_ = reported;
             return false;
         }
         if (!candidate_ || std::llabs(reported - candidate_) > (int64_t)(kSame * (double)candidate_)) {
@@ -45,9 +46,12 @@ class RefreshWatch {
     }
     int64_t candidate() const { return candidate_; }
     int64_t seen_ns() const { return seenNs_; }
+    // The last period the runtime and the pace agreed on (0 none yet): what a change is measured against, since the
+    // pace's own period after one may already be wrong (120 to 80 Hz: 6.25 ms).
+    int64_t steady() const { return steady_; }
 
   private:
-    int64_t candidate_ = 0, seenNs_ = 0;
+    int64_t candidate_ = 0, seenNs_ = 0, steady_ = 0;
 };
 
 // `to` is 2, 3, ... times `paced`, within RefreshWatch::kOff.

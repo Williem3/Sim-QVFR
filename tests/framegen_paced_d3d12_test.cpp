@@ -300,9 +300,10 @@ Watched watch_run(int refreshes, const std::function<Refresh(int)>& at, const st
         }
         if (lasting) {
             const double hz = rule == Rule::RateIgnored ? 0 : rateHz(i);
-            const bool restart = rule != Rule::Watch && rule != Rule::RateIgnored
-                                     ? true
-                                     : fg::judge_refresh(to, pace.period(), hz) == fg::RefreshChange::Restart;
+            const bool restart =
+                rule != Rule::Watch && rule != Rule::RateIgnored
+                    ? true
+                    : fg::judge_refresh(to, w.steady() ? w.steady() : pace.period(), hz) == fg::RefreshChange::Restart;
             if (restart) {
                 ++out.restarts;
                 if (out.firstRestart < 0) out.firstRestart = i;
@@ -394,13 +395,13 @@ void refresh_restart() {
             "a whole multiple restarts without the runtime's word: " + text(hw));
     // Late and back again, over and over (3 s every other refresh, 1 s every one).
     const auto cycles = [=](int i) {
-        const int k = i % 300;  // 180 refreshes of 16.7 ms (3 s), 120 of 8.3 ms (1 s)
-        return k < 180 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
+        const int k = i % 300;  // after 300 at 120 Hz: 180 refreshes of 16.7 ms (3 s), 120 of 8.3 ms (1 s)
+        return i >= 300 && k < 180 ? Refresh{p120, 2, 2 * p120} : Refresh{p120, 1, p120};
     };
-    const Watched c = watch_run(1500, cycles, at120, Rule::Watch, 100);
+    const Watched c = watch_run(1800, cycles, at120, Rule::Watch, 100);
     gate("refresh_halved_cycles", !c.restarts && c.lowest >= 0.45 && !c.outOfOrder,
          "five cycles of 3 s every other refresh, 1 s every one: " + text(c));
-    const Watched cw = watch_run(1500, cycles, at120, Rule::WholeRestarts, 100);
+    const Watched cw = watch_run(1800, cycles, at120, Rule::WholeRestarts, 100);
     control("refresh_halved_cycles", cw.restarts > 1 && cw.lowest < 0.35,
             "a whole multiple restarts without the runtime's word: " + text(cw));
     // 120 to 60 Hz for real: with the runtime's word (60 Hz) a fresh pace; without it the pace kept (the game at the
@@ -425,8 +426,10 @@ void refresh_restart() {
     const Watched t2 = watch_run(1500, twoThirds(2 * p120), at120, Rule::Watch);
     gate("refresh_two_thirds", !t15.restarts && !t2.restarts && !off_by(t15.period, p120) && !off_by(t2.period, p120),
          "two refreshes of three, reported 1.5x: " + text(t15) + "; reported 2x: " + text(t2));
-    const Watched t15e = watch_run(1500, twoThirds(p120 * 3 / 2), at120, Rule::AtOnce);
-    control("refresh_two_thirds", t15e.restarts > 0, "any differing period at once: " + text(t15e));
+    // (a reported 1.5x is pace.h's own period at once: integer rounding takes 12.5 ms as it is, nothing to watch)
+    const Watched t2w = watch_run(1500, twoThirds(2 * p120), at120, Rule::WholeRestarts);
+    control("refresh_two_thirds", t2w.restarts > 0,
+            "reported 2x, a whole multiple restarts without the runtime's word: " + text(t2w));
 }
 
 // ---- the reason's line: a reason that comes and goes says so at most once a second
