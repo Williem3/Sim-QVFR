@@ -871,6 +871,9 @@ void set_msaa_trace(bool on);
 // [experiment] ace_msaa_vectors_log (live, 0 by default): a recorder for frame generation's vectors under the game's
 // MSAA (multiview/msaa_vectors_log.h; recon: framegen/ace-msaa-vectors). Off: nothing recorded, one load per call.
 void set_msaa_vectors_log(bool on);
+// [experiment] ace_msaa_depth_fill_own_list (live, 0 by default): under the game's MSAA the mask producers' depth room's
+// slice 1 filled in the list that writes that room (where its state is exact), not at the producer's draw.
+void set_msaa_depth_fill_own_list(bool on);
 void set_live_slice1_msaa(bool on);
 // [experiment] ace_multiview_focus_textures_msaa (live, 1 by default, an off switch): multisampled rooms take focus
 // textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the

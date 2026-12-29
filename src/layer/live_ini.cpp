@@ -250,6 +250,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_resolve_census(l.mvResolveCensus);       // (each logs a change itself)
     mv12::set_msaa_trace(l.mvMsaaTrace);
     mv12::set_msaa_vectors_log(l.mvMsaaVectorsLog);
+    mv12::set_msaa_depth_fill_own_list(l.mvMsaaDepthFillOwn);
     mv12::set_live_slice1_msaa(l.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(l.mvFocusTexturesMsaa);
     mv12::set_shadow_dump(l.mvShadowDump);             // (logs a change itself: "... shadow dump")

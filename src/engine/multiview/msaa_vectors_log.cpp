@@ -16,6 +16,7 @@
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/msaa_diag.h"
+#include "engine/multiview/mask_producers.h"
 #include "engine/multiview/logic_msaa_vectors_log.h"
 
 #include <d3dcompiler.h>
@@ -350,6 +351,14 @@ void set_msaa_vectors_log(bool on) {
              on ? "on: under the game's MSAA its resolve's matrices (30 frames an eye), the depth's states there, each "
                   "refused depth fill's reasons and the fmt 35 room's users, as numbers in the log"
                 : "off",
+             on ? 1 : 0);
+}
+
+void set_msaa_depth_fill_own_list(bool on) {
+    if (impl::depthFillOwnList.exchange(on) != on)
+        logf("d3d12 multiview: screen masks: MSAA depth fill %s (ace_msaa_depth_fill_own_list=%d)",
+             on ? "in the list that writes the depth room (its states exact there)"
+                : "at the producer's draw, as before",
              on ? 1 : 0);
 }
 
