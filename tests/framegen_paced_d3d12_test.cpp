@@ -1,0 +1,173 @@
+// Offline check of the D3D12 paced frame generator's rules (layer/framegen_paced_d3d12/), without a device or a runtime:
+// which frame a refresh shows and that a refresh never goes without a picture once one was shown (rules.h pick_newest),
+// how long the presenter waits for a due frame given our queue's measured lateness (QueueDelay), which stand-in the game
+// may draw into (free_stand_in), the order of the reasons that keep it off (engine.h decide), and which launches run it
+// (hooks.h selected: the game's mod and the ini key, default core). Each check has a control with the rule broken.
+//
+// PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "games/identity_adapter.h"
+#include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/hooks.h"
+#include "layer/framegen_paced_d3d12/rules.h"
+#include "test_util.h"
+
+namespace {
+
+namespace fg = simqvfr::layer::framegen_paced_d3d12;
+
+void gate(const char* rung, bool ok, const std::string& values) {
+    std::printf("framegen_paced_d3d12 gate %s: %s -> %s\n", rung, values.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, rung);
+}
+void control(const char* rung, bool failed, const std::string& values) {
+    std::printf("framegen_paced_d3d12 gate %s control: %s -> %s\n", rung, values.c_str(),
+                failed ? "FAIL as it must" : "PASSED (CHECK: the check can't fail)");
+    check(failed, (std::string(rung) + " control").c_str());
+}
+
+// A presenter over made-up slots: the game finishes its frames late for a stretch (a slow queue); what does each slot
+// show? `probeRule`: the probe's rule (nothing new done: no picture) instead of the engine's.
+struct Shown {
+    int blank = 0, back = 0, shown = 0;
+};
+Shown play(bool probeRule) {
+    Shown out;
+    std::vector<fg::Waiting> waiting;
+    std::vector<int> frameOf;  // the frame number of each waiting one
+    int current = -1, next = 0;
+    for (int64_t slot = 1; slot <= 200; ++slot) {
+        if (slot % 2 == 1) {  // the game starts a frame every other slot, due two slots later
+            waiting.push_back({false, slot + 2});
+            frameOf.push_back(next++);
+        }
+        // Finished two slots after it started, but from slot 60 to 110 the queue is slow: nothing finishes.
+        for (size_t i = 0; i < waiting.size(); ++i)
+            if (waiting[i].first + 0 <= slot && (slot < 60 || slot > 110)) waiting[i].finished = true;
+        bool unfinished = false;
+        const int take = fg::pick_newest(waiting, slot, unfinished);
+        bool fresh = false;
+        if (take >= 0) {
+            const int f = frameOf[take];
+            out.back += current >= 0 && f < current;
+            current = f;
+            fresh = true;
+            waiting.erase(waiting.begin(), waiting.begin() + take + 1);
+            frameOf.erase(frameOf.begin(), frameOf.begin() + take + 1);
+        }
+        const bool picture = current >= 0 && (!probeRule || fresh);
+        if (current >= 0) out.blank += !picture;
+        out.shown += picture;
+    }
+    return out;
+}
+
+void never_blank() {
+    const Shown ok = play(false), probe = play(true);
+    gate("never_blank", ok.blank == 0 && ok.back == 0 && ok.shown > 150,
+         "slow queue for 50 slots: blank " + std::to_string(ok.blank) + ", went back " + std::to_string(ok.back) +
+             ", with a picture " + std::to_string(ok.shown) + " of 200");
+    control("never_blank", probe.blank > 0,
+            "the probe's rule (no new copy, no picture): blank " + std::to_string(probe.blank));
+}
+
+void pick_rule() {
+    bool unfinished = false;
+    const std::vector<fg::Waiting> w = {{true, 3}, {true, 5}, {false, 6}, {true, 9}};
+    const int at6 = fg::pick_newest(w, 6, unfinished);
+    gate("pick", at6 == 1 && unfinished,
+         "slot 6 takes " + std::to_string(at6) + ", a due one unfinished " + std::to_string(unfinished));
+    const int at2 = fg::pick_newest(w, 2, unfinished);
+    control("pick", at2 == 1, "a slot before any is due takes " + std::to_string(at2));
+}
+
+void queue_delay() {
+    fg::QueueDelay d;
+    constexpr int64_t kMs = 1'000'000, kPeriod = 11'111'111;
+    for (int i = 0; i < 90; ++i) d.add(i * kPeriod, (i % 10 == 0 ? 9 : 2) * kMs);  // SteamVR-like: mostly 2, some 9
+    const int64_t p90 = d.p90(), limit = d.pick_limit(0, kPeriod, 0.4);
+    gate("queue_delay", p90 >= 2 * kMs && p90 <= 9 * kMs && limit == (int64_t)(0.4 * kPeriod) - p90,
+         "p90 " + std::to_string(p90 / 1000) + " us, the pick's wait " + std::to_string(limit / 1000) + " us of " +
+             std::to_string((int64_t)(0.4 * kPeriod) / 1000));
+    fg::QueueDelay late;
+    for (int i = 0; i < 20; ++i) late.add(i * kPeriod, 20 * kMs);  // later than the whole budget
+    control("queue_delay", late.pick_limit(0, kPeriod, 0.4) != (int64_t)(0.4 * kPeriod),
+            "our queue 20 ms late: the wait " + std::to_string(late.pick_limit(0, kPeriod, 0.4) / 1000) + " us");
+    fg::QueueDelay old;
+    old.add(0, 30 * kMs);
+    old.add(2'000'000'000, 1 * kMs);  // two seconds later: the old sample is out of the window
+    check(old.p90() == 1 * kMs, "queue delay: a sample older than a second is dropped");
+}
+
+void stand_ins() {
+    std::vector<fg::StandIn> s = {{true, false, 5}, {false, true, 6}, {false, false, 9}};
+    gate("stand_in", fg::free_stand_in(s, 9) == 2 && fg::free_stand_in(s, 8) == -1,
+         "in a frame, published, copy at 9: free with our queue at 9 -> " + std::to_string(fg::free_stand_in(s, 9)) +
+             ", at 8 -> " + std::to_string(fg::free_stand_in(s, 8)));
+    control("stand_in", fg::free_stand_in(s, 8, true) == 2,
+            "the read check dropped: at 8 -> " + std::to_string(fg::free_stand_in(s, 8, true)));
+    std::vector<fg::StandIn> one = {{false, true, 3}};
+    check(fg::free_stand_in(one, 3) == 0, "stand-in: a static swapchain's one image is free once read");
+}
+
+void reasons() {
+    fg::Guards g;
+    check(fg::decide(g) == fg::Block::Off, "decide: not wanted: off");
+    g.wanted = true;
+    check(fg::decide(g) == fg::Block::Starting, "decide: no frame yet: starting");
+    g.started = true;
+    check(fg::decide(g) == fg::Block::None, "decide: on");
+    g.memory = false;
+    check(fg::decide(g) == fg::Block::NoMemory, "decide: memory short: off, the density as it is");
+    g.failed = true;
+    check(fg::decide(g) == fg::Block::Failed, "decide: a presenter that never came back beats the rest");
+}
+
+class Asks final : public simqvfr::games::IdentityAdapter {
+  public:
+    explicit Asks(bool yes) : IdentityAdapter(nullptr), yes_(yes) {}
+    bool framegen_paced_d3d12() const override { return yes_; }
+
+  private:
+    bool yes_;
+};
+
+std::wstring ini_with(const wchar_t* value) {
+    const std::wstring path = temp_path(L"sqvfr_paced_d3d12_test.ini");
+    WritePrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", value, path.c_str());
+    return path;
+}
+
+void selection() {
+    const Asks yes(true), no(false);
+    const std::wstring core = ini_with(L"core"), paced = ini_with(L"paced");
+    const bool pacedYes = fg::selected(ini_with(L"paced").c_str(), &yes);
+    const bool coreYes = fg::selected(core.c_str(), &yes);
+    const bool pacedNo = fg::selected(ini_with(L"paced").c_str(), &no);
+    WritePrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", nullptr, paced.c_str());
+    const bool unsetYes = fg::selected(paced.c_str(), &yes);
+    const bool none = fg::selected(ini_with(L"paced").c_str(), nullptr);
+    gate("selected", pacedYes && !coreYes && !pacedNo && !unsetYes && !none,
+         "paced+asks " + std::to_string(pacedYes) + ", core+asks " + std::to_string(coreYes) + ", paced+older mod " +
+             std::to_string(pacedNo) + ", key unset+asks " + std::to_string(unsetYes) + ", no game " +
+             std::to_string(none));
+    // The control: a mod that answers 1 with the key at paced is the one launch that runs it.
+    control("selected", fg::selected(ini_with(L"paced").c_str(), &yes), "the query answered 1, key paced: selected");
+    DeleteFileW(paced.c_str());
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    never_blank();
+    pick_rule();
+    queue_delay();
+    stand_ins();
+    reasons();
+    selection();
+    return test_result();
+}

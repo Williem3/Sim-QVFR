@@ -1,0 +1,480 @@
+// A fake OpenXR runtime on Direct3D 12 for the D3D12 paced frame generator's test
+// (tests/framegen_paced_d3d12_presenter_test.cpp), in real time. Its frame loop keeps OpenXR's rules and counts every
+// call out of order; it blocks either in xrWaitFrame (as Pimax's runtime does) or in xrBeginFrame (as SteamVR's does:
+// 10.5 ms there, stage 0 probe). Its swapchains' images are committed textures on the session's device in RENDER_TARGET
+// after a wait; every frame it takes is read back on a queue of its own after a Signal on the binding's queue, as a real
+// compositor would. It can stall the binding's queue (a Wait of its own on it) to make our copies late. Also a counting
+// proxy of the game's queue: every Signal and Wait put on it.
+//
+// Ported from AMS2 QVFR (src/proxy_smoke/framegen_fake.h, framegen_fake_d3d.h),
+// PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "xr.h"
+
+#include <wrl/client.h>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// Sleep() rounds up to 15.6 ms without timeBeginPeriod: the last part is a spin.
+void hold_until(std::chrono::steady_clock::time_point until) {
+    while (until - std::chrono::steady_clock::now() > std::chrono::milliseconds(3)) Sleep(1);
+    while (std::chrono::steady_clock::now() < until) SwitchToThread();
+}
+
+enum class Blocks { InWait, InBegin };
+
+class FakeFrames12 {
+  public:
+    FakeFrames12(int64_t period, Blocks blocks) : period_(period), blocks_(blocks) {}
+
+    int violations = 0, discarded = 0;
+    std::atomic<bool> hang{false};  // xrWaitFrame does not return
+
+    XrResult wait(XrFrameState* st) {
+        std::unique_lock lock(m_);
+        if (inFlight_++) ++violations;
+        cv_.wait(lock, [&] { return !waited_ && !hang; });
+        int64_t j = lastSlot_ + 1;
+        while (now() > j * period_ + period_ / 2) ++j;
+        lastSlot_ = j;
+        lock.unlock();
+        if (blocks_ == Blocks::InWait) hold_until(start_ + std::chrono::nanoseconds(j * period_));
+        lock.lock();
+        waited_ = true;
+        slot_ = j;
+        --inFlight_;
+        st->predictedDisplayTime = (j + 2) * period_;
+        st->predictedDisplayPeriod = period_;
+        st->shouldRender = XR_TRUE;
+        return XR_SUCCESS;
+    }
+    XrResult begin() {
+        int64_t slot = 0;
+        {
+            std::lock_guard lock(m_);
+            if (!waited_) {
+                ++violations;
+                return XR_ERROR_CALL_ORDER_INVALID;
+            }
+            slot = slot_;
+        }
+        if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(slot * period_));
+        std::lock_guard lock(m_);
+        waited_ = false;
+        cv_.notify_all();
+        if (begun_) {
+            ++discarded;
+            return XR_FRAME_DISCARDED;
+        }
+        begun_ = true;
+        return XR_SUCCESS;
+    }
+    XrResult end() {
+        std::lock_guard lock(m_);
+        if (!begun_) {
+            ++violations;
+            return XR_ERROR_CALL_ORDER_INVALID;
+        }
+        begun_ = false;
+        return XR_SUCCESS;
+    }
+    void end_session() {
+        std::lock_guard lock(m_);
+        if (inFlight_) ++violations;
+        waited_ = begun_ = false;
+    }
+    void release() {
+        std::lock_guard lock(m_);
+        hang = false;
+        cv_.notify_all();
+    }
+
+  private:
+    int64_t now() const {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
+    }
+    const int64_t period_;
+    const Blocks blocks_;
+    const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+    std::mutex m_;
+    std::condition_variable cv_;
+    int64_t lastSlot_ = 0, slot_ = 0;
+    int inFlight_ = 0;
+    bool waited_ = false, begun_ = false;
+};
+
+// Waits on the CPU for a fence value.
+inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000) {
+    if (f->GetCompletedValue() >= v) return true;
+    HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    f->SetEventOnCompletion(v, e);
+    const bool ok = WaitForSingleObject(e, ms) == WAIT_OBJECT_0 || f->GetCompletedValue() >= v;
+    CloseHandle(e);
+    return ok;
+}
+
+struct FakeXr12 {
+    struct Chain {
+        XrSwapchain h = XR_NULL_HANDLE;
+        std::vector<ComPtr<ID3D12Resource>> images;
+        uint32_t next = 0;
+        int acquired = -1, last = -1;
+        bool waited = false;
+    };
+    struct Shown {
+        int64_t time = 0;
+        uint32_t layers = 0;
+        int red = -1;  // the left eye's first texel, -1 not read
+    };
+
+    FakeXr12(int64_t period, Blocks blocks) : frames(period, blocks) {}
+    FakeFrames12 frames;
+    std::mutex m;
+    std::vector<Chain> chains;
+    std::vector<Shown> shown;
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> binding;  // the session's queue: the engine's own
+    ID3D12CommandQueue* onlyQueue =
+        nullptr;  // set: a session on any other queue is refused (a runtime that won't take ours)
+    ComPtr<ID3D12CommandQueue> own;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence, stall;
+    ComPtr<ID3D12Resource> readback;
+    uint64_t fenceValue = 0, stallValue = 0;
+    uint64_t nextHandle = 0x2000;
+    int chainErrors = 0, sessions = 0, refused = 0;
+    bool readBack = true;
+    int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
+    int stallMs = 0;
+    int ends = 0;
+    std::vector<std::thread> stallers;
+
+    ~FakeXr12() {
+        for (std::thread& t : stallers) t.join();
+    }
+    Chain* of(XrSwapchain h) {
+        for (Chain& c : chains)
+            if (c.h == h) return &c;
+        ++chainErrors;
+        return nullptr;
+    }
+    size_t shown_count() {
+        std::lock_guard lock(m);
+        return shown.size();
+    }
+    XrResult create_session(const XrSessionCreateInfo* info, XrSession* s) {
+        std::lock_guard lock(m);
+        auto* b = reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(info->next);
+        if (!b || b->type != XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+        if (onlyQueue && b->queue != onlyQueue) {
+            ++refused;
+            return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+        }
+        dev = b->device;
+        binding = b->queue;
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&own))) ||
+            FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+            FAILED(
+                dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+            FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+            FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stall))))
+            return XR_ERROR_RUNTIME_FAILURE;
+        list->Close();
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256;
+        rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                     IID_PPV_ARGS(&readback));
+        *s = (XrSession)(uintptr_t)nextHandle++;
+        ++sessions;
+        return XR_SUCCESS;
+    }
+    void destroy_session() {
+        std::lock_guard lock(m);
+        if (own && fence) {
+            own->Signal(fence.Get(), ++fenceValue);
+            wait_value(fence.Get(), fenceValue);
+        }
+        chains.clear();
+        list.Reset(), alloc.Reset(), own.Reset(), binding.Reset(), dev.Reset();
+    }
+    XrResult wait(XrFrameState* st) { return frames.wait(st); }
+    XrResult end(const XrFrameEndInfo* info) {
+        const XrResult r = frames.end();
+        if (XR_FAILED(r)) return r;
+        std::lock_guard lock(m);
+        Shown f;
+        f.time = info->displayTime;
+        f.layers = info->layerCount;
+        for (uint32_t i = 0; i < info->layerCount && readBack; ++i) {
+            if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+            auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
+            if (ID3D12Resource* t = image_of(p->views[0].subImage.swapchain)) f.red = read_red(t);
+        }
+        shown.push_back(f);
+        if (stallEvery && ++ends % stallEvery == 0) stall_ours();
+        return r;
+    }
+    XrResult create_swapchain(const XrSwapchainCreateInfo* info, XrSwapchain* h) {
+        std::lock_guard lock(m);
+        Chain c;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = info->width;
+        d.Height = info->height;
+        d.DepthOrArraySize = (UINT16)info->arraySize;
+        d.MipLevels = 1;
+        d.Format = (DXGI_FORMAT)info->format;
+        d.SampleDesc.Count = 1;
+        const bool depth = info->format == DXGI_FORMAT_D32_FLOAT;
+        d.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        for (int i = 0; i < 3; ++i) {
+            ComPtr<ID3D12Resource> t;
+            if (FAILED(dev->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &d,
+                    depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                    IID_PPV_ARGS(&t))))
+                return XR_ERROR_RUNTIME_FAILURE;
+            c.images.push_back(t);
+        }
+        c.h = *h = (XrSwapchain)(uintptr_t)nextHandle++;
+        chains.push_back(std::move(c));
+        return XR_SUCCESS;
+    }
+    XrResult destroy_swapchain(XrSwapchain h) {
+        std::lock_guard lock(m);
+        if (!of(h)) return XR_ERROR_HANDLE_INVALID;
+        std::erase_if(chains, [&](const Chain& x) { return x.h == h; });
+        return XR_SUCCESS;
+    }
+    XrResult list_images(XrSwapchain h, uint32_t capacity, uint32_t* count, XrSwapchainImageBaseHeader* to) {
+        std::lock_guard lock(m);
+        Chain* c = of(h);
+        if (!c) return XR_ERROR_HANDLE_INVALID;
+        *count = (uint32_t)c->images.size();
+        if (!capacity) return XR_SUCCESS;
+        auto* im = reinterpret_cast<XrSwapchainImageD3D12KHR*>(to);
+        for (uint32_t i = 0; i < *count; ++i) im[i].texture = c->images[i].Get();
+        return XR_SUCCESS;
+    }
+    XrResult acquire(XrSwapchain h, uint32_t* index) {
+        std::lock_guard lock(m);
+        Chain* c = of(h);
+        if (!c) return XR_ERROR_HANDLE_INVALID;
+        if (c->acquired >= 0) ++chainErrors;
+        *index = c->next;
+        c->acquired = (int)c->next;
+        c->next = (c->next + 1) % (uint32_t)c->images.size();
+        c->waited = false;
+        return XR_SUCCESS;
+    }
+    XrResult wait_image(XrSwapchain h) {
+        std::lock_guard lock(m);
+        Chain* c = of(h);
+        if (!c) return XR_ERROR_HANDLE_INVALID;
+        if (c->acquired < 0 || c->waited) ++chainErrors;
+        c->waited = true;
+        return XR_SUCCESS;
+    }
+    XrResult release(XrSwapchain h) {
+        std::lock_guard lock(m);
+        Chain* c = of(h);
+        if (!c) return XR_ERROR_HANDLE_INVALID;
+        if (c->acquired < 0 || !c->waited) ++chainErrors;
+        c->last = c->acquired;
+        c->acquired = -1;
+        return XR_SUCCESS;
+    }
+
+  private:
+    ID3D12Resource* image_of(XrSwapchain h) {
+        Chain* c = of(h);
+        if (!c) return nullptr;
+        if (c->acquired >= 0 || c->last < 0) {
+            ++chainErrors;
+            return nullptr;
+        }
+        return c->images[c->last].Get();
+    }
+    // As a compositor: the binding queue's work so far first (a Signal there, our queue waits for it), then a copy of
+    // the texel on a queue of the runtime's own.
+    int read_red(ID3D12Resource* t) {
+        binding->Signal(fence.Get(), ++fenceValue);
+        own->Wait(fence.Get(), fenceValue);
+        alloc->Reset();
+        list->Reset(alloc.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        src.pResource = t;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = readback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256};
+        const D3D12_BOX box{0, 0, 0, 1, 1, 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        list->Close();
+        ID3D12CommandList* lists[] = {list.Get()};
+        own->ExecuteCommandLists(1, lists);
+        own->Signal(fence.Get(), ++fenceValue);
+        if (!wait_value(fence.Get(), fenceValue)) return -1;
+        void* p = nullptr;
+        const D3D12_RANGE range{0, 4};
+        if (FAILED(readback->Map(0, &range, &p))) return -1;
+        const int red = static_cast<const uint8_t*>(p)[0];
+        readback->Unmap(0, nullptr);
+        return red;
+    }
+    // Our queue held up for a while, as a long pass of the game would: copies on it are late.
+    void stall_ours() {
+        binding->Wait(stall.Get(), ++stallValue);
+        ComPtr<ID3D12Fence> f = stall;
+        const uint64_t v = stallValue;
+        const int ms = stallMs;
+        stallers.emplace_back([f, v, ms] {
+            Sleep((DWORD)ms);
+            f->Signal(v);
+        });
+    }
+};
+
+FakeXr12* fakeXr = nullptr;
+XrResult XRAPI_CALL fake_create_session(XrInstance, const XrSessionCreateInfo* i, XrSession* s) {
+    return fakeXr->create_session(i, s);
+}
+XrResult XRAPI_CALL fake_wait(XrSession, const XrFrameWaitInfo*, XrFrameState* s) {
+    return fakeXr->wait(s);
+}
+XrResult XRAPI_CALL fake_begin(XrSession, const XrFrameBeginInfo*) {
+    return fakeXr->frames.begin();
+}
+XrResult XRAPI_CALL fake_end(XrSession, const XrFrameEndInfo* i) {
+    return fakeXr->end(i);
+}
+XrResult XRAPI_CALL fake_create_swapchain(XrSession, const XrSwapchainCreateInfo* i, XrSwapchain* h) {
+    return fakeXr->create_swapchain(i, h);
+}
+XrResult XRAPI_CALL fake_destroy_swapchain(XrSwapchain h) {
+    return fakeXr->destroy_swapchain(h);
+}
+XrResult XRAPI_CALL fake_images(XrSwapchain h, uint32_t n, uint32_t* c, XrSwapchainImageBaseHeader* i) {
+    return fakeXr->list_images(h, n, c, i);
+}
+XrResult XRAPI_CALL fake_acquire(XrSwapchain h, const XrSwapchainImageAcquireInfo*, uint32_t* i) {
+    return fakeXr->acquire(h, i);
+}
+XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInfo*) {
+    return fakeXr->wait_image(h);
+}
+XrResult XRAPI_CALL fake_release(XrSwapchain h, const XrSwapchainImageReleaseInfo*) {
+    return fakeXr->release(h);
+}
+XrResult XRAPI_CALL fake_destroy_space(XrSpace) {
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fake_view_configuration_views(XrInstance, XrSystemId, XrViewConfigurationType, uint32_t capacity,
+                                                  uint32_t* count, XrViewConfigurationView* v) {
+    *count = 2;
+    for (uint32_t i = 0; i < capacity && i < 2; ++i) {
+        v[i].recommendedImageRectWidth = 64;
+        v[i].recommendedImageRectHeight = 32;
+    }
+    return XR_SUCCESS;
+}
+
+// The game's queue as the engine gets it in the binding: every call passed on, its Signals and Waits counted.
+class CountingQueue final : public ID3D12CommandQueue {
+  public:
+    explicit CountingQueue(ID3D12CommandQueue* real) : real_(real) {}
+    std::atomic<int> waits{0}, signals{0};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (riid == __uuidof(ID3D12CommandQueue) || riid == __uuidof(ID3D12Pageable) ||
+            riid == __uuidof(ID3D12DeviceChild) || riid == __uuidof(ID3D12Object) || riid == __uuidof(IUnknown)) {
+            *out = this;
+            AddRef();
+            return S_OK;
+        }
+        return real_->QueryInterface(riid, out);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs_; }  // owned by the test
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* s, void* d) override {
+        return real_->GetPrivateData(g, s, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT s, const void* d) override {
+        return real_->SetPrivateData(g, s, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override {
+        return real_->SetPrivateDataInterface(g, d);
+    }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return real_->SetName(n); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** d) override { return real_->GetDevice(riid, d); }
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource* r, UINT n, const D3D12_TILED_RESOURCE_COORDINATE* c,
+                                              const D3D12_TILE_REGION_SIZE* s, ID3D12Heap* h, UINT rn,
+                                              const D3D12_TILE_RANGE_FLAGS* f, const UINT* o, const UINT* rc,
+                                              D3D12_TILE_MAPPING_FLAGS fl) override {
+        real_->UpdateTileMappings(r, n, c, s, h, rn, f, o, rc, fl);
+    }
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource* d, const D3D12_TILED_RESOURCE_COORDINATE* dc,
+                                            ID3D12Resource* s, const D3D12_TILED_RESOURCE_COORDINATE* sc,
+                                            const D3D12_TILE_REGION_SIZE* r, D3D12_TILE_MAPPING_FLAGS f) override {
+        real_->CopyTileMappings(d, dc, s, sc, r, f);
+    }
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT n, ID3D12CommandList* const* l) override {
+        real_->ExecuteCommandLists(n, l);
+    }
+    void STDMETHODCALLTYPE SetMarker(UINT m, const void* d, UINT s) override { real_->SetMarker(m, d, s); }
+    void STDMETHODCALLTYPE BeginEvent(UINT m, const void* d, UINT s) override { real_->BeginEvent(m, d, s); }
+    void STDMETHODCALLTYPE EndEvent() override { real_->EndEvent(); }
+    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* f, UINT64 v) override {
+        ++signals;
+        return real_->Signal(f, v);
+    }
+    HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* f, UINT64 v) override {
+        ++waits;
+        return real_->Wait(f, v);
+    }
+    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64* f) override { return real_->GetTimestampFrequency(f); }
+    HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64* g, UINT64* c) override {
+        return real_->GetClockCalibration(g, c);
+    }
+    D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return real_->GetDesc(); }
+
+  private:
+    ID3D12CommandQueue* real_;
+    std::atomic<ULONG> refs_{1};
+};
+
+}  // namespace
