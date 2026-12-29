@@ -2,7 +2,8 @@
 // the game a refresh shows, how long the presenter may wait for a due one given how late our queue starts its work, and
 // which stand-in the game may draw into.
 //
-// Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
+// The frame's choice and the stand-in's are ported from AMS2 QVFR (src/proxy/framegen.cpp, by way of
+// layer/framegen_paced/presenter.cpp and chains.cpp), PolyForm Noncommercial License 1.0.0; QueueDelay is Sim-QVFR's own.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #pragma once
 

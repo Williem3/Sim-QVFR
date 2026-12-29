@@ -1,7 +1,4 @@
 // The D3D12 paced frame generator's queues: see queue.h.
-//
-// PolyForm Noncommercial License 1.0.0.
-// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #include "layer/framegen_paced_d3d12/queue.h"
 
 #include "layer/framegen_paced/clocks.h"

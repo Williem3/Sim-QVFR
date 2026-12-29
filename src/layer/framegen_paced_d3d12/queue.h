@@ -1,10 +1,8 @@
 // The D3D12 paced frame generator's queues (engine.h): our own DIRECT queue on the game's device, which the runtime gets
 // in the session binding, with its fence, command allocators and timestamps (how late it starts what it is given, and
 // for how long it works); and the fence the game's queue signals once per frame. Nothing here ever waits on the game's
-// queue: the CPU sees when its work is done.
-//
-// PolyForm Noncommercial License 1.0.0.
-// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// queue: the CPU sees when its work is done. Sim-QVFR's own: the D3D11 engine's two devices (shared_devices.h) have no
+// counterpart here.
 #pragma once
 
 #include <windows.h>
