@@ -197,6 +197,7 @@ struct SkyMeasure {
     std::string why[2];
     uint32_t dispatches = 0, buffers = 0;
     bool gridEarlier = false;  // the grid from the frame count before the sky's
+    int chosen = -1;           // the grid of rays (its dispatch's copy) whose map the sky reads; -1 not told by it
     int frames = 0;            // measurements in it (an average); 0: none yet
 };
 // An eye fits the grid within this many map texels (a corner origin's half texel, a projection's jitter).
