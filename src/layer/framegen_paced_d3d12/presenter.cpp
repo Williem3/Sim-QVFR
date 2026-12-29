@@ -94,6 +94,7 @@ void wait_until(Session& s, int64_t ns, HANDLE event) {
 // The slot's frame: the newest finished one that is due, waited for until `limitNs` if a due one isn't finished yet.
 // True: another one than in the slot before.
 std::atomic<bool> holdForTests{false};
+std::atomic<uint64_t> destroyedWhileCopying{0};  // runtime swapchains destroyed while our copy into them was pending
 std::atomic<int> stallForTestsMs{0};
 
 bool pick(Session& s, int64_t slot, int64_t limitNs) {
@@ -791,6 +792,10 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
 
 }  // namespace
 
+uint64_t destroyed_while_copying_for_tests() {
+    return destroyedWhileCopying;
+}
+
 void hold_pictures_for_tests(bool on) {
     holdForTests = on;
 }
@@ -830,7 +835,25 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             continue;
         }
         bool done = true;
-        for (const Chain::Image& i : c->images) done &= s.ours.wait(i.read, atEnd ? end_left(s, kStopMs) : kStopMs);
+        // (the presenter's own call each refresh only looks: one put off is destroyed in a later refresh)
+        const DWORD limit = atEnd ? end_left(s, kStopMs) : all ? (DWORD)kStopMs : 0;
+        for (const Chain::Image& i : c->images) done = done && s.ours.wait(i.read, limit);  // (one wait, not one each)
+        bool afterTimeout = false;
+        {
+            std::lock_guard lock(g.m);
+            afterTimeout = g.faults.destroyAfterTimeout;
+        }
+        if (!done && !atEnd && !afterTimeout) {  // never destroyed below while our queue may still copy into it
+            if (all && s.buryLogs++ < kErrorLogs)
+                logf(
+                    "framegen paced d3d12: swapchain %p's destroy put off: our queue still copies into its images "
+                    "after "
+                    "%d ms (it goes in a later refresh, once our queue is past them)",
+                    (void*)c->h, kStopMs);
+            std::lock_guard lock(g.m);
+            s.goneChains.push_back(c);
+            continue;
+        }
         if (!done && atEnd) {  // still copied into: kept with the session, the runtime's chain too
             c->keptAtEnd = true;
             logf(
@@ -842,6 +865,7 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             s.endKeep = true;
             continue;
         }
+        destroyedWhileCopying += !done;  // (only the planted defect gets here with our copy still pending)
         api.destroySwapchain(c->h);
     }
     for (const XrSpace h : spaces) api.destroySpace(h);

@@ -249,6 +249,7 @@ struct Session {
     // The presenter's thread.
     bool stuck = false;
     int endLogs = 0;
+    int buryLogs = 0;   // swapchains whose destroy was put off (our queue still copied into them), said
     int stallLogs = 0;  // the presenter's refreshes that came far too late, logged (a few a session)
     std::deque<uint64_t> warped;  // our queue's values of the submissions that warped, for their GPU time
     int64_t pictureLogNs = 0;

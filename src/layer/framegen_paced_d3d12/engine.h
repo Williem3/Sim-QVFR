@@ -131,6 +131,7 @@ struct Faults {
     bool switchHoldsGame = false;   // at a live switch of framegen_mode the game's next frame held three frames' slots
     bool wholeRestarts = false;     // a lasting whole multiple of the period restarts without the runtime's word
     bool gpuIgnored = false;        // Automatic fed 1 ms of GPU whatever the game's GPU time
+    bool destroyAfterTimeout = false;  // a swapchain destroyed below after our queue's wait ran out (still copying)
 };
 void set_faults(const Faults& f);
 
@@ -184,7 +185,9 @@ Block block_now();  // what the last frame of the game was decided by
 bool stand_in_read_done(XrSwapchain chain, uint32_t index);
 bool stand_in_in_frame(XrSwapchain chain, uint32_t index);
 void forget_abandoned_for_tests();
-void hold_pictures_for_tests(bool on);  // the presenter keeps its frame, takes no new one (alive, as if stuck)
+void hold_pictures_for_tests(bool on);
+uint64_t
+destroyed_while_copying_for_tests();  // runtime swapchains destroyed while our copy into them was pending  // the presenter keeps its frame, takes no new one (alive, as if stuck)
 void stall_presenter_for_tests(int ms);  // the presenter's next refresh held so long after it took its frame
 bool picture_lock_held_for_tests();     // the session's picture lock is held now (by nobody who will let it go)
 bool picture_broken_for_tests();
