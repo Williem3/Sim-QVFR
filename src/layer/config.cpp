@@ -9,6 +9,7 @@
 #include "dev_build.h"
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
+#include "engine/d3d12_multiview_specks.h"
 #include "engine/dlss_settings.h"
 #include "engine/d3d12_vectors.h"
 #include "engine/flow_cars.h"
@@ -126,8 +127,18 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveMaskFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mask_fix", 1, ini) != 0;
     l.mvLiveReadFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_read_fix", 1, ini) != 0;
     l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 0, ini) != 0;
+    // (the MSAA live specks' keys, read with the live keys and handed to the core here: no settings fields; each
+    // change logged by the core: "d3d12 multiview: live specks: ...")
+    mv12::set_live_specks(
+        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_veil_fix", 0, ini) != 0,
+        static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_resolve_clear", 0, ini)),
+        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_specks_log", 0, ini) != 0);
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
-    l.mvLivePatchAhead = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead", 0, ini) != 0;
+    // (on by default for ACE only: another mod that asked for live eyes keeps its patches in place, as before)
+    const games::GameInfo* playing = game ? game->info() : nullptr;  // (null: not a supported game)
+    l.mvLivePatchAhead =
+        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead",
+                              live_patch_ahead_default(playing ? playing->id : nullptr) ? 1 : 0, ini) != 0;
     l.mvSkyEyeLog = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_log", 0, ini) != 0;
     l.mvSkyEyeFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_fix", 0, ini) != 0;
     l.mvSkyOwnMap = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_own_map", 0, ini) != 0;

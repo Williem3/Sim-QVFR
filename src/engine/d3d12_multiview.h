@@ -826,6 +826,18 @@ void mask_test_name(ID3D12Resource* r);
 bool mask_test_named(ID3D12Resource* r);
 // The tests: `r` held as a mask our producer wrote is (a reference in maskProduced, let go only by the frames' trim).
 void mask_test_hold(ID3D12Resource* r);
+// The tests: the lock of the resources' liveness records taken by the calling thread, which signals `held` (an event's
+// HANDLE, or null) and then never returns (a thread killed holding it at a process's end).
+void hold_records_lock_for_tests(void* held);
+// The tests: false, the service's references are released at the module's end too (as before); and `r`'s liveness
+// sentinel fired as D3D12 fires it (its records dropped, through the same guard).
+void set_exit_unreleased_for_tests(bool on);
+void drop_for_tests(ID3D12Resource* r);
+// The tests: the focus AA's textures now, a device change for it (aa_reset_for: its textures into the grave), and
+// whether the grave holds `r` (let go kGraveFrames frames on).
+void focus_aa_textures_for_tests(std::vector<ID3D12Resource*>& out);
+void focus_aa_device_change_for_tests(ID3D12Device* d);
+bool grave_holds_for_tests(const void* r);
 // Texture detail per view (Options::peripheryMip): the mip levels added to the eyes' implicit-LOD samples from the next
 // frame's constants on (0: the game's detail; clamped to 0-4), live. set_periphery_mip_twins: the opt-in for the twins
 // made and the lists recorded from now on (the tests).
@@ -915,12 +927,13 @@ void set_focus_hold_size(bool on);
 void focus_hold_session();
 uint64_t focus_held_frames();
 void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
-// [experiment] ace_multiview_live_patch_ahead (live, 0 by default): a live constant patch whose source is in an upload
-// heap made in a list of ours run right before the game's list, all of its patches under one barrier pair, not between
-// its draws; others in place. A recording started with the key off stays in place. "d3d12 multiview: live eyes:
-// patches by source last second: ..." (with the key either way). (the tests) our list after the game's (the control);
-// counts; a source's heap as the patches see it (0 not known, else D3D12_HEAP_TYPE: only an UPLOAD range known whole
-// goes ahead), and a range noted as a buffer made there (no sentinel: the tests' address of a newer buffer).
+// [experiment] ace_multiview_live_patch_ahead (live; the layer turns it on for ACE, off for other games; 0: off): a
+// live constant patch whose source is in an upload heap made in a list of ours run right before the game's list, all of
+// its patches under one barrier pair, not between its draws; others in place. A recording started with the key off
+// stays in place. "d3d12 multiview: live eyes: patches by source last second: ..." (with the key either way). (the
+// tests) our list after the game's (the control); counts; a source's heap as the patches see it (0 not known, else
+// D3D12_HEAP_TYPE: only an UPLOAD range known whole goes ahead), and a range noted as a buffer made there (no sentinel:
+// the tests' address of a newer buffer).
 void set_live_patch_ahead(bool on);
 void live_ahead_after_for_tests(bool on);
 void live_ahead_counts(uint64_t& ahead, uint64_t& inPlace, uint64_t& preLists, uint64_t& upload);

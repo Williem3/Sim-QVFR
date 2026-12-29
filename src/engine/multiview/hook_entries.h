@@ -215,7 +215,7 @@ extern BarrierFn barrierOriginal;
 extern EnhancedBarrierFn enhancedBarrierOriginal;
 extern RenderPassFn renderPassOriginal;
 void dropped(int kind, void* key, uint64_t generation);
-// After module_ending (log.h): true, and a release's records left alone (once, a line says so). kind -1: a texture's.
+// After module_ending (log.h): true, and a release's records left alone (once a kind, a line says so).
 bool exit_ignored(int kind, const void* key);
 enum { kKindPipeline, kKindRoom, kKindHeap, kKindLive, kKindPerEye, kKindCompPs, kKindLivePipe, kKindLiveBuf };
 bool attach_sentinel(ID3D12Object* object, int kind, uint64_t generation);

@@ -54,7 +54,9 @@ D3D12_RESOURCE_DESC* STDMETHODCALLTYPE getDescHook(ID3D12Resource* self, D3D12_R
         return out;
     }
     D3D12_RESOURCE_DESC* r = c->getDesc(self, out);
-    if (r && !wantRealDesc && room_of(self) && !runtime_module(_ReturnAddress(), true)) r->DepthOrArraySize = 1;
+    // (once the module ends: the real desc, our tables and locks untouched: log.h module_ending)
+    if (r && !wantRealDesc && !module_ending() && room_of(self) && !runtime_module(_ReturnAddress(), true))
+        r->DepthOrArraySize = 1;
     return r;
 }
 D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE getDesc1Hook(ID3D12Resource2* self, D3D12_RESOURCE_DESC1* out) {
@@ -64,7 +66,8 @@ D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE getDesc1Hook(ID3D12Resource2* self, D3D1
         return out;
     }
     D3D12_RESOURCE_DESC1* r = c->getDesc1(self, out);
-    if (r && !wantRealDesc && room_of(static_cast<ID3D12Resource*>(self)) && !runtime_module(_ReturnAddress(), true))
+    if (r && !wantRealDesc && !module_ending() && room_of(static_cast<ID3D12Resource*>(self)) &&
+        !runtime_module(_ReturnAddress(), true))
         r->DepthOrArraySize = 1;
     return r;
 }

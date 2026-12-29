@@ -222,6 +222,50 @@
                             check(letGo,
                                   "focus aa fsr: the context let go once the mod's upscaler works, no history reset "
                                   "after, made again when the upscaler is removed");
+                            // A device change while running (aa_reset_for): the eyes' textures go into the grave
+                            // and leave it kGraveFrames on, then let go (our own reference the last). Control: the
+                            // rule before (ComPtr's own &): the texture let go at once, the grave given nothing.
+                            {
+                                std::vector<ID3D12Resource*> made;
+                                mv::focus_aa_textures_for_tests(made);
+                                for (ID3D12Resource* tex : made) tex->AddRef();
+                                int other = 0;  // (another device's address: only compared, never used)
+                                mv::focus_aa_device_change_for_tests(reinterpret_cast<ID3D12Device*>(&other));
+                                mv::focus_aa_device_change_for_tests(r.device.Get());  // (back: made again at use)
+                                int buried = 0;
+                                for (ID3D12Resource* tex : made) buried += mv::grave_holds_for_tests(tex) ? 1 : 0;
+                                for (int i = 0; i < 18; ++i) frame(densities[1], acePso.Get(), true);
+                                int stillBuried = 0, lastRef = 0;
+                                for (ID3D12Resource* tex : made) {
+                                    stillBuried += mv::grave_holds_for_tests(tex) ? 1 : 0;
+                                    lastRef += tex->Release() == 0 ? 1 : 0;  // (ours the last: let go by the grave)
+                                }
+                                const int n = static_cast<int>(made.size());
+                                const bool graveOk = n > 0 && buried == n && stillBuried == 0 && lastRef == n;
+                                std::printf(
+                                    "d3d12 multiview gate focus aa device change (service): textures %d, into the "
+                                    "grave %d, still there %d frames on %d, let go after %d -> %s\n",
+                                    n, buried, 18, stillBuried, lastRef, graveOk ? "PASS" : "CHECK");
+                                check(graveOk, "focus aa: a device change buries the eyes' textures, let go after "
+                                               "the grave's frames");
+                                ComPtr<ID3D12Resource> old;  // (the rule before, on a texture of the test's own)
+                                const D3D12_HEAP_PROPERTIES oldHeap{D3D12_HEAP_TYPE_DEFAULT};
+                                const D3D12_RESOURCE_DESC oldDesc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1,
+                                                                  DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                                                                  D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                                                  D3D12_RESOURCE_FLAG_NONE};
+                                r.device->CreateCommittedResource(&oldHeap, D3D12_HEAP_FLAG_NONE, &oldDesc,
+                                                                  D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                                  IID_PPV_ARGS(&old));
+                                const bool hadOld = old != nullptr;
+                                ComPtr<ID3D12Resource>* const viaAmp[] = {&old};  // (WRL's &: releases it at once)
+                                const bool emptied = hadOld && !*viaAmp[0];
+                                std::printf(
+                                    "d3d12 multiview gate focus aa device change control: ComPtr's own & on a held "
+                                    "texture leaves it empty %d (nothing to bury) -> %s\n",
+                                    emptied ? 1 : 0, emptied ? "FAIL as it must" : "CHECK");
+                                check(emptied, "focus aa: the control: ComPtr's own & lets the texture go at once");
+                            }
                         }
                         // ---- The game's own FSR as the trigger (kFocusAaGameFsr): the vectors the mod's upscaler
                         // gets are scaled by the scale told at the trigger, not the start's. A probe upscaler copies

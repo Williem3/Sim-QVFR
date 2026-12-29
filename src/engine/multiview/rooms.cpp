@@ -1,5 +1,6 @@
 // Room textures: the creations the service gives a second slice.
 #include "engine/multiview/rooms.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -50,7 +51,7 @@ void note_created(void* out, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS f
     ReleaseSRWLockExclusive(&createdLock);
 }
 void forget_address(void* out) {  // a resource made at an address a room texture had (its sentinel should have gone)
-    if (!out) return;
+    if (!out || module_ending()) return;  // (a resource made while the process ends: our tables left alone)
     if (aa_auto()) {
         AcquireSRWLockExclusive(&createdLock);
         created.erase(out);
@@ -62,6 +63,7 @@ void forget_address(void* out) {  // a resource made at an address a room textur
     forget_records(static_cast<ID3D12Resource*>(out), "made at its address");
     note_live(out);
     sky_texture_made(out);  // (the sky eye fix: a texture of the grid's map there before is that no more)
+    live_specks_made(out);  // (live eyes under MSAA: a resolve output made again there is cleared again)
 }
 
 thread_local const D3D12_CLEAR_VALUE* roomClear = nullptr;  // (the creation being made: its clear value, for note_room)

@@ -1472,7 +1472,8 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
         static ULONGLONG readAt = 0;
         if (!mv.ini.empty() && now - readAt >= 1000) {
             readAt = now;
-            const bool fsrOn = read_uint(mv.ini.c_str(), L"ace_live_fsr_trial", 0) != 0;
+            const bool fsrOn =
+                ace::live_fsr_trial_on(read_uint(mv.ini.c_str(), L"ace_live_fsr_trial", ace::kLiveFsrTrialDefault));
             if (fsrOn != fsr_live_key()) {
                 {
                     std::lock_guard<std::mutex> book(fl.lock);
@@ -2158,12 +2159,13 @@ public:
                         ff.flipKey = read_uint(ini, L"ace_focus_fsr_jitter_flip", 0);
                         ff.sign = ff.flipKey ? -1.0f : 1.0f;
                         simqvfr::game_fsr::set_observer(&fsr_observe);
-                        // (live periphery under ACE's FSR: the editor, idle until ace_live_fsr_trial=1 while live)
+                        // (live periphery under ACE's FSR: the editor, idle with ace_live_fsr_trial=0 or not live)
                         if (mv.liveRegion) {
                             fl.installed = true;
                             {
                                 std::lock_guard<std::mutex> hold(fl.lock);
-                                fl.book.set_key(read_uint(ini, L"ace_live_fsr_trial", 0) != 0);
+                                fl.book.set_key(ace::live_fsr_trial_on(
+                                    read_uint(ini, L"ace_live_fsr_trial", ace::kLiveFsrTrialDefault)));
                             }
                             simqvfr::game_fsr::set_editor({&fsr_live_before, &fsr_live_scope});
                             simqvfr::logf(

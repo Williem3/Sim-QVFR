@@ -72,6 +72,21 @@ int child(const char* name) {
         simqvfr::log_process_ending();
         return 0;
     }
+    if (std::strcmp(name, "held") == 0) {  // the process ends while a thread that ended holds the log
+        simqvfr::logf("before the hold %d", 1);
+        const HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread([held] { simqvfr::log_hold_for_tests(held); }).detach();
+        if (!held || WaitForSingleObject(held, 30000) != WAIT_OBJECT_0) return 2;  // (the holder says it holds them)
+        simqvfr::log_process_ending();
+        return 0;
+    }
+    if (std::strcmp(name, "unloading") == 0) {  // DllMain at a FreeLibrary: the line, and module_ending from then on
+        simqvfr::logf("before the unload %d", simqvfr::module_ending() ? 1 : 0);
+        simqvfr::log_module_unloading();
+        simqvfr::log_at_exit(simqvfr::module_ending() ? "after the unload: module_ending"
+                                                      : "after the unload: not ending");
+        return 0;
+    }
     if (std::strcmp(name, "flood") == 0) {
         std::string big(1000, 'x');
         for (int i = 0; i < 40000; ++i)  // ~40 MB asked, over the 32 MB limit
@@ -162,6 +177,21 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         check(e.size() > last.size() && e.compare(e.size() - last.size(), last.size(), last) == 0 &&
                   e.find("queued 2000\r\n") != std::string::npos,
               "log: a process ending says so, last, after what was queued");
+    }
+
+    const fs::path held = dir / L"held.log";
+    check(run_child("held", held, L"") == 0, "log: a process ending while a dead thread holds the log exits");
+    check(read(held).find("] process ending: the game exited by itself (the log was held by a thread that ended") !=
+              std::string::npos,
+          "log: its process-ending line is still written (written at once, the lock left alone)");
+    const fs::path unloading = dir / L"unloading.log";
+    check(run_child("unloading", unloading, L"") == 0, "log: the unloading child ran");
+    {
+        const std::string u = read(unloading);
+        check(u.find("before the unload 0") != std::string::npos &&
+                  u.find("] module unloading: the layer's DLL let go while the process lives") != std::string::npos &&
+                  u.find("after the unload: module_ending") != std::string::npos,
+              "log: an unload says so, and module_ending is true from then on (false before)");
     }
 
     const fs::path flood = dir / L"flood.log";
