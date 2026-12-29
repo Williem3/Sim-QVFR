@@ -386,9 +386,9 @@ DWORD end_left(Session& s, DWORD oldMs) {
         std::lock_guard lock(g.m);
         if (g.faults.oldEndWaits) return oldMs;
     }
-    const int64_t now = clock_ns();
-    if (!s.endUntilNs) s.endUntilNs = now + kEndLimitNs;
-    return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs - now) / 1'000'000));
+    const int64_t at = clock_ns();
+    if (!s.endUntilNs) s.endUntilNs = at + kEndLimitNs;
+    return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs - at) / 1'000'000));
 }
 
 void session_gone() {
