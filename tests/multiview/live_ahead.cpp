@@ -252,6 +252,51 @@ void live_ahead_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
                 static_cast<unsigned long long>(a1 - a0), static_cast<unsigned long long>(i1 - i0),
                 defOk ? "PASS" : "CHECK");
     check(defOk, "live ahead: a default-heap source stays in place with the key on");
+    // A game list recorded with the key on, reset and recorded again without a submission (our list of the first
+    // recording let go): the second's pixels right; a list recorded and released unsubmitted, the frames past the
+    // second's pruning, then a list recorded and run: right.
+    mv::set_live_patch_ahead(true);
+    mv::live_ahead_counts(a0, i0, p0, u0);
+    mv::frame_from(g, 3.0, 0);
+    record(0, list2.Get(), alloc2.Get());
+    record(0, list2.Get(), alloc2.Get());
+    source(0, 4.0f);
+    submit({list2.Get()});
+    const int againWrong = wrong(0, 4.0f);
+    mv::live_ahead_counts(a1, i1, p1, u1);
+    const bool againOk = againWrong == 0 && p1 - p0 == 1 && a1 - a0 == 2;
+    std::printf(
+        "d3d12 multiview gate live-ahead reset unsubmitted: wrong=%d, ahead=%llu (2 recordings), lists of ours "
+        "run=%llu "
+        "-> %s\n",
+        againWrong, static_cast<unsigned long long>(a1 - a0), static_cast<unsigned long long>(p1 - p0),
+        againOk ? "PASS" : "CHECK");
+    check(againOk, "live ahead: a list reset without a submission: the next recording's list of ours runs alone");
+    int goneWrong = -1;
+    {
+        ComPtr<ID3D12CommandAllocator> alloc4;
+        ComPtr<ID3D12GraphicsCommandList> list4;
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc4));
+        if (alloc4)
+            r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc4.Get(), nullptr, IID_PPV_ARGS(&list4));
+        if (list4) {
+            list4->Close();
+            record(1, list4.Get(), alloc4.Get());  // (recorded, never submitted)
+            list4.Reset(), alloc4.Reset();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+            while (std::chrono::steady_clock::now() < until) {  // (the once-a-second pruning)
+                mv::frame_from(g, 3.0, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            record(0, list2.Get(), alloc2.Get());
+            source(0, 6.0f);
+            submit({list2.Get()});
+            goneWrong = wrong(0, 6.0f);
+        }
+    }
+    std::printf("d3d12 multiview gate live-ahead released unsubmitted: a list after it wrong=%d -> %s\n", goneWrong,
+                goneWrong == 0 ? "PASS" : "CHECK");
+    check(goneWrong == 0, "live ahead: a list released unsubmitted: its list of ours let go, the next list right");
     mv::set_live_patch_ahead(false);
     errors("live ahead mid-recording and default source");
     // A released upload buffer's range forgotten (its sentinel); a newer default buffer at its address (injected: the

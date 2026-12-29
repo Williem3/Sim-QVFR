@@ -31,15 +31,27 @@ constexpr size_t kPreMax = 64;  // (our lists alive at most a device: past it, a
 // Lists recorded from this record generation on go ahead (the key's turning on; UINT64_MAX: off).
 std::atomic<uint64_t> aheadFromGen{UINT64_MAX};
 
-// One list of ours: its allocator, list and fence, the device it was made on (identity only).
+// One list of ours: its allocator and list, a fence for each queue it ran on (a game list run on two direct queues runs
+// ours on both: reused only once every one passed), the device it was made on (identity only).
+constexpr size_t kPreQueues = 4;  // (more queues than this: not run there, counted)
 struct Pre {
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
-    std::atomic<uint64_t> value{0};
+    struct OnQueue {
+        const ID3D12CommandQueue* queue = nullptr;  // (identity only)
+        ComPtr<ID3D12Fence> fence;
+        uint64_t value = 0;
+    };
+    std::vector<OnQueue> ran;  // (under aheadPoolLock)
     const ID3D12Device* dev = nullptr;
 };
-// A device's: our ring, our lists not in use (oldest first: the front's fence the only one looked at).
+// (aheadPoolLock held) Every queue it ran on has passed it.
+bool pre_done(const Pre& p) {
+    for (const auto& r : p.ran)
+        if (r.fence->GetCompletedValue() < r.value) return false;
+    return true;
+}
+// A device's: our ring, our lists not in use (oldest first: the first few looked at).
 struct Ahead {
     ComPtr<ID3D12Device> dev;
     bool tried = false, ready = false;
@@ -137,11 +149,12 @@ bool ahead_ready(ID3D12Device* d) {
 }
 // (aheadPoolLock held) One of ours to record: the oldest idle one once its fence passed, else a new one (kPreMax).
 std::shared_ptr<Pre> pre_take(ID3D12Device* d) {
-    if (!cur.idle.empty() && cur.idle.front()->fence->GetCompletedValue() >= cur.idle.front()->value.load()) {
-        std::shared_ptr<Pre> p = std::move(cur.idle.front());
-        cur.idle.pop_front();
-        return p;
-    }
+    for (size_t i = 0; i < cur.idle.size() && i < 4; ++i)  // (past a front still on the GPU, a few more looked at)
+        if (pre_done(*cur.idle[i])) {
+            std::shared_ptr<Pre> p = std::move(cur.idle[i]);
+            cur.idle.erase(cur.idle.begin() + static_cast<std::ptrdiff_t>(i));
+            return p;
+        }
     if (cur.made >= kPreMax) return nullptr;
     auto p = std::make_shared<Pre>();
     p->dev = d;
@@ -149,7 +162,7 @@ std::shared_ptr<Pre> pre_take(ID3D12Device* d) {
     if (FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&p->alloc))) ||
         FAILED(
             d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, p->alloc.Get(), nullptr, IID_PPV_ARGS(&p->list))) ||
-        FAILED(p->list->Close()) || FAILED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->fence))))
+        FAILED(p->list->Close()))
         return nullptr;
     ++cur.made;
     return p;
@@ -269,9 +282,31 @@ bool live_ahead_submit(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* 
         if (!ours[i]) continue;
         const UINT upTo = after ? i + 1 : i;  // (the control: the game's list first)
         if (upTo > start) executeOriginal(q, upTo - start, cmds + start);
+        // (its fence on this queue, made at its first run here: none can be had, or too many queues: not run, the
+        // game's list reads its slots unwritten: counted as not closed)
+        ID3D12Fence* fence = nullptr;
+        uint64_t value = 0;
+        {
+            std::lock_guard<std::mutex> pg(aheadPoolLock);
+            Pre& p = *ours[i];
+            auto at = std::find_if(p.ran.begin(), p.ran.end(), [&](const Pre::OnQueue& r) { return r.queue == q; });
+            if (at == p.ran.end() && p.ran.size() < kPreQueues) {
+                ComPtr<ID3D12Device> d;
+                Pre::OnQueue r;
+                r.queue = q;
+                if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&d))) &&
+                    SUCCEEDED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&r.fence))))
+                    at = p.ran.insert(p.ran.end(), std::move(r));
+            }
+            if (at != p.ran.end()) fence = at->fence.Get(), value = ++at->value;
+        }
+        if (!fence) {
+            preNotClosed.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         ID3D12CommandList* one[] = {ours[i]->list.Get()};
         executeOriginal(q, 1, one);
-        q->Signal(ours[i]->fence.Get(), ours[i]->value.fetch_add(1) + 1);
+        q->Signal(fence, value);
         start = upTo;
         preLists.fetch_add(1, std::memory_order_relaxed);
     }
@@ -288,7 +323,7 @@ void live_ahead_second() {
         logf(
             "d3d12 multiview: live eyes: patches by source last second: upload %llu, default unwritten in its list "
             "%llu, default written in its list %llu (told apart with the key on), not known %llu; ahead %llu (in %llu "
-            "list(s) of ours), in place %llu; no list of ours to be had %llu, ours not closed %llu "
+            "list(s) of ours), in place %llu; no list of ours to be had %llu, ours not closed or not run %llu "
             "(ace_multiview_live_patch_ahead=%d)",
             dv(0), dv(1), dv(2), dv(3), dv(4), dv(6), dv(5), dv(7), dv(8),
             liveAheadOn.load(std::memory_order_relaxed) ? 1 : 0);
@@ -314,8 +349,7 @@ void live_ahead_second() {
     }
     std::lock_guard<std::mutex> pg(aheadPoolLock);
     retired.erase(
-        std::remove_if(retired.begin(), retired.end(),
-                       [](const std::shared_ptr<Pre>& p) { return p->fence->GetCompletedValue() >= p->value.load(); }),
+        std::remove_if(retired.begin(), retired.end(), [](const std::shared_ptr<Pre>& p) { return pre_done(*p); }),
         retired.end());
     for (auto& r : retiredRings) bury(std::move(r));
     retiredRings.clear();

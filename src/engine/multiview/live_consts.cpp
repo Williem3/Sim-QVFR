@@ -490,11 +490,13 @@ void live_buffer_made(void* out, const D3D12_RESOURCE_DESC* desc) {
     if (FAILED(static_cast<IUnknown*>(out)->QueryInterface(IID_PPV_ARGS(&r)))) return;
     const D3D12_GPU_VIRTUAL_ADDRESS lo = r->GetGPUVirtualAddress(), hi = lo + desc->Width;
     if (!lo) return;
-    // (kept only with its sentinel: a range never forgotten could be read for a newer buffer at its address)
+    // (its heap type kept only with its sentinel: a type never forgotten could be read for a newer buffer at its
+    // address; its range as before either way)
     const bool watched = attach_sentinel(r.Get(), kKindLiveBuf, lo);
     AcquireSRWLockExclusive(&liveBufLock);
     live_buffer_clear(lo, hi);
-    if (watched) liveBufs[lo] = {hi, r.Get()};
+    liveBufs[lo] = {hi, r.Get()};
+    if (watched) liveBufHeaps[lo] = 0;  // (watched: its type told next, live_buffer_heap)
     ReleaseSRWLockExclusive(&liveBufLock);
 }
 void live_buffer_heap(void* out, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE type) {
@@ -504,7 +506,8 @@ void live_buffer_heap(void* out, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYP
     const D3D12_GPU_VIRTUAL_ADDRESS lo = r->GetGPUVirtualAddress();
     AcquireSRWLockExclusive(&liveBufLock);
     if (const auto it = liveBufs.find(lo); lo && it != liveBufs.end() && it->second.buffer == r.Get())
-        liveBufHeaps[lo] = static_cast<uint8_t>(type);  // (its range as live_buffer_made kept it)
+        if (const auto h = liveBufHeaps.find(lo); h != liveBufHeaps.end())
+            h->second = static_cast<uint8_t>(type);  // (a range live_buffer_made watches)
     ReleaseSRWLockExclusive(&liveBufLock);
 }
 uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va, uint8_t* heap) {

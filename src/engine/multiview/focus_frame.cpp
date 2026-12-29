@@ -625,7 +625,8 @@ void comp_frame(Geometry& g) {
         }
     }
     compPlan.settleMs = compSettleMs.load(std::memory_order_relaxed);
-    // Video memory short (looked at only when a set changes): DropFirst's rule, the tests' answer when they force one.
+    // Video memory short (looked at when a set changes, and each frame a size to come is pending: focus_size_next):
+    // DropFirst's rule, the tests' answer when they force one.
     DXGI_QUERY_VIDEO_MEMORY_INFO mem{};
     bool memAsked = false, memKnown = false;
     const auto memoryShort = [&](uint64_t newBytes) {

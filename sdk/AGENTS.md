@@ -1134,22 +1134,23 @@ pass and switches them in. What each side does:
   set's first use. Lines: `focus textures: set WxH handed back N ms after its first use; M ms of it allowed for the
   mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
   entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
-  **The size to come** (`focus_size_next(out)`, appended to ABI 1 2026-12-28): the size the core will draw each
-  focus view at once the change in progress settles (a size or mode it was sent, focus textures still to be made):
-  `out[0]` x `out[1]` drawn, `out[2]` x `out[3]` its output. It answers 1 while such a change is pending (the size
-  before is still drawn meanwhile, with what your upscaler already has for it); 0 when the size drawn now is the one to
-  come, so you need no rest of your own before making its feature; 2 when there is nothing to make now but the size
-  isn't settled either (the focus textures refused or failed and tried again later, or video memory short: the
-  process past 90% of its budget, or the old set being let go first), so keep your own rest then and make nothing
-  ahead. `sqvfr::focus_size_next(table, out)` in mod.hpp reads it as far as the table's `size` (-1: a core without
-  it). Your first call also tells the core you know about the size to come: from then on, this session, while a size
-  that needs focus textures settles the core keeps drawing the size before when the box is unchanged
-  (`[experiment] ace_multiview_focus_hold_size`, live, 1 by default; lines `focus textures: the mod reads the size to
-  come ...` once, then `focus textures: settling: the focus views kept at the WxH drawn before ...`); with the box
-  changed too, slice 1's capped size meanwhile. A mod that never calls it gets slice 1's capped size meanwhile, as
-  before (`focus textures: settling: hold size not in force: ...` once). A core before it has no entry: make a size's
-  feature at its first call, as before. ACE's mod makes them ahead (`[experiment] ace_focus_dlss_premake`, live, 1 by
-  default; with it off the mod doesn't ask; line `... made ahead for the size the core draws next, on the shelf ...`).
+  **The size to come** (`focus_size_next(out)`, appended to ABI 1 2026-12-28): the size the core will draw each focus
+  view at once the change in progress settles (a size or mode it was sent, focus textures still to be made): `out[0]` x
+  `out[1]` drawn, `out[2]` x `out[3]` its output. It answers 1 while such a change is pending (the size before is still
+  drawn meanwhile, with what your upscaler already has for it); 0 when the size drawn now is the one to come, so you
+  need no rest of your own before making its feature; 2 when there is nothing to make now but the size isn't settled
+  either (the focus textures refused or failed and tried again later, or video memory short: the process past 90% of its
+  budget, or the old set being let go first), so keep your own rest then and make nothing ahead.
+  `sqvfr::focus_size_next(table, out)` in mod.hpp reads it as far as the table's `size` (-1: a core without it). Your
+  first call also tells the core you know about the size to come: from then on, this session, while a size that needs
+  focus textures settles the core keeps drawing the size before when the box is unchanged (`[experiment]
+  ace_multiview_focus_hold_size`, live, 1 by default; lines `focus textures: the mod reads the size to come ...` once,
+  then `focus textures: settling: the focus views kept at the WxH drawn before ...`); with the box changed too, slice
+  1's capped size meanwhile. A mod that never calls it gets slice 1's capped size meanwhile, as before (`focus textures:
+  settling: hold size not in force: ...` once). A core before it has no entry: make a size's feature at its first call,
+  as before. ACE's mod makes them ahead (`[experiment] ace_focus_dlss_premake`, live, 1 by default; with it off the mod
+  doesn't ask, though a hold already in force stays for the session; line `... made ahead for the size the core draws
+  next, on the shelf ...`).
   **Handing over the game's own FSR** (appended to ABI 1 2026-12-22): a game that runs AMD's FSR (ffx-api) at its
   native size can have the core's FSR anti-alias and upscale each focus view the same way as after its DLSS. The
   ffx-api hook is not an SDK service: your mod brings its own observer of the game's `ffxDispatch` (after AMD's

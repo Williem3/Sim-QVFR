@@ -433,8 +433,7 @@ struct StrictDlss {
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
     bool probe = false;               // [experiment] ace_focus_dlss_probe (off by default): optimal_probe asked
-    bool premake = true;              // [experiment] ace_focus_dlss_premake (1 by default, live): made ahead
-    uint64_t premakeReadMs = 0;       // ... last read from the ini (once a second)
+    std::atomic<bool> premake{true};  // [experiment] ace_focus_dlss_premake (1 by default, live): made ahead
     bool memoryShort = false;         // ... over 90% of the OS's budget then: no spares, the old let go first
     // The mode sent whose feature waits for the one NGX budget at its creation (0: none): the menu says "(waits)".
     std::atomic<float> makeWaitShare{0.0f};
@@ -908,21 +907,14 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     bool settling = false;
     const ace::FeatureKey want = strict_want(in->width, in->height, ow, oh, have, settling);
     const bool sized = have == want;
-    if (const uint64_t ms = GetTickCount64(); !mv.ini.empty() && ms >= sd.premakeReadMs + 1000) {
-        sd.premakeReadMs = ms;
-        if (const bool on = read_uint(mv.ini.c_str(), L"ace_focus_dlss_premake", 1) != 0; on != sd.premake) {
-            sd.premake = on;
-            simqvfr::logf("ace multiview: focus dlss: premake %s (ace_focus_dlss_premake=%d, read live)",
-                          on ? "on" : "off", on ? 1 : 0);
-        }
-    }
     // The size the core draws next (focus_size_next, asked only with the key on: the core's hold of the size before
     // comes with it): its feature made now, while this size is still drawn, onto the shelf, so the switch takes it
     // ready; settled (0): the size drawn now is final, no rest needed for it; 2 or no entry: the rest as before.
     uint32_t next[4] = {};
-    const int32_t answer = sd.premake ? sqvfr::focus_size_next(mv.table, next) : -1;
-    const ace::PremakeStep step = ace::premake_step(sd.premake, answer, next, sd.bake, settling, have, me.premade,
-                                                    sized, simqvfr::focus_ngx::alive(me.feature), sd.memoryShort);
+    const bool premake = sd.premake.load(std::memory_order_relaxed);
+    const int32_t answer = premake ? sqvfr::focus_size_next(mv.table, next) : -1;
+    const ace::PremakeStep step = ace::premake_step(premake, answer, next, sd.bake, settling, have, me.premade, sized,
+                                                    simqvfr::focus_ngx::alive(me.feature), sd.memoryShort);
     const bool coreFinal = step.noRest;
     if (step.ahead) {
         const ace::FeatureKey& ahead = step.key;
@@ -1471,6 +1463,17 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     }
     last = in;
     return in;
+}
+// The mod's live keys read once a second at the frame's end (as live_inputs_now's), never in a list's recording.
+void live_keys_second() {
+    static ULONGLONG readAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (!sd.on || mv.ini.empty() || now - readAt < 1000) return;
+    readAt = now;
+    const bool on = read_uint(mv.ini.c_str(), L"ace_focus_dlss_premake", 1) != 0;
+    if (sd.premake.exchange(on, std::memory_order_relaxed) != on)
+        simqvfr::logf("ace multiview: focus dlss: premake %s (ace_focus_dlss_premake=%d, read live)", on ? "on" : "off",
+                      on ? 1 : 0);
 }
 // Each frame: the hold sent again when it starts or ends (a hold that ends resumes the region with no relaunch), and
 // each second the share of ACE's evaluations told the region's jitter.
@@ -2037,7 +2040,7 @@ public:
                     sd.drawnX =
                         std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
                     sd.probe = read_uint(ini, L"ace_focus_dlss_probe", 0) != 0;  // (a diagnostic: off by default)
-                    sd.premake = read_uint(ini, L"ace_focus_dlss_premake", 1) != 0;
+                    sd.premake.store(read_uint(ini, L"ace_focus_dlss_premake", 1) != 0);
                     simqvfr::logf(
                         "ace multiview: focus dlss: premake %s (ace_focus_dlss_premake=%d): %s",
                         sd.premake ? "on" : "off", sd.premake ? 1 : 0,
@@ -2320,6 +2323,7 @@ public:
         focus_textures_notice_check();
         no_dlss_check();
         live_eyes_frame();
+        live_keys_second();
         focus_size_now();  // (mv.sent: the size asked, or the one before while it waits for the one NGX budget)
         // The centres as set_gaze gave them, off each eye's forward axis (the compositor's way): the core places them.
         if (ace::live_focus_said_differs(mv.said, mv.sent)) {  // (once per live change, after set_size and set_box)
