@@ -9,6 +9,8 @@
 
 #include "launcher/settings.h"
 #include "layer/config.h"
+#include "layer/state.h"
+#include "../src/games/ace/game.h"
 #include "quad/qvfr_settings.h"
 #include "quad/regulator_settings.h"
 #include "quad/settings_menu.h"
@@ -27,6 +29,28 @@ void write_ini(const std::wstring& path, const char* text) {
 }
 
 int percent(double fraction) { return static_cast<int>(std::lround(fraction * 100)); }
+
+// A game for the layer's game-dependent defaults: its info only.
+class InfoGame final : public games::GameAdapter {
+  public:
+    explicit InfoGame(const games::GameInfo* i) : info_(i) {}
+    const games::GameInfo* info() const override { return info_; }
+    bool qvfr_start(const games::QvfrStart&) override { return true; }
+    void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
+    bool qvfr_take_frame(Views4Frame&) override { return false; }
+    bool qvfr_latest_frame(Views4Frame&) override { return false; }
+    void qvfr_set_live_layout(const Views4Layout&) override {}
+    void qvfr_set_live(double, double, double, bool) override {}
+    bool qvfr_dlss_held() override { return false; }
+    void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
+        render[0] = render[1] = output[0] = output[1] = 0;
+    }
+    void qvfr_note_views(const XrView*, uint32_t) override {}
+    void qvfr_frame_end() override {}
+
+  private:
+    const games::GameInfo* info_;
+};
 
 // The three readers agree on the core keys of `ini`; `what` names the case.
 void check_agree(const std::wstring& ini, const char* what, int width, int height, int outer, int density, int feather,
@@ -109,6 +133,36 @@ int SIM_QVFR_TEST_MAIN() {
     write_ini(ini, "[regulator]\r\nfocus=1\r\n");
     check(read_regulator(ini.c_str()).requireGpuBusy,
           "regulator: missing require_gpu_busy defaults on");
+    // [experiment] ace_multiview_live_patch_ahead: on by default for ACE, off with 0; off for any other game (its
+    // patches in place, as before).
+    {
+        InfoGame aceGame(&ace::kGame);
+        games::GameInfo otherInfo = ace::kGame;
+        otherInfo.id = "other";
+        InfoGame otherGame(&otherInfo);
+        games::GameAdapter* const was = layer::game;
+        write_ini(ini, "");
+        layer::game = &aceGame;
+        const bool aceDefault = layer::read_live(ini.c_str()).mvLivePatchAhead;
+        layer::game = &otherGame;
+        const bool otherDefault = layer::read_live(ini.c_str()).mvLivePatchAhead;
+        layer::game = nullptr;
+        const bool noGame = layer::read_live(ini.c_str()).mvLivePatchAhead;
+        write_ini(ini, "[experiment]\r\nace_multiview_live_patch_ahead=0\r\n");
+        layer::game = &aceGame;
+        const bool aceOff = layer::read_live(ini.c_str()).mvLivePatchAhead;
+        write_ini(ini, "[experiment]\r\nace_multiview_live_patch_ahead=1\r\n");
+        layer::game = &otherGame;
+        const bool otherAsked = layer::read_live(ini.c_str()).mvLivePatchAhead;
+        layer::game = was;
+        const bool ok = aceDefault && !otherDefault && !noGame && !aceOff && otherAsked;
+        std::printf(
+            "qvfr settings gate patch-ahead default: ACE %d, ACE with 0 %d, another game %d (asked 1: %d), no "
+            "game %d -> %s\n",
+            aceDefault ? 1 : 0, aceOff ? 1 : 0, otherDefault ? 1 : 0, otherAsked ? 1 : 0, noGame ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok, "patch ahead: on by default for ACE, off with 0; another game off unless it asks");
+    }
     DeleteFileW(ini.c_str());
     return test_result();
 }

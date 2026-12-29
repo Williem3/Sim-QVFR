@@ -127,7 +127,11 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveReadFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_read_fix", 1, ini) != 0;
     l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 0, ini) != 0;
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
-    l.mvLivePatchAhead = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead", 0, ini) != 0;
+    // (on by default for ACE only: another mod that asked for live eyes keeps its patches in place, as before)
+    const games::GameInfo* playing = game ? game->info() : nullptr;  // (null: not a supported game)
+    l.mvLivePatchAhead =
+        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead",
+                              live_patch_ahead_default(playing ? playing->id : nullptr) ? 1 : 0, ini) != 0;
     l.mvSkyEyeLog = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_log", 0, ini) != 0;
     l.mvSkyEyeFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_fix", 0, ini) != 0;
     l.mvLiveTileFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_fix", 1, ini) != 0;

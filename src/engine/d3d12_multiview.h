@@ -915,12 +915,13 @@ void set_focus_hold_size(bool on);
 void focus_hold_session();
 uint64_t focus_held_frames();
 void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
-// [experiment] ace_multiview_live_patch_ahead (live, 0 by default): a live constant patch whose source is in an upload
-// heap made in a list of ours run right before the game's list, all of its patches under one barrier pair, not between
-// its draws; others in place. A recording started with the key off stays in place. "d3d12 multiview: live eyes:
-// patches by source last second: ..." (with the key either way). (the tests) our list after the game's (the control);
-// counts; a source's heap as the patches see it (0 not known, else D3D12_HEAP_TYPE: only an UPLOAD range known whole
-// goes ahead), and a range noted as a buffer made there (no sentinel: the tests' address of a newer buffer).
+// [experiment] ace_multiview_live_patch_ahead (live; the layer turns it on for ACE, off for other games; 0: off): a
+// live constant patch whose source is in an upload heap made in a list of ours run right before the game's list, all of
+// its patches under one barrier pair, not between its draws; others in place. A recording started with the key off
+// stays in place. "d3d12 multiview: live eyes: patches by source last second: ..." (with the key either way). (the
+// tests) our list after the game's (the control); counts; a source's heap as the patches see it (0 not known, else
+// D3D12_HEAP_TYPE: only an UPLOAD range known whole goes ahead), and a range noted as a buffer made there (no sentinel:
+// the tests' address of a newer buffer).
 void set_live_patch_ahead(bool on);
 void live_ahead_after_for_tests(bool on);
 void live_ahead_counts(uint64_t& ahead, uint64_t& inPlace, uint64_t& preLists, uint64_t& upload);
