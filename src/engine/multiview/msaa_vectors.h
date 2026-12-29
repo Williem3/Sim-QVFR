@@ -9,8 +9,16 @@
 //     for the cockpit (nearer than a set distance) and for every pixel of an unproven frame (the warp takes it out:
 //     those pixels shown as drawn), into the frame generator's eye ring. Handed only after kMvvStreak proofs in a row
 //     read back; the depth read only when its last writer was this frame's chain (no write or aliasing after the
-//     resolve) and its state on that queue exact.
+//     resolve) and its state on that queue exact: the queue's book of what the game's submitted lists left (every
+//     game submission ordered with ours while the key is on), looked at again under the queue's submission lock
+//     right before ours goes, so no game list moves it between.
+//   the jitter's change between the frames taken out of the camera's vectors only when the matrices carry it (read
+//     from them each frame and matched against the drawn jitter), else they are left as they are.
+// Nothing at all with frame generation off (the mod's opt-in: Options::framegen).
 // Focus views: none handed (their rows aren't the resolve's): the paced warp moves them by the eye's vectors.
+// A limit: a camera switch that moves less than framegen_msaa_vectors_cut_cm and turns less than _cut_deg, where the
+// game chains its previous block across the switch (its previous is the old camera's frame), passes the proof and the
+// cut check: that one frame's vectors are the move between the two cameras (one generated frame may smear).
 #pragma once
 
 #include "engine/multiview/common.h"
@@ -22,7 +30,16 @@ namespace impl {
 struct ListState;
 extern std::atomic<bool> msaaVectorsOn;
 inline bool mvv_on() {
-    return msaaVectorsOn.load(std::memory_order_relaxed);
+    return msaaVectorsOn.load(std::memory_order_relaxed) && opts.framegen;
+}
+// The game's submissions ordered with ours (executeHook takes the queue's submission lock while this holds, or while
+// one of ours is between its check and its submission); mvvUnordered: game submissions in flight without it. Both
+// read sequentially consistent: a submission that missed the key going on is always seen in flight.
+extern std::atomic<int> mvvUnordered, mvvSubmitting;
+extern std::atomic<bool> mvvNoOrderForTests;
+inline bool mvv_orders_submits() {
+    if (mvvNoOrderForTests.load(std::memory_order_relaxed)) return false;
+    return (msaaVectorsOn.load() && opts.framegen) || mvvSubmitting.load() > 0;
 }
 // Every dispatch just recorded (census.cpp): a known write of the depth room after this frame's resolve.
 void mvv_dispatch_after(const ListState& s);

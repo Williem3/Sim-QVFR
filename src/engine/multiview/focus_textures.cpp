@@ -7,6 +7,7 @@
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/twins.h"
 #include "engine/multiview/pipelines.h"
+#include "engine/multiview/msaa_vectors.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -89,7 +90,7 @@ thread_local List* lastList = nullptr;
 thread_local ListState* lastState = nullptr;
 void note_room_write_in_list(ListState* list, ID3D12Resource* r, bool both, const void* writer, const char* why) {
     if (list) note_any_write(*list, r);
-    if (!list || ownCalls || !aa_auto()) return;
+    if (!list || ownCalls || !(aa_auto() || mvv_on())) return;  // (framegen_msaa_vectors: the book's write sequence)
     std::vector<ID3D12Resource*>& w = list->roomWrites;
     if (!w.empty() && w.back() == r) {
         ListState::RoomWriteInfo& i = list->roomWriteInfo.back();

@@ -15,6 +15,7 @@
 #include "engine/multiview/display_tail.h"
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/slice1_fresh.h"
+#include "engine/multiview/msaa_vectors.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -98,6 +99,8 @@ extern std::unordered_map<const void*, StateBook> queueBooks;
 extern std::unordered_map<const void*, const void*> roomLastQueue;
 extern std::unordered_map<const void*, uint64_t>
     roomWriteSeq;
+extern std::unordered_map<const void*, uint64_t> roomStateSeq;  // a room -> the last submission whose list moved it
+extern std::atomic<uint64_t> aaSubmitSeq;
 extern thread_local const StateBook* submitBook;
 extern thread_local const void* submitQueue;
 extern thread_local const std::unordered_map<const void*, const void*>* submitLastQueue;
@@ -110,8 +113,8 @@ extern std::atomic<uint64_t> aaDeferredTicks, aaBookTicks;
 // last ran on (the one a list recorded again will most likely run on).
 void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
 inline void note_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
-    // (only for focus_aa's own triggers: no cost to a session without them)
-    if (!aa_auto() || !(opts.stages & kStagePost)) return;
+    // (only for focus_aa's own triggers and framegen_msaa_vectors: no cost to a session without them)
+    if (!(aa_auto() || mvv_on()) || !(opts.stages & kStagePost)) return;
     const int64_t t0 = ticks();
     note_submitted_body(q, n, cmds);
     const uint64_t t = static_cast<uint64_t>(ticks() - t0);
@@ -129,8 +132,10 @@ inline bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out
     return found;
 }
 bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
-bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* onQueue, D3D12_RESOURCE_STATES& out,
-                           const char*& why);
+// A room's state on queue `q` as its book has it (what the lists submitted there left: book_refusal's rules), for a
+// list of ours run there next; `writeSeq`, `setSeq`: the last submission that wrote it, that moved it (0: none seen).
+bool queue_book_state(ID3D12Resource* r, UINT sub, const void* q, D3D12_RESOURCE_STATES& out, const char*& why,
+                      uint64_t& writeSeq, uint64_t& setSeq);
 HRESULT STDMETHODCALLTYPE closeHook(List* l);
 
 // The game's submissions: lists that hold heap-tail slots or slice probes of ours get our fence's next value on that

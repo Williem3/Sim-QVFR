@@ -313,6 +313,82 @@ void jitter_rung() {
     control("jitter", raw > 0.5, "the change left in, off by " + num(raw) + " px");
 }
 
+// The jitter the matrices carry, read from them (an off-axis eye, near and 3 km from the origin), and the verdict:
+// taken out only when it is the drawn change. ACE's own logged rows under MSAA (frame 2452, both eyes; 1444 x 1160 an
+// eye) carry none. Control: the old rule, the drawn change taken out whenever it is known, is off by that change on
+// matrices without jitter.
+void jitter_carried_rung() {
+    const float change[2] = {0.65f, 0};  // (jb - jn below, px)
+    std::string text;
+    bool ok = true;
+    for (const float away : {0.0f, 3000.0f}) {
+        const fw::Pose was = pose(0, 0, away, 1.2f, -away), now = pose(1, 0.2f, away + 0.03f, 1.2f, -away - 0.4f);
+        float cj[2], cp[2];
+        const bool rj = mvv_carried_px(f4(inverse(view_projection(now, kTan, kW, -0.3))),
+                                       f4(view_projection(was, kTan, kW, 0.35)), kW, kH, true, cj);
+        const bool rp = mvv_carried_px(f4(inverse(view_projection(now, kTan, kW))), f4(view_projection(was, kTan, kW)),
+                                       kW, kH, true, cp);
+        const uint32_t vj = mvv_jitter_verdict(rj, cj, true, change, kMvvJitterTolPx),
+                       vp = mvv_jitter_verdict(rp, cp, true, change, kMvvJitterTolPx);
+        ok = ok && rj && rp && std::fabs(cj[0] - change[0]) < 5e-3f && std::fabs(cj[1]) < 5e-3f &&
+             std::fabs(cp[0]) < 5e-3f && std::fabs(cp[1]) < 5e-3f && vj == kMvvJitterTaken && vp == kMvvJitterNone;
+        text += " at " + num(away) + " m: jittered carries " + num(cj[0]) + "," + num(cj[1]) + " px (verdict " +
+                std::to_string(vj) + "), plain carries " + num(cp[0]) + "," + num(cp[1]) + " (verdict " +
+                std::to_string(vp) + ")";
+    }
+    // ACE, frame 2452 (its msaa vectors log): rows 3-6 the inverse, 11-14 the previous, eye 0 then eye 1.
+    const float aceInv[2][4][4] = {{{0.764023f, -0.0192199f, 0.958268f, -3.42939e-13f},
+                                    {-0.00574287f, 0.984097f, 0.0243167f, 0},
+                                    {3329.91f, 5815.75f, -5644.33f, 9.99999f},
+                                    {0.655325f, 0.0270763f, -0.788386f, 6.66667e-06f}},
+                                   {{0.764023f, -0.0192199f, 0.958268f, -3.42939e-13f},
+                                    {-0.00574287f, 0.984097f, 0.0243167f, -2.67921e-15f},
+                                    {3330.3f, 5815.74f, -5643.84f, 9.99999f},
+                                    {0.912992f, 0.0205944f, -0.465211f, 6.66667e-06f}}};
+    const float acePrev[2][4][4] = {{{0.640397f, -0.00592617f, -5.21293e-07f, 0.781938f},
+                                     {-0.00942753f, 1.01551f, -1.33054e-08f, 0.0199582f},
+                                     {0.532775f, 0.0250928f, 4.15358e-07f, -0.623036f},
+                                     {92.9528f, -574.456f, 0.100416f, -623.648f}},
+                                    {{0.376689f, -0.00592617f, -5.21293e-07f, 0.781938f},
+                                     {-0.0161584f, 1.01551f, -1.33054e-08f, 0.0199582f},
+                                     {0.742893f, 0.0250928f, 4.15358e-07f, -0.623036f},
+                                     {303.226f, -574.456f, 0.100416f, -623.648f}}};
+    float worstAce = 0;
+    bool aceNone = true;
+    for (int e = 0; e < 2; ++e) {
+        Mat4 inv, prev;
+        std::memcpy(inv.r, aceInv[e], sizeof(inv.r));
+        std::memcpy(prev.r, acePrev[e], sizeof(prev.r));
+        float c[2];
+        const bool r = mvv_carried_px(inv, prev, 1444, 1160, true, c);
+        aceNone = aceNone && r && mvv_jitter_verdict(r, c, true, change, kMvvJitterTolPx) == kMvvJitterNone;
+        worstAce = std::max({worstAce, std::fabs(c[0]), std::fabs(c[1])});
+    }
+    gate("jitter_carried", ok && aceNone,
+         text.substr(1) + "; ACE's rows carry at most " + num(worstAce) + " px (none: " + std::to_string(aceNone) +
+             ")");
+    // (the old rule on ACE's rows: the drawn change subtracted although they carry none)
+    control("jitter_carried", std::fabs(change[0]) - worstAce > 0.5f,
+            "the drawn change taken out whatever the matrices carry: ACE's vectors off by " +
+                num(std::fabs(change[0]) - worstAce) + " px");
+}
+
+// Our fence's answers: a removed device (UINT64_MAX) never passes a proof's value; an old device's objects go once
+// its fence passed their last list, or the device was removed. Control: the plain comparison reads a removed device's
+// proofs as run.
+void fence_rung() {
+    const uint64_t gone = UINT64_MAX;
+    const bool ok = mvv_fence_passed(5, 5) && !mvv_fence_passed(4, 5) && !mvv_fence_passed(gone, 5) &&
+                    mvv_old_releasable(5, 5) && !mvv_old_releasable(4, 5) && mvv_old_releasable(gone, 5) &&
+                    mvv_device_removed(gone) && !mvv_device_removed(0);
+    gate("fence", ok,
+         "proof_passed_at_removed=" + std::to_string(mvv_fence_passed(gone, 5)) +
+             " old_objects_go_at_removed=" + std::to_string(mvv_old_releasable(gone, 5)) +
+             " old_objects_go_in_flight=" + std::to_string(mvv_old_releasable(4, 5)));
+    control("fence", gone >= 5, "the plain completed >= value reads a removed device's proof as run=" +
+                                    std::to_string(gone >= 5));
+}
+
 // ---------------------------------------------------------------- the GPU passes on WARP
 
 struct Gpu {
@@ -405,8 +481,8 @@ bool gpu_setup(Gpu& g) {
     const D3D12_RESOURCE_FLAGS uavF = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (!buffer(up, 8 * 512, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, g.cb) ||
         !buffer(def, kMvvRowsBytes, uavF, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
-        !buffer(def, 32, uavF, D3D12_RESOURCE_STATE_COMMON, g.proof) ||
-        !buffer(rb, 32, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.proofBack) ||
+        !buffer(def, 2 * kMvvProofEyeBytes, uavF, D3D12_RESOURCE_STATE_COMMON, g.proof) ||
+        !buffer(rb, 2 * kMvvProofEyeBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.proofBack) ||
         !buffer(rb, 2 * 16384, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, g.back))
         return false;
     g.cb->Map(0, nullptr, reinterpret_cast<void**>(&g.cbMapped));
@@ -504,7 +580,7 @@ float half_to_float(uint16_t bits) {
     return s ? -f : f;
 }
 struct Out {
-    uint32_t proof[2][4] = {};
+    uint32_t proof[2][8] = {};  // (per eye: verdict, worst, stamps; the jitter's verdict, the change carried)
     std::vector<float> v[2];  // x, y per pixel
 };
 struct Ks {
@@ -536,7 +612,7 @@ Out vectors_pass(Gpu& g, const Ks& ks) {
     to[2].Transition = {g.vec[0].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     to[3].Transition = {g.vec[1].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     g.l->ResourceBarrier(4, to);
-    g.l->CopyBufferRegion(g.proofBack.Get(), 0, g.proof.Get(), 0, 32);
+    g.l->CopyBufferRegion(g.proofBack.Get(), 0, g.proof.Get(), 0, 2 * kMvvProofEyeBytes);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT vf{};
     const D3D12_RESOURCE_DESC vd = g.vec[0]->GetDesc();
     g.dev->GetCopyableFootprints(&vd, 0, 1, 0, &vf, nullptr, nullptr, nullptr);
@@ -714,6 +790,64 @@ void gpu() {
     const Out off = vectors_pass(g, consts(31, false));
     const double offOff = compare(off, false, cam, hd);
     control("gpu_wrong_previous", offOff > 1, "the proof off: off the head's fill by " + num(offOff) + " units");
+    // 5. The jitter, read from the matrices on the GPU: frame 1 and 2 jittered (0.35 then -0.3 px) with the drawn
+    // change known: taken out (the vectors are the plain camera's at the content's pixel, as the CPU has them); plain
+    // matrices with the same drawn change: nothing carried, nothing taken out. Control: the old rule (flag 8: the
+    // drawn change taken out whatever the matrices carry) is off by the change on the plain ones.
+    const float change[2] = {0.65f, 0};
+    const auto jitterKs = [&](uint32_t now, bool always) {
+        Ks ks = consts(now, true);
+        for (int e = 0; e < 2; ++e) {
+            mvv_cut_limits(ks.k[e], 3, 20, change, true);
+            if (always) ks.k[e].k0[3] |= kMvvJitterAlwaysForTests;
+        }
+        return ks;
+    };
+    const auto camOff = [&](const Out& o, const D4& inv, const D4& prev, float sub) {
+        double worst = 0;
+        for (int e = 0; e < 2; ++e)
+            for (int y = 0; y < static_cast<int>(kH); ++y)
+                for (int x = 16; x < static_cast<int>(kW); ++x) {  // (past the cockpit block: the camera's)
+                    float cv[2], m;
+                    const float px = x + 0.5f, py = y + 0.5f;
+                    mvv_camera_vector(f4(inv), f4(prev), px, py, kW, kH, kNear / metres_at(x, y), true, cv, m);
+                    const float* got = &o.v[e][(static_cast<size_t>(y) * static_cast<size_t>(kW) + x) * 2];
+                    worst = std::max({worst, std::fabs(got[0] - (cv[0] - sub)) / (0.05 + 0.002 * std::fabs(cv[0])),
+                                      std::fabs(got[1] - cv[1]) / (0.05 + 0.002 * std::fabs(cv[1]))});
+                }
+        return worst;
+    };
+    const D4 vpJ1 = view_projection(camPose[1], kTan, kW, 0.35), vpJ2 = view_projection(camPose[2], kTan, kW, -0.3);
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vpJ1), vp[0]);
+        rows_pass(g, e, 50);
+        game_rows(g, 2 + e, e, inverse(vpJ2), vpJ1);
+        rows_pass(g, 2 + e, 51);
+    }
+    const Out jit = vectors_pass(g, jitterKs(51, false));
+    const double jitOff = camOff(jit, inverse(vpJ2), vpJ1, change[0]);
+    float carried[2];
+    std::memcpy(carried, &jit.proof[0][5], 8);
+    gate("gpu_jitter_taken", jit.proof[0][0] == 1 && jit.proof[0][4] == kMvvJitterTaken &&
+                                 jit.proof[1][4] == kMvvJitterTaken && jitOff <= 1,
+         "proof=" + std::to_string(jit.proof[0][0]) + " jitter_verdict=" + std::to_string(jit.proof[0][4]) + "," +
+             std::to_string(jit.proof[1][4]) + " carried_px=" + num(carried[0]) + "," + num(carried[1]) +
+             " off_in_rounding_units=" + num(jitOff));
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vp[1]), vp[0]);
+        rows_pass(g, e, 60);
+        game_rows(g, 2 + e, e, inverse(vp[2]), vp[1]);
+        rows_pass(g, 2 + e, 61);
+    }
+    const Out plain = vectors_pass(g, jitterKs(61, false));
+    const double plainOff = camOff(plain, inverse(vp[2]), vp[1], 0);
+    gate("gpu_jitter_none", plain.proof[0][4] == kMvvJitterNone && plain.proof[1][4] == kMvvJitterNone && plainOff <= 1,
+         "jitter_verdict=" + std::to_string(plain.proof[0][4]) + "," + std::to_string(plain.proof[1][4]) +
+             " (the drawn change 0.65 px known) off_in_rounding_units=" + num(plainOff));
+    const Out always = vectors_pass(g, jitterKs(61, true));
+    const double alwaysOff = camOff(always, inverse(vp[2]), vp[1], 0);
+    control("gpu_jitter_none", alwaysOff > 1,
+            "the drawn change taken out whatever the matrices carry: off by " + num(alwaysOff) + " units");
 }
 
 }  // namespace
@@ -724,6 +858,8 @@ int SIM_QVFR_TEST_MAIN() {
     cut_rung();
     far_rung();
     jitter_rung();
+    jitter_carried_rung();
+    fence_rung();
     lands();
     head_is_warps();
     gpu();

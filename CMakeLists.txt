@@ -741,9 +741,11 @@ target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
 # validated with dxil.dll, drawn on WARP (tests/dxil_rewrite_test.cpp).
 # The D3D12 multi-view service (gate F1a): its pure parts, the root signature append, the twin cache, and the service
 # end to end on WARP (a room texture's second slice, a stereo draw made twice into it) (tests/multiview/).
-# Frame generation's inputs from the D3D12 multi-view service: its pure rules (tests/d3d12_multiview_framegen_test.cpp).
+# Frame generation's inputs from the D3D12 multi-view service: its pure rules, and [experiment] framegen_msaa_vectors's
+# pre-flight through the service's own hooks on WARP (tests/d3d12_multiview_framegen_test.cpp).
 sim_qvfr_test(d3d12_multiview_framegen_test tests/d3d12_multiview_framegen_test.cpp)
-target_include_directories(d3d12_multiview_framegen_test PRIVATE src)
+target_include_directories(d3d12_multiview_framegen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_link_libraries(d3d12_multiview_framegen_test PRIVATE sim_qvfr_core d3d12 dxgi)
 # [experiment] ace_msaa_vectors_log's rules: the read-back slots' stamps, the viewport's eye, the reasons table
 # (tests/msaa_vectors_log_test.cpp; recon: framegen/ace-msaa-vectors).
 sim_qvfr_test(msaa_vectors_log_test tests/msaa_vectors_log_test.cpp)
@@ -2604,7 +2606,7 @@ set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen
 set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
-  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test d3d12_multiview_framegen_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test

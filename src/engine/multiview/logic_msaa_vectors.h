@@ -163,17 +163,90 @@ inline const char* mvv_gate_why(const MvvGate& g, uint32_t need, uint32_t now) {
     return "allowed";
 }
 
+// The jitter the resolve's matrices carry, read from the matrices themselves (each frame, on the GPU: the vectors
+// pass's vp_shift / inverse_shift). A view-projection whose projection is shifted in NDC by o (its off-centre plus any
+// jitter) has its x and y columns' rotation parts off the w column's by o: o = (x . w, y . w) / (w . w) over the upper
+// three rows (the camera's axes are orthogonal). An inverse block has its translation row moved by -o along its x and y
+// rows once the camera place (the depth row, scaled by the rows' w) is taken out. The camera's vectors then carry
+// 0.5 w (o_prev - o_now) px of it (y by the NDC's direction): taken out only when that is the drawn jitter's change
+// (`drawn`, before - now, render px) within kMvvJitterTolPx; nothing carried leaves the vectors as they are.
+inline constexpr float kMvvJitterTolPx = 0.05f;
+inline constexpr uint32_t kMvvJitterTaken = 1, kMvvJitterNone = 2, kMvvJitterDiffers = 3, kMvvJitterUnread = 4;
+inline bool mvv_vp_shift(const Mat4& vp, float (&o)[2]) {
+    float xw = 0, yw = 0, ww = 0;
+    for (int r = 0; r < 3; ++r)
+        xw += vp.r[r][0] * vp.r[r][3], yw += vp.r[r][1] * vp.r[r][3], ww += vp.r[r][3] * vp.r[r][3];
+    if (!(ww > 1e-20f)) return false;
+    o[0] = xw / ww, o[1] = yw / ww;
+    return std::isfinite(o[0]) && std::isfinite(o[1]);
+}
+inline bool mvv_inverse_shift(const Mat4& inv, float (&o)[2]) {
+    if (!(std::fabs(inv.r[2][3]) > 1e-20f)) return false;
+    const float k = inv.r[3][3] / inv.r[2][3];
+    float d[3], a = 0, b = 0, da = 0, db = 0;
+    for (int j = 0; j < 3; ++j) {
+        d[j] = inv.r[3][j] - k * inv.r[2][j];
+        a += inv.r[0][j] * inv.r[0][j], b += inv.r[1][j] * inv.r[1][j];
+        da += d[j] * inv.r[0][j], db += d[j] * inv.r[1][j];
+    }
+    if (!(a > 1e-20f) || !(b > 1e-20f)) return false;
+    o[0] = -da / a, o[1] = -db / b;
+    return std::isfinite(o[0]) && std::isfinite(o[1]);
+}
+// The jitter's change the camera's vectors carry from `inverse` (this frame's) and `previous` (render px, before - now).
+inline bool mvv_carried_px(const Mat4& inverse, const Mat4& previous, float w, float h, bool yUp, float (&px)[2]) {
+    float on[2], ob[2];
+    if (!mvv_inverse_shift(inverse, on) || !mvv_vp_shift(previous, ob)) return false;
+    px[0] = 0.5f * w * (ob[0] - on[0]), px[1] = (yUp ? -0.5f : 0.5f) * h * (ob[1] - on[1]);
+    return true;
+}
+inline uint32_t mvv_jitter_verdict(bool carriedKnown, const float (&carried)[2], bool drawnKnown,
+                                   const float (&drawn)[2], float tol) {
+    if (!carriedKnown) return kMvvJitterUnread;
+    const bool drawnMoves = std::fmax(std::fabs(drawn[0]), std::fabs(drawn[1])) > tol;
+    if (drawnKnown && drawnMoves && std::fabs(carried[0] - drawn[0]) <= tol && std::fabs(carried[1] - drawn[1]) <= tol)
+        return kMvvJitterTaken;
+    if (std::fmax(std::fabs(carried[0]), std::fabs(carried[1])) <= tol) return kMvvJitterNone;
+    return kMvvJitterDiffers;
+}
+inline const char* mvv_jitter_name(uint32_t v) {
+    switch (v) {
+        case kMvvJitterTaken:
+            return "the matrices carry the drawn jitter's change: taken out";
+        case kMvvJitterNone:
+            return "the matrices carry no jitter: nothing taken out";
+        case kMvvJitterDiffers:
+            return "the matrices carry a shift that isn't the drawn jitter's change (or the drawn isn't known): kept";
+        case kMvvJitterUnread:
+            return "the matrices' shift can't be read: nothing taken out";
+    }
+    return "?";
+}
+
+// Our fence's completed value: UINT64_MAX is a removed device's answer, never a list that ran (nothing read back
+// from it is true). An old device's objects may go once its fence passed their last list, or the device was removed.
+inline bool mvv_device_removed(uint64_t completed) {
+    return completed == UINT64_MAX;
+}
+inline bool mvv_fence_passed(uint64_t completed, uint64_t value) {
+    return !mvv_device_removed(completed) && completed >= value;
+}
+inline bool mvv_old_releasable(uint64_t completed, uint64_t lastValue) {
+    return mvv_device_removed(completed) || completed >= lastValue;
+}
+
 // The vectors pass's b0 (msaa_vectors_shader.h kMvvVectorsCs), as the core and the tests fill it.
 struct MvvConsts {
-    uint32_t k0[4] = {};  // stamp now, stamp before, eye, flags (1 the proof on, 2 depth terms known)
+    uint32_t k0[4] = {};  // stamp now, stamp before, eye, flags (1 the proof on, 2 depth terms known, 4 drawn jitter)
     float k1[4] = {};     // w, h, cockpit metres, the jitter terms' limit (NDC)
-    float k2[4] = {};     // the other terms' limit, t0, t1
+    float k2[4] = {};     // the other terms' limit, t0, t1, the jitter's tolerance (px)
     float tanNow[4] = {}, tanWas[4] = {};
     float hm[3][4] = {};  // the head's turn rows, w: its move
-    float k3[4] = {};     // the cut's metres and cosine; the jitter's change (before - now, render px)
+    float k3[4] = {};     // the cut's metres and cosine; the drawn jitter's change (before - now, render px)
 };
 static_assert(sizeof(MvvConsts) == 36 * 4, "b0 is 36 dwords");
-inline constexpr uint32_t kMvvProofOn = 1, kMvvTermsKnown = 2;
+// (kMvvJitterAlwaysForTests: the tests' control, the drawn change taken out whatever the matrices carry)
+inline constexpr uint32_t kMvvProofOn = 1, kMvvTermsKnown = 2, kMvvDrawnKnown = 4, kMvvJitterAlwaysForTests = 8;
 // The jitter terms may be off by `jitterPx` eye pixels (2 px / eye width in NDC each).
 inline MvvConsts mvv_consts(uint32_t stampNow, uint32_t eye, bool proofOn, bool termsKnown, uint32_t w, uint32_t h,
                             float cockpitMetres, float jitterPx, float limit, const float (&terms)[2],
@@ -183,7 +256,7 @@ inline MvvConsts mvv_consts(uint32_t stampNow, uint32_t eye, bool proofOn, bool 
     k.k0[3] = (proofOn ? kMvvProofOn : 0) | (termsKnown ? kMvvTermsKnown : 0);
     k.k1[0] = static_cast<float>(w), k.k1[1] = static_cast<float>(h), k.k1[2] = cockpitMetres;
     k.k1[3] = w ? 2 * jitterPx / static_cast<float>(w) : 0;
-    k.k2[0] = limit, k.k2[1] = terms[0], k.k2[2] = terms[1];
+    k.k2[0] = limit, k.k2[1] = terms[0], k.k2[2] = terms[1], k.k2[3] = kMvvJitterTolPx;
     for (int i = 0; i < 4; ++i) k.tanNow[i] = tanNow[i], k.tanWas[i] = tanWas[i];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) k.hm[r][c] = head.turn[r * 3 + c];
@@ -192,9 +265,12 @@ inline MvvConsts mvv_consts(uint32_t stampNow, uint32_t eye, bool proofOn, bool 
     k.k3[0] = 3, k.k3[1] = 0.9396926f;  // (the defaults: 3 m and 20 degrees a frame; mvv_cut_limits sets them)
     return k;
 }
-inline void mvv_cut_limits(MvvConsts& k, float metres, float degrees, const float (&jitterChange)[2]) {
+// `drawnKnown`: the drawn jitter's change is known (else 0, 0 and the matrices' shift is only reported).
+inline void mvv_cut_limits(MvvConsts& k, float metres, float degrees, const float (&jitterChange)[2],
+                           bool drawnKnown = true) {
     k.k3[0] = metres, k.k3[1] = std::cos(degrees * 3.14159265f / 180);
     k.k3[2] = jitterChange[0], k.k3[3] = jitterChange[1];
+    k.k0[3] = drawnKnown ? k.k0[3] | kMvvDrawnKnown : k.k0[3] & ~kMvvDrawnKnown;
 }
 // A camera's place and its forward and up axes (unit) from its inverse view-projection: the place is the row of the
 // depth (clip (0, 0, c, 0) is the view's origin), the axes towards NDC (0, 0, 0.5) and (0, 1, 0.5).

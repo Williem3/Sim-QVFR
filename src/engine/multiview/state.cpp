@@ -263,6 +263,7 @@ std::unordered_map<const void*, StateBook> queueBooks;
 std::unordered_map<const void*, const void*> roomLastQueue;  // a room -> the queue of the list that moved it last
 std::unordered_map<const void*, uint64_t>
     roomWriteSeq;  // a room -> the last submission whose list wrote it (closedLock)
+std::unordered_map<const void*, uint64_t> roomStateSeq;  // a room -> the last submission whose list moved it (closedLock)
 // By queue; another device behind the same address (a new session) gets a new ring, the old one freed once its fence
 // passed its last list. No fixed number of queues.
 std::unordered_map<const void*, std::shared_ptr<DeferredRing>> deferredRings;

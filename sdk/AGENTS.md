@@ -3217,6 +3217,32 @@ Likely, not yet seen in a headset: found offline while bringing frame generation
   scale before it hands them.
 - **Field:** `SqvfrFocusAaInputs::motionScale`, `SQVFR_FOCUS_AA_GAME_FSR`; `SqvfrFramegenView::motion` (render px).
 
+### Vectors made from the game's camera matrices are off by up to a pixel: the jitter taken out where there is none
+
+Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; not yet seen in a headset.
+
+- **See it:** fine edges shimmer by a pixel in generated frames, the same way on every surface, while the car stands.
+- **Log:** `d3d12 multiview: framegen msaa vectors: jitter: frame stamp N eye E: the resolve's matrices carry X,Y px
+  of change (before - now), the drawn A,B px: ...` with X,Y near 0 and A,B not.
+- **Cause:** vectors rebuilt from a frame's inverse view-projection and the frame before's view-projection carry the
+  jitter's change only if those matrices are jittered. AC EVO's MSAA resolve's are not (its logged rows carry at most
+  0.001 px); taking the drawn jitter's change out of them adds it instead.
+- **Fix:** read the jitter from the matrices themselves (each block's NDC shift by its camera axes,
+  `logic_msaa_vectors.h` `mvv_carried_px`) and take the change out only when it equals the drawn one.
+- **Field:** `SqvfrFramegenView::motion`, `jitter` (the content's shift the view was drawn at).
+
+### Frame generation's vectors never made: a list's state taken from a list that isn't known to have run (the core)
+
+Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; nothing a mod does.
+
+- **See it:** no generated vectors under the game's MSAA; the head's own motion only.
+- **Log:** `d3d12 multiview: framegen msaa vectors: a frame NOT made: the list that left it isn't submitted yet (it
+  may run after ours)` on every frame.
+- **Cause:** in the core: the state of the depth texture came from the list that closed last, whose "submitted" mark
+  no submission ever set, so every frame was refused.
+- **Fix:** in the core: the state comes from the queue's book (what the game's submitted lists left there), looked at
+  again under the queue's submission lock right before our list goes.
+
 ## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.
