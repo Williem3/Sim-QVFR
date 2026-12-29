@@ -116,14 +116,16 @@ struct SessionPicture {
     bool ready = false, misfitLogged = false, formatLogged = false, copyLogged = false, firstLogged = false;
     uint64_t withInputs = 0;  // game frames with complete inputs (framegen_paced_dump counts them)
     std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
-    // The copies' lists on the game's queue: an allocator each, free once the game's fence passed its value.
+    // The copies' lists on the game's queue: an allocator each, free once the copy fence (ours, signalled on the game's
+    // queue right after the list: a Signal, never a Wait) passed its value. Nothing of the caller's needed for it.
     struct GameList {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
         uint64_t value = 0;
     };
     GameList gameLists[kCopySlots];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> gameList;
-    int sentList = -1;  // the list sent at the last xrEndFrame, waiting for its value
+    Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
+    uint64_t copyValue = 0;
     PictureCounts counts, logged;
     uint64_t noneFreeLogged = 0;
     // The presenter's.
@@ -174,13 +176,10 @@ struct PictureUse {
 };
 
 // At the game's xrEndFrame, with no lock of the engine's held: the frame's inputs into `out`. `uses` the frame's
-// swapchains as the engine found them; `armed` frame generation is on; `ours` our queue's fence; `gameQueue` and
-// `gameDone` (its fence's completed value) for a mod's own textures' copies. Returns what the frame had.
-Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, uint64_t gameDone,
-                   ID3D12Fence* ours, const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed,
-                   FramePicture& out);
-// After the game queue's Signal of that xrEndFrame: the value that marks the copies sent with it done.
-void picture_signalled(SessionPicture& sp, uint64_t gameValue);
+// swapchains as the engine found them; `armed` frame generation is on; `ours` our queue's fence; `gameQueue` for a
+// mod's own textures' copies. Returns what the frame had.
+Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
+                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out);
 // The history and the inputs forgotten (frame generation off, a session's end, a change of the tracking space).
 void forget_picture(SessionPicture& sp);
 // "Ready": a few frames in a row had their inputs (the warp is worth arming); else why not.

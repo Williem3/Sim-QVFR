@@ -7,6 +7,8 @@
 //   is tried again; a fault (a format the warp can't use) ends it for the session;
 // - take_picture with a mod of no game in particular handing vectors and depth of its own: each frame's reason (the
 //   first, depth not handed yet, vectors of another frame, complete) and the second's line that counts them;
+// - a mod's own textures copied into the engine's 3 slots on the game's queue: a held frame keeps its slot, a slot
+//   comes back once our fence passed its last read (FramePicture's end), and the copies' lists come back by themselves;
 // - framegen_paced_dump: a list never sent writes nothing; a sent one is written by the dump's own thread;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -291,6 +294,84 @@ void draw_failures() {
     }
 }
 
+// ---------------------------------------------------------------- the copies of a mod's own textures
+
+void copies() {
+    printf(" take_picture: a mod's own textures copied\n");
+    simqvfr::layer::game = &mod;
+    mod.fresh = mod.withDepth = true;
+    fg::SessionPicture sp;
+    Output o;
+    XrTime time = 1000;
+    int image = 0;
+    auto frame = [&](fg::FramePicture& p) {
+        time += 1000;
+        image ^= 1;
+        return take(sp, o, image, time, p);
+    };
+    {
+        fg::FramePicture first;
+        frame(first);  // (no frame before it)
+    }
+    // Three frames held (shown, pending, being drawn): each holds a slot; a fourth finds none.
+    std::vector<std::unique_ptr<fg::FramePicture>> held;
+    fg::Why heldWhy[3];
+    for (int i = 0; i < 3; ++i) {
+        held.push_back(std::make_unique<fg::FramePicture>());
+        heldWhy[i] = frame(*held.back());
+    }
+    const bool copied = held[0]->slot && held[0]->eye[0].outer.motion &&
+                        held[0]->eye[0].outer.motion != mod.motion[0].Get() &&
+                        held[0]->eye[0].outer.motionState == fg::warp12::kShaderRead;
+    fg::Why fourth;
+    {
+        fg::FramePicture p;
+        fourth = frame(p);
+    }
+    // The first held one goes, read by our queue up to a value its fence hasn't reached: its slot not yet free.
+    idle();
+    const uint64_t readUntil = fenceValue + 100;
+    fg::CopySlot* freed = held[0]->slot.get();
+    held[0]->read = readUntil;
+    held.erase(held.begin());
+    fg::Why whileRead, afterRead;
+    const fg::CopySlot* reused = nullptr;
+    {
+        fg::FramePicture p;
+        whileRead = frame(p);
+    }
+    fence->Signal(readUntil);
+    fenceValue = readUntil;
+    {
+        fg::FramePicture p;
+        afterRead = frame(p);
+        reused = p.slot.get();
+    }
+    gate("copy_slots",
+         heldWhy[0] == fg::Why::Complete && heldWhy[1] == fg::Why::Complete && heldWhy[2] == fg::Why::Complete &&
+             copied && fourth == fg::Why::CopyNotMade && whileRead == fg::Why::CopyNotMade &&
+             afterRead == fg::Why::Complete && reused == freed,
+         std::string("three_held=") + fg::why_text(heldWhy[2]) + " copied=" + n(copied) +
+             " fourth=" + fg::why_text(fourth) + " while_its_last_read_runs=" + fg::why_text(whileRead) +
+             " after_it=" + fg::why_text(afterRead) + " the_same_slot=" + n(reused == freed),
+         "a slot handed out while a frame holds it or our queue reads it, or not handed back once free");
+    // Frames one after another, each let go: the copies' lists come back by their own fence, every frame copied.
+    held.clear();
+    int complete = 0;
+    for (int i = 0; i < 10; ++i) {
+        fg::FramePicture p;
+        complete += frame(p) == fg::Why::Complete;
+        idle();
+    }
+    idle();
+    const int errors = debug_errors();
+    gate("copy_lists", complete == 10 && errors == 0,
+         "frames=10 copied=" + n(complete) + " debug_errors=" + std::to_string(errors),
+         "a copy list never handed back (no caller's signal needed any more)");
+    fg::release_picture(sp);
+    simqvfr::layer::game = nullptr;
+}
+
 // ---------------------------------------------------------------- the dump
 
 uint64_t file_bytes(const std::wstring& path) {
@@ -418,7 +499,7 @@ struct Output {
 fg::Why take(fg::SessionPicture& sp, Output& o, int image, XrTime time, fg::FramePicture& p) {
     fg::Kept kept;
     const std::vector<fg::PictureUse> uses = o.frame(image, time, kept);
-    fg::take_picture(sp, device.Get(), queue.Get(), fence->GetCompletedValue(), fence.Get(), kept, uses, time, true, p);
+    fg::take_picture(sp, device.Get(), queue.Get(), fence.Get(), kept, uses, time, true, p);
     fg::Input missing;
     fg::Why why;
     fg::picture_ready(sp, missing, why);
@@ -502,5 +583,6 @@ int SIM_QVFR_TEST_MAIN() {
     draw_failures();
     reasons();
     dump();
+    copies();
     return test_result();
 }

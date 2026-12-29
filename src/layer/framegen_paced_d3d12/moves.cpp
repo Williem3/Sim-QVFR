@@ -260,6 +260,8 @@ void release_picture(SessionPicture& sp) {
     for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
     for (SessionPicture::GameList& l : sp.gameLists) l = {};
     sp.gameList.Reset();
+    sp.copyFence.Reset();
+    sp.copyValue = 0;
     sp.dump.reset();
 }
 

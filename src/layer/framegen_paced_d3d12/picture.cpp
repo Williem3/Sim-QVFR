@@ -241,8 +241,12 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
 }
 
 // The planned copies into a free slot, on the game's queue: barriers and copies only, never a wait. False: none made.
-bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, uint64_t gameDone,
-                  ID3D12Fence* ours, const Plan& plan, FramePicture& out) {
+bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
+                  const Plan& plan, FramePicture& out) {
+    if (!device || !gameQueue) return false;
+    if (!sp.copyFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&sp.copyFence))))
+        return false;
+    const uint64_t copied = sp.copyFence->GetCompletedValue();
     const uint64_t read = ours ? ours->GetCompletedValue() : 0;
     std::shared_ptr<CopySlot> slot;
     for (std::shared_ptr<CopySlot>& s : sp.slots) {
@@ -254,8 +258,8 @@ bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* 
     }
     int list = -1;
     for (int i = 0; i < kCopySlots && list < 0; ++i)
-        if (sp.gameLists[i].value <= gameDone && i != sp.sentList) list = i;
-    if (!slot || list < 0 || !device || !gameQueue) return false;
+        if (sp.gameLists[i].value <= copied) list = i;
+    if (!slot || list < 0) return false;
     SessionPicture::GameList& gl = sp.gameLists[list];
     if (!gl.allocator &&
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
@@ -300,8 +304,8 @@ bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* 
     if (FAILED(sp.gameList->Close())) return false;
     ID3D12CommandList* lists[1] = {sp.gameList.Get()};
     gameQueue->ExecuteCommandLists(1, lists);
-    gl.value = UINT64_MAX;  // until picture_signalled names it
-    sp.sentList = list;
+    gameQueue->Signal(sp.copyFence.Get(), ++sp.copyValue);
+    gl.value = sp.copyValue;
     for (int i = 0; i < plan.count; ++i) {
         const CopyJob& j = plan.jobs[i];
         warp12::ViewSource& v = *plan.targets[j.view];
@@ -416,9 +420,8 @@ FramePicture::~FramePicture() {
     }
 }
 
-Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, uint64_t gameDone,
-                   ID3D12Fence* ours, const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed,
-                   FramePicture& out) {
+Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
+                   const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out) {
     ComposedEyes eyes;
     const int layer = game ? composed_layer(kept, eyes) : -1;  // (quad.mutex before sp.m)
     std::lock_guard lock(sp.m);
@@ -440,7 +443,7 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     }
     if (why == Why::Complete && plan.count) {
         const mv12::OwnScope own;  // our list on the game's queue: not the game's work
-        if (copy_planned(sp, device, gameQueue, gameDone, ours, plan, out)) {
+        if (copy_planned(sp, device, gameQueue, ours, plan, out)) {
             ++sp.counts.copied;
         } else {
             ++sp.counts.copyFailed;
@@ -478,12 +481,6 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     sp.missing = input;
     if (++sp.missingRow >= kMissingFrames) sp.ready = false;
     return input;
-}
-
-void picture_signalled(SessionPicture& sp, uint64_t gameValue) {
-    std::lock_guard lock(sp.m);
-    if (sp.sentList >= 0) sp.gameLists[sp.sentList].value = gameValue;
-    sp.sentList = -1;
 }
 
 void forget_picture(SessionPicture& sp) {
