@@ -760,7 +760,7 @@ ScreenUvShape screen_uv_shape(const std::string& psIr) {
     for (const auto& [v, in] : ir.defs) {
         const long long op = in.op == "call" && !in.args.empty() ? int_literal(in.args[0]).value_or(-1) : -1;
         if (starts(in.fn, "dx.op.sample") && op >= 60 && op <= 66 && in.args.size() >= 5 && reach.count(in.args[3]))
-            ++out.samples;
+            ++out.samples, out.sources.push_back(source_of(ir, in.args[1]));
     }
     out.found = true;
     return out;
