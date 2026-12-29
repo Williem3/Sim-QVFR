@@ -1,4 +1,5 @@
 // xrEndFrame: the hook and end_frame, which hands each frame to the pipeline in use.
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -76,6 +77,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     // The image the game submits (its projection views): the multi-view service traces its final pass back from it.
     if (frameInfo && mv12::running()) {
         mv12::SubmittedView views[2];
+        mv12::MsaaVectorsEye eyes[2];  // ([experiment] framegen_msaa_vectors: the poses the frame was rendered with)
         uint32_t n = 0;
         for (uint32_t i = 0; i < frameInfo->layerCount && !n; ++i) {
             const XrCompositionLayerBaseHeader* layer = frameInfo->layers[i];
@@ -83,10 +85,17 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
             auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(layer);
             for (uint32_t v = 0; v < proj->viewCount && v < 2; ++v) {
                 const XrSwapchainSubImage& sub = proj->views[v].subImage;
+                const XrPosef& pose = proj->views[v].pose;
+                const XrFovf& fov = proj->views[v].fov;
+                eyes[n] = {{pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w},
+                           {pose.position.x, pose.position.y, pose.position.z},
+                           {std::tan(fov.angleLeft), std::tan(fov.angleRight), std::tan(fov.angleUp),
+                            std::tan(fov.angleDown)}};
                 views[n++] = {static_cast<const void*>(sub.swapchain), sub.imageRect.offset.x, sub.imageRect.offset.y,
                               sub.imageRect.extent.width, sub.imageRect.extent.height};
             }
         }
+        if (n == 2) mv12::msaa_vectors_frame(eyes);  // (off: one load; on: our list before the layer's own work)
         mv12::submitted(views, n);
     }
     hang_watch_stage("overlay and menu: before");

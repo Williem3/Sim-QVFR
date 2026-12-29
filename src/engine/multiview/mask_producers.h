@@ -39,6 +39,10 @@ struct MaskMsDepth {
 };
 extern MaskMsDepth maskMs;
 extern std::atomic<uint64_t> maskDepthFills, maskDepthRefused;
+// [experiment] ace_msaa_depth_fill_own_list: after a dispatch that wrote the depth room from the multisampled depth,
+// that room's slice 1 filled in the same list (census.cpp, after the game's dispatch).
+extern std::atomic<bool> depthFillOwnList;
+void depth_fill_own_list(List* l, ListState& s);
 bool mask_producer_begin(List* l, ListState& s, const MaskInfo& m, MaskSwaps& sw, const char*& why);
 void mask_refused(ListState& s, bool counted);
 // The GPU profile's P6 (mv12_gpu_profile_mask_phase=1): a producer left to the eye as a refused one is (its readers

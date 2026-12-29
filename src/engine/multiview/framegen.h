@@ -106,6 +106,11 @@ struct Fg {
     FgCheck check;
 };
 extern Fg fg;
+// (framegen.cpp; [experiment] framegen_msaa_vectors fills the eyes' ring with them too, under fg.lock)
+bool fg_shed_check();
+int fg_entry_for_copy(const FgView& v);
+bool fg_texture(ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES state,
+                D3D12_RESOURCE_FLAGS flags);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

@@ -1,5 +1,6 @@
 // The hooks' own time on the game's threads, the original entries of every hook, and object lifetimes (the sentinel).
 #include "engine/multiview/hook_entries.h"
+#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/core.h"
 
 namespace simqvfr::mv12 {
@@ -180,6 +181,7 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     for (auto it = views.begin(); it != views.end();) it = it->second.resource == r ? views.erase(it) : std::next(it);
     ReleaseSRWLockExclusive(&viewLock);
     forget_closed(r);
+    if (mvv_on()) mvv_room_released(r);  // ([experiment] framegen_msaa_vectors)
     forget_freshness(r);
     forget_stereo_write(r);
     forget_flags_room(r);

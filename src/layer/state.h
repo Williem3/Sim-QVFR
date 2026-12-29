@@ -380,6 +380,12 @@ struct LiveSettings {
     // by default: an off switch)
     bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
     bool mvMsaaVectorsLog = false;    // [experiment] ace_msaa_vectors_log
+    bool mvMsaaDepthFillOwn = false;  // [experiment] ace_msaa_depth_fill_own_list
+    bool fgMsaaVectors = false;       // [experiment] framegen_msaa_vectors
+    uint32_t fgMsaaVectorsCockpitCm = 150;  // [experiment] framegen_msaa_vectors_cockpit_cm
+    uint32_t fgMsaaVectorsLimitPpm = 1000;  // [experiment] framegen_msaa_vectors_limit_ppm
+    uint32_t fgMsaaVectorsCutCm = 300;      // [experiment] framegen_msaa_vectors_cut_cm
+    uint32_t fgMsaaVectorsCutDeg = 20;      // [experiment] framegen_msaa_vectors_cut_deg
     bool mvFocusTexturesMsaa = true;  // [experiment] ace_multiview_focus_textures_msaa (live, 1: an off switch)
     bool mvShadowDump = false;      // [experiment] ace_multiview_shadow_dump (mv12::set_shadow_dump)
     // [experiment] ace_multiview_leave_out (text, empty: off), _leave_out_dump (0/1), _leave_out_fill (empty, black or

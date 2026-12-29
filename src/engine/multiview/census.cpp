@@ -2,6 +2,8 @@
 // that feed it.
 #include "engine/multiview/census.h"
 #include "engine/multiview/msaa_vectors_log.h"
+#include "engine/multiview/mask_producers.h"
+#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/dispatch_probe.h"
 #include "engine/multiview/live_specks.h"
 #include "engine/multiview/tile_wipe.h"
@@ -392,7 +394,9 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         census_samples_say(s, groups);     // (its reads and writes with their sample counts, once a shader)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     if (mvl_on()) mvl_resolve(l, s);       // ([experiment] ace_msaa_vectors_log: at a recognised resolve)
+    if (mvv_on()) mvv_resolve(l, s);  // ([experiment] framegen_msaa_vectors: our rows and depth copy after it)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
+    if (depthFillOwnList.load(std::memory_order_relaxed)) depth_fill_own_list(l, s);  // (MSAA: the fill in its writer)
     live_resolve_after(l, s);  // (live eyes: the game's MSAA resolve's output cleared outside the region)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)

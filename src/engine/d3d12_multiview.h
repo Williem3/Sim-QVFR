@@ -892,6 +892,22 @@ void set_msaa_trace(bool on);
 // [experiment] ace_msaa_vectors_log (live, 0 by default): a recorder for frame generation's vectors under the game's
 // MSAA (multiview/msaa_vectors_log.h; recon: framegen/ace-msaa-vectors). Off: nothing recorded, one load per call.
 void set_msaa_vectors_log(bool on);
+// [experiment] ace_msaa_depth_fill_own_list (live, 0 by default): under the game's MSAA the mask producers' depth room's
+// slice 1 filled in the list that writes that room (where its state is exact), not at the producer's draw.
+void set_msaa_depth_fill_own_list(bool on);
+// [experiment] framegen_msaa_vectors (live, 0 by default): frame generation's eye vectors under the game's MSAA from its
+// resolve's own camera rows, proven each frame on the GPU (engine/multiview/msaa_vectors.h); the cockpit (nearer than
+// cockpitCm) by the head alone; limitPpm the proof's limit (millionths of the identity's terms); a camera cut (moved
+// past cutCm or turned past cutDeg in a frame) shown as drawn.
+void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t cutCm, uint32_t cutDeg);
+// The poses each eye of the frame was rendered with (the projection views the game submits), at its xrEndFrame before
+// the layer's own work: the frame's vectors are made then. Tangents left, right, up, down.
+struct MsaaVectorsEye {
+    float q[4] = {0, 0, 0, 1};
+    float p[3] = {};
+    float tan[4] = {};
+};
+void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]);
 void set_live_slice1_msaa(bool on);
 // [experiment] ace_multiview_focus_textures_msaa (live, 1 by default, an off switch): multisampled rooms take focus
 // textures of their own sample count (a focus past the eye's size under the game's MSAA, drawn there as into rooms, the
