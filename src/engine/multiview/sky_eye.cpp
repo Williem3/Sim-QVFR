@@ -116,7 +116,8 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // (the tests' controls: 1 the chain by count; 2 the first grid of rays measured, not the one the sky reads; 4 no check
 // of the sky reading another grid frame to frame; 8 the missing-stamp line by time; 16 the first sky pipeline alone
 // names the grid (an order flip starting the change check again); 32 no hold while its textures aren't told; 64 a
-// change told by the dispatch's place; 128 the textures read not kept fresh in the chain)
+// change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
+// edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 bool old_way(int bit) {
@@ -222,6 +223,12 @@ struct Slot {
     // (as measured) the copy taken, and how many of them were rays (the switch row says)
     uint32_t w = 0, h = 0, groups[2] = {}, rayGrids = 0;
 };
+// What a grid is, which a head's turn can't alter: its rows' lengths and the angles between them; and where it points
+// against the eyes of its own frame count (for two grids of one shape).
+struct GridId {
+    bool ok = false, edgesOk = false;
+    double shape[6] = {}, edges[4] = {};
+};
 struct Cap {
     std::mutex setupLock;
     ID3D12Device* device = nullptr;
@@ -276,6 +283,7 @@ struct Cap {
     int lastChosen = -1, changeHold = 0;
     bool haveLast = false, alternating = false;
     double lastEdges[4] = {};
+    GridId lastId;
     std::vector<uint64_t> changeMs;
     uint64_t changeSayMs = 0, differSayMs = 0;
     bool differSaid = false;
@@ -1196,9 +1204,10 @@ std::string texture_story(ID3D12Resource* r, const DescRecord* rec, int row, int
 }
 
 int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[kSources], std::string& why,
-            std::string* story = nullptr, uint64_t f = 0) {
+            std::string* story = nullptr, uint64_t f = 0, int pipeAt = 0) {
     if (!pa.untied.empty()) return why = pa.untied, -2;
-    if (f && f >= missFrom.load(std::memory_order_relaxed) && f <= missTo.load(std::memory_order_relaxed))
+    if (f && pipeAt == 0 && f >= missFrom.load(std::memory_order_relaxed) &&
+        f <= missTo.load(std::memory_order_relaxed))  // (the tests' miss: the first pipeline's only)
         return why = "(the tests') its index not told", 0;
     if (!pa.miss.empty()) return why = pa.miss, oldVerdicts.load(std::memory_order_relaxed) ? -1 : 0;
     const UINT step = viewStep.load(std::memory_order_relaxed);
@@ -1289,7 +1298,7 @@ int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std:
         if (check && find_in(draws, pa.pso) != pa.pipe) continue;          // (released since, or made again)
         ID3D12Resource* tex[kSources] = {};
         std::string reason, story;
-        const int now = resolve(pa, rows, tex, reason, &story, f);
+        const int now = resolve(pa, rows, tex, reason, &story, f, k);
         if (k == 0 && readTex) std::copy(std::begin(tex), std::end(tex), std::begin(*readTex));  // (the eye rows')
         Cap::Verdict& v = cap.verdicts[pa.pso];
         if (check && v.pipe != pa.pipe.get()) v = Cap::Verdict{}, v.pipe = pa.pipe.get();
@@ -1472,10 +1481,35 @@ bool copy_edges(const Slot& gs, const uint8_t* gp, int k, const SkyEyeProjection
     for (int i = 0; i < 4; ++i) e[i] = se.grid[i];
     return true;
 }
+GridId grid_id(const Slot& gs, const uint8_t* gp, int k, const SkyEyeProjection (&own)[2]);
+bool same_grid(const GridId& a, const GridId& b);
 bool same_edges(const double (&a)[4], const double (&b)[4]) {
     for (int i = 0; i < 4; ++i)
         if (std::fabs(a[i] - b[i]) > 0.5) return false;  // (degrees: a head's motion between two reads is less)
     return true;
+}
+GridId grid_id(const Slot& gs, const uint8_t* gp, int k, const SkyEyeProjection (&own)[2]) {
+    GridId id;
+    float r[3][4];
+    std::memcpy(r, gp + static_cast<uint32_t>(k) * kGridCopyBytes, sizeof(r));
+    auto dot = [&](int a, int b) {
+        return double(r[a][0]) * r[b][0] + double(r[a][1]) * r[b][1] + double(r[a][2]) * r[b][2];
+    };
+    const double lo = std::sqrt(dot(0, 0)), lx = std::sqrt(dot(1, 1)), ly = std::sqrt(dot(2, 2));
+    if (!(lo > 0 && lx > 0 && ly > 0)) return id;
+    const double s[6] = {lo, lx, ly, dot(0, 1) / (lo * lx), dot(0, 2) / (lo * ly), dot(1, 2) / (lx * ly)};
+    std::copy(std::begin(s), std::end(s), std::begin(id.shape));
+    id.ok = true;
+    id.edgesOk = copy_edges(gs, gp, k, own, id.edges);
+    return id;
+}
+bool same_grid(const GridId& a, const GridId& b) {
+    if (!a.ok || !b.ok) return false;
+    for (int i = 0; i < 3; ++i)  // (lengths within 2%: a temporal AA's jitter of its origin is less)
+        if (std::fabs(a.shape[i] - b.shape[i]) > 0.02 * std::max(a.shape[i], b.shape[i])) return false;
+    for (int i = 3; i < 6; ++i)
+        if (std::fabs(a.shape[i] - b.shape[i]) > 0.01) return false;
+    return !a.edgesOk || !b.edgesOk || same_edges(a.edges, b.edges);
 }
 }  // namespace
 
@@ -1522,6 +1556,16 @@ void sky_eye_frame() {
                              cap.slot[before].gridFrame == f - 1 ? &cap.slot[before] : nullptr};
             const uint8_t* candP[2] = {p, cap.mapped + uint64_t(before) * kSkySlotBytes};
             const uint64_t candF[2] = {f, f - 1};
+            // (each candidate's own frame count's eyes: the count before's when its eye rows were read)
+            SkyEyeProjection beforeEyes[2] = {eyes[0], eyes[1]};
+            if (const Slot& bs = cap.slot[before];
+                bs.eyeFrame == f - 1 && stamped(candP[1] + kEyeAt + kEyeRows * 16, f - 1))
+                beforeEyes[0] = eye_of(candP[1] + kEyeAt, bs.uv, 0),
+                beforeEyes[1] = eye_of(candP[1] + kEyeAt, bs.uv, 1);
+            auto own_eyes = [&](int c) -> const SkyEyeProjection(&)[2] {
+                return c == 1 && !old_way(256) ? beforeEyes : eyes;
+            };
+            auto id_of = [&](int c, int k) { return grid_id(*cand[c], candP[c], k, own_eyes(c)); };
             auto pick_for = [&](ID3D12Resource* const* tex, int& which) {
                 for (int c = 0; c < 2; ++c) {
                     uint32_t cr = 0;
@@ -1535,14 +1579,16 @@ void sky_eye_frame() {
             bool firstTold = false, differ = false;
             double wantEdges[4] = {};
             bool haveWantEdges = false;
+            GridId wantId;
             std::string differWhy;
             for (int k = 0; k < sl.pipeN && (k == 0 || !old_way(16)); ++k) {
+                if (k > 0 && !firstTold && !old_way(512)) break;  // (the first not told: nothing to compare with)
                 const PipeAt& pk = sl.pipes[k];
                 const uint8_t* rk = p + kPipeAt + static_cast<uint32_t>(k) * kPipeBytes;
                 ID3D12Resource* tex[kSources] = {};
                 std::string unused;
                 const bool back = !pk.copied || stamped(rk + pk.indexRows * 16, f);
-                const int res = back ? resolve(pk, rk, tex, unused, nullptr, f) : 0;
+                const int res = back ? resolve(pk, rk, tex, unused, nullptr, f, k) : 0;
                 bool anyTex = false;
                 for (ID3D12Resource* t : tex) anyTex = anyTex || t;
                 if (res == 0 || res == -2 || !anyTex) continue;  // (not told by this pipeline this count)
@@ -1551,13 +1597,18 @@ void sky_eye_frame() {
                 if (k == 0) {
                     firstTold = true, want = w, wantAt = which;
                     std::copy(std::begin(tex), std::end(tex), std::begin(readTex));
-                    if (w >= 0) haveWantEdges = copy_edges(*cand[which], candP[which], w, eyes, wantEdges);
+                    if (w >= 0) {
+                        haveWantEdges = copy_edges(*cand[which], candP[which], w, eyes, wantEdges);
+                        wantId = id_of(which, w);
+                    }
                     continue;
                 }
                 bool same = w == want && which == wantAt;
                 double e2[4] = {};
-                if (!same && w >= 0 && want >= 0 && haveWantEdges)
+                if (!same && w >= 0 && want >= 0 && old_way(256) && haveWantEdges)  // (by edges in today's eyes)
                     same = copy_edges(*cand[which], candP[which], w, eyes, e2) && same_edges(wantEdges, e2);
+                else if (!same && w >= 0 && want >= 0)  // (by what the grids are)
+                    same = same_grid(wantId, id_of(which, w));
                 if (!same && !differ)
                     differ = true,
                     differWhy = "the sky's pipelines read different grids' maps (dispatch " + std::to_string(want) +
@@ -1570,8 +1621,11 @@ void sky_eye_frame() {
                 cap.noTell = 0;
             else if (gs && sl.pipeN > 0 && !old_way(32))
                 tellHold = ++cap.noTell < kNoGridFrames;
+            // (measured against the eyes of the grid's own frame count: a grid from the count before against the eyes
+            // it was made for, as the left eye reads it then)
+            const SkyEyeProjection(&measEyes)[2] = want >= 0 ? own_eyes(wantAt) : eyes;
             SkyGrid grid;
-            SkyMeasure m = measure(sl, gs, gp, gf, eyes, grid, want);
+            SkyMeasure m = measure(sl, gs, gp, gf, measEyes, grid, want);
             const uint64_t nowMs = GetTickCount64();
             if (differ) {
                 m.ok[0] = m.ok[1] = false;
@@ -1587,8 +1641,11 @@ void sky_eye_frame() {
                 if (cap.chosenWriter != hopsWriter.load() || (old_way(16) && cap.chosenDraw != sl.draw))
                     cap.haveLast = false, cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0;
                 cap.chosenWriter = hopsWriter.load(), cap.chosenDraw = sl.draw;
-                const bool changed = cap.haveLast && (old_way(64) ? m.chosen != cap.lastChosen
-                                                                  : !same_edges(m.edges.grid, cap.lastEdges));
+                const GridId nowId = want >= 0 ? id_of(wantAt, want) : GridId{};
+                const bool changed = cap.haveLast && (old_way(64)    ? m.chosen != cap.lastChosen
+                                                      : old_way(256) ? !same_edges(m.edges.grid, cap.lastEdges)
+                                                                     : !same_grid(nowId, cap.lastId));
+                cap.lastId = nowId;
                 if (changed) {
                     cap.changeMs.push_back(nowMs);
                     while (!cap.changeMs.empty() && cap.changeMs.front() + kChangeWindowMs < nowMs)
@@ -1653,7 +1710,7 @@ void sky_eye_frame() {
             cap.readFrame = f;
             cap.noReadSaid = false;
             if (!held && judged != 2)  // (2: a tied pipeline judged anew, its last rows held)
-                if (const std::string r = set_rows(m, grid, eyes, isTied, tieWhy); !r.empty()) rows = r;
+                if (const std::string r = set_rows(m, grid, measEyes, isTied, tieWhy); !r.empty()) rows = r;
             if (held) continue;
             if (gs) cap.gridSlot = *gs;
             SkyMeasure avg;

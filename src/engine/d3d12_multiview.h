@@ -904,7 +904,7 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held = nullptr)
 // (the tests' controls) the old ways: 1 the chain by count, 2 the first grid of rays measured, 4 no check of the sky
 // reading another grid frame to frame, 8 the missing-stamp line by time; 0 none
 void sky_eye_old_for_tests(int ways);
-// (the tests) the next `n` frame counts' sky textures read as not told (an index copy not back)
+// (the tests) the next `n` frame counts' first sky pipeline's textures read as not told (an index copy not back)
 void sky_eye_miss_for_tests(int n);
 // (the tests) `n` new textures into the chain's hop 0 at once: whether its cap's line was said (the chain kept as it was)
 bool sky_eye_chain_cap_for_tests(int n);

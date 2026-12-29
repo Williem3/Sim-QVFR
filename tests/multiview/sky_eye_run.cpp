@@ -483,13 +483,16 @@ float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArray
 constexpr UINT kAceMapW = 91, kAceMapH = 73, kAceParaW = 64, kAceDispatches = 3, kAceVol = 16;
 
 struct AceOpts {
-    UINT reads = 0;          // the grid whose maps the sky reads
-    bool alternate = false;  // the sky reads grid 0's maps one frame, grid 1's the next
-    bool stall = false;      // no sky drawn for 4 s once (a loading screen), then the sky again
-    UINT sets = 3;           // sets of outputs in flight
-    int second = -1;         // a second sky pipeline reading this grid's maps (its own pass rows)
-    bool flip = false;       // the two sky pipelines' order swapped every frame
-    int missAt = -1;         // from this frame the sky's textures not told for 10 frame counts
+    UINT reads = 0;                   // the grid whose maps the sky reads
+    bool alternate = false;           // the sky reads grid 0's maps one frame, grid 1's the next
+    bool stall = false;               // no sky drawn for 4 s once (a loading screen), then the sky again
+    UINT sets = 3;                    // sets of outputs in flight
+    int second = -1;                  // a second sky pipeline reading this grid's maps (its own pass rows)
+    bool flip = false;                // the two sky pipelines' order swapped every frame
+    int missAt = -1;                  // from this frame the sky's textures not told for 10 frame counts
+    double turnFrom = 0, turnTo = 0;  // the head turning (degrees a second at 90 Hz), from one rate to the other
+    int lag = 0;        // the sky reads the grid of 0 this frame count, 1 the one before, 2 switching every 20 frames
+    int switchAt = -1;  // the sky reads grid 0 before this frame, grid 1 from it
 };
 struct AceRun {
     float rows[2][8] = {};  // the twins' rows at the end
@@ -618,21 +621,34 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     cb->Map(0, nullptr, reinterpret_cast<void**>(&m));
     std::memset(m, 0, static_cast<size_t>(bd.Width));
     float* pass = reinterpret_cast<float*>(m);
-    for (float* pb : {pass, pass + kPassBytes / 4}) {  // (the second sky's pass rows: the same eyes)
-        eye_rows(pb, sky_projection(eyes[0]), 5, 13);
-        eye_rows(pb, sky_projection(eyes[1]), 106, 110);
-    }
-    for (UINT d = 0; d < kAceDispatches; ++d) {
-        float* g = reinterpret_cast<float*>(m + 2 * kPassBytes + d * kGridBytes);
-        if (d < 2) {
-            const mv::SkyGrid gr = sky_grid_for(d == 0 ? grid0 : grid1, kAceMapW, kAceMapH, 2.0);
-            for (int c = 0; c < 3; ++c)
-                g[c] = static_cast<float>(gr.origin[c]), g[8 + c] = static_cast<float>(gr.dx[c]),
-                g[12 + c] = static_cast<float>(gr.dy[c]);
-        } else {
-            g[0] = 7, g[8] = 0.5f, g[13] = 0.25f, g[20] = 1, g[21] = 32;  // (row 5.x on: its paraboloid)
+    // The head's pose: the eyes' view rows and the grids' rays turned by `yaw` degrees about the vertical.
+    auto turn = [](double (&v)[3], double yaw) {
+        const double c = std::cos(yaw * 3.14159265358979 / 180), s = std::sin(yaw * 3.14159265358979 / 180);
+        const double x = v[0], z = v[2];
+        v[0] = c * x + s * z, v[2] = -s * x + c * z;
+    };
+    auto pose = [&](double yaw) {
+        for (float* pb : {pass, pass + kPassBytes / 4}) {  // (the second sky's pass rows: the same eyes)
+            for (int e = 0; e < 2; ++e) {
+                mv::SkyEyeProjection pr = sky_projection(eyes[e]);
+                for (auto& row : pr.view) turn(row, yaw);
+                eye_rows(pb, pr, e ? 106 : 5, e ? 110 : 13);
+            }
         }
-    }
+        for (UINT d = 0; d < kAceDispatches; ++d) {
+            float* g = reinterpret_cast<float*>(m + 2 * kPassBytes + d * kGridBytes);
+            if (d < 2) {
+                mv::SkyGrid gr = sky_grid_for(d == 0 ? grid0 : grid1, kAceMapW, kAceMapH, 2.0);
+                turn(gr.origin, yaw), turn(gr.dx, yaw), turn(gr.dy, yaw);
+                for (int c = 0; c < 3; ++c)
+                    g[c] = static_cast<float>(gr.origin[c]), g[8 + c] = static_cast<float>(gr.dx[c]),
+                    g[12 + c] = static_cast<float>(gr.dy[c]);
+            } else {
+                g[0] = 7, g[8] = 0.5f, g[13] = 0.25f, g[20] = 1, g[21] = 32;  // (row 5.x on: its paraboloid)
+            }
+        }
+    };
+    pose(0);
     const float verts[kVerts * 3] = {-3, -3, 1, 3, -3, 1, -3, 3, 1, 3, -3, 1, 3, 3, 1, -3, 3, 1};
     std::memcpy(m + 2 * kPassBytes + kAceDispatches * kGridBytes, verts, sizeof(verts));
     // Descriptors: each set and dispatch's four UAVs (its table), then each one's two 2D maps as SRVs (the sky's).
@@ -668,11 +684,16 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
     auto record = [&](int frame) {
         const UINT set = static_cast<UINT>(frame) % kAceSets;
-        const UINT reads = ao.alternate ? static_cast<UINT>(frame) % 2 : ao.reads;  // (the grid the sky reads)
-        const UINT k = set * kAceDispatches + reads;
+        const UINT reads = ao.alternate       ? static_cast<UINT>(frame) % 2
+                           : ao.switchAt >= 0 ? (frame >= ao.switchAt ? 1u : 0u)
+                                              : ao.reads;  // (the grid the sky reads)
+        const int lagNow = frame < 1 ? 0 : ao.lag == 2 ? (frame / 20) % 2 : ao.lag;
+        const UINT readSet =
+            static_cast<UINT>(frame - lagNow) % kAceSets;  // (its frame count's set, or the one before)
+        const UINT k = readSet * kAceDispatches + reads;
         const uint32_t idx[2] = {k * 2, k * 2 + 1};
         std::memcpy(m + 89 * 16, idx, sizeof(idx));  // (the queue is idle: the last frame waited for)
-        const UINT k2 = ao.second >= 0 ? set * kAceDispatches + static_cast<UINT>(ao.second) : k;
+        const UINT k2 = ao.second >= 0 ? readSet * kAceDispatches + static_cast<UINT>(ao.second) : k;
         const uint32_t idx2[2] = {k2 * 2, k2 * 2 + 1};
         std::memcpy(m + kPassBytes + 89 * 16, idx2, sizeof(idx2));
         ID3D12GraphicsCommandList* l = r.list.Get();
@@ -728,13 +749,21 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     g.box = 0.5;
     mv::set_focus_textures(true);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    for (int f = 0; f < 200000 && (f < 120 || f < ao.missAt + 40 || std::chrono::steady_clock::now() < until); ++f) {
+    double yaw = 0;
+    for (int f = 0; f < 200000 && (f < 120 || f < ao.missAt + 40 || f < ao.switchAt + 120 ||
+                                   std::chrono::steady_clock::now() < until);
+         ++f) {
         if (ao.stall && f == 150) {  // (a loading screen: frames go on, no sky drawn, then the sky again)
             const auto back = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             while (std::chrono::steady_clock::now() < back) {
                 mv::frame_from(g, 2.0, 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
+        }
+        if (ao.turnFrom != 0 || ao.turnTo != 0) {  // (a turn ramping from one rate to the other over 400 frames)
+            const double rate = ao.turnFrom + (ao.turnTo - ao.turnFrom) * std::min(1.0, f / 400.0);
+            yaw += rate / 90.0;
+            pose(yaw);
         }
         if (f == ao.missAt) {
             float h[2][8];
@@ -997,7 +1026,9 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                         differ.rows[0][0], differ.rows[1][0], said, differOk ? "PASS" : "CHECK");
             check(differOk, "sky eye fix: two sky pipelines on different grids keep the game's sky");
             const AceRun flipDiffer = two(0, true, 0, said);
-            const bool flipDifferOk = flipDiffer.rows[0][0] == 0.0f && flipDiffer.rows[1][0] == 0.0f && said > 0;
+            // (said once an episode: the run before's episode may go on; the rows line then still names it)
+            const bool flipDifferOk = flipDiffer.rows[0][0] == 0.0f && flipDiffer.rows[1][0] == 0.0f &&
+                                      (said > 0 || log_last("sky eye fix: rows: ").find(kDiffer) != std::string::npos);
             std::printf(
                 "d3d12 multiview gate sky eye fix two skies different grids order flipping: rows %g %g, said "
                 "%d -> %s\n",
@@ -1030,6 +1061,72 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 "%s\n",
                 b.missDropped, b.missDropped > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
             check(b.remappedBefore && b.missDropped > 0, "sky eye fix: the control drops to the game's read");
+        }
+        // The head turning 100 to 300 degrees a second, the grid from this count, the one before, and switching: no
+        // change seen, the fix on; today's check (edges in the eyes now) does see changes. A real change is seen.
+        {
+            const char* kChanged = "the sky's grid changed";
+            const char* kBack = "the sky's grid changes back and forth";
+            auto turning = [&](int lag, int ways, int& said) {
+                AceOpts o;
+                o.reads = 1, o.turnFrom = 100, o.turnTo = 300, o.lag = lag;
+                mv::sky_eye_old_for_tests(ways);
+                const int c0 = log_count(kChanged), b0 = log_count(kBack);
+                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                mv::sky_eye_old_for_tests(0);
+                said = log_count(kChanged) - c0 + log_count(kBack) - b0;
+                return a;
+            };
+            const char* kLag[3] = {"this frame count's", "the count before's", "switching between the two"};
+            for (int lag = 0; lag < 3; ++lag) {
+                int said = 0;
+                const AceRun a = turning(lag, 0, said);
+                const bool turnOk = said == 0 && a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix head turning, %s grid: changes said %d, rows %g %g -> %s\n",
+                    kLag[lag], said, a.rows[0][0], a.rows[1][0], turnOk ? "PASS" : "CHECK");
+                check(turnOk, "sky eye fix: a turning head is no change of the sky's grid");
+            }
+            int said = 0;
+            (void)turning(2, 256, said);
+            std::printf(
+                "d3d12 multiview gate sky eye fix head turning control: edges in the eyes now, changes said %d "
+                "-> %s\n",
+                said, said > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(said > 0, "sky eye fix: the control takes a turn for a change");
+            AceOpts real;
+            real.switchAt = 200;
+            const int c0 = log_count(kChanged);
+            const AceRun a = sky_ace_run(r, uneven, centre, left, real);
+            const int seen = log_count(kChanged) - c0;
+            const bool realOk = seen > 0 && a.rows[1][0] != 0.0f;
+            std::printf(
+                "d3d12 multiview gate sky eye fix real change: the centre's grid to the left eye's, said %d, rows "
+                "%g %g -> %s\n",
+                seen, a.rows[0][0], a.rows[1][0], realOk ? "PASS" : "CHECK");
+            check(realOk, "sky eye fix: a real change of the sky's grid is seen");
+        }
+        // The first sky pipeline not told, a second on the same grid: no "different grids" said.
+        {
+            const char* kDiffer = "the sky's pipelines read different grids' maps";
+            AceOpts o;
+            o.reads = 1, o.second = 1, o.missAt = 300;
+            const int d0 = log_count(kDiffer);
+            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+            const int said = log_count(kDiffer) - d0;
+            std::printf("d3d12 multiview gate sky eye fix first not told: differ said %d, frames dropped %d -> %s\n",
+                        said, a.missDropped, said == 0 && a.missDropped == 0 ? "PASS" : "CHECK");
+            check(said == 0 && a.missDropped == 0, "sky eye fix: nothing compared with a first pipeline not told");
+            mv::sky_eye_old_for_tests(512);
+            const int d1 = log_count(kDiffer);
+            (void)sky_ace_run(r, uneven, centre, left, o);
+            mv::sky_eye_old_for_tests(0);
+            const int saidOld = log_count(kDiffer) - d1;
+            std::printf(
+                "d3d12 multiview gate sky eye fix first not told control: compared anyway, differ said %d -> "
+                "%s\n",
+                saidOld, saidOld > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(saidOld > 0, "sky eye fix: the control says different grids");
         }
         // More sets in flight than the chain's 4 frame counts: still measured.
         {
