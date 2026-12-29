@@ -412,12 +412,14 @@ void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff 
              why ? why : "nothing upscales the focus views", asked * 100.0, g.focusW, g.focusH);
 }
 // [experiment] ace_multiview_focus_hold_size (live, 1 by default): while a size that needs focus textures settles, the
-// size drawn before kept (focus_hold_logic.h); 0: slice 1's capped size meanwhile, as before.
+// size drawn before kept (focus_hold_logic.h); 0: slice 1's capped size meanwhile, as before. In force only once the
+// mod read the size to come this session (focus_size_next): a mod that never asks keeps the capped size, as before.
 std::atomic<bool> focusHoldSize{true};
-// The size the core draws once the change in progress settles (focus_size_next): w, h, ow, oh, and whether one is
-// pending; the last frame's slice-1 size (the hold's).
+// The size the core draws once the change in progress settles (focus_size_next): w, h, ow, oh, and the answer (0
+// settled, 1 pending, 2 held: nothing to make now, not settled); the last frame's slice-1 size (the hold's).
 std::atomic<uint64_t> focusNextIn{0}, focusNextOut{0};
-std::atomic<bool> focusNextPending{false};
+std::atomic<int> focusNextState{0};
+std::atomic<bool> focusNextAsked{false}, focusSessionNew{false};
 FocusDrawn focusLastSlice;
 std::atomic<uint64_t> focusHeldFrames{0};
 std::atomic<uint64_t> focusDrawnForTests{0};  // (the last frame's drawn size, capped, in focus textures)
@@ -489,6 +491,8 @@ void comp_frame(Geometry& g) {
                 static_cast<unsigned long long>(nowEpoch), pending.why);
         }
     }
+    if (focusSessionNew.exchange(false, std::memory_order_relaxed)) focusLastSlice = {};  // (a new session's)
+    if (!opts.focusTextures || !device) focusNextState.store(0, std::memory_order_relaxed), focusLastSlice = {};
     if (!opts.focusTextures) {
         compDropFirst.on = false;  // (a drop-first wait ends with them: nothing to make)
         compDropHold.store(false, std::memory_order_relaxed);
@@ -566,6 +570,7 @@ void comp_frame(Geometry& g) {
     } else if (!msaa) {
         compMsaaSaid = false;
     }
+    bool refusedHere = false;                 // (the asked size refused: not settled, a change may still come)
     if (const char* refused = compRefused) {  // (all or nothing: one look for the whole frame's focus views)
         if (!need || w != compRefusedW || h != compRefusedH) {
             compRefused = nullptr;  // (another asked size: tried again)
@@ -582,7 +587,7 @@ void comp_frame(Geometry& g) {
                 comp_say(false, text, g, aW, aH, compNow.get(), false, atlasRooms);
             }
             if (compNow) comp_drop();
-            need = false;
+            need = false, refusedHere = true;
             if (liveWantsSet) liveSetWhy = refused;
         }
     }
@@ -778,11 +783,19 @@ void comp_frame(Geometry& g) {
         compDropHold.store(false, std::memory_order_relaxed);
     }
     {  // (the size the core draws once this settles, for the mod's upscaler to make ready: focus_size_next)
-        const bool next = need && !compRefused && !(compPlan.failed && compPlan.failW == w && compPlan.failH == h) &&
-                             (!compNow || compNow->focusW != w || compNow->focusH != h || compNow->outW != outW ||
-                              compNow->outH != outH);
-        focusNextPending.store(next, std::memory_order_relaxed);
-        if (next) {
+        const bool other = need && (!compNow || compNow->focusW != w || compNow->focusH != h || compNow->outW != outW ||
+                                    compNow->outH != outH);
+        int next = refusedHere ? 2 : 0;
+        // (held, nothing made ahead: refused, failed and retried, or video memory short, the old set let go first:
+        // the switch's own memory rule, so nothing is made beside both sets)
+        if (other)
+            next = compPlan.failed && compPlan.failW == w && compPlan.failH == h ? 2
+                   : compDropFirst.on                                            ? 2
+                   : memoryShort(compNow ? set_bytes_at(compNow->bytes, compNow->focusW, compNow->focusH, w, h) : 0)
+                       ? 2
+                       : 1;
+        focusNextState.store(next, std::memory_order_relaxed);
+        if (next == 1) {
             focusNextIn.store(uint64_t{w} << 32 | h, std::memory_order_relaxed);
             focusNextOut.store(uint64_t{outW} << 32 | outH, std::memory_order_relaxed);
         }
@@ -792,6 +805,15 @@ void comp_frame(Geometry& g) {
     hf.need = need, hf.haveSet = compNow != nullptr, hf.keep = a == TexAction::kKeep, hf.failed = compPlan.failed;
     hf.refused = compRefused != nullptr, hf.capped = g.capped, hf.eyeW = g.eyeW, hf.eyeH = g.eyeH;
     hf.box = g.box, hf.boxY = g.boxY;
+    if (!focusNextAsked.load(std::memory_order_relaxed) && focus_hold_old(hf, focusLastSlice)) {
+        static bool saidNotAsked = false;  // (once: the mod doesn't know about the size to come)
+        if (!std::exchange(saidNotAsked, true))
+            logf(
+                "d3d12 multiview: focus textures: settling: hold size not in force: the mod hasn't read the size to "
+                "come (focus_size_next) this session: slice 1's capped %ux%u meanwhile, as before",
+                g.focusW, g.focusH);
+        hf.key = false;
+    }
     if (focus_hold_old(hf, focusLastSlice)) {
         static uint64_t saidFor = 0;  // (once a change: the asked size)
         if (const uint64_t key = uint64_t{w} << 32 | h; std::exchange(saidFor, key) != key)
@@ -803,7 +825,8 @@ void comp_frame(Geometry& g) {
         g.focusW = focusLastSlice.w, g.focusH = focusLastSlice.h, g.capped = false;
         focusHeldFrames.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!compNow) focusLastSlice = {true, g.focusW, g.focusH, g.eyeW, g.eyeH, g.box, g.boxY};
+    // (a set in use: its size drawn, the slice-1 size before it no longer the one to keep)
+    focusLastSlice = compNow ? FocusDrawn{} : FocusDrawn{true, g.focusW, g.focusH, g.eyeW, g.eyeH, g.box, g.boxY};
     if (compNow) {
         g.focusW = compNow->focusW;
         g.focusH = compNow->focusH;
@@ -830,12 +853,23 @@ void comp_frame(Geometry& g) {
                                      : UpscaleOff::kNone);
 }
 
-bool focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh) {
-    const bool pending = focusNextPending.load(std::memory_order_relaxed);
+int focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh) {
+    if (!focusNextAsked.exchange(true, std::memory_order_relaxed))
+        logf(
+            "d3d12 multiview: focus textures: the mod reads the size to come (focus_size_next): the size before kept "
+            "while a new one settles from here (ace_multiview_focus_hold_size=%d)",
+            focusHoldSize.load(std::memory_order_relaxed) ? 1 : 0);
+    const int state = focusNextState.load(std::memory_order_relaxed);
+    const bool pending = state == 1;
     const uint64_t in = focusNextIn.load(std::memory_order_relaxed), out = focusNextOut.load(std::memory_order_relaxed);
     w = pending ? static_cast<uint32_t>(in >> 32) : 0, h = pending ? static_cast<uint32_t>(in) : 0;
     ow = pending ? static_cast<uint32_t>(out >> 32) : 0, oh = pending ? static_cast<uint32_t>(out) : 0;
-    return pending;
+    return state;
+}
+void focus_hold_session() {
+    focusNextAsked.store(false, std::memory_order_relaxed);
+    focusNextState.store(0, std::memory_order_relaxed);
+    focusSessionNew.store(true, std::memory_order_relaxed);
 }
 void set_focus_hold_size(bool on) {
     if (focusHoldSize.exchange(on, std::memory_order_relaxed) != on)

@@ -338,7 +338,7 @@ const LivePlan* live_plan_of(ListState& s, bool compute) {
     ReleaseSRWLockExclusive(&livePipesLock);
     return k.plan.get();
 }
-uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va);                                       // (below)
+uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va, uint8_t* heap = nullptr);  // (below)
 // Our copy of `src` for this list and parameter (the patch recorded here, at the eyes' first call that reads it: on the
 // GPU at the same point the game's call reads the game's, so it sees the values the game's call sees, whenever and
 // however the game wrote them). Reused for later eye calls of the list until a copy in it writes that buffer again
@@ -356,7 +356,8 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
     }
     // (the patch reads p.rows rows at src: never past the game's buffer; a shorter one patched as far as it goes when
     // every row a rule names lies in it)
-    uint64_t left = live_buffer_left(src);
+    uint8_t heap = 0;  // (its heap type, 0: not known; only a buffer seen made, with its whole range)
+    uint64_t left = live_buffer_left(src, &heap);
     uint32_t declared = 0;
     if (!left) {  // (a buffer not seen made: bounded by what the bound shaders declare, which the game must back)
         AcquireSRWLockShared(&livePipesLock);
@@ -405,7 +406,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         c[9 + 2 * i] = p.ops[i].packedSource();
     }
     // ([experiment] ace_multiview_live_patch_ahead: an upload heap's source patched in our list before the game's)
-    if (D3D12_GPU_VIRTUAL_ADDRESS ahead = 0; live_ahead_patch(l, s, src, rows, c, slots, ahead)) {
+    if (D3D12_GPU_VIRTUAL_ADDRESS ahead = 0; live_ahead_patch(l, s, src, heap, rows, c, slots, ahead)) {
         if (k.plans.empty() || k.plans.back() != k.plan) k.plans.push_back(k.plan);
         k.uses.push_back({src, ahead, &p, rows});
         liveCopies.fetch_add(1, std::memory_order_relaxed);
@@ -467,10 +468,21 @@ void live_written(ListState& s, ID3D12Resource* dst, UINT64 offset, UINT64 bytes
     liveCopiesStale.fetch_add(was - uses.size(), std::memory_order_relaxed);
 }
 SRWLOCK liveBufLock = SRWLOCK_INIT;
+// Each buffer's heap type by the start of its liveBufs range (the patches ahead: live_ahead.cpp), forgotten with it.
+std::unordered_map<D3D12_GPU_VIRTUAL_ADDRESS, uint8_t> liveBufHeaps;
 void live_buffer_forget(const void* buffer, uint64_t va) {
     AcquireSRWLockExclusive(&liveBufLock);
-    if (const auto it = liveBufs.find(va); it != liveBufs.end() && it->second.buffer == buffer) liveBufs.erase(it);
+    if (const auto it = liveBufs.find(va); it != liveBufs.end() && it->second.buffer == buffer) {
+        liveBufs.erase(it);
+        liveBufHeaps.erase(va);
+    }
     ReleaseSRWLockExclusive(&liveBufLock);
+}
+// (liveBufLock held) [lo, hi) taken by a newer buffer: every range it overlaps forgotten.
+void live_buffer_clear(D3D12_GPU_VIRTUAL_ADDRESS lo, D3D12_GPU_VIRTUAL_ADDRESS hi) {
+    auto it = liveBufs.lower_bound(lo);
+    if (it != liveBufs.begin() && std::prev(it)->second.end > lo) --it;
+    while (it != liveBufs.end() && it->first < hi) liveBufHeaps.erase(it->first), it = liveBufs.erase(it);
 }
 void live_buffer_made(void* out, const D3D12_RESOURCE_DESC* desc) {
     if (!opts.liveEyes || !out || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !desc->Width) return;
@@ -478,19 +490,33 @@ void live_buffer_made(void* out, const D3D12_RESOURCE_DESC* desc) {
     if (FAILED(static_cast<IUnknown*>(out)->QueryInterface(IID_PPV_ARGS(&r)))) return;
     const D3D12_GPU_VIRTUAL_ADDRESS lo = r->GetGPUVirtualAddress(), hi = lo + desc->Width;
     if (!lo) return;
+    // (kept only with its sentinel: a range never forgotten could be read for a newer buffer at its address)
+    const bool watched = attach_sentinel(r.Get(), kKindLiveBuf, lo);
     AcquireSRWLockExclusive(&liveBufLock);
-    auto it = liveBufs.lower_bound(lo);
-    if (it != liveBufs.begin() && std::prev(it)->second.end > lo) --it;
-    while (it != liveBufs.end() && it->first < hi) it = liveBufs.erase(it);
-    liveBufs[lo] = {hi, r.Get()};
+    live_buffer_clear(lo, hi);
+    if (watched) liveBufs[lo] = {hi, r.Get()};
     ReleaseSRWLockExclusive(&liveBufLock);
-    attach_sentinel(r.Get(), kKindLiveBuf, lo);
 }
-uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va) {
+void live_buffer_heap(void* out, const D3D12_RESOURCE_DESC* desc, D3D12_HEAP_TYPE type) {
+    if (!opts.liveEyes || !out || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !desc->Width) return;
+    ComPtr<ID3D12Resource> r;
+    if (FAILED(static_cast<IUnknown*>(out)->QueryInterface(IID_PPV_ARGS(&r)))) return;
+    const D3D12_GPU_VIRTUAL_ADDRESS lo = r->GetGPUVirtualAddress();
+    AcquireSRWLockExclusive(&liveBufLock);
+    if (const auto it = liveBufs.find(lo); lo && it != liveBufs.end() && it->second.buffer == r.Get())
+        liveBufHeaps[lo] = static_cast<uint8_t>(type);  // (its range as live_buffer_made kept it)
+    ReleaseSRWLockExclusive(&liveBufLock);
+}
+uint64_t live_buffer_left(D3D12_GPU_VIRTUAL_ADDRESS va, uint8_t* heap) {
     uint64_t left = 0;
+    if (heap) *heap = 0;
     AcquireSRWLockShared(&liveBufLock);
     auto it = liveBufs.upper_bound(va);
-    if (it != liveBufs.begin() && (--it)->second.end > va) left = it->second.end - va;
+    if (it != liveBufs.begin() && (--it)->second.end > va) {
+        left = it->second.end - va;
+        if (heap)
+            if (const auto h = liveBufHeaps.find(it->first); h != liveBufHeaps.end()) *heap = h->second;
+    }
     ReleaseSRWLockShared(&liveBufLock);
     return left;
 }
@@ -670,4 +696,17 @@ void live_unbind(List* l, bool compute, const LiveBound& b) {
 }
 
 }  // namespace impl
+
+int live_ahead_heap_for_tests(uint64_t va, uint64_t bytes) {
+    uint8_t heap = 0;
+    return impl::live_buffer_left(va, &heap) >= bytes ? heap : 0;
+}
+void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType) {
+    AcquireSRWLockExclusive(&impl::liveBufLock);
+    impl::live_buffer_clear(va, va + bytes);
+    impl::liveBufs[va] = {va + bytes, nullptr};
+    impl::liveBufHeaps[va] = static_cast<uint8_t>(heapType);
+    ReleaseSRWLockExclusive(&impl::liveBufLock);
+}
+
 }  // namespace simqvfr::mv12

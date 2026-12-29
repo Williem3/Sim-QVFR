@@ -1,7 +1,9 @@
 // [experiment] ace_multiview_live_patch_ahead: a live constant patch whose source is in an upload heap made in a list of
 // ours before the game's list. The by-pixel compute pass of live_dispatch_gate, its rows patched, at 50%: the pixels
 // the same with the key off and on, the CPU writing the source after the list is recorded; the list executed twice
-// with new values between; two lists in one ExecuteCommandLists. Control: our list run after the game's.
+// with new values between; two lists in one ExecuteCommandLists; the key turned on mid-recording (that list in place);
+// a default-heap source (in place); a released upload buffer's range forgotten, a newer buffer's taking its place.
+// Control: our list run after the game's; a range noted without a sentinel stays (as the map before it did).
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/logic_pure.h"
 #include "multiview/warp_shared_logic.h"
@@ -92,9 +94,12 @@ void live_ahead_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
                                             {cpuHeap->GetCPUDescriptorHandleForHeapStart().ptr + i * step});
     }
     // The game's pass on list `i` (its texture and buffer): the sentinel cleared, the dispatch reading its rows.
-    auto record = [&](int i, ID3D12GraphicsCommandList* l, ID3D12CommandAllocator* a) {
+    // (mid: run right after the list's reset, before its pass; src: the buffer the pass reads, cb[i] by default)
+    auto record = [&](int i, ID3D12GraphicsCommandList* l, ID3D12CommandAllocator* a,
+                      const std::function<void()>& mid = {}, ID3D12Resource* src = nullptr) {
         a->Reset();
         l->Reset(a, pso.Get());
+        if (mid) mid();
         ID3D12DescriptorHeap* heaps[] = {heap.Get()};
         l->SetDescriptorHeaps(1, heaps);
         const D3D12_GPU_DESCRIPTOR_HANDLE gpu{heap->GetGPUDescriptorHandleForHeapStart().ptr + i * step};
@@ -106,7 +111,7 @@ void live_ahead_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         ub.UAV.pResource = tex[i].Get();
         l->ResourceBarrier(1, &ub);
         l->SetComputeRootSignature(root.Get());
-        l->SetComputeRootConstantBufferView(0, cb[i]->GetGPUVirtualAddress());
+        l->SetComputeRootConstantBufferView(0, (src ? src : cb[i].Get())->GetGPUVirtualAddress());
         l->SetComputeRootDescriptorTable(1, gpu);
         l->Dispatch(kAtlasW / 8, kEye / 8, 1);
         l->ResourceBarrier(1, &ub);
@@ -202,9 +207,85 @@ void live_ahead_gate(Run& r, const mv::Geometry& g, const std::function<int(cons
         static_cast<unsigned long long>(on.upload), off.errs, on.errs, same ? "PASS" : "CHECK");
     check(same,
           "live ahead: the same pixels both ways (a source written after recording, a list run twice, two lists)");
+    // The key turned on mid-recording: that list in place whole (the same pixels, nothing ahead).
+    uint64_t a0 = 0, i0 = 0, p0 = 0, u0 = 0, a1 = 0, i1 = 0, p1 = 0, u1 = 0;
+    mv::set_live_patch_ahead(false);
+    mv::live_ahead_counts(a0, i0, p0, u0);
+    mv::frame_from(g, 3.0, 0);
+    record(0, list2.Get(), alloc2.Get(), [] { mv::set_live_patch_ahead(true); });
+    source(0, 1.0f);
+    submit({list2.Get()});
+    const int midWrong = wrong(0, 1.0f);
+    mv::live_ahead_counts(a1, i1, p1, u1);
+    const bool midOk = midWrong == 0 && a1 == a0 && i1 > i0;
+    std::printf("d3d12 multiview gate live-ahead key on mid-recording: wrong=%d, ahead=%llu, in place=%llu -> %s\n",
+                midWrong, static_cast<unsigned long long>(a1 - a0), static_cast<unsigned long long>(i1 - i0),
+                midOk ? "PASS" : "CHECK");
+    check(midOk, "live ahead: a recording begun with the key off stays in place when it is turned on mid-way");
+    // A default-heap source (filled before, read as constants): in place with the key on, the same pixels.
+    const D3D12_HEAP_PROPERTIES defBuf{D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> cbDef;
+    r.device->CreateCommittedResource(&defBuf, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                      IID_PPV_ARGS(&cbDef));
+    int defWrong = -1;
+    if (cbDef) {
+        source(0, 2.0f);
+        alloc3->Reset();
+        list3->Reset(alloc3.Get(), nullptr);
+        list3->CopyBufferRegion(cbDef.Get(), 0, cb[0].Get(), 0, 256);
+        D3D12_RESOURCE_BARRIER tb{};
+        tb.Transition = {cbDef.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER};
+        list3->ResourceBarrier(1, &tb);
+        list3->Close();
+        submit({list3.Get()});
+        mv::live_ahead_counts(a0, i0, p0, u0);
+        mv::frame_from(g, 3.0, 0);
+        record(0, list2.Get(), alloc2.Get(), {}, cbDef.Get());
+        source(0, 7.0f);  // (the upload buffer changed after: the default copy's values still read)
+        submit({list2.Get()});
+        defWrong = wrong(0, 2.0f);
+        mv::live_ahead_counts(a1, i1, p1, u1);
+    }
+    const bool defOk = defWrong == 0 && a1 == a0 && i1 > i0;
+    std::printf("d3d12 multiview gate live-ahead default source: wrong=%d, ahead=%llu, in place=%llu -> %s\n", defWrong,
+                static_cast<unsigned long long>(a1 - a0), static_cast<unsigned long long>(i1 - i0),
+                defOk ? "PASS" : "CHECK");
+    check(defOk, "live ahead: a default-heap source stays in place with the key on");
+    mv::set_live_patch_ahead(false);
+    errors("live ahead mid-recording and default source");
+    // A released upload buffer's range forgotten (its sentinel); a newer default buffer at its address (injected: the
+    // address a newer buffer may take) and one overlapping it: never read as upload.
+    ComPtr<ID3D12Resource> gone;
+    r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      IID_PPV_ARGS(&gone));
+    const uint64_t va = gone ? gone->GetGPUVirtualAddress() : 0;
+    const int alive = va ? mv::live_ahead_heap_for_tests(va, 16) : -1;
+    gone.Reset();
+    const int freed = va ? mv::live_ahead_heap_for_tests(va, 16) : -1;
+    mv::live_buffer_note_for_tests(va, 256, D3D12_HEAP_TYPE_DEFAULT);
+    const int newer = mv::live_ahead_heap_for_tests(va, 16);
+    mv::live_buffer_note_for_tests(va, 256, D3D12_HEAP_TYPE_UPLOAD);
+    mv::live_buffer_note_for_tests(va + 128, 256, D3D12_HEAP_TYPE_DEFAULT);  // (newer, over the upload range's end)
+    const int overlapped = mv::live_ahead_heap_for_tests(va, 16), past = mv::live_ahead_heap_for_tests(va + 200, 16);
+    const bool forgetOk = alive == D3D12_HEAP_TYPE_UPLOAD && freed == 0 && newer == D3D12_HEAP_TYPE_DEFAULT &&
+                          overlapped == 0 && past == D3D12_HEAP_TYPE_DEFAULT;
+    std::printf(
+        "d3d12 multiview gate live-ahead heaps: upload alive=%d, released=%d, a default one at its address=%d, an "
+        "upload one overlapped by a newer default one=%d (the newer's=%d) -> %s\n",
+        alive, freed, newer, overlapped, past, forgetOk ? "PASS" : "CHECK");
+    check(forgetOk, "live ahead: a released buffer's heap forgotten, a newer one's taking its place");
+    // Control: a range noted without a sentinel (as the map before kept every one): still upload after its "release".
+    mv::live_buffer_note_for_tests(va, 256, D3D12_HEAP_TYPE_UPLOAD);
+    const int kept = mv::live_ahead_heap_for_tests(va, 16);
+    std::printf("d3d12 multiview gate live-ahead heaps control: a range never forgotten reads %d -> %s\n", kept,
+                kept == D3D12_HEAP_TYPE_UPLOAD ? "FAIL as it must" : "CHECK");
+    check(kept == D3D12_HEAP_TYPE_UPLOAD, "live ahead: the control: a range not forgotten still reads upload");
+    mv::live_buffer_note_for_tests(va, 384, 0);  // (the tests' ranges: not known from here)
     const bool said = !log_last_here("live eyes: patches by source last second:").empty() ||
                       log_count("live eyes: patches by source last second:") > 0;
     // Control: our list after the game's: the game's pass reads our slot before it's written (a scale never seen).
+    mv::set_live_patch_ahead(true);  // (the cases above left it off)
     mv::live_ahead_after_for_tests(true);
     mv::frame_from(g, 3.0, 0);
     record(0, list2.Get(), alloc2.Get());

@@ -1395,7 +1395,7 @@ static int32_t mv12_live_upscaler_scope(void* list, int32_t open) {
 static int32_t mv12_focus_size_next(uint32_t out[4]) {
     if (!out) return 0;
     try {
-        return mv12::focus_size_next(out[0], out[1], out[2], out[3]) ? 1 : 0;
+        return mv12::focus_size_next(out[0], out[1], out[2], out[3]);
     } catch (...) {
         out[0] = out[1] = out[2] = out[3] = 0;
         return 0;

@@ -804,24 +804,23 @@ void d3d12_multiview_append() {
     }
     {  // The size to come (appended 2026-12-28): focus_size_next after live_upscaler_scope, the table's new end. A
         // core's table cut before it (every core up to live_upscaler_scope) doesn't reach it: the mod's helper answers
-        // none pending, and the mod makes its features at the first call that asks, as before. With nothing started
-        // the entry answers 0, its sizes 0.
+        // -1 (no entry), and the mod makes its features at the first call that asks, after its rest, as before. With
+        // nothing started the entry answers 0, its sizes 0.
         SqvfrD3D12MultiView olderCore = *t;
         olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_size_next));
         uint32_t olderOut[4] = {9, 9, 9, 9}, idleOut[4] = {9, 9, 9, 9};
-        const bool olderPending = sqvfr::focus_size_next(&olderCore, olderOut);
+        const int32_t olderAnswer = sqvfr::focus_size_next(&olderCore, olderOut);
         const bool olderZero = !olderOut[0] && !olderOut[1] && !olderOut[2] && !olderOut[3];
         const int32_t idle = t->focus_size_next ? t->focus_size_next(idleOut) : -1;
         const bool idleZero = !idleOut[0] && !idleOut[1] && !idleOut[2] && !idleOut[3];
         const bool appended = offsetof(SqvfrD3D12MultiView, focus_size_next) + sizeof(t->focus_size_next) ==
                               sizeof(SqvfrD3D12MultiView);
         const int32_t nullOut = t->focus_size_next ? t->focus_size_next(nullptr) : -1;
-        const bool ok = !olderPending && olderZero && idle == 0 && idleZero && nullOut == 0 && appended;
+        const bool ok = olderAnswer == -1 && olderZero && idle == 0 && idleZero && nullOut == 0 && appended;
         std::printf(
-            "mod_api gate focus-size-next: older core pending=%d (sizes 0=%d), this core idle=%d (sizes 0=%d), null "
+            "mod_api gate focus-size-next: older core answer=%d (sizes 0=%d), this core idle=%d (sizes 0=%d), null "
             "out=%d, appended=%d -> %s\n",
-            olderPending ? 1 : 0, olderZero ? 1 : 0, idle, idleZero ? 1 : 0, nullOut, appended ? 1 : 0,
-            ok ? "PASS" : "CHECK");
+            olderAnswer, olderZero ? 1 : 0, idle, idleZero ? 1 : 0, nullOut, appended ? 1 : 0, ok ? "PASS" : "CHECK");
         check(ok, "d3d12_multiview: focus_size_next appended after live_upscaler_scope; an older core answers none");
         const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::focus_size_next);
         std::printf("mod_api gate focus-size-next control: this core's table reaches=%d -> %s\n", wholeReaches ? 1 : 0,

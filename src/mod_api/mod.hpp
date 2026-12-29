@@ -189,14 +189,16 @@ inline const SqvfrD3D12MultiView* d3d12_multiview(const SqvfrHost* host) {
                : nullptr;
 }
 // The size the core will draw each focus view at once its change in progress settles (SqvfrD3D12MultiView::
-// focus_size_next, appended 2026-12-28): drawn w, h, output ow, oh in `out`. False (0s): none pending, or a core
-// without the entry.
-inline bool focus_size_next(const SqvfrD3D12MultiView* t, uint32_t (&out)[4]) {
+// focus_size_next, appended 2026-12-28): drawn w, h, output ow, oh in `out`. 1 pending; 0 settled; 2 nothing to make
+// now but not settled (keep your rest); -1 a core without the entry (0s in `out` but for 1).
+inline int32_t focus_size_next(const SqvfrD3D12MultiView* t, uint32_t (&out)[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;
     if (!t || t->size < offsetof(SqvfrD3D12MultiView, focus_size_next) + sizeof(t->focus_size_next) ||
         !t->focus_size_next)
-        return false;
-    return t->focus_size_next(out) == 1;
+        return -1;
+    const int32_t r = t->focus_size_next(out);
+    if (r != 1) out[0] = out[1] = out[2] = out[3] = 0;
+    return r;
 }
 // Whether a texture (any interface of it) was widened by the rule, its sizes in `out` (SqvfrHost::texture_widened).
 // False: not widened, or a core without the entry.

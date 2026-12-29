@@ -877,8 +877,11 @@ typedef struct SqvfrD3D12MultiView {
     /* Appended to ABI 1 (2026-12-28): the size the core will draw each focus view at once the change in progress
      * settles (a size or mode it was sent, focus textures to be made): out[0] x out[1] drawn, out[2] x out[3] its
      * output (equal without an upscale below it). 1: such a change is pending, the size before still drawn
-     * meanwhile; 0: none (out all 0), the size drawn now is the one to come. Lets your upscaler make what that size
-     * needs before the core draws it. Any thread. A core before it: no entry (make it at the first call that asks). */
+     * meanwhile; 0: none (out all 0), the size drawn now is the one to come; 2: none to make now (out all 0) but not
+     * settled either (the focus textures refused, failed and tried again, or video memory short): keep your own
+     * rest. Lets your upscaler make what that size needs before the core draws it. Any thread. A mod's first call
+     * also puts the core's hold of the size before in force (ace_multiview_focus_hold_size). A core before it: no
+     * entry (make it at the first call that asks). */
     int32_t (*focus_size_next)(uint32_t out[4]);
 } SqvfrD3D12MultiView;
 

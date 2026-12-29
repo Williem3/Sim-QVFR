@@ -433,7 +433,8 @@ struct StrictDlss {
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
     bool probe = false;               // [experiment] ace_focus_dlss_probe (off by default): optimal_probe asked
-    bool premake = true;              // [experiment] ace_focus_dlss_premake (on by default): the size to come made ahead
+    bool premake = true;              // [experiment] ace_focus_dlss_premake (1 by default, live): made ahead
+    uint64_t premakeReadMs = 0;       // ... last read from the ini (once a second)
     bool memoryShort = false;         // ... over 90% of the OS's budget then: no spares, the old let go first
     // The mode sent whose feature waits for the one NGX budget at its creation (0: none): the menu says "(waits)".
     std::atomic<float> makeWaitShare{0.0f};
@@ -507,12 +508,14 @@ void bake_now(int& preset, int& flags, uint32_t& gamePresets) {
     if (preset > 0) gamePresets = 0;
 }
 // The key a call asks for now (its sizes; preset and flags once a change of them rested): kept up to date each call.
-ace::FeatureKey strict_want(unsigned w, unsigned h, unsigned ow, unsigned oh, const ace::FeatureKey& have) {
+// `settling`: a bake change not rested yet (the size to come's key is asked with the same: ace::premake_step).
+ace::FeatureKey strict_want(unsigned w, unsigned h, unsigned ow, unsigned oh, const ace::FeatureKey& have,
+                            bool& settling) {
     int preset = 0, flags = -1;
     uint32_t gamePresets = 0;
     bake_now(preset, flags, gamePresets);
     const ace::FeatureKey was = sd.bake.rested;
-    const bool settling = ace::bake_step(sd.bake, preset, flags, gamePresets, GetTickCount64());
+    settling = ace::bake_step(sd.bake, preset, flags, gamePresets, GetTickCount64());
     if (!settling && !(was == sd.bake.rested) && sd.bake.seen)
         simqvfr::logf(
             "ace multiview: focus dlss: the focus preset or ACE's DLSS flags changed (preset %d -> %d, flags 0x%x -> "
@@ -902,16 +905,28 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     unsigned ow = 0, oh = 0;
     ace::upscale_out_size(*in, offsetof(SqvfrFocusUpscale, outHeight) + sizeof(in->outHeight), ow, oh);
     const ace::FeatureKey& have = me.pending ? me.waiting : me.live;
-    const ace::FeatureKey want = strict_want(in->width, in->height, ow, oh, have);
+    bool settling = false;
+    const ace::FeatureKey want = strict_want(in->width, in->height, ow, oh, have, settling);
     const bool sized = have == want;
-    // The size the core draws next (focus_size_next): its feature made now, while this size is still drawn, onto the
-    // shelf, so the switch takes it ready; none pending: the size drawn now is final (no rest needed for it).
+    if (const uint64_t ms = GetTickCount64(); !mv.ini.empty() && ms >= sd.premakeReadMs + 1000) {
+        sd.premakeReadMs = ms;
+        if (const bool on = read_uint(mv.ini.c_str(), L"ace_focus_dlss_premake", 1) != 0; on != sd.premake) {
+            sd.premake = on;
+            simqvfr::logf("ace multiview: focus dlss: premake %s (ace_focus_dlss_premake=%d, read live)",
+                          on ? "on" : "off", on ? 1 : 0);
+        }
+    }
+    // The size the core draws next (focus_size_next, asked only with the key on: the core's hold of the size before
+    // comes with it): its feature made now, while this size is still drawn, onto the shelf, so the switch takes it
+    // ready; settled (0): the size drawn now is final, no rest needed for it; 2 or no entry: the rest as before.
     uint32_t next[4] = {};
-    const bool nextKnown = sd.premake && sqvfr::focus_size_next(mv.table, next);
-    const bool coreFinal = sd.premake && reaches(mv.table, &SqvfrD3D12MultiView::focus_size_next) && !nextKnown;
-    if (nextKnown && sized && simqvfr::focus_ngx::alive(me.feature) && !sd.memoryShort) {
-        const ace::FeatureKey ahead = ace::wanted_key(next[0], next[1], next[2], next[3], sd.bake, false, have);
-        if (ace::premake_wanted(ahead, have, me.premade) && !sd.old.count(ahead, simqvfr::focus_ngx::alive)) {
+    const int32_t answer = sd.premake ? sqvfr::focus_size_next(mv.table, next) : -1;
+    const ace::PremakeStep step = ace::premake_step(sd.premake, answer, next, sd.bake, settling, have, me.premade,
+                                                    sized, simqvfr::focus_ngx::alive(me.feature), sd.memoryShort);
+    const bool coreFinal = step.noRest;
+    if (step.ahead) {
+        const ace::FeatureKey& ahead = step.key;
+        if (!sd.old.count(ahead, simqvfr::focus_ngx::alive)) {
             ComPtr<ID3D12Device> d;
             uint64_t readyAt = 0;
             StrictMade how = StrictMade::kNoQueue;

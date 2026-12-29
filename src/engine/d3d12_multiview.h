@@ -900,21 +900,28 @@ void set_live_read_fix(bool on);
 // (live_mirror.cpp; "in force" on each change).
 void set_live_mirror_fix(bool on);
 // The size the core draws its focus views at once the change in progress settles (focus textures to be made, a mode
-// or size sent): each view's drawn w x h and its output ow x oh (equal at DLAA). False (0s): none pending.
-bool focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh);
+// or size sent): each view's drawn w x h and its output ow x oh (equal at DLAA). 1 pending; 0 none, settled (0s); 2
+// none to make now but not settled (refused, failed and tried again, video memory short): a mod keeps its own rest.
+int focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh);
 // [experiment] ace_multiview_focus_hold_size (live, 1 by default): while a size that needs focus textures settles, the
-// size drawn before kept, not slice 1's capped one (focus_hold_logic.h); "d3d12 multiview: focus textures: settling:
-// ..." once a change. (the tests) the frames held so far.
+// size drawn before kept, not slice 1's capped one (focus_hold_logic.h), once the mod read focus_size_next this
+// session; "d3d12 multiview: focus textures: settling: ..." once a change. (the tests) the frames held so far.
+// focus_hold_session: a new session (the mod's reading of the size to come forgotten), also the tests'.
 void set_focus_hold_size(bool on);
+void focus_hold_session();
 uint64_t focus_held_frames();
 void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
 // [experiment] ace_multiview_live_patch_ahead (live, 0 by default): a live constant patch whose source is in an upload
 // heap made in a list of ours run right before the game's list, all of its patches under one barrier pair, not between
-// its draws; others in place. Each list takes the key at its first patch. "d3d12 multiview: live eyes: patches by
-// source last second: ..." (with the key either way). (the tests) our list after the game's (the control); counts.
+// its draws; others in place. A recording started with the key off stays in place. "d3d12 multiview: live eyes:
+// patches by source last second: ..." (with the key either way). (the tests) our list after the game's (the control);
+// counts; a source's heap as the patches see it (0 not known, else D3D12_HEAP_TYPE: only an UPLOAD range known whole
+// goes ahead), and a range noted as a buffer made there (no sentinel: the tests' address of a newer buffer).
 void set_live_patch_ahead(bool on);
 void live_ahead_after_for_tests(bool on);
 void live_ahead_counts(uint64_t& ahead, uint64_t& inPlace, uint64_t& preLists, uint64_t& upload);
+int live_ahead_heap_for_tests(uint64_t va, uint64_t bytes);
+void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType);
 // (the tests) the mirror passes drawn so far; the control: our compute state left bound after the pass.
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);

@@ -292,6 +292,26 @@ inline bool key_rested(KeyRest& r, const FeatureKey& want, const FeatureKey& hav
 inline bool premake_wanted(const FeatureKey& ahead, const FeatureKey& have, const FeatureKey& premadeBefore) {
     return ahead.w && ahead.h && !(ahead == have) && !(ahead == premadeBefore);
 }
+// One call's decision from the core's answer (sqvfr::focus_size_next: 1 pending, 0 settled, 2 not settled but nothing
+// to make now, -1 no entry; asked only with the key on): the size to come's feature made ahead (its key the one the
+// switch will ask: wanted_key with the same bake settling and the key in use), and whether the size drawn now needs no
+// rest of the mod's own (settled: the core changes it no more). Ahead only for the size in use already served (sized,
+// its feature alive) and with video memory not short.
+struct PremakeStep {
+    bool ahead = false;
+    FeatureKey key;
+    bool noRest = false;
+};
+inline PremakeStep premake_step(bool on, int answer, const uint32_t (&next)[4], const BakeDebounce& bake, bool settling,
+                                const FeatureKey& have, const FeatureKey& premadeBefore, bool sized, bool alive,
+                                bool memoryShort) {
+    PremakeStep s;
+    s.noRest = on && answer == 0;
+    if (!on || answer != 1 || !sized || !alive || memoryShort) return s;
+    s.key = wanted_key(next[0], next[1], next[2], next[3], bake, settling, have);
+    s.ahead = premake_wanted(s.key, have, premadeBefore);
+    return s;
+}
 
 // A replaced feature is kept as a spare only while the process's video memory is under 90% of the OS's budget; a
 // spare holds 50-240 MB at real focus sizes. Unknown (budget 0): kept, as before.

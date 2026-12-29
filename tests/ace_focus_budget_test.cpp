@@ -817,65 +817,83 @@ void launch_rests() {
 
 }  // namespace
 
-// Start 9's density step at DLAA (18:58:29, recon ace/four-views-focus-switch-gap): eye 1444x1160, box 30%, density
-// 200 -> 360%: 866x696 a view in slice 1, then 1558x1252 that needs focus textures (their plan settles 500 ms). Each
-// frame, per eye: a feature for the size drawn (made 60 ms after it is asked; the mod's rest at DLAA as its rules
-// say). Counted over the step: frames composed without either upscaler (a slice-1 size without its feature: drawn
-// raw) and frames without a new focus image (focus textures without their feature: no hand-back). New: the core keeps
-// the size drawn before through the settle and says the size to come (focus_size_next), the mod makes it ahead.
-// Control: as start 9 (the capped size drawn meanwhile, each feature made at its first call after its rest).
+// A density step at DLAA (recon ace/four-views-focus-switch-gap): eye 1444x1160, box 30%, density 200 -> 360%:
+// 866x696 a view in slice 1, then 1558x1252 that needs focus textures (their plan settles 500 ms). Each frame, per eye:
+// a feature for the size drawn (made 60 ms after it is asked), with the mod's own decision (ace::premake_step on the
+// core's answer, ace::key_rested). Counted over the step: frames composed without either upscaler (a slice-1 size
+// without its feature: drawn raw), frames without a new focus image (focus textures without their feature: no
+// hand-back), features made. New: the mod reads the size to come (its key on), so the core keeps the size drawn before
+// through the settle and the mod makes the size to come ahead. The control: an older mod (no reading: the capped size
+// drawn meanwhile, each feature made at its first call after its rest).
 struct StepCount {
-    int raw = 0, noImage = 0, made = 0;
+    int raw = 0, noImage = 0, made = 0, ahead = 0;
 };
-StepCount density_step(bool fix) {
+struct StepCase {
+    bool reads = true;         // the mod's premake key on: it reads focus_size_next (and the core's hold is in force)
+    bool memoryShort = false;  // video memory short: the core answers 2 (nothing ahead), the mod's own flag too
+    bool mode = false;         // a mode with the density: Quality's 2/3 drawn below the output
+    uint64_t backAtMs = 0;     // the slider back to 200% before the settle (0: not)
+};
+StepCount density_step(const StepCase& k) {
     constexpr uint32_t eyeW = 1444, eyeH = 1160;
     constexpr uint64_t frameMs = 16, makeMs = 60;
     const ace::FeatureKey oldKey{866, 696, 866, 696};
-    const uint32_t aW = 1558, aH = 1252;  // (asked: needs focus textures)
+    const uint32_t outW = 1558, outH = 1252;  // (asked: needs focus textures)
+    const uint32_t aW = k.mode ? even(outW * 2 / 3) : outW, aH = k.mode ? even(outH * 2 / 3) : outH;
     mv::FocusTexturesPlan plan;
     plan.settleMs = 500;
     mv::FocusDrawn last{true, 866, 696, eyeW, eyeH, 0.3, 0.3};
     bool setOn = false;
+    const bool asked = k.reads;  // (the mod read the size to come at its calls before the step: the hold in force)
+    const ace::BakeDebounce bake;
     struct Eye {
         ace::FeatureKey have, making, premade;
         uint64_t readyAt = 0;
         ace::KeyRest rest;
-        bool shelfReady = false;
         ace::FeatureKey shelfKey;
         uint64_t shelfAt = 0;
     } eyes[2];
     for (Eye& e : eyes) e.have = oldKey;
     StepCount c;
     for (uint64_t t = 0; t <= 3000; t += frameMs) {
-        const bool need = true;  // (from t = 0 the asked size is the new one)
+        const bool back = k.backAtMs && t >= k.backAtMs;
+        const bool on = k.reads;
+        const bool need = !back;  // (from t = 0 the asked size is the new one; back: slice 1's again)
         const mv::TexAction act = plan.step(need, aW, aH, t, t / frameMs, false);
         if (act == mv::TexAction::kMake) plan.made(aW, aH), setOn = true;
+        if (act == mv::TexAction::kDrop) setOn = false;
         ace::FeatureKey drawn;
         if (setOn) {
-            drawn = {aW, aH, aW, aH};
+            drawn = {aW, aH, outW, outH};
+        } else if (!need) {
+            drawn = oldKey;
         } else {
-            const double f = std::min({1.0, double(eyeW) / aW, double(eyeH) / aH});
+            const double f = std::min({1.0, double(eyeW) / outW, double(eyeH) / outH});
             mv::FocusHoldFacts hf;
-            hf.key = fix, hf.need = true, hf.keep = true, hf.capped = f < 1.0, hf.eyeW = eyeW, hf.eyeH = eyeH;
+            hf.key = asked, hf.need = true, hf.keep = true, hf.capped = f < 1.0, hf.eyeW = eyeW, hf.eyeH = eyeH;
             hf.box = hf.boxY = 0.3;
-            drawn = mv::focus_hold_old(hf, last) ? oldKey : ace::FeatureKey{even(aW * f), even(aH * f), 0, 0};
-            if (!(drawn == oldKey)) drawn.ow = drawn.w, drawn.oh = drawn.h;
+            drawn = mv::focus_hold_old(hf, last) ? ace::FeatureKey{last.w, last.h, last.w, last.h}
+                                                 : ace::FeatureKey{even(outW * f), even(outH * f), 0, 0};
+            drawn.ow = drawn.w, drawn.oh = drawn.h;
         }
-        const bool pending = !setOn;  // (focus_size_next: the textures' size still to come)
+        if (!setOn) last = {true, drawn.w, drawn.h, eyeW, eyeH, 0.3, 0.3};
+        // (the core's answer: the textures' size still to come; memory short: held, nothing ahead)
+        const bool pending = need && !setOn;
+        const int answer = !on ? -1 : !pending ? 0 : k.memoryShort ? 2 : 1;
+        uint32_t next[4] = {};
+        if (answer == 1) next[0] = aW, next[1] = aH, next[2] = outW, next[3] = outH;
         for (Eye& e : eyes) {
             if (e.making.w && t >= e.readyAt) e.have = e.making, e.making = {};
-            if (e.shelfKey.w && !e.shelfReady && t >= e.shelfAt) e.shelfReady = true;
-            // (the mod ahead: the size to come made while the size before is drawn)
-            const ace::FeatureKey ahead{aW, aH, aW, aH};
-            if (fix && pending && e.have == drawn && ace::premake_wanted(ahead, e.have, e.premade))
-                e.premade = ahead, e.shelfKey = ahead, e.shelfAt = t + makeMs, ++c.made;
+            const ace::PremakeStep step = ace::premake_step(on, answer, next, bake, false, e.have, e.premade,
+                                                            e.have == drawn, e.have.w != 0, k.memoryShort);
+            if (step.ahead && !(e.shelfKey == step.key))
+                e.premade = step.key, e.shelfKey = step.key, e.shelfAt = t + makeMs, ++c.made, ++c.ahead;
             if (!(e.have == drawn) && !(e.making == drawn)) {
-                if (e.shelfKey == drawn && e.shelfReady) {
+                if (e.shelfKey == drawn && t >= e.shelfAt) {
                     e.have = drawn, e.shelfKey = {};
                 } else if (e.shelfKey == drawn) {
                     // (still being made: used once its creation completes)
-                } else if (const bool coreFinal = fix && !pending;
-                           coreFinal || ace::key_rested(e.rest, drawn, e.have, t)) {
+                } else if (step.noRest || ace::key_rested(e.rest, drawn, e.have, t)) {
                     e.making = drawn, e.readyAt = t + makeMs, ++c.made;
                 }
             }
@@ -887,19 +905,49 @@ StepCount density_step(bool fix) {
     return c;
 }
 void density_step_gate() {
-    const StepCount fixed = density_step(true), before = density_step(false);
+    const StepCount fixed = density_step({}), before = density_step({false});
     const bool ok = fixed.raw == 0 && fixed.noImage == 0;
     std::printf(
         "ace focus budget gate density step: 200 -> 360%% at DLAA, frames composed without either upscaler=%d, frames "
-        "without a new focus image=%d (eye frames), features made=%d -> %s\n",
-        fixed.raw, fixed.noImage, fixed.made, ok ? "PASS" : "CHECK");
+        "without a new focus image=%d (eye frames), features made=%d (ahead %d) -> %s\n",
+        fixed.raw, fixed.noImage, fixed.made, fixed.ahead, ok ? "PASS" : "CHECK");
     check(ok, "density step: the size to come made ahead, the old size drawn through the settle: no frame lost");
     const bool lost = before.raw > 0 && before.noImage > 0;
     std::printf(
-        "ace focus budget gate density step control: as start 9, without either upscaler=%d, without a new image=%d, "
-        "made=%d -> %s\n",
+        "ace focus budget gate density step control: an older mod (no reading), without either upscaler=%d, without "
+        "a new image=%d, made=%d -> %s\n",
         before.raw, before.noImage, before.made, lost ? "FAIL as it must" : "CHECK");
     check(lost, "density step: the control: the capped size drawn raw, then frames without a new image");
+    // Video memory short: nothing made ahead (no feature beside both sizes'), made once its size is drawn, none raw.
+    StepCase shortCase;
+    shortCase.memoryShort = true;
+    const StepCount sh = density_step(shortCase);
+    const bool shOk = sh.ahead == 0 && sh.raw == 0 && sh.made == 2;
+    std::printf(
+        "ace focus budget gate density step memory short: made ahead=%d, made=%d, raw=%d, without a new image=%d (made "
+        "once drawn, settled) -> %s\n",
+        sh.ahead, sh.made, sh.raw, sh.noImage, shOk ? "PASS" : "CHECK");
+    check(shOk, "density step: memory short: nothing made ahead, one feature an eye once its size is drawn");
+    // A mode with the density (Quality below the output): its key made ahead, no frame lost.
+    StepCase modeCase;
+    modeCase.mode = true;
+    const StepCount md = density_step(modeCase);
+    const bool mdOk = md.raw == 0 && md.noImage == 0 && md.ahead == 2 && md.made == 2;
+    std::printf(
+        "ace focus budget gate density step mode + density: raw=%d, without a new image=%d, made=%d (ahead %d) -> %s\n",
+        md.raw, md.noImage, md.made, md.ahead, mdOk ? "PASS" : "CHECK");
+    check(mdOk, "density step: a mode with the density: made ahead, no frame lost");
+    // The slider back before the settle: the size before drawn with its own feature throughout (the one made ahead
+    // left as a spare), nothing raw.
+    StepCase backCase;
+    backCase.backAtMs = 240;
+    const StepCount bk = density_step(backCase);
+    const bool bkOk = bk.raw == 0 && bk.noImage == 0 && bk.made <= 2;
+    std::printf(
+        "ace focus budget gate density step back before the settle: raw=%d, without a new image=%d, made=%d (ahead "
+        "%d) -> %s\n",
+        bk.raw, bk.noImage, bk.made, bk.ahead, bkOk ? "PASS" : "CHECK");
+    check(bkOk, "density step: the slider back before the settle: nothing raw, at most one feature an eye");
 }
 
 int SIM_QVFR_TEST_MAIN() {

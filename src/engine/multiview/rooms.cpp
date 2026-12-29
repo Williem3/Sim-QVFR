@@ -246,7 +246,8 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     if (SUCCEEDED(hr) && out && desc) {
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
-        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE(0));
+        live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc),
+                         heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE(0));
     }
     if (SUCCEEDED(hr) && room_wanted(desc, D3D12_HEAP_FLAG_NONE, _ReturnAddress()) && say(kSayPlaced, 8))
         logf(
