@@ -964,6 +964,7 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
     if (!hooked.load() || !d) return false;
     live_mirror_reset_for(d);  // (the mirror pass's objects are a device's)
     focus_hold_session();      // (the mod's reading of the size to come is a session's)
+    if (opts.framegen) fg_makers_stop();  // (a ring maker uses `device`: joined before it changes)
     device = d;
     queue = q;
     if (opts.framegen) fg_session(d);  // (the eyes' scale pass compiled here, at the session: a device's objects)

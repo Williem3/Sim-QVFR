@@ -237,6 +237,11 @@ const char* fg_scale_refusal(const ListState& s, DXGI_FORMAT srvFormat) {
 
 // A session's start on `d` (start.cpp session): the scale pass's objects (and the vector check's read-back buffer)
 // belong to a device: made again for a new one, its failure said once.
+void fg_makers_stop() {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    for (FgMaker& m : fgMakers) m.stop();
+}
+
 void fg_session(ID3D12Device* d) {
     std::lock_guard<std::mutex> lock(fg.lock);
     for (FgMaker& m : fgMakers) m.stop();  // (a new session: its eye sizes made again)
