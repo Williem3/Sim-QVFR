@@ -21,6 +21,7 @@
 #include "layer/xr_clock.h"
 #include "layer/framegen_paced/engine.h"
 #include "layer/framegen_paced/hooks.h"
+#include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/implicit_start.h"
 #include "layer/layer.h"
@@ -512,6 +513,13 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     // place, `d` as it was), so such a game's log names one engine, not the D3D11 one's "core" before it.
     const bool paced12 = ok && experiment.framegen &&
                          framegen_paced_d3d12::wrap_if_selected(d, live.ini.c_str(), game, read_live(live.ini.c_str()));
+    if (paced12) {  // the display's rate, for a change of refresh, only where the game enabled the extension itself
+        PFN_xrGetDisplayRefreshRateFB rate = nullptr;
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+            if (std::strcmp(info->enabledExtensionNames[i], XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0)
+                gipa(*instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&rate));
+        framegen_paced_d3d12::set_display_rate(rate);
+    }
     if (ok && !paced12 && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info())) {
         framegen_paced::wrap_dispatch(d, read_live(live.ini.c_str()));
         // The display's rate, for a change of refresh, only where the game enabled the extension itself.

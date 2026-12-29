@@ -102,6 +102,10 @@ bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12
     sp.warp.use_sharp(settings.sharp);
     for (int e = 0; e < 2; ++e)
         if (p.eyeUse[e] >= 0) sp.warp.prepare(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
+    sp.flow.set_wanted(settings.flow && settings.warps);
+    for (int e = 0; e < 2; ++e)
+        if (p.eyeUse[e] >= 0) sp.flow.record(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
+    sp.flow.close_list(list);
     if (p.dump && !sp.dump) {
         sp.dump = std::make_unique<Dump>();
         sp.dump->record(device, list, p, settings.dumpFrame);
@@ -109,7 +113,13 @@ bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12
     return true;
 }
 
-int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePicture& p,
+void picture_prepared(SessionPicture& sp, ID3D12Fence* ours, uint64_t value) {
+    const mv12::OwnScope own;
+    sp.warp.submitted(ours, value);
+    sp.flow.sent(ours, value);
+}
+
+int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, FramePicture& p,
                  const std::vector<PictureUse>& uses, int use, ID3D12Resource* real, uint32_t realMips,
                  float fraction) {
     const mv12::OwnScope own;
@@ -120,7 +130,11 @@ int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePictu
     int drawn = 0;
     for (int e = 0; e < 2; ++e) {
         if (p.eyeUse[e] != use) continue;
-        if (sp.warp.draw(list, e, p.eye[e], real, c.format, fraction)) {
+        // The flow only once it is through (checked on the CPU): then our queue's Wait for it can't hold a frame up.
+        const flow12::FlowInput* flow = fraction != 0 && sp.flow.gate(queue, e, p.eye[e].time)
+                                            ? sp.flow.record_map(list, e, p.eye[e])
+                                            : nullptr;
+        if (sp.warp.draw(list, e, p.eye[e], real, c.format, fraction, flow)) {
             ++drawn;
             continue;
         }
@@ -130,6 +144,7 @@ int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePictu
         }
         copy_eye(list, c, from, real, realMips, p.eye[e]);
     }
+    sp.flow.close_list(list);
     return drawn;
 }
 
@@ -181,6 +196,7 @@ void place_eyes(FramePicture& p, Kept& kept, bool moved) {
 void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, uint64_t value, int moved, int failed,
                        float fraction, int64_t slot) {
     sp.warp.submitted(ours, value);
+    sp.flow.sent(ours, value);
     if (value) p.read = value;
     if (moved && !failed) p.moved = fraction;
     if (sp.dump) {
@@ -205,8 +221,8 @@ void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, u
         if (++sp.faultsRow >= kDrawFailLimit && !sp.broken) {
             sp.broken = true;
             logf(
-                "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn (%s); each frame shown "
-                "twice until the game restarts",
+                "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn (%s); the game at its "
+                "own rate until the game restarts",
                 sp.faultsRow, why);
         }
         return;
@@ -258,7 +274,7 @@ void log_picture(SessionPicture& sp, double seconds) {
         (U)noneFree, (U)skipped, (U)rewritten, (U)(n.generated - b.generated), (U)(n.back - b.back),
         (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), (U)(n.backoffs - b.backoffs), (U)n.lostToFault,
         subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0, (U)subs, sp.ready ? "armed" : input_text(sp.missing),
-        why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)w.bytes / 1e6);
+        why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)(w.bytes + sp.flow.counts().bytes) / 1e6);
 }
 
 // What a release that couldn't wait for the game queue's copies keeps: never freed under a copy that may still run.
@@ -278,6 +294,7 @@ std::vector<std::unique_ptr<Abandoned>>& abandoned_copies() {
 void release_picture(SessionPicture& sp) {
     {
         const mv12::OwnScope own;
+        sp.flow.release();
         sp.warp.release();
     }
     mv12::framegen_leases_end();

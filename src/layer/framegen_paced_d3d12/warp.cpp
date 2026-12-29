@@ -10,14 +10,19 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 #include "layer/framegen_paced/flow.h"
+#include "engine/multiview/framegen_live.h"
 #include "layer/framegen_paced/warp_shader.h"
+#include "layer/framegen_paced_d3d12/flow.h"
 #include "log.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12::warp12 {
@@ -335,7 +340,7 @@ struct Warp::Impl {
     ComPtr<ID3D12Device> dev;
     bool failed = false;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> push, reduce, tone, land;
+    ComPtr<ID3D12PipelineState> push, reduce, tone, land, want, choose;
     struct WarpPso {
         DXGI_FORMAT format;
         ComPtr<ID3D12PipelineState> pso;
@@ -348,11 +353,31 @@ struct Warp::Impl {
     uint8_t* mapped = nullptr;
     // Kept between frames, per eye: frame N's tone and the one's before. Per view (outer, focus) within a draw.
     Map toneMap[2][2], pushMap[2], landMap[2], reducedMotion, reducedDepth;
+    Map toldMap[2], depthMap[2], wantMap[2];  // with the flow, per view: the game's push, the chosen depth, want_ps's
     struct Retired {
         ComPtr<ID3D12Resource> tex;
         uint64_t value;
     };
     std::deque<Retired> retired;
+    // Maps of a new size made on the warp maker's thread (set_sizes_by_worker): a pair a slot (the outer view's push
+    // and land maps, the focus view's, the reduced focus inputs).
+    // Slots: 0-1 the views' push and land maps, 2 the reduced focus inputs, 3-4 the views' flow maps (told, depth,
+    // want; made only with the optical flow).
+    static constexpr int kSlotMaps = 3;
+    struct SizeSlot {
+        mv12::SizePlan plan;
+        mv12::SizeKey making;  // (with formats, uav, made, due, done, ok: under sizesLock)
+        int n = 0;             // maps in the slot
+        DXGI_FORMAT formats[kSlotMaps] = {};
+        bool uav[kSlotMaps] = {};
+        Map made[kSlotMaps];
+        bool due = false, done = false, ok = false;
+        std::vector<ID3D12Resource*> old;  // (identity) the pair let go: read no more once it left `retired`
+        bool failSaid = false;
+        uint64_t retryAtMs = 0, retryMs = 5000;  // a pair that couldn't be made: asked again then (doubling)
+    } slots[5];
+    mutable std::mutex sizesLock;
+    bool byWorker = false;
     ComPtr<ID3D12Fence> fence;
     bool sharp = true;
     Faults faults;
@@ -372,6 +397,10 @@ struct Warp::Impl {
     ComPtr<ID3D12PipelineState> graphics_pso(Entry ps, std::initializer_list<DXGI_FORMAT> targets);
     ID3D12PipelineState* warp_pso(DXGI_FORMAT format);
     bool make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav);
+    // Both maps of slot `slot` at w x h: true when in place; false: being made (or not to be made) on the warp maker's.
+    bool sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa, bool ua, DXGI_FORMAT fb, bool ub);
+    // The same for `n` maps (at most kSlotMaps) of one size.
+    bool sized_n(int slot, Map* const* maps, const DXGI_FORMAT* formats, const bool* uav, int n, UINT w, UINT h);
     void to(Map& m, D3D12_RESOURCE_STATES state);
     void flush();
     bool constants(const void* data, UINT bytes, D3D12_GPU_VIRTUAL_ADDRESS& va);
@@ -452,7 +481,10 @@ bool Warp::Impl::make_pipeline(const Bytecode& code) {
     push = graphics_pso(kPush, {DXGI_FORMAT_R16G16_FLOAT});
     reduce = graphics_pso(kReduce, {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT});
     tone = graphics_pso(kTone, {framegen_paced::flow::kImageFormat});
-    if (FAILED(dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&land))) || !push || !reduce || !tone) {
+    want = graphics_pso(kWant, {DXGI_FORMAT_R8_UNORM});
+    choose = graphics_pso(kChoose, {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT});
+    if (FAILED(dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&land))) || !push || !reduce || !tone || !want ||
+        !choose) {
         logf("framegen paced d3d12: the warp's pipeline states could not be made");
         return false;
     }
@@ -488,10 +520,8 @@ ID3D12PipelineState* Warp::Impl::warp_pso(DXGI_FORMAT format) {
     return pso.Get();
 }
 
-bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
-    if (m.tex && m.w == w && m.h == h) return true;
-    counts.bytes -= m.bytes;
-    if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still use it
+// A map of ours, w x h, on `dev`: any thread.
+static bool create_map(ID3D12Device* dev, Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
     m = Map{};
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -504,7 +534,8 @@ bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) 
     const D3D12_RESOURCE_STATES state =
         uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&m.tex)))) {
+    if (!dev ||
+        FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&m.tex)))) {
         m = Map{};
         return false;
     }
@@ -513,8 +544,106 @@ bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) 
     m.h = h;
     m.state = state;
     m.bytes = dev->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+    return true;
+}
+
+bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
+    if (m.tex && m.w == w && m.h == h) return true;
+    counts.bytes -= m.bytes;
+    if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still use it
+    if (!create_map(dev.Get(), m, w, h, format, uav)) return false;
     counts.bytes += m.bytes;
     return true;
+}
+
+bool Warp::Impl::sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa, bool ua, DXGI_FORMAT fb, bool ub) {
+    Map* const maps[2] = {&a, &b};
+    const DXGI_FORMAT formats[2] = {fa, fb};
+    const bool uavs[2] = {ua, ub};
+    return sized_n(slot, maps, formats, uavs, 2, w, h);
+}
+
+bool Warp::Impl::sized_n(int slot, Map* const* maps, const DXGI_FORMAT* formats, const bool* uav, int n, UINT w,
+                         UINT h) {
+    if (!byWorker) {
+        bool ok = true;
+        for (int i = 0; i < n && ok; ++i) ok = make_map(*maps[i], w, h, formats[i], uav[i]);
+        return ok;
+    }
+    SizeSlot& sl = slots[slot];
+    sl.plan.rule = !faults.sizeRuleOff;
+    uint32_t kind = 0;
+    for (int i = 0; i < n; ++i) kind = kind * 131 + (uint32_t)formats[i] * 2 + (uav[i] ? 1u : 0u);
+    const mv12::SizeKey key{w, h, kind};
+    const auto ask_for = [&] {  // (under sizesLock)
+        sl.n = n;
+        for (int i = 0; i < n; ++i) sl.formats[i] = formats[i], sl.uav[i] = uav[i];
+        sl.due = true;
+    };
+    {
+        std::lock_guard lock(sizesLock);
+        if (sl.done) {  // a set made: in place, the one before let go behind the lists that may read it
+            sl.done = false;
+            if (sl.ok) {
+                for (int i = 0; i < n; ++i) {
+                    Map& m = *maps[i];
+                    if (m.tex) {
+                        sl.old.push_back(m.tex.Get());
+                        counts.bytes -= m.bytes;
+                        retired.push_back({std::move(m.tex), kPending});
+                    }
+                    m = std::move(sl.made[i]);
+                    counts.bytes += m.bytes;
+                    sl.made[i] = Map{};
+                }
+                sl.retryMs = 5000;
+            } else {
+                sl.retryAtMs = GetTickCount64() + sl.retryMs;
+                sl.retryMs = std::min<uint64_t>(sl.retryMs * 2, 80000);
+            }
+            if (sl.plan.made(sl.making, sl.ok)) {
+                sl.making = sl.plan.to_make();
+                ask_for();
+            }
+        }
+    }
+    if (sl.plan.failed() && sl.retryAtMs && GetTickCount64() >= sl.retryAtMs) {  // (a failed size asked again)
+        sl.plan.forget_failed();
+        sl.failSaid = false;
+        sl.retryAtMs = 0;
+    }
+    if (sl.plan.letting_go()) {
+        bool read = false;
+        for (const Retired& r : retired)
+            for (const ID3D12Resource* o : sl.old) read = read || r.tex.Get() == o;
+        if (!read) {
+            sl.plan.freed();
+            sl.old.clear();
+        }
+    }
+    switch (sl.plan.ask(key)) {
+        case mv12::SizePlan::Ask::Use: {
+            bool all = true;
+            for (int i = 0; i < n; ++i) all = all && maps[i]->tex;
+            return all;
+        }
+        case mv12::SizePlan::Ask::Start: {
+            std::lock_guard lock(sizesLock);
+            sl.making = sl.plan.to_make();
+            ask_for();
+            return false;
+        }
+        case mv12::SizePlan::Ask::Making:
+            return false;
+        case mv12::SizePlan::Ask::Failed:
+            if (!std::exchange(sl.failSaid, true))
+                logf(
+                    "framegen paced d3d12: the warp's maps of %u x %u couldn't be made (video memory short): its "
+                    "frames are shown twice (or without the flow) until another size is asked (never a lower density)",
+                    w, h);
+            return false;
+    }
+    return false;
 }
 
 void Warp::Impl::to(Map& m, D3D12_RESOURCE_STATES state) {
@@ -733,7 +862,7 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
 }
 
 bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& source, ID3D12Resource* target,
-                DXGI_FORMAT format, float fraction) {
+                DXGI_FORMAT format, float fraction, const flow12::FlowInput* fin) {
     if (eye < 0 || eye > 1 || !source.colour || !target || !list || !source.w || !source.h || source.colour == target)
         return impl_->fail("no image", Failure::Passing);
     EyeSource s = source;
@@ -790,9 +919,11 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     ViewSource focus = s.focus;
     const ViewSource* views[2] = {&s.outer, &focus};
     uint32_t rw = 0, rh = 0;
-    const bool reduced = count == 2 && reduced_size(s, s.focus, p.reducedMotion.w, p.reducedMotion.h, rw, rh) &&
-                         p.make_map(p.reducedMotion, rw, rh, DXGI_FORMAT_R16G16_FLOAT, false) &&
-                         p.make_map(p.reducedDepth, rw, rh, DXGI_FORMAT_R32_FLOAT, false);
+    const bool reduce = count == 2 && reduced_size(s, s.focus, p.reducedMotion.w, p.reducedMotion.h, rw, rh);
+    const bool reduced = reduce && p.sized(2, p.reducedMotion, p.reducedDepth, rw, rh, DXGI_FORMAT_R16G16_FLOAT, false,
+                                           DXGI_FORMAT_R32_FLOAT, false);
+    if (reduce && !reduced && p.byWorker)
+        return p.fail("the warp's maps of the new size are being made on a thread of its own", Failure::Passing);
     if (reduced) {
         focus.jitter[0] *= (float)p.reducedMotion.w / (float)focus.w;
         focus.jitter[1] *= (float)p.reducedMotion.h / (float)focus.h;
@@ -806,9 +937,22 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     }
     bool made = true;
     for (int v = 0; v < count && made; ++v)
-        made = p.make_map(p.pushMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false) &&
-               p.make_map(p.landMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R32_UINT, true);
-    if (!made) return p.fail("no texture for the push", Failure::Passing);
+        made = p.sized(v, p.pushMap[v], p.landMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false,
+                       DXGI_FORMAT_R32_UINT, true);
+    if (!made)
+        return p.fail(p.byWorker ? "the warp's maps of the new size are being made on a thread of its own"
+                                 : "no texture for the push",
+                      Failure::Passing);
+    // The optical flow's map (the D3D11 warp's draw with flow): the game's push into `told`, want_ps and choose_ps make
+    // the push and the depth from it. Not without the frame before's tone, as there.
+    // Their maps of a new size made on the warp maker like the push maps: meanwhile drawn without the flow.
+    bool flow = fin && fin->map && fin->tone && fin->turned && before >= 0;
+    for (int v = 0; v < count && flow; ++v) {
+        Map* const maps[3] = {&p.toldMap[v], &p.depthMap[v], &p.wantMap[v]};
+        constexpr DXGI_FORMAT kFlowFormats[3] = {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UNORM};
+        constexpr bool kNoUav[3] = {false, false, false};
+        flow = p.sized_n(3 + v, maps, kFlowFormats, kNoUav, 3, views[v]->w, views[v]->h);
+    }
 
     const Head head = w11::head_of(s.pose, s.before);
     if (reduced) {
@@ -824,23 +968,43 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         p.to(p.reducedMotion, kShaderRead);
         p.to(p.reducedDepth, kShaderRead);
     }
-    const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, false, fraction, head, p.sharp,
+    const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, flow, fraction, head, p.sharp,
                                      (uint32_t)cd.Width, cd.Height);
     if (!p.constants(&wk, sizeof(wk), p.warpVa))
         return ++p.counts.noDescriptors, p.fail("the constant ring is full", Failure::Passing);
+    Read depthOf[2] = {{views[0]->depth, depthFormat[0]}, count == 2 ? Read{views[1]->depth, depthFormat[1]} : Read{}};
     for (int v = 0; v < count; ++v) {
         Map &push = p.pushMap[v], &landing = p.landMap[v];
         const PushCb k =
-            push_constants(s, *views[v], w11::head_in_view(head, views[v]->turn, views[v]->prevTurn), true);
-        p.to(push, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            push_constants(s, *views[v], w11::head_in_view(head, views[v]->turn, views[v]->prevTurn), !flow);
+        Map& pushed = flow ? p.toldMap[v] : push;  // with the flow, choose_ps adds the eye's own move
+        p.to(pushed, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!p.constants(&k, sizeof(k), p.pushVa) ||
-            !p.pass({&push}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.push.Get(), 1,
-                    {{views[v]->motion, motionFormat[v]}, {views[v]->depth, depthFormat[v]}}))
-            return ++p.counts.noDescriptors,
-                   p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
-        p.to(push, kShaderRead);
-        if (!p.clear_land(landing) || !p.compute(p.land.Get(), views[v]->w, views[v]->h, landing, 1,
-                                                 {{push.tex.Get(), push.format}, {views[v]->depth, depthFormat[v]}}))
+            !p.pass({&pushed}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.push.Get(), 1,
+                    {{views[v]->motion, motionFormat[v]}, depthOf[v]}))
+            return ++p.counts.noDescriptors, p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
+        p.to(pushed, kShaderRead);
+        if (flow) {
+            Map &told = p.toldMap[v], &want = p.wantMap[v], &depth = p.depthMap[v];
+            const Read map{fin->map, DXGI_FORMAT_R16G16_FLOAT};
+            p.to(want, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (!p.pass({&want}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.want.Get(), 1,
+                        {{told.tex.Get(), told.format}, {}, {}, {}, {}, {}, {},
+                         {fin->tone, DXGI_FORMAT_R8_UNORM}, {fin->turned, DXGI_FORMAT_R8_UNORM}, {}, map}))
+                return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
+            p.to(want, kShaderRead);
+            p.to(push, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            p.to(depth, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (!p.pass({&push, &depth}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.choose.Get(), 1,
+                        {{told.tex.Get(), told.format}, depthOf[v], {}, {}, {}, {}, {}, {}, {}, {}, map,
+                         {want.tex.Get(), want.format}}))
+                return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
+            p.to(push, kShaderRead);
+            p.to(depth, kShaderRead);
+            depthOf[v] = {depth.tex.Get(), depth.format};
+        }
+        if (!p.clear_land(landing) ||
+            !p.compute(p.land.Get(), views[v]->w, views[v]->h, landing, 1, {{push.tex.Get(), push.format}, depthOf[v]}))
             return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
         if (p.faults.landBarrierLeftOut)
             landing.state = kShaderRead;  // the planted defect: tracked as moved, never moved
@@ -854,9 +1018,9 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     if (!p.pass({}, target, s.slice, format, s.w, s.h, warp, 0,
                 {{s.colour, format, s.slice},
                  {p.pushMap[0].tex.Get(), DXGI_FORMAT_R16G16_FLOAT},
-                 {views[0]->depth, depthFormat[0]},
+                 depthOf[0],
                  two ? Read{p.pushMap[1].tex.Get(), DXGI_FORMAT_R16G16_FLOAT} : Read{},
-                 two ? Read{views[1]->depth, depthFormat[1]} : Read{},
+                 two ? depthOf[1] : Read{},
                  tone ? Read{tone->tex.Get(), tone->format} : Read{},
                  {p.landMap[0].tex.Get(), DXGI_FORMAT_R32_UINT},
                  two ? Read{p.landMap[1].tex.Get(), DXGI_FORMAT_R32_UINT} : Read{},
@@ -875,6 +1039,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     p.counts.withFocus += two;
     p.counts.checked += before >= 0;
     p.counts.focusReduced += reduced;
+    p.counts.withFlow += flow;
     return true;
 }
 
@@ -933,7 +1098,52 @@ bool Warp::ready_for(ID3D12GraphicsCommandList* list) {
     return SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && ready(device.Get());
 }
 
+void Warp::set_sizes_by_worker(bool on) {
+    impl_->byWorker = on;
+}
+
+bool Warp::sizes_wanted() const {
+    std::lock_guard lock(impl_->sizesLock);
+    for (const Impl::SizeSlot& sl : impl_->slots)
+        if (sl.due && !sl.done) return true;
+    return false;
+}
+
+void Warp::make_sizes() {
+    const std::lock_guard whole(sizesMutex_);  // (first: then this object's state, which release() won't swap meanwhile)
+    Impl& p = *impl_;
+    for (Impl::SizeSlot& sl : p.slots) {
+        mv12::SizeKey key;
+        int n = 0;
+        DXGI_FORMAT f[Impl::kSlotMaps];
+        bool uav[Impl::kSlotMaps];
+        {
+            std::lock_guard lock(p.sizesLock);
+            if (!sl.due || sl.done) continue;
+            key = sl.making;
+            n = sl.n;
+            for (int i = 0; i < n; ++i) f[i] = sl.formats[i], uav[i] = sl.uav[i];
+        }
+        Map made[Impl::kSlotMaps];
+        bool ok = true;
+        for (int i = 0; i < n && ok; ++i) ok = create_map(p.dev.Get(), made[i], key.w, key.h, f[i], uav[i]);
+        std::lock_guard lock(p.sizesLock);
+        for (int i = 0; i < Impl::kSlotMaps; ++i) sl.made[i] = ok ? std::move(made[i]) : Map{};
+        sl.ok = ok;
+        sl.due = false;
+        sl.done = true;
+    }
+}
+
+int Warp::sizes_alive_for_tests() const {
+    int n = 0;
+    for (const Impl::SizeSlot& sl : impl_->slots) n = std::max(n, sl.plan.alive());
+    return n;
+}
+
 void Warp::release() {
+    const std::lock_guard whole(sizesMutex_);  // (a make in progress finishes first, a few textures)
+    const bool byWorker = impl_->byWorker;
     const bool sharp = impl_->sharp;
     const Faults faults = impl_->faults;
     Stats counts = impl_->counts;
@@ -942,6 +1152,7 @@ void Warp::release() {
     impl_->sharp = sharp;
     impl_->faults = faults;
     impl_->counts = counts;
+    impl_->byWorker = byWorker;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::warp12

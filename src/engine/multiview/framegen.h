@@ -23,6 +23,8 @@ struct FgEntry {
     float coreShift[2] = {};  // a focus view's: focus quality's shift its image was drawn with (focus px), told too
     float frameMs = 0;        // an eye's: the game's FSR frame delta handed with it (fg_frame_ms; 0: none)
     bool scaled = false;      // an eye's: its vectors made render px by the scale pass (fg_eye_scale)
+    bool maskHanded = true;   // live rings: the mask texture kept, not handed this frame (the game gave none)
+    bool sizeChanged = false;  // live rings: its size differs from the eye's copy before (fg_size_switched)
     float scale[2] = {1, 1};  // ... by this scale
 };
 struct FgView {

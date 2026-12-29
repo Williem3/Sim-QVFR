@@ -1,0 +1,40 @@
+NVIDIA Optical Flow SDK 5.0.7: two of its headers, unchanged
+
+Files: nvOpticalFlowCommon.h and nvOpticalFlowD3D12.h, from the SDK's NvOFInterface folder (NVIDIA Optical Flow SDK
+5.0.7, developer.nvidia.com/optical-flow-sdk). Nothing else of the SDK is here.
+
+  SHA-256 fb96fc6061c01ec2c5970ecebebacac7535c033717ff39810cada1f197c8ec9f  nvOpticalFlowCommon.h
+  SHA-256 d1952d0946a26f1b77e76c320b4dfe9077d946fdc1a6195e01f0460362026305  nvOpticalFlowD3D12.h
+
+Used by: src/layer/framegen_paced_d3d12/flow_library.cpp alone (CMake's default when NVOF_SDK_DIR has no D3D12
+headers). Nothing of NVIDIA's is linked: the driver's nvofapi64.dll is loaded at run time.
+
+Each header carries its own notice, the same text in both (nvOpticalFlowCommon.h: Copyright (c) 2018-2023;
+nvOpticalFlowD3D12.h: Copyright (c) 2020-2023). As nvOpticalFlowD3D12.h has it:
+
+/*
+* This copyright notice applies to this header file only:
+*
+* Copyright (c) 2020-2023 NVIDIA Corporation
+*
+* Permission is hereby granted, free of charge, to any person
+* obtaining a copy of this software and associated documentation
+* files (the "Software"), to deal in the Software without
+* restriction, including without limitation the rights to use,
+* copy, modify, merge, publish, distribute, sublicense, and/or sell
+* copies of the software, and to permit persons to whom the
+* software is furnished to do so, subject to the following
+* conditions:
+*
+* The above copyright notice and this permission notice shall be
+* included in all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+* OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+* NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+* HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+* WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+* OTHER DEALINGS IN THE SOFTWARE.
+*/

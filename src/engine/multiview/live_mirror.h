@@ -44,6 +44,7 @@ void live_tags_forget(const void* image);
 
 // A list made inside a call into the runtime (runtime_call): never taken for the game's.
 void live_mirror_list_made(const void* list);
+bool presenter_call_now();  // inside the paced presenter's call into the runtime, on this thread
 // The game's submissions: the lists that recorded our pass go to one queue only (two: the pass off for the session).
 void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
 // A session's device: our pass's objects of another device retired, the texture pair made again for the new session.

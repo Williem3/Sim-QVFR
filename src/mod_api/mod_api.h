@@ -941,6 +941,13 @@ typedef struct SqvfrD3D12MultiView {
      * one refused and logged). A core before it: no entry (no probe). */
     int32_t (*set_dispatch_probes)(const SqvfrDispatchProbe* probes, uint32_t count, SqvfrDispatchProbeFn fn,
                                    void* context);
+    /* Appended to ABI 1 (2026-12-29): 1 when this session's frame generation takes a live eye size: hand the live size
+     * with each frame (the core reads it from the region of the list your upscaler call is on: the eye inputs you hand
+     * at that call may keep the game's launch values), so frame generation is no reason of yours to hold the eyes at
+     * the launch size (set_eye_region's modHold). 0: it holds them, as before (the core engine; any frame generation
+     * but the paced D3D12 one). Any thread; it can change when a session starts. A core before it: no entry (hold the
+     * eyes for frame generation, as before). */
+    int32_t (*framegen_live_eyes)(void);
 } SqvfrD3D12MultiView;
 
 enum {

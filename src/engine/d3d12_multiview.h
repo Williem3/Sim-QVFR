@@ -493,6 +493,9 @@ struct FramegenView {
     int32_t reactiveBits = 0;
     int why = 0;            // FgWhy (d3d12_multiview_framegen_logic.h)
     float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
+    // With live eyes taken (set_framegen_takes_live_eyes): its size differs from the view's copy before (its frame
+    // shown twice, not moved: framegen_live.h).
+    bool sizeChanged = false;
 };
 bool framegen_view(int view, FramegenView& out);
 struct FramegenCaps {
@@ -500,6 +503,12 @@ struct FramegenCaps {
 };
 FramegenCaps framegen_caps();
 bool framegen_on();  // the mod asked for it and the service runs
+// This session's frame generation takes a live eye size with each frame (the paced D3D12 engine runs it): frame
+// generation no longer holds the eyes at the launch size; each eye's inputs are copied from its list's region, their
+// textures of a new size made on a thread of their own (engine/multiview/framegen_live.h). Off (the default, the core
+// engine and every other): the hold and the copies as before. Logged on a change.
+void set_framegen_takes_live_eyes(bool on);
+bool framegen_takes_live_eyes();
 // (the tests) the provider on or off for the lists recorded from now on, and what it did so far.
 void set_framegen_for_tests(bool on);
 struct FramegenCounts {
@@ -962,6 +971,17 @@ int runtime_call_depth();
 // Calls into the OpenXR runtime (the layer marks each one on its thread): no copy recorded inside one, nor on a list
 // made inside one, is ever taken for the mirror fix (a runtime's own copy of the image on the game's device).
 void runtime_call(bool enter);
+// The paced D3D12 presenter's calls into the runtime, on its thread inside OwnScope (layer/framegen_paced_d3d12): a list
+// made inside one is the runtime's, never the game's, also when another thread records it later. Only those: lists made
+// in any other scope of ours stay as they are.
+void presenter_runtime_call(bool enter);
+struct PresenterRuntimeCall {
+    PresenterRuntimeCall() { presenter_runtime_call(true); }
+    ~PresenterRuntimeCall() { presenter_runtime_call(false); }
+    PresenterRuntimeCall(const PresenterRuntimeCall&) = delete;
+    PresenterRuntimeCall& operator=(const PresenterRuntimeCall&) = delete;
+};
+bool runtime_list_for_tests(const void* list);  // (the tests) a list kept as the runtime's
 // The region a swapchain image was last written with (the game's draw or copy into it, this frame or the last): the
 // launch eye size and the region's (w, h 0: the launch size). False: no such write seen.
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);

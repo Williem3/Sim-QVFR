@@ -277,7 +277,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/wine.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/dxil_tiles.cpp src/engine/dxil_sky.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/live_mirror.cpp src/engine/multiview/live_gpu_time.cpp src/engine/multiview/live_ahead.cpp src/engine/multiview/focus_corners.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/cbv_readback.cpp src/engine/multiview/dxc_notice.cpp src/engine/multiview/live_specks.cpp src/engine/multiview/dispatch_probe.cpp src/engine/multiview/leave_out.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/tile_wipe.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/sky_eye.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/msaa_vectors_log.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/texture_widen.cpp src/engine/context_hooks.cpp src/engine/dlss_views/depth_measure.cpp src/engine/dlss_views/dlss_views.cpp src/engine/dlss_views/glow.cpp src/engine/dlss_views/run_view.cpp src/engine/screen_changes.cpp src/engine/dlss_views/slots.cpp src/engine/dlss_views/state.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/engine/vectors_service/state.cpp src/engine/vectors_service/device.cpp src/engine/vectors_service/volumes.cpp src/engine/vectors_service/vectors_service.cpp src/engine/d3d12_vectors.cpp src/engine/upscale_service.cpp src/mod_api/compare_regions.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/dxil_rewrite.cpp src/engine/dxil_tiles.cpp src/engine/dxil_sky.cpp src/engine/shader_dump.cpp src/engine/multiview/core.cpp src/engine/multiview/hook_entries.cpp src/engine/multiview/resource_guard.cpp src/engine/multiview/rooms.cpp src/engine/multiview/view_records.cpp src/engine/multiview/twins.cpp src/engine/multiview/pipelines.cpp src/engine/multiview/focus_textures.cpp src/engine/multiview/live_eyes.cpp src/engine/multiview/live_consts.cpp src/engine/multiview/live_passes.cpp src/engine/multiview/live_mirror.cpp src/engine/multiview/live_gpu_time.cpp src/engine/multiview/live_ahead.cpp src/engine/multiview/focus_corners.cpp src/engine/multiview/shadow_dump.cpp src/engine/multiview/cbv_readback.cpp src/engine/multiview/dxc_notice.cpp src/engine/multiview/live_specks.cpp src/engine/multiview/dispatch_probe.cpp src/engine/multiview/leave_out.cpp src/engine/multiview/list_hooks.cpp src/engine/multiview/census.cpp src/engine/multiview/tile_wipe.cpp src/engine/multiview/state_hooks.cpp src/engine/multiview/draw_binds.cpp src/engine/multiview/draws.cpp src/engine/multiview/barriers_debug.cpp src/engine/multiview/focus_cull.cpp src/engine/multiview/focus_cull_passes.cpp src/engine/multiview/post_chain.cpp src/engine/multiview/display_tail.cpp src/engine/multiview/focus_aa_jitter.cpp src/engine/multiview/sky_eye.cpp src/engine/multiview/focus_aa_jobs.cpp src/engine/multiview/ghost_probe.cpp src/engine/multiview/ghost_audit.cpp src/engine/multiview/instance_doubling.cpp src/engine/multiview/screen_masks.cpp src/engine/multiview/mask_producers.cpp src/engine/multiview/mask_scaled.cpp src/engine/multiview/slice1_fresh.cpp src/engine/multiview/slice_probe.cpp src/engine/multiview/msaa_resolve.cpp src/engine/multiview/msaa_diag.cpp src/engine/multiview/msaa_vectors_log.cpp src/engine/multiview/post_prepare.cpp src/engine/multiview/final_pass.cpp src/engine/multiview/deferred_capture.cpp src/engine/multiview/deferred_camera.cpp src/engine/multiview/deferred_submit.cpp src/engine/multiview/start.cpp src/engine/multiview/frame_checks.cpp src/engine/multiview/focus_frame.cpp src/engine/multiview/frame.cpp src/engine/multiview/api_debug.cpp src/engine/multiview/api_focus.cpp src/engine/multiview/focus_aa.cpp src/engine/multiview/framegen.cpp src/engine/multiview/framegen_maker.cpp src/engine/multiview/state.cpp src/engine/d3d12_gpu_profile.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp src/engine/image_compare.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
@@ -355,6 +355,25 @@ if(SIM_QVFR_NVOF_INCLUDE)
   endif()
   message(STATUS "NVIDIA Optical Flow SDK headers: ${SIM_QVFR_NVOF_INCLUDE}")
 endif()
+# The D3D12 paced engine's optical flow (layer/framegen_paced_d3d12/flow_library.cpp, the only file that includes them)
+# needs nvOpticalFlowCommon.h and nvOpticalFlowD3D12.h alone: found in NVOF_SDK_DIR (or its NvOFInterface) whether or not
+# the D3D11 header is there, else the two vendored in third_party/nvidia-optical-flow (NVIDIA's, unchanged). None: it
+# builds without, and its log says so.
+set(SIM_QVFR_NVOF12_INCLUDE "")
+foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface" "${THIRD_PARTY}/nvidia-optical-flow")
+  if(NOT SIM_QVFR_NVOF12_INCLUDE AND EXISTS "${candidate}/nvOpticalFlowD3D12.h"
+     AND EXISTS "${candidate}/nvOpticalFlowCommon.h")
+    set(SIM_QVFR_NVOF12_INCLUDE "${candidate}")
+  endif()
+endforeach()
+if(SIM_QVFR_NVOF12_INCLUDE)
+  set_property(SOURCE src/layer/framegen_paced_d3d12/flow_library.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+    "${SIM_QVFR_NVOF12_INCLUDE}")
+  set_property(SOURCE src/layer/framegen_paced_d3d12/flow_library.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF12)
+  message(STATUS "NVIDIA Optical Flow D3D12 headers (the D3D12 paced engine): ${SIM_QVFR_NVOF12_INCLUDE}")
+else()
+  message(STATUS "NVIDIA Optical Flow D3D12 headers: not found; the D3D12 paced engine builds without optical flow")
+endif()
 # C, and C-style COM declarations (CINTERFACE before its includes).
 set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtables.cpp
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
@@ -382,7 +401,8 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced_d3d12/chains.cpp src/layer/framegen_paced_d3d12/presenter.cpp
   src/layer/framegen_paced_d3d12/queue.cpp src/layer/framegen_paced_d3d12/warp.cpp
   src/layer/framegen_paced_d3d12/picture.cpp src/layer/framegen_paced_d3d12/moves.cpp
-  src/layer/framegen_paced_d3d12/dump.cpp
+  src/layer/framegen_paced_d3d12/dump.cpp src/layer/framegen_paced_d3d12/flow.cpp
+  src/layer/framegen_paced_d3d12/flow_library.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
   src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/frame_threads.cpp src/layer/mirror/mirror_thread.cpp
   src/layer/fixed_output.cpp
@@ -762,7 +782,7 @@ target_compile_definitions(focus_store_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_compile_options(focus_store_test PRIVATE /W4 /permissive- /utf-8)
 # Its files are tests/multiview/ (main.cpp first: the one test program reads its entry from the first source); they
 # share one failure count (SIM_QVFR_TEST_SHARED_COUNT, tests/test_util.h).
-sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/screen_tiles_run.cpp tests/multiview/screen_reads_run.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_copy_holds.cpp tests/multiview/live_mirror.cpp tests/multiview/live_ahead.cpp tests/multiview/focus_hold.cpp tests/multiview/focus_corners.cpp tests/multiview/live_rows_queue.cpp tests/multiview/live_exposure.cpp tests/multiview/live_specks.cpp tests/multiview/msaa_census.cpp tests/multiview/leave_out_logic.cpp tests/multiview/sky_eye_logic.cpp tests/multiview/sky_eye_run.cpp tests/multiview/service.cpp)
+sim_qvfr_test(d3d12_multiview_test tests/multiview/main.cpp tests/multiview/logic_pure.cpp tests/multiview/post_logic.cpp tests/multiview/dlss_root_logic.cpp tests/multiview/focus_aa_logic.cpp tests/multiview/focus_aa_jitter_fsr.cpp tests/multiview/warp_shared_logic.cpp tests/multiview/ghost_mask_cache.cpp tests/multiview/screen_mask_run.cpp tests/multiview/screen_mask_ao.cpp tests/multiview/screen_tiles_run.cpp tests/multiview/screen_reads_run.cpp tests/multiview/live_eyes_dlaa_quality.cpp tests/multiview/live_consts_dispatch.cpp tests/multiview/live_copy_holds.cpp tests/multiview/live_mirror.cpp tests/multiview/live_ahead.cpp tests/multiview/focus_hold.cpp tests/multiview/focus_corners.cpp tests/multiview/live_rows_queue.cpp tests/multiview/live_exposure.cpp tests/multiview/live_specks.cpp tests/multiview/msaa_census.cpp tests/multiview/leave_out_logic.cpp tests/multiview/sky_eye_logic.cpp tests/multiview/sky_eye_run.cpp tests/multiview/framegen_maker_run.cpp tests/multiview/service.cpp)
 target_include_directories(d3d12_multiview_test PRIVATE src tests ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(d3d12_multiview_test PRIVATE SIM_QVFR_TEST_SHARED_COUNT UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(d3d12_multiview_test PRIVATE /W4 /permissive- /utf-8)
@@ -1366,15 +1386,22 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 # planted defect (tests/framegen_paced_d3d12_warp_test.cpp). Its picture's choices per frame and the lease on the core's
 # input rings, on a WARP device (tests/framegen_paced_d3d12_picture_test.cpp). The generated pictures through the whole
 # hook-up, from a made-up mod's vectors to the pictures read back, each check with its planted defect
-# (tests/framegen_paced_d3d12_hookup_test.cpp). Its stand-ins never taken for the game's targets by the multi-view
-# service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp).
+# (tests/framegen_paced_d3d12_hookup_test.cpp). Its optical flow on WARP against D3D11's flow_cs, with a fake unit that
+# refuses at each step or never signals, each check with its planted defect; NVIDIA's unit on the card only with
+# SIM_QVFR_NVOF_CARD=1 (tests/framegen_paced_d3d12_flow_test.cpp). Its stand-ins never taken for the game's targets by
+# the multi-view service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp).
 foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
-        framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_rooms_test)
+        framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_sizes_test
+        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(${_paced12} PRIVATE sim_qvfr_layer)
 endforeach()
+# Frame generation with live eyes (engine/multiview/framegen_live.h): who holds the launch size, an eye's copy from its
+# list's region, sizes made on a thread of their own (never more than two alive), pure (tests/framegen_live_test.cpp).
+sim_qvfr_test(framegen_live_test tests/framegen_live_test.cpp)
+target_include_directories(framegen_live_test PRIVATE src)
 # Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
 # eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
@@ -2595,9 +2622,10 @@ set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 # - turbo_test's frame loop checks the game's xrWaitFrame returns within 3 ms instead of blocking for an 8 ms display
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # - framegen_paced_presenter_test plays a 50 Hz game and headset in real time and counts the refreshes that repeat a frame.
+# - framegen_paced_d3d12_flow_test's late_off needs its first look at a hung run within 100 ms of the run.
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
-  framegen_paced_d3d12_hookup_test PROPERTIES RUN_SERIAL TRUE)
+  framegen_paced_d3d12_hookup_test framegen_paced_d3d12_flow_test PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2607,7 +2635,7 @@ set(SIM_QVFR_GPU_TESTS
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
-  framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
+  framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test

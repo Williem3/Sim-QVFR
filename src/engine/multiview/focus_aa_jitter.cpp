@@ -1,5 +1,6 @@
 // The focus views' AA: the eye's projection jitter read from the stereo vertex shader's projections.
 #include "engine/multiview/focus_aa_jitter.h"
+#include "engine/multiview/framegen_live.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/view_records.h"
@@ -284,7 +285,11 @@ void proj_read(const Geometry& g) {
         } else {
             proj.why = "the projections' w rows hold no term";
         }
-        if (offOk) fg_proj_read(f, rows, off, p, proj.slotZ[slot], g.eyeW, g.eyeH);
+        if (offOk) {  // (frame generation's jitter in the texels its inputs were drawn at: live, the region's)
+            uint32_t jw = 0, jh = 0;
+            fg_jitter_size(g.eyeW, g.eyeH, g.liveW, g.liveH, framegen_takes_live_eyes(), jw, jh);
+            fg_proj_read(f, rows, off, p, proj.slotZ[slot], jw, jh);
+        }
         if (subPixel) {
             for (int eye = 0; eye < 2; ++eye) proj.seq[eye].add(f, px[0], px[1]);
             proj.nonZero = proj.nonZero || px[0] != 0 || px[1] != 0;

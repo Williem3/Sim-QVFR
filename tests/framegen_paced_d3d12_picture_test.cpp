@@ -40,6 +40,7 @@
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/dump.h"
+#include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/layer.h"
@@ -267,34 +268,38 @@ struct Failed {
     bool brokenAfter = false, drawsInPause = true, drawsAfter = false;
     int drawn = 0;
 };
-Failed fail_three(fg::SessionPicture& sp, const OneEye& one, int64_t slot) {
+// `fraction` below 0: Picture Perfect's (moved back, in the slot before the frame's own).
+Failed fail_three(fg::SessionPicture& sp, const OneEye& one, int64_t slot, float fraction = 0.5f) {
     fg::FramePicture p;
     one.into(p);
     Failed f;
     for (int i = 0; i < 3; ++i) {
         begin();
-        f.drawn += fg::record_moved(sp, list.Get(), p, one.uses, 0, one.real.Get(), 1, 0.5f);
+        f.drawn += fg::record_moved(sp, list.Get(), queue.Get(), p, one.uses, 0, one.real.Get(), 1, fraction);
         const uint64_t value = send();
-        fg::picture_submitted(sp, p, fence.Get(), value, 0, 1, 0.5f, slot + i);
+        fg::picture_submitted(sp, p, fence.Get(), value, 0, 1, fraction, slot + i);
     }
     bool draw = false;
     f.brokenAfter = sp.broken;
-    fg::picture_fraction(sp, p, slot + 3, slot + 2, slot, 11'000'000, 0, draw);
+    const int64_t due = fraction < 0 ? 1 : -1;  // its due slot after the one asked about, or before it
+    fg::picture_fraction(sp, p, slot + 3, slot + 3 + due, slot, 11'000'000, 0, draw);
     f.drawsInPause = draw;
-    fg::picture_fraction(sp, p, slot + 200, slot + 199, slot + 197, 11'000'000, 0, draw);
+    fg::picture_fraction(sp, p, slot + 200, slot + 200 + due, slot + 197, 11'000'000, 0, draw);
     f.drawsAfter = draw;
     return f;
 }
 
-void draw_failures() {
-    printf(" generated frames not drawn\n");
+void draw_failures(float fraction) {
+    const bool back = fraction < 0;
+    printf(" generated frames not drawn%s\n", back ? " (picture perfect: moved back)" : "");
     const int logs = count_in_log("then generated frames tried again");
+    const int brokenLogs = count_in_log("until the game restarts");
     {
         fg::SessionPicture sp;
         const OneEye noVectors(DXGI_FORMAT_R8G8B8A8_UNORM, false);  // a passing cause: no vectors this frame
-        const Failed f = fail_three(sp, noVectors, 1000);
+        const Failed f = fail_three(sp, noVectors, 1000, fraction);
         const int said = count_in_log("then generated frames tried again") - logs, errors = debug_errors();
-        gate("passing_cause",
+        gate(back ? "passing_cause_pp" : "passing_cause",
              !f.brokenAfter && !f.drawsInPause && f.drawsAfter && f.drawn == 0 && said == 1 && errors == 0,
              "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_in_the_pause=" + n(f.drawsInPause) +
                  " draws_after_it=" + n(f.drawsAfter) + " said=" + std::to_string(said) +
@@ -305,10 +310,10 @@ void draw_failures() {
     {
         fg::SessionPicture sp;
         const OneEye badFormat(DXGI_FORMAT_R32G32_FLOAT, true);  // a fault: the image can't be viewed so
-        const Failed f = fail_three(sp, badFormat, 2000);
+        const Failed f = fail_three(sp, badFormat, 2000, fraction);
         const int errors = debug_errors();
-        gate("fault",
-             f.brokenAfter && !f.drawsAfter && f.drawn == 0 && count_in_log("until the game restarts") >= 1 &&
+        gate(back ? "fault_pp" : "fault",
+             f.brokenAfter && !f.drawsAfter && f.drawn == 0 && count_in_log("until the game restarts") > brokenLogs &&
                  errors == 0,
              "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_later=" + n(f.drawsAfter) +
                  " debug_errors=" + std::to_string(errors),
@@ -823,6 +828,11 @@ struct Resized {
 };
 Resized resize_held(bool retire) {
     fg::picture_retire_for_tests(retire);
+    // (sizes change every frame here on purpose: the live eyes' rule would show each such frame twice and copy nothing,
+    // so it is set aside for this scene, which is about the copy slots' textures, not that rule)
+    fg::Faults sizes;
+    sizes.ignoreSizeChange = true;
+    fg::set_faults(sizes);
     simqvfr::layer::game = &mod;
     for (int e = 0; e < 2; ++e) {
         mod.motion[e] = texture(1024, 768, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
@@ -867,6 +877,7 @@ Resized resize_held(bool retire) {
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     fg::picture_retire_for_tests(true);
+    fg::set_faults({});
     simqvfr::layer::game = nullptr;
     return r;
 }
@@ -952,7 +963,8 @@ int SIM_QVFR_TEST_MAIN() {
     list->Close();
     logStart = read_text(simqvfr::log_file()).size();
     lease_ring();
-    draw_failures();
+    draw_failures(0.5f);
+    draw_failures(-0.5f);  // Picture Perfect's pictures (framegen_mode=interpolate)
     reasons();
     dump();
     copies();

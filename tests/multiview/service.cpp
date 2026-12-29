@@ -14,6 +14,7 @@
 #include "multiview/live_specks.h"
 #include "multiview/msaa_census.h"
 #include "multiview/leave_out_logic.h"
+#include "multiview/framegen_maker_run.h"
 
 namespace mv12test {
 

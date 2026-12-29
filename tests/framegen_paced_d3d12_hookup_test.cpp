@@ -20,7 +20,21 @@
 // | the session's end with copies on a held-up game queue: clean  | releaseEarly: freed before the game's queue     |
 // | (observed, no gate) a presenter stall of 1 s: what is shown after it                                       |
 // | an access violation in the mod's view call: 100 frames go on, | ignoreBroken: pictures made again after it      |
-// | pictures off for the session                                  |                                                 |
+// | pictures off for the session, the game at its own rate        |                                                 |
+// | no vectors for a while: the game at its own rate; one frame   | ownRateNever: 2x kept without them              |
+// | without them: nothing changes                                 |                                                 |
+// | Automatic: a light game to the full rate, a heavy one to 2x,  | ignoreAutomatic: never fed                      |
+// | no repeat, step back or frame left out at a change            |                                                 |
+// | Automatic: a GPU-bound game stays at 2x; a GPU time not known | the GPU at 2 ms; zeroGpuUnknown: fed as 0       |
+// | stays at 2x, said once                                        |                                                 |
+// | the overlay's total: new pictures only (copies don't count)   | osdCountsRepeats                                |
+// | framegen_mode switched live, extrapolate <-> interpolate      | switchHoldsGame: the game held at each switch   |
+// | the presenter holding its frame for two of the game's frames  | fractionTwice                                   |
+// | the bars' rule: a step back counted, the bar's wrap not       | made-up rows with a step back and a frame left out |
+// Picture Perfect's runs (<scene>_pp) of the scenes its moved-back picture or its pacing changes. The mode can't matter
+// for no_vectors (nothing is moved, the game at its own rate), maker_hangs (the warp is never made), end_deadline (our
+// queue held: nothing reaches the picture), runtime_calls_marked (the same calls either way) and fault_in_the_mod (the
+// fault comes in the mod's call before the mode is used; after it the game at its own rate).
 //
 // The mod's own textures are copied (not the core's rings), so no lease is made here: the lease count is
 // tests/framegen_paced_d3d12_warp_test.cpp's and the core's (engine/multiview).
@@ -32,6 +46,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,6 +64,10 @@
 
 #pragma comment(lib, "winmm.lib")
 
+namespace simqvfr::mv12::impl {
+bool presenter_call_now();  // engine/multiview/live_mirror.h: inside the paced presenter's call into the runtime
+}
+
 namespace {
 
 using namespace simqvfr::layer;
@@ -61,14 +80,29 @@ constexpr int kWrap = 60;  // the bar starts at the left again every so many fra
 constexpr int64_t kPeriod = 20'000'000;  // 50 Hz: WARP draws on the CPU
 constexpr float kEyeX = 0.032f;          // the eyes' places, metres either side
 
+// Picture Perfect's runs of a scene (framegen_mode=interpolate): every run of play() with generated pictures moved back
+// first, the gates named <scene>_pp.
+bool picturePerfect = false;
+std::string rung_of(const char* rung) {
+    return std::string(rung) + (picturePerfect ? "_pp" : "");
+}
 void gate(const char* rung, bool ok, const std::string& values) {
-    std::printf("framegen_paced_d3d12_hookup gate %s: %s -> %s\n", rung, values.c_str(), ok ? "PASS" : "CHECK");
-    check(ok, rung);
+    const std::string r = rung_of(rung);
+    std::printf("framegen_paced_d3d12_hookup gate %s: %s -> %s\n", r.c_str(), values.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, r.c_str());
 }
 void control(const char* rung, bool failed, const std::string& values) {
-    std::printf("framegen_paced_d3d12_hookup gate %s control: %s -> %s\n", rung, values.c_str(),
+    const std::string r = rung_of(rung);
+    std::printf("framegen_paced_d3d12_hookup gate %s control: %s -> %s\n", r.c_str(), values.c_str(),
                 failed ? "FAIL as it must" : "PASSED (CHECK: the check can't fail)");
-    check(failed, (std::string(rung) + " control").c_str());
+    check(failed, (r + " control").c_str());
+}
+// A scene's run in Picture Perfect.
+template <void (*Scene)()>
+void pp() {
+    picturePerfect = true;
+    Scene();
+    picturePerfect = false;
 }
 std::string n(int64_t v) {
     return std::to_string(v);
@@ -294,20 +328,37 @@ struct Run {
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
     int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
     int extraChains = 0;   // more swapchains, each a quad layer of every frame
+    int liveAt = 0;        // the eyes from 512 to 448 texels inside the same swapchain (live eyes), the mod's vectors too
+    bool countMarks = false;  // the runtime counts the presenter's calls with and without its mark
     int stuckAt = 0;       // our queue held for 60 s from this frame (a GPU that hangs, not removed)
     int restartAt = 0, restartAt2 = 0;  // the session ended and begun again (the headset off and on), 5.5 s apart
+    int vectorsOffAt = 0, vectorsOnAt = 0;  // the mod hands no vectors from the one to the other
+    int switchEvery = 0;  // framegen_mode switched between extrapolate and interpolate every so many frames, live
+    int holdAt = 0, holdMs = 0;  // the presenter keeps its frame (takes no new one) for so long from this frame
+    int osdFrom = 0, osdTo = 0;  // the overlay's numbers read at these frames (from the first to the second)
+    bool automatic = false;
+    double gpuMs = fg::kGpuFromLoad;      // the game's GPU time for Automatic
+    std::function<bool(int, int&)> each;  // before each frame: false ends the run; sets the game's CPU work (ms)
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0, restartNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0, liveNs = 0,
+            restartNs = 0;
+    int markedCalls = 0, unmarkedCalls = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
     uint64_t stalls = 0;
     int64_t endMs = 0;
     std::string log;
+    int64_t vectorsOffNs = 0, vectorsOnNs = 0, holdNs = 0;
+    std::vector<int64_t> switchNs;                            // the live mode switches
+    int twoXWhileOff = 0, oneXWhileOff = 0, twoXAfterOn = 0;  // frames_per_game_frame sampled
+    double osdReal = 0, osdTotal = 0;
+    bool osdRead = false;
+    fg::Block blockAtEnd = fg::Block::Off;
 };
 
 class Game {
@@ -343,10 +394,11 @@ class Game {
     }
 
     // One frame: wait, begin, draw the bar, release, the composition's record, end.
-    bool frame(int k, Seen& seen) {
+    bool frame(int k, Seen& seen, int workMs = 0) {
         XrFrameState st{XR_TYPE_FRAME_STATE};
         if (XR_FAILED(runtime.WaitFrame(session_, nullptr, &st))) return false;
         if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) return false;
+        if (workMs) hold_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(workMs));  // its CPU
         if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index_))) return false;
         const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
         if (runtime.WaitSwapchainImage(chain_, &wi) != XR_SUCCESS) return false;
@@ -425,6 +477,12 @@ class Game {
         if (!make_chain(w)) return false;
         if (keepRecord) recordChain_ = old;
         return true;
+    }
+    // Live eyes: the eyes `w` texels wide inside the same swapchain from now on, the mod's vectors of that size.
+    bool live_eyes(UINT w) {
+        wait_value(fence_.Get(), value_);
+        eyeW_ = w;
+        return mod->make(w);
     }
     // The session ended and begun again after `ms` (the headset off and on: STOPPING, READY).
     void restart(int ms) {
@@ -520,14 +578,17 @@ Seen play(const Run& r) {
     fakeXr->readRowY = kH / 2;
     fg::set_faults(r.faults);
     fg::set_memory_for_tests(0, 0);
+    if (r.countMarks) fakeXr->markedNow = &simqvfr::mv12::impl::presenter_call_now;
     fg::PictureSettings ps;
     ps.warps = r.warps;
-    ps.interpolate = r.warps && r.interpolate;
+    ps.interpolate = r.warps && (r.interpolate || picturePerfect);
     fg::set_picture_settings(ps);
     fg::Settings on;
     on.on = true;
     on.trace = true;  // the picture trace for the odd ones out
+    on.automatic = r.automatic;
     fg::set_settings(on);
+    fg::set_game_gpu_for_tests(r.gpuMs);
     mod->vectors = r.vectors;
     debug_errors();
     Seen seen;
@@ -541,6 +602,44 @@ Seen play(const Run& r) {
         return seen;
     }
     for (int k = 0; k < r.frames; ++k) {
+        int workMs = 0;
+        if (r.each && !r.each(k, workMs)) break;
+        if (r.vectorsOffAt && k == r.vectorsOffAt) {
+            mod->vectors = false;
+            seen.vectorsOffNs = steady_ns();
+        }
+        if (r.vectorsOnAt && k == r.vectorsOnAt) {
+            mod->vectors = true;
+            seen.vectorsOnNs = steady_ns();
+        }
+        if (r.vectorsOffAt) {  // 2x or the game's own rate, sampled
+            const bool two = fg::frames_per_game_frame() == 2;
+            if (k > r.vectorsOffAt + 35 && k < r.vectorsOnAt) (two ? seen.twoXWhileOff : seen.oneXWhileOff) += 1;
+            if (k > r.vectorsOnAt + 10) seen.twoXAfterOn += two;
+        }
+        if (r.switchEvery && k && k % r.switchEvery == 0) {
+            fg::PictureSettings sw = fg::picture_settings();
+            sw.interpolate = !sw.interpolate;
+            fg::set_picture_settings(sw);
+            seen.switchNs.push_back(steady_ns());
+        }
+        if (r.holdAt && k == r.holdAt) {
+            fg::hold_pictures_for_tests(true);
+            seen.holdNs = steady_ns();
+            std::thread([ms = r.holdMs] {
+                Sleep((DWORD)ms);
+                fg::hold_pictures_for_tests(false);
+            }).detach();
+        }
+        if ((r.osdFrom && k == r.osdFrom) || (r.osdTo && k == r.osdTo)) {
+            double real = 0, total = 0, refreshMs = 0;
+            const bool read = fg::osd(real, total, refreshMs);
+            if (k == r.osdTo) {
+                seen.osdRead = read;
+                seen.osdReal = real;
+                seen.osdTotal = total;
+            }
+        }
         if (r.offAt && k == r.offAt) {
             fg::PictureSettings off = ps;
             off.warps = off.interpolate = false;
@@ -571,6 +670,14 @@ Seen play(const Run& r) {
                         (unsigned long long)sent);
             seen.stuckNs = steady_ns();
         }
+        if (r.liveAt && k == r.liveAt) {
+            if (!player.live_eyes(448)) ++seen.errors;
+            {
+                std::lock_guard lock(fakeXr->m);
+                fakeXr->readRowW = 448;
+            }
+            seen.liveNs = steady_ns();
+        }
         if ((r.restartAt && k == r.restartAt) || (r.restartAt2 && k == r.restartAt2)) {
             player.restart(k == r.restartAt ? 5500 : 0);
             seen.restartNs = steady_ns();
@@ -590,7 +697,7 @@ Seen play(const Run& r) {
             std::printf("  frame %d: our queue done %llu, sent %llu\n", k, (unsigned long long)done,
                         (unsigned long long)sent);
         }
-        if (!player.frame(k, seen)) {
+        if (!player.frame(k, seen, workMs)) {
             ++seen.errors;
             break;
         }
@@ -603,13 +710,19 @@ Seen play(const Run& r) {
                     (unsigned long long)sent);
     }
     seen.broken = fg::picture_broken_for_tests();
+    seen.blockAtEnd = fg::block_now();
     seen.lockHeld = fg::picture_lock_held_for_tests();
     player.end(seen);
     fg::set_faults({});
     fg::set_memory_for_tests(0, 0);
+    fg::set_game_gpu_for_tests(fg::kGpuFromLoad);
+    fg::hold_pictures_for_tests(false);
     mod->vectors = true;
     seen.debug = debug_errors();
     seen.chainErrors = fakeXr->chainErrors;
+    seen.markedCalls = fakeXr->markedCalls;
+    seen.unmarkedCalls = fakeXr->unmarkedCalls;
+    fakeXr->markedNow = nullptr;
     {
         std::lock_guard lock(fakeXr->m);
         seen.shown = fakeXr->shown;
@@ -621,11 +734,13 @@ Seen play(const Run& r) {
 // The refreshes' bars: as drawn (16 + 8k), moved on by half a step (+ 4), anything else; repeats and steps back.
 struct Bars {
     int refreshes = 0, drawn = 0, moved = 0, other = 0, repeats = 0, back = 0, poses = 0;
+    int wraps = 0, skipped = 0;  // the bar from the right edge to the left again (the scene's own); frames never shown
     std::vector<int64_t> odd;  // the display times of the refreshes elsewhere
     std::string text() const {
         return "refreshes " + n(refreshes) + ": as drawn " + n(drawn) + ", moved on half a step " + n(moved) +
                ", elsewhere " + n(other) + ", repeated " + n(repeats) + ", back " + n(back) +
-               ", poses not the game's " + n(poses);
+               ", poses not the game's " + n(poses) + ", frames never shown " + n(skipped) +
+               " (the bar from the left again " + n(wraps) + ")";
     }
 };
 int edge_of(const std::vector<uint8_t>& row) {
@@ -657,7 +772,13 @@ Bars bars(const Seen& s, int64_t fromNs = 0, int64_t toNs = 0, int skip = 6) {
                         (long long)sh.time, edge, off);
         }
         b.repeats += edge == last;
-        b.back += last >= 0 && edge < last;
+        // Half the row or more to the left is the bar starting again (every kWrap frames), not a step back in time.
+        const bool wrap = last >= 0 && last - edge >= kStep * kWrap / 2;
+        b.wraps += wrap;
+        b.back += last >= 0 && edge < last && !wrap;
+        // More than a step to the right (a refresh moves half a step at 2x, a step at the game's own rate): a frame of
+        // the game was never shown.
+        if (last >= 0 && !wrap && edge - last > kStep + 1) b.skipped += (edge - last - kStep / 2) / kStep;
         b.poses += sh.poseX > -kEyeX + 0.0005f || sh.poseX < -kEyeX - 0.0005f;
         last = edge;
     }
@@ -720,7 +841,9 @@ void picture_perfect() {
     const Seen s = play(r);
     const Bars b = bars(s);
     const int64_t back = sum_after(s.log, "(back ");
-    gate("picture_perfect", !s.errors && !s.debug && back > 0 && b.moved > 0 && !b.other && !b.back,
+    gate("picture_perfect",
+         !s.errors && !s.debug && back > 0 && b.moved > 0 && !b.other && !b.back && !b.skipped &&
+             b.repeats * 10 <= b.refreshes,
          "moved back before its own refresh " + n(back) + "; " + b.text() + "; " + engine_line(s));
     Run c;
     const Seen e = play(c);
@@ -907,7 +1030,7 @@ void ended_and_begun() {
     const Seen s = play(r);
     const Bars after = bars(s, s.restartNs + 8 * kPeriod, 0, 0);
     gate("ended_and_begun",
-         !s.errors && after.moved > 0 && count_of(s.log, "did not give a frame call back") == 0 &&
+         !s.errors && after.moved > 0 && !after.back && count_of(s.log, "did not give a frame call back") == 0 &&
              count_of(s.log, "the runtime's session kept") == 0,
          "ended and begun again twice: after the second " + after.text() + "; " + engine_line(s));
     Run c = r;
@@ -919,12 +1042,296 @@ void ended_and_begun() {
     fg::forget_abandoned_for_tests();  // (the control left a presenter behind: later sessions start again)
 }
 
+// The presenter's calls into the runtime (its frame loop, the images, its early-wait helper) all inside the presenter's
+// runtime-call mark, so a list the runtime makes there is never taken for the game's.
+void runtime_calls_marked() {
+    Run r;
+    r.frames = 30;
+    r.countMarks = true;
+    const Seen s = play(r);
+    gate("runtime_calls_marked", !s.errors && s.markedCalls > 0 && s.unmarkedCalls == 0,
+         "the presenter's calls into the runtime: marked " + n(s.markedCalls) + ", not marked " + n(s.unmarkedCalls));
+    Run c = r;
+    c.faults.unmarkedCalls = true;
+    const Seen k = play(c);
+    control("runtime_calls_marked", k.unmarkedCalls > 0,
+            "the calls without the mark: marked " + n(k.markedCalls) + ", not marked " + n(k.unmarkedCalls));
+}
+
+// Live eyes: the eyes from 512 to 448 texels inside the same swapchain and the mod's vectors with them. The frame of the
+// change shown twice for its reason, the frames after it moved on again (the warp's maps of the new size made on its
+// maker's thread meanwhile).
+void live_sizes() {
+    Run r;
+    r.frames = 60;
+    r.liveAt = 25;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.liveNs + 8 * kPeriod, 0, 0);
+    const int reason = count_of(s.log, "size changed since the frame before");
+    gate("live_sizes", !s.errors && !s.debug && after.moved > 0 && !after.other && !after.back && reason > 0,
+         "the eyes from 512 to 448 texels: after it " + after.text() + "; the reason's line " + n(reason) + "; " +
+             engine_line(s));
+    Run c = r;
+    c.faults.ignoreSizeChange = true;
+    const Seen k = play(c);
+    control("live_sizes", count_of(k.log, "size changed since the frame before") == 0,
+            "the size change not seen: the reason's line " + n(count_of(k.log, "size changed since the frame before")));
+}
+
+// The bars' own rule: a refresh a frame back in time is counted, the bar starting at the left again (every kWrap frames,
+// the scene's own) is not; a frame of the game never shown is.
+void bars_rule() {
+    Seen made;
+    const auto add = [&](int edge) {
+        FakeXr12::Shown sh;
+        sh.layers = 1;
+        sh.poseX = -kEyeX;
+        sh.row.assign(kEyeW, 40);
+        for (int x = edge; x < edge + kBarW && x < (int)kEyeW; ++x) sh.row[x] = 255;
+        made.shown.push_back(sh);
+    };
+    for (const int e : {480, 484, 488, 492, 16, 20, 24}) add(e);
+    const Bars wrap = bars(made, 0, 0, 0);
+    made.shown.clear();
+    for (const int e : {16, 20, 24, 28, 24, 28, 32}) add(e);
+    const Bars back = bars(made, 0, 0, 0);
+    made.shown.clear();
+    for (const int e : {16, 20, 24, 36, 40}) add(e);
+    const Bars skip = bars(made, 0, 0, 0);
+    gate("bars_rule", !wrap.back && wrap.wraps == 1 && !wrap.skipped, "the bar from the left again: " + wrap.text());
+    control("bars_rule", back.back > 0 && skip.skipped > 0,
+            "a refresh a frame back: " + back.text() + "; a frame never shown: " + skip.text());
+}
+
+// The picture's inputs gone for a while (the mod hands no vectors): after 30 frames the game at its own rate, each
+// refresh a new frame as drawn; 3 frames with them and 2x again. One frame without them changes nothing.
+void own_rate() {
+    Run r;
+    r.frames = 150;
+    r.vectorsOffAt = 30;
+    r.vectorsOnAt = 110;
+    const Seen s = play(r);
+    const Bars off = bars(s, s.vectorsOffNs + 70 * kPeriod, s.vectorsOnNs, 0),
+               after = bars(s, s.vectorsOnNs + 12 * kPeriod, 0, 0);
+    const int line = count_of(s.log, "waiting for the mod's motion vectors; the game at its own rate");
+    gate("own_rate",
+         !s.errors && !s.debug && s.oneXWhileOff > 0 && !s.twoXWhileOff && s.twoXAfterOn > 0 && !off.moved &&
+             off.drawn > 0 && off.repeats * 10 <= off.refreshes && after.moved > 0 && !after.back && line == 1,
+         "no vectors from frame 30: sampled 1x " + n(s.oneXWhileOff) + ", 2x " + n(s.twoXWhileOff) + "; " + off.text() +
+             "; back at frame 110: 2x " + n(s.twoXAfterOn) + ", " + after.text() + "; the reason's line " + n(line));
+    Run one = r;
+    one.frames = 80;
+    one.vectorsOnAt = 31;
+    const Seen o = play(one);
+    const Bars ob = bars(o, o.vectorsOnNs + 6 * kPeriod, 0, 0);
+    const int oneLine = count_of(o.log, "waiting for the mod's motion vectors; the game at its own rate");
+    gate("own_rate_one_frame", !o.errors && !oneLine && ob.moved > 0 && !ob.back,
+         "one frame without vectors: the reason's line " + n(oneLine) + "; after it " + ob.text());
+    Run c = r;
+    c.faults.ownRateNever = true;
+    const Seen k = play(c);
+    control("own_rate", k.twoXWhileOff > 0, "missing inputs keep 2x: sampled 2x while off " + n(k.twoXWhileOff));
+    // Launched with framegen_mode=copy, switched live to a moving mode: the mod makes no vectors this launch, said so.
+    Run copyStart = r;
+    copyStart.frames = 80;
+    copyStart.vectorsOffAt = 1;
+    copyStart.vectorsOnAt = 0;
+    fg::set_copy_at_launch(true);
+    const Seen cs = play(copyStart);
+    fg::set_copy_at_launch(false);
+    const std::string plain = "framegen_mode was copy at launch: the mod makes no vectors until the game restarts";
+    gate("own_rate_copy_at_launch", !cs.errors && count_of(cs.log, plain) == 1 && cs.blockAtEnd == fg::Block::NoVectors,
+         "launched in copy, no vectors: the line " + n(count_of(cs.log, plain)) + ", at the end " +
+             fg::block_text(cs.blockAtEnd));
+    const Seen moving = play(copyStart);
+    control("own_rate_copy_at_launch", count_of(moving.log, plain) == 0,
+            "launched in a moving mode, no vectors: the copy line " + n(count_of(moving.log, plain)));
+}
+
+// Automatic (framegen_automatic=1): a light game goes to the full rate after the hold, a heavy one back to 2x; no
+// repeated picture, step back or frame never shown at either change; frames_per_game_frame right in both.
+struct AutoTrack {
+    int phase = -1, inPhase = 0;
+    int64_t toFullNs = 0, heavyNs = 0, toTwoNs = 0;
+    int cap = 0;  // the first phase ends here (the controls)
+};
+AutoTrack track;
+bool automatic_step(int, int& work) {
+    const bool two = fg::frames_per_game_frame() == 2;
+    ++track.inPhase;
+    switch (track.phase) {
+        case -1:  // the session's first frames at the game's own rate, until the picture's inputs are there
+            if (two) track.phase = 0, track.inPhase = 0;
+            break;
+        case 0:  // light: 2x until the hold has passed and its needs fit
+            if (!two) {
+                track.phase = 1, track.inPhase = 0, track.toFullNs = steady_ns();
+            } else if (track.inPhase > track.cap) {
+                return false;
+            }
+            break;
+        case 1:  // the full rate a while
+            if (track.inPhase >= 60) track.phase = 2, track.inPhase = 0, track.heavyNs = steady_ns();
+            break;
+        case 2:  // heavy (30 ms of CPU a frame, a refresh is 20): back to 2x
+            work = 30;
+            if (two) {
+                track.phase = 3, track.inPhase = 0, track.toTwoNs = steady_ns();
+            } else if (track.inPhase > 80) {
+                return false;
+            }
+            break;
+        default:
+            work = 30;
+            if (track.inPhase >= 40) return false;
+    }
+    return true;
+}
+Seen automatic_run(double gpuMs, int cap, const fg::Faults& faults = {}) {
+    Run r;
+    r.frames = 600;
+    r.automatic = true;
+    r.gpuMs = gpuMs;
+    r.faults = faults;
+    r.each = automatic_step;
+    track = AutoTrack{};
+    track.cap = cap;
+    return play(r);
+}
+
+void automatic() {
+    const Seen s = automatic_run(2.0, 260);
+    const AutoTrack t = track;
+    const Bars two = bars(s, 0, t.toFullNs, 6), full = bars(s, t.toFullNs + 4 * kPeriod, t.heavyNs, 0),
+               toFull = bars(s, t.toFullNs - 20 * kPeriod, t.toFullNs + 20 * kPeriod, 0),
+               back = bars(s, t.toTwoNs + 3 * kPeriod, 0, 0);
+    const int up = count_of(s.log, "automatic: to the full rate"), down = count_of(s.log, "automatic: to 2x"),
+              times = count_of(s.log, "s at the full rate, ");
+    gate("automatic",
+         !s.errors && !s.debug && t.toFullNs && t.toTwoNs && up >= 1 && down >= 1 && times > 0 && two.moved > 0 &&
+             !full.moved && full.drawn > 0 && full.repeats * 10 <= full.refreshes && toFull.repeats <= 1 &&
+             !toFull.back && !toFull.skipped && !toFull.other && back.moved > 0 && !back.back && !back.skipped &&
+             !back.other,
+         "to the full rate after " + n((t.toFullNs - (s.shown.empty() ? 0 : s.shown.front().at)) / 1'000'000) +
+             " ms; 2x " + two.text() + "; the full rate " + full.text() + "; around the change " + toFull.text() +
+             "; heavy, back at 2x after " + n((t.toTwoNs - t.heavyNs) / 1'000'000) + " ms: " + back.text() +
+             "; lines: to the full rate " + n(up) + ", to 2x " + n(down) + ", time in each " + n(times));
+    const Seen c = automatic_run(2.0, 170, [] {
+        fg::Faults f;
+        f.ignoreAutomatic = true;
+        return f;
+    }());
+    control("automatic", !track.toFullNs,
+            "Automatic never fed: to the full rate " + n(track.toFullNs != 0) + ", lines " +
+                n(count_of(c.log, "automatic: to the full rate")));
+    // Its GPU time counts: a game that needs 30 ms of the GPU stays at 2x (the light one above did not).
+    const Seen g = automatic_run(30.0, 170);
+    gate("automatic_gpu", !g.errors && !track.toFullNs && count_of(g.log, "automatic: to the full rate") == 0,
+         "the game's GPU 30 ms a frame: to the full rate " + n(track.toFullNs != 0));
+    const Seen gi = automatic_run(30.0, 170, [] {
+        fg::Faults f;
+        f.gpuIgnored = true;
+        return f;
+    }());
+    control("automatic_gpu", track.toFullNs != 0,
+            "the GPU 30 ms a frame, its time ignored: to the full rate " + n(track.toFullNs != 0) + " (" +
+                n(count_of(gi.log, "automatic: to the full rate")) + " lines)");
+    // A GPU time not known is never 0: 2x stays, said once.
+    const Seen u = automatic_run(fg::kGpuUnknown, 170);
+    const int said = count_of(u.log, "the game's GPU time not known");
+    gate("automatic_gpu_unknown", !u.errors && !track.toFullNs && said == 1,
+         "the GPU time not known: to the full rate " + n(track.toFullNs != 0) + ", said " + n(said));
+    const Seen z = automatic_run(fg::kGpuUnknown, 170, [] {
+        fg::Faults f;
+        f.zeroGpuUnknown = true;
+        return f;
+    }());
+    control("automatic_gpu_unknown", track.toFullNs != 0,
+            "not known fed as 0: to the full rate " + n(track.toFullNs != 0) + " (" +
+                n(count_of(z.log, "automatic: to the full rate")) + " lines)");
+}
+
+// The overlay's total: the new pictures the headset got. Generated ones count, a repeat (a copy) does not.
+void overlay() {
+    Run r;
+    r.frames = 60;
+    r.osdFrom = 20;
+    r.osdTo = 50;
+    const Seen s = play(r);
+    Run c = r;
+    c.warps = false;
+    const Seen k = play(c);
+    const double moved = s.osdReal > 0 ? s.osdTotal / s.osdReal : 0,
+                 copies = k.osdReal > 0 ? k.osdTotal / k.osdReal : 0;
+    const auto text = [](const Seen& x) {
+        return "real " + std::to_string(x.osdReal).substr(0, 5) + "/s, total " +
+               std::to_string(x.osdTotal).substr(0, 5) + "/s";
+    };
+    gate("overlay", s.osdRead && k.osdRead && moved > 1.7 && moved < 2.3 && copies > 0.8 && copies < 1.25,
+         "generated pictures: " + text(s) + "; copies: " + text(k));
+    Run d = c;
+    d.faults.osdCountsRepeats = true;
+    const Seen o = play(d);
+    control("overlay", o.osdReal > 0 && o.osdTotal / o.osdReal > 1.7,
+            "repeats counted as generated: copies " + text(o));
+}
+
+// framegen_mode switched live between extrapolate and interpolate every 20 frames while 2x runs: no gap, no step
+// back, no frame left out, the mode's line each time.
+void switch_live() {
+    Run r;
+    r.frames = 100;
+    r.switchEvery = 20;
+    const Seen s = play(r);
+    const Bars b = bars(s);
+    // At a switch the frames on either side are due one or three slots apart, not two: the shared move_on
+    // (framegen_paced/pace.h) clamps their share to 0.7 of the plan there, a picture off the half step (counted apart).
+    int around = 0, offAtSwitch = 0;
+    for (const int64_t at : s.switchNs) {
+        const Bars w = bars(s, at, at + 12 * kPeriod, 0);
+        around += w.repeats;
+        offAtSwitch += w.other;
+    }
+    const int pp = count_of(s.log, "warped, picture perfect"), ll = count_of(s.log, "warped, lowest latency");
+    gate("switch_live",
+         !s.errors && !s.debug && b.moved > 0 && b.other == offAtSwitch && offAtSwitch <= (int)s.switchNs.size() &&
+             !b.back && !b.skipped && around <= 2 && pp >= 2 && ll >= 2,
+         n((int64_t)s.switchNs.size()) + " switches: " + b.text() + "; repeated near a switch " + n(around) +
+             ", off the half step near a switch " + n(offAtSwitch) + " (elsewhere " + n(b.other - offAtSwitch) +
+             "); lines picture perfect " + n(pp) + ", lowest latency " + n(ll));
+    Run c = r;
+    c.faults.switchHoldsGame = true;
+    const Seen k = play(c);
+    int kAround = 0;
+    for (const int64_t at : k.switchNs) kAround += bars(k, at, at + 12 * kPeriod, 0).repeats;
+    control("switch_live", kAround > 2, "the game held at each switch: repeated near a switch " + n(kAround));
+}
+
+// The presenter keeps its frame for two of the game's frames (alive, takes none new): after it the newest frame moved
+// on by its share again, nothing back, nothing elsewhere.
+void held_two_frames() {
+    Run r;
+    r.frames = 60;
+    r.holdAt = 30;
+    r.holdMs = (int)(4 * kPeriod / 1'000'000);
+    const Seen s = play(r);
+    const Bars after = bars(s, s.holdNs + (4 + 4) * kPeriod, 0, 0);
+    gate("held_two_frames",
+         !s.errors && !s.debug && after.moved * 10 >= after.refreshes * 4 && !after.other && !after.back,
+         "the presenter held 80 ms: after it " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.faults.fractionTwice = true;
+    const Bars ca = bars(play(c), 0, 0, 0);
+    control("held_two_frames", !(ca.moved * 10 >= ca.refreshes * 4 && !ca.other), "moved a whole step: " + ca.text());
+}
+
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
-    char only[64] = {};  // SQVFR_HOOKUP_ONLY=<scene>: that scene alone (and the warm-up)
-    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(only, scene) != 0 &&
-        std::strcmp(scene, "warm_up") != 0)
-        return;
+    char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(scene, "warm_up") != 0) {
+        const std::string list = "," + std::string(only) + ",";
+        if (list.find("," + std::string(scene) + ",") == std::string::npos) return;
+    }
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
@@ -959,10 +1366,12 @@ void fault_in_the_mod() {
     const Bars after = bars(s, s.crashNs + 4 * kPeriod, 0, 0);
     gate("fault_in_the_mod",
          s.frames == r.frames && !s.errors && s.broken && s.frameMaxAfterCrashNs < 1'000'000'000 && !after.moved &&
-             after.drawn > 0 && count_of(s.log, "ERROR: an exception in the picture") > 0,
+             after.drawn > 0 && count_of(s.log, "ERROR: an exception in the picture") > 0 &&
+             s.blockAtEnd == fg::Block::Broken && count_of(s.log, "the generated pictures could not be made") > 0,
          "an access violation in the mod's view call at frame 30: frames " + n(s.frames) + " of " + n(r.frames) +
              ", the longest after it " + n(s.frameMaxAfterCrashNs / 1'000'000) + " ms, the picture's lock left held " +
-             n(s.lockHeld) + ", after it " + after.text());
+             n(s.lockHeld) + ", the game at its own rate " + n(s.blockAtEnd == fg::Block::Broken) + ", after it " +
+             after.text());
     // The control: the picture taken again after the fault, as if nothing had happened.
     Run c = r;
     c.faults.ignoreBroken = true;
@@ -999,6 +1408,23 @@ int SIM_QVFR_TEST_MAIN() {
     on.fgOn = true;
     fg::wrap_dispatch(runtime, on);
     within("warm_up", 60, warm_up);
+    // This work's scenes first (SQVFR_HOOKUP_ONLY picks among them as among the others).
+    within("bars_rule", 10, bars_rule);
+    within("own_rate", 120, own_rate);
+    within("automatic", 240, automatic);
+    within("overlay", 90, overlay);
+    within("switch_live", 90, switch_live);
+    within("held_two_frames", 90, held_two_frames);
+    within("held_two_frames_pp", 90, pp<held_two_frames>);
+    // Picture Perfect (framegen_mode=interpolate) through the scenes whose picture or pacing the mode changes.
+    within("off_and_on_live_pp", 90, pp<off_and_on>);
+    within("size_live_pp", 90, pp<size_live>);
+    within("memory_short_moving_pp", 90, pp<memory_short_moving>);
+    within("session_end_pending_pp", 60, pp<end_with_copies_pending>);
+    within("late_frame_pp", 90, pp<late_frame>);
+    within("maker_retry_pp", 90, pp<maker_retry>);
+    within("ended_and_begun_pp", 120, pp<ended_and_begun>);
+    within("live_sizes_pp", 90, pp<live_sizes>);
     within("moved_on", 120, moving);
     within("picture_perfect", 90, picture_perfect);
     within("off_and_on_live", 90, off_and_on);
@@ -1010,6 +1436,8 @@ int SIM_QVFR_TEST_MAIN() {
     within("maker_retry", 90, maker_retry);
     within("ended_and_begun", 120, ended_and_begun);
     within("end_deadline", 150, end_deadline);
+    within("runtime_calls_marked", 90, runtime_calls_marked);
+    within("live_sizes", 90, live_sizes);
     within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();

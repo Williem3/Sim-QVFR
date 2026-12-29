@@ -1472,6 +1472,9 @@ void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     o.focusVectors = c.focusVectors ? 1 : 0;
     sqvfr::write_sized(out, o);
 }
+int32_t mv12_framegen_live_eyes() {
+    return mv12::framegen_takes_live_eyes() ? 1 : 0;
+}
 const SqvfrD3D12MultiView* host_d3d12_multiview() {
     static const SqvfrD3D12MultiView table = {sizeof(SqvfrD3D12MultiView),
                                               mv12_early,
@@ -1498,7 +1501,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_aa_restart,
                                               mv12_live_upscaler_scope,
                                               mv12_focus_size_next,
-                                              mv12_set_dispatch_probes};
+                                              mv12_set_dispatch_probes,
+                                              mv12_framegen_live_eyes};
     return &table;
 }
 

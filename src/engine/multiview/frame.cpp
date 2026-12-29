@@ -1,5 +1,6 @@
 // A frame: live eyes asked, the focus jitter and texture detail, and frame().
 #include "engine/multiview/frame.h"
+#include "engine/multiview/framegen_live.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -74,7 +75,8 @@ void live_ask(const Geometry& g) {
             static_cast<unsigned long long>(liveStickyShader.load(std::memory_order_relaxed)));
     }
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
-    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
+    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH,
+                              framegen_holds_live(framegen_on(), framegen_takes_live_eyes()), opts.focusTextures);
     hold = live_msaa_hold(hold, liveAtlasMsaa.load(std::memory_order_relaxed),
                           liveSlice1MsaaOn.load(std::memory_order_relaxed));
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;

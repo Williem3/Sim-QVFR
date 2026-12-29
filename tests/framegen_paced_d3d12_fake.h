@@ -52,30 +52,31 @@ class FakeFrames12 {
         if (inFlight_++) ++violations;
         cv_.wait(lock, [&] { return !waited_ && !hang; });
         int64_t j = lastSlot_ + 1;
-        while (now() > j * period_ + period_ / 2) ++j;
+        while (now() > time_of(j) + period_ / 2) ++j;
         lastSlot_ = j;
+        const int64_t at = time_of(j);
         lock.unlock();
-        if (blocks_ == Blocks::InWait) hold_until(start_ + std::chrono::nanoseconds(j * period_));
+        if (blocks_ == Blocks::InWait) hold_until(start_ + std::chrono::nanoseconds(at));
         lock.lock();
         waited_ = true;
         slot_ = j;
         --inFlight_;
-        st->predictedDisplayTime = (j + 2) * period_;
+        st->predictedDisplayTime = time_of(j + 2);
         st->predictedDisplayPeriod = period_;
         st->shouldRender = j >= offFrom && j < offTo ? XR_FALSE : XR_TRUE;
         return XR_SUCCESS;
     }
     XrResult begin() {
-        int64_t slot = 0;
+        int64_t at = 0;
         {
             std::lock_guard lock(m_);
             if (!waited_) {
                 ++violations;
                 return XR_ERROR_CALL_ORDER_INVALID;
             }
-            slot = slot_;
+            at = time_of(slot_);
         }
-        if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(slot * period_));
+        if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(at));
         std::unique_lock lock(m_);
         cv_.wait(lock, [&] { return !hangBegin; });
         waited_ = false;
@@ -107,13 +108,27 @@ class FakeFrames12 {
         hang = hangBegin = hangEnd = false;
         cv_.notify_all();
     }
-    int64_t slot_now() const { return now() / period_; }
+    int64_t slot_now() const { return baseSlot_ + (now() - baseNs_) / period_; }
+    int64_t period_now() {
+        std::lock_guard lock(m_);
+        return period_;
+    }
+    // The headset's refresh changed: the slots after the next one come every `period` (a runtime's display rate change).
+    void set_period(int64_t period) {
+        std::lock_guard lock(m_);
+        const int64_t j = lastSlot_ + 1;
+        baseNs_ = time_of(j);
+        baseSlot_ = j;
+        period_ = period;
+    }
 
   private:
     int64_t now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
     }
-    const int64_t period_;
+    int64_t time_of(int64_t slot) const { return baseNs_ + (slot - baseSlot_) * period_; }
+    int64_t period_;
+    int64_t baseNs_ = 0, baseSlot_ = 0;  // the slots from baseSlot_ on are period_ apart from baseNs_
     const Blocks blocks_;
     const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
     std::mutex m_;
@@ -170,6 +185,13 @@ struct FakeXr12 {
     int chainErrors = 0, sessions = 0, refused = 0;
     bool readBack = true;
     UINT readRowW = 0, readRowY = 0;  // a row of the left eye read back too (at most 1024 texels)
+    // Each call of the frame loop and the images (the presenter's and its helper's) counted by whether it came inside the
+    // presenter's runtime-call mark; null: not counted.
+    bool (*markedNow)() = nullptr;
+    std::atomic<int> markedCalls{0}, unmarkedCalls{0};
+    void note_call() {
+        if (markedNow) ++(markedNow() ? markedCalls : unmarkedCalls);
+    }
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
     int ends = 0;
@@ -461,12 +483,15 @@ XrResult XRAPI_CALL fake_create_session(XrInstance, const XrSessionCreateInfo* i
     return fakeXr->create_session(i, s);
 }
 XrResult XRAPI_CALL fake_wait(XrSession, const XrFrameWaitInfo*, XrFrameState* s) {
+    fakeXr->note_call();
     return fakeXr->wait(s);
 }
 XrResult XRAPI_CALL fake_begin(XrSession, const XrFrameBeginInfo*) {
+    fakeXr->note_call();
     return fakeXr->frames.begin();
 }
 XrResult XRAPI_CALL fake_end(XrSession, const XrFrameEndInfo* i) {
+    fakeXr->note_call();
     return fakeXr->end(i);
 }
 XrResult XRAPI_CALL fake_create_swapchain(XrSession, const XrSwapchainCreateInfo* i, XrSwapchain* h) {
@@ -479,13 +504,21 @@ XrResult XRAPI_CALL fake_images(XrSwapchain h, uint32_t n, uint32_t* c, XrSwapch
     return fakeXr->list_images(h, n, c, i);
 }
 XrResult XRAPI_CALL fake_acquire(XrSwapchain h, const XrSwapchainImageAcquireInfo*, uint32_t* i) {
+    fakeXr->note_call();
     return fakeXr->acquire(h, i);
 }
 XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInfo* info) {
+    fakeXr->note_call();
     return fakeXr->wait_image(h, info ? info->timeout : 0);
 }
 XrResult XRAPI_CALL fake_release(XrSwapchain h, const XrSwapchainImageReleaseInfo*) {
+    fakeXr->note_call();
     return fakeXr->release(h);
+}
+// XR_FB_display_refresh_rate's xrGetDisplayRefreshRateFB: the display's rate now.
+XrResult XRAPI_CALL fake_display_rate(XrSession, float* hz) {
+    *hz = (float)(1e9 / (double)fakeXr->frames.period_now());
+    return XR_SUCCESS;
 }
 XrResult XRAPI_CALL fake_destroy_space(XrSpace) {
     return XR_SUCCESS;

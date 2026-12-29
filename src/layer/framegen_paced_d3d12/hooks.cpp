@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cwchar>
 
+#include "engine/framegen_wanted.h"
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_warp.h"
@@ -179,12 +180,15 @@ bool selected(const wchar_t* ini, const games::GameAdapter* adapter) {
         return false;
     }
     wchar_t picture[16] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"copy", picture, 16, ini);
-    const bool warps = _wcsicmp(picture, L"paced") == 0;
+    // The moved picture by default; copy (each frame twice) on request.
+    GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"paced", picture, 16, ini);
+    const bool copies = _wcsicmp(picture, L"copy") == 0;
     logf("experiment: framegen engine d3d12 paced, its picture: %s",
-         warps                                ? "paced (the warp of the game's vectors; optical flow comes later)"
-         : _wcsicmp(picture, L"copy") == 0 ? "copy (each frame twice)"
-                                            : "copy (framegen_paced_picture core comes with a later stage; copy, paced)");
+         copies ? "copy (each frame twice; framegen_paced_picture=copy)"
+         : _wcsicmp(picture, L"paced") == 0
+             ? "paced (the warp of the game's vectors)"
+             : "paced (the warp of the game's vectors; framegen_paced_picture is neither "
+               "copy nor paced: the default)");
     return true;
 }
 
@@ -192,6 +196,7 @@ bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter*
                       const LiveSettings& settings) {
     if (!selected(ini, adapter)) return false;
     pictureStart = picture_settings_of(ini, static_cast<int>(FramegenMode::Extrapolate));
+    set_copy_at_launch(framegen_mode_copy(ini));  // (the mod then makes no vectors this launch)
     traceStart = GetPrivateProfileIntW(L"experiment", L"framegen_paced_trace", 0, ini) != 0;
     wrap_dispatch(d, settings);
     return true;
@@ -226,6 +231,9 @@ void live(const LiveSettings& settings) {
     Settings s;
     s.on = settings.fgOn;
     s.trace = traceStart;
+    s.automatic = settings.fgAutomatic;
+    s.belowPercent = settings.fgAutoBelow;
+    s.headroomPercent = settings.fgAutoHeadroom;
     set_settings(s);
     // The picture: the launch's choice, the mode live (framegen_mode=copy: each frame twice even when paced).
     PictureSettings p = pictureStart;
@@ -248,7 +256,7 @@ double refresh_hz() {
 }
 
 bool osd(double& realFps, double& totalFps, double& refreshMs) {
-    static uint64_t lastGame = 0;
+    static uint64_t lastGame = 0, lastPictures = 0;
     static LARGE_INTEGER lastAt{};
     if (!wrapped || frames_per_game_frame() != 2) return false;
     LARGE_INTEGER now, frequency;
@@ -256,14 +264,15 @@ bool osd(double& realFps, double& totalFps, double& refreshMs) {
     QueryPerformanceFrequency(&frequency);
     uint64_t frames = 0, shown = 0;
     totals(frames, shown);
+    const uint64_t pictures = pictures_shown();
     const double seconds =
         static_cast<double>(now.QuadPart - lastAt.QuadPart) / static_cast<double>(frequency.QuadPart);
-    const uint64_t games = frames - lastGame;
-    lastGame = frames, lastAt = now;
+    const uint64_t games = frames - lastGame, made = pictures - lastPictures;
+    lastGame = frames, lastPictures = pictures, lastAt = now;
     if (seconds <= 0.05 || seconds > 10) return false;
     realFps = static_cast<double>(games) / seconds;
-    // Each frame twice: the headset gets two refreshes of it (copies count, not only new pictures).
-    totalFps = 2 * realFps;
+    // What the headset got as new pictures: the game's frames and the generated ones; a repeat (a copy) is not one.
+    totalFps = faults().osdCountsRepeats ? 2 * realFps : static_cast<double>(made) / seconds;
     refreshMs = refresh_ms();
     return true;
 }

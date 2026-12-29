@@ -585,6 +585,41 @@
                             latchStale ? 1 : 0, latchStale ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
                         check(latchStale, "framegen control: a made-once latch keeps the first device's objects");
                     }
+                    {  // Live eyes taken (the paced D3D12 engine, framegen_live.h): the first copy at a ring size not
+                        // made yet is refused while it is made on a thread of its own (its frame shown twice), a later
+                        // one copied into it. Control: the old path (not taken) copies at once, making it inline.
+                        // (the inputs rest in COPY_SOURCE here, where the gates above leave them and armOn puts them)
+                        const D3D12_RESOURCE_STATES cd = D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                    nr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                        mv::set_framegen_takes_live_eyes(true);
+                        const uint64_t l0 = mv::framegen_counts().eyeCopies;
+                        armOn(dep.Get(), cd, nr, nullptr, true, true, cd);
+                        const bool waited = mv::framegen_counts().eyeCopies == l0;
+                        bool copied = false;
+                        for (int i = 0; i < 200 && !copied; ++i) {
+                            Sleep(5);
+                            armOn(dep.Get(), cd, nr, nullptr, true, true, cd);
+                            copied = mv::framegen_counts().eyeCopies > l0;
+                        }
+                        mv::FramegenView lv;
+                        const bool got = mv::framegen_entry_for_tests(1, lv) && lv.width == 48 && lv.height == 40;
+                        const int errL = errors("framegen live rings");
+                        const bool liveOk = waited && copied && got && errL == 0;
+                        std::printf(
+                            "ace gate p1-framegen-live-rings: the first copy waited for its ring=%d, copied once it "
+                            "was there=%d, entry %ux%u, debug errors %d -> %s\n",
+                            waited ? 1 : 0, copied ? 1 : 0, lv.width, lv.height, errL, liveOk ? "PASS" : "CHECK");
+                        check(liveOk, "framegen: live rings made on a thread of their own, the copy into them after");
+                        mv::set_framegen_takes_live_eyes(false);
+                        const uint64_t c0 = mv::framegen_counts().eyeCopies;
+                        armOn(dep.Get(), cd, nr, nullptr, true, true, cd);
+                        const bool atOnce = mv::framegen_counts().eyeCopies > c0;
+                        std::printf(
+                            "ace gate p1-framegen-live-rings control: not taken, copied at once (no wait)=%d -> %s\n",
+                            atOnce ? 1 : 0, atOnce ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
+                        check(atOnce, "framegen control: the old path copies at once");
+                        framegen_maker_checks();  // (the real makers, this session's device)
+                    }
                     mv::set_framegen_for_tests(false);
                 }
                 // 3: the work queued in A, submitted in an earlier call than B's final pass

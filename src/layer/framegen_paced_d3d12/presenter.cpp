@@ -31,6 +31,38 @@ constexpr int kGiveUpRefreshes = 30;  // a runtime image not ready in so many re
 enum class NotMoved { TooLate, NotReady, EyesNotDrawn, PastLimit };
 constexpr int64_t kStallLogNs = 250'000'000;  // a refresh this late after the one before: the presenter stalled
 constexpr int kStallLogs = 5;
+
+// The presenter's calls into the runtime (on its thread and the early-wait helper's): inside our own scope and marked as
+// the presenter's runtime calls, so a list the runtime makes inside one is never taken for the game's.
+Api below;
+template <typename F, F Api::*M>
+struct Mark;
+template <typename... A, XrResult(XRAPI_PTR* Api::*M)(A...)>
+struct Mark<XrResult(XRAPI_PTR*)(A...), M> {
+    static XrResult XRAPI_CALL call(A... a) {
+        const mv12::OwnScope own;
+        const mv12::PresenterRuntimeCall mark;
+        return (below.*M)(a...);
+    }
+};
+Api marked(const Api& from) {
+    below = from;
+    Api to = from;
+#define SQVFR_MARK(f) \
+    if (to.f) to.f = Mark<decltype(to.f), &Api::f>::call;
+    SQVFR_MARK(wait)
+    SQVFR_MARK(begin)
+    SQVFR_MARK(end)
+    SQVFR_MARK(acquire)
+    SQVFR_MARK(waitImage)
+    SQVFR_MARK(release)
+    SQVFR_MARK(locateViews)
+    SQVFR_MARK(displayRate)
+    SQVFR_MARK(destroySwapchain)
+    SQVFR_MARK(destroySpace)
+#undef SQVFR_MARK
+    return to;
+}
 constexpr int64_t kMakerLogNs = 5'000'000'000;  // the warp maker this long without an answer: said once
 std::atomic<unsigned> notMovedLogged{0};
 void log_not_moved(NotMoved why, const char* text) {
@@ -321,7 +353,8 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             const Chain& c = *k.use.chain;
             const int eyes = (m.p->eyeUse[0] == k.i) + (m.p->eyeUse[1] == k.i);
             const int drawn =
-                record_moved(s.picture, list, *m.p, f.pictureUses, k.i, c.real[k.index], c.realMips, m.fraction);
+                record_moved(s.picture, list, s.ours.get(), *m.p, f.pictureUses, k.i, c.real[k.index], c.realMips,
+                             m.fraction);
             moved[i] = drawn == eyes;
             m.moved += drawn;
             m.failed += eyes - drawn;
@@ -449,6 +482,10 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
                 }
                 if (hangMs) Sleep((DWORD)hangMs);  // (the planted defects: a hanging driver, a failed try)
                 const bool ok = !fail && session.picture.warp.ready(session.device.Get());
+                if (ok) {  // (live eyes: new sizes made here too; the flow's pipeline, session and maps as well)
+                    session.picture.warp.set_sizes_by_worker(true);
+                    session.picture.flow.set_made_by_worker(true);
+                }
                 session.warpBuilt = ok ? 2 : 3;
                 logf("framegen paced d3d12: picture: the warp %s on a thread of its own in %.0f ms (frames shown as "
                      "drawn meanwhile)",
@@ -529,9 +566,9 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
 }
 
 // After the slot's copies (`copied`: all made; false also when none were planned): the poses that go with what the
-// runtime's images now hold, the counts.
-void after_slot(Frame& f, const Move& m, bool copied) {
-    if (!m.p) return;
+// runtime's images now hold, the counts. True: a generated picture was given to the runtime.
+bool after_slot(Frame& f, const Move& m, bool copied) {
+    if (!m.p) return false;
     if (m.prepared) f.prepared = true;
     if (m.late) {
         {
@@ -545,11 +582,11 @@ void after_slot(Frame& f, const Move& m, bool copied) {
         logf("framegen paced d3d12: picture trace: slot %lld: copied %d, as drawn %d, late %d, eyes moved %d, not %d, "
              "fraction %.3f",
              (long long)m.slot, (int)copied, (int)m.asDrawn, (int)m.late, m.moved, m.failed, m.fraction);
-    if (!copied) return;  // the images as they were: their poses too
+    if (!copied) return false;  // the images as they were: their poses too
     const bool moved = !m.asDrawn && m.moved && !m.failed;
     if (!moved) m.p->moved = 0;
     place_eyes(*m.p, f.kept, moved);
-    if (m.asDrawn) return;
+    if (m.asDrawn) return false;
     std::lock_guard lock(g.m);
     if (moved) {
         ++g.stats.moved;
@@ -559,16 +596,22 @@ void after_slot(Frame& f, const Move& m, bool copied) {
         log_not_moved(NotMoved::EyesNotDrawn,
                       "an eye could not be warped: the frame shown as the game drew it, its poses the game's");
     }
+    return moved;
 }
 
 // One refresh: the frame begun for `state`, up to its xrEndFrame.
 void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begunNs, int64_t beginNs) {
-    int64_t slot, period;
+    int64_t slot, period, shift = 0, lasting = 0;
     bool render;
     Faults faults;
     {
         std::lock_guard lock(g.m);
         const Pace::Slot& now = s.pace.tick(state.predictedDisplayTime, state.predictedDisplayPeriod);
+        // A lasting change of the headset's refresh (refresh_watch.h): pace.h would keep the shorter period before it.
+        const int64_t step = s.lastDisplayTime > 0 ? state.predictedDisplayTime - s.lastDisplayTime : 0;
+        s.lastDisplayTime = state.predictedDisplayTime;
+        if (!s.watch.refresh(state.predictedDisplayPeriod, step, s.pace.period(), lasting) || g.faults.noRefreshRestart)
+            lasting = 0;
         slot = now.index;
         period = s.pace.period();
         render = s.shouldRender = state.shouldRender == XR_TRUE;
@@ -589,6 +632,29 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         g.stats.begin.add(beginNs);
         s.changed.notify_all();  // the game may start its next frame
     }
+    // A lasting new period: a whole multiple of the pace's only with the runtime's word for it (refresh_watch.h), asked
+    // with no lock held.
+    if (lasting) {
+        float hz = 0;
+        if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
+        std::lock_guard lock(g.m);
+        const int64_t before = s.watch.steady() ? s.watch.steady() : s.pace.period();
+        const RefreshChange change = judge_refresh(lasting, before, hz);
+        if (change == RefreshChange::Restart || g.faults.wholeRestarts) {
+            shift = refresh_changed(s, state.predictedDisplayTime, lasting);
+            slot = s.pace.now().index;
+            period = s.pace.period();
+        } else {
+            refresh_unconfirmed(lasting, before, hz);
+        }
+    }
+    // The picture's own slots (its eyes' places, a pause of the warp) carried over too.
+    if (shift && !s.pictureBroken) {
+        std::lock_guard lock(s.picture.m);
+        if (s.picture.backoffUntil) s.picture.backoffUntil += shift;
+        for (SessionPicture::Eyes& e : s.picture.eyes)
+            if (e.slot) e.slot += shift;
+    }
     const int64_t pickFrom = clock_ns();
     const bool taken = pick(s, slot, s.delay.pick_limit(begunNs, period, kPickShare));
     const int64_t picked = clock_ns() - pickFrom;
@@ -599,14 +665,14 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         f = s.current;
     }
     int64_t copyCpu = 0;
-    bool copied = true;
+    bool copied = true, generated = false;
     if (f && render) {
         Move m;
         const bool fine = protect("copy", [&] {
             // Planned to keep the picture before: nothing copied, the poses as they were.
             const bool copies = plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m);
             if (copies) copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
-            after_slot(*f, m, copies && copied);
+            generated = after_slot(*f, m, copies && copied);
         });
         if (!fine && !s.pictureBroken.exchange(true))  // (its lock or mv12's may be held now)
             log_line(
@@ -614,9 +680,28 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
                 "generated pictures for this session, every frame shown as drawn");
         copied = fine && copied;
     }
-    // The picture turned off live: the warp's textures go once our queue is past its last list.
+    // The warp's maps of a new view size (live eyes) on the warp maker's thread, never the presenter's.
+    if (s.warpBuilt.load() == 2 && !s.pictureBroken && !s.sizesMaking.load() &&
+        (s.picture.warp.sizes_wanted() || s.picture.flow.wants_making())) {
+        const SessionPtr held = own(s.h);
+        if (held.get() == &s) {
+            s.sizesMaking = true;
+            std::thread([held] {
+                SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12) warp maker");
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                {
+                    const mv12::OwnScope own;
+                    held->picture.warp.make_sizes();
+                    held->picture.flow.make_on_worker();
+                }
+                held->sizesMaking = false;
+            }).detach();
+        }
+    }
+    // The picture turned off live: the warp's textures go once our queue is past its last list, and never while the
+    // maker makes maps (release() waits for it without a limit).
     if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue &&
-        !faults.keepWarpWhenOff && s.warpBuilt.load() == 2) {
+        !faults.keepWarpWhenOff && s.warpBuilt.load() == 2 && !s.sizesMaking.load()) {
         const uint64_t bytes = s.picture.warp.stats().bytes;
         {
             const mv12::OwnScope own;
@@ -671,11 +756,13 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         }
     }
     // The picture's GPU time and its second's line, under no engine lock (picture.h's order).
+    if (!warpMs.empty()) warpGpuNs = (int64_t)(warpMs.back() * 1e6);  // (Automatic's: the warp goes at the full rate)
     if (!s.pictureBroken)
         for (const double ms : warpMs) picture_gpu(s.picture, ms);
     if (s.pictureLogNs == 0) s.pictureLogNs = endedNs;
     if (ms_of(endedNs - s.pictureLogNs) >= kPictureLogMs && !s.pictureBroken) {
         log_picture(s.picture, ms_of(endedNs - s.pictureLogNs) / 1000.0);
+        s.picture.flow.log(ms_of(endedNs - s.pictureLogNs) / 1000.0);
         s.pictureLogNs = endedNs;
     }
     std::lock_guard lock(g.m);
@@ -694,6 +781,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     } else {
         ++(taken ? g.stats.fresh : g.stats.again);
         shownTotal += taken;
+        picturesTotal += taken || generated;
     }
     if (!copied) ++g.stats.copyFailed;
     g.stats.end.add(endedNs - endNs);
@@ -768,7 +856,7 @@ void present(SessionPtr held) {
     Faults faults;
     {
         std::lock_guard lock(g.m);
-        api = g.api;
+        api = g.faults.unmarkedCalls ? g.api : marked(g.api);
         faults = g.faults;
     }
     XrResult r = XR_SUCCESS;
