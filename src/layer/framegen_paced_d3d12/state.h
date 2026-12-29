@@ -128,6 +128,7 @@ struct Frame {
     struct Use {
         ChainPtr chain;
         int image = 0;
+        uint64_t content = 0;  // what the stand-in held at xrEndFrame: the only content the frame may copy from it
     };
     uint64_t done = 0;  // the game queue's fence value once it is drawn
     Pace::Frame at;
@@ -147,6 +148,7 @@ struct Stats {
     uint64_t fresh = 0, again = 0, empty = 0, unseenRefreshes = 0;
     uint64_t game = 0, late = 0, unseen = 0, mismatched = 0;
     uint64_t endErrors = 0, discarded = 0, copyFailed = 0;
+    uint64_t wentBack = 0;  // a frame's stand-in drawn again before it was copied (never copied then)
     uint64_t gameWaits = 0;  // GPU waits put on the game's queue: always 0 in play
     // The pictures (framegen_paced_picture=paced): refreshes moved on (back: Picture Perfect's), and why the picture
     // before stayed or the frame was shown as drawn.

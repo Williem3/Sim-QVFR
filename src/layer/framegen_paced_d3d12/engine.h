@@ -86,6 +86,7 @@ struct Faults {
     bool buryAtOnce = false;        // a swapchain destroyed above destroyed below at once, frames or not
     bool selectIgnoresKey = false;  // the launch's choice without [experiment] framegen_engine_d3d12
     bool holdCopied = false;        // memory short: a stand-in held while its frame is shown, though already copied
+    bool copyRedrawn = false;       // a stand-in copied whenever its content changed, though the game draws in it again
 };
 void set_faults(const Faults& f);
 

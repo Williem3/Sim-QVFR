@@ -61,6 +61,9 @@ void control(const char* rung, bool failed, const std::string& values) {
 std::string n(int64_t v) {
     return std::to_string(v);
 }
+int64_t steady_ns() {
+    return std::chrono::steady_clock::now().time_since_epoch().count();
+}
 
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> gameQueue;  // the real one: the game submits on it directly
@@ -151,6 +154,7 @@ struct Plan {
     int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
     UINT chainW = kW, chainH = kH;    // the eyes' swapchain
     double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
+    bool checkEarly = false;          // each picture compared with the game's xrEndFrame of the frame it shows
     XrDuration imageTimeout = XR_INFINITE_DURATION;  // the game's xrWaitSwapchainImage
     fg::Faults faults;
 };
@@ -162,6 +166,9 @@ struct Seen {
     int readBeforeDone = 0, inFrame = 0, mismatches = 0, timeouts = 0;
     int64_t imageWaitMaxNs = 0, endSessionNs = 0, beginMaxNs = 0;
     int standIns = 0, doubled = 0;  // the eyes' swapchain's images as the game got them; frames each shown twice
+    // checkEarly: when the game called xrEndFrame for each red (steady_clock ns); pictures handed over before it
+    int64_t endAt[256] = {};
+    int early = 0;
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
 };
@@ -231,6 +238,7 @@ class Game {
         if (plan_.drawHoldPeriods) Sleep((DWORD)(plan_.period * plan_.drawHoldPeriods / 10 / 1'000'000));
         const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_),
                                                         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_)};
+        if (plan_.checkEarly && render) seen.endAt[(number - 1) % 250 + 1] = steady_ns();
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = state.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -384,6 +392,9 @@ void judge(Seen& seen) {
         }
         ++seen.pictures;
         seen.pictureAfterOff += wasOff;
+        // A picture of a frame the game had not ended yet: copied from a stand-in it was drawing into again.
+        if (s.red > 0 && s.red < 256 && seen.endAt[0] && (!seen.endAt[s.red] || s.at < seen.endAt[s.red]))
+            ++seen.early;
         if (s.red >= 0 && s.redRight >= 0 && s.red != s.redRight) ++seen.mixed;
         if (s.red < 0) continue;
         if (s.red == last) {
@@ -409,6 +420,7 @@ Seen play(const Plan& p) {
     counting->waits = 0;
     counting->signals = 0;
     Seen seen;
+    seen.endAt[0] = p.checkEarly ? 1 : 0;  // (judge's switch: red 0 is never drawn)
     Game player(p);
     if (!player.start(seen)) {
         ++seen.errors;
@@ -766,7 +778,9 @@ void memory_sizes() {
 }
 
 // Over the limit in the middle of a session: never an error to the game, no doubling from then on, one stand-in for
-// the swapchain made after, and still a picture in every refresh.
+// the swapchain made after, and still a picture in every refresh. The game ends each frame a refresh and a half after
+// it released its image: every picture read back must be of a frame the game had ended, never what it draws again
+// into the one stand-in once that was copied.
 void memory_short() {
     Plan p;
     p.frames = 40;
@@ -774,12 +788,25 @@ void memory_short() {
     p.chainH = 1024;
     p.budgetMb = 25;  // 85% less 6 MB used: the start's plan (the menu and the overlay, ~14 MB) fits, the eyes'
     p.usedMb = 6;     // 2 x 8.4 MB then do not
+    p.drawHoldPeriods = 15;
+    p.checkEarly = true;
     const Seen s = play(p);
     gate("memory_short",
          s.owned && !s.errors && s.standIns == 1 && !s.doubled && !s.blank && s.pictures > 0 &&
              s.beginMaxNs < 500'000'000 && in_log("would pass 85% of the budget") > 0,
          "made-up card of 25 MB, 6 used: the eyes' swapchain got " + n(s.standIns) + " stand-in, doubled frames " +
              n(s.doubled) + ", the longest xrBeginFrame " + n(s.beginMaxNs / 1'000'000) + " ms; " + summary(s));
+    gate("memory_short_pictures", s.pictures > 0 && !s.early && !s.back,
+         "pictures " + n(s.pictures) + ", of a frame the game had not ended yet " + n(s.early) + ", back in time " +
+             n(s.back));
+    {
+        Plan r = p;
+        r.faults.copyRedrawn = true;
+        const Seen c = play(r);
+        control("memory_short_pictures", c.early > 0,
+                "the stand-in copied whenever its content changed: pictures of a frame not ended yet " + n(c.early) +
+                    " of " + n(c.pictures));
+    }
     p.frames = 4;
     p.faults.holdCopied = true;
     p.imageTimeout = 100'000'000;  // so the planted defect, which never frees the image, can't hold the test forever

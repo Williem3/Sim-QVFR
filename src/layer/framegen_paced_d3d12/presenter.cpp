@@ -148,10 +148,27 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     const int64_t from = clock_ns();
     std::vector<Copy> copies;
     bool ready = true;
+    if (s.gameFence.done() < f.done) {  // (pick takes only finished frames: never reached)
+        cpuNs = 0;
+        return false;
+    }
     for (int i = 0; i < (int)f.uses.size(); ++i) {
         const Frame::Use& u = f.uses[i];
         Chain& c = *u.chain;
-        if (!m.eye(i) && c.filled && c.shown == c.images[u.image].content && !c.moved && c.heldIndex < 0) continue;
+        // The frame's own content, once: a stand-in let go after its copy (memory short) is the game's again, and what
+        // it draws there now is no fence of this frame's.
+        const uint64_t content = faults.copyRedrawn ? c.images[u.image].content : u.content;
+        if (!m.eye(i) && c.filled && c.shown == content && !c.moved && c.heldIndex < 0) continue;
+        if (c.images[u.image].content != content) {
+            static std::atomic<int> logs{0};
+            if (logs++ < 5)
+                logf(
+                    "framegen paced d3d12: a frame's stand-in was drawn again before the frame was copied out of it: not "
+                    "copied, the picture before stays");
+            std::lock_guard lock(g.m);
+            ++g.stats.wentBack;
+            continue;
+        }
         if (c.heldIndex < 0) {
             const XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             uint32_t index = 0;
@@ -266,7 +283,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             }
             c.images[copies[i].use.image].read = value;
             c.filled = true;
-            c.shown = c.images[copies[i].use.image].content;
+            c.shown = faults.copyRedrawn ? c.images[copies[i].use.image].content : copies[i].use.content;
             c.moved = moved[i];
         }
         if (m.prepared && value)  // the tone read the eyes' stand-ins too
@@ -288,7 +305,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
 // Every use of the frame is in the runtime's images as its stand-in has it (moved on or not).
 bool shown_already(const Frame& f) {
     return std::all_of(f.uses.begin(), f.uses.end(), [](const Frame::Use& u) {
-        return u.chain->filled && u.chain->shown == u.chain->images[u.image].content && u.chain->heldIndex < 0;
+        return u.chain->filled && u.chain->shown == u.content && u.chain->heldIndex < 0;
     });
 }
 

@@ -107,7 +107,7 @@ bool take_uses(Session& s, Frame& f) {
         const ChainPtr c = s.of(h);
         c->published = c->released;
         if (std::none_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) { return u.chain == c; }))
-            f.uses.push_back({c, c->released});
+            f.uses.push_back({c, c->released, c->images[c->released].content});
     });
     return missing.empty();
 }
@@ -252,11 +252,12 @@ void log_window(bool always) {
         "%.2f ms; the presenter: pick wait %.2f / %.2f, copy CPU %.2f / %.2f, GPU %.2f / %.2f, our queue submit to "
         "start "
         "%.2f / %.2f ms, xrBeginFrame %.2f / %.2f, xrEndFrame %.2f / %.2f (average / longest); refused %llu, discarded "
-        "%llu, copies failed %llu; game queue waits %llu",
+        "%llu, copies failed %llu, stand-ins drawn again before their copy %llu; game queue waits %llu",
         s.interval.average(), ms_of(s.interval.max), s.held.average(), ms_of(s.held.max), ms_of(s.imageWait.max),
         s.pickWait.average(), ms_of(s.pickWait.max), s.copyCpu.average(), ms_of(s.copyCpu.max), s.copyGpu.average(),
         ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
-        s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.gameWaits);
+        s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.wentBack,
+        (U)s.gameWaits);
     if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "

@@ -146,6 +146,7 @@ struct FakeXr12 {
         uint32_t layers = 0;
         bool render = true;           // the runtime had asked for a picture for it
         int red = -1, redRight = -1;  // each eye's first texel, -1 not read
+        int64_t at = 0;               // steady_clock, ns: when it was handed over
     };
 
     FakeXr12(int64_t period, Blocks blocks) : frames(period, blocks) {}
@@ -244,6 +245,7 @@ struct FakeXr12 {
         std::lock_guard lock(m);
         Shown f;
         f.time = info->displayTime;
+        f.at = std::chrono::steady_clock::now().time_since_epoch().count();
         f.layers = info->layerCount;
         f.render = renderAsked;
         for (uint32_t i = 0; i < info->layerCount; ++i) {
