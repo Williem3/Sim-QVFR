@@ -11,6 +11,7 @@
 #include <iterator>
 
 #include "engine/d3d12_multiview.h"
+#include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/state.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -57,6 +58,7 @@ void wait_until(Session& s, int64_t ns, HANDLE event) {
 // The slot's frame: the newest finished one that is due, waited for until `limitNs` if a due one isn't finished yet.
 // True: another one than in the slot before.
 bool pick(Session& s, int64_t slot, int64_t limitNs) {
+    std::vector<FramePtr> gone;  // let go after g.m: a frame's picture lets its leases go under mv12's lock
     bool first = true;
     for (;;) {
         std::unique_lock lock(g.m);
@@ -80,10 +82,13 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
         // A frame without layers (the game drew none: the runtime had asked for no picture) never replaces a picture:
         // back on the head, the last one stays until the game's next frame is due, never a black refresh between.
         if (!s.pending[take]->kept.info.layerCount && s.current && s.current->kept.info.layerCount) {
+            gone.assign(s.pending.begin(), s.pending.begin() + take + 1);
             s.pending.erase(s.pending.begin(), s.pending.begin() + take + 1);
             s.changed.notify_all();
             return false;
         }
+        gone.assign(s.pending.begin(), s.pending.begin() + take);
+        gone.push_back(std::move(s.current));
         s.current = s.pending[take];
         s.pending.erase(s.pending.begin(), s.pending.begin() + take + 1);
         const Frame& f = *s.current;
@@ -188,7 +193,9 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     }
     uint64_t value = 0;
     std::vector<bool> moved(copies.size());
+    bool recorded = false;
     if (ID3D12GraphicsCommandList* list = s.ours.begin()) {
+        recorded = true;
         if (m.prepare) m.prepared = prepare_picture(s.picture, list, s.device.Get(), *m.p, f.pictureUses);
         std::vector<D3D12_RESOURCE_BARRIER> to, back;
         for (const Copy& k : copies) {
@@ -269,7 +276,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                     u.chain->images[u.image].read = std::max(u.chain->images[u.image].read, value);
                 }
     }
-    if (m.p) {
+    if (m.p && recorded) {  // once per list, with its value (0: not sent)
         picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction);
         if (m.moved && value) s.warped.push_back(value);
     }
@@ -515,6 +522,7 @@ void present(SessionPtr held) {
         s.early.start(api.wait, s.h);
         refresh(s, api, state, begunNs, begunNs - beginFrom);
     }
+    if (XR_FAILED(r)) mv12::framegen_leases_end();  // (the device may be gone: nothing of ours reads them again)
     std::lock_guard lock(g.m);
     if (XR_FAILED(r)) {
         s.error = r;

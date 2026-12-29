@@ -9,6 +9,7 @@
 
 #include <utility>
 
+#include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/state.h"
@@ -373,13 +374,14 @@ void session_gone() {
         s->ours.close();
         bury(*s, g.api, true);
     }
+    std::deque<FramePtr> gone;  // let go after g.m (their pictures' leases: mv12's lock)
     {
         std::lock_guard lock(g.m);
         log_window(true);
         g.s = nullptr;
         if (alone) {
-            s->pending.clear();
-            s->current = nullptr;
+            gone.swap(s->pending);
+            gone.push_back(std::move(s->current));
             s->chains.clear();
             g.released = s;
         }
@@ -387,6 +389,8 @@ void session_gone() {
         g.realTime = 0;
         framesPerGameFrame = 1;
     }
+    gone.clear();
+    mv12::framegen_leases_end();
     // The picture's objects (an abandoned presenter may still use them: they stay). The game's queue may still have our
     // copies of the inputs: their allocators go once it is past them.
     if (alone) {
@@ -503,10 +507,14 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     }
     // The picture's inputs, with no lock of the engine's held (picture.h's order). Its copies of a mod's own textures go
     // on the game's queue before the Signal below, which marks them done.
-    const bool wanted = picture_settings().warps && memory;
+    const bool wanted = picture_settings().warps && memory && settings().on;
     Input input = Input::Ready;
     bool taken = false, tried = false;
-    if (std::exchange(s->pictureWanted, wanted) && !wanted) forget_picture(s->picture);
+    if (std::exchange(s->pictureWanted, wanted) && !wanted) {  // turned off live, or memory short
+        forget_picture(s->picture);
+        mv12::framegen_leases_end();
+        log_line("framegen paced d3d12: picture: inputs no longer taken (turned off, or graphics memory short)");
+    }
     if (wanted && render && f->kept.info.layerCount) {
         tried = true;
         for (const Frame::Use& u : f->uses) f->pictureUses.push_back({u.chain.get(), u.image});
@@ -525,12 +533,14 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     f->done = s->gameFence.signal(s->gameQueue.Get());
     if (tried) picture_signalled(s->picture, f->done ? f->done : UINT64_MAX);  // (no Signal: the copies' list kept)
     ++gameTotal;
+    FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);
     g.realTime = f->at.time;
     ++g.stats.game;
     g.stats.noInputs += tried && input != Input::Ready;
     s->pending.push_back(f);
     if (s->pending.size() > kPendingMax) {
+        gone = std::move(s->pending.front());
         s->pending.pop_front();
         ++g.stats.unseen;
     }
