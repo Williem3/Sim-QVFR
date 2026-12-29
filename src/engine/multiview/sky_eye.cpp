@@ -83,6 +83,19 @@ std::mutex derivedLock;
 struct HopEntry {
     ID3D12Resource* r = nullptr;
     uint64_t frame = 0;  // (the frame count it was last an output in)
+    // (the log's) where it came from: the grid writer's dispatches it was made from (a bit each: its place in the frame
+    // count), the dispatch that wrote it (its shader, groups) and its size and format as its UAV names it
+    uint32_t from = 0;
+    uint64_t cs = 0;
+    uint32_t groups[2] = {}, w = 0, h = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint8_t dim = 0;
+};
+struct DerivedFrom {
+    uint32_t from = 0;
+    uint64_t cs = 0;
+    uint32_t groups[2] = {};
+    const std::vector<DescRecord>* recs = nullptr;
 };
 std::vector<HopEntry> hops[3];
 constexpr uint64_t kChainAge = 4;
@@ -121,7 +134,8 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // names the grid (an order flip starting the change check again); 32 no hold while its textures aren't told; 64 a
 // change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
 // edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told;
-// 1024 the change check kept across a grid writer made again at its old address)
+// 1024 the change check kept across a grid writer made again at its old address; 2048 the made-again line only when
+// no read came between)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
@@ -158,7 +172,7 @@ constexpr uint32_t kGridCopies = 3, kGridRows = 4, kGridCopyBytes = (kGridRows +
 constexpr uint32_t kEyeAt = 256, kEyeRows = 14, kIndexRows = 2, kPipes = 4, kPipeAt = 512,
                    kPipeBytes = (kIndexRows + 1) * 16, kFogAt = 768, kFogRows = 2;
 static_assert(kGridCopies * kGridCopyBytes <= kEyeAt && kEyeAt + (kEyeRows + 1) * 16 <= kPipeAt &&
-                  kPipeAt + kPipes * kPipeBytes <= kFogAt && kFogAt + (kFogRows + 1) * 16 <= kSkySlotBytes,
+                  kPipeAt + kPipes * kPipeBytes <= kFogAt && kFogAt + (kFogRows + kIndexRows + 1) * 16 <= kSkySlotBytes,
               "a slot");
 // A sky pipeline's verdict stands once kConfirmReads reads in a row found every sample on the grid's map; a pipeline
 // not drawn for kActiveFrames counts no more.
@@ -217,6 +231,10 @@ struct Slot {
     uint64_t fogFrame = 0;
     std::pair<uint64_t, uint64_t> fogHash{};
     dxil::ScreenUvShape fog;
+    // (the log's) the haze's samples' textures as its draw bound them (index rows copied after its two rows)
+    SourceAt fogSrc[kSources];
+    int fogSources = 0;
+    uint32_t fogRowsN = kFogRows;
     float eyeX[2] = {}, eyeW = 0;
     uint32_t threads[2] = {};
     uint64_t cs = 0;
@@ -253,6 +271,9 @@ struct Cap {
     uint64_t rowsMs = 0;
     std::string fogSaid;
     uint64_t fogMs = 0;
+    // (the log's chain, the sky's reads and the haze's samples: as last said, when)
+    std::string chainSaid, readsSaid, hazeSaid;
+    uint64_t chainMs = 0, readsMs = 0, hazeMs = 0;
     SkyLine line;   // the line's numbers over the last measurements, and as last said
     Slot gridSlot;  // the last grid measured (its dispatch's counts, sizes and rows)
     // Each sky pipeline's verdict (decided per pipeline, standing until the pipeline, the grid's writer or its map's
@@ -296,6 +317,8 @@ struct Cap {
     uint64_t openSince = 0;  // (the frame count the chain's walk opened: backs off after a while)
     const void* chosenWriter = nullptr;  // (lastChosen's grid writer: another, nothing changed)
     uint64_t chosenWriterGen = 0;        // (... and its generation: a writer made again at the address is another)
+    const void* lastWriterSeen = nullptr;  // (the last writer a read had, and its generation: the line's)
+    uint64_t lastWriterSeenGen = 0;
     std::pair<uint64_t, uint64_t> chosenDraw{};
     std::string gridsKey;  // (the log's grids line: its key as last said, how often, when)
     int gridsSaid = 0;
@@ -520,6 +543,14 @@ int hop_of(ID3D12Resource* r) {
     std::lock_guard<std::mutex> lock(derivedLock);
     return hop_locked(r);
 }
+// (the log's) a texture's entry in the chain; false: not made from the grid's maps
+bool hop_entry(ID3D12Resource* r, HopEntry& out, int& hop) {
+    std::lock_guard<std::mutex> lock(derivedLock);
+    for (int h = 0; h < 3 && r; ++h)
+        for (const HopEntry& e : hops[h])
+            if (e.r == r) return out = e, hop = h, true;
+    return false;
+}
 bool is_derived(ID3D12Resource* r) {
     return hop_of(r) >= 0;
 }
@@ -528,7 +559,8 @@ void drop_locked(ID3D12Resource* r, int h, uint64_t f, bool byCap) {
     ++(byCap ? droppedCap : droppedAge);
 }
 // Outputs at hop `h` in frame count `f`; from the grid's writer `writer` (hop 0): another writer starts it again.
-void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writer = nullptr, uint64_t f = 0) {
+void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writer = nullptr, uint64_t f = 0,
+            const DerivedFrom* origin = nullptr) {
     if (!f) f = frames.load(std::memory_order_relaxed) + 1;
     const bool byCount = old_way(1);
     std::string capLine;
@@ -561,6 +593,7 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
                 for (HopEntry& e : v) known = e.r == r ? &e : known;
             if (known) {
                 known->frame = std::max(known->frame, f);
+                if (origin) known->from |= origin->from;
                 continue;
             }
             auto& v = hops[h];
@@ -584,7 +617,16 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
                     capLine = t;
                 }
             }
-            v.push_back(HopEntry{r, f});
+            HopEntry e{r, f};
+            if (origin) {
+                e.from = origin->from, e.cs = origin->cs, e.groups[0] = origin->groups[0],
+                e.groups[1] = origin->groups[1];
+                if (origin->recs)
+                    for (const DescRecord& d : *origin->recs)
+                        if (d.resource == r)
+                            e.w = d.w, e.h = d.h, e.format = d.format, e.dim = static_cast<uint8_t>(d.dim);
+            }
+            v.push_back(e);
             hopsGen.fetch_add(1);
         }
         size_t n = 0;
@@ -827,7 +869,10 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
     {
         std::vector<ID3D12Resource*> uavs;
         for (const DescRecord& d : outs) uavs.push_back(d.resource);
-        derive(uavs, 0, s.gamePso, f);  // (the grid's maps: what the sky's samples must come from)
+        DerivedFrom origin;
+        origin.from = index >= 0 && index < 32 ? 1u << index : 0, origin.cs = g->hash, origin.groups[0] = x,
+        origin.groups[1] = y, origin.recs = &outs;
+        derive(uavs, 0, s.gamePso, f, &origin);  // (the grid's maps: what the sky's samples must come from)
         note_writers(uavs, g->hash, x, y, index, f);
     }
     if (!va) return not_read("a ray grid's constants", why);
@@ -837,13 +882,22 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
 
 void sky_any_dispatch(ListState& s, UINT x, UINT y) {
     if (!chainOpen.load(std::memory_order_relaxed) || find_in(grids, s.gamePso)) return;
-    std::vector<ID3D12Resource*> uavs, srvs;
-    table_resources(s, uavs, srvs);
-    note_writers(uavs, pso_hashes(s.gamePso).first, x, y, -1, frames.load(std::memory_order_relaxed) + 1);
+    std::vector<DescRecord> uavRecs, srvRecs;
+    table_records(s, uavRecs, srvRecs);
+    std::vector<ID3D12Resource*> uavs;
+    for (const DescRecord& d : uavRecs) uavs.push_back(d.resource);
+    const uint64_t cs = pso_hashes(s.gamePso).first;
+    note_writers(uavs, cs, x, y, -1, frames.load(std::memory_order_relaxed) + 1);
     int lowest = 3;
-    for (ID3D12Resource* r : srvs)
-        if (const int h = hop_of(r); h >= 0) lowest = std::min(lowest, h);
-    if (lowest < 2) derive(uavs, lowest + 1);  // (a pass over the grid's map, or over its upscaling: its outputs)
+    DerivedFrom origin;
+    origin.cs = cs, origin.groups[0] = x, origin.groups[1] = y, origin.recs = &uavRecs;
+    for (const DescRecord& d : srvRecs) {
+        HopEntry e;
+        int h = -1;
+        if (hop_entry(d.resource, e, h)) lowest = std::min(lowest, h), origin.from |= e.from;
+    }
+    // (a pass over the grid's map, or over its upscaling: its outputs, from the grid dispatches it read)
+    if (lowest < 2) derive(uavs, lowest + 1, nullptr, 0, &origin);
 }
 
 namespace {
@@ -987,11 +1041,41 @@ void sky_fog_draw(List* l, ListState& s) {
         std::lock_guard<std::mutex> lock(cap.lock);
         if (cap.slot[slot].fogFrame == f) return;
     }
-    const int rows[kFogRows] = {fp->shape.offsetRow,
-                                fp->shape.compareRow >= 0 ? fp->shape.compareRow : fp->shape.offsetRow};
+    int rows[kFogRows + kIndexRows] = {fp->shape.offsetRow,
+                                       fp->shape.compareRow >= 0 ? fp->shape.compareRow : fp->shape.offsetRow};
+    uint32_t n = kFogRows;
+    // (each sample's texture: a fixed register's read from its descriptor now, an index's row copied with the rows)
+    SourceAt at[kSources];
+    const int sources = static_cast<int>(std::min<size_t>(fp->shape.sources.size(), kSources));
+    const std::shared_ptr<const RootShape> shape = shape_of(s.gfxRoot);
+    for (int k = 0; k < sources; ++k) {
+        const dxil::EyeUvSource& src = fp->shape.sources[static_cast<size_t>(k)];
+        SourceAt& a = at[k];
+        if (!src.known || (src.bindless && (src.cbSpace != fp->shape.cbSpace || src.cbReg != fp->shape.cbReg)))
+            continue;
+        uint32_t off = 0;
+        for (size_t q = 0; shape && q < shape->params.size() && q < 64 && a.param < 0; ++q)
+            if (shape->params[q].table && s.gfxTables[q] &&
+                srv_descriptor(shape->params[q], src.srvSpace, src.srvReg, off))
+                a.param = static_cast<int>(q), a.table = s.gfxTables[q];
+        if (a.param < 0) continue;
+        a.shape = shape, a.rangeSpace = src.srvSpace, a.rangeLower = src.srvReg, a.bindless = src.bindless;
+        if (a.bindless) {
+            if (n >= kFogRows + kIndexRows) {
+                a.param = -1;
+                continue;
+            }
+            a.rowAt = static_cast<int>(n), a.comp = src.comp;
+            rows[n++] = src.row;
+            continue;
+        }
+        DescRecord rec;
+        if (census_descriptor(a.table + uint64_t(off) * viewStep.load(std::memory_order_relaxed), rec) && rec.kind == 1)
+            a.fixed = rec.resource;
+    }
     const char* why = nullptr;
     const D3D12_GPU_VIRTUAL_ADDRESS va =
-        root_cbv(l, s, false, fp->shape.cbSpace, fp->shape.cbReg, rows, kFogRows, why, D3D12_SHADER_VISIBILITY_PIXEL);
+        root_cbv(l, s, false, fp->shape.cbSpace, fp->shape.cbReg, rows, n, why, D3D12_SHADER_VISIBILITY_PIXEL);
     if (!va) return not_read("the haze's rows", why);
     if (!cap_setup()) return;
     {
@@ -1002,10 +1086,12 @@ void sky_fog_draw(List* l, ListState& s) {
         sl.fogFrame = f;
         sl.fogHash = fp->hash;
         sl.fog = fp->shape;
+        for (int k = 0; k < kSources; ++k) sl.fogSrc[k] = at[k];
+        sl.fogSources = sources, sl.fogRowsN = n;
         sl.eyeX[0] = s.eyes[0].TopLeftX, sl.eyeX[1] = s.eyes[1].TopLeftX, sl.eyeW = s.eyes[0].Width;
         cap.fogOf[slot] = f;
     }
-    copy_rows(l, s, va, rows, kFogRows, slot, kFogAt, f);
+    copy_rows(l, s, va, rows, n, slot, kFogAt, f);
 }
 
 namespace {
@@ -1539,6 +1625,134 @@ bool same_grid(const GridId& a, const GridId& b) {
 }  // namespace
 
 namespace {
+uint64_t ms_now() {
+    return GetTickCount64();
+}
+// (the log's) a sample's texture from its copied rows (`rows`: where its index rows start) and its index; null: none
+ID3D12Resource* source_texture(const SourceAt& a, const uint8_t* rows, uint32_t& index, std::string* view = nullptr) {
+    index = UINT32_MAX;
+    if (!a.bindless) return view ? *view = "a fixed register's view", a.fixed : a.fixed;
+    if (!a.shape || a.param < 0 || a.rowAt < 0) return view ? *view = "its index not followed", nullptr : nullptr;
+    std::memcpy(&index, rows + a.rowAt * 16 + (a.comp & 3) * 4, sizeof(index));
+    uint32_t off = 0;
+    DescRecord rec;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    if (!srv_descriptor(a.shape->params[static_cast<size_t>(a.param)], a.rangeSpace, a.rangeLower + index, off))
+        return view ? *view = "its index past the sky's range", nullptr : nullptr;
+    const UINT64 gpu = a.table + uint64_t(off) * step;
+    UINT slot = 0;
+    const bool followed = heap_at_gpu(gpu, slot) != nullptr;
+    if (!census_descriptor(gpu, rec) || rec.kind != 1) {
+        if (view)
+            *view = followed ? "heap slot " + std::to_string(slot) + ": no SRV recorded" : "a heap we don't follow";
+        return nullptr;
+    }
+    if (view) {  // (the descriptor, and the view as the game made it)
+        char t[160];
+        std::snprintf(t, sizeof(t), "heap slot %u, SRV fmt %d dim %d mips %u", slot,
+                      static_cast<int>(rec.hasDesc ? rec.srv.Format : rec.format),
+                      rec.hasDesc ? static_cast<int>(rec.srv.ViewDimension) : -1, rec.mips);
+        *view = t;
+    }
+    return rec.resource;
+}
+// (the log's) the index of `r`'s view in the bindless range `a` names: its heap's slots searched (a few hundred
+// thousand at most, only when the line is said); -1: none
+int srv_index_of(const SourceAt& a, ID3D12Resource* r, std::string* why = nullptr) {
+    auto no = [&](const std::string& t) { return why ? *why = t, -1 : -1; };
+    if (!a.bindless || !a.shape || a.param < 0 || !r) return no("no bindless range of the sky's");
+    uint32_t off0 = 0;
+    if (!srv_descriptor(a.shape->params[static_cast<size_t>(a.param)], a.rangeSpace, a.rangeLower, off0))
+        return no("its range not in the sky's table");
+    UINT base = 0;
+    const std::shared_ptr<HeapRec> h = heap_at_gpu(a.table, base);
+    if (!h) return no("the sky's table in no heap we follow");
+    const UINT first = base + off0, last = std::min<UINT>(h->count, first + (1u << 20));
+    UINT recorded = 0;
+    for (UINT k = first; k < last; ++k) {
+        DescRecord rec;
+        if (!rec_of(h->ids[k].load(std::memory_order_relaxed), rec)) continue;
+        ++recorded;
+        if (rec.kind == 1 && rec.resource == r) return static_cast<int>(k - first);
+    }
+    return no("no view of it in slots " + std::to_string(first) + " to " + std::to_string(last) + " (" +
+              std::to_string(recorded) + " views recorded there)");
+}
+std::string dispatches_text(uint32_t from) {
+    std::string t;
+    for (int k = 0; k < 32; ++k)
+        if (from >> k & 1) t += (t.empty() ? "dispatch " : " and ") + std::to_string(k);
+    return t.empty() ? "no grid dispatch" : t;
+}
+// (the log's) what a texture is in the chain
+std::string texture_text(ID3D12Resource* r) {
+    HopEntry e;
+    int hop = -1;
+    char t[200];
+    if (!r) return "no texture told";
+    if (!hop_entry(r, e, hop)) {
+        std::snprintf(t, sizeof(t), "texture %p: not made from the grid's maps", static_cast<void*>(r));
+        return t;
+    }
+    std::snprintf(t, sizeof(t), "texture %p: hop %d, %ux%u fmt %d, from %s, last written in frame count %llu",
+                  static_cast<void*>(r), hop, e.w, e.h, static_cast<int>(e.format), dispatches_text(e.from).c_str(),
+                  static_cast<unsigned long long>(e.frame));
+    return t;
+}
+// (the log's) the haze's samples: which textures they read
+std::string haze_sources_line(const Slot& sl, const uint8_t* p) {
+    if (!sl.fogSources) return {};
+    std::string t = "d3d12 multiview: sky eye: haze: ps ";
+    char h[24];
+    std::snprintf(h, sizeof(h), "%016llx", static_cast<unsigned long long>(sl.fogHash.second));
+    t += h;
+    t += "'s samples by the view's pixel read";
+    for (int k = 0; k < sl.fogSources; ++k) {
+        uint32_t index = UINT32_MAX;
+        ID3D12Resource* r = source_texture(sl.fogSrc[k], p + kFogAt, index);
+        t += k ? "; " : " ";
+        if (sl.fogSrc[k].bindless && index != UINT32_MAX) t += "index " + std::to_string(index) + " ";
+        t += "(" + texture_text(r) + ")";
+    }
+    return t;
+}
+// (the log's) the chain's textures past the grid's own outputs, each its making dispatch, origin and the index of its
+// view in the sky's bindless range (`a`; -1: not found there)
+// (the chain's textures past the grid's outputs, cheaply: whether the lines would say something else)
+std::string chain_key() {
+    std::string key;
+    std::lock_guard<std::mutex> lock(derivedLock);
+    for (int h = 1; h < 3; ++h)
+        for (const HopEntry& e : hops[h])
+            key += std::to_string(reinterpret_cast<uintptr_t>(e.r)) + "/" + std::to_string(h) + "/" +
+                   std::to_string(e.from) + ";";
+    return key;
+}
+std::string chain_lines(const SourceAt* a) {
+    std::vector<std::pair<int, HopEntry>> made;
+    {
+        std::lock_guard<std::mutex> lock(derivedLock);
+        for (int h = 1; h < 3; ++h)
+            for (const HopEntry& e : hops[h]) made.push_back({h, e});
+    }
+    std::string t;
+    for (const auto& [h, e] : made) {
+        char one[360];
+        std::string why = "no bindless range of the sky's";
+        const int index = a ? srv_index_of(*a, e.r, &why) : -1;
+        std::snprintf(one, sizeof(one),
+                      "d3d12 multiview: sky eye: chain: texture %p (%ux%u fmt %d dim %d, hop %d) made by cs %016llx "
+                      "(%ux%u groups) from %s; its SRV index %s",
+                      static_cast<void*>(e.r), e.w, e.h, static_cast<int>(e.format), e.dim, h,
+                      static_cast<unsigned long long>(e.cs), e.groups[0], e.groups[1], dispatches_text(e.from).c_str(),
+                      index >= 0 ? std::to_string(index).c_str() : ("not found: " + why).c_str());
+        t += (t.empty() ? "" : "\n") + std::string(one);
+    }
+    return t;
+}
+}  // namespace
+
+namespace {
 // One read's grid against the reads before (what it is: grid_id), for the sky's change check. True: refused (its grid
 // goes back and forth); `hold`: the last rows held a few reads after a change; `say`: a line; `why` the refusal's.
 struct ChangeIn {
@@ -1553,7 +1767,11 @@ struct ChangeIn {
 bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string& why) {
     const bool restart = old_way(1024) ? cap.chosenWriter != in.writer : cap.chosenWriterGen != in.writerGen;
     if (restart || (old_way(16) && cap.chosenDraw != in.draw)) {
-        if (restart && cap.haveLast && cap.chosenWriter == in.writer && in.writer) {  // (made again there)
+        // (made again there: against the last writer seen, a read while it was let go between them too)
+        const bool sameAddress = old_way(2048)
+                                     ? cap.haveLast && cap.chosenWriter == in.writer
+                                     : in.writer == cap.lastWriterSeen && in.writerGen != cap.lastWriterSeenGen;
+        if (restart && in.writer && sameAddress) {
             char t[200];
             std::snprintf(t, sizeof(t),
                           "d3d12 multiview: sky eye fix: the grid writer at %p is another pipeline made at its "
@@ -1564,6 +1782,7 @@ bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string&
         cap.haveLast = false, cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0, cap.changeSayMs = 0;
     }
     cap.chosenWriter = in.writer, cap.chosenWriterGen = in.writerGen, cap.chosenDraw = in.draw;
+    if (in.writer) cap.lastWriterSeen = in.writer, cap.lastWriterSeenGen = in.writerGen;
     const bool changed = cap.haveLast && (old_way(64)    ? in.chosen != cap.lastChosen
                                           : old_way(256) ? !same_edges(in.edges, cap.lastEdges)
                                                          : !same_grid(in.id, cap.lastId));
@@ -1609,15 +1828,19 @@ bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string&
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
-    std::string say, rows, fog, verdicts, noRead, gridsSay, switchSay;  // (written after the lock)
+    std::string say, rows, fog, verdicts, noRead, gridsSay, switchSay, hazeSay, chainSay, readsSay;  // (after the lock)
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         for (const uint32_t slot : slots_in_frame_order(cap.fogOf, now, kSkyLag)) {  // (the log's haze)
             const uint64_t f = cap.fogOf[slot];
             cap.fogOf[slot] = 0;
             const uint8_t* p = cap.mapped + uint64_t(slot) * kSkySlotBytes;
-            if (cap.slot[slot].fogFrame != f || !stamped(p + kFogAt + kFogRows * 16, f)) continue;
+            if (cap.slot[slot].fogFrame != f || !stamped(p + kFogAt + cap.slot[slot].fogRowsN * 16, f)) continue;
             const std::string line = fog_line(cap.slot[slot], p);
+            if (line.find("lie past 1") != std::string::npos)  // (the clamped samples: which texture they read)
+                if (const std::string t = haze_sources_line(cap.slot[slot], p);
+                    !t.empty() && t != cap.hazeSaid && ms_now() >= cap.hazeMs + kSkySayEveryMs)
+                    cap.hazeSaid = t, cap.hazeMs = ms_now(), hazeSay = t;
             const uint64_t ms = GetTickCount64();
             // (said once and on a change of its numbers to a tenth, at most once a second)
             if (!line.empty() && line != cap.fogSaid && ms >= cap.fogMs + kSkySayEveryMs)
@@ -1745,6 +1968,34 @@ void sky_eye_frame() {
                 const std::string line = grids_line(*gs, gp, gf, eyes, want, readTex[0], key);
                 if (cap.gridsSaid < 8 || (key != cap.gridsKey && nowMs >= cap.gridsMs + kSkySayEveryMs))
                     ++cap.gridsSaid, cap.gridsKey = key, cap.gridsMs = nowMs, gridsSay = line;
+                // (what the sky's first pipeline reads through its indices, and the chain past the grid's outputs)
+                const SourceAt* range = nullptr;
+                std::string reads = "d3d12 multiview: sky eye: the sky reads";
+                if (sl.pipeN > 0) {
+                    const PipeAt& p0 = sl.pipes[0];
+                    for (int k = 0; k < p0.sources; ++k) {
+                        uint32_t index = UINT32_MAX;
+                        std::string view = "its index rows not copied back";
+                        ID3D12Resource* r = p0.copied && !stamped(p + kPipeAt + p0.indexRows * 16, f)
+                                                ? nullptr
+                                                : source_texture(p0.src[k], p + kPipeAt, index, &view);
+                        const dxil::EyeUvSource* src = p0.pipe && static_cast<size_t>(k) < p0.pipe->sources.size()
+                                                           ? &p0.pipe->sources[k]
+                                                           : nullptr;
+                        char at[48] = "";
+                        if (p0.src[k].bindless && src)
+                            std::snprintf(at, sizeof(at), "%d.%c = %u ", src->row, "xyzw"[src->comp & 3], index);
+                        reads += std::string(k ? "; " : " ") + at + "(" + view + "; " + texture_text(r) + ")";
+                        if (p0.src[k].bindless && !range) range = &p0.src[k];
+                    }
+                }
+                if (sl.pipeN == 0) reads += " none (no sky drawn)";
+                if (reads != cap.readsSaid && nowMs >= cap.readsMs + kSkySayEveryMs)
+                    cap.readsSaid = reads, cap.readsMs = nowMs, readsSay = reads;
+                // (the indices searched only when the chain changed: a heap's slots, once a second at most)
+                if (const std::string ck = chain_key(), chainNowKey = ck + (range ? "r" : "");
+                    !ck.empty() && chainNowKey != cap.chainSaid && nowMs >= cap.chainMs + kSkySayEveryMs)
+                    cap.chainSaid = chainNowKey, cap.chainMs = nowMs, chainSay = chain_lines(range);
             }
             // (a frame or a few without the grid, its textures not told, or just after a change: rows kept)
             const bool held = (!gs && ++cap.noGrid < kNoGridFrames) || tellHold || changeHold;
@@ -1796,6 +2047,12 @@ void sky_eye_frame() {
     }
     if (!noRead.empty()) log_line(noRead.c_str());
     if (!gridsSay.empty()) log_line(gridsSay.c_str());
+    for (const std::string* t : {&chainSay, &readsSay, &hazeSay})
+        for (size_t at = 0; !t->empty() && at != std::string::npos;) {  // (one line each)
+            const size_t nl = t->find('\n', at);
+            log_line(t->substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());
+            at = nl == std::string::npos ? nl : nl + 1;
+        }
     if (!switchSay.empty()) log_line(switchSay.c_str());
     for (size_t at = 0; !verdicts.empty() && at != std::string::npos;) {
         const size_t nl = verdicts.find('\n', at);
@@ -2005,28 +2262,30 @@ void sky_eye_miss_for_tests(int n) {
     const uint64_t f = impl::frames.load(std::memory_order_relaxed) + 1;
     impl::missFrom.store(n > 0 ? f : 0), impl::missTo.store(n > 0 ? f + static_cast<uint64_t>(n) - 1 : 0);
 }
-int sky_eye_change_case_for_tests(bool control, int* alternatingAfter) {
+int sky_eye_change_case_for_tests(bool control, int* alternatingAfter, int* madeAgainSaid, bool readBetween) {
     using namespace impl;
     static const char writerAt = 0;  // (a fake grid writer's address)
     const void* w = &writerAt;
-    oldWays.store(control ? 1024 : 0, std::memory_order_relaxed);
+    oldWays.store(control ? (readBetween ? 2048 : 1024) : 0, std::memory_order_relaxed);
     GridId a, b;  // (two grids of other shapes)
     a.ok = b.ok = true;
     for (int k = 0; k < 6; ++k) a.shape[k] = k < 3 ? 1.0 : 0.0, b.shape[k] = k < 3 ? 2.0 : 0.3;
     const uint64_t t0 = GetTickCount64() + 100000;  // (its own clock)
-    int changedSaid = 0;
+    int changedSaid = 0, madeAgain = 0;
     auto read = [&](const GridId& id, int chosen, uint64_t ms) {
-        ChangeIn in;
-        in.writer = w, in.writerGen = writerGen.load(), in.chosen = chosen, in.id = id, in.ms = ms;
+        ChangeIn in;  // (the writer as the chain has it now: none between its release and the next one's dispatch)
+        in.writer = hopsWriter.load(), in.writerGen = writerGen.load(), in.chosen = chosen, in.id = id, in.ms = ms;
         bool hold = false;
         std::string say, why;
         std::lock_guard<std::mutex> lock(cap.lock);
         change_track(in, hold, say, why);
         changedSaid += say.find("the sky's grid changed (") != std::string::npos ? 1 : 0;
+        madeAgain += say.find("is another pipeline made at its address") != std::string::npos ? 1 : 0;
     };
     derive({}, 0, w);                                                                             // (the writer seen)
     for (int k = 0; k < 4; ++k) read(k % 2 ? b : a, k % 2, t0 + 100 * static_cast<uint64_t>(k));  // (back and forth)
-    sky_grid_forget(w);  // (released; another made at its address, seen)
+    sky_grid_forget(w);                     // (released; another made at its address and seen)
+    if (readBetween) read(a, 0, t0 + 400);  // (a frame's read while none is known)
     derive({}, 0, w);
     changedSaid = 0;
     read(a, 0, t0 + 500);
@@ -2034,6 +2293,8 @@ int sky_eye_change_case_for_tests(bool control, int* alternatingAfter) {
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         if (alternatingAfter) *alternatingAfter = cap.alternating ? 1 : 0;
+        if (madeAgainSaid) *madeAgainSaid = madeAgain;
+        cap.lastWriterSeen = nullptr;
         cap.haveLast = cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0, cap.changeSayMs = 0;
         cap.chosenWriter = nullptr;
     }

@@ -996,7 +996,10 @@ uint64_t sky_eye_differ_reads_for_tests();
 // (the tests) a fake grid writer whose grid goes back and forth, released and made again at its address, then one
 // real change: the "changed" lines said after it was made again (`alternatingAfter`: still taken as back and forth);
 // `control`: the change check kept across the writer made again (as before)
-int sky_eye_change_case_for_tests(bool control, int* alternatingAfter = nullptr);
+// `readBetween`: a read while no writer is known, between the release and the new one (the made-again line still
+// said; its control, old way 2048, loses it)
+int sky_eye_change_case_for_tests(bool control, int* alternatingAfter = nullptr, int* madeAgainSaid = nullptr,
+                                  bool readBetween = false);
 // (the tests) `n` new textures into the chain's hop 0 at once: whether its cap's line was said (the chain kept as it was)
 bool sky_eye_chain_cap_for_tests(int n);
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
