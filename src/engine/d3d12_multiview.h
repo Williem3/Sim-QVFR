@@ -956,8 +956,16 @@ uint64_t sky_eye_copies_for_tests();
 // (the tests) a verdict case on made-up pipelines and textures; `control` the old rule. 0: A untied with a slot unread,
 // released, B made at its address, A's slot read late, B on the grid's map (B's verdict); 1: a tied pipeline's map
 // remade (its verdict; `held` the reads the rows were held); 2: one read that can't tell (its verdict); 3: another
-// pipeline carrying the rule unmeasured (judge: 0 blocked, 1 remap). Verdicts: 0 none, 1 tied, 2 untied.
+// pipeline carrying the rule unmeasured (judge: 0 blocked, 1 remap); 5: a tied pipeline's map in hop 1 while the
+// chain's walk is closed and 20 frame counts go by (its verdict). Verdicts: 0 none, 1 tied, 2 untied.
 int sky_eye_verdict_case_for_tests(int which, bool control, int* held = nullptr);
+// (the tests' controls) the old ways: 1 the chain by count, 2 the first grid of rays measured, 4 no check of the sky
+// reading another grid frame to frame, 8 the missing-stamp line by time; 0 none
+void sky_eye_old_for_tests(int ways);
+// (the tests) the next `n` frame counts' first sky pipeline's textures read as not told (an index copy not back)
+void sky_eye_miss_for_tests(int n);
+// (the tests) `n` new textures into the chain's hop 0 at once: whether its cap's line was said (the chain kept as it was)
+bool sky_eye_chain_cap_for_tests(int n);
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
 // (rows 10-13) where the measured grid is understood (one eye's, or the centre's), every sample at the eye's UV reads a
 // texture made from the grid's map, and the eye's read is off by 0.75 map texel or more; it also turns the measuring

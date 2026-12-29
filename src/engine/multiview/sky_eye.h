@@ -38,7 +38,7 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);
 void sky_eye_draw(List* l, ListState& s);
 // After any dispatch while the grid's maps are followed: one that reads one makes its outputs the grid's too (the
 // game's upscaling of the map the sky samples). And (the log's haze) a scene pipeline's view rows at its draw.
-void sky_any_dispatch(ListState& s);
+void sky_any_dispatch(ListState& s, UINT x, UINT y);
 void sky_fog_draw(List* l, ListState& s);
 // The rows a frame slot holds (frame()): whether a remap is in force there, read by that slot's draws.
 void sky_eye_slot(uint32_t slot, const float (&h)[2][8]);
