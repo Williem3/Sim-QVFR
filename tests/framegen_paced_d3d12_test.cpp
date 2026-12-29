@@ -75,20 +75,28 @@ void never_blank() {
             "the probe's rule (no new copy, no picture): blank " + std::to_string(probe.blank));
 }
 
+// The newest due one that is finished; a rule that forgets "finished" would show a frame still being drawn.
+int pick_ignoring_finished(const std::vector<fg::Waiting>& w, int64_t slot) {
+    int take = -1;
+    for (int i = 0; i < (int)w.size(); ++i)
+        if (w[i].first <= slot) take = i;
+    return take;
+}
+
 void pick_rule() {
     bool unfinished = false;
     const std::vector<fg::Waiting> w = {{true, 3}, {true, 5}, {false, 6}, {true, 9}};
     const int at6 = fg::pick_newest(w, 6, unfinished);
     gate("pick", at6 == 1 && unfinished,
          "slot 6 takes " + std::to_string(at6) + ", a due one unfinished " + std::to_string(unfinished));
-    const int at2 = fg::pick_newest(w, 2, unfinished);
-    control("pick", at2 == 1, "a slot before any is due takes " + std::to_string(at2));
+    const int broken = pick_ignoring_finished(w, 6);
+    control("pick", broken != 1, "\"finished\" left out: slot 6 takes " + std::to_string(broken));
 }
 
 void queue_delay() {
     fg::QueueDelay d;
     constexpr int64_t kMs = 1'000'000, kPeriod = 11'111'111;
-    for (int i = 0; i < 90; ++i) d.add(i * kPeriod, (i % 10 == 0 ? 9 : 2) * kMs);  // SteamVR-like: mostly 2, some 9
+    for (int i = 0; i < 90; ++i) d.add(i * kPeriod, (i % 20 == 0 ? 9 : 2) * kMs);  // mostly 2, one in 20 at 9
     const int64_t p90 = d.p90(), limit = d.pick_limit(0, kPeriod, 0.4);
     gate("queue_delay", p90 >= 2 * kMs && p90 <= 9 * kMs && limit == (int64_t)(0.4 * kPeriod) - p90,
          "p90 " + std::to_string(p90 / 1000) + " us, the pick's wait " + std::to_string(limit / 1000) + " us of " +
@@ -137,27 +145,27 @@ class Asks final : public simqvfr::games::IdentityAdapter {
 };
 
 std::wstring ini_with(const wchar_t* value) {
-    const std::wstring path = temp_path(L"sqvfr_paced_d3d12_test.ini");
+    const std::wstring path = temp_path((std::wstring(L"sqvfr_paced_d3d12_") + value + L".ini").c_str());
     WritePrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", value, path.c_str());
     return path;
 }
 
 void selection() {
     const Asks yes(true), no(false);
-    const std::wstring core = ini_with(L"core"), paced = ini_with(L"paced");
-    const bool pacedYes = fg::selected(ini_with(L"paced").c_str(), &yes);
+    const std::wstring core = ini_with(L"core"), paced = ini_with(L"paced"), unset = ini_with(L"unset");
+    WritePrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", nullptr, unset.c_str());
+    const bool pacedYes = fg::selected(paced.c_str(), &yes);
     const bool coreYes = fg::selected(core.c_str(), &yes);
-    const bool pacedNo = fg::selected(ini_with(L"paced").c_str(), &no);
-    WritePrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", nullptr, paced.c_str());
-    const bool unsetYes = fg::selected(paced.c_str(), &yes);
-    const bool none = fg::selected(ini_with(L"paced").c_str(), nullptr);
+    const bool pacedNo = fg::selected(paced.c_str(), &no);
+    const bool unsetYes = fg::selected(unset.c_str(), &yes);
+    const bool none = fg::selected(paced.c_str(), nullptr);
     gate("selected", pacedYes && !coreYes && !pacedNo && !unsetYes && !none,
          "paced+asks " + std::to_string(pacedYes) + ", core+asks " + std::to_string(coreYes) + ", paced+older mod " +
              std::to_string(pacedNo) + ", key unset+asks " + std::to_string(unsetYes) + ", no game " +
              std::to_string(none));
     // The control: a mod that answers 1 with the key at paced is the one launch that runs it.
-    control("selected", fg::selected(ini_with(L"paced").c_str(), &yes), "the query answered 1, key paced: selected");
-    DeleteFileW(paced.c_str());
+    control("selected", fg::selected(paced.c_str(), &yes), "the query answered 1, key paced: selected");
+    for (const std::wstring& f : {core, paced, unset}) DeleteFileW(f.c_str());
 }
 
 }  // namespace

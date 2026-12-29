@@ -451,7 +451,7 @@ void alternating() {
     p.frames = kAlternatingFrames;
     p.readBack = false;
     p.alternating = true;
-    p.drawHoldPeriods = 25;
+    p.drawHoldPeriods = 35;  // 3.5 refreshes: the next wait returns before this frame ends
     const Seen s = play(p);
     gate("alternating_waits", s.frames == p.frames && !s.mismatches && !s.errors && !s.violations,
          n(s.frames) + " frames, waits on two threads by turns: records not matching " + n(s.mismatches) + ", errors " +
@@ -479,8 +479,11 @@ void read_fence() {
 }
 
 void image_wait() {
+    // A frame of the game late now and then: both stand-ins in frames when the next one starts, so the game is held.
     Plan p;
     p.frames = 60;
+    p.slowEvery = 10;
+    p.slowMs = 3 * (int)(kPeriod / 1'000'000);
     const Seen s = play(p);
     constexpr int64_t kLimitNs = 5'000'000;
     gate("image_wait", s.imageWaitMaxNs < kLimitNs,
