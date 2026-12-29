@@ -546,7 +546,13 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
         if (ownCalls) own_passed(ownExecutes);
         return executeOriginal(q, n, cmds);
     }
-    sky_submitted(q, n, cmds);                          // (the sky's own map: its lists' order, before they run)
+    sky_submitted(q, n, cmds);  // (the sky's own map: its lists' order, before they run)
+    struct SkyBook {            // (... booked as submitted only once forwarded: a list counts as earlier only then)
+        ID3D12CommandQueue* q;
+        UINT n;
+        ID3D12CommandList* const* cmds;
+        ~SkyBook() { sky_submit_booked(q, n, cmds); }
+    } skyBook{q, n, cmds};
     std::vector<std::shared_ptr<const CompSet>> letGo;  // (focus textures: released as the hook returns, last)
     // (focus_aa's triggers: the book's update, the game's call, our deferred list and our fence one step per queue,
     // so two threads submitting on one queue never leave the book ahead of what ran)

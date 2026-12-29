@@ -799,20 +799,49 @@ void sky_rule_twin(const void* pso) {
 
 namespace {
 bool pairs_name(const void* resource);
-void drop_pairs(const void* resource, const char* why);
+void drop_pairs(const void* resource, const char* why, bool late = false, bool say = true);
+// (the own map) the textures of the pairs in the rows (left, right each), lock-free: a release, a barrier or a draw
+// compares
+std::atomic<ID3D12Resource*> pairTex[8] = {};
+// (the own map) the textures whose release is followed for it (its own set, apart from F1b's `live`)
+SRWLOCK followLock = SRWLOCK_INIT;
+std::unordered_set<const void*> followedSet;
+std::unordered_set<const void*> placedSet;  // (followLock: made as placed, so they can be aliased)
+std::atomic<uint64_t> aliasingSeen{0}, aliasingPlaced{0};
+std::atomic<bool> aliasSaid{false};  // (the aliasing line once per episode: again after a new pair)
+bool is_placed(const void* r) {
+    AcquireSRWLockShared(&followLock);
+    const bool yes = placedSet.count(r) != 0;
+    ReleaseSRWLockShared(&followLock);
+    return yes;
+}
+bool is_followed(const void* r) {
+    AcquireSRWLockShared(&followLock);
+    const bool yes = followedSet.count(r) != 0;
+    ReleaseSRWLockShared(&followLock);
+    return yes;
+}
 }  // namespace
 void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
-    // (an aliasing barrier naming a paired texture, or none (any): its memory another's from there, the pair goes)
-    if (pairs_name(nullptr) && !old_way(2097152))
-        for (UINT i = 0; i < n; ++i)
-            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-                const void* x[2] = {b[i].Aliasing.pResourceBefore, b[i].Aliasing.pResourceAfter};
-                for (const void* r : x)
-                    if (!x[0] || !x[1] ? pairs_name(nullptr) : pairs_name(r)) {
-                        drop_pairs(r && x[0] && x[1] ? r : nullptr, "named by an aliasing barrier");
-                        break;
-                    }
-            }
+    // (an aliasing barrier: only a placed texture can be aliased; one naming a placed paired texture, or none (any
+    // placed one) while a pair is placed, lets the pairs go; committed pairs never; 2097152 any pair, as before)
+    if (sky_own_rule_asked() && pairs_name(nullptr))
+        for (UINT i = 0; i < n; ++i) {
+            if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING) continue;
+            aliasingSeen.fetch_add(1, std::memory_order_relaxed);
+            const void* x[2] = {b[i].Aliasing.pResourceBefore, b[i].Aliasing.pResourceAfter};
+            const bool all = old_way(2097152), any = !x[0] || !x[1];
+            const void* hit = nullptr;
+            bool drop = false;
+            for (const auto& pt : pairTex)
+                if (const void* p = pt.load(std::memory_order_relaxed);
+                    p && (any || p == x[0] || p == x[1]) && (all || is_placed(p)))
+                    drop = true, hit = any ? nullptr : p;
+            if (!drop) continue;
+            aliasingPlaced.fetch_add(1, std::memory_order_relaxed);
+            drop_pairs(hit, "named by an aliasing barrier", false, !aliasSaid.exchange(true));
+            break;
+        }
     if (!watchOn.load(std::memory_order_relaxed)) return;
     for (UINT i = 0; i < n; ++i) {
         if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
@@ -853,8 +882,6 @@ void watch_writes(List* l, const std::vector<DescRecord>& uavs) {
 }  // namespace
 
 namespace {
-// (the own map) the textures of the pairs in the rows (left, right each), lock-free: a release or a draw compares
-std::atomic<ID3D12Resource*> pairTex[8] = {};
 void pair_tex_mirror(bool use) {  // (cap's lock held)
     for (int i = 0; i < 4; ++i) {
         const bool have = use && i < cap.ownN;
@@ -879,19 +906,15 @@ void rows_unpaired(int only = -1) {
 }  // namespace
 
 namespace {
-// (the own map) the textures whose release is followed for it (its own set, apart from F1b's `live`)
-SRWLOCK followLock = SRWLOCK_INIT;
-std::unordered_set<const void*> followedSet;
-bool is_followed(const void* r) {
-    AcquireSRWLockShared(&followLock);
-    const bool yes = followedSet.count(r) != 0;
-    ReleaseSRWLockShared(&followLock);
-    return yes;
-}
 std::atomic<uint32_t> rowsGen{0};
 // Pairs naming `resource` (null: all) let go at once: every frame slot's rows no pair, the line `why`.
-void drop_pairs(const void* resource, const char* why) {
+std::atomic<bool> bumpLater{false};  // (the tests' control, 16777216: the count raised after the frame's check)
+void drop_pairs(const void* resource, const char* why, bool late, bool say) {
     std::string gone;
+    // (the count first: a frame copying its rows reads it after its copies, seq_cst against this, so it either sees
+    // the clear below or this count; 16777216 the old order: cleared, then counted)
+    const bool oldOrder = old_way(16777216);
+    if (!oldOrder) rowsGen.fetch_add(1, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         for (int i = 0; i < cap.ownN;)
@@ -907,12 +930,16 @@ void drop_pairs(const void* resource, const char* why) {
         rows_unpaired();  // (every slot: the frames recorded and not yet run read the game's index)
         pair_tex_mirror(false);
         ownInRows.store(false, std::memory_order_relaxed);
-        rowsGen.fetch_add(1, std::memory_order_relaxed);  // (a frame copying its rows now: its slot after, frame.cpp)
+        if (oldOrder && late)
+            bumpLater.store(true, std::memory_order_relaxed);
+        else if (oldOrder)
+            rowsGen.fetch_add(1, std::memory_order_seq_cst);
     }
-    logf(
-        "d3d12 multiview: sky own map: let go at once: texture %p %s: index %s's pair; every frame slot's rows the "
-        "game's index from now",
-        resource, why, gone.empty() ? "no" : gone.c_str());
+    if (say)
+        logf(
+            "d3d12 multiview: sky own map: let go at once: texture %p %s: index %s's pair; every frame slot's rows the "
+            "game's index from now",
+            resource, why, gone.empty() ? "no" : gone.c_str());
 }
 bool pairs_name(const void* resource) {
     for (const auto& x : pairTex)
@@ -928,13 +955,20 @@ void sky_texture_gone(const void* resource) {
         ReleaseSRWLockExclusive(&madeLock);
         AcquireSRWLockExclusive(&followLock);
         followedSet.erase(resource);
+        placedSet.erase(resource);
         ReleaseSRWLockExclusive(&followLock);
     }
     if (!resource || !pairs_name(resource) || old_way(32768)) return;
     drop_pairs(resource, "released or made again");
 }
+void sky_note_placed(const void* resource) {
+    if (!sky_own_rule_asked()) return;
+    AcquireSRWLockExclusive(&followLock);
+    if (placedSet.size() < kMadeMost) placedSet.insert(resource);
+    ReleaseSRWLockExclusive(&followLock);
+}
 uint32_t sky_rows_gen() {
-    return rowsGen.load(std::memory_order_relaxed);
+    return rowsGen.load(std::memory_order_seq_cst);
 }
 void sky_rows_unpaired(uint32_t slot) {  // (frame.cpp: its rows copied with pairs let go meanwhile)
     if (old_way(524288)) return;         // (the tests' control: the dead pair left in the slot)
@@ -946,9 +980,10 @@ void sky_rows_unpaired(uint32_t slot) {  // (frame.cpp: its rows copied with pai
 }
 std::atomic<int> rowsHookDrop{0};  // (the tests: pairs let go between the rows and their copies, this many frames)
 void sky_rows_test_hook() {
+    if (bumpLater.exchange(false)) rowsGen.fetch_add(1, std::memory_order_seq_cst);  // (the control's late count)
     if (rowsHookDrop.load(std::memory_order_relaxed) <= 0) return;
     rowsHookDrop.fetch_sub(1, std::memory_order_relaxed);
-    if (pairs_name(nullptr)) drop_pairs(nullptr, "let go by the tests between the rows and their copies");
+    if (pairs_name(nullptr)) drop_pairs(nullptr, "let go by the tests in the middle of the rows' copies", true);
 }
 
 void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags) {
@@ -958,8 +993,9 @@ void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags) {
     if (room) madeAge[resource] = view_age_tick();
     madeAny.store(true, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&madeLock);
-    // (its release followed from its making, while it surely lives: a pair is only ever of followed textures)
-    if (room && keep_live(static_cast<ID3D12Resource*>(const_cast<void*>(resource)))) {
+    // (its release followed from its making, while it surely lives: a pair is only ever of followed textures; never a
+    // second sentinel, which would report a living texture released)
+    if (room && !is_followed(resource) && keep_live(static_cast<ID3D12Resource*>(const_cast<void*>(resource)))) {
         AcquireSRWLockExclusive(&followLock);
         followedSet.insert(resource);
         ReleaseSRWLockExclusive(&followLock);
@@ -1327,6 +1363,12 @@ void own_draw_check(List* l, const ListState& s) {
 }
 }  // namespace
 
+void sky_submit_booked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+    if (!orderWaitN.load(std::memory_order_relaxed) && !pairs_name(nullptr)) return;  // (no pair in force: nothing)
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    std::lock_guard<std::mutex> lock(orderLock);  // (forwarded now: a sky list checked later finds these earlier)
+    for (UINT i = 0; i < n; ++i) submitted[submitSeq % 64] = Submitted{cmds[i], q, submitSeq, f}, ++submitSeq;
+}
 void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (!orderWaitN.load(std::memory_order_relaxed) && !pairs_name(nullptr)) return;  // (no pair in force: nothing)
     const bool direct = q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1363,8 +1405,6 @@ void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds
                 orderWait[k] = orderWait[last];
                 orderWaitN.store(last, std::memory_order_relaxed);
             }
-            submitted[submitSeq % 64] = Submitted{L, q, submitSeq, f};
-            ++submitSeq;
         }
     }
     if (refuse.empty()) return;
@@ -2548,6 +2588,7 @@ std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* 
             cap.own[at] = np;
             ownMakers[at].store(tw.pso, std::memory_order_relaxed);
             own_maker_keep(tw.pso);
+            aliasSaid.store(false, std::memory_order_relaxed);  // (a new episode: an aliasing drop said again)
             char t2[700];
             std::snprintf(t2, sizeof(t2),
                           "d3d12 multiview: sky own map: paired: index %u (texture %p, dispatch %d's, the left eye's; "
@@ -2768,14 +2809,24 @@ std::string state_lines(const Slot& sl, const uint8_t* p, uint64_t f, const Slot
         }
     }
     const bool routed = sl.route < kSkyRoutes;
-    std::snprintf(t, sizeof(t), "the sky's draw: on list %p (%s); inside a render pass: no; %s%s%s%s", static_cast<void*>(sl.skyList),
-                  list_type_name(sl.skyType), routed ? kRouteNames[sl.route] : "how it was drawn not told",
-                  sl.route == kSkyRouteKept ? (std::string(", because: ") + kGroupKeepNames[sl.keep < kKeeps ? sl.keep : 0]).c_str() : "",
-                  sl.route == kSkyRouteGroup
-                      ? (sl.flushWhy < kGrpWhys ? (std::string("; its group flushed by ") + kGroupWhyNames[sl.flushWhy]).c_str()
-                                                : "; its group's flush not seen")
-                      : "",
-                  routed && sl.route != kSkyRouteGame ? (sl.byTwin ? "; its eyes drawn by the twin" : "; its eyes drawn by the game's pipeline") : "");
+    std::snprintf(
+        t, sizeof(t),
+        "the sky's draw: on list %p (%s); inside a render pass: no; aliasing barriers %llu, for placed pairs %llu; "
+        "%s%s%s%s",
+        static_cast<void*>(sl.skyList), list_type_name(sl.skyType),
+        static_cast<unsigned long long>(aliasingSeen.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(aliasingPlaced.load(std::memory_order_relaxed)),
+        routed ? kRouteNames[sl.route] : "how it was drawn not told",
+        sl.route == kSkyRouteKept
+            ? (std::string(", because: ") + kGroupKeepNames[sl.keep < kKeeps ? sl.keep : 0]).c_str()
+            : "",
+        sl.route == kSkyRouteGroup
+            ? (sl.flushWhy < kGrpWhys ? (std::string("; its group flushed by ") + kGroupWhyNames[sl.flushWhy]).c_str()
+                                      : "; its group's flush not seen")
+            : "",
+        routed && sl.route != kSkyRouteGame
+            ? (sl.byTwin ? "; its eyes drawn by the twin" : "; its eyes drawn by the game's pipeline")
+            : "");
     add(t);
     key += "r" + std::to_string(sl.route) + "/" + std::to_string(sl.keep) + "/" + std::to_string(sl.flushWhy) + "/" +
            std::to_string(sl.byTwin) + "/" + list_type_name(sl.skyType);

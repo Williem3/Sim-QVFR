@@ -248,6 +248,7 @@ HRESULT STDMETHODCALLTYPE placedHook(ID3D12Device* d, ID3D12Heap* heap, UINT64 o
     const HRESULT hr = clock.d3d12([&] { return placedOriginal(d, heap, offset, desc, s, cv, riid, out); });
     if (SUCCEEDED(hr) && out) forget_address(*out);
     if (SUCCEEDED(hr) && out && desc) {
+        sky_note_placed(*out);  // (the own map: a placed texture can be aliased)
         note_created(*out, s, desc->Flags);
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));  // (live eyes' copy bounds)
         live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc),

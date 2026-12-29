@@ -1987,11 +1987,11 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     gate("let go between the rows and their copies", !run.rowsAfterRace,
                          "a slot holds a pair after that frame " + std::to_string(run.rowsAfterRace));
-                    mv::sky_eye_old_for_tests(524288);
+                    mv::sky_eye_old_for_tests(16777216);  // (cleared before the count raised: the race's window)
                     const AceRun old = sky_ace_run(r, uneven, left, right, a);
                     mv::sky_eye_old_for_tests(0);
                     control("let go between the rows and their copies", old.rowsAfterRace,
-                            "the copies left as written: a slot holds a pair " + std::to_string(old.rowsAfterRace));
+                            "cleared, then counted: a slot holds a pair " + std::to_string(old.rowsAfterRace));
                 }
                 // (10) the right maps' views copied in from a CPU heap with no stamps: no pair (their age not known)
                 {
@@ -2006,21 +2006,22 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     control("a copy from a heap with no stamps", old.pairs > 0,
                             "stamped fresh when copied: pairs " + std::to_string(old.pairs));
                 }
-                // (11) an aliasing barrier naming no resource (any placed one): the pairs let go at once
+                // (11) an aliasing barrier naming no resource with committed pairs: kept (only placed ones alias)
                 {
                     AceOpts a = onO;
                     a.aliasAt = 200;
                     const int n0 = log_count("named by an aliasing barrier");
-                    (void)sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     const int said = log_count("named by an aliasing barrier") - n0;
-                    gate("an aliasing barrier naming any resource", said > 0, "let go at once " + std::to_string(said));
+                    gate("an aliasing barrier with committed pairs", said == 0 && run.pairs > 0,
+                         "let go " + std::to_string(said) + ", pairs " + std::to_string(run.pairs) + "; " +
+                             log_last("aliasing barriers "));
                     mv::sky_eye_old_for_tests(2097152);
                     const int n1 = log_count("named by an aliasing barrier");
                     (void)sky_ace_run(r, uneven, left, right, a);
                     mv::sky_eye_old_for_tests(0);
-                    control(
-                        "an aliasing barrier naming any resource", log_count("named by an aliasing barrier") == n1,
-                        "not followed: let go said " + std::to_string(log_count("named by an aliasing barrier") - n1));
+                    control("an aliasing barrier with committed pairs", log_count("named by an aliasing barrier") > n1,
+                            "any pair let go: said " + std::to_string(log_count("named by an aliasing barrier") - n1));
                 }
                 // (12) refused for its state (the right map never readable): no heap scan
                 {

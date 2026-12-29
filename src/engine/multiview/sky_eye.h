@@ -28,6 +28,10 @@ void sky_texture_made(const void* resource);
 // (a resource made, the own map asked at launch) a UAV-capable one's age as made (view_age_tick): a view record of its
 // address older than that is an earlier resource's
 void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags);
+// (a placed resource made, the own map asked at launch: only such a one can be aliased) and the submission's second
+// half: the lists booked as submitted once they were forwarded (sky_submitted checks before)
+void sky_note_placed(const void* resource);
+void sky_submit_booked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
 // (a resource released, its liveness followed) a pair naming it let go at once, the rows of every frame slot too
 void sky_texture_gone(const void* resource);
 // (frame.cpp) one more each time pairs are let go at once; the slot just copied gets no pair if it moved meanwhile
