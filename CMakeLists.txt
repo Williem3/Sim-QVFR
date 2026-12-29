@@ -2518,7 +2518,7 @@ endforeach()
 # The D3D12 four views' WARP service in parts, each its own process at the same time (tests/multiview/main.cpp's
 # kParts, the same names: d3d12_multiview_parts_test compares the lists). Each part takes 3 of ctest's -j slots, so a
 # -j 16 run has at most five of them on WARP at once (one process took 354 s; the longest part now about 80 s).
-set(SIM_QVFR_MULTIVIEW_PARTS logic service screen-masks screen-ao screen-tiles screen-reads sky-a sky-b sky-c)
+set(SIM_QVFR_MULTIVIEW_PARTS logic service screen-masks screen-ao screen-tiles screen-reads sky-a sky-b sky-c sky-d)
 foreach(_part IN LISTS SIM_QVFR_MULTIVIEW_PARTS)
   set(_name d3d12_multiview_test_${_part})
   file(TO_NATIVE_PATH ${_scratch_root}/${_name} _scratch)

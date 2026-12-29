@@ -25,6 +25,8 @@ void sky_pipeline_made(const void* pso);
 void sky_rule_twin(const void* pso);
 // (a resource made at an address: a texture of the grid's map there before is that no more)
 void sky_texture_made(const void* resource);
+// (every list's barriers) the transitions of the chain's textures the own map follows; nothing while none is watched.
+void sky_note_barriers(UINT n, const D3D12_RESOURCE_BARRIER* b);
 // (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
 // it: the rows each eye projects with.
 // (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)
@@ -50,6 +52,8 @@ void sky_eye_frame();
 bool sky_eye_fix_on();
 // ... asked at launch (the measuring and the twins' rule follow it), and a remap now in force for either eye.
 bool sky_eye_rule_asked();
+// [experiment] ace_multiview_sky_own_map asked at launch (the twins' own-map lookup; live after that).
+bool sky_own_rule_asked();
 bool sky_eye_remapping();
 // Each eye's remap rows (logic_sky_eye.h SkyRemap::h; [0] 0: the game's read) as frame() writes them in rows 10-13,
 // and the line for a change of the key.

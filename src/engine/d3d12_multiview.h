@@ -1010,6 +1010,16 @@ bool sky_eye_chain_cap_for_tests(int n);
 // the session's objects let go as another device's session would.
 void set_sky_eye_fix(bool on);
 void sky_eye_fix_launch_for_tests(int on);
+// [experiment] ace_multiview_sky_own_map (0 by default, live once on at launch): 1 makes the right eye and its focus
+// view read the right eye's own version of the sky's map where the game made one (ACE: a grid and an upscale per eye,
+// the sky reading the left eye's through one index): found only for certain (its twin in the chain from the right
+// eye's grid, same shader, size and format, made in the same frame count, its view like the left's, readable at the
+// sky's draw as recorded), else the game's sky. Wins over the stretching fix when both are on. "d3d12 multiview: sky
+// own map: ..." lines. The tests: the launch's choice set again, and the pairs in force now (`clear`: then let go
+// unsaid, as a run's start).
+void set_sky_own_map(bool on);
+void sky_own_launch_for_tests(int on);
+int sky_own_pairs_for_tests(bool clear = false);
 void sky_eye_rows_for_tests(float (&h)[2][8]);
 void sky_eye_reset_for_tests();
 // (the tests) the measuring on, and a pipeline read as a sky (its shaders read on the packing worker, after its twin)
@@ -1293,6 +1303,7 @@ struct TwinShaders {
     // The sky eye fix (dxil Options::skyEye): the samples at the eye's screen UV remapped per eye (0: none, skyWhy
     // says why); skyRefused as tileRefused. Also from the cache (a sidecar file).
     int skySamples = 0;
+    int skyOwnHandles = 0;  // (the sky own map: its handles that look up the right eye's index)
     std::string skyWhy, skyRefused;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).

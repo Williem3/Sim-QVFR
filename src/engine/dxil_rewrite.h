@@ -65,6 +65,7 @@ inline constexpr int kReadLiveRow = 15;
 // The sky eye fix (Options::skyEye): rows 10-11 the left eye's remap of its screen UV, 12-13 the right eye's
 // (a, b, c, d), (e, f, g, h): u' = (a u + b v + c) / (g u + h v + 1), v' = (d u + e v + f) / the same; a per-eye
 // twin reads 10-11 (the draw's eye). a = 0: the game's read. Rows 10-13 hold no mask slot's value (kMaskSlots 8).
+// With both a's 0, rows 11 and 13 may hold the sky's own map's index pairs instead (Options::skyOwnMap).
 inline constexpr int kSkyRow = 10;
 // (8: a few masks a game reads by index, each frame slot's table small enough to share a heap tail with the post
 // stage's remade tables: a game's heap near the device's limit leaves a tail of a few hundred slots)
@@ -162,6 +163,11 @@ struct Options {
     // held at 1/1024 or more); a = 0 the game's read. Behind a view-instanced twin refused (a periphery pixel's eye
     // isn't known there).
     bool skyEye = false;
+    // ... and the sky's own map per eye (with skyEye, a stereo twin): each of those samples whose texture is a bindless
+    // index reads, in the right eye and its focus view, the index paired with the game's in rows 11 and 13 ((left,
+    // right) x 4, bit patterns) where no remap is in force (10.x and 12.x 0); an index in no pair, and the left eye, as
+    // the game's.
+    bool skyOwnMap = false;
     std::string skyUvName;
     int skyUvRow = -1, skyUvCol = -1, skyUvX = -1, skyUvY = -1;
 };
@@ -208,6 +214,7 @@ struct Result {
     std::string readsWhy;
     std::vector<MaskRead> readsAt;  // ... where each rewritten read's index is (slot unused)
     int skySamples = 0;             // Options::skyEye: the samples remapped, or why none
+    int skyOwnHandles = 0;          // Options::skyOwnMap: the bindless handles of those samples that look up a pair
     std::string skyWhy;
 };
 
@@ -230,6 +237,7 @@ struct IrEdit {
     std::string readsWhy;
     std::vector<MaskRead> readsAt;
     int skySamples = 0;
+    int skyOwnHandles = 0;
     std::string skyWhy;
 };
 IrEdit transform_ir(const std::string& ir, const Options& options, const std::string& linkedVsIr = {});

@@ -258,6 +258,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_focus_hold_size(l.mvFocusHoldSize);    // (logs a change itself: "... focus textures: hold size")
     mv12::set_live_patch_ahead(l.mvLivePatchAhead);  // (logs a change itself: "... live eyes: patch ahead")
     mv12::set_sky_eye_fix(l.mvSkyEyeFix);      // (its line once a frame used it: "... sky eye fix: in force")
+    mv12::set_sky_own_map(l.mvSkyOwnMap);      // (its line once a frame used it: "... sky own map: in force")
     mv12::set_live_tile_fix(l.mvLiveTileFix);  // (its line once a frame used it: "... live tile fix: in force")
     mv12::set_live_tile_wipe(l.mvLiveTileWipe);  // (its line once a dispatch used it: "... live tile wipe: in force")
     mv12::set_live_block(l.mvLiveBlock);         // (logs a change itself: "... live sizes in whole N-pixel blocks")

@@ -38,14 +38,22 @@ std::atomic<uint64_t> skyCopies{0};
 std::atomic<bool> skyFix{false};
 std::atomic<int> skyFixAtLaunch{-1};  // (-1: not set yet)
 std::atomic<bool> skyRemapping{false};
+// [experiment] ace_multiview_sky_own_map: as now (live), and as at launch (the twins' lookup then).
+std::atomic<bool> skyOwn{false};
+std::atomic<int> skyOwnAtLaunch{-1};
+std::atomic<bool> ownInRows{false};  // (the rows sky_eye_rows wrote last hold the own map's pairs)
+bool sky_own_rule_asked() {
+    return skyOwnAtLaunch.load(std::memory_order_relaxed) == 1;
+}
 bool sky_eye_log_on() {
-    return skyLog.load(std::memory_order_relaxed) || skyFixAtLaunch.load(std::memory_order_relaxed) == 1;
+    return skyLog.load(std::memory_order_relaxed) || skyFixAtLaunch.load(std::memory_order_relaxed) == 1 ||
+           sky_own_rule_asked();
 }
 bool sky_eye_fix_on() {
     return skyFix.load(std::memory_order_relaxed);
 }
 bool sky_eye_rule_asked() {
-    return skyFixAtLaunch.load(std::memory_order_relaxed) == 1;
+    return skyFixAtLaunch.load(std::memory_order_relaxed) == 1 || sky_own_rule_asked();
 }
 bool sky_eye_remapping() {
     return skyRemapping.load(std::memory_order_relaxed);
@@ -90,8 +98,42 @@ struct HopEntry {
     uint32_t groups[2] = {}, w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint8_t dim = 0;
+    const void* pso = nullptr;  // (the own map) the pipeline of the dispatch that wrote it
 };
+// (the own map) the chain's textures past the grid's outputs whose transitions are followed: each its last state as
+// recorded (kStateUnknown: none seen since it was watched). Lock-free: the barrier hook only compares pointers.
+constexpr int kWatch = 16;
+constexpr uint32_t kStateUnknown = 0xFFFFFFFFu;
+struct Watch {
+    std::atomic<ID3D12Resource*> r{nullptr};
+    std::atomic<uint32_t> state{kStateUnknown};
+};
+Watch watch[kWatch];
+std::atomic<uint32_t> watchNext{0};
+std::atomic<bool> watchOn{false};
+void watch_add(ID3D12Resource* r) {
+    for (Watch& w : watch)
+        if (w.r.load(std::memory_order_relaxed) == r) return;
+    Watch& w = watch[watchNext.fetch_add(1, std::memory_order_relaxed) % kWatch];
+    w.r.store(nullptr, std::memory_order_relaxed);
+    w.state.store(kStateUnknown, std::memory_order_relaxed);
+    w.r.store(r, std::memory_order_release);
+    watchOn.store(true, std::memory_order_relaxed);
+}
+void watch_forget(ID3D12Resource* r) {
+    for (Watch& w : watch)
+        if (w.r.load(std::memory_order_relaxed) == r) w.r.store(nullptr, std::memory_order_relaxed);
+}
+// (the own map) the pipelines that write the right eye's versions in force: their dispatches still refresh what they
+// write while the chain's walk is closed (a pointer compare a dispatch).
+std::atomic<const void*> ownMakers[4] = {};
+bool own_maker(const void* pso) {
+    for (const auto& m : ownMakers)
+        if (pso && m.load(std::memory_order_relaxed) == pso) return true;
+    return false;
+}
 struct DerivedFrom {
+    const void* pso = nullptr;
     uint32_t from = 0;
     uint64_t cs = 0;
     uint32_t groups[2] = {};
@@ -135,7 +177,7 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
 // edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told;
 // 1024 the change check kept across a grid writer made again at its old address; 2048 the made-again line only when
-// no read came between)
+// no read came between; 8192 the walk closed once every sky pipeline is tied, the own map asked or not)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
@@ -231,6 +273,9 @@ struct Slot {
     uint64_t fogFrame = 0;
     std::pair<uint64_t, uint64_t> fogHash{};
     dxil::ScreenUvShape fog;
+    // (the own map) the chain's watched textures and their states as recorded when the first sky pipeline drew
+    ID3D12Resource* watchR[16] = {};
+    uint32_t watchS[16] = {};
     // (the log's) the haze's samples' textures as its draw bound them (index rows copied after its two rows)
     SourceAt fogSrc[kSources];
     int fogSources = 0;
@@ -323,6 +368,20 @@ struct Cap {
     std::string gridsKey;  // (the log's grids line: its key as last said, how often, when)
     int gridsSaid = 0;
     uint64_t gridsMs = 0;
+    // The sky's own map: the game's index of the left eye's version and the right eye's version's, each texture, the
+    // sky's range they were found in, the frame count of the read that found or last saw it; why none (said once per
+    // reason), and the line for a pair found or let go.
+    struct OwnPair {
+        uint32_t left = 0, right = 0;
+        ID3D12Resource *lt = nullptr, *rt = nullptr;
+        SourceAt range;
+        uint64_t frame = 0;
+    };
+    OwnPair own[4];
+    int ownN = 0;
+    std::string ownWhySaid, ownSay;
+    uint64_t ownWhyMs = 0;
+    bool bothSaid = false;
 };
 Cap cap;
 
@@ -354,6 +413,8 @@ void drop_objects() {
         cap.lastChosen = -1, cap.changeHold = 0, cap.haveLast = cap.alternating = cap.differSaid = false;
         cap.changeMs.clear(), cap.changeSayMs = cap.differSayMs = 0, cap.noTell = 0, cap.openSince = 0;
         cap.gridsKey.clear(), cap.gridsSaid = 0, cap.gridsMs = 0;
+        cap.ownN = 0, cap.ownWhySaid.clear(), cap.ownWhyMs = 0;
+        for (auto& m : ownMakers) m.store(nullptr, std::memory_order_relaxed);
     }
     skyRemapping.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(derivedLock);
@@ -620,13 +681,14 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
             HopEntry e{r, f};
             if (origin) {
                 e.from = origin->from, e.cs = origin->cs, e.groups[0] = origin->groups[0],
-                e.groups[1] = origin->groups[1];
+                e.groups[1] = origin->groups[1], e.pso = origin->pso;
                 if (origin->recs)
                     for (const DescRecord& d : *origin->recs)
                         if (d.resource == r)
                             e.w = d.w, e.h = d.h, e.format = d.format, e.dim = static_cast<uint8_t>(d.dim);
             }
             v.push_back(e);
+            if (h >= 1 && sky_own_rule_asked()) watch_add(r);
             hopsGen.fetch_add(1);
         }
         size_t n = 0;
@@ -673,6 +735,18 @@ void sky_rule_twin(const void* pso) {
     ReleaseSRWLockExclusive(&skyLock);
 }
 
+void sky_note_barriers(UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (!watchOn.load(std::memory_order_relaxed)) return;
+    for (UINT i = 0; i < n; ++i) {
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            (b[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY))  // (a split barrier's state is the end's)
+            continue;
+        for (Watch& w : watch)
+            if (w.r.load(std::memory_order_relaxed) == b[i].Transition.pResource)
+                w.state.store(static_cast<uint32_t>(b[i].Transition.StateAfter), std::memory_order_relaxed);
+    }
+}
+
 void sky_texture_made(const void* resource) {
     if (!skyDerivedN.load(std::memory_order_relaxed)) return;
     auto* const r = static_cast<ID3D12Resource*>(const_cast<void*>(resource));
@@ -688,6 +762,7 @@ void sky_texture_made(const void* resource) {
         writers.erase(r);
         if (gone) hopsGen.fetch_add(1), skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
     }
+    watch_forget(r);
     std::lock_guard<std::mutex> lock(cap.lock);  // (a grid copy's outputs: no longer that texture)
     for (Slot& sl : cap.slot)
         for (GridCopy& c : sl.copies)
@@ -870,7 +945,8 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
         std::vector<ID3D12Resource*> uavs;
         for (const DescRecord& d : outs) uavs.push_back(d.resource);
         DerivedFrom origin;
-        origin.from = index >= 0 && index < 32 ? 1u << index : 0, origin.cs = g->hash, origin.groups[0] = x,
+        const int place = copy >= 0 ? copy : index;  // (the grids line's dispatch number: its copy's)
+        origin.from = place >= 0 && place < 32 ? 1u << place : 0, origin.cs = g->hash, origin.groups[0] = x,
         origin.groups[1] = y, origin.recs = &outs;
         derive(uavs, 0, s.gamePso, f, &origin);  // (the grid's maps: what the sky's samples must come from)
         note_writers(uavs, g->hash, x, y, index, f);
@@ -881,7 +957,20 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
 }
 
 void sky_any_dispatch(ListState& s, UINT x, UINT y) {
-    if (!chainOpen.load(std::memory_order_relaxed) || find_in(grids, s.gamePso)) return;
+    if (!chainOpen.load(std::memory_order_relaxed)) {
+        if (!own_maker(s.gamePso)) return;
+        // (the walk closed: a right eye's version's maker still tells its writes, its textures seen made now)
+        std::vector<DescRecord> uavRecs, srvRecs;
+        table_records(s, uavRecs, srvRecs);
+        const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+        std::lock_guard<std::mutex> lock(derivedLock);
+        for (const DescRecord& d : uavRecs)
+            for (auto& v : hops)
+                for (HopEntry& e : v)
+                    if (e.r == d.resource) e.frame = std::max(e.frame, f);
+        return;
+    }
+    if (find_in(grids, s.gamePso)) return;
     std::vector<DescRecord> uavRecs, srvRecs;
     table_records(s, uavRecs, srvRecs);
     std::vector<ID3D12Resource*> uavs;
@@ -890,7 +979,7 @@ void sky_any_dispatch(ListState& s, UINT x, UINT y) {
     note_writers(uavs, cs, x, y, -1, frames.load(std::memory_order_relaxed) + 1);
     int lowest = 3;
     DerivedFrom origin;
-    origin.cs = cs, origin.groups[0] = x, origin.groups[1] = y, origin.recs = &uavRecs;
+    origin.cs = cs, origin.groups[0] = x, origin.groups[1] = y, origin.recs = &uavRecs, origin.pso = s.gamePso;
     for (const DescRecord& d : srvRecs) {
         HopEntry e;
         int h = -1;
@@ -1015,6 +1104,10 @@ void sky_eye_draw(List* l, ListState& s) {
         if (pipe >= 0 && sl.eyeFrame == f && sl.pipeN < static_cast<int>(kPipes)) {
             pipe = sl.pipeN++;
             sl.pipes[pipe] = at;
+            if (pipe == 0 && sky_own_rule_asked())  // (the states the chain's textures are in at the sky's draw)
+                for (int k = 0; k < kWatch; ++k)
+                    sl.watchR[k] = watch[k].r.load(std::memory_order_acquire),
+                    sl.watchS[k] = watch[k].state.load(std::memory_order_relaxed);
         } else {
             pipe = -1;
         }
@@ -1452,6 +1545,9 @@ int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std:
         cap.openSince = f;
     else if (f > cap.openSince + 600 && f % 300 >= 30)
         walk = false;
+    // (the own map asked at launch: the walk stays open, so a right eye's version stays known while its key is off
+    // live or a pair is let go a while; 8192 the old rule: closed once every sky pipeline is tied)
+    if (sky_own_rule_asked() && !old_way(8192)) walk = true;
     chainOpen.store(walk, std::memory_order_relaxed);
     return result;
 }
@@ -1750,6 +1846,177 @@ std::string chain_lines(const SourceAt* a) {
     }
     return t;
 }
+
+// ---- the sky's own map per eye ([experiment] ace_multiview_sky_own_map) ----
+
+// (the own map) the SRV view at `index` of the range `a`; false: none recorded there.
+bool view_at(const SourceAt& a, uint32_t index, DescRecord& rec) {
+    uint32_t off = 0;
+    return a.bindless && a.shape && a.param >= 0 &&
+           srv_descriptor(a.shape->params[static_cast<size_t>(a.param)], a.rangeSpace, a.rangeLower + index, off) &&
+           census_descriptor(a.table + uint64_t(off) * viewStep.load(std::memory_order_relaxed), rec) && rec.kind == 1;
+}
+// (the own map) the eye a grid copy's rays are made for: 0 or 1 where its map is clearly that eye's (the other eye's
+// read off by four times as much, and by kSkyFitTexels or more), -1 where it serves both alike or isn't of rays.
+int copy_eye(const Slot& gs, const uint8_t* gp, uint64_t gf, uint32_t k, const SkyEyeProjection (&eyes)[2]) {
+    if (k >= gs.gridCopied || k >= kGridCopies) return -1;
+    const uint8_t* c = gp + k * kGridCopyBytes;
+    const GridCopy& g = gs.copies[k];
+    if (!stamped(c + kGridRows * 16, gf) || !g.w || !g.h) return -1;
+    float r[4][4];
+    std::memcpy(r, c, sizeof(r));
+    if (gs.grid.switched && ((r[3][gs.grid.switchComp & 3] == 0.0f) != gs.grid.rayWhenZero)) return -1;
+    SkyGrid grid;
+    for (int a = 0; a < 3; ++a) grid.origin[a] = r[0][a], grid.dx[a] = r[1][a], grid.dy[a] = r[2][a];
+    grid.w = g.w, grid.h = g.h;
+    const SkyRemap a = sky_remap(grid, eyes[0]), b = sky_remap(grid, eyes[1]);
+    if (!a.ok || !b.ok) return -1;
+    const double lo = std::min(a.shiftTexels, b.shiftTexels), hi = std::max(a.shiftTexels, b.shiftTexels);
+    if (hi < kSkyFitTexels || lo * 4 > hi) return -1;
+    return a.shiftTexels < b.shiftTexels ? 0 : 1;
+}
+int single_dispatch(uint32_t from) {
+    return from && !(from & (from - 1)) ? [from] {
+        int k = 0;
+        while (!(from >> k & 1)) ++k;
+        return k;
+    }()
+                                        : -1;
+}
+bool watched_state(const Slot& sl, ID3D12Resource* r, uint32_t& state) {
+    for (int k = 0; k < kWatch; ++k)
+        if (sl.watchR[k] == r) return state = sl.watchS[k], state != kStateUnknown;
+    return false;
+}
+// (the own map) a read's sky textures paired with the right eye's versions: each bindless sample's texture must be
+// the left eye's version (made from the left eye's grid dispatch alone), with exactly one other in the chain of the
+// same hop, making shader, size, format and dimension, from the right eye's grid dispatch alone, last made in the same
+// frame count, its view in the sky's range like the left's, and in a pixel shader's read state at the sky's draw as
+// recorded. Cap's lock held. Empty: every texture paired (or already); else why not, with the pairs as they were.
+std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* gs, const uint8_t* gp, uint64_t gf,
+                      const SkyEyeProjection (&eyes)[2], std::string& found) {
+    if (sl.pipeN <= 0) return "no sky drawn";
+    const PipeAt& p0 = sl.pipes[0];
+    if (!p0.copied || !stamped(p + kPipeAt + p0.indexRows * 16, f)) return "the sky's indices not read back";
+    if (!gs) return "no grid read this frame count";
+    for (int k = 0; k < p0.sources; ++k) {
+        const SourceAt& a = p0.src[k];
+        if (!a.bindless) return "a sample of the sky's at a fixed register";
+        uint32_t index = UINT32_MAX;
+        ID3D12Resource* t = source_texture(a, p + kPipeAt, index);
+        if (!t) return "a sample's texture not told";
+        bool known = false;
+        for (int i = 0; i < cap.ownN; ++i)
+            if (cap.own[i].left == index && cap.own[i].lt == t) cap.own[i].frame = f, known = true;
+        if (known) continue;
+        HopEntry e;
+        int hop = -1;
+        if (!hop_entry(t, e, hop))
+            return "the sky's texture (index " + std::to_string(index) + ") not made from the grid's maps";
+        const int dl = single_dispatch(e.from);
+        if (dl < 0) return "the sky's texture made from more than one grid dispatch, or none";
+        if (copy_eye(*gs, gp, gf, static_cast<uint32_t>(dl), eyes) != 0)
+            return "the sky's texture is from dispatch " + std::to_string(dl) + ", not clearly the left eye's grid";
+        std::vector<HopEntry> versions;
+        std::string seen;  // (the others alike but for the frame count: the line's)
+        {
+            std::lock_guard<std::mutex> lock(derivedLock);
+            for (const HopEntry& c : hops[hop])
+                if (c.r != t && c.cs == e.cs && c.w == e.w && c.h == e.h && c.format == e.format && c.dim == e.dim &&
+                    single_dispatch(c.from) >= 0 && single_dispatch(c.from) != dl) {
+                    if (c.frame == e.frame)
+                        versions.push_back(c);
+                    else if (seen.size() < 120)
+                        seen += " " + std::to_string(c.frame);
+                }
+        }
+        if (versions.empty())
+            return "no right eye's version of the sky's texture (same making shader, size and format, from another "
+                   "grid dispatch, made in the same frame count " +
+                   std::to_string(e.frame) + (seen.empty() ? "; none alike" : "; alike but made in" + seen) + ")";
+        if (versions.size() > 1) return std::to_string(versions.size()) + " candidates for the right eye's version";
+        const HopEntry& tw = versions[0];
+        const int dr = single_dispatch(tw.from);
+        if (copy_eye(*gs, gp, gf, static_cast<uint32_t>(dr), eyes) != 1)
+            return "its twin is from dispatch " + std::to_string(dr) + ", not clearly the right eye's grid";
+        std::string why;
+        const int right = srv_index_of(a, tw.r, &why);
+        if (right < 0) return "the right eye's version has no view in the sky's range (" + why + ")";
+        DescRecord lv, rv;
+        if (!view_at(a, index, lv) || !view_at(a, static_cast<uint32_t>(right), rv) || lv.resource != t ||
+            rv.resource != tw.r)
+            return "the views moved while they were looked up";
+        if (lv.hasDesc != rv.hasDesc ||
+            (lv.hasDesc && (lv.srv.Format != rv.srv.Format || lv.srv.ViewDimension != rv.srv.ViewDimension)) ||
+            lv.mips != rv.mips)
+            return "the right eye's view is not made like the left's";
+        uint32_t ls = 0, rs = 0;
+        const bool lk = watched_state(sl, t, ls), rk = watched_state(sl, tw.r, rs);
+        if (!rk)
+            return lk ? "the right eye's version never seen in a read state" : "no transition of either version seen";
+        if (!(rs & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+            return "the right eye's version in state 0x" + [&] {
+                char h[16];
+                std::snprintf(h, sizeof(h), "%x", rs);
+                return std::string(h);
+            }() + " at the sky's draw, not readable by a pixel shader";
+        Cap::OwnPair np;
+        np.left = index, np.right = static_cast<uint32_t>(right), np.lt = t, np.rt = tw.r, np.range = a, np.frame = f;
+        int at = cap.ownN < 4 ? cap.ownN++ : 0;
+        for (int i = 0; i < cap.ownN; ++i)
+            if (cap.own[i].frame < cap.own[at].frame) at = i;
+        cap.own[at] = np;
+        ownMakers[at].store(tw.pso, std::memory_order_relaxed);
+        char t2[400];
+        std::snprintf(t2, sizeof(t2),
+                      "d3d12 multiview: sky own map: paired: index %u (texture %p, dispatch %d's, the left eye's) with "
+                      "index %u (texture %p, dispatch %d's, the right eye's; cs %016llx, %ux%u fmt %d, made in frame "
+                      "count %llu, state 0x%x at the sky's draw): the right eye and its focus view read it",
+                      index, static_cast<void*>(t), dl, np.right, static_cast<void*>(tw.r), dr,
+                      static_cast<unsigned long long>(e.cs), e.w, e.h, static_cast<int>(e.format),
+                      static_cast<unsigned long long>(e.frame), rs);
+        found += (found.empty() ? "" : "\n") + std::string(t2);
+    }
+    return {};
+}
+// (the own map, each frame's rows) the pairs that no longer hold let go: both textures still alive and in the chain,
+// the right one made no earlier than the left, their views where they were. Cap's lock held. The lines said.
+std::string own_check() {
+    std::string goneSay;
+    for (int i = 0; i < cap.ownN;) {
+        const Cap::OwnPair& o = cap.own[i];
+        HopEntry le, re;
+        int lh = -1, rh = -1;
+        DescRecord lv, rv;
+        const char* why = nullptr;
+        // (liveness where resources are followed; else a released one shows as its view or its chain entry gone)
+        if ((opts.stages & kStagePost) && (!is_live(o.lt) || !is_live(o.rt)))
+            why = "a texture released";
+        else if (!hop_entry(o.lt, le, lh) || !hop_entry(o.rt, re, rh))
+            why = "a texture no longer made from the grid's maps";
+        else if (re.frame < le.frame)
+            why = "the right eye's version not made since the left's was";
+        char frames2[64] = "";
+        if (why && lh >= 0 && rh >= 0)
+            std::snprintf(frames2, sizeof(frames2), " (frame counts %llu and %llu)",
+                          static_cast<unsigned long long>(le.frame), static_cast<unsigned long long>(re.frame));
+        else if (!view_at(o.range, o.left, lv) || lv.resource != o.lt || !view_at(o.range, o.right, rv) ||
+                 rv.resource != o.rt)
+            why = "a view of theirs changed";
+        if (!why) {
+            ++i;
+            continue;
+        }
+        char t[240];
+        std::snprintf(t, sizeof(t), "d3d12 multiview: sky own map: let go: index %u's pair (index %u): %s%s", o.left,
+                      o.right, why, frames2);
+        goneSay += (goneSay.empty() ? "" : "\n") + std::string(t);
+        cap.own[i] = cap.own[--cap.ownN];
+        ownMakers[i].store(ownMakers[cap.ownN].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        ownMakers[cap.ownN].store(nullptr, std::memory_order_relaxed);
+    }
+    return goneSay;
+}
 }  // namespace
 
 namespace {
@@ -1828,7 +2095,8 @@ bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string&
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
-    std::string say, rows, fog, verdicts, noRead, gridsSay, switchSay, hazeSay, chainSay, readsSay;  // (after the lock)
+    std::string say, rows, fog, verdicts, noRead, gridsSay, switchSay, hazeSay, chainSay, readsSay,
+        ownSay;  // (after the lock)
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         for (const uint32_t slot : slots_in_frame_order(cap.fogOf, now, kSkyLag)) {  // (the log's haze)
@@ -1997,6 +2265,19 @@ void sky_eye_frame() {
                     !ck.empty() && chainNowKey != cap.chainSaid && nowMs >= cap.chainMs + kSkySayEveryMs)
                     cap.chainSaid = chainNowKey, cap.chainMs = nowMs, chainSay = chain_lines(range);
             }
+            if (sky_own_rule_asked() && skyOwn.load(std::memory_order_relaxed)) {  // (the own map's pairs)
+                std::string found;
+                const std::string why = own_learn(sl, p, f, gs, gp, gf, eyes, found);
+                if (!found.empty()) ownSay += (ownSay.empty() ? "" : "\n") + found;
+                if (why.empty()) {
+                    cap.ownWhySaid.clear();
+                } else if (why != cap.ownWhySaid && nowMs >= cap.ownWhyMs + kSkySayEveryMs) {
+                    cap.ownWhySaid = why, cap.ownWhyMs = nowMs;
+                    ownSay += std::string(ownSay.empty() ? "" : "\n") +
+                              "d3d12 multiview: sky own map: a read not paired: " + why + " (" +
+                              std::to_string(cap.ownN) + " pair(s) in force): an index in no pair reads the game's sky";
+                }
+            }
             // (a frame or a few without the grid, its textures not told, or just after a change: rows kept)
             const bool held = (!gs && ++cap.noGrid < kNoGridFrames) || tellHold || changeHold;
             // (the verdicts start again when the grid's writer or its map's size changes)
@@ -2047,7 +2328,7 @@ void sky_eye_frame() {
     }
     if (!noRead.empty()) log_line(noRead.c_str());
     if (!gridsSay.empty()) log_line(gridsSay.c_str());
-    for (const std::string* t : {&chainSay, &readsSay, &hazeSay})
+    for (const std::string* t : {&chainSay, &readsSay, &hazeSay, &ownSay})
         for (size_t at = 0; !t->empty() && at != std::string::npos;) {  // (one line each)
             const size_t nl = t->find('\n', at);
             log_line(t->substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());
@@ -2065,7 +2346,8 @@ void sky_eye_frame() {
 }
 
 void sky_eye_slot(uint32_t slot, const float (&h)[2][8]) {
-    skySlot[slot % kFrames].store(h[0][0] != 0.0f || h[1][0] != 0.0f, std::memory_order_relaxed);
+    skySlot[slot % kFrames].store(h[0][0] != 0.0f || h[1][0] != 0.0f || ownInRows.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
 }
 bool sky_eye_slot_remap(uint32_t slot) {
     return skySlot[slot % kFrames].load(std::memory_order_relaxed);
@@ -2093,9 +2375,39 @@ void sky_eye_rows(float (&h)[2][8]) {
             saidFix,
             on && !sky_eye_rule_asked() ? ": the key was 0 at launch: no twin carries the rule, nothing remapped" : "");
     }
-    std::lock_guard<std::mutex> lock(cap.lock);
-    for (int e = 0; e < 2; ++e)
-        for (int k = 0; k < 8; ++k) h[e][k] = on ? cap.h[e][k] : 0.0f;
+    const bool own = skyOwn.load(std::memory_order_relaxed);
+    if (static int saidOwn = -1; saidOwn != (own ? 1 : 0)) {
+        saidOwn = own ? 1 : 0;
+        logf("d3d12 multiview: sky own map: in force: %s (ace_multiview_sky_own_map=%d, read live)%s%s",
+             own ? "on" : "off", saidOwn,
+             own && !sky_own_rule_asked() ? ": the key was 0 at launch: no twin looks the right eye's index up" : "",
+             own && on ? "; the stretching fix (ace_multiview_sky_eye_fix) is on too: the own map wins, no remap" : "");
+    }
+    std::string letGo;
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        if (!own) {
+            for (int e = 0; e < 2; ++e)
+                for (int k = 0; k < 8; ++k) h[e][k] = on ? cap.h[e][k] : 0.0f;
+            ownInRows.store(false, std::memory_order_relaxed);
+        } else {  // (no remap: rows 11 and 13 the right eye's (left, right) index pairs; none matches 0xffffffff)
+            letGo = own_check();
+            for (auto& row : h) std::fill(std::begin(row), std::end(row), 0.0f);
+            const uint32_t none = 0xFFFFFFFFu;
+            for (int i = 0; i < 4; ++i) {
+                const bool have = i < cap.ownN;
+                float* at = &h[i / 2][4 + (i % 2) * 2];
+                std::memcpy(at, have ? &cap.own[i].left : &none, 4);
+                std::memcpy(at + 1, have ? &cap.own[i].right : &none, 4);
+            }
+            ownInRows.store(cap.ownN > 0, std::memory_order_relaxed);
+        }
+    }
+    for (size_t at = 0; !letGo.empty() && at != std::string::npos;) {
+        const size_t nl = letGo.find('\n', at);
+        log_line(letGo.substr(at, nl == std::string::npos ? std::string::npos : nl - at).c_str());
+        at = nl == std::string::npos ? nl : nl + 1;
+    }
 }
 
 }  // namespace impl
@@ -2118,6 +2430,26 @@ void set_sky_eye_fix(bool on) {
 }
 void sky_eye_fix_launch_for_tests(int on) {
     impl::skyFixAtLaunch.store(on, std::memory_order_relaxed);
+}
+void set_sky_own_map(bool on) {
+    impl::skyOwn.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: sky_eye_rows)
+    int unset = -1;  // (the first call is the launch's: the twins' lookup follows it)
+    if (impl::skyOwnAtLaunch.compare_exchange_strong(unset, on ? 1 : 0) && on)
+        log_line(
+            "d3d12 multiview: sky own map: asked at launch (ace_multiview_sky_own_map=1): the sky's grids and their "
+            "chain measured, the twins look the right eye's version of the sky's map up by its index");
+}
+void sky_own_launch_for_tests(int on) {
+    impl::skyOwnAtLaunch.store(on, std::memory_order_relaxed);
+}
+int sky_own_pairs_for_tests(bool clear) {
+    std::lock_guard<std::mutex> lock(impl::cap.lock);
+    const int n = impl::cap.ownN;
+    if (clear) {
+        impl::cap.ownN = 0, impl::cap.ownWhySaid.clear(), impl::cap.ownWhyMs = 0;
+        for (auto& m : impl::ownMakers) m.store(nullptr, std::memory_order_relaxed);
+    }
+    return n;
 }
 void sky_eye_rows_for_tests(float (&h)[2][8]) {
     impl::sky_eye_rows(h);
