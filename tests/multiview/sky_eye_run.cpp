@@ -542,6 +542,7 @@ struct AceOpts {
     bool rightReadable = true;  // (upscale 1) the other eye's upscaled map in a pixel shader's read state at the sky
     int remakeAt = -1;  // (upscale) from this frame the upscaled maps made again (their views in the same slots)
     bool own = false;   // the own map's key on live for the run
+    int ownOffAt = -1, ownOnAt = -1;  // (own) the key off live from this frame, on again from that one
 };
 struct AceRun {
     float rows[2][8] = {};  // the twins' rows at the end
@@ -876,7 +877,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     if (ao.own) mv::set_sky_own_map(true);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     double yaw = 0;
-    for (int f = 0; f < 200000 && (f < 120 || f < ao.missAt + 40 || f < ao.switchAt + 120 ||
+    for (int f = 0; f < 200000 && (f < 120 || f < ao.missAt + 40 || f < ao.switchAt + 120 || f < ao.ownOnAt + 150 ||
                                    std::chrono::steady_clock::now() < until);
          ++f) {
         if (ao.stall && f == 150) {  // (a loading screen: frames go on, no sky drawn, then the sky again)
@@ -897,6 +898,9 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
             out.remappedBefore = h[1][0] != 0.0f;
             mv::sky_eye_miss_for_tests(10);
         }
+        if (f == ao.ownOffAt)  // (off live, its pairs let go meanwhile)
+            mv::set_sky_own_map(false), (void)mv::sky_own_pairs_for_tests(true);
+        if (f == ao.ownOnAt) mv::set_sky_own_map(true);
         if (f == ao.remakeAt && kUp) {  // (a settings change: the queue idle, the maps made again, views rewritten)
             make_up();
             up_views();
@@ -923,8 +927,8 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
 
 void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
     // (three parts: each its own process)
-    const bool partA = section("sky-a"), partB = section("sky-b"), partC = section("sky-c");
-    if (!partA && !partB && !partC) return;
+    const bool partA = section("sky-a"), partB = section("sky-b"), partC = section("sky-c"), partD = section("sky-d");
+    if (!partA && !partB && !partC && !partD) return;
     mv::set_stages(mv::kStagePost, false);
     const SkyEyeSpec left = sky_fov(55.08, 45.54, 44.55, 44.55), right = sky_fov(45.54, 55.08, 44.55, 44.55);
     const SkyEyeSpec sym = sky_fov(50.31, 50.31, 44.55, 44.55), centre = sky_fov(55.08, 55.08, 44.55, 44.55);
@@ -1348,79 +1352,6 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     samePicture, samePicture ? "PASS" : "CHECK");
                 check(samePicture, "sky eye: without the right eye's version the game's sky is left bit for bit");
             }
-            // The sky's own map in ACE's shape: the right eye reads its own upscaled map (the picture of a run whose sky
-            // reads that map for both eyes), the left eye as the game's; without it the right eye differs. Not made,
-            // not readable at the sky's draw: the picture the same as with the key off, bit for bit. Made again (a
-            // settings change): found anew.
-            {
-                mv::sky_own_launch_for_tests(1);
-                auto half = [](const std::vector<float>& px, int e) {
-                    std::vector<float> out;
-                    for (UINT y = 0; y < kEye && px.size() >= size_t(kAtlasW) * kEye * 4; ++y)
-                        out.insert(out.end(), px.begin() + (size_t(y) * kAtlasW + e * kEye) * 4,
-                                   px.begin() + (size_t(y) * kAtlasW + (e + 1) * kEye) * 4);
-                    return out;
-                };
-                AceOpts base;
-                base.upscale = 1;
-                AceOpts refO = base, onO = base;
-                refO.upReads = 1, onO.own = true;
-                const int found0 = log_count("sky own map: paired: ");
-                const AceRun ref = sky_ace_run(r, uneven, left, right, refO);
-                const AceRun off = sky_ace_run(r, uneven, left, right, base);
-                const AceRun on = sky_ace_run(r, uneven, left, right, onO);
-                const int found = log_count("sky own map: paired: ") - found0;
-                const bool rightOwn = !on.pixels.empty() && half(on.pixels, 1) == half(ref.pixels, 1);
-                const bool leftGame = !on.pixels.empty() && half(on.pixels, 0) == half(off.pixels, 0);
-                const bool offDiffers = half(off.pixels, 1) != half(ref.pixels, 1);
-                std::printf(
-                    "d3d12 multiview gate sky own map: the right eye as its own map's %d, the left eye the "
-                    "game's %d, pairs %d (lines %d) -> %s\n",
-                    rightOwn, leftGame, on.pairs, found, rightOwn && leftGame && on.pairs > 0 ? "PASS" : "CHECK");
-                std::printf("     log: %s\n", log_last("sky own map: paired: ").c_str());
-                check(rightOwn && leftGame && on.pairs > 0, "sky own map: the right eye reads its own map");
-                std::printf(
-                    "d3d12 multiview gate sky own map control: the key off, the right eye the left's map, "
-                    "differs %d -> %s\n",
-                    offDiffers, offDiffers ? "FAIL as it must" : "CHECK (the eyes alike without it)");
-                check(offDiffers, "sky own map: without it the right eye reads the left eye's map");
-                // (not made, not readable: untouched, a line why)
-                for (int k = 0; k < 2; ++k) {
-                    AceOpts a = base;
-                    if (k == 0)
-                        a.upscale = 2;
-                    else
-                        a.rightReadable = false;
-                    const char* kWhy = k == 0 ? "no right eye's version" : "never seen in a read state";
-                    const int w0 = log_count(kWhy);
-                    const AceRun gameOnly = sky_ace_run(r, uneven, left, right, a);
-                    a.own = true;
-                    const AceRun tried = sky_ace_run(r, uneven, left, right, a);
-                    const int said = log_count(kWhy) - w0;
-                    const bool untouched = !tried.pixels.empty() && tried.pixels == gameOnly.pixels;
-                    std::printf(
-                        "d3d12 multiview gate sky own map, %s: the picture as with the key off %d, pairs %d, "
-                        "\"%s\" said %d -> %s\n",
-                        k == 0 ? "the right eye's version not made" : "it not readable at the sky's draw", untouched,
-                        tried.pairs, kWhy, said, untouched && tried.pairs == 0 && said > 0 ? "PASS" : "CHECK");
-                    check(untouched && tried.pairs == 0 && said > 0,
-                          "sky own map: not found for certain, the game's sky");
-                }
-                // (made again at another address, views in the same slots: the old pair let go, found anew)
-                AceOpts again = onO;
-                again.remakeAt = 150;
-                const int go0 = log_count("sky own map: paired: "), let0 = log_count("sky own map: let go: ");
-                const AceRun re = sky_ace_run(r, uneven, left, right, again);
-                const int lines = log_count("sky own map: paired: ") - go0,
-                          letGo = log_count("sky own map: let go: ") - let0;
-                const bool anew = !re.pixels.empty() && half(re.pixels, 1) == half(ref.pixels, 1) && re.pairs > 0;
-                std::printf(
-                    "d3d12 multiview gate sky own map, made again: found anew %d (pair lines %d, let go %d) "
-                    "-> %s\n",
-                    anew, lines, letGo, anew && letGo > 0 ? "PASS" : "CHECK");
-                check(anew && letGo > 0, "sky own map: textures made again, the old pairs let go and found anew");
-                mv::sky_own_launch_for_tests(0);
-            }
             // The first sky pipeline not told, a second on the same grid: no read on "different grids" (counted in reads).
             {
                 AceOpts o;
@@ -1579,6 +1510,104 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
             check(offSaid, "sky eye fix: the key off live is said and its rows are the game's read");
             // (the rest of this test as a session without the fix: no twin made from here on carries the rule)
             mv::sky_eye_fix_launch_for_tests(-1);
+        }
+    }
+    if (partD) {  // (the sky's own map: its own part)
+        mv::set_sky_eye_log(true);
+        // The sky's own map in ACE's shape: the right eye reads its own upscaled map (the picture of a run whose sky
+        // reads that map for both eyes), the left eye as the game's; without it the right eye differs. Not made,
+        // not readable at the sky's draw: the picture the same as with the key off, bit for bit. Made again (a
+        // settings change): found anew.
+        {
+            mv::sky_own_launch_for_tests(1);
+            auto half = [](const std::vector<float>& px, int e) {
+                std::vector<float> out;
+                for (UINT y = 0; y < kEye && px.size() >= size_t(kAtlasW) * kEye * 4; ++y)
+                    out.insert(out.end(), px.begin() + (size_t(y) * kAtlasW + e * kEye) * 4,
+                               px.begin() + (size_t(y) * kAtlasW + (e + 1) * kEye) * 4);
+                return out;
+            };
+            AceOpts base;
+            base.upscale = 1;
+            AceOpts refO = base, onO = base;
+            refO.upReads = 1, onO.own = true;
+            const int found0 = log_count("sky own map: paired: ");
+            const AceRun ref = sky_ace_run(r, uneven, left, right, refO);
+            const AceRun off = sky_ace_run(r, uneven, left, right, base);
+            const AceRun on = sky_ace_run(r, uneven, left, right, onO);
+            const int found = log_count("sky own map: paired: ") - found0;
+            const bool rightOwn = !on.pixels.empty() && half(on.pixels, 1) == half(ref.pixels, 1);
+            const bool leftGame = !on.pixels.empty() && half(on.pixels, 0) == half(off.pixels, 0);
+            const bool offDiffers = half(off.pixels, 1) != half(ref.pixels, 1);
+            std::printf(
+                "d3d12 multiview gate sky own map: the right eye as its own map's %d, the left eye the "
+                "game's %d, pairs %d (lines %d) -> %s\n",
+                rightOwn, leftGame, on.pairs, found, rightOwn && leftGame && on.pairs > 0 ? "PASS" : "CHECK");
+            std::printf("     log: %s\n", log_last("sky own map: paired: ").c_str());
+            check(rightOwn && leftGame && on.pairs > 0, "sky own map: the right eye reads its own map");
+            std::printf(
+                "d3d12 multiview gate sky own map control: the key off, the right eye the left's map, "
+                "differs %d -> %s\n",
+                offDiffers, offDiffers ? "FAIL as it must" : "CHECK (the eyes alike without it)");
+            check(offDiffers, "sky own map: without it the right eye reads the left eye's map");
+            // (not made, not readable: untouched, a line why)
+            for (int k = 0; k < 2; ++k) {
+                AceOpts a = base;
+                if (k == 0)
+                    a.upscale = 2;
+                else
+                    a.rightReadable = false;
+                const char* kWhy = k == 0 ? "no right eye's version" : "never seen in a read state";
+                const int w0 = log_count(kWhy);
+                const AceRun gameOnly = sky_ace_run(r, uneven, left, right, a);
+                a.own = true;
+                const AceRun tried = sky_ace_run(r, uneven, left, right, a);
+                const int said = log_count(kWhy) - w0;
+                const bool untouched = !tried.pixels.empty() && tried.pixels == gameOnly.pixels;
+                std::printf(
+                    "d3d12 multiview gate sky own map, %s: the picture as with the key off %d, pairs %d, "
+                    "\"%s\" said %d -> %s\n",
+                    k == 0 ? "the right eye's version not made" : "it not readable at the sky's draw", untouched,
+                    tried.pairs, kWhy, said, untouched && tried.pairs == 0 && said > 0 ? "PASS" : "CHECK");
+                check(untouched && tried.pairs == 0 && said > 0, "sky own map: not found for certain, the game's sky");
+            }
+            // (made again at another address, views in the same slots: the old pair let go, found anew)
+            AceOpts again = onO;
+            again.remakeAt = 150;
+            const int go0 = log_count("sky own map: paired: "), let0 = log_count("sky own map: let go: ");
+            const AceRun re = sky_ace_run(r, uneven, left, right, again);
+            const int lines = log_count("sky own map: paired: ") - go0,
+                      letGo = log_count("sky own map: let go: ") - let0;
+            const bool anew = !re.pixels.empty() && half(re.pixels, 1) == half(ref.pixels, 1) && re.pairs > 0;
+            std::printf(
+                "d3d12 multiview gate sky own map, made again: found anew %d (pair lines %d, let go %d) "
+                "-> %s\n",
+                anew, lines, letGo, anew && letGo > 0 ? "PASS" : "CHECK");
+            check(anew && letGo > 0, "sky own map: textures made again, the old pairs let go and found anew");
+            // The key asked at launch, off live for longer than the chain keeps a texture unseen, on again: paired
+            // again (the walk stays open). Control (the walk closed once the sky is tied, as before): not paired.
+            {
+                AceOpts back = onO;
+                back.ownOffAt = 130, back.ownOnAt = 230;
+                const AceRun onAgain = sky_ace_run(r, uneven, left, right, back);
+                const bool paired =
+                    !onAgain.pixels.empty() && half(onAgain.pixels, 1) == half(ref.pixels, 1) && onAgain.pairs > 0;
+                std::printf(
+                    "d3d12 multiview gate sky own map, off live 100 frames (its pairs let go) then on: paired again "
+                    "%d, pairs "
+                    "%d -> %s\n",
+                    paired, onAgain.pairs, paired ? "PASS" : "CHECK");
+                check(paired, "sky own map: the key off live a while and on again pairs again");
+                mv::sky_eye_old_for_tests(8192);
+                const AceRun closed = sky_ace_run(r, uneven, left, right, back);
+                mv::sky_eye_old_for_tests(0);
+                std::printf(
+                    "d3d12 multiview gate sky own map, off live then on, control: the walk closed as "
+                    "before, pairs %d -> %s\n",
+                    closed.pairs, closed.pairs == 0 ? "FAIL as it must" : "CHECK (the control paired)");
+                check(closed.pairs == 0, "sky own map: with the walk closed the right versions are lost");
+            }
+            mv::sky_own_launch_for_tests(0);
         }
     }
     if (partC) {

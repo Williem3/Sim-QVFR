@@ -18,7 +18,7 @@ namespace {
 // The parts, each a section of the gates (CMakeLists.txt registers one ctest test per part, the same names: the
 // d3d12_multiview_parts check compares the two lists).
 constexpr const char* kParts[] = {"logic",        "service", "screen-masks", "screen-ao", "screen-tiles",
-                                  "screen-reads", "sky-a",   "sky-b",        "sky-c"};
+                                  "screen-reads", "sky-a",   "sky-b",        "sky-c",     "sky-d"};
 const char* part = nullptr;  // (--part: this process's; null: every part)
 std::map<std::string, double> sectionMs;
 std::string sectionNow;

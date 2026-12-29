@@ -177,7 +177,7 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
 // edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told;
 // 1024 the change check kept across a grid writer made again at its old address; 2048 the made-again line only when
-// no read came between)
+// no read came between; 8192 the walk closed once every sky pipeline is tied, the own map asked or not)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
@@ -1545,6 +1545,9 @@ int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std:
         cap.openSince = f;
     else if (f > cap.openSince + 600 && f % 300 >= 30)
         walk = false;
+    // (the own map asked at launch: the walk stays open, so a right eye's version stays known while its key is off
+    // live or a pair is let go a while; 8192 the old rule: closed once every sky pipeline is tied)
+    if (sky_own_rule_asked() && !old_way(8192)) walk = true;
     chainOpen.store(walk, std::memory_order_relaxed);
     return result;
 }
