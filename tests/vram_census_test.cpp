@@ -7,6 +7,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "log.h"
 #include "probe/vram_census.h"
 #include "test_util.h"
 
@@ -74,5 +75,19 @@ int SIM_QVFR_TEST_MAIN() {
     const VramCensus after = vram_census(800, 400, 1200, 600);
     check(after.scaledTextures == before.scaledTextures && after.otherTextures == before.otherTextures,
           "all freed: back to where it started");
+    // At the process's end (log.h module_ending) a texture released leaves the census alone (its table may be
+    // destroyed, its lock held by a killed thread), once a line says so. Last: the process ends after it.
+    {
+        auto target = texture(device.Get(), 800, 400, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        const VramCensus made = vram_census(800, 400, 1200, 600);
+        logf("vram census test: the process's end next");
+        log_process_ending();
+        target.Reset();
+        const VramCensus ending = vram_census(800, 400, 1200, 600);
+        const std::string log = read_text(log_file());
+        check(made.scaledTextures == after.scaledTextures + 1 && ending.scaledTextures == made.scaledTextures &&
+                  log.find("vram census: at exit: a tracked texture released") != std::string::npos,
+              "at the process's end a released texture is left in the census (untouched), one line says so");
+    }
     return test_result();
 }

@@ -32,7 +32,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
         simqvfr::layer::processTerminating.store(true);
         simqvfr::log_process_ending();
     }
-    // Unloaded while the process lives (not in a game: pinned there): the globals go next too (log.h module_ending).
+    // Unloaded while the process lives (not in a game: pinned there): the globals go next too. (At ExitProcess,
+    // module_ending was true already, from the first module's detach: log.h.)
     if (reason == DLL_PROCESS_DETACH && !reserved) simqvfr::log_module_unloading();
     if (reason == DLL_PROCESS_ATTACH) {
         wchar_t early[4] = {};

@@ -41,7 +41,10 @@ void aa_reset_for(ID3D12Device* d) {
     if (aa.device == d) return;
     for (FocusAa::Eye& e : aa.eyes) {
         aa_fsr_let_go(e, static_cast<int>(&e - aa.eyes), "a new device");
-        ComPtr<ID3D12Resource>* const owned[] = {&e.colour, &e.depth, &e.vectorsIn, &e.vectors, &e.output};
+        // (std::addressof: ComPtr's own & releases what it holds, and the grave got nothing)
+        ComPtr<ID3D12Resource>* const owned[] = {std::addressof(e.colour), std::addressof(e.depth),
+                                                 std::addressof(e.vectorsIn), std::addressof(e.vectors),
+                                                 std::addressof(e.output)};
         for (ComPtr<ID3D12Resource>* t : owned)
             if (*t) bury(std::move(*t));
         e = FocusAa::Eye{};
@@ -787,6 +790,23 @@ int focus_aa(const FocusAaInputs& in) {
             in.eye, kAaResetNames[reset], moved[0], moved[1], opts.focusAaJumpPercent);
     aa_tally_log();
     return handed;
+}
+
+void focus_aa_textures_for_tests(std::vector<ID3D12Resource*>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lock(impl::aa.lock);
+    for (const impl::FocusAa::Eye& e : impl::aa.eyes)
+        for (ID3D12Resource* t : {e.colour.Get(), e.depth.Get(), e.vectorsIn.Get(), e.vectors.Get(), e.output.Get()})
+            if (t) out.push_back(t);
+}
+void focus_aa_device_change_for_tests(ID3D12Device* d) {
+    impl::aa_reset_for(d);
+}
+bool grave_holds_for_tests(const void* r) {
+    std::lock_guard<std::mutex> lock(impl::debug.graveLock);
+    for (const auto& e : impl::debug.grave)
+        if (e.second.Get() == r) return true;
+    return false;
 }
 
 }  // namespace simqvfr::mv12

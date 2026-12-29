@@ -117,6 +117,14 @@ void stop_writer() {
 
 std::atomic<bool> processEnding{false};  // log_process_ending
 std::atomic<bool> moduleEnding{false};   // log_process_ending or log_module_unloading: the globals go next
+// ntdll's RtlDllShutdownInProgress (Windows 10 on; documented, no SDK header): TRUE once ExitProcess has begun the
+// modules' detach, from the first module's on, so also while modules loaded after ours detach before our DllMain.
+// Resolved at this file's start, never during the shutdown (GetProcAddress can wait on a loader lock a killed thread
+// held then: microsoft/wil issue 567). A plain pointer: valid after this file's destructors too.
+using ShutdownFn = BOOLEAN(NTAPI*)();
+const ShutdownFn rtlDllShutdownInProgress = reinterpret_cast<ShutdownFn>(
+    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
+std::atomic<bool> shutdownCheck{true};  // (the tests' control: false asks only our DllMain's flag, as before)
 
 // At a process's end (DllMain's DLL_PROCESS_DETACH with the process ending, log_process_ending) the other threads are
 // gone, perhaps holding a mutex: nothing waited for. The writer's thread detached, what it left written only if the
@@ -203,12 +211,24 @@ void line(const char* message) {
 void log_line(const char* message) { line(message); }
 
 bool module_ending() {
-    return moduleEnding.load();
+    return moduleEnding.load(std::memory_order_relaxed) ||
+           (rtlDllShutdownInProgress && shutdownCheck.load(std::memory_order_relaxed) && rtlDllShutdownInProgress());
+}
+
+void log_shutdown_check_for_tests(bool on) {
+    shutdownCheck.store(on);
+}
+
+void log_hold_for_tests(void* held) {
+    logMutex.lock();
+    fileMutex.lock();
+    if (held) SetEvent(static_cast<HANDLE>(held));
+    for (;;) Sleep(INFINITE);
 }
 
 // Only plain values of this file's (the handle, the opened flag) are read: they stay as they were after its destructors.
 void log_at_exit(const char* message) {
-    if (!moduleEnding.load() || !logOpened || logFile == INVALID_HANDLE_VALUE) return;
+    if (!module_ending() || !logOpened || logFile == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
     char text[512];

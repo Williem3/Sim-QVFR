@@ -44,13 +44,21 @@ void log_process_ending();
 // DllMain at DLL_PROCESS_DETACH while the process lives (FreeLibrary; never in a game process, where the layer is
 // pinned: xr_layer.cpp): "module unloading: ..." if the log is free, and module_ending from here on.
 void log_module_unloading();
-// True from log_process_ending or log_module_unloading on: this module's globals are being destroyed, or are gone. A
-// callback that can still run then (a D3D12 object's private data released by a global's destructor, or by a module
-// unloaded after ours) leaves its records alone and locks nothing.
+// True for the whole of an ExitProcess shutdown (ntdll's RtlDllShutdownInProgress: from the first module's detach,
+// so also while modules loaded after ours detach, before our DllMain), and from log_process_ending or
+// log_module_unloading on (this module's globals go next). False while the process runs, and through a FreeLibrary
+// until our own DllMain. Then the other threads may have been killed holding our locks, and our globals may be
+// destroyed: a callback that still runs (a D3D12 object's private data released by a destructor or by another
+// module's detach) leaves its records alone, locks nothing, and lets references go unreleased.
 bool module_ending();
 // Once module_ending only: `message` written to the log at once, with nothing locked, allocated or waited for (at a
 // process's end the loader's thread is the only one left), past the size limit too. Safe after this file's globals
 // are destroyed. Before that: nothing is written.
 void log_at_exit(const char* message);
+// The tests: module_ending without the shutdown check (false: only our DllMain's flag, as before it); and the log's
+// locks taken by the calling thread, which signals `held` (an event's HANDLE, or null) and then never returns (a
+// thread killed holding them at a process's end).
+void log_shutdown_check_for_tests(bool on);
+void log_hold_for_tests(void* held);
 
 }  // namespace simqvfr

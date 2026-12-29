@@ -186,23 +186,26 @@ void erase_room(ID3D12Resource* r, uint64_t generation /* 0: any */) {
     forget_records(r, "released (a room texture)");
     bump(kRoomsDropped);
 }
-// At the process's end (log.h module_ending: DllMain, right before the CRT destroys this module's globals) a sentinel
-// can still fire: a global's destructor letting go of a game texture's last reference (maskProduced), or a module
-// unloaded after ours. The tables it would clear may be destroyed by then, and a thread that ended may hold their
-// locks: nothing touched, nothing locked; once, a line says so. (recon: ace/multiview-exit-crash)
-std::atomic<bool> exitIgnoredSaid{false};
+// While the process ends (log.h module_ending: from the first module's detach in ExitProcess, or our DllMain's) a
+// sentinel can still fire: another module's teardown, or a global's destructor letting go of a game texture's last
+// reference (maskProduced). Other threads may have been killed holding the locks of the tables it would clear, and the
+// tables may be destroyed: nothing touched, nothing locked; once a kind, a line says so. Every sentinel comes through
+// here, so forget_records and the other records need no check of their own. (recon: ace/multiview-exit-crash)
+constexpr const char* kKindNames[] = {"pipeline",         "room texture",     "descriptor heap", "resource",
+                                      "per-eye pipeline", "compose pipeline", "live pipeline",   "live buffer"};
+static_assert(std::size(kKindNames) == kKindLiveBuf + 1, "a name per sentinel kind");
+static_assert(std::size(kKindNames) <= 32, "a bit per sentinel kind");
+std::atomic<uint32_t> exitIgnoredSaid{0};  // a bit per kind
 bool exit_ignored(int kind, const void* key) {
     if (!module_ending()) return false;
-    if (!exitIgnoredSaid.exchange(true)) {
-        static const char* const kNames[] = {"pipeline",         "room texture",     "descriptor heap", "resource",
-                                             "per-eye pipeline", "compose pipeline", "live pipeline",   "live buffer"};
-        static_assert(std::size(kNames) == kKindLiveBuf + 1, "a name per sentinel kind");
+    if (kind < 0 || kind >= static_cast<int>(std::size(kKindNames))) return true;  // (no such kind: left alone, unsaid)
+    const uint32_t bit = 1u << kind;
+    if (!(exitIgnoredSaid.fetch_or(bit) & bit)) {
         char text[256];
         std::snprintf(text, sizeof(text),
                       "d3d12 multiview: at exit: a %s (%p) released after the process began to end: ignored, as every "
-                      "later one (our records of it may be destroyed already)",
-                      kind >= 0 && kind < static_cast<int>(std::size(kNames)) ? kNames[kind] : "texture's records",
-                      key);
+                      "later one of its kind (our records of it may be destroyed already)",
+                      kKindNames[kind], key);
         log_at_exit(text);
     }
     return true;
@@ -228,4 +231,12 @@ void dropped(int kind, void* key, uint64_t generation) {
 }
 
 }  // namespace impl
+
+void drop_for_tests(ID3D12Resource* r) {
+    impl::dropped(impl::kKindLive, r, 0);
+}
+void set_exit_unreleased_for_tests(bool on) {
+    exitUnreleased.store(on);
+}
+
 }  // namespace simqvfr::mv12

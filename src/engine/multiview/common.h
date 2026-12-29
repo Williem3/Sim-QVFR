@@ -64,7 +64,34 @@
 #include "probe/framegen_copy.h"
 #include "quad/focus_turn.h"
 
-using Microsoft::WRL::ComPtr;
+// The service's COM references: WRL's, let go unreleased once the module ends (log.h module_ending). The globals that
+// hold them (maskProduced, the tables, our own objects) are destroyed at the process's end, after D3D12 and the
+// drivers may have detached and with their locks perhaps held by a killed thread. While the process runs,
+// module_ending is false: every reference released as with WRL's. A named namespace, not a global using: the
+// service's extern globals of it keep external linkage, and code at global scope can't take WRL's for it unseen.
+// (recon: ace/multiview-exit-crash)
+namespace simqvfr::mv12 {
+inline std::atomic<bool> exitUnreleased{true};  // (the tests' control: false releases them at the end too, as before)
+template <class T>
+class ComPtr : public Microsoft::WRL::ComPtr<T> {
+    using Base = Microsoft::WRL::ComPtr<T>;
+
+  public:
+    using Base::Base;
+    using Base::operator=;
+    ComPtr() = default;
+    ComPtr(const ComPtr&) = default;
+    ComPtr(ComPtr&&) = default;
+    ComPtr(const Base& other) : Base(other) {}
+    ComPtr(Base&& other) noexcept : Base(std::move(other)) {}
+    ComPtr& operator=(const ComPtr&) = default;
+    ComPtr& operator=(ComPtr&&) = default;
+    ~ComPtr() {
+        // (asked only when it holds one: this runs thousands of times a frame)
+        if (this->Get() && exitUnreleased.load(std::memory_order_relaxed) && simqvfr::module_ending()) this->Detach();
+    }
+};
+}  // namespace simqvfr::mv12
 
 extern "C" {
 size_t simqvfr_slot_CreateCommittedResource(void);

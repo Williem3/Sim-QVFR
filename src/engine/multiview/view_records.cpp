@@ -563,4 +563,11 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
 }
 
 }  // namespace impl
+
+void hold_records_lock_for_tests(void* held) {
+    AcquireSRWLockExclusive(&impl::liveLock);
+    if (held) SetEvent(static_cast<HANDLE>(held));
+    for (;;) Sleep(INFINITE);
+}
+
 }  // namespace simqvfr::mv12
