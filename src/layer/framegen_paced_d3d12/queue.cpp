@@ -77,8 +77,13 @@ bool OurQueue::open(ID3D12Device* device, const char*& why) {
 }
 
 void OurQueue::close() {
-    if (queue_ && fence_ && value_) wait_fence(fence_.Get(), value_, kCloseWaitMs);
+    close_within(kCloseWaitMs);
+}
+
+bool OurQueue::close_within(DWORD ms) {
+    const bool idle = !queue_ || !fence_ || !value_ || wait_fence(fence_.Get(), value_, ms);
     sent_.clear();
+    return idle;
 }
 
 bool OurQueue::calibrate() {

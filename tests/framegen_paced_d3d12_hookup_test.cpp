@@ -278,12 +278,14 @@ struct Run {
     int crashAt = 0;  // the mod's view call faults at this frame
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
     int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
+    int extraChains = 0;   // more swapchains, each a quad layer of every frame
+    int stuckAt = 0;       // our queue held for 20 s from this frame (a GPU that hangs, not removed)
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
@@ -310,6 +312,16 @@ class Game {
         list_->Close();
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
+        for (int i = 0; i < run_.extraChains; ++i) {
+            XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+            sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
+            sc.width = sc.height = 16;
+            XrSwapchain h = XR_NULL_HANDLE;
+            if (XR_FAILED(runtime.CreateSwapchain(session_, &sc, &h))) return false;
+            extras_.push_back(h);
+        }
         return make_chain(kEyeW);
     }
 
@@ -323,6 +335,13 @@ class Game {
         if (runtime.WaitSwapchainImage(chain_, &wi) != XR_SUCCESS) return false;
         draw(kX0 + kStep * (k % kWrap));
         runtime.ReleaseSwapchainImage(chain_, nullptr);
+        for (XrSwapchain h : extras_) {  // (not drawn: their content only needs to change)
+            uint32_t i = 0;
+            if (XR_FAILED(runtime.AcquireSwapchainImage(h, nullptr, &i)) ||
+                runtime.WaitSwapchainImage(h, &wi) != XR_SUCCESS)
+                return false;
+            runtime.ReleaseSwapchainImage(h, nullptr);
+        }
         if (run_.slowEnd && k == run_.frames - 1) {  // the game's own long pass ahead of the copies at xrEndFrame
             gameQueue->Wait(slow_.Get(), 1);
             ComPtr<ID3D12Fence> f = slow_;
@@ -360,12 +379,21 @@ class Game {
         layer.space = (XrSpace)(uintptr_t)0x61;
         layer.viewCount = 2;
         layer.views = views;
-        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
+        std::vector<XrCompositionLayerQuad> quads(extras_.size(), {XR_TYPE_COMPOSITION_LAYER_QUAD});
+        std::vector<const XrCompositionLayerBaseHeader*> layers = {
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
+        for (size_t i = 0; i < extras_.size(); ++i) {
+            quads[i].space = layer.space;
+            quads[i].subImage.swapchain = extras_[i];
+            quads[i].subImage.imageRect = {{0, 0}, {16, 16}};
+            quads[i].size = {0.1f, 0.1f};
+            layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[i]));
+        }
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = st.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        ei.layerCount = 1;
-        ei.layers = layers;
+        ei.layerCount = (uint32_t)layers.size();
+        ei.layers = layers.data();
         const XrResult r = runtime.EndFrame(session_, &ei);
         if (XR_FAILED(r)) ++seen.errors;
         ++seen.frames;
@@ -397,6 +425,7 @@ class Game {
         wait_value(fence_.Get(), value_);
         runtime.DestroySwapchain(chain_);
         if (extra_) runtime.DestroySwapchain(extra_);
+        for (XrSwapchain h : extras_) runtime.DestroySwapchain(h);
         runtime.DestroySession(session_);
         seen.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
     }
@@ -448,6 +477,7 @@ class Game {
     Run run_;
     XrSession session_ = XR_NULL_HANDLE;
     XrSwapchain chain_ = XR_NULL_HANDLE, recordChain_ = XR_NULL_HANDLE, extra_ = XR_NULL_HANDLE;
+    std::vector<XrSwapchain> extras_;
     UINT eyeW_ = kEyeW;
     uint32_t index_ = 0;
     ComPtr<ID3D12DescriptorHeap> rtvs_;
@@ -461,7 +491,8 @@ class Game {
 
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
-    fakeXr->readRowW = kEyeW;
+    fakeXr->readRowW = r.stuckAt ? 0 : kEyeW;  // (a read-back waits for our queue, which doesn't move then)
+    fakeXr->readBack = !r.stuckAt;
     fakeXr->readRowY = kH / 2;
     fg::set_faults(r.faults);
     fg::set_memory_for_tests(0, 0);
@@ -505,6 +536,11 @@ Seen play(const Run& r) {
             fg::set_memory_for_tests(1, 1);
             player.small_chain();
             seen.shortNs = steady_ns();
+        }
+        if (r.stuckAt && k == r.stuckAt) {
+            fakeXr->stallMs = 20000;
+            fakeXr->stall_ours();
+            seen.stuckNs = steady_ns();
         }
         if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
             fg::stall_presenter_for_tests(1000);
@@ -749,6 +785,58 @@ void late_frame() {
     control("late_frame", ka.other > 0, "any lateness moved on: after the stall " + ka.text());
 }
 
+// The warp maker held 8 s (a driver hanging in its shader or pipeline creation): the session still ends within its
+// limit, the picture kept with the maker, never freed under it.
+void maker_hangs() {
+    Run r;
+    r.frames = 20;
+    r.faults.makerHangMs = 8000;
+    const Seen s = play(r);
+    gate("maker_hangs", !s.errors && s.endMs < 6000 && count_of(s.log, "the warp maker done 0") > 0,
+         "the warp maker held 8 s: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
+    Run c = r;
+    c.faults.makerWaitForever = true;
+    const Seen k = play(c);
+    control("maker_hangs", k.endMs >= 6000, "the maker waited for without a limit: the session ended in " + n(k.endMs) +
+                                                " ms");
+}
+
+// A warp maker that failed is made again once the picture is turned off and on live.
+void maker_retry() {
+    Run r;
+    r.frames = 90;
+    r.offAt = 30;
+    r.onAt = 50;
+    r.faults.makerFailsOnce = true;
+    const Seen s = play(r);
+    const Bars before = bars(s, 0, s.offNs), after = bars(s, s.onNs + 10 * kPeriod, 0, 0);
+    gate("maker_retry",
+         !s.errors && !before.moved && after.moved > 0 &&
+             count_of(s.log, "the warp is made again when the picture is turned on again") > 0,
+         "the first try failed: before off " + before.text() + "; on again " + after.text());
+    Run c = r;
+    c.faults.noMakerRetry = true;
+    const Bars ka = bars(play(c), 0, 0, 0);
+    control("maker_retry", ka.moved == 0, "never tried again: moved on " + n(ka.moved));
+}
+
+// Our queue held 20 s (a GPU that hangs, not removed) with six swapchains: the session's end within its one limit,
+// what our queue still uses kept with the session.
+void end_deadline() {
+    Run r;
+    r.frames = 30;
+    r.extraChains = 5;
+    r.stuckAt = 25;
+    const Seen s = play(r);
+    gate("end_deadline",
+         !s.errors && s.endMs < 6500 && count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0,
+         "our queue held 20 s, six swapchains: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
+    Run c = r;
+    c.faults.oldEndWaits = true;
+    const Seen k = play(c);
+    control("end_deadline", k.endMs >= 10000, "each wait with its own limit: the session ended in " + n(k.endMs) + " ms");
+}
+
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
     std::atomic<bool> done{false};
@@ -832,6 +920,9 @@ int SIM_QVFR_TEST_MAIN() {
     within("memory_short_moving", 90, memory_short_moving);
     within("session_end_pending", 60, end_with_copies_pending);
     within("late_frame", 90, late_frame);
+    within("maker_hangs", 90, maker_hangs);
+    within("maker_retry", 90, maker_retry);
+    within("end_deadline", 120, end_deadline);
     within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();
