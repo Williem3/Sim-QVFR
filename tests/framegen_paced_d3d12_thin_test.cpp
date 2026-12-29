@@ -438,6 +438,7 @@ struct HeadWorld {
     w11::Pose pose, before;
     float wall = 10, drive = 0.3f, carX = 0;
     float drift[3] = {};
+    bool headRemoved = false;  // its vectors with the head's motion taken out (as ACE's, where its adapter says so)
 };
 float wall_stripe(float x) {
     return std::fmod(std::floor(x / 1.0f + 1000), 2.0f) ? 0.75f : 0.2f;
@@ -499,12 +500,13 @@ EyeData head_eye(const HeadWorld& hw, bool now, int64_t time) {
             // its vector: where it stood in the frame before (the car `drive` back), in the view's pixels
             if (what == 1) at[0] -= hw.drive;
             float bx = x + 0.5f, by = y + 0.5f;
-            pixel_at(hw.before, at, kViewW, kViewH, bx, by);
+            pixel_at(hw.headRemoved ? pose : hw.before, at, kViewW, kViewH, bx, by);
             v.v.push_back(now ? Vec2{bx - (x + 0.5f), by - (y + 0.5f)} : Vec2{});
         }
     v.motion = tex_of(kViewW, kViewH, DXGI_FORMAT_R32G32_FLOAT, v.v);
     v.depth = tex_of(kViewW, kViewH, DXGI_FORMAT_R32_FLOAT, depth);
     v.depthTerms[1] = kNear;
+    v.headInVectors = !hw.headRemoved;
     std::memcpy(v.tan, kTan, sizeof(v.tan));
     std::memcpy(v.prevTan, kTan, sizeof(v.prevTan));
     std::vector<Pixel> image;
@@ -524,6 +526,7 @@ EyeData head_eye(const HeadWorld& hw, bool now, int64_t time) {
 // The pixels frame N's car uncovers moved back half a step, their colour against the truth: off by more than a tenth.
 struct Uncovered {
     int n = 0, bad = 0, x0 = 1 << 20, x1 = -1, y0 = 1 << 20, y1 = -1;
+    int bandN = 0, bandBad = 0;  // (the band by the car's edge, counted apart)
     std::string box() const {
         return bad ? " in x " + std::to_string(x0) + "-" + std::to_string(x1) + " y " + std::to_string(y0) + "-" +
                          std::to_string(y1)
@@ -547,7 +550,19 @@ Uncovered against_truth(const HeadWorld& hw, const EyeData& now, const Drawn& d)
                 hit(hw.pose, hw.drift, tan_x(x + 0.5f - reach, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, l, ml, al);
             const int wr =
                 hit(hw.pose, hw.drift, tan_x(x + 0.5f + reach, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, r, mr, ar);
-            if (wl || wr || l != cT || r != cT) continue;
+            if (wl || wr) {  // (the band: its stripe the same a pixel each way, where that is wall)
+                float l1, r1, m1, m2, a1[3], a2[3];
+                const int c1 =
+                    hit(hw.pose, hw.drift, tan_x(x - 1.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, l1, m1, a1);
+                const int c2 =
+                    hit(hw.pose, hw.drift, tan_x(x + 2.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, r1, m2, a2);
+                if ((c1 || l1 == cT) && (c2 || r1 == cT)) {
+                    ++u.bandN;
+                    u.bandBad += std::fabs(d.px[y * kEyeW + x].r - cT) > 0.1f;
+                }
+                continue;
+            }
+            if (l != cT || r != cT) continue;
             ++u.n;
             if (std::fabs(d.px[y * kEyeW + x].r - cT) > 0.1f) {
                 ++u.bad;
@@ -566,6 +581,9 @@ void head_scene(const char* name, const HeadWorld& hw) {
     x.before = &before;
     w12::set_from_before(true);
     const Drawn on = draw12(now, -0.5f, 2, x);
+    w12::set_before_head_term_off_for_tests(true);
+    const Drawn headless = draw12(now, -0.5f, 2, x);
+    w12::set_before_head_term_off_for_tests(false);
     w12::set_before_by_push_for_tests(true);
     const Drawn pushed = draw12(now, -0.5f, 2, x);
     w12::set_before_by_push_for_tests(false);
@@ -573,7 +591,7 @@ void head_scene(const char* name, const HeadWorld& hw) {
     const Drawn off = draw12(now, -0.5f, 2, x);
     w12::set_from_before(true);
     const Uncovered uOn = against_truth(hw, now, on), uPush = against_truth(hw, now, pushed),
-                    uOff = against_truth(hw, now, off);
+                    uOff = against_truth(hw, now, off), uHeadless = against_truth(hw, now, headless);
     const int errors = debug_errors();
     char what[400];
     // (the gate: within a twentieth of the uncovered pixels of the truth; the controls: twice as far off at least)
@@ -591,6 +609,19 @@ void head_scene(const char* name, const HeadWorld& hw) {
                   kThinName, name, uPush.bad, uOff.bad,
                   uPush.bad > 2 * uOn.bad ? "FAIL as it must" : "CHECK (no worse without)");
     check(uPush.bad > 2 * uOn.bad, what);
+    // (the band by the car's edge, where a vector's texel can't place the edge: a quarter off at most; where no
+    // background is found there the read is frame N's alone)
+    const bool bandOk = uOn.bandN > 10 && uOn.bandBad * 4 <= uOn.bandN && errors == 0;
+    std::snprintf(what, sizeof(what),
+                  "%s gate before_%s band: by the car's edge off the truth %d of %d (the push alone %d, the switch off "
+                  "%d) -> %s",
+                  kThinName, name, uOn.bandBad, uOn.bandN, uPush.bandBad, uOff.bandBad, bandOk ? "PASS" : "CHECK");
+    check(bandOk, what);
+    if (hw.headRemoved) {  // (the head term's own control: left out, the read is off by the head's motion)
+        std::snprintf(what, sizeof(what), "%s gate before_%s control: the head term left out %d -> %s", kThinName, name,
+                      uHeadless.bad, uHeadless.bad > 2 * uOn.bad ? "FAIL as it must" : "CHECK (no worse without)");
+        check(uHeadless.bad > 2 * uOn.bad, what);
+    }
 }
 
 // The kept copy follows the eye's format: RGBA8 then RGBA16F at the same size, live, the debug layer clean.
@@ -775,6 +806,9 @@ int SIM_QVFR_TEST_MAIN() {
     HeadWorld turn;
     turn.before = look(0, 0, 0, 0, 0), turn.pose = look(0.08f, 0, 0, 0, 0), turn.carX = -0.1f;
     head_scene("head_turn", turn);
+    HeadWorld turnRemoved = turn;  // the same turn, its vectors with the head's motion taken out
+    turnRemoved.headRemoved = true;
+    head_scene("head_turn_head_removed", turnRemoved);
     HeadWorld move;  // the head moving 30 cm sideways, the wall 3 m ahead (about 10 px of parallax)
     move.before = look(0, 0, 0, 0, 0), move.pose = look(0, 0, 0.3f, 0, 0), move.wall = 3, move.carX = -0.1f;
     head_scene("head_move", move);

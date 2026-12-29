@@ -33,7 +33,8 @@ cbuffer Warp : register(b0) {
     float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
     float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
     float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
-    float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone)
+    float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone);
+                        // w 1: its vectors have the head's motion taken out (hrot's w: the head's move, m)
 #endif
 };
 // push_ps, one view.
@@ -255,7 +256,21 @@ float2 raw_eye(float2 x) {  // the game's own vector at the eye's pixel x, in th
                       (outerTan.z - outerTan.w) / (outTan.z - outTan.w) * size.y / size.w);  // eye px a view pixel
     return v * k;
 }
-float2 before_at(float2 s) { return s + raw_eye(s); }
+// Vectors with the head's motion taken out (vecUnit.w 1) say where it stood as frame N's pose saw it: the head's turn
+// and move then carry it into the frame before's picture, as push_ps's head_vector (its distance `metres`).
+float2 head_eye(float2 x, float metres) {
+    float3 d = float3(tangents(x), -1);
+    float3 r = float3(dot(hrot0.xyz, d), dot(hrot1.xyz, d), dot(hrot2.xyz, d));
+    if (metres < 1e29) r += float3(hrot0.w, hrot1.w, hrot2.w) / metres;
+    return r.z < -1e-6 ? uv_in(outTan, r.xy / -r.z) * size.xy : x;
+}
+// Frame N's pixel xN in the frame before's picture, its vector and distance read at `at`.
+float2 before_of(float2 xN, float2 at) {
+    float2 b = xN + raw_eye(at);
+    [branch] if (vecUnit.w > 0) b = head_eye(b, distance_at(at));
+    return b;
+}
+float2 before_at(float2 s) { return before_of(s, s); }
 // The reactive mask's hold at the eye's pixel x, as the core engine's warp (flags_at): its flags (react.w 1-255, each
 // texel held fully where its byte has one, a one-texel bilinear feather), or its value over the threshold (react.w -1).
 uint mask_byte(Texture2D<float> m, int2 t, int2 last) { return uint(round(saturate(m.Load(int3(clamp(t, 0, last), 0))) * 255)); }
@@ -407,9 +422,9 @@ float4 background(float2 q, float2 f, float2 n, float d) {
                 seen = true;
             }
         }
-        float2 fb = seen ? push(pb) : f;
-        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : q - fb + raw_eye(pb);
-        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+        // (none found: q - f may lie on the nearer surface, its vector not the background's; frame N alone then)
+        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : before_of(q - push(pb), pb);
+        if ((seen || vecUnit.z > 0) && all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
     }
 #endif
     float2 way = n - f;
