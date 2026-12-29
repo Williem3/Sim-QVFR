@@ -246,8 +246,8 @@ void cut_rung() {
 
 // Far from the world's origin (1, 5, 10 km) in fp32: the proof's worst term and the camera's vectors' error.
 void far_rung() {
-    std::string text;
-    bool ok = true;
+    std::string text, controlText;
+    bool ok = true, caught = true;
     for (const float km : {1.0f, 5.0f, 10.0f}) {
         const float x = km * 1000;
         const fw::Pose was = pose(0, 0, x, 1.2f, x * 0.5f), now = pose(1.5f, 0.3f, x + 0.05f, 1.2f, x * 0.5f - 0.6f);
@@ -277,8 +277,16 @@ void far_rung() {
         ok = ok && proven && off < 0.5;
         text += " " + num(km) + "km: proven=" + std::to_string(proven) + " worst_term=" + num(worst) +
                 " vector_error_px_at_2000=" + num(off);
+        // (the control: a frame skipped at speed, 1 m a frame, and a 3 m jump: the rounding allowance mustn't pass them)
+        const fw::Pose before = pose(0, 0, x, 1.2f, x * 0.5f + 1), jumpFrom = pose(0, 0, x, 1.2f, x * 0.5f + 3);
+        const bool skipped = mvv_proven(f4(inverse(view_projection(before, kTan, kW))), f4(vpW), 2 * 2 / kW, 1e-3f);
+        const bool jumped = mvv_proven(f4(inverse(view_projection(jumpFrom, kTan, kW))), f4(vpW), 2 * 2 / kW, 1e-3f);
+        caught = caught && !skipped && !jumped;
+        controlText += " " + num(km) + "km: skipped_frame_proven=" + std::to_string(skipped) +
+                       " jump_3m_proven=" + std::to_string(jumped);
     }
     gate("far_from_origin", ok, text.substr(1));
+    control("far_from_origin", caught, controlText.substr(1));
 }
 
 // Jittered matrices: the camera's vectors carry the jitter's change between frames; the pass takes it out (k3.zw:

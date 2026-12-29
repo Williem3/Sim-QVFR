@@ -36,7 +36,10 @@ inline void row_times(const float (&v)[4], const Mat4& m, float (&out)[4]) {
 }
 
 // The proof: `lastInverse` x `previous` against the identity. The clip x and y of the translation row may be off by
-// the jitter (up to a pixel of the eye: `xyLimit` in NDC); every other term within `limit`. Not finite: not proven.
+// the jitter (up to a pixel of the eye: `xyLimit` in NDC); every other term within `limit` plus fp32's rounding of
+// its own sum (kMvvRounding x the sum of its products' sizes): far from the world's origin the depth row cancels
+// terms of 1e4 and more (ACE: 12500 at 0.9 km), whose rounding alone passes a fixed limit. Not finite: not proven.
+inline constexpr float kMvvRounding = 8.0f / 16777216.0f;  // 8 x 2^-24
 inline bool mvv_proven(const Mat4& lastInverse, const Mat4& previous, float xyLimit, float limit,
                        float* worst = nullptr) {
     const Mat4 m = mat_mul(lastInverse, previous);
@@ -50,8 +53,11 @@ inline bool mvv_proven(const Mat4& lastInverse, const Mat4& previous, float xyLi
             const float v = m.r[i][j] / s, want = i == j ? 1.0f : 0.0f;
             if (!std::isfinite(v)) return false;
             const float off = std::fabs(v - want);
+            float size = 0;
+            for (int k = 0; k < 4; ++k) size += std::fabs(lastInverse.r[i][k] * previous.r[k][j]);
+            const float rounding = kMvvRounding * size / std::fabs(s);
             const bool jitterTerm = i == 3 && j < 2;  // (the translation row's clip x and y)
-            ok &= off <= (jitterTerm ? xyLimit : limit);
+            ok &= off <= (jitterTerm ? xyLimit : limit) + rounding;
             if (!jitterTerm) far_ = std::fmax(far_, off);
         }
     if (worst) *worst = far_;

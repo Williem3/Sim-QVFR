@@ -80,8 +80,12 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
     [unroll] for (uint r = 0; r < 4; ++r) {
         [unroll] for (uint c = 0; c < 4; ++c) {
             const float v = m[r][c] / s, off = abs(v - (r == c ? 1.0 : 0.0));
+            // (fp32's rounding of this term's own sum: logic_msaa_vectors.h kMvvRounding)
+            const float size = abs(li[r].x * pv[0][c]) + abs(li[r].y * pv[1][c]) + abs(li[r].z * pv[2][c]) +
+                               abs(li[r].w * pv[3][c]);
+            const float rounding = 4.76837158e-7 * size / abs(s);
             const bool jitterTerm = r == 3 && c < 2;
-            ok = ok && !isnan(v) && !isinf(v) && off <= (jitterTerm ? k1.w : k2.x);
+            ok = ok && !isnan(v) && !isinf(v) && off <= (jitterTerm ? k1.w : k2.x) + rounding;
             if (!jitterTerm) worst = max(worst, off);
         }
     }
