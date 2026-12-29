@@ -406,7 +406,8 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     return true;
 }
 
-// After the slot's copies (`copied`: all made): the poses that go with what the runtime's images now hold, the counts.
+// After the slot's copies (`copied`: all made; false also when none were planned): the poses that go with what the
+// runtime's images now hold, the counts.
 void after_slot(Frame& f, const Move& m, bool copied) {
     if (!m.p) return;
     if (m.prepared) f.prepared = true;
@@ -460,9 +461,10 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     if (f && render) {
         Move m;
         copied = protect("copy", [&] {
-            if (plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m))
-                copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
-            after_slot(*f, m, copied);
+            // Planned to keep the picture before: nothing copied, the poses as they were.
+            const bool copies = plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m);
+            if (copies) copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
+            after_slot(*f, m, copies && copied);
         }) && copied;
     }
 
