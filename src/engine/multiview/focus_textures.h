@@ -345,6 +345,8 @@ struct ListState {
     // view as the game bound it, put back after our draw into our own texture).
     D3D12_CPU_DESCRIPTOR_HANDLE finalRtv{};
     PlainRtv finalTarget{};
+    // (live eyes) a swapchain image bound as the first render target: its draws record the region it is written with
+    ID3D12Resource* chainTarget = nullptr;
     // Root UAVs set (bits by parameter: a buffer the pass writes), and the compute root arguments as the game set them
     // (put back after our own dispatch: the veil resample). Kinds: 0 none or a table (computeTables), 2 constants,
     // 3 CBV, 4 SRV, 5 UAV.

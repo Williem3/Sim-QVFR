@@ -984,6 +984,11 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wc
         else
             logf("d3d12 multiview: live eyes: %s (ace_multiview_live_eyes=%d, the mod %s)", o.liveEyes ? "on" : "off",
                  liveKey ? 1 : 0, st.liveEyes ? "opted in" : "didn't opt in");
+        // The mirror fix: the mod's opt-in only (0 from a mod built before it); the key turns it off live.
+        o.liveMirror = o.liveEyes && st.liveMirror != 0;
+        logf("d3d12 multiview: live mirror fix: %s (the mod %s SqvfrD3D12MultiViewStart::liveMirror%s)",
+             o.liveMirror ? "offered" : "not offered", st.liveMirror ? "set" : "didn't set",
+             st.liveMirror && !o.liveEyes ? "; live eyes off" : "");
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
         o.peripheryMip = st.peripheryMip != 0;

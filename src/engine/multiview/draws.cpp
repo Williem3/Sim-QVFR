@@ -17,6 +17,7 @@
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/mask_scaled.h"
 #include "engine/multiview/leave_out.h"
+#include "engine/multiview/live_mirror.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -446,6 +447,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     ListState& s = state_of(l);
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (focus textures: the rooms' targets back for this draw)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
+    if (s.chainTarget && !ownCalls) live_image_written(l, s, s.chainTarget);  // (the region it is drawn with)
     ID3D12PipelineState* twin = before_draw(l, s, i);
     // ([experiment] ace_multiview_leave_out: its focus views left out: the eyes-only route, or the split's focus call
     // where the flag twin draws the eyes)
@@ -508,6 +510,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     ListState& s = state_of(l);
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
+    if (s.chainTarget && !ownCalls) live_image_written(l, s, s.chainTarget);  // (the region it is drawn with)
     ID3D12PipelineState* twin = before_draw(l, s, i);
     // (leave out: as drawHook)
     const bool out =

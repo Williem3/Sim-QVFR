@@ -27,6 +27,8 @@
 
 namespace simqvfr::layer {
 
+void runtime_mark_wrap_dispatch(Dispatch& d);  // (runtime_mark.cpp)
+
 namespace {
 
 // A C++ exception must not cross the C ABI into the loader or the game (std::terminate there): each entry point the
@@ -524,6 +526,10 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     // submits them (the game, or the layer's own output chains).
     if (ok)
         mirror_wrap_dispatch(d);
+    // Every call into the runtime marked on its thread (runtime_mark.cpp): the copies made inside one are never taken
+    // for the game's.
+    if (ok)
+        runtime_mark_wrap_dispatch(d);
     next = ok ? d : Dispatch{gipa};
     if (!ok)
         log_line("missing downstream functions; pass-through only");

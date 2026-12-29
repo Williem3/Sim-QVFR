@@ -10,6 +10,7 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/live_mirror.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -250,6 +251,7 @@ HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMA
         ComPtr<List> l;  // (the state is keyed by the graphics list interface the hooks see)
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) {
             new_list(l.Get(), p);
+            live_mirror_list_made(l.Get());  // (made inside a call into the runtime: never the game's)
             prof_list_open(l.Get());  // (made open: timed from here)
         }
     }
@@ -262,7 +264,10 @@ HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COM
     const HRESULT hr = createList1Original(d, mask, type, f, riid, out);
     if (SUCCEEDED(hr) && out && *out && !ownCalls) {
         ComPtr<List> l;
-        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) new_list(l.Get(), nullptr);
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) {
+            new_list(l.Get(), nullptr);
+            live_mirror_list_made(l.Get());
+        }
     }
     return hr;
 }

@@ -379,7 +379,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
-  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/mirror/mirror_thread.cpp
+  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/mirror/mirror_thread.cpp
   src/layer/fixed_output.cpp
   src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)

@@ -530,7 +530,8 @@ void d3d12_multiview_append() {
         const bool idle = t->set_eye_region && t->drawn_eye_region && t->set_eye_region(0.5, 0.5, 0) == 0 &&
                           t->drawn_eye_region(&fx, &fy) == 0 && fx == 1.0f && fy == 1.0f;
         const bool appended =
-            offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(le.liveEyes) == sizeof(SqvfrD3D12MultiViewStart) &&
+            offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(le.liveEyes) ==
+                offsetof(SqvfrD3D12MultiViewStart, liveMirror) &&
             offsetof(SqvfrD3D12MultiView, drawn_eye_region) ==
                 offsetof(SqvfrD3D12MultiView, set_eye_region) + sizeof(t->set_eye_region) &&
             offsetof(SqvfrD3D12MultiView, drawn_eye_region) + sizeof(t->drawn_eye_region) ==
@@ -552,6 +553,52 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate live-eyes opt-in control: the older start read whole, opted=%d -> %s\n",
                     wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
         check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to live eyes");
+        fs::remove_all(dir, ec);
+    }
+    {  // The live mirror fix (appended 2026-12-28): SqvfrD3D12MultiViewStart::liveMirror after liveEyes, the struct's
+        // new end. With live eyes on, a start cut before it (every mod built before it) and one that leaves it 0 keep
+        // every copy of the game's as it made it; one that sets it is offered the fix; without live eyes, never.
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-live-mirror-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyOff = (dir / L"off.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"0", keyOff.c_str());
+        SqvfrD3D12MultiViewStart lm{sizeof(SqvfrD3D12MultiViewStart)};
+        lm.liveEyes = 1;
+        lm.liveMirror = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&lm, keyOn.c_str()).liveMirror;
+        const bool eyesOff = simqvfr::mod_api::mv12_start_options(&lm, keyOff.c_str()).liveMirror;
+        SqvfrD3D12MultiViewStart lmZero{sizeof(SqvfrD3D12MultiViewStart)};
+        lmZero.liveEyes = 1;
+        const simqvfr::mv12::Options zero = simqvfr::mod_api::mv12_start_options(&lmZero, keyOn.c_str());
+        SqvfrD3D12MultiViewStart lmOld = lm;  // (an older mod: cut where the opt-in starts, its byte past the size)
+        lmOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, liveMirror));
+        const simqvfr::mv12::Options old = simqvfr::mod_api::mv12_start_options(&lmOld, keyOn.c_str());
+        const bool appended = offsetof(SqvfrD3D12MultiViewStart, liveMirror) ==
+                                  offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(lm.liveEyes) &&
+                              offsetof(SqvfrD3D12MultiViewStart, liveMirror) + sizeof(lm.liveMirror) ==
+                                  sizeof(SqvfrD3D12MultiViewStart);
+        const bool ok = optedOn && !eyesOff && zero.liveEyes && !zero.liveMirror && old.liveEyes && !old.liveMirror &&
+                        appended;
+        std::printf(
+            "mod_api gate live-mirror opt-in: live eyes on: opted=%d zero=%d older(cut)=%d (its live eyes %d); live "
+            "eyes off: opted=%d; appended=%d -> %s\n",
+            optedOn ? 1 : 0, zero.liveMirror ? 1 : 0, old.liveMirror ? 1 : 0, old.liveEyes ? 1 : 0, eyesOff ? 1 : 0,
+            appended ? 1 : 0, ok ? "PASS" : "CHECK (an older or unopted mod got the mirror fix, or the field moved)");
+        check(ok,
+              "d3d12_multiview: liveMirror appended after liveEyes; only a mod that set it (with live eyes) gets the "
+              "mirror fix; an older mod, cut at its size, keeps its copies as it made them");
+        // Control: the older start's bytes read whole (its size ignored): the byte past it would opt in.
+        SqvfrD3D12MultiViewStart lmWhole = lmOld;
+        lmWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&lmWhole, keyOn.c_str()).liveMirror;
+        std::printf("mod_api gate live-mirror opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to the mirror fix");
         fs::remove_all(dir, ec);
     }
     {  // Live constants (appended 2026-12-22): set_live_constants after drawn_eye_region, the table's new end. A core's

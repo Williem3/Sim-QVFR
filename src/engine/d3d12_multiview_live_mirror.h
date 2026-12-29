@@ -12,12 +12,15 @@
 
 namespace simqvfr::mv12 {
 
-// The copy as the game recorded it, and what is known of both sides.
+// The copy as the game recorded it, and what is known of both sides and of the list.
 struct LiveMirrorCopy {
-    bool key = true;            // [experiment] ace_multiview_live_mirror_fix
-    bool live = false;          // the list's region is smaller than the launch size
-    bool mirrorSource = false;  // a submitted swapchain image, or an atlas-size texture that isn't a room
-    bool texToTex = false;      // both sides subresource-indexed textures (a footprint side: a readback)
+    bool key = true;             // [experiment] ace_multiview_live_mirror_fix
+    bool inRuntimeCall = false;  // recorded inside a call into the OpenXR runtime (runtime_call)
+    bool runtimeList = false;    // on a list made inside such a call
+    bool mirrorSource = false;   // a submitted swapchain image
+    bool regionKnown = true;     // the image's region recorded this frame or the last (the game's write into it)
+    bool live = false;           // ... and smaller than the launch size
+    bool texToTex = false;       // both sides subresource-indexed textures (a footprint side: a readback)
     uint32_t srcSub = 0, dstSub = 0;
     uint32_t x = 0, y = 0, z = 0;
     bool box = false;  // a box given (else the whole source)
@@ -29,14 +32,19 @@ struct LiveMirrorCopy {
     bool dstRoom = false, dstChain = false, dstTexture2d = true;
     bool formatsJoin = true;  // both formats in one copy family
     bool viewable = true;     // our view format reads and stores it (live_mirror_formats, the device's support)
+    bool direct = true;       // a direct list (our one pair of textures serves one direct queue)
     const char* listRefused = nullptr;  // why work of ours can't be recorded in this list (live_record_refused)
+    bool twoQueues = false;             // lists with our pass already went to two queues
 };
 
-// Why the copy is left as the game gave it (null: our pass replaces it). Each reason its own text, said once.
+// Why the copy is left as the game gave it (null: our pass replaces it). Each reason its own text.
 inline const char* live_mirror_refused(const LiveMirrorCopy& c) {
     if (!c.key) return "the key is off (ace_multiview_live_mirror_fix=0)";
-    if (!c.live) return "the eyes are at their launch size";
-    if (!c.mirrorSource) return "its source is neither a swapchain image nor an eye-atlas texture that isn't a room";
+    if (c.inRuntimeCall) return "recorded inside a call into the OpenXR runtime (the runtime's own work, or ours)";
+    if (c.runtimeList) return "on a list made inside a call into the OpenXR runtime (not the game's)";
+    if (!c.mirrorSource) return "its source isn't a swapchain image";
+    if (!c.regionKnown) return "no write of the game's into the image seen this frame or the last (its region unknown)";
+    if (!c.live) return "the image holds the eyes at their launch size";
     if (!c.texToTex) return "a side is a buffer footprint (a readback)";
     if (c.srcSub || c.dstSub) return "a subresource past 0";
     if (c.x || c.y || c.z) return "its destination point isn't 0,0,0";
@@ -51,7 +59,9 @@ inline const char* live_mirror_refused(const LiveMirrorCopy& c) {
     if (c.dstChain) return "its destination is a swapchain image";
     if (!c.formatsJoin) return "its formats aren't one copy family";
     if (!c.viewable) return "a format our pass can't view (no typed load and store of its family)";
+    if (!c.direct) return "not a direct list (our one pair of textures serves one direct queue)";
     if (c.listRefused) return c.listRefused;
+    if (c.twoQueues) return "lists with our pass went to two queues (the pass off for the session)";
     return nullptr;
 }
 

@@ -15,6 +15,7 @@
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
+#include "engine/multiview/live_mirror.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -416,6 +417,7 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     grp_flush(l, kGrpTargets);
     om_bind(l, n, rts, single, ds);
+    state_of(l).chainTarget = opts.liveEyes ? live_chain_target(n, rts) : nullptr;
     if (opts.liveEyes) {
         live_bound(l, n, rts, single, ds);
         live_mixed_targets(state_of(l), n, rts, single);

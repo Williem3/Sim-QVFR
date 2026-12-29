@@ -22,6 +22,7 @@
 #include "engine/multiview/final_pass.h"
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/deferred_camera.h"
+#include "engine/multiview/live_mirror.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -548,6 +549,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     std::unique_lock<std::recursive_mutex> ordered;
     if (aa_auto()) ordered = std::unique_lock<std::recursive_mutex>(submit_lock(q));
     note_submitted(q, n, cmds);  // (the states those lists' barriers leave: the queue's book, for our deferred list)
+    live_mirror_submitted(q, n, cmds);  // (our mirror pass's textures: one queue only)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_submitted(q, n, cmds);  // (the probe's frames: GPU order)
     // The game's whole submission as it made it, then focus_aa's deferred list (before our fence's signal: the ring
     // slots our redraw's tables use stay ours until it ran).

@@ -571,6 +571,13 @@ typedef struct SqvfrD3D12MultiViewStart {
      * ace_multiview_live_slice1_msaa=0 holds it in the core). 0 (and a mod built before it): the eyes at their launch
      * size, as before. */
     int32_t liveEyes;
+    /* Appended to ABI 1 (2026-12-28): 1, the live eyes' mirror fix (with liveEyes; the player's [experiment]
+     * ace_multiview_live_mirror_fix=0 turns it off, live): while the eyes are live, the game's whole copy of a
+     * submitted swapchain image into a texture of the same size (a desktop or spectator mirror) is replaced by the
+     * core's pass, which stretches the region the image was written with over the whole texture. Any other copy, and
+     * any copy recorded inside a call into the OpenXR runtime, goes as the game made it. 0 (and a mod built before
+     * it): every copy of the game's stays as it made it. */
+    int32_t liveMirror;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

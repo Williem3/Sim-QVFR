@@ -195,6 +195,10 @@ struct Options {
     // drawn into a smaller region of the launch-size targets (set_eye_region; d3d12_multiview_live_eyes.h). Off: as
     // before, byte for byte.
     bool liveEyes = false;
+    // Live eyes' mirror fix (SqvfrD3D12MultiViewStart::liveMirror, the mod's opt-in): while the eyes are live, the
+    // game's whole copy of a submitted swapchain image into a texture of its size replaced by the live region
+    // stretched over the whole (live_mirror.cpp). Off: the game's copies as it made them.
+    bool liveMirror = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -898,6 +902,13 @@ void set_live_mirror_fix(bool on);
 // (the tests) the mirror passes drawn so far; the control: our compute state left bound after the pass.
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
+void live_mirror_opt_for_tests(bool on);  // (Options::liveMirror switched after early)
+// Calls into the OpenXR runtime (the layer marks each one on its thread): no copy recorded inside one, nor on a list
+// made inside one, is ever taken for the mirror fix (a runtime's own copy of the image on the game's device).
+void runtime_call(bool enter);
+// The region a swapchain image was last written with (the game's draw or copy into it, this frame or the last): the
+// launch eye size and the region's (w, h 0: the launch size). False: no such write seen.
+bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.

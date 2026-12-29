@@ -1,0 +1,52 @@
+// Calls into the OpenXR runtime marked on their thread (mv12::runtime_call): D3D12 work recorded inside one, and lists
+// made inside one, are the runtime's (or the layer's own below the game's call), never the game's.
+#include "layer/layer.h"
+#include "engine/periphery_mip.h"
+
+namespace simqvfr::layer {
+
+namespace {
+
+Dispatch runtimeBelow;  // (the calls as they were before the marks)
+
+struct Marked {
+    Marked() { mv12::runtime_call(true); }
+    ~Marked() { mv12::runtime_call(false); }
+    Marked(const Marked&) = delete;
+    Marked& operator=(const Marked&) = delete;
+};
+
+template <typename F, F Dispatch::* M>
+struct Mark;
+template <typename... A, XrResult (XRAPI_PTR* Dispatch::*M)(A...)>
+struct Mark<XrResult(XRAPI_PTR*)(A...), M> {
+    static XrResult XRAPI_CALL call(A... a) {
+        const Marked mark;
+        return (runtimeBelow.*M)(a...);
+    }
+};
+
+}  // namespace
+
+// The calls below this layer that touch the game's device or its swapchain images wrapped with the mark.
+void runtime_mark_wrap_dispatch(Dispatch& d) {
+    runtimeBelow = d;
+#define SIMQVFR_MARK(name) \
+    if (d.name) d.name = Mark<decltype(d.name), &Dispatch::name>::call;
+    SIMQVFR_MARK(CreateSession)
+    SIMQVFR_MARK(DestroySession)
+    SIMQVFR_MARK(BeginSession)
+    SIMQVFR_MARK(EndSession)
+    SIMQVFR_MARK(WaitFrame)
+    SIMQVFR_MARK(BeginFrame)
+    SIMQVFR_MARK(EndFrame)
+    SIMQVFR_MARK(CreateSwapchain)
+    SIMQVFR_MARK(DestroySwapchain)
+    SIMQVFR_MARK(EnumerateSwapchainImages)
+    SIMQVFR_MARK(AcquireSwapchainImage)
+    SIMQVFR_MARK(WaitSwapchainImage)
+    SIMQVFR_MARK(ReleaseSwapchainImage)
+#undef SIMQVFR_MARK
+}
+
+}  // namespace simqvfr::layer

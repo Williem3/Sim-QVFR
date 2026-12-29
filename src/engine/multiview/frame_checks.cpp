@@ -332,8 +332,10 @@ std::string vram_footprint() {
     // (by VramWhat: counted while alive; the others as made)
     constexpr bool kAlive[] = {true, true,  false, false, true, true, false, false,
                                true, false, true,  true,  true, true, true, true};
-    static_assert(sizeof(kAlive) == sizeof(kVramNames) / sizeof(kVramNames[0]));
-    for (uint32_t w = 0; w <= kVramCull; ++w) {
+    constexpr uint32_t kKinds = sizeof(kVramNames) / sizeof(kVramNames[0]);
+    static_assert(sizeof(kAlive) == kKinds);
+    static_assert(kKinds <= sizeof(vramMade) / sizeof(vramMade[0]), "vramMade has a count for every kind");
+    for (uint32_t w = 0; w < kKinds; ++w) {
         if (w == kVramRoom || !vramMade[w].load()) continue;
         t += std::string(", ") + kVramNames[w] + (kAlive[w] ? " " : " (made) ") + mb(vramMade[w].load()) + " MB";
     }

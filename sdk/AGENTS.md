@@ -587,14 +587,32 @@ pass and switches them in. What each side does:
   after frames at the launch size), and leaves the focus views at the launch size's constants (their image is
   the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
   `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
-  resize stays the mod's: the game's own constants, its compute dispatch sizes, copies and its upscaler call; until it
-  does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
+  resize stays the mod's: the game's own constants, its compute dispatch sizes, its copies (but one: the mirror copy
+  below, if you opt in) and its upscaler call; until it does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
   culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended
   2026-12-22, `[experiment] ace_multiview_live_slice1`, live, 1 by default): no focus textures are made for it. Where a
   draw can't split (the doubled route's one call, the key 0) the focus textures for the region, as before,
   until the rooms, the post path or the rules change. Lines: `... live eyes: slice 1: the eyes by their own call ...`,
   `... live eyes: slice 1 can't serve the live region (<why>): the focus textures for it, as before`, `... live eyes:
   slice 1: a stereo draw (shader H) drawn as one call ...`, `... live eyes: slice 1 tried again: ...`.
+  **Live eyes' mirror fix** (appended to ABI 1 2026-12-28, for a mod that sets `SqvfrD3D12MultiViewStart.liveMirror` = 1
+  with `liveEyes`; `[experiment] ace_multiview_live_mirror_fix`, live, 1 by default, turns it off). While the eyes are
+  live, a game's own desktop or spectator mirror copies its submitted eye image whole and shows the packed eyes small,
+  with stale frames around them. With the flag the core replaces that one copy: a whole copy (no box, or a box of the
+  whole image) of a swapchain image the game submits, 1:1 at 0,0, subresource 0, into a single-sample 2D texture of the
+  same size that isn't an eye texture of the core's, nor a swapchain image, on a direct list outside a render pass. The
+  core takes the region the image was written with (the game's draw or copy into it this frame or the last), copies
+  it into a texture of its own, stretches it over the whole size by a compute pass (each eye's half clamped half a
+  texel inside, no sRGB view: a texel hit exactly keeps the copy's value) and copies the result into the game's
+  texture. The game's textures stay in their states; the core puts its compute pipeline and bindings back, and its two
+  views go in its tail of the game's bound shader-visible heap. Every other copy goes as the game made it, and so does
+  any copy recorded inside a call into the OpenXR runtime (the runtime's own) or on a list made inside one; at the
+  launch size nothing changes. Formats: 8-bit RGBA/BGRA, 10:10:10:2, 16-bit float RGBA, 11:11:10 float. Lines:
+  `... live mirror fix: offered|not offered (the mod set|didn't set SqvfrD3D12MultiViewStart::liveMirror)` at the
+  start, `... live mirror fix: in force: on|off (ace_multiview_live_mirror_fix=N, read live)`, `... live mirror fix:
+  drew: ...` once a region, `... live mirror fix: a copy left as it is: <reason>: <both sides> (each reason said once
+  an image)`, `... live mirror fix: off for the session: lists with our pass went to two queues ...`. 0 (and a mod
+  built before it): every copy as the game made it.
   Live eyes and multisampled eye textures: a mod that sets `liveEyes` on a game with multisampled eye textures (the
   game's MSAA) gets live eyes there too, in slice-1 mode and with a focus past the eye's size through multisampled
   focus textures (the eyes are drawn into the region of the multisampled targets, their outside cleared by

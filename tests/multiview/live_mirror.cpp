@@ -1,5 +1,6 @@
-// Live eyes' mirror fix (ace_multiview_live_mirror_fix): the game's whole copy of a submitted swapchain image into a
-// texture of its size (its desktop mirror) replaced, while the eyes are live, by our stretch of the live region.
+// Live eyes' mirror fix (SqvfrD3D12MultiViewStart::liveMirror, ace_multiview_live_mirror_fix): the game's whole copy of
+// a submitted swapchain image into a texture of its size (its desktop mirror) replaced, while the eyes are live, by our
+// stretch of the region the image was written with.
 #include "multiview/live_consts_dispatch.h"
 #include "multiview/logic_pure.h"
 #include "multiview/warp_shared_logic.h"
@@ -10,7 +11,7 @@ namespace mv12test {
 
 namespace {
 
-// The pure part: each reason a copy is left alone, the formats, and the sample points' clamps.
+// The pure part: which reason each condition gives, the formats, and the sample points' clamps.
 void live_mirror_logic_checks() {
     mv::LiveMirrorCopy ok;
     ok.live = ok.mirrorSource = ok.texToTex = true;
@@ -18,37 +19,62 @@ void live_mirror_logic_checks() {
     ok.srcW = ok.dstW = 128, ok.srcH = ok.dstH = 48;
     ok.box = true, ok.boxR = 128, ok.boxB = 48;
     const bool served = mv::live_mirror_refused(ok) == nullptr;
-    int left = 0, cases = 0;
-    auto refuses = [&](const std::function<void(mv::LiveMirrorCopy&)>& change) {
+    int right = 0, cases = 0;
+    std::string wrong;
+    auto refuses = [&](const char* name, const std::function<void(mv::LiveMirrorCopy&)>& change, const char* want) {
         mv::LiveMirrorCopy c = ok;
         change(c);
         ++cases;
-        left += mv::live_mirror_refused(c) ? 1 : 0;
+        const char* got = mv::live_mirror_refused(c);
+        if (got && std::strcmp(got, want) == 0)
+            ++right;
+        else
+            wrong += std::string(" ") + name + "=" + (got ? got : "(none)");
     };
-    refuses([](mv::LiveMirrorCopy& c) { c.key = false; });
-    refuses([](mv::LiveMirrorCopy& c) { c.live = false; });
-    refuses([](mv::LiveMirrorCopy& c) { c.mirrorSource = false; });
-    refuses([](mv::LiveMirrorCopy& c) { c.texToTex = false; });
-    refuses([](mv::LiveMirrorCopy& c) { c.dstSub = 1; });
-    refuses([](mv::LiveMirrorCopy& c) { c.x = 2; });
-    refuses([](mv::LiveMirrorCopy& c) { c.boxR = 64; });  // (a part)
-    refuses([](mv::LiveMirrorCopy& c) { c.boxT = 1; });
-    refuses([](mv::LiveMirrorCopy& c) { c.srcW = c.dstW = c.boxR = 256; });  // (not the atlas's size)
-    refuses([](mv::LiveMirrorCopy& c) { c.dstW = 256; });
-    refuses([](mv::LiveMirrorCopy& c) { c.dstSamples = 4; });
-    refuses([](mv::LiveMirrorCopy& c) { c.srcSamples = 2; });
-    refuses([](mv::LiveMirrorCopy& c) { c.dstRoom = true; });
-    refuses([](mv::LiveMirrorCopy& c) { c.dstChain = true; });
-    refuses([](mv::LiveMirrorCopy& c) { c.formatsJoin = false; });
-    refuses([](mv::LiveMirrorCopy& c) { c.viewable = false; });
-    refuses([](mv::LiveMirrorCopy& c) {
-        c.listRefused =
-            simqvfr::mv12::live_record_refused(true, D3D12_COMMAND_LIST_TYPE_DIRECT, simqvfr::mv12::LiveRecord::kPatch);
-    });
-    refuses([](mv::LiveMirrorCopy& c) {
-        c.listRefused =
-            simqvfr::mv12::live_record_refused(false, D3D12_COMMAND_LIST_TYPE_COPY, simqvfr::mv12::LiveRecord::kPatch);
-    });
+    refuses("key", [](mv::LiveMirrorCopy& c) { c.key = false; }, "the key is off (ace_multiview_live_mirror_fix=0)");
+    refuses(
+        "runtime call", [](mv::LiveMirrorCopy& c) { c.inRuntimeCall = true; },
+        "recorded inside a call into the OpenXR runtime (the runtime's own work, or ours)");
+    refuses(
+        "runtime list", [](mv::LiveMirrorCopy& c) { c.runtimeList = true; },
+        "on a list made inside a call into the OpenXR runtime (not the game's)");
+    refuses("source", [](mv::LiveMirrorCopy& c) { c.mirrorSource = false; }, "its source isn't a swapchain image");
+    refuses(
+        "no record", [](mv::LiveMirrorCopy& c) { c.regionKnown = false; },
+        "no write of the game's into the image seen this frame or the last (its region unknown)");
+    refuses("launch", [](mv::LiveMirrorCopy& c) { c.live = false; }, "the image holds the eyes at their launch size");
+    refuses(
+        "footprint", [](mv::LiveMirrorCopy& c) { c.texToTex = false; }, "a side is a buffer footprint (a readback)");
+    refuses("sub", [](mv::LiveMirrorCopy& c) { c.dstSub = 1; }, "a subresource past 0");
+    refuses("point", [](mv::LiveMirrorCopy& c) { c.x = 2; }, "its destination point isn't 0,0,0");
+    refuses("part", [](mv::LiveMirrorCopy& c) { c.boxR = 64; }, "a part of the source (its box isn't the whole image)");
+    refuses(
+        "part top", [](mv::LiveMirrorCopy& c) { c.boxT = 1; }, "a part of the source (its box isn't the whole image)");
+    refuses(
+        "atlas size", [](mv::LiveMirrorCopy& c) { c.srcW = c.dstW = c.boxR = 256; },
+        "its source isn't the eye atlas's size");
+    refuses("dst size", [](mv::LiveMirrorCopy& c) { c.dstW = 256; }, "its destination isn't the source's size");
+    refuses("dst ms", [](mv::LiveMirrorCopy& c) { c.dstSamples = 4; }, "a side is multisampled");
+    refuses("src ms", [](mv::LiveMirrorCopy& c) { c.srcSamples = 2; }, "a side is multisampled");
+    refuses("room", [](mv::LiveMirrorCopy& c) { c.dstRoom = true; }, "its destination is a room");
+    refuses("chain", [](mv::LiveMirrorCopy& c) { c.dstChain = true; }, "its destination is a swapchain image");
+    refuses("family", [](mv::LiveMirrorCopy& c) { c.formatsJoin = false; }, "its formats aren't one copy family");
+    refuses(
+        "view", [](mv::LiveMirrorCopy& c) { c.viewable = false; },
+        "a format our pass can't view (no typed load and store of its family)");
+    refuses(
+        "compute list", [](mv::LiveMirrorCopy& c) { c.direct = false; },
+        "not a direct list (our one pair of textures serves one direct queue)");
+    refuses(
+        "render pass",
+        [](mv::LiveMirrorCopy& c) {
+            c.listRefused = simqvfr::mv12::live_record_refused(true, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                               simqvfr::mv12::LiveRecord::kPatch);
+        },
+        "inside a render pass (no barrier, dispatch, clear or copy of ours there)");
+    refuses(
+        "two queues", [](mv::LiveMirrorCopy& c) { c.twoQueues = true; },
+        "lists with our pass went to two queues (the pass off for the session)");
     const bool noBoxServed = [&] {
         mv::LiveMirrorCopy c = ok;
         c.box = false;
@@ -60,13 +86,13 @@ void live_mirror_logic_checks() {
     const bool bgra =
         mv::live_mirror_formats(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, f) && f.view == DXGI_FORMAT_B8G8R8A8_UNORM;
     const bool uintOut = !mv::live_mirror_formats(DXGI_FORMAT_R8G8B8A8_UINT, f);
-    const bool lok = served && noBoxServed && left == cases && srgb && bgra && uintOut;
+    const bool lok = served && noBoxServed && right == cases && srgb && bgra && uintOut;
     std::printf(
-        "d3d12 multiview gate live-mirror logic: a whole mirror copy served=%d (no box=%d), left alone %d of %d "
-        "conditions, sRGB read raw=%d, BGRA=%d, UINT refused=%d -> %s\n",
-        served ? 1 : 0, noBoxServed ? 1 : 0, left, cases, srgb ? 1 : 0, bgra ? 1 : 0, uintOut ? 1 : 0,
-        lok ? "PASS" : "CHECK");
-    check(lok, "live mirror: the copies it takes and the ones it leaves alone");
+        "d3d12 multiview gate live-mirror logic: a whole mirror copy served=%d (no box=%d), the right reason for %d of "
+        "%d conditions%s, sRGB read raw=%d, BGRA=%d, UINT refused=%d -> %s\n",
+        served ? 1 : 0, noBoxServed ? 1 : 0, right, cases, wrong.empty() ? "" : (" (wrong:" + wrong + ")").c_str(),
+        srgb ? 1 : 0, bgra ? 1 : 0, uintOut ? 1 : 0, lok ? "PASS" : "CHECK");
+    check(lok, "live mirror: the copies it takes, and the reason for each one it leaves alone");
     // The taps: every texel of the result reads its own eye's half of the region, inside it (the right and bottom
     // edges, the middle). Control: the sample point not clamped reads past the half at the edges.
     const uint32_t launchW = 64, launchH = 64, w = 48, h = 32;
@@ -101,8 +127,9 @@ ComPtr<ID3D12Resource> mirror_tex(Run& r, DXGI_FORMAT f, UINT w, UINT h, D3D12_R
     r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, st, nullptr, IID_PPV_ARGS(&t));
     return t;
 }
-// `t` (4 bytes a texel, in COPY_DEST) given `px`, then left in `after`.
-void mirror_upload(Run& r, ID3D12Resource* t, const std::vector<uint8_t>& px, D3D12_RESOURCE_STATES after) {
+// `t` (4 bytes a texel, in `before`) given `px`, then left in `after`.
+void mirror_upload(Run& r, ID3D12Resource* t, const std::vector<uint8_t>& px, D3D12_RESOURCE_STATES before,
+                   D3D12_RESOURCE_STATES after) {
     const D3D12_RESOURCE_DESC d = t->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT64 total = 0;
@@ -115,19 +142,23 @@ void mirror_upload(Run& r, ID3D12Resource* t, const std::vector<uint8_t>& px, D3
     r.device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                       IID_PPV_ARGS(&u));
     uint8_t* m = nullptr;
-    u->Map(0, nullptr, reinterpret_cast<void**>(&m));
+    if (!u || FAILED(u->Map(0, nullptr, reinterpret_cast<void**>(&m)))) return;
     for (UINT y = 0; y < d.Height; ++y)
         std::memcpy(m + fp.Offset + size_t(y) * fp.Footprint.RowPitch, &px[size_t(y) * d.Width * 4],
                     size_t(d.Width) * 4);
     u->Unmap(0, nullptr);
     r.allocator->Reset();
     r.list->Reset(r.allocator.Get(), nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    if (before != D3D12_RESOURCE_STATE_COPY_DEST) {
+        b.Transition = {t, 0, before, D3D12_RESOURCE_STATE_COPY_DEST};
+        r.list->ResourceBarrier(1, &b);
+    }
     D3D12_TEXTURE_COPY_LOCATION dst{t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
         src{u.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     src.PlacedFootprint = fp;
     r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     if (after != D3D12_RESOURCE_STATE_COPY_DEST) {
-        D3D12_RESOURCE_BARRIER b{};
         b.Transition = {t, 0, D3D12_RESOURCE_STATE_COPY_DEST, after};
         r.list->ResourceBarrier(1, &b);
     }
@@ -137,33 +168,16 @@ void mirror_upload(Run& r, ID3D12Resource* t, const std::vector<uint8_t>& px, D3
     r.wait();
 }
 
-}  // namespace
+constexpr uint8_t kRubbish[4] = {255, 0, 255, 255};
 
-// A swapchain image (128 x 64: two 64 x 64 eyes) holding the live region at 75% x 50% (48 x 32 an eye: the left eye
-// a gradient across and two bands down, the right eye a gradient down and two bands across), rubbish outside, copied
-// whole by the game into a texture of its size (an sRGB format, the image typeless) as a mirror. Our pass: the region
-// stretched over the whole, against a reference; the left half's blue (10 everywhere there) and the right half's red
-// (20 everywhere there) exactly as stored (no sRGB conversion, no mixing across the middle, no rubbish at any edge).
-// Key off and the launch size: the raw copy byte for byte. The game's next dispatch after our pass, with no binding
-// of its own again: its picture right. Each condition that leaves a copy alone: the raw copy, its reason said.
-void live_mirror_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
-    live_mirror_logic_checks();
-    const int logAt = log_print("d3d12 multiview: live mirror fix", 1 << 30);
-    mv::live_eyes_for_tests(true);
-    constexpr UINT W = kAtlasW, H = kEye;
-    const D3D12_RESOURCE_FLAGS notRoom =
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-    ComPtr<ID3D12Resource> image =
-        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_TYPELESS, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
-    ComPtr<ID3D12Resource> target =
-        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
-    const uint32_t lw = 48, lh = 32;  // (75% x 50% of 64 in 16-pixel blocks)
-    std::vector<uint8_t> src(size_t(W) * H * 4);
-    for (UINT y = 0; y < H; ++y)
-        for (UINT x = 0; x < W; ++x) {
-            uint8_t* p = &src[(size_t(y) * W + x) * 4];
-            const uint8_t rubbish[4] = {255, 0, 255, 255};
-            std::memcpy(p, rubbish, 4);
+// The image for a region of lw x lh an eye: the left eye a gradient across (red) and two bands down (green), blue 10;
+// the right eye red 20, a gradient down (green) and two bands across (blue); rubbish outside.
+std::vector<uint8_t> mirror_pattern(uint32_t lw, uint32_t lh) {
+    std::vector<uint8_t> px(size_t(kAtlasW) * kEye * 4);
+    for (UINT y = 0; y < kEye; ++y)
+        for (UINT x = 0; x < kAtlasW; ++x) {
+            uint8_t* p = &px[(size_t(y) * kAtlasW + x) * 4];
+            std::memcpy(p, kRubbish, 4);
             if (y >= lh || x >= 2 * lw) continue;
             if (x < lw) {
                 p[0] = static_cast<uint8_t>(200 - 2 * x), p[1] = y < lh / 2 ? 40 : 160, p[2] = 10;
@@ -172,27 +186,107 @@ void live_mirror_gate(Run& r, const mv::Geometry& g, const std::function<int(con
             }
             p[3] = 255;
         }
-    mirror_upload(r, image.Get(), src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    // The game's own compute pass after the copy: its heap (large: made with our tail), root signature, pipeline,
-    // constant and table bound before the copy, dispatched after it with nothing bound again.
-    ComPtr<ID3D12DescriptorHeap> big;
-    const D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
-                                             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-    mv::set_stages(mv::kStagePost, true);  // (a heap gets our tail only with the post stage; off again at once)
-    r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
-    mv::set_stages(0, true);
-    const bool tail = big && mv::heap_tail(big.Get()) > 0;
+    return px;
+}
+
+// The expected result, worked out here apart from live_mirror_taps: result texel X of eye e covers [X, X + 1) of its
+// launch half; its centre at the same fraction of the eye's region (e x lw + u x lw), held half a texel inside the
+// region's half, bilinear between the two texels about it.
+int mirror_reference_wrong(const std::vector<uint8_t>& got, const std::vector<uint8_t>& src, uint32_t lw, uint32_t lh) {
+    if (got.size() != src.size()) return -1;
+    int wrong = 0;
+    for (UINT Y = 0; Y < kEye; ++Y)
+        for (UINT X = 0; X < kAtlasW; ++X) {
+            const int e = X >= kEye ? 1 : 0;
+            const double u = (X - e * double(kEye) + 0.5) / kEye, v = (Y + 0.5) / kEye;
+            const double lo = e * double(lw), hi = lo + lw;
+            const double px = std::min(std::max(lo + u * lw, lo + 0.5), hi - 0.5) - 0.5;
+            const double py = std::min(std::max(v * lh, 0.5), lh - 0.5) - 0.5;
+            const int i0 = int(std::floor(px)), j0 = int(std::floor(py));
+            const int i1 = std::min(i0 + 1, int(hi) - 1), j1 = std::min(j0 + 1, int(lh) - 1);
+            const double a = px - i0, b = py - j0;
+            for (int c = 0; c < 4; ++c) {
+                auto at = [&](int i, int j) { return double(src[(size_t(j) * kAtlasW + i) * 4 + c]); };
+                const double want =
+                    (at(i0, j0) * (1 - a) + at(i1, j0) * a) * (1 - b) + (at(i0, j1) * (1 - a) + at(i1, j1) * a) * b;
+                wrong += std::fabs(got[(size_t(Y) * kAtlasW + X) * 4 + c] - want) > 1.0 ? 1 : 0;
+            }
+        }
+    return wrong;
+}
+
+}  // namespace
+
+// A swapchain image (128 x 64: two 64 x 64 eyes) written by the game's draw each frame (its region recorded there),
+// holding the region (75% x 50%: 48 x 32 an eye), rubbish outside, copied whole by the game into a texture of its size
+// (an sRGB format, the image typeless) as a mirror. Our pass: the region stretched over the whole, against a reference
+// of the test's own; the left half's blue (10 there) and the right half's red (20 there) exactly as stored. The game's
+// next dispatch and next draw, with no binding of their own again, right. A size change; the region from the image's
+// write, not from the copying list; the mod not opted in, the key off, the launch size, a copy inside a call into the
+// runtime and on a list made inside one, no write seen: the copy as given. Each condition that leaves a copy alone.
+void live_mirror_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors) {
+    live_mirror_logic_checks();
+    const int logAt = log_print("d3d12 multiview: live mirror fix", 1 << 30);
+    mv::live_eyes_for_tests(true);
+    mv::live_mirror_opt_for_tests(true);
+    constexpr UINT W = kAtlasW, H = kEye;
+    const D3D12_RESOURCE_FLAGS notRoom =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    ComPtr<ID3D12Resource> image =
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_TYPELESS, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12Resource> target =
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
     ComPtr<ID3D12Resource> u =
         mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ComPtr<ID3D12Resource> drawn =
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UNORM, 16, 16, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                   D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const int chainKey = 0;
+    ID3D12Resource* const chain = image.Get();
+    if (image) mv::swapchain_images(&chainKey, &chain, 1);  // (before its view: the game's target is known as one)
+    // The game's heap (large: made with our tail) and its views, made while the post stage is on (then off again).
+    ComPtr<ID3D12DescriptorHeap> big, rtvs;
+    const D3D12_DESCRIPTOR_HEAP_DESC bigDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 70000,
+                                             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
+        rtvDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+    mv::set_stages(mv::kStagePost, true);
+    r.device->CreateDescriptorHeap(&bigDesc, IID_PPV_ARGS(&big));
+    r.device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&rtvs));
+    const UINT rtvStep = r.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_CPU_DESCRIPTOR_HANDLE imageRtv{}, drawnRtv{};
+    if (rtvs) {
+        imageRtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+        drawnRtv = {imageRtv.ptr + rtvStep};
+        D3D12_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        if (image) r.device->CreateRenderTargetView(image.Get(), &rv, imageRtv);
+        if (drawn) r.device->CreateRenderTargetView(drawn.Get(), &rv, drawnRtv);
+    }
+    mv::set_stages(0, true);
+    const bool tail = big && mv::heap_tail(big.Get()) > 0;
     if (big && u)
         r.device->CreateUnorderedAccessView(u.Get(), nullptr, nullptr, big->GetCPUDescriptorHandleForHeapStart());
+    // The game's compute pass (its constant into a texture), and its graphics pass (a colour from its constants; mode
+    // 1 draws nothing: the game's write into the image that records its region, the picture kept).
     constexpr char kGameCs[] = R"(
 cbuffer C : register(b0) { uint k; };
 RWTexture2D<float4> u : register(u0);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = float4(k / 255.0, id.x / 255.0, id.y / 255.0, 1); })";
+    constexpr char kGameVs[] = R"(
+cbuffer K : register(b0) { float4 c; uint mode; };
+float4 main(uint id : SV_VertexID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return mode == 1 ? float4(2, 2, 0.5, 1) : float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1);
+})";
+    constexpr char kGamePs[] = R"(
+cbuffer K : register(b0) { float4 c; uint mode; };
+float4 main() : SV_Target { return c; })";
     std::string err;
     const auto gameCs = dxil::compile_hlsl(kGameCs, {L"-T", L"cs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    const auto gameVs = dxil::compile_hlsl(kGameVs, {L"-T", L"vs_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
+    const auto gamePs = dxil::compile_hlsl(kGamePs, {L"-T", L"ps_6_0", L"-E", L"main", L"-Qstrip_reflect"}, &err);
     D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
     D3D12_ROOT_PARAMETER rp[2] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -200,67 +294,160 @@ RWTexture2D<float4> u : register(u0);
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rp[1].DescriptorTable = {1, &uavRange};
     const std::vector<uint8_t> rootBlob = serialize({2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
-    ComPtr<ID3D12RootSignature> gameRoot;
+    D3D12_ROOT_PARAMETER gp{};
+    gp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    gp.Constants = {0, 0, 5};
+    const std::vector<uint8_t> gfxBlob = serialize({1, &gp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> gameRoot, gfxRoot;
     r.device->CreateRootSignature(0, rootBlob.data(), rootBlob.size(), IID_PPV_ARGS(&gameRoot));
-    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
-    cpd.pRootSignature = gameRoot.Get();
-    cpd.CS = {gameCs.data(), gameCs.size()};
-    ComPtr<ID3D12PipelineState> gamePso;
-    r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&gamePso));
-    const bool made =
-        image && target && u && tail && gamePso && !mv::is_room(image.Get()) && !mv::is_room(target.Get());
-    const int chainKey = 0;
-    ID3D12Resource* const chain = image.Get();
-    mv::swapchain_images(&chainKey, &chain, 1);
-    // One recording: the game's bindings, its copy (`into`, a box or none), its dispatch writing `k`.
-    auto record = [&](const D3D12_TEXTURE_COPY_LOCATION& into, const D3D12_BOX* box, bool heaps, uint32_t k,
-                      ID3D12Resource* from = nullptr) {
-        r.allocator->Reset();
-        r.list->Reset(r.allocator.Get(), nullptr);
-        if (heaps) {
-            ID3D12DescriptorHeap* hs[] = {big.Get()};
-            r.list->SetDescriptorHeaps(1, hs);
-            r.list->SetComputeRootSignature(gameRoot.Get());
-            r.list->SetPipelineState(gamePso.Get());
-            r.list->SetComputeRoot32BitConstant(0, k, 0);
-            r.list->SetComputeRootDescriptorTable(1, big->GetGPUDescriptorHandleForHeapStart());
+    r.device->CreateRootSignature(0, gfxBlob.data(), gfxBlob.size(), IID_PPV_ARGS(&gfxRoot));
+    ComPtr<ID3D12PipelineState> gamePso, gfxPso;
+    if (gameRoot && !gameCs.empty()) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+        cpd.pRootSignature = gameRoot.Get();
+        cpd.CS = {gameCs.data(), gameCs.size()};
+        r.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&gamePso));
+    }
+    if (gfxRoot && !gameVs.empty() && !gamePs.empty()) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = gfxRoot.Get();
+        pd.VS = {gameVs.data(), gameVs.size()};
+        pd.PS = {gamePs.data(), gamePs.size()};
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pd.SampleDesc.Count = 1;
+        r.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&gfxPso));
+    }
+    const bool made = image && target && u && drawn && tail && rtvs && gamePso && gfxPso && !mv::is_room(image.Get()) &&
+                      !mv::is_room(target.Get());
+    if (!made) {  // (nothing below can run without them)
+        std::printf(
+            "d3d12 multiview gate live-mirror setup: made=0 (image %d, target %d, heap tail %d, pipelines %d %d) -> "
+            "CHECK\n",
+            image ? 1 : 0, target ? 1 : 0, tail ? 1 : 0, gamePso ? 1 : 0, gfxPso ? 1 : 0);
+        check(false, "live mirror: the gate's textures, heaps and pipelines are made");
+        if (image) mv::swapchain_gone(&chainKey);
+        mv::live_mirror_opt_for_tests(false);
+        mv::live_eyes_for_tests(false);
+        return;
+    }
+    // One recording, as a game's: its write into the image (`marker`), its compute bindings, then its graphics ones
+    // with `drawAfter` (the bound pipeline the last one set), the copy (`into`, `box`), its dispatch or its draw.
+    struct Rec {
+        const D3D12_TEXTURE_COPY_LOCATION* into = nullptr;
+        const D3D12_BOX* box = nullptr;
+        bool heaps = true, marker = true, drawAfter = false;
+        uint32_t k = 77;
+        ID3D12Resource* from = nullptr;
+        ID3D12GraphicsCommandList* list = nullptr;
+        ID3D12CommandAllocator* alloc = nullptr;
+        bool runtime = false;  // (recorded inside a call into the runtime)
+    };
+    const D3D12_VIEWPORT vpImage{0, 0, float(W), float(H), 0, 1}, vpDrawn{0, 0, 16, 16, 0, 1};
+    const D3D12_RECT scImage{0, 0, LONG(W), LONG(H)}, scDrawn{0, 0, 16, 16};
+    auto record = [&](const Rec& c) {
+        ID3D12GraphicsCommandList* l = c.list ? c.list : r.list.Get();
+        ID3D12CommandAllocator* a = c.alloc ? c.alloc : r.allocator.Get();
+        a->Reset();
+        l->Reset(a, nullptr);
+        if (c.runtime) mv::runtime_call(true);
+        if (c.marker) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {image.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+            l->ResourceBarrier(1, &b);
+            l->OMSetRenderTargets(1, &imageRtv, FALSE, nullptr);
+            l->RSSetViewports(1, &vpImage);
+            l->RSSetScissorRects(1, &scImage);
+            l->SetGraphicsRootSignature(gfxRoot.Get());
+            const uint32_t none[5] = {0, 0, 0, 0, 1};
+            l->SetGraphicsRoot32BitConstants(0, 5, none, 0);
+            l->SetPipelineState(gfxPso.Get());
+            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l->DrawInstanced(3, 1, 0, 0);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            l->ResourceBarrier(1, &b);
         }
-        D3D12_TEXTURE_COPY_LOCATION at{from ? from : image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        r.list->CopyTextureRegion(&into, 0, 0, 0, &at, box);
-        if (heaps) r.list->Dispatch(2, 2, 1);
-        r.list->Close();
-        ID3D12CommandList* lists[] = {r.list.Get()};
+        if (c.heaps) {
+            ID3D12DescriptorHeap* hs[] = {big.Get()};
+            l->SetDescriptorHeaps(1, hs);
+            l->SetComputeRootSignature(gameRoot.Get());
+            l->SetPipelineState(gamePso.Get());
+            l->SetComputeRoot32BitConstant(0, c.k, 0);
+            l->SetComputeRootDescriptorTable(1, big->GetGPUDescriptorHandleForHeapStart());
+        }
+        if (c.drawAfter) {
+            l->OMSetRenderTargets(1, &drawnRtv, FALSE, nullptr);
+            l->RSSetViewports(1, &vpDrawn);
+            l->RSSetScissorRects(1, &scDrawn);
+            l->SetGraphicsRootSignature(gfxRoot.Get());
+            const float colour[4] = {c.k / 255.0f, 40 / 255.0f, 200 / 255.0f, 1};
+            uint32_t k5[5] = {};
+            std::memcpy(k5, colour, sizeof(colour));
+            l->SetGraphicsRoot32BitConstants(0, 5, k5, 0);
+            l->SetPipelineState(gfxPso.Get());
+            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        D3D12_TEXTURE_COPY_LOCATION at{c.from ? c.from : image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        l->CopyTextureRegion(c.into, 0, 0, 0, &at, c.box);
+        if (c.drawAfter)
+            l->DrawInstanced(3, 1, 0, 0);
+        else if (c.heaps)
+            l->Dispatch(2, 2, 1);
+        if (c.runtime) mv::runtime_call(false);
+        l->Close();
+        ID3D12CommandList* lists[] = {l};
         r.queue->ExecuteCommandLists(1, lists);
         r.wait();
     };
     const D3D12_BOX whole{0, 0, 0, W, H, 1};
     D3D12_TEXTURE_COPY_LOCATION intoTarget{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    auto frames = [&](double sx, double sy, const std::function<void()>& rec) {
+    Rec plain;
+    plain.into = &intoTarget;
+    plain.box = &whole;
+    auto frames = [&](double sx, double sy, uint32_t lw, uint32_t lh, const std::function<void()>& rec) {
         mv::set_eye_region(sx, sy);
         for (int i = 0; i < 6; ++i) mv::frame_from(g, 3.0, 0), rec();
         const mv::LiveEyesState st = mv::live_eyes_state();
         return st.hold == 0 && st.liveW == lw && st.liveH == lh;
     };
-    auto readTarget = [&](ID3D12Resource* t) {
+    auto readBack = [&](ID3D12Resource* t, D3D12_RESOURCE_STATES st) {
         UINT w = 0, h = 0;
-        return read_sub0(r, t, D3D12_RESOURCE_STATE_COPY_DEST, 4, w, h);
+        return read_sub0(r, t, st, 4, w, h);
     };
-    auto rawWrong = [&](const std::vector<uint8_t>& got) {
+    auto rawWrong = [&](const std::vector<uint8_t>& got, const std::vector<uint8_t>& src) {
         if (got.size() != src.size()) return -1;
         int n = 0;
         for (size_t i = 0; i < src.size(); i += 4) n += std::memcmp(&got[i], &src[i], 4) ? 1 : 0;
         return n;
     };
-    auto uWrong = [&](uint32_t k) {
-        UINT w = 0, h = 0;
-        const std::vector<uint8_t> px = read_sub0(r, u.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4, w, h);
+    auto rubbishIn = [&](const std::vector<uint8_t>& px) {
         int n = 0;
-        for (UINT y = 0; y < 16 && px.size() >= 16 * 16 * 4; ++y)
+        for (size_t i = 0; i + 3 < px.size(); i += 4) n += std::memcmp(&px[i], kRubbish, 3) ? 0 : 1;
+        return n;
+    };
+    auto uWrong = [&](uint32_t k) {
+        const std::vector<uint8_t> px = readBack(u.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (px.size() < 16 * 16 * 4) return -1;
+        int n = 0;
+        for (UINT y = 0; y < 16; ++y)
             for (UINT x = 0; x < 16; ++x) {
                 const uint8_t* p = &px[(size_t(y) * 16 + x) * 4];
                 n += (p[0] != k || p[1] != x || p[2] != y || p[3] != 255) ? 1 : 0;
             }
-        return px.size() >= 16 * 16 * 4 ? n : -1;
+        return n;
+    };
+    auto drawnWrong = [&](uint32_t k) {
+        const std::vector<uint8_t> px = readBack(drawn.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (px.size() < 16 * 16 * 4) return -1;
+        int n = 0;
+        for (size_t i = 0; i < px.size(); i += 4) n += (px[i] != k || px[i + 1] != 40 || px[i + 2] != 200) ? 1 : 0;
+        return n;
     };
     mv::LiveRule other;  // (rules given, none for a pass here)
     other.stage = mv::kLiveStageCs;
@@ -272,138 +459,197 @@ RWTexture2D<float4> u : register(u0);
     mv::live_eyes_settle(1);
     mv::set_live_mirror_fix(true);
     mv::set_eye_region(1, 1);
-    for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0), record(intoTarget, &whole, true, 30);
+    std::vector<uint8_t> src = mirror_pattern(48, 32);
+    mirror_upload(r, image.Get(), src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0), record(plain);
     // The stretch: against the reference, the invariants, the brightness, the debug layer.
+    const int drew0 = log_count("live mirror fix: drew:");
     const uint64_t draws0 = mv::live_mirror_draws();
-    const bool live = frames(0.75, 0.5, [&] { record(intoTarget, &whole, true, 77); });
-    const uint64_t drawn = mv::live_mirror_draws() - draws0;
-    const std::vector<uint8_t> got = readTarget(target.Get());
-    int refWrong = 0, leftBlue = 0, rightRed = 0, rubbish = 0;
-    double sumGot = 0, sumRef = 0;
+    const bool live = frames(0.75, 0.5, 48, 32, [&] { record(plain); });
+    const uint64_t drawn75 = mv::live_mirror_draws() - draws0;
+    const std::vector<uint8_t> got = readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    const int refWrong = mirror_reference_wrong(got, src, 48, 32);
+    int leftBlue = 0, rightRed = 0;
+    double sumGot = 0, sumRaw = 0;
     for (UINT y = 0; y < H && got.size() == src.size(); ++y)
         for (UINT x = 0; x < W; ++x) {
-            const mv::LiveMirrorTaps t = mv::live_mirror_taps(x, y, kEye, kEye, lw, lh);
             const uint8_t* p = &got[(size_t(y) * W + x) * 4];
-            for (int c = 0; c < 4; ++c) {
-                auto at = [&](uint32_t sx, uint32_t sy) {
-                    return static_cast<float>(src[(size_t(sy) * W + sx) * 4 + c]);
-                };
-                const float top = at(t.x0, t.y0) + (at(t.x1, t.y0) - at(t.x0, t.y0)) * t.ax;
-                const float bottom = at(t.x0, t.y1) + (at(t.x1, t.y1) - at(t.x0, t.y1)) * t.ax;
-                const float want = top + (bottom - top) * t.ay;
-                refWrong += std::fabs(p[c] - want) > 1.0f ? 1 : 0;
-                sumGot += p[c], sumRef += want;
-            }
             if (x < kEye) leftBlue += p[2] != 10 ? 1 : 0;
             if (x >= kEye) rightRed += p[0] != 20 ? 1 : 0;
-            rubbish += p[0] == 255 && p[1] == 0 && p[2] == 255 ? 1 : 0;
         }
-    const double brightness = got.empty() ? 1e9 : std::fabs(sumGot - sumRef) / (double(W) * H * 4);
+    // (the brightness: the region's mean against the result's, channel by channel; a stretch keeps it to a level)
+    for (UINT y = 0; y < 32; ++y)
+        for (UINT x = 0; x < 96; ++x) sumRaw += src[(size_t(y) * W + x) * 4] + src[(size_t(y) * W + x) * 4 + 2];
+    for (size_t i = 0; i + 3 < got.size(); i += 4) sumGot += got[i] + got[i + 2];
+    const double brightness = got.empty() ? 1e9 : std::fabs(sumGot / (double(W) * H) - sumRaw / (96.0 * 32.0));
     const int stretchErrors = errors("live mirror stretch");
-    const int stateWrong = uWrong(77);
-    const bool sok = made && live && drawn >= 6 && got.size() == src.size() && refWrong == 0 && leftBlue == 0 &&
-                     rightRed == 0 && rubbish == 0 && brightness < 0.5 && stretchErrors == 0;
+    const bool drewSaid = log_count("live mirror fix: drew:") > drew0;
+    const bool sok = live && drawn75 >= 6 && refWrong == 0 && leftBlue == 0 && rightRed == 0 && rubbishIn(got) == 0 &&
+                     brightness < 3.0 && stretchErrors == 0 && drewSaid;
     std::printf(
-        "d3d12 multiview gate live-mirror stretch: region %ux%u of %ux%u an eye, drawn=%llu, texels off the "
-        "reference=%d, left blue not 10=%d, right red not 20=%d, rubbish=%d, mean diff=%.3f, debug errors=%d -> %s\n",
-        lw, lh, kEye, kEye, static_cast<unsigned long long>(drawn), refWrong, leftBlue, rightRed, rubbish, brightness,
-        stretchErrors, sok ? "PASS" : "CHECK");
+        "d3d12 multiview gate live-mirror stretch: region 48x32 of 64x64 an eye, drawn=%llu, texels off the "
+        "reference=%d, left blue not 10=%d, right red not 20=%d, rubbish=%d, mean red+blue off the region's=%.2f, "
+        "debug errors=%d, drew line new=%d -> %s\n",
+        static_cast<unsigned long long>(drawn75), refWrong, leftBlue, rightRed, rubbishIn(got), brightness,
+        stretchErrors, drewSaid ? 1 : 0, sok ? "PASS" : "CHECK");
     check(sok, "live mirror: the region stretched over the whole, each eye its own, no rubbish, brightness kept");
-    const std::string drewLine = log_last_here("live mirror fix: drew:");
-    std::printf("d3d12 multiview gate live-mirror said: the first draw named=%d -> %s\n", drewLine.empty() ? 0 : 1,
-                !drewLine.empty() ? "PASS" : "CHECK");
-    check(!drewLine.empty(), "live mirror: its first draw is said");
+    const int stateWrong = uWrong(77);
     std::printf("d3d12 multiview gate live-mirror state: the game's dispatch after our pass, wrong texels=%d -> %s\n",
                 stateWrong, stateWrong == 0 ? "PASS" : "CHECK");
     check(stateWrong == 0, "live mirror: the game's pipeline and compute bindings are back after our pass");
     // Control of the state: our compute state left bound: the game's dispatch runs ours, its own texture not written.
     mv::live_mirror_keep_state_for_tests(true);
     mv::frame_from(g, 3.0, 0);
-    record(intoTarget, &whole, true, 91);
+    Rec kept = plain;
+    kept.k = 91;
+    record(kept);
     mv::live_mirror_keep_state_for_tests(false);
     errors("live mirror state control (expected)");
     const int keptWrong = uWrong(91);
     std::printf("d3d12 multiview gate live-mirror state control: our state left bound, wrong texels=%d -> %s\n",
                 keptWrong, keptWrong > 0 ? "FAIL as it must" : "CHECK");
     check(keptWrong > 0, "live mirror: the control: without the restore the game's dispatch goes wrong");
-    // The key off: the raw copy (control of the stretch: the rubbish shows).
-    mv::set_live_mirror_fix(false);
-    const uint64_t offDraws0 = mv::live_mirror_draws();
-    const bool liveOff = frames(0.75, 0.5, [&] { record(intoTarget, &whole, true, 77); });
-    const std::vector<uint8_t> raw = readTarget(target.Get());
-    const int offWrong = rawWrong(raw);
-    int offRubbish = 0;
-    for (size_t i = 0; i + 3 < raw.size(); i += 4) offRubbish += raw[i] == 255 && raw[i + 1] == 0 && raw[i + 2] == 255;
-    const bool offDrew = mv::live_mirror_draws() != offDraws0;
-    const bool saidOff = !log_last_here("live mirror fix: in force: off (ace_multiview_live_mirror_fix=0").empty();
-    mv::set_live_mirror_fix(true);
+    // The game's draw after our pass, its graphics state and pipeline set before the copy (no control: with our
+    // pipeline left bound the draw would run a compute pipeline, which D3D12 doesn't define; the dispatch's control
+    // above stands for the same restore).
+    Rec draw = plain;
+    draw.drawAfter = true;
+    draw.k = 120;
+    const uint64_t drawDraws0 = mv::live_mirror_draws();
+    mv::frame_from(g, 3.0, 0);
+    record(draw);
+    const int drawWrong = drawnWrong(120), drawErrors = errors("live mirror draw after");
+    const bool drawOk = mv::live_mirror_draws() > drawDraws0 && drawWrong == 0 && drawErrors == 0;
     std::printf(
-        "d3d12 multiview gate live-mirror key off: live=%d, drawn=%d, bytes off the raw copy=%d, said=%d -> %s\n",
-        liveOff ? 1 : 0, offDrew ? 1 : 0, offWrong, saidOff ? 1 : 0,
-        liveOff && !offDrew && offWrong == 0 && saidOff ? "PASS" : "CHECK");
-    check(liveOff && !offDrew && offWrong == 0 && saidOff, "live mirror: the key off gives the raw copy");
-    std::printf("d3d12 multiview gate live-mirror stretch control: the key off, rubbish texels=%d -> %s\n", offRubbish,
-                offRubbish > 0 ? "FAIL as it must" : "CHECK");
-    check(offRubbish > 0, "live mirror: the control: the game's raw copy shows the stale area");
-    // The launch size: the raw copy, nothing drawn.
-    mv::set_eye_region(1, 1);
-    const uint64_t fullDraws0 = mv::live_mirror_draws();
-    for (int i = 0; i < 6; ++i) mv::frame_from(g, 3.0, 0), record(intoTarget, &whole, true, 77);
-    const int fullWrong = rawWrong(readTarget(target.Get()));
-    const bool fullDrew = mv::live_mirror_draws() != fullDraws0;
-    std::printf("d3d12 multiview gate live-mirror launch size: drawn=%d, bytes off the raw copy=%d -> %s\n",
-                fullDrew ? 1 : 0, fullWrong, !fullDrew && fullWrong == 0 ? "PASS" : "CHECK");
-    check(!fullDrew && fullWrong == 0, "live mirror: at the launch size the game's copy goes as given");
-    std::printf("d3d12 multiview gate live-mirror launch size control: live, bytes off the raw copy=%d -> %s\n",
-                rawWrong(got), rawWrong(got) > 0 ? "FAIL as it must" : "CHECK");
-    // Each condition that leaves a copy alone, live: nothing drawn, the copy as given, its reason said. Control: the
-    // whole copy above, every condition met, drawn.
+        "d3d12 multiview gate live-mirror draw after: the game's draw after our pass, our pass ran=%d, wrong "
+        "texels=%d, debug errors=%d -> %s\n",
+        mv::live_mirror_draws() > drawDraws0 ? 1 : 0, drawWrong, drawErrors, drawOk ? "PASS" : "CHECK");
+    check(drawOk, "live mirror: the game's draw after our pass draws its own picture");
+    // The region from the image's write, not the copying list's: written at 48 x 32, then the region asked at
+    // 32 x 48 and a list with only the copy (the image as written a frame before). Control: against the new size.
+    mv::set_eye_region(0.5, 0.75);
+    Rec copyOnly = plain;
+    copyOnly.marker = false;
+    for (int i = 0; i < 4; ++i) {  // (the game's write each frame until the new size is drawn: then only the copy)
+        mv::frame_from(g, 3.0, 0);
+        if (mv::live_eyes_state().liveW == 32) break;
+        record(plain);
+    }
+    record(copyOnly);
+    const mv::LiveEyesState moved = mv::live_eyes_state();
+    const std::vector<uint8_t> fromImage = readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    const int asWritten = mirror_reference_wrong(fromImage, src, 48, 32);
+    const int asList = mirror_reference_wrong(fromImage, src, 32, 48);
+    const bool imageOk = moved.liveW == 32 && moved.liveH == 48 && asWritten == 0;
+    std::printf(
+        "d3d12 multiview gate live-mirror image region: the region now %ux%u, the image written at 48x32: off the "
+        "image's reference=%d -> %s\n",
+        moved.liveW, moved.liveH, asWritten, imageOk ? "PASS" : "CHECK");
+    check(imageOk, "live mirror: the region the image was written with, not the copying list's");
+    std::printf("d3d12 multiview gate live-mirror image region control: against the new size, off=%d -> %s\n", asList,
+                asList > 0 ? "FAIL as it must" : "CHECK");
+    check(asList > 0, "live mirror: the control: the new size's picture differs");
+    // A size change: the image written at 32 x 48 from here (its pattern for that size), the stretch with it.
+    std::vector<uint8_t> src2 = mirror_pattern(32, 48);
+    mirror_upload(r, image.Get(), src2, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const int drew1 = log_count("live mirror fix: drew:");
+    const bool live2 = frames(0.5, 0.75, 32, 48, [&] { record(plain); });
+    const std::vector<uint8_t> got2 = readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    const int ref2 = mirror_reference_wrong(got2, src2, 32, 48), old2 = mirror_reference_wrong(got2, src2, 48, 32);
+    const bool resized = live2 && ref2 == 0 && rubbishIn(got2) == 0 && log_count("live mirror fix: drew:") > drew1;
+    std::printf(
+        "d3d12 multiview gate live-mirror size change: region 32x48, off the reference=%d, rubbish=%d, drew line for "
+        "it=%d -> %s\n",
+        ref2, rubbishIn(got2), log_count("live mirror fix: drew:") > drew1 ? 1 : 0, resized ? "PASS" : "CHECK");
+    check(resized, "live mirror: a size change stretches the new region");
+    std::printf("d3d12 multiview gate live-mirror size change control: against the old size, off=%d -> %s\n", old2,
+                old2 > 0 ? "FAIL as it must" : "CHECK");
+    check(old2 > 0, "live mirror: the control: the old size's picture differs");
+    // Each case that leaves the copy as the game gave it, live: nothing drawn, the copy as given, its reason said in a
+    // new line (none for the mod not opted in). Control: the whole copy above, every condition met, drawn.
     struct Alone {
         const char* name;
-        const char* reason;
-        bool ok = false;
+        bool ok;
     };
     std::vector<Alone> alone;
     auto leftAlone = [&](const char* name, const char* reason, const std::function<void()>& rec,
                          const std::function<bool()>& asGiven) {
+        const int lines0 = log_count(reason ? reason : "live mirror fix: a copy left as it is");
         const uint64_t d0 = mv::live_mirror_draws();
-        const bool liveNow = frames(0.75, 0.5, rec);
+        const bool liveNow = frames(0.5, 0.75, 32, 48, rec);
         const bool none = mv::live_mirror_draws() == d0;
         const bool given = asGiven();
-        const bool said = log_count(reason) > 0;
+        const int lines = log_count(reason ? reason : "live mirror fix: a copy left as it is") - lines0;
+        const bool said = reason ? lines > 0 : lines == 0;
         const bool ok = liveNow && none && given && said;
-        std::printf("d3d12 multiview gate live-mirror left alone (%s): live=%d, drawn=%d, as given=%d, said=%d -> %s\n",
-                    name, liveNow ? 1 : 0, none ? 0 : 1, given ? 1 : 0, said ? 1 : 0, ok ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate live-mirror left alone (%s): live=%d, drawn=%d, as given=%d, %s=%d -> %s\n",
+                    name, liveNow ? 1 : 0, none ? 0 : 1, given ? 1 : 0, reason ? "new reason line" : "no line",
+                    said ? 1 : 0, ok ? "PASS" : "CHECK");
         check(ok, (std::string("live mirror: left alone: ") + name).c_str());
-        alone.push_back({name, reason, ok});
+        alone.push_back({name, ok});
     };
-    // (a part: the left half)
-    const D3D12_BOX half{0, 0, 0, kEye, H, 1};
+    auto targetRaw = [&] { return rawWrong(readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2) == 0; };
+    mv::live_mirror_opt_for_tests(false);
+    leftAlone("the mod not opted in", nullptr, [&] { record(plain); }, targetRaw);
+    mv::live_mirror_opt_for_tests(true);
+    mv::set_live_mirror_fix(false);
+    leftAlone("the key off", "in force: off (ace_multiview_live_mirror_fix=0", [&] { record(plain); }, targetRaw);
+    mv::set_live_mirror_fix(true);
+    Rec inRuntime = plain;
+    inRuntime.runtime = true;
     leftAlone(
-        "a part of the source", "a copy left as it is: a part of the source",
-        [&] { record(intoTarget, &half, true, 77); },
+        "inside a call into the runtime", "a copy left as it is: recorded inside a call into the OpenXR runtime",
+        [&] { record(inRuntime); }, targetRaw);
+    ComPtr<ID3D12CommandAllocator> runtimeAlloc;
+    ComPtr<ID3D12GraphicsCommandList> runtimeList;
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&runtimeAlloc));
+    mv::runtime_call(true);  // (as a runtime makes its lists inside xrCreateSession)
+    if (runtimeAlloc)
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, runtimeAlloc.Get(), nullptr,
+                                    IID_PPV_ARGS(&runtimeList));
+    mv::runtime_call(false);
+    if (runtimeList) {
+        runtimeList->Close();
+        Rec onRuntimeList = plain;
+        onRuntimeList.list = runtimeList.Get();
+        onRuntimeList.alloc = runtimeAlloc.Get();
+        leftAlone(
+            "a list made inside a call into the runtime",
+            "a copy left as it is: on a list made inside a call into the OpenXR runtime",
+            [&] { record(onRuntimeList); }, targetRaw);
+    }
+    // (no fresh write here: the two gates above wrote the image only inside the runtime's call or on its list)
+    leftAlone(
+        "no write into the image seen", "a copy left as it is: no write of the game's into the image seen",
+        [&] { record(copyOnly); }, targetRaw);
+    const D3D12_BOX half{0, 0, 0, kEye, H, 1};
+    Rec part = plain;
+    part.box = &half;
+    leftAlone(
+        "a part of the source", "a copy left as it is: a part of the source", [&] { record(part); },
         [&] {
-            const std::vector<uint8_t> px = readTarget(target.Get());
-            int n = px.size() == src.size() ? 0 : 1;
+            const std::vector<uint8_t> px = readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            int n = px.size() == src2.size() ? 0 : 1;
             for (UINT y = 0; y < H && !n; ++y)
-                n += std::memcmp(&px[size_t(y) * W * 4], &src[size_t(y) * W * 4], kEye * 4) ? 1 : 0;
+                n += std::memcmp(&px[size_t(y) * W * 4], &src2[size_t(y) * W * 4], kEye * 4) ? 1 : 0;
             return n == 0;
         });
-    // (a larger destination)
     ComPtr<ID3D12Resource> wide =
         mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UNORM, 2 * W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
-    D3D12_TEXTURE_COPY_LOCATION intoWide{wide.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    leftAlone(
-        "another size", "a copy left as it is: its destination isn't the source's size",
-        [&] { record(intoWide, &whole, true, 77); },
-        [&] {
-            const std::vector<uint8_t> px = readTarget(wide.Get());
-            int n = px.size() == size_t(2) * src.size() ? 0 : 1;
-            for (UINT y = 0; y < H && !n; ++y)
-                n += std::memcmp(&px[size_t(y) * 2 * W * 4], &src[size_t(y) * W * 4], W * 4) ? 1 : 0;
-            return n == 0;
-        });
-    // (a readback: a buffer footprint)
+    if (wide) {
+        D3D12_TEXTURE_COPY_LOCATION intoWide{wide.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        Rec wider = plain;
+        wider.into = &intoWide;
+        leftAlone(
+            "another size", "a copy left as it is: its destination isn't the source's size", [&] { record(wider); },
+            [&] {
+                const std::vector<uint8_t> px = readBack(wide.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+                int n = px.size() == size_t(2) * src2.size() ? 0 : 1;
+                for (UINT y = 0; y < H && !n; ++y)
+                    n += std::memcmp(&px[size_t(y) * 2 * W * 4], &src2[size_t(y) * W * 4], W * 4) ? 1 : 0;
+                return n == 0;
+            });
+    }
     const D3D12_RESOURCE_DESC id = image->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT64 total = 0;
@@ -415,54 +661,97 @@ RWTexture2D<float4> u : register(u0);
     ComPtr<ID3D12Resource> rb;
     r.device->CreateCommittedResource(&rbh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                       IID_PPV_ARGS(&rb));
-    D3D12_TEXTURE_COPY_LOCATION intoBuffer{rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-    intoBuffer.PlacedFootprint = fp;
-    leftAlone(
-        "a readback buffer", "a copy left as it is: a side is a buffer footprint",
-        [&] { record(intoBuffer, &whole, true, 77); },
-        [&] {
-            uint8_t* m = nullptr;
-            if (!rb || FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&m)))) return false;
-            int n = 0;
-            for (UINT y = 0; y < H; ++y)
-                n += std::memcmp(m + fp.Offset + size_t(y) * fp.Footprint.RowPitch, &src[size_t(y) * W * 4], W * 4) ? 1
-                                                                                                                    : 0;
-            rb->Unmap(0, nullptr);
-            return n == 0;
-        });
-    // (no heap with our tail set on the list)
+    if (rb) {
+        D3D12_TEXTURE_COPY_LOCATION intoBuffer{rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        intoBuffer.PlacedFootprint = fp;
+        Rec readback = plain;
+        readback.into = &intoBuffer;
+        leftAlone(
+            "a readback buffer", "a copy left as it is: a side is a buffer footprint", [&] { record(readback); },
+            [&] {
+                uint8_t* m = nullptr;
+                if (FAILED(rb->Map(0, nullptr, reinterpret_cast<void**>(&m)))) return false;
+                int n = 0;
+                for (UINT y = 0; y < H; ++y)
+                    n += std::memcmp(m + fp.Offset + size_t(y) * fp.Footprint.RowPitch, &src2[size_t(y) * W * 4], W * 4)
+                             ? 1
+                             : 0;
+                rb->Unmap(0, nullptr);
+                return n == 0;
+            });
+    }
+    Rec noHeap = plain;
+    noHeap.heaps = false;
     leftAlone(
         "no heap with our tail", "a copy left as it is: no shader-visible heap with a tail of ours",
-        [&] { record(intoTarget, &whole, false, 77); }, [&] { return rawWrong(readTarget(target.Get())) == 0; });
-    // (a format our pass doesn't view: UINT)
+        [&] { record(noHeap); }, targetRaw);
+    // (a format our pass doesn't view: UINT; that image written by the game's copy into it, its region recorded there)
     ComPtr<ID3D12Resource> uimage =
-                               mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST),
-                           utarget =
-                               mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (uimage) mirror_upload(r, uimage.Get(), src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const int uKey = 1;
-    ID3D12Resource* const uchain = uimage.Get();
-    mv::swapchain_images(&uKey, &uchain, 1);
-    D3D12_TEXTURE_COPY_LOCATION intoU{utarget.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    leftAlone(
-        "a format it can't view", "a copy left as it is: a format our pass can't view",
-        [&] { record(intoU, &whole, true, 77, uimage.Get()); },
-        [&] { return rawWrong(readTarget(utarget.Get())) == 0; });
-    mv::swapchain_gone(&uKey);
-    // (the destination a swapchain image itself; last: the target is one from here)
-    const int tKey = 2;
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12Resource> ufrom =
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12Resource> utarget =
+        mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (uimage && ufrom && utarget) {
+        mirror_upload(r, ufrom.Get(), src2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const int uKey = 1;
+        ID3D12Resource* const uchain = uimage.Get();
+        mv::swapchain_images(&uKey, &uchain, 1);
+        D3D12_TEXTURE_COPY_LOCATION intoU{utarget.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            intoUimage{uimage.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            fromU{ufrom.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        bool readable = false;
+        auto uframe = [&] {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            if (readable) {
+                b.Transition = {uimage.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+                r.list->ResourceBarrier(1, &b);
+            }
+            r.list->CopyTextureRegion(&intoUimage, 0, 0, 0, &fromU, nullptr);  // (the game's write into the image)
+            b.Transition = {uimage.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(1, &b);
+            readable = true;
+            D3D12_TEXTURE_COPY_LOCATION at{uimage.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            r.list->CopyTextureRegion(&intoU, 0, 0, 0, &at, &whole);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        leftAlone("a format it can't view", "a copy left as it is: a format our pass can't view", uframe,
+                  [&] { return rawWrong(readBack(utarget.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2) == 0; });
+        mv::swapchain_gone(&uKey);
+    }
+    const int tKey = 2;  // (last: the target is a swapchain image from here)
     ID3D12Resource* const tchain = target.Get();
     mv::swapchain_images(&tKey, &tchain, 1);
     leftAlone(
-        "into a swapchain image", "a copy left as it is: its destination is a swapchain image",
-        [&] { record(intoTarget, &whole, true, 77); }, [&] { return rawWrong(readTarget(target.Get())) == 0; });
+        "into a swapchain image", "a copy left as it is: its destination is a swapchain image", [&] { record(plain); },
+        targetRaw);
     mv::swapchain_gone(&tKey);
+    // The launch size: the copy as given, nothing drawn, nothing said.
+    mv::set_eye_region(1, 1);
+    const uint64_t fullDraws0 = mv::live_mirror_draws();
+    for (int i = 0; i < 6; ++i) mv::frame_from(g, 3.0, 0), record(plain);
+    const int fullWrong = rawWrong(readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2);
+    const bool fullDrew = mv::live_mirror_draws() != fullDraws0;
+    std::printf("d3d12 multiview gate live-mirror launch size: drawn=%d, bytes off the raw copy=%d -> %s\n",
+                fullDrew ? 1 : 0, fullWrong, !fullDrew && fullWrong == 0 ? "PASS" : "CHECK");
+    check(!fullDrew && fullWrong == 0, "live mirror: at the launch size the game's copy goes as given");
+    const int liveRaw = rawWrong(got2, src2);
+    std::printf("d3d12 multiview gate live-mirror launch size control: live, bytes off the raw copy=%d -> %s\n",
+                liveRaw, liveRaw > 0 ? "FAIL as it must" : "CHECK");
+    check(liveRaw > 0, "live mirror: the control: while live the result isn't the raw copy");
     std::printf(
         "d3d12 multiview gate live-mirror left alone control: the whole copy, every condition met, drawn=%llu -> %s\n",
-        static_cast<unsigned long long>(drawn), drawn > 0 ? "FAIL as it must" : "CHECK");
+        static_cast<unsigned long long>(drawn75), drawn75 > 0 ? "FAIL as it must" : "CHECK");
+    check(drawn75 > 0, "live mirror: the control: the whole copy with every condition met is drawn");
     bool aloneOk = true;
     for (const Alone& a : alone) aloneOk = aloneOk && a.ok;
-    if (!sok || stateWrong || !aloneOk || offWrong || fullWrong) log_print("d3d12 multiview: live mirror fix", logAt);
+    if (!sok || stateWrong || !drawOk || !imageOk || !resized || !aloneOk || fullWrong)
+        log_print("d3d12 multiview: live mirror fix", logAt);
     errors("live mirror left alone");
     mv::swapchain_gone(&chainKey);
     mv::set_live_constants({});
@@ -471,6 +760,7 @@ RWTexture2D<float4> u : register(u0);
     mv::set_focus_textures(false);
     mv::frame_from(g, 1.0, 0);
     mv::live_eyes_settle(30);
+    mv::live_mirror_opt_for_tests(false);
     mv::live_eyes_for_tests(false);
 }
 

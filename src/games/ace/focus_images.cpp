@@ -1935,6 +1935,8 @@ public:
             // Live eyes (the player's [experiment] ace_multiview_live_eyes decides): the periphery live, downward from
             // the launch size; held by live_eyes_hold until ACE's own passes are resized.
             start.liveEyes = reaches(t, &SqvfrD3D12MultiView::drawn_eye_region) ? 1 : 0;
+            // ACE's spectator mirror copies its submitted eye image whole: the core stretches the live region there.
+            start.liveMirror = start.liveEyes;
             // Frame generation's inputs from the core (its eyes' at ACE's DLSS call through our observer, focus_aa_dlss,
             // or at ACE's FSR dispatch through the FSR hook's, ace_focus_fsr: the focus views' from focus_aa).
             const char* eyesMissing = ace::framegen_eyes_missing(focusDlss, nvidia_adapter_present(),

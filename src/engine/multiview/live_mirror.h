@@ -11,11 +11,30 @@ namespace impl {
 
 // [experiment] ace_multiview_live_mirror_fix (live, 1 by default).
 extern std::atomic<bool> liveMirrorFix;
-// While live, the game's whole copy of a submitted swapchain image into a texture of that size (its desktop mirror)
-// replaced in `l` by our pass: the live region stretched over the whole. True: done (the game's copy not issued);
-// false: the game's copy goes as given (each reason said once).
+// For a mod that opted in (Options::liveMirror), while live: the game's whole copy of a submitted swapchain image into
+// a texture of that size (its desktop mirror) replaced in `l` by our pass, the image's region stretched over the
+// whole. True: done (the game's copy not issued); false: the game's copy goes as given (each reason said once).
 bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                       const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box);
+
+// The region each swapchain image is written with: a draw into it (`chainTarget`, the first render target bound) or a
+// copy into it records the writing list's region and the frame (submitted_image_region; the mirror fix's source).
+ID3D12Resource* live_chain_target(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts);
+void live_image_written(List* l, ListState& s, ID3D12Resource* image);
+void live_image_copied(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst,
+                       const D3D12_TEXTURE_COPY_LOCATION* src);
+struct LiveImageRegion {
+    LiveEyes le;  // (the launch size: le.w, le.h 0)
+    uint64_t frame = 0;
+};
+bool live_image_region(const void* image, LiveImageRegion& out);  // (this frame or the last only)
+
+// A list made inside a call into the runtime (runtime_call): never taken for the game's.
+void live_mirror_list_made(const void* list);
+// The game's submissions: the lists that recorded our pass go to one queue only (two: the pass off for the session).
+void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
+// A session's device: our pass's objects of another device let go.
+void live_mirror_reset_for(ID3D12Device* d);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12
