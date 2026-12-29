@@ -378,6 +378,9 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced/hooks.cpp src/layer/framegen_paced/engine.cpp src/layer/framegen_paced/chains.cpp
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
+  src/layer/framegen_paced_d3d12/hooks.cpp src/layer/framegen_paced_d3d12/engine.cpp
+  src/layer/framegen_paced_d3d12/chains.cpp src/layer/framegen_paced_d3d12/presenter.cpp
+  src/layer/framegen_paced_d3d12/queue.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
   src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/mirror/mirror_thread.cpp
   src/layer/fixed_output.cpp
@@ -1327,6 +1330,15 @@ foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_prese
   target_link_libraries(${_paced} PRIVATE sim_qvfr_layer)
 endforeach()
 target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini")
+# Its D3D12 twin ([experiment] framegen_engine_d3d12, layer/framegen_paced_d3d12/): its rules without a device
+# (tests/framegen_paced_d3d12_test.cpp), and the whole on a WARP device with the debug layer against a fake D3D12 runtime
+# in real time, each check with its planted defect (tests/framegen_paced_d3d12_presenter_test.cpp).
+foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test)
+  sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
+  target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(${_paced12} PRIVATE sim_qvfr_layer)
+endforeach()
 # Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
 # eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
@@ -2529,7 +2541,8 @@ endforeach()
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # - framegen_paced_presenter_test plays a 50 Hz game and headset in real time and counts the refreshes that repeat a frame.
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
-set_tests_properties(load_test turbo_test framegen_paced_presenter_test PROPERTIES RUN_SERIAL TRUE)
+set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
+  PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2537,7 +2550,7 @@ set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
-  framegen_paced_warp_test framegen_paced_presenter_test
+  framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test

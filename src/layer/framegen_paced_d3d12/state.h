@@ -1,0 +1,238 @@
+// The D3D12 paced frame generator's state, shared by its files: engine.cpp (the session, the game's frame calls, the
+// conditions, the log), chains.cpp (the stand-ins), presenter.cpp (the thread that sends the runtime its frames),
+// queue.cpp (our queue and the game queue's fence).
+//
+// The copy of the layers is ported from Sim-QVFR (layer/framegen.cpp), the rest from AMS2 QVFR (src/proxy/framegen.cpp),
+// PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+#pragma once
+
+#include "layer/framegen_paced_d3d12/engine.h"
+
+#include <windows.h>
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "layer/framegen_paced/clocks.h"
+#include "layer/framegen_paced/early_wait.h"
+#include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced_d3d12/queue.h"
+#include "layer/framegen_paced_d3d12/rules.h"
+#include "log.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12 {
+
+using framegen_paced::clock_ns;
+using framegen_paced::EarlyWait;
+using framegen_paced::ms_of;
+using framegen_paced::Pace;
+using framegen_paced::Span;
+using Microsoft::WRL::ComPtr;
+
+inline constexpr int kImages = 2;  // stand-ins of a swapchain: the one shown and the one being made (design section 2)
+
+// A swapchain made above. Its runtime images stay with the presenter; what is above draws into stand-ins.
+struct Chain {
+    XrSwapchain h = XR_NULL_HANDLE;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t width = 0, height = 0, slices = 1;
+    bool shared = true;  // false: a depth swapchain, its stand-ins the game's alone and never shown
+    D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_RENDER_TARGET;  // a stand-in's state between the game's uses
+    struct Image {
+        ComPtr<ID3D12Resource> res;
+        uint64_t content = 0;  // counts what was drawn into the swapchain
+        uint64_t read = 0;     // our queue's value of the last copy out of it
+    };
+    std::vector<Image> images;
+    int acquired = -1, released = -1, published = -1;  // published: in the last frame handed over
+    uint64_t contents = 0;
+    uint64_t bytes = 0;
+    // The presenter's.
+    std::vector<ID3D12Resource*> real;
+    uint32_t realMips = 1;
+    uint64_t shown = 0;   // the content in the last image given to the runtime
+    bool filled = false;  // one was given
+};
+using ChainPtr = std::shared_ptr<Chain>;
+
+// The layers of a frame of the game. Of the chained structures only a layer's colour scale is carried: the others
+// describe the game's own frame.
+struct Kept {
+    struct Layer {
+        union {
+            XrCompositionLayerBaseHeader header;
+            XrCompositionLayerProjection projection;
+            XrCompositionLayerQuad quad;
+            XrCompositionLayerCylinderKHR cylinder;
+            XrCompositionLayerEquirect2KHR equirect;
+        };
+        std::vector<XrCompositionLayerProjectionView> views;
+        XrCompositionLayerColorScaleBiasKHR scaleBias{};
+        Layer() : projection{} {}
+    };
+    XrFrameEndInfo info{};
+    std::vector<Layer> layers;
+    std::vector<const XrCompositionLayerBaseHeader*> headers;
+
+    Kept() = default;
+    Kept(const Kept&) = delete;  // its layers point into it
+    Kept& operator=(const Kept&) = delete;
+
+    bool copy(const XrFrameEndInfo& from);  // false: a layer of a type it does not know was left out
+    template <class F>
+    void each_chain(F&& f) const {
+        for (const Layer& l : layers) {
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_QUAD) f(l.quad.subImage.swapchain);
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) f(l.cylinder.subImage.swapchain);
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR) f(l.equirect.subImage.swapchain);
+            for (const auto& v : l.views) f(v.subImage.swapchain);
+        }
+    }
+    bool uses(XrSpace space) const {
+        return std::any_of(layers.begin(), layers.end(), [&](const Layer& l) { return l.header.space == space; });
+    }
+};
+
+// A frame of the game, handed to the presenter.
+struct Frame {
+    struct Use {
+        ChainPtr chain;
+        int image = 0;
+    };
+    uint64_t done = 0;  // the game queue's fence value once it is drawn
+    Pace::Frame at;
+    Kept kept;
+    std::vector<Use> uses;
+    int64_t ready = 0;  // the slot it was found finished in before it was due, 0: not before
+};
+using FramePtr = std::shared_ptr<Frame>;
+
+struct Stats {
+    uint64_t refreshes = 0, lost = 0, gaps = 0;
+    uint64_t fresh = 0, again = 0, empty = 0, unseenRefreshes = 0;
+    uint64_t game = 0, late = 0, unseen = 0, mismatched = 0;
+    uint64_t endErrors = 0, discarded = 0, copyFailed = 0;
+    uint64_t gameWaits = 0;  // GPU waits put on the game's queue: always 0 in play
+    Span copyCpu, copyGpu, queueDelay, end, begin, interval, held, imageWait, pickWait;
+};
+
+struct Session {
+    XrSession h = XR_NULL_HANDLE;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> gameQueue;  // the game's, as its binding had it
+    OurQueue ours;
+    GameFence gameFence;
+    std::thread thread;
+    EarlyWait early;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+    // Under g.m; `changed` on a slot, a frame taken, a stand-in freed, the end.
+    std::condition_variable changed;
+    bool running = false, quit = false;
+    XrResult error = XR_SUCCESS;    // the runtime ended the frame loop with it
+    XrResult refused = XR_SUCCESS;  // of an xrEndFrame, for the game's next one
+    bool shouldRender = false;
+    Pace pace;
+    std::vector<ChainPtr> chains, goneChains;  // gone: destroyed above, a frame may still use them
+    std::vector<XrSpace> goneSpaces;
+    std::deque<FramePtr> pending;
+    FramePtr current;
+    struct Started {  // a frame the game was let into
+        Pace::Frame at;
+        bool shouldRender = false;
+    };
+    std::deque<Started> waited;  // not begun yet
+    Started in;                  // begun, not ended yet
+    bool inOpen = false;
+    uint64_t memoryBytes = 0;  // the stand-ins booked
+    QueueDelay delay;          // the presenter's
+
+    // The presenter's thread.
+    bool stuck = false;
+    int endLogs = 0;
+    DWORD waitThread = 0, beginThread = 0, imageThread = 0;  // the game's, for the log
+
+    ~Session() {
+        if (done) CloseHandle(done);
+        if (timer) CloseHandle(timer);
+    }
+    ChainPtr of(XrSwapchain chain) const {
+        for (const ChainPtr& c : chains)
+            if (c->h == chain) return c;
+        return nullptr;
+    }
+    template <class F>
+    bool any_frame(F&& f) const {
+        return (current && f(*current)) ||
+               std::any_of(pending.begin(), pending.end(), [&](const FramePtr& p) { return f(*p); });
+    }
+    bool uses(const Chain* c, int image) const {
+        return any_frame([&](const Frame& f) {
+            return std::any_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) {
+                return u.chain.get() == c && (image < 0 || u.image == image);
+            });
+        });
+    }
+    // The game's side of a chain's stand-ins (rules.h). Under g.m.
+    std::vector<StandIn> stand_ins(const Chain& c) const {
+        std::vector<StandIn> out(c.images.size());
+        for (int i = 0; i < (int)c.images.size(); ++i)
+            out[i] = {uses(&c, i), i == c.published && c.images.size() > 1, c.images[i].read};
+        return out;
+    }
+};
+using SessionPtr = std::shared_ptr<Session>;
+
+struct State {
+    std::mutex m;
+    Api api;
+    SessionPtr s;         // the one on our queue
+    SessionPtr released;  // ended; it goes after the runtime's session
+    bool armed = false;
+    bool memory = true;
+    Block shown = Block::Off;
+    double windowMs = 0;
+    bool windowOn = false;
+    Stats stats;
+    XrTime realTime = 0;  // the game's last frame
+    Faults faults;
+};
+extern State& g;                     // never destroyed: a thread may outlive the DLL's statics
+extern std::atomic<bool> abandoned;  // a presenter never came back from the runtime
+extern std::atomic<uint64_t> shownTotal;
+
+Settings settings();
+
+template <class F>
+bool protect(const char* where, F&& f) {
+    unsigned long code = 0;
+    __try {
+        f();
+        return true;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        logf("framegen paced d3d12: ERROR: exception 0x%08lX (%s)", code, where);
+        return false;
+    }
+}
+
+void present(SessionPtr held);
+void stop(const SessionPtr& s, const char* where);
+void bury(Session& s, const Api& api, bool all);
+SessionPtr own(XrSession session);
+SessionPtr own();
+// The log's window, once a second (engine.cpp). Under g.m.
+void log_window(bool always = false);
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12

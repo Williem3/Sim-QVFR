@@ -1,0 +1,464 @@
+// The D3D12 paced frame generator: the session on our queue, the game's frame calls answered in the runtime's place, the
+// conditions and the log. See engine.h; state.h names the other parts.
+//
+// Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#include "layer/framegen_paced_d3d12/engine.h"
+
+#include <dxgi1_4.h>
+
+#include <utility>
+
+#include "layer/framegen_paced_d3d12/state.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12 {
+
+State& g = *new State;
+std::atomic<bool> abandoned{false};
+std::atomic<uint64_t> shownTotal{0};
+
+namespace {
+
+constexpr size_t kPendingMax = 8;
+constexpr double kLogMs = 1000;             // the log's window: one line a second
+constexpr int64_t kHoldNs = 2'000'000'000;  // xrBeginFrame for a free stand-in at most; then the game goes on
+constexpr int kMismatchLogs = 5;
+constexpr double kMemoryShare = 0.85;   // of the card's budget: the stand-ins only below it
+constexpr double kPlannedFactor = 2.2;  // the stand-ins of every chain against the output's at the recommended size
+                                        // (design section 6: 151-231 MB against 107 at 2888x2320)
+
+std::mutex settingsMutex;
+Settings now;
+std::atomic<int> framesPerGameFrame{1};
+std::atomic<uint64_t> gameTotal{0};
+std::atomic<int64_t> refreshNs{0};
+std::atomic<int> mismatchLogs{0};
+
+double now_ms() {
+    return ms_of(clock_ns());
+}
+
+bool copy_layer(const XrCompositionLayerBaseHeader& from, Kept::Layer& to) {
+    switch (from.type) {
+        case XR_TYPE_COMPOSITION_LAYER_PROJECTION:
+            to.projection = reinterpret_cast<const XrCompositionLayerProjection&>(from);
+            to.views.assign(to.projection.views, to.projection.views + to.projection.viewCount);
+            for (auto& v : to.views) v.next = nullptr;
+            to.projection.views = to.views.data();
+            return true;
+        case XR_TYPE_COMPOSITION_LAYER_QUAD:
+            to.quad = reinterpret_cast<const XrCompositionLayerQuad&>(from);
+            return true;
+        case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+            to.cylinder = reinterpret_cast<const XrCompositionLayerCylinderKHR&>(from);
+            return true;
+        case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR:
+            to.equirect = reinterpret_cast<const XrCompositionLayerEquirect2KHR&>(from);
+            return true;
+        default:
+            return false;
+    }
+}
+
+void show(Block b) {
+    if (b == g.shown) return;
+    g.shown = b;
+    logf("framegen paced d3d12: %s", block_text(b));
+}
+
+// Before a frame of the game. Under g.m.
+void settle() {
+    if (g.windowMs == 0) g.windowMs = now_ms();
+    Guards c;
+    c.wanted = settings().on;
+    c.failed = abandoned;
+    c.memory = g.memory;
+    c.started = g.realTime != 0;
+    const Block b = decide(c);
+    show(b);
+    g.armed = b == Block::None;
+    g.windowOn |= g.armed;
+    framesPerGameFrame = g.armed ? 2 : 1;
+    log_window();
+}
+
+// The frame's swapchains. Under g.m. False: a layer shows a swapchain without an image.
+bool take_uses(Session& s, Frame& f) {
+    bool whole = true;
+    f.kept.each_chain([&](XrSwapchain h) {
+        const ChainPtr c = s.of(h);
+        if (!c || !c->shared || c->released < 0) {
+            whole = false;
+            f.kept.info.layerCount = 0;
+            return;
+        }
+        c->published = c->released;
+        if (std::none_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) { return u.chain == c; }))
+            f.uses.push_back({c, c->released});
+    });
+    return whole;
+}
+
+// The card's memory now, MB: false where the driver doesn't say.
+bool card_memory(ID3D12Device* device, double& usedMb, double& budgetMb) {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter3> adapter;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+        return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget) return false;
+    usedMb = (double)info.CurrentUsage / 1e6;
+    budgetMb = (double)info.Budget / 1e6;
+    return true;
+}
+
+// What the stand-ins of a session will take, from the headset's recommended eye size: MB, 0 not known.
+double planned_mb(XrInstance instance, XrSystemId system) {
+    if (!g.api.viewConfigurationViews) return 0;
+    uint32_t n = 0;
+    XrViewConfigurationView v[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    if (XR_FAILED(
+            g.api.viewConfigurationViews(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, v)) ||
+        n != 2)
+        return 0;
+    const double eyes = 4.0 * ((double)v[0].recommendedImageRectWidth * v[0].recommendedImageRectHeight +
+                               (double)v[1].recommendedImageRectWidth * v[1].recommendedImageRectHeight);
+    return kPlannedFactor * kImages * eyes / 1e6;
+}
+
+}  // namespace
+
+Settings settings() {
+    std::lock_guard lock(settingsMutex);
+    return now;
+}
+
+void set_settings(const Settings& to) {
+    std::lock_guard lock(settingsMutex);
+    now = to;
+}
+
+void set_faults(const Faults& f) {
+    std::lock_guard lock(g.m);
+    g.faults = f;
+}
+
+Block decide(const Guards& c) {
+    if (!c.wanted) return Block::Off;
+    if (c.failed) return Block::Failed;
+    if (!c.memory) return Block::NoMemory;
+    if (!c.started) return Block::Starting;
+    return Block::None;
+}
+
+const char* block_text(Block b) {
+    switch (b) {
+        case Block::None:
+            return "on: the game at half the refresh, each of its frames shown twice";
+        case Block::Off:
+            return "off ([experiment] framegen=0): the game's frames are shown as they are";
+        case Block::Starting:
+            return "waiting for the session's first frame";
+        case Block::Failed:
+            return "off until the game restarts: the runtime did not give a frame call back";
+        case Block::NoMemory:
+            return "off: not enough graphics memory for frame generation; the game at its own rate";
+    }
+    return "off";
+}
+
+void set_api(const Api& api) {
+    std::lock_guard lock(g.m);
+    g.api = api;
+}
+
+SessionPtr own(XrSession session) {
+    std::lock_guard lock(g.m);
+    return g.s && g.s->h == session ? g.s : nullptr;
+}
+SessionPtr own() {
+    std::lock_guard lock(g.m);
+    return g.s;
+}
+
+void log_window(bool always) {
+    const double at = now_ms();
+    const double sec = (at - g.windowMs) / 1000.0;
+    if (sec * 1000 < kLogMs && !always) return;
+    g.windowMs = at;
+    const bool on = std::exchange(g.windowOn, false);
+    const Stats s = std::exchange(g.stats, Stats{});
+    if (!s.refreshes && !s.game) return;
+    using U = unsigned long long;
+    logf(
+        "framegen paced d3d12: %s, %.1f s: game %llu frames (%.1f/s), refreshes %llu: new %llu, again %llu, empty "
+        "%llu, "
+        "headset off %llu, lost %llu, gaps %llu; late %llu, never shown %llu, records not matching %llu",
+        on ? "each frame twice" : "the game's own rate", sec, (U)s.game, (double)s.game / sec, (U)s.refreshes,
+        (U)s.fresh, (U)s.again, (U)s.empty, (U)s.unseenRefreshes, (U)s.lost, (U)s.gaps, (U)s.late, (U)s.unseen,
+        (U)s.mismatched);
+    logf(
+        "framegen paced d3d12: the game: held to its pace %.2f / %.2f ms, held in begin %.2f / %.2f, longest image "
+        "wait "
+        "%.2f ms; the presenter: pick wait %.2f / %.2f, copy CPU %.2f / %.2f, GPU %.2f / %.2f, our queue submit to "
+        "start "
+        "%.2f / %.2f ms, xrBeginFrame %.2f / %.2f, xrEndFrame %.2f / %.2f (average / longest); refused %llu, discarded "
+        "%llu, copies failed %llu; game queue waits %llu",
+        s.interval.average(), ms_of(s.interval.max), s.held.average(), ms_of(s.held.max), ms_of(s.imageWait.max),
+        s.pickWait.average(), ms_of(s.pickWait.max), s.copyCpu.average(), ms_of(s.copyCpu.max), s.copyGpu.average(),
+        ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
+        s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.gameWaits);
+    if (g.s)
+        logf("framegen paced d3d12: threads: waits on %lu, begins and ends on %lu, images on %lu; lead %d slots",
+             g.s->waitThread, g.s->beginThread, g.s->imageThread, g.s->pace.lead());
+}
+
+// ---------------------------------------------------------------- the session
+
+bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreateInfo* info, XrSession* session,
+                    const char*& why) {
+    session_gone();
+    const XrGraphicsBindingD3D12KHR* binding = nullptr;
+    if (info && info->next &&
+        static_cast<const XrBaseInStructure*>(info->next)->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR)
+        binding = static_cast<const XrGraphicsBindingD3D12KHR*>(info->next);
+    why = !binding || !binding->device || !binding->queue ? "the game is not Direct3D 12"
+          : !g.api.complete()                             ? "the runtime lacks a function it needs"
+          : abandoned                                     ? block_text(Block::Failed)
+                                                          : nullptr;
+    if (why) return false;
+    if (binding->queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        why = "the game's queue in the binding is not a DIRECT one";
+        return false;
+    }
+    double usedMb = 0, budgetMb = 0;
+    const double plannedMb = planned_mb(instance, system);
+    if (card_memory(binding->device, usedMb, budgetMb)) {
+        const bool fits = usedMb + plannedMb <= kMemoryShare * budgetMb;
+        logf("framegen paced d3d12: memory: about %.0f MB of ours planned, %.0f of %.0f MB used, %.0f%% the limit: %s",
+             plannedMb, usedMb, budgetMb, 100 * kMemoryShare, fits ? "fits" : "not enough");
+        if (!fits) {
+            why = "not enough graphics memory";
+            return false;
+        }
+    } else {
+        logf("framegen paced d3d12: memory: the driver gives no budget; about %.0f MB of ours planned", plannedMb);
+    }
+    const auto s = std::make_shared<Session>();
+    s->device = binding->device;
+    s->gameQueue = binding->queue;
+    if (!s->ours.open(binding->device, why) || !s->gameFence.open(binding->device)) {
+        if (!why) why = "the game queue's fence could not be made";
+        return false;
+    }
+    XrGraphicsBindingD3D12KHR ours = *binding;
+    ours.queue = s->ours.get();
+    XrSessionCreateInfo ci = *info;
+    ci.next = &ours;
+    const XrResult r = g.api.createSession(instance, &ci, session);
+    if (XR_FAILED(r)) {
+        logf("framegen paced d3d12: the runtime refused our own queue in the session binding (%d)", (int)r);
+        why = "the runtime refused our own queue in the session binding";
+        return false;
+    }
+    s->h = *session;
+    logf("framegen paced d3d12: session on our own queue (DIRECT, high priority) on the game's device");
+    std::lock_guard lock(g.m);
+    g.s = s;
+    g.memory = true;
+    return true;
+}
+
+bool owns(XrSession session) {
+    return own(session) != nullptr;
+}
+
+void session_begun(XrSession session) {
+    const SessionPtr s = own(session);
+    if (!s || s->thread.joinable()) return;
+    std::lock_guard lock(g.m);
+    s->quit = false;
+    s->running = true;
+    s->error = XR_SUCCESS;
+    s->waited.clear();
+    s->thread = std::thread(present, s);
+}
+
+void session_ending(XrSession session) {
+    stop(own(session), "xrEndSession");
+    framesPerGameFrame = 1;
+}
+
+void session_gone() {
+    const SessionPtr s = own();
+    if (!s) return;
+    stop(s, "the end of the session");
+    const bool alone = !abandoned;
+    if (alone) {
+        s->ours.close();
+        bury(*s, g.api, true);
+    }
+    std::lock_guard lock(g.m);
+    log_window(true);
+    g.s = nullptr;
+    if (alone) {
+        s->pending.clear();
+        s->current = nullptr;
+        s->chains.clear();
+        g.released = s;
+    }
+    g.armed = false;
+    g.realTime = 0;
+    framesPerGameFrame = 1;
+}
+
+void session_released() {
+    std::lock_guard lock(g.m);
+    g.released = nullptr;
+}
+
+// ---------------------------------------------------------------- the game's frame calls
+
+XrResult wait_frame(XrSession session, XrFrameState* state) {
+    const SessionPtr s = own(session);
+    if (!s) return XR_ERROR_HANDLE_INVALID;
+    if (!state) return XR_ERROR_VALIDATION_FAILURE;
+    std::unique_lock lock(g.m);
+    settle();
+    s->waitThread = GetCurrentThreadId();
+    const int every = g.armed ? 2 : 1;
+    const int64_t from = clock_ns();
+    s->changed.wait(lock, [&] { return XR_FAILED(s->error) || !s->running || s->pace.ready(every); });
+    if (XR_FAILED(s->error)) return s->error;
+    if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
+    Session::Started f;
+    f.at = s->pace.start(every);
+    f.shouldRender = s->shouldRender;
+    if (g.faults.sharedRecord) {
+        s->in = f;  // the planted defect: a wait ahead of the game's xrEndFrame overwrites its frame's record
+    } else {
+        s->waited.push_back(f);
+        if (s->waited.size() > kPendingMax) s->waited.pop_front();
+    }
+    g.stats.interval.add(clock_ns() - from);
+    refreshNs = s->pace.period();
+    state->predictedDisplayTime = f.at.time;
+    state->predictedDisplayPeriod = s->pace.period();
+    state->shouldRender = f.shouldRender ? XR_TRUE : XR_FALSE;
+    return XR_SUCCESS;
+}
+
+XrResult begin_frame(XrSession session) {
+    const SessionPtr s = own(session);
+    if (!s) return XR_ERROR_HANDLE_INVALID;
+    std::unique_lock lock(g.m);
+    if (XR_FAILED(s->error)) return s->error;
+    s->beginThread = GetCurrentThreadId();
+    if (!g.faults.sharedRecord) {
+        if (s->waited.empty()) return XR_ERROR_CALL_ORDER_INVALID;
+        s->in = s->waited.front();
+        s->waited.pop_front();
+    }
+    s->inOpen = true;
+    if (g.faults.holdInImageWait) return XR_SUCCESS;
+    // Every swapchain gets a free stand-in before the game draws (design section 1): its image calls never hold, and
+    // no lock of the layer's is held here.
+    const int64_t from = clock_ns();
+    const auto all_free = [&] {
+        if (!s->running) return true;
+        const uint64_t ours = s->ours.done();
+        return std::all_of(s->chains.begin(), s->chains.end(), [&](const ChainPtr& c) {
+            return !c->shared || c->images.size() < 2 || free_stand_in(s->stand_ins(*c), ours) >= 0;
+        });
+    };
+    while (!all_free() && clock_ns() - from < kHoldNs) s->changed.wait_for(lock, std::chrono::milliseconds(1));
+    g.stats.held.add(clock_ns() - from);
+    return XR_SUCCESS;
+}
+
+XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
+    const SessionPtr s = own(session);
+    if (!s || !info) return XR_ERROR_HANDLE_INVALID;
+    const FramePtr f = std::make_shared<Frame>();
+    bool whole = f->kept.copy(*info);
+    {
+        std::lock_guard lock(g.m);
+        if (XR_FAILED(s->error)) return s->error;
+        const Session::Started in = s->in;
+        s->inOpen = false;
+        f->at = in.at;
+        if (info->displayTime != in.at.time) {
+            ++g.stats.mismatched;
+            if (mismatchLogs++ < kMismatchLogs)
+                logf("framegen paced d3d12: a frame's record does not match: ended for %lld, begun for %lld",
+                     (long long)info->displayTime, (long long)in.at.time);
+        }
+        whole &= take_uses(*s, *f);
+    }
+    if (!whole) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            logf(
+                "framegen paced d3d12: a frame has a layer that is not shown (another type, or a swapchain without an "
+                "image)");
+    }
+    // The game's queue gets this Signal and nothing else.
+    f->done = s->gameFence.signal(s->gameQueue.Get());
+    ++gameTotal;
+    std::lock_guard lock(g.m);
+    g.realTime = f->at.time;
+    ++g.stats.game;
+    s->pending.push_back(f);
+    if (s->pending.size() > kPendingMax) {
+        s->pending.pop_front();
+        ++g.stats.unseen;
+    }
+    return std::exchange(s->refused, XR_SUCCESS);
+}
+
+bool Kept::copy(const XrFrameEndInfo& from) {
+    info = from;
+    info.next = nullptr;
+    layers.clear();
+    layers.reserve(from.layerCount);
+    headers.clear();
+    bool all = true;
+    for (uint32_t i = 0; i < from.layerCount; ++i) {
+        const XrCompositionLayerBaseHeader* src = from.layers[i];
+        Layer& l = layers.emplace_back();
+        if (!src || !copy_layer(*src, l)) {
+            layers.pop_back();
+            all = false;
+            continue;
+        }
+        l.header.next = nullptr;
+        for (auto* n = static_cast<const XrBaseInStructure*>(src->next); n; n = n->next)
+            if (n->type == XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR) {
+                l.scaleBias = *reinterpret_cast<const XrCompositionLayerColorScaleBiasKHR*>(n);
+                l.scaleBias.next = nullptr;
+                l.header.next = &l.scaleBias;
+            }
+        headers.push_back(&l.header);
+    }
+    info.layerCount = (uint32_t)headers.size();
+    info.layers = headers.data();
+    return all;
+}
+
+// ---------------------------------------------------------------- for the overlay
+
+int frames_per_game_frame() {
+    return framesPerGameFrame;
+}
+
+void totals(uint64_t& game, uint64_t& shown) {
+    game = gameTotal;
+    shown = shownTotal;
+}
+
+double refresh_ms() {
+    return ms_of(refreshNs);
+}
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12
