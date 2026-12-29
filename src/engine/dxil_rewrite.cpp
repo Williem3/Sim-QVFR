@@ -3613,6 +3613,80 @@ IrEdit divisor_from_row(const std::string& ir, const Options& o) {
     return r;
 }
 
+// The line defining `value` ("%5") in the body, or npos.
+size_t def_line(const Module& m, const std::string& value) {
+    const std::string at = value + " = ";
+    for (size_t i = 0; i < m.lines.size(); ++i)
+        if (trim(m.lines[i]).compare(0, at.size(), at) == 0) return i;
+    return std::string::npos;
+}
+std::string last_value(const std::string& operand) {
+    const size_t sp = operand.find_last_of(' ');
+    return sp == std::string::npos ? operand : operand.substr(sp + 1);
+}
+
+// The sky's own map (Options::skyOwnMap): each bindless handle a sample at the eye's UV reads looks its index up in the
+// right eye's pairs (rows 11 and 13, (left, right) x 4) in the right eye and its focus view while no remap is in force
+// (10.x and 12.x 0): a match reads the right index, anything else the game's. The index may now differ within a wave,
+// so the handle is made non-uniform. A fixed register, or a handle not made by createHandle, stays as it is.
+void sky_own_map(Module& m, const EyeUvSamples& sites, Builder& b, const Rows& rows, const std::string& eye1,
+                 Edit& edit, IrEdit& r) {
+    const std::string off0 = b.emit("sko", "fcmp oeq float " + rows.v[kSkyRow][0] + ", 0.000000e+00"),
+                      off1 = b.emit("sko", "fcmp oeq float " + rows.v[kSkyRow + 2][0] + ", 0.000000e+00");
+    const std::string own = b.emit("sko", "and i1 " + eye1 + ", " + b.emit("sko", "and i1 " + off0 + ", " + off1));
+    std::string left[4], right[4];
+    for (int p = 0; p < 4; ++p) {
+        const int row = kSkyRow + 1 + 2 * (p / 2), comp = (p % 2) * 2;
+        left[p] = b.emit("skl", "bitcast float " + rows.v[row][comp] + " to i32");
+        right[p] = b.emit("skr", "bitcast float " + rows.v[row][comp + 1] + " to i32");
+    }
+    std::set<size_t> done;
+    std::string skipped;
+    for (const size_t i : sites.lines) {
+        const std::string line = edit.replace.count(i) && edit.replace[i] ? *edit.replace[i] : m.lines[i];
+        const auto c = parse_call(line, "dx.op.sample");
+        size_t at = c && c->args.size() > 1 ? def_line(m, last_value(c->args[1])) : std::string::npos;
+        for (int hops = 0; at != std::string::npos && hops < 4; ++hops) {  // (through annotateHandle)
+            const auto a = parse_call(m.lines[at], "dx.op.annotateHandle");
+            if (!a || a->args.size() < 2) break;
+            at = def_line(m, last_value(a->args[1]));
+        }
+        const std::string text = at == std::string::npos                      ? std::string()
+                                 : edit.replace.count(at) && edit.replace[at] ? *edit.replace[at]
+                                                                              : m.lines[at];
+        const auto h = text.empty() ? std::nullopt : parse_call(text, "dx.op.createHandle");
+        if (!h || h->args.size() < 5) {
+            skipped = "a sample's handle not made by createHandle";
+            continue;
+        }
+        const std::string index = last_value(h->args[3]);
+        if (index.empty() || index[0] != '%') {
+            skipped = "a sample's texture at a fixed register";
+            continue;
+        }
+        if (!done.insert(at).second) continue;
+        std::string v = index;
+        auto& before = edit.before[at];
+        for (int p = 0; p < 4; ++p) {
+            const std::string eq = b.tmp("skq"), hit = b.tmp("skh"), pick = b.tmp("skp");
+            before.push_back("  " + eq + " = icmp eq i32 " + index + ", " + left[p]);
+            before.push_back("  " + hit + " = and i1 " + eq + ", " + own);
+            before.push_back("  " + pick + " = select i1 " + hit + ", i32 " + right[p] + ", i32 " + v);
+            v = pick;
+        }
+        std::string made = text;
+        if (!replace_call_args(made, {{3, v}, {4, "true"}})) {
+            skipped = "a handle's index can't be replaced";
+            before.resize(before.size() - 12);
+            continue;
+        }
+        edit.replace[at] = made;
+        ++r.skyOwnHandles;
+    }
+    r.notes += "sky own map: " + std::to_string(r.skyOwnHandles) + " handle(s) look up the right eye's index" +
+               (skipped.empty() ? std::string() : " (left: " + skipped + ")") + "; ";
+}
+
 // The sky eye fix (Options::skyEye): each sample at the eye's screen UV reads at its eye's remap of it, rows kSkyRow-13
 // (the right eye's where `eye1`; a per-eye twin's only rows: its draw's eye). Row 10.x (12.x) 0: the UV as it was, so
 // a remap the core finds the identity reads bit for bit as the game. The denominator is held at 1/1024 or more: a
@@ -3658,6 +3732,7 @@ bool sky_eye_reads(Module& m, const EyeUvSamples& sites, int inputId, const Opti
     char notes[96];
     std::snprintf(notes, sizeof(notes), "sky eye: %d sample(s) at the eye's UV remapped per eye; ", r.skySamples);
     r.notes += notes;
+    if (o.skyOwnMap && !eye1.empty()) sky_own_map(m, sites, b, rows, eye1, edit, r);
     return true;
 }
 
@@ -4408,6 +4483,7 @@ Result rewrite(const uint8_t* data, size_t size, const Options& o) {
     r.readsWhy = edit.readsWhy;
     r.readsAt = edit.readsAt;
     r.skySamples = edit.skySamples;
+    r.skyOwnHandles = edit.skyOwnHandles;
     r.skyWhy = edit.skyWhy;
     if (!edit.error.empty()) {
         r.error = edit.error;

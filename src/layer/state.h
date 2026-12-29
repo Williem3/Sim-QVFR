@@ -387,6 +387,7 @@ struct LiveSettings {
     bool mvLiveMirrorFix = false;   // [experiment] ace_multiview_live_mirror_fix (live, 0 by default; 1: on)
     bool mvSkyEyeLog = false;   // [experiment] ace_multiview_sky_eye_log (at launch, 0: off; mv12::set_sky_eye_log)
     bool mvSkyEyeFix = false;   // [experiment] ace_multiview_sky_eye_fix (live, 0: off; mv12::set_sky_eye_fix)
+    bool mvSkyOwnMap = false;   // [experiment] ace_multiview_sky_own_map (live, 0: off; mv12::set_sky_own_map)
     bool mvLiveTileFix = true;  // [experiment] ace_multiview_live_tile_fix (live, 1: on; mv12::set_live_tile_fix)
     bool mvLiveTileWipe = false;  // [experiment] ace_multiview_live_tile_wipe (live, 0: off; mv12::set_live_tile_wipe)
     uint32_t mvLiveBlock = 16;    // [experiment] ace_multiview_live_block (live: 16, 32 or 64; mv12::set_live_block)
