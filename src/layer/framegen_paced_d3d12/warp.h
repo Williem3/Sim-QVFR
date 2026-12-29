@@ -1,0 +1,153 @@
+// The D3D12 paced frame generator's warp: the D3D11 warp's passes (layer/framegen_paced/warp.h, whose maths, cbuffers and
+// shaders it takes as they are) recorded into a command list handed in, from images and views handed in, into a target
+// handed in. It reads no state of the layer's: what it keeps between frames (the tone of the frames before, its maps,
+// its pipeline) is the object's own.
+//
+// The caller's contract: the list is a DIRECT one of the device given to ready(); inputs rest in the states they say
+// and are left in them (moved to shader reads and back inside the list); the target is in RENDER_TARGET and stays so.
+// After the list is sent, submitted() names the fence value that marks it done: the descriptors, constants and retired
+// textures it used are written again only once that value is reached. One thread at a time (the presenter's).
+//
+// Optical flow (stage 3) goes in where `FlowInput` is named below: the flow's vectors of an eye, made on the same queue,
+// read by flow_cs into the flow map, then by want_ps and choose_ps (the D3D11 warp's draw). Until then the push is the
+// game's vectors alone, as the D3D11 warp's with use_flow off.
+//
+// Ported from AMS2 QVFR (src/proxy/framegen_warp.h), itself from this repository's warp (layer/framegen_warp.h,
+// layer/framegen.cpp) with its defaults; the landing maps are AMS2 QVFR's. PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+#pragma once
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <memory>
+
+#include "layer/framegen_paced/warp.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12::warp12 {
+
+using framegen_paced::warp::Head;
+using framegen_paced::warp::Pose;
+using framegen_paced::warp::Vec2;
+
+inline constexpr D3D12_RESOURCE_STATES kShaderRead =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+// A view's inputs: as framegen_paced::warp::ViewSource, with D3D12 resources (one slice, one mip read).
+struct ViewSource {
+    ID3D12Resource *motion = nullptr, *depth = nullptr;
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          depthState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;  // they rest in
+    uint32_t w = 0, h = 0;                                                              // its texels
+    float unit[2] = {1, 1};                       // texels per pixel the vectors count in
+    float depthTerms[2] = {};                     // depth = terms[0] + terms[1] / metres
+    float jitter[2] = {};                         // texels
+    float tan[4] = {}, prevTan[4] = {};           // this frame's, the frame before's; in the view's own frame
+    float turn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // rows: the eye's frame -> the view's
+    float prevTurn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    bool headInVectors = true;
+};
+struct EyeSource {
+    ID3D12Resource* colour = nullptr;  // holds the composed eye at `x`, `y` of its slice `slice`
+    D3D12_RESOURCE_STATES colourState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    uint32_t x = 0, y = 0, slice = 0;
+    uint32_t w = 0, h = 0;
+    float tan[4] = {};
+    ViewSource outer, focus;
+    bool hasFocus = false;
+    float feather = 0;
+    Pose pose, before;
+    float drift[3] = {};
+    int64_t time = 0, beforeTime = 0;
+};
+
+// The cbuffers of warp_shader.h, laid out as the D3D11 warp's.
+struct WarpCb {
+    float outTan[4], outerTan[4], focusTan[4], size[4], focus[4], jit[4], thr[4], pushInfo[4], hist[4];
+    float hrot[3][4], drift[4], look[4], area[4], focusTurn[3][4];
+};
+static_assert(sizeof(WarpCb) == 18 * 16);
+struct PushCb {
+    float scale[4], viewTan[4], prevTan[4], viewSize[4], hm[3][4], unit[4], turn[3][4];
+};
+static_assert(sizeof(PushCb) == 11 * 16);
+
+// The format a shader reads a texture of `f` in (a typeless one: its family's float or unorm); UNKNOWN: none the warp
+// reads (vectors and depth formats only).
+DXGI_FORMAT read_format_of(DXGI_FORMAT f);
+
+// The D3D11 warp's set_warp, set_view and reduce constants (warp.cpp there), for both engines' tests to share.
+// `colourW` x `colourH`: the colour texture's size. `flow`: the optical flow's vectors are in (stage 3).
+WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, bool flow, float fraction,
+                      const Head& head, bool sharp, uint32_t colourW, uint32_t colourH);
+PushCb push_constants(const EyeSource& s, const ViewSource& v, const Head& head, bool drift);
+PushCb reduce_constants(const ViewSource& v, uint32_t w, uint32_t h);
+// The focus view's size at the eye's density, as the D3D11 warp's reduced_size (`keepW` x `keepH`: the size made
+// before, kept within 2). False: the view is not denser.
+bool reduced_size(const EyeSource& s, const ViewSource& v, uint32_t keepW, uint32_t keepH, uint32_t& w, uint32_t& h);
+
+// Defects planted by the tests (tests/framegen_paced_d3d12_warp_test.cpp) to prove each comparison can fail. All off in
+// play; nothing outside the tests sets them.
+struct Faults {
+    bool jitterTurned = false;        // the views' jitter with its sign turned
+    bool focusDropped = false;        // the focus view's vectors left out
+    bool focusPrevIsNow = false;      // the frame before's focus tangents replaced by this frame's
+    bool landBarrierLeftOut = false;  // the landing map read by warp_ps without the barrier after land_cs
+};
+
+struct Stats {
+    uint64_t drawn = 0, withFocus = 0, checked = 0, failed = 0;  // eyes; checked: with the frame before's tone
+    uint64_t focusReduced = 0;                                   // eyes whose focus view was read at the eye's density
+    uint64_t noDescriptors = 0;  // eyes not drawn: the descriptor or constant ring still in use by the GPU
+    uint64_t bytes = 0;          // this object's textures now
+};
+
+// Why the last draw was not drawn. Passing: inputs missing this frame, a ring still in use by the GPU, a texture not
+// made (memory): worth another try later. Fault: no shaders or pipeline, a format the warp can't view or read: the same
+// next time.
+enum class Failure { None, Passing, Fault };
+
+// One of the maps an eye's draw leaves, for the tests: `view` 0 outer, 1 focus; `eye` for the tone.
+enum class MapKind { Push, Land, Tone, ReducedMotion, ReducedDepth };
+struct MapView {
+    ID3D12Resource* texture = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t w = 0, h = 0;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+};
+
+class Warp {
+  public:
+    Warp();
+    ~Warp();
+    Warp(const Warp&) = delete;
+    Warp& operator=(const Warp&) = delete;
+
+    // Shaders and pipeline made for `device` (the shaders compiled once a process). A new device lets the old go.
+    bool ready(ID3D12Device* device);
+    void use_sharp(bool on);  // the moved pixels read by Catmull-Rom, not bilinear; on by default
+    void set_faults(const Faults& f);
+    // Optional, for both eyes before the first draw: frame N's tone (and with flow, stage 3, the flow's work).
+    bool prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s, DXGI_FORMAT format);
+    // Eye `eye` (0, 1) moved on by `fraction` of its vectors into `target`, through views of `format` (castable from
+    // both textures' own). False: not drawn, the target as it was, the inputs back in their states.
+    bool draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s, ID3D12Resource* target, DXGI_FORMAT format,
+              float fraction);
+    // The list with everything recorded since the last call was sent: done once `fence` reaches `value`.
+    void submitted(ID3D12Fence* fence, uint64_t value);
+    Stats stats() const;
+    Failure last_failure() const;  // of the last draw (None: drawn)
+    const char* last_reason() const;
+    bool map_for_tests(MapKind kind, int index, MapView& out) const;
+    // Everything let go. The caller's queue has finished what it was given (the session's end waits for it).
+    void release();
+
+  private:
+    bool ready_for(ID3D12GraphicsCommandList* list);  // ready() for the list's device
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12::warp12

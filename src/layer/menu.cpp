@@ -36,6 +36,7 @@
 #include "xr.h"
 #include "layer/config.h"
 #include "layer/framegen_paced/hooks.h"
+#include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/layer.h"
 #include "layer/menu_features.h"
 #include "probe/hang_watch.h"
@@ -507,12 +508,17 @@ void menu_open(int64_t now) {
         }
         // Sim-QVFR's own frame generation (layer/framegen.h; GameFeatures::frameGen: LMU, ACE, Assetto Corsa): its section
         // on the Perf. Enhancers page while a launch with it on runs, and the refresh to show the kick-in as fps.
-        const bool paced = framegen_paced::has_session();  // (experiment.framegen is off for its session)
+        const bool paced12 = framegen_paced_d3d12::has_session();  // (Picture Perfect with its generated pictures)
+        const bool paced = framegen_paced::has_session() || paced12;  // (experiment.framegen is off for its session)
         menu.model.launch.ownFg =
             (experiment.framegen || paced) && game && game->info() && game->info()->features.frameGen;
         // (the paced engine has a Picture Perfect of its own: framegen_paced/engine.h)
-        menu.model.launch.ownFgInterp = menu.model.launch.ownFg && (paced || framegen_supports_interpolate());
-        menu.model.launch.refreshHz = paced ? framegen_paced::refresh_hz() : framegen_refresh_hz();
+        menu.model.launch.ownFgInterp =
+            menu.model.launch.ownFg && ((paced && !paced12) || (paced12 && framegen_paced_d3d12::moves_pictures()) ||
+                                        (!paced && framegen_supports_interpolate()));
+        menu.model.launch.refreshHz = paced12 ? framegen_paced_d3d12::refresh_hz()
+                                      : paced ? framegen_paced::refresh_hz()
+                                              : framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();

@@ -39,6 +39,7 @@ int SIM_QVFR_TEST_MAIN() {
     focus_views_through_the_tables();
     fixation_aim_through_the_tables();
     periphery_next_start_through_the_tables();
+    framegen_paced_d3d12_through_the_tables();
     multi_view_remap_maths();
     framegen_through_the_tables();
     host_focus_mask_mesh();

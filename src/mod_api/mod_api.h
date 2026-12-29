@@ -2220,6 +2220,18 @@ typedef struct SqvfrMod {
      * before): 1 says the game takes its projection once per start. The core then holds the FOV crop it launched with: a
      * tighter crop shows at once as a mask, a looser one waits for the game's next start. */
     int32_t (*qvfr_periphery_next_start)(void* self);
+
+    /* ---- Appended to ABI 1 (2026-12-29): the paced frame generator on Direct3D 12 ----
+     *
+     * An older core's reading of this table stops before it: its frame generation runs as before. */
+
+    /* (query) A D3D12 game whose frames may be paced by the core's own presenter (the D3D12 twin of Le Mans Ultimate's
+     * paced engine): the core then gives the runtime a queue of its own in the session binding, hands the game stand-in
+     * images in place of the swapchains', holds its xrWaitFrame to the pace and shows each of its frames twice. Only
+     * with [experiment] framegen_engine_d3d12=paced (the default is core). Answering 1 promises: xrBeginFrame,
+     * xrEndFrame and the swapchain image calls come from one thread at a time (xrWaitFrame may come from any), and the
+     * game's binding queue is a DIRECT one. Default 0: nothing of it runs. */
+    int32_t (*framegen_paced_d3d12)(void* self);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

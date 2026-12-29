@@ -1,0 +1,838 @@
+// Offline check of the D3D12 paced frame generator's generated pictures through the whole hook-up (layer/
+// framegen_paced_d3d12/): a made-up D3D12 mod hands its own motion vectors and depth, the layer's composition record
+// names the eyes' swapchain as its composed output (quad.outChain), and every frame goes through the real
+// end_frame -> take_picture -> picture_signalled -> presenter -> record_moved, on a WARP device with the debug layer,
+// against the fake runtime of tests/framegen_paced_d3d12_fake.h, which reads back a row of every picture it shows.
+//
+// The scene: a bright bar on a dark ground in each eye, 8 texels further right in every game frame; the mod's vectors say
+// so everywhere (8 texels towards the frame before). The game runs at half the refresh: each frame in its own refresh as
+// drawn (the bar at 16 + 8k, from the left again every 60 frames), in the next moved on by half a step (16 + 8k + 4).
+//
+// | Check                                                        | Its control (planted defect)                    |
+// |--------------------------------------------------------------|-------------------------------------------------|
+// | moved on by half the step, the game's poses, nothing else    | fractionTwice: moved on by a whole step         |
+// | each refresh something new                                   | framegen_paced_picture=copy: each frame twice   |
+// | Picture Perfect: moved back before its own refresh           | the lowest-latency mode: nothing moved back     |
+// | no vectors: shown as drawn, the reason in the log            | with vectors: moved                             |
+// | turned off live: as drawn, the warp's textures let go; back on | keepWarpWhenOff: the textures stay           |
+// | the eyes' size changed live: still moved on, no error         | the composition record left on the old chain    |
+// | memory short in the middle: nothing moved on from then on     | moveWhenShort                                   |
+// | the session's end with copies on a held-up game queue: clean  | releaseEarly: freed before the game's queue     |
+// | a frame 5 or more slots late (a presenter stall): as drawn    | moveAnyLate: moved by what its vectors said     |
+// | an access violation in the mod's view call: 100 frames go on, | ignoreBroken: pictures made again after it      |
+// | pictures off for the session                                  |                                                 |
+//
+// The mod's own textures are copied (not the core's rings), so no lease is made here: the lease count is
+// tests/framegen_paced_d3d12_warp_test.cpp's and the core's (engine/multiview).
+#include "framegen_paced_d3d12_fake.h"
+
+#include <dxgi1_4.h>
+#include <timeapi.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "games/adapter.h"
+#include "games/game.h"
+#include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/hooks.h"
+#include "layer/framegen_paced_d3d12/picture.h"
+#include "layer/framegen_paced_d3d12/warp.h"
+#include "layer/layer.h"
+#include "layer/state.h"
+#include "log.h"
+#include "test_util.h"
+
+#pragma comment(lib, "winmm.lib")
+
+namespace {
+
+using namespace simqvfr::layer;
+namespace fg = simqvfr::layer::framegen_paced_d3d12;
+namespace games = simqvfr::games;
+
+constexpr UINT kEyeW = 512, kH = 16;  // each eye; both side by side in one swapchain
+constexpr int kStep = 8, kX0 = 16, kBarW = 6;
+constexpr int kWrap = 60;  // the bar starts at the left again every so many frames (inside the row read back)
+constexpr int64_t kPeriod = 20'000'000;  // 50 Hz: WARP draws on the CPU
+constexpr float kEyeX = 0.032f;          // the eyes' places, metres either side
+
+void gate(const char* rung, bool ok, const std::string& values) {
+    std::printf("framegen_paced_d3d12_hookup gate %s: %s -> %s\n", rung, values.c_str(), ok ? "PASS" : "CHECK");
+    check(ok, rung);
+}
+void control(const char* rung, bool failed, const std::string& values) {
+    std::printf("framegen_paced_d3d12_hookup gate %s control: %s -> %s\n", rung, values.c_str(),
+                failed ? "FAIL as it must" : "PASSED (CHECK: the check can't fail)");
+    check(failed, (std::string(rung) + " control").c_str());
+}
+std::string n(int64_t v) {
+    return std::to_string(v);
+}
+int64_t steady_ns() {
+    return std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
+ComPtr<ID3D12Device> device;
+ComPtr<ID3D12CommandQueue> gameQueue;
+CountingQueue* counting = nullptr;
+Dispatch runtime;
+
+size_t logStart = 0;
+std::string log_since(size_t from) {
+    const std::string log = read_text(simqvfr::log_file());
+    return from < log.size() ? log.substr(from) : std::string();
+}
+int count_of(const std::string& text, const std::string& what) {
+    int c = 0;
+    for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; at += what.size()) ++c;
+    return c;
+}
+// The numbers after each `what` in the text, summed ("(back 3)" lines).
+int64_t sum_after(const std::string& text, const std::string& what) {
+    int64_t sum = 0;
+    for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; at += what.size())
+        sum += std::strtoll(text.c_str() + at + what.size(), nullptr, 10);
+    return sum;
+}
+
+int debug_errors() {
+    ComPtr<ID3D12InfoQueue> q;
+    if (FAILED(device.As(&q))) return 0;
+    int errors = 0;
+    const UINT64 count = q->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; ++i) {
+        SIZE_T size = 0;
+        q->GetMessage(i, nullptr, &size);
+        std::vector<char> b(size);
+        auto* m = reinterpret_cast<D3D12_MESSAGE*>(b.data());
+        if (SUCCEEDED(q->GetMessage(i, m, &size)) &&
+            (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+            if (errors < 3) std::printf("  debug layer: %s\n", m->pDescription);
+            ++errors;
+        }
+    }
+    q->ClearStoredMessages();
+    return errors;
+}
+
+XrResult XRAPI_CALL fake_begin_session(XrSession, const XrSessionBeginInfo*) {
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fake_end_session(XrSession) {
+    fakeXr->frames.end_session();
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fake_destroy_session(XrSession) {
+    fakeXr->destroy_session();
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL fake_proc(XrInstance, const char* name, PFN_xrVoidFunction* f) {
+    *f = std::strcmp(name, "xrWaitSwapchainImage") ? nullptr : reinterpret_cast<PFN_xrVoidFunction>(&fake_wait_image);
+    return *f ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+Dispatch fake_dispatch() {
+    Dispatch d;
+    d.GetInstanceProcAddr = fake_proc;
+    d.EnumerateViewConfigurationViews = fake_view_configuration_views;
+    d.CreateSession = fake_create_session;
+    d.DestroySession = fake_destroy_session;
+    d.BeginSession = fake_begin_session;
+    d.EndSession = fake_end_session;
+    d.WaitFrame = fake_wait;
+    d.BeginFrame = fake_begin;
+    d.EndFrame = fake_end;
+    d.CreateSwapchain = fake_create_swapchain;
+    d.DestroySwapchain = fake_destroy_swapchain;
+    d.EnumerateSwapchainImages = fake_images;
+    d.AcquireSwapchainImage = fake_acquire;
+    d.WaitSwapchainImage = fake_wait_image;
+    d.ReleaseSwapchainImage = fake_release;
+    d.DestroySpace = fake_destroy_space;
+    return d;
+}
+
+bool wait_queue(ID3D12CommandQueue* q) {
+    ComPtr<ID3D12Fence> f;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
+    q->Signal(f.Get(), 1);
+    return wait_value(f.Get(), 1);
+}
+
+// A texture of `w` x kH filled with one 32-bit texel value, resting in shader reads.
+ComPtr<ID3D12Resource> filled(UINT w, DXGI_FORMAT format, uint32_t texel) {
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = w;
+    d.Height = kH;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    ComPtr<ID3D12Resource> t;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&t))))
+        return nullptr;
+    const UINT pitch = (w * 4 + 255) / 256 * 256;
+    D3D12_HEAP_PROPERTIES up{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (UINT64)pitch * kH;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&buffer))))
+        return nullptr;
+    uint8_t* p = nullptr;
+    buffer->Map(0, nullptr, reinterpret_cast<void**>(&p));
+    for (UINT y = 0; y < kH; ++y)
+        for (UINT x = 0; x < w; ++x) std::memcpy(p + (size_t)y * pitch + 4 * x, &texel, 4);
+    buffer->Unmap(0, nullptr);
+    ComPtr<ID3D12CommandAllocator> a;
+    ComPtr<ID3D12GraphicsCommandList> l;
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l));
+    D3D12_TEXTURE_COPY_LOCATION dst{t.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    src.PlacedFootprint.Footprint = {format, w, kH, 1, pitch};
+    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {t.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                    fg::warp12::kShaderRead};
+    l->ResourceBarrier(1, &b);
+    l->Close();
+    ID3D12CommandList* lists[] = {l.Get()};
+    gameQueue->ExecuteCommandLists(1, lists);
+    if (!wait_queue(gameQueue.Get())) return nullptr;
+    return t;
+}
+
+// The made-up mod: its own vectors (8 texels towards the frame before, everywhere) and depth (2 m) for both eyes.
+class Mod final : public games::GameAdapter {
+  public:
+    const games::GameInfo* info() const override {
+        static const games::GameInfo none{};
+        return &none;
+    }
+    bool qvfr_start(const games::QvfrStart&) override { return true; }
+    void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
+    bool qvfr_take_frame(simqvfr::Views4Frame&) override { return false; }
+    bool qvfr_latest_frame(simqvfr::Views4Frame&) override { return false; }
+    void qvfr_set_live_layout(const simqvfr::Views4Layout&) override {}
+    void qvfr_set_live(double, double, double, bool) override {}
+    bool qvfr_dlss_held() override { return false; }
+    void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
+        render[0] = render[1] = output[0] = output[1] = 0;
+    }
+    void qvfr_note_views(const XrView*, uint32_t) override {}
+    void qvfr_frame_end() override {}
+
+    bool framegen_view(int view, games::FramegenView& out) override {
+        if (crashOnce.exchange(false)) {  // a mod's fault in its view call
+            volatile int* nowhere = nullptr;
+            *nowhere = 1;
+        }
+        if (view > 1 || !vectors || !motion[view]) return false;
+        out.motion12 = motion[view].Get();
+        out.depth12 = depth[view].Get();
+        out.width = out.viewWidth = w;
+        out.height = out.viewHeight = kH;
+        out.depthTerms[0] = 0;
+        out.depthTerms[1] = 1;
+        out.fresh = true;
+        out.motionState = out.depthState = (int)fg::warp12::kShaderRead;
+        return true;
+    }
+    bool make(UINT width) {
+        w = width;
+        const uint32_t half = 0xC800;  // -8.0 as a half float
+        for (int e = 0; e < 2; ++e) {
+            motion[e] = filled(width, DXGI_FORMAT_R16G16_FLOAT, half);  // (x -8, y 0)
+            depth[e] = filled(width, DXGI_FORMAT_R32_FLOAT, 0x3F000000);  // 0.5: 2 m
+            if (!motion[e] || !depth[e]) return false;
+        }
+        return true;
+    }
+    std::atomic<bool> vectors{true}, crashOnce{false};
+    ComPtr<ID3D12Resource> motion[2], depth[2];
+    UINT w = 0;
+};
+Mod* mod = nullptr;
+
+// What one run is made of, and what it saw.
+struct Run {
+    int frames = 60;
+    bool warps = true, interpolate = false;
+    bool vectors = true;
+    int offAt = 0, onAt = 0;  // the picture turned off and on again live at these frames
+    int resizeAt = 0;         // the eyes' swapchain made again at 640 texels an eye
+    bool resizeKeepsRecord = false;
+    int shortAt = 0;  // memory short from this frame (a new swapchain finds no room)
+    int crashAt = 0;  // the mod's view call faults at this frame
+    bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
+    int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
+    fg::Faults faults;
+};
+struct Seen {
+    std::vector<FakeXr12::Shown> shown;
+    int errors = 0, debug = 0, chainErrors = 0, frames = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0;
+    uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
+    int64_t frameMaxAfterCrashNs = 0;
+    bool broken = false, lockHeld = false;
+    int64_t endMs = 0;
+    std::string log;
+};
+
+class Game {
+  public:
+    explicit Game(const Run& r) : run_(r) {}
+
+    bool start() {
+        XrGraphicsBindingD3D12KHR b{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+        b.device = device.Get();
+        b.queue = counting;
+        XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO};
+        ci.next = &b;
+        ci.systemId = 1;
+        if (XR_FAILED(runtime.CreateSession(XR_NULL_HANDLE, &ci, &session_)) || !fg::owns(session_)) return false;
+        const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+        if (XR_FAILED(runtime.BeginSession(session_, &bi))) return false;
+        for (auto& a : allocs_) device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+        device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs_[0].Get(), nullptr, IID_PPV_ARGS(&list_));
+        list_->Close();
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
+        return make_chain(kEyeW);
+    }
+
+    // One frame: wait, begin, draw the bar, release, the composition's record, end.
+    bool frame(int k, Seen& seen) {
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        if (XR_FAILED(runtime.WaitFrame(session_, nullptr, &st))) return false;
+        if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) return false;
+        if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index_))) return false;
+        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+        if (runtime.WaitSwapchainImage(chain_, &wi) != XR_SUCCESS) return false;
+        draw(kX0 + kStep * (k % kWrap));
+        runtime.ReleaseSwapchainImage(chain_, nullptr);
+        if (run_.slowEnd && k == run_.frames - 1) {  // the game's own long pass ahead of the copies at xrEndFrame
+            gameQueue->Wait(slow_.Get(), 1);
+            ComPtr<ID3D12Fence> f = slow_;
+            std::thread([f] {
+                Sleep(300);
+                f->Signal(1);
+            }).detach();
+        }
+        {  // as views4_submit records the composed output it submits (frame.cpp raised endFrames first)
+            std::lock_guard lock(quad.mutex);
+            ++endFrames;
+            quad.outChain = recordChain_;
+            if (quad.fgEyes.empty()) quad.fgEyes.resize(1);
+            Quad::FgEyes& r = quad.fgEyes[0];
+            for (int e = 0; e < 2; ++e) {
+                const float tan[4] = {-1, 1, 1, -1};
+                std::memcpy(r.outerTan[e], tan, sizeof(tan));
+                const float turn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                std::memcpy(r.rotation[e], turn, sizeof(turn));
+            }
+            r.focus = false;
+            quad.fgSubmitted = 0;
+            quad.fgSubmittedFrame = endFrames;
+        }
+        XrCompositionLayerProjectionView views[2];
+        for (int e = 0; e < 2; ++e) {
+            views[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            views[e].pose.orientation.w = 1;
+            views[e].pose.position.x = e ? kEyeX : -kEyeX;
+            views[e].fov = {-0.785398f, 0.785398f, 0.785398f, -0.785398f};
+            views[e].subImage.swapchain = chain_;
+            views[e].subImage.imageRect = {{(int32_t)(e * eyeW_), 0}, {(int32_t)eyeW_, (int32_t)kH}};
+        }
+        XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        layer.space = (XrSpace)(uintptr_t)0x61;
+        layer.viewCount = 2;
+        layer.views = views;
+        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
+        XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+        ei.displayTime = st.predictedDisplayTime;
+        ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        ei.layerCount = 1;
+        ei.layers = layers;
+        const XrResult r = runtime.EndFrame(session_, &ei);
+        if (XR_FAILED(r)) ++seen.errors;
+        ++seen.frames;
+        return true;
+    }
+
+    // The eyes' swapchain made again at `w` an eye; the record follows it unless told not to.
+    bool remake(UINT w, bool keepRecord) {
+        wait_value(fence_.Get(), value_);
+        runtime.DestroySwapchain(chain_);
+        const XrSwapchain old = recordChain_;
+        if (!make_chain(w)) return false;
+        if (keepRecord) recordChain_ = old;
+        return true;
+    }
+    // A small swapchain made (an overlay): where memory is short it gets one stand-in and frame generation goes off.
+    void small_chain() {
+        XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
+        sc.width = sc.height = 64;
+        runtime.CreateSwapchain(session_, &sc, &extra_);
+    }
+
+    void end(Seen& seen) {
+        const auto from = std::chrono::steady_clock::now();
+        runtime.EndSession(session_);
+        wait_value(fence_.Get(), value_);
+        runtime.DestroySwapchain(chain_);
+        if (extra_) runtime.DestroySwapchain(extra_);
+        runtime.DestroySession(session_);
+        seen.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+    }
+
+  private:
+    bool make_chain(UINT w) {
+        XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
+        sc.width = 2 * w;
+        sc.height = kH;
+        if (XR_FAILED(runtime.CreateSwapchain(session_, &sc, &chain_))) return false;
+        recordChain_ = chain_;
+        eyeW_ = w;
+        uint32_t count = 0;
+        runtime.EnumerateSwapchainImages(chain_, 0, &count, nullptr);
+        std::vector<XrSwapchainImageD3D12KHR> im(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+        runtime.EnumerateSwapchainImages(chain_, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data()));
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs_));
+        targets_.clear();
+        const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        for (uint32_t i = 0; i < count; ++i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE t = rtvs_->GetCPUDescriptorHandleForHeapStart();
+            t.ptr += (SIZE_T)i * step;
+            device->CreateRenderTargetView(im[i].texture, nullptr, t);
+            targets_.push_back(t);
+        }
+        return mod->make(w);
+    }
+    // The ground, then the bar at `x` in each eye, on the game's own queue.
+    void draw(int x) {
+        const int slot = (int)(value_ % 3);
+        wait_value(fence_.Get(), allocValue_[slot]);
+        allocs_[slot]->Reset();
+        list_->Reset(allocs_[slot].Get(), nullptr);
+        const float ground[4] = {40 / 255.0f, 0.2f, 0.2f, 1}, bar[4] = {1, 1, 1, 1};
+        list_->ClearRenderTargetView(targets_[index_], ground, 0, nullptr);
+        const D3D12_RECT rects[2] = {{x, 0, x + kBarW, (LONG)kH}, {(LONG)eyeW_ + x, 0, (LONG)eyeW_ + x + kBarW, (LONG)kH}};
+        list_->ClearRenderTargetView(targets_[index_], bar, 2, rects);
+        list_->Close();
+        ID3D12CommandList* lists[] = {list_.Get()};
+        gameQueue->ExecuteCommandLists(1, lists);
+        gameQueue->Signal(fence_.Get(), ++value_);
+        allocValue_[slot] = value_;
+    }
+
+    Run run_;
+    XrSession session_ = XR_NULL_HANDLE;
+    XrSwapchain chain_ = XR_NULL_HANDLE, recordChain_ = XR_NULL_HANDLE, extra_ = XR_NULL_HANDLE;
+    UINT eyeW_ = kEyeW;
+    uint32_t index_ = 0;
+    ComPtr<ID3D12DescriptorHeap> rtvs_;
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> targets_;
+    ComPtr<ID3D12CommandAllocator> allocs_[3];
+    uint64_t allocValue_[3] = {};
+    ComPtr<ID3D12GraphicsCommandList> list_;
+    ComPtr<ID3D12Fence> fence_, slow_;
+    uint64_t value_ = 0;
+};
+
+Seen play(const Run& r) {
+    fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
+    fakeXr->readRowW = kEyeW;
+    fakeXr->readRowY = kH / 2;
+    fg::set_faults(r.faults);
+    fg::set_memory_for_tests(0, 0);
+    fg::PictureSettings ps;
+    ps.warps = r.warps;
+    ps.interpolate = r.warps && r.interpolate;
+    fg::set_picture_settings(ps);
+    fg::Settings on;
+    on.on = true;
+    on.trace = true;  // the picture trace for the odd ones out
+    fg::set_settings(on);
+    mod->vectors = r.vectors;
+    debug_errors();
+    Seen seen;
+    const size_t from = read_text(simqvfr::log_file()).size();
+    Game player(r);
+    if (!player.start()) {
+        ++seen.errors;
+        const std::string log = log_since(from);  // the engine's reasons
+        for (size_t at = 0, end; (end = log.find('\n', at)) != std::string::npos; at = end + 1)
+            if (log.find("framegen", at) < end) std::printf("  log: %s\n", log.substr(at, end - at).c_str());
+        return seen;
+    }
+    for (int k = 0; k < r.frames; ++k) {
+        if (r.offAt && k == r.offAt) {
+            fg::PictureSettings off = ps;
+            off.warps = off.interpolate = false;
+            fg::set_picture_settings(off);
+            seen.offNs = steady_ns();
+        }
+        if (r.onAt && k == r.onAt - 3) seen.warpBytesOff = fg::warp_bytes_for_tests();
+        if (r.onAt && k == r.onAt) {
+            fg::set_picture_settings(ps);
+            seen.onNs = steady_ns();
+        }
+        if (r.resizeAt && k == r.resizeAt) {
+            if (!player.remake(640, r.resizeKeepsRecord)) ++seen.errors;
+            seen.resizeNs = steady_ns();
+        }
+        if (r.shortAt && k == r.shortAt) {
+            fg::set_memory_for_tests(1, 1);
+            player.small_chain();
+            seen.shortNs = steady_ns();
+        }
+        if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
+            fg::stall_presenter_for_tests(1000);
+            seen.stallNs = steady_ns();
+        }
+        if (r.crashAt && k == r.crashAt) {
+            mod->crashOnce = true;
+            seen.crashNs = steady_ns();
+        }
+        const int64_t at = steady_ns();
+        if (!player.frame(k, seen)) {
+            ++seen.errors;
+            break;
+        }
+        if (seen.crashNs) seen.frameMaxAfterCrashNs = std::max(seen.frameMaxAfterCrashNs, steady_ns() - at);
+    }
+    seen.broken = fg::picture_broken_for_tests();
+    seen.lockHeld = fg::picture_lock_held_for_tests();
+    player.end(seen);
+    fg::set_faults({});
+    fg::set_memory_for_tests(0, 0);
+    mod->vectors = true;
+    seen.debug = debug_errors();
+    seen.chainErrors = fakeXr->chainErrors;
+    {
+        std::lock_guard lock(fakeXr->m);
+        seen.shown = fakeXr->shown;
+    }
+    seen.log = log_since(from);
+    return seen;
+}
+
+// The refreshes' bars: as drawn (16 + 8k), moved on by half a step (+ 4), anything else; repeats and steps back.
+struct Bars {
+    int refreshes = 0, drawn = 0, moved = 0, other = 0, repeats = 0, back = 0, poses = 0;
+    std::vector<int64_t> odd;  // the display times of the refreshes elsewhere
+    std::string text() const {
+        return "refreshes " + n(refreshes) + ": as drawn " + n(drawn) + ", moved on half a step " + n(moved) +
+               ", elsewhere " + n(other) + ", repeated " + n(repeats) + ", back " + n(back) +
+               ", poses not the game's " + n(poses);
+    }
+};
+int edge_of(const std::vector<uint8_t>& row) {
+    for (size_t x = 0; x < row.size(); ++x)
+        if (row[x] > 150) return (int)x;
+    return -1;
+}
+// Over the refreshes shown after `fromNs` and before `toNs` (0: no limit), the first `skip` of them left out.
+Bars bars(const Seen& s, int64_t fromNs = 0, int64_t toNs = 0, int skip = 6) {
+    Bars b;
+    int last = -1, seen = 0;
+    for (const FakeXr12::Shown& sh : s.shown) {
+        if (!sh.render || !sh.layers || sh.row.empty()) continue;
+        if ((fromNs && sh.at < fromNs) || (toNs && sh.at > toNs)) continue;
+        if (seen++ < skip) continue;
+        const int edge = edge_of(sh.row);
+        if (edge < 0) continue;
+        ++b.refreshes;
+        // Moved on: half a step, give or take a texel (the share follows the game's real step: 0.35 to 0.65).
+        const int off = ((edge - kX0) % kStep + kStep) % kStep;
+        if (off == 0) {
+            ++b.drawn;
+        } else if (off >= kStep / 2 - 1 && off <= kStep / 2 + 1) {
+            ++b.moved;
+        } else {
+            ++b.other;
+            b.odd.push_back(sh.time);
+            std::printf("  elsewhere: the refresh for %lld, the bar at %d (%d past a frame's own place)\n",
+                        (long long)sh.time, edge, off);
+        }
+        b.repeats += edge == last;
+        b.back += last >= 0 && edge < last;
+        b.poses += sh.poseX > -kEyeX + 0.0005f || sh.poseX < -kEyeX - 0.0005f;
+        last = edge;
+    }
+    return b;
+}
+
+std::string engine_line(const Seen& s) {
+    return "moved on in the log " + n(sum_after(s.log, "pictures: moved on ")) + " (back " +
+           n(sum_after(s.log, "(back ")) + "), debug layer " + n(s.debug) + ", swapchain errors " + n(s.chainErrors) +
+           ", errors " + n(s.errors);
+}
+
+void moving() {
+    Run r;
+    const Seen s = play(r);
+    const Bars b = bars(s);
+    for (const int64_t t : b.odd) {  // the engine's own account of each odd one out
+        const std::string key = "refresh for " + std::to_string(t) + ",";
+        for (size_t at = 0; (at = s.log.find(key, at)) != std::string::npos; at += key.size()) {
+            const size_t from = s.log.rfind('\n', at) + 1, to = s.log.find('\n', at);
+            std::printf("  log: %s\n", s.log.substr(from, to - from).c_str());
+            const size_t next = s.log.find("picture trace: slot", to);  // what came of it
+            if (next != std::string::npos)
+                std::printf("  log: %s\n", s.log.substr(next, s.log.find('\n', next) - next).c_str());
+        }
+    }
+    gate("moved_on",
+         !s.errors && !s.debug && !s.chainErrors && b.moved * 10 >= b.refreshes * 4 && b.drawn * 10 >= b.refreshes * 4 &&
+             !b.other && !b.back && !b.poses,
+         b.text() + "; " + engine_line(s));
+    gate("each_refresh_new", b.refreshes > 40 && b.repeats * 10 <= b.refreshes, b.text());
+    {
+        Run c = r;
+        c.faults.fractionTwice = true;
+        const Bars cb = bars(play(c));
+        control("moved_on", !(cb.moved * 10 >= cb.refreshes * 4 && !cb.other),
+                "moved on by a whole step: " + cb.text());
+    }
+    {
+        Run c = r;
+        c.warps = false;
+        const Bars cb = bars(play(c));
+        control("each_refresh_new", cb.repeats * 10 > cb.refreshes, "each frame twice (copy): " + cb.text());
+    }
+    // No vectors from the mod: shown as drawn, the reason named.
+    Run v = r;
+    v.vectors = false;
+    const Seen nv = play(v);
+    const Bars nb = bars(nv);
+    gate("no_vectors",
+         !nv.errors && !nv.debug && !nb.moved && nb.drawn > 0 &&
+             count_of(nv.log, "the first for this reason: composed eyes without the mod's motion vectors") > 0,
+         "the mod hands no vectors: " + nb.text());
+    control("no_vectors", b.moved > 0, "with its vectors: moved on " + n(b.moved));
+}
+
+void picture_perfect() {
+    Run r;
+    r.interpolate = true;
+    const Seen s = play(r);
+    const Bars b = bars(s);
+    const int64_t back = sum_after(s.log, "(back ");
+    gate("picture_perfect", !s.errors && !s.debug && back > 0 && b.moved > 0 && !b.other && !b.back,
+         "moved back before its own refresh " + n(back) + "; " + b.text() + "; " + engine_line(s));
+    Run c;
+    const Seen e = play(c);
+    control("picture_perfect", sum_after(e.log, "(back ") == 0,
+            "the lowest-latency mode: moved back " + n(sum_after(e.log, "(back ")));
+}
+
+void off_and_on() {
+    Run r;
+    r.frames = 90;
+    r.offAt = 30;
+    r.onAt = 60;
+    const Seen s = play(r);
+    const Bars before = bars(s, 0, s.offNs), during = bars(s, s.offNs + 6 * kPeriod, s.onNs, 0),
+               after = bars(s, s.onNs + 6 * kPeriod, 0, 0);
+    gate("off_and_on_live",
+         !s.errors && !s.debug && before.moved > 0 && !during.moved && during.drawn > 0 && after.moved > 0 &&
+             s.warpBytesOff == 0 && count_of(s.log, "the warp's textures let go") > 0,
+         "before: " + before.text() + "; off: " + during.text() + ", the warp's textures " + n((int64_t)s.warpBytesOff) +
+             " bytes; on again: " + after.text());
+    Run c = r;
+    c.faults.keepWarpWhenOff = true;
+    const Seen k = play(c);
+    control("off_and_on_live", k.warpBytesOff > 0,
+            "the textures kept: " + n((int64_t)k.warpBytesOff) + " bytes while off");
+}
+
+void size_live() {
+    Run r;
+    r.frames = 60;
+    r.resizeAt = 30;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.resizeNs + 6 * kPeriod, 0, 0);
+    gate("size_live", !s.errors && !s.debug && !s.chainErrors && after.moved > 0 && !after.other && !after.back,
+         "the eyes from 512 to 640 texels: after it " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.resizeKeepsRecord = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.resizeNs + 6 * kPeriod, 0, 0);
+    control("size_live", ka.moved == 0, "the composition's record left on the old chain: moved on after it " + n(ka.moved));
+}
+
+void memory_short_moving() {
+    Run r;
+    r.frames = 60;
+    r.shortAt = 30;
+    const Seen s = play(r);
+    const Bars before = bars(s, 0, s.shortNs), after = bars(s, s.shortNs, 0, 0);
+    gate("memory_short_moving",
+         !s.errors && !s.debug && before.moved > 0 && !after.moved && after.drawn > 0 &&
+             count_of(s.log, "frame generation off for this session") > 0,
+         "before: " + before.text() + "; memory short from then on: " + after.text());
+    Run c = r;
+    c.faults.moveWhenShort = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.shortNs, 0, 0);
+    control("memory_short_moving", ka.moved > 0, "moved on after memory went short " + n(ka.moved));
+}
+
+void end_with_copies_pending() {
+    Run r;
+    r.frames = 30;
+    r.slowEnd = true;
+    const uint64_t busyBefore = fg::released_while_busy_for_tests();
+    const Seen s = play(r);
+    const uint64_t busy = fg::released_while_busy_for_tests() - busyBefore;
+    gate("session_end_pending",
+         !s.errors && !s.debug && s.endMs < 3000 && !busy && count_of(s.log, "they are kept, not freed") == 0,
+         "the game's queue held up 300 ms with the last copies on it: the session ended in " + n(s.endMs) +
+             " ms, the picture let go before the game's queue passed it " + n((int64_t)busy) + ", debug layer " +
+             n(s.debug));
+    Run c = r;
+    c.faults.releaseEarly = true;
+    const uint64_t cBefore = fg::released_while_busy_for_tests();
+    play(c);
+    const uint64_t cBusy = fg::released_while_busy_for_tests() - cBefore;
+    control("session_end_pending", cBusy > 0,
+            "let go without waiting for the game's queue: before it passed " + n((int64_t)cBusy));
+}
+
+// The presenter held a second inside a refresh: the frame shown after it, far past its due slot, as drawn (not moved on
+// by what its vectors said a second ago); the stall in the log.
+void late_frame() {
+    Run r;
+    r.frames = 60;
+    r.stallAt = 30;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.stallNs, 0, 0);
+    // The engine's account of the stall: its lines, and the trace's refreshes that were not drawn moved.
+    int traced = 0;
+    for (size_t at = 0, end; (end = s.log.find('\n', at)) != std::string::npos; at = end + 1) {
+        const std::string line = s.log.substr(at, end - at);
+        const bool trace = line.find("picture trace: refresh for") != std::string::npos;
+        if (line.find("refresh came") != std::string::npos || line.find("slots past") != std::string::npos ||
+            (trace && line.find("draw 1") == std::string::npos && traced++ < 12))
+            std::printf("  log: %s\n", line.c_str());
+    }
+    gate("late_frame",
+         !s.errors && !s.debug && !after.other && after.moved > 0 &&
+             count_of(s.log, "5 or more slots past its due one") > 0 &&
+             count_of(s.log, "the presenter or the runtime stalled") > 0,
+         "the presenter held 1 s: after it " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.faults.moveAnyLate = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.stallNs, 0, 0);
+    control("late_frame", ka.other > 0, "any lateness moved on: after the stall " + ka.text());
+}
+
+// Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
+void within(const char* scene, int seconds, void (*run)()) {
+    std::atomic<bool> done{false};
+    std::thread t([&] {
+        run();
+        done = true;
+    });
+    for (int i = 0; i < seconds * 10 && !done; ++i) Sleep(100);
+    if (!done) {
+        std::printf("framegen_paced_d3d12_hookup gate %s: hung past %d s -> CHECK\n", scene, seconds);
+        std::fflush(stdout);
+        ExitProcess(1);
+    }
+    t.join();
+}
+
+// A first session that makes the warp (its shaders compiled once a process) and is not judged.
+void warm_up() {
+    Run r;
+    r.frames = 10;
+    const Seen s = play(r);
+    for (const char* key : {"the warp's shaders compiled in", "the warp made on a thread of its own in"}) {  // the split
+        const size_t at = s.log.find(key);
+        if (at != std::string::npos) std::printf("  log: %s\n", s.log.substr(at, s.log.find('\n', at) - at).c_str());
+    }
+}
+
+// After any exception in the picture, pictures are off for the session and the game goes on.
+void fault_in_the_mod() {
+    Run r;
+    r.frames = 140;
+    r.crashAt = 30;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.crashNs + 4 * kPeriod, 0, 0);
+    gate("fault_in_the_mod",
+         s.frames == r.frames && !s.errors && s.broken && s.frameMaxAfterCrashNs < 1'000'000'000 && !after.moved &&
+             after.drawn > 0 && count_of(s.log, "ERROR: an exception in the picture") > 0,
+         "an access violation in the mod's view call at frame 30: frames " + n(s.frames) + " of " + n(r.frames) +
+             ", the longest after it " + n(s.frameMaxAfterCrashNs / 1'000'000) + " ms, the picture's lock left held " +
+             n(s.lockHeld) + ", after it " + after.text());
+    // The control: the picture taken again after the fault, as if nothing had happened.
+    Run c = r;
+    c.faults.ignoreBroken = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.crashNs + 4 * kPeriod, 0, 0);
+    control("fault_in_the_mod", ka.moved > 0, "the picture taken again after the fault: moved on after it " + n(ka.moved));
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    timeBeginPeriod(1);
+    ComPtr<ID3D12Debug> debug;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> warp;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        check(false, "a WARP device");
+        return test_result();
+    }
+    std::printf("debug layer: %s\n", debug ? "on" : "not installed (the barrier checks can't see)");
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    device->CreateCommandQueue(&qd, IID_PPV_ARGS(&gameQueue));
+    counting = new CountingQueue(gameQueue.Get());
+    experiment.framegen = experiment.views4 = experiment.views4Compose = experiment.cpuSettings = true;
+    mod = new Mod;
+    game = mod;
+    logStart = read_text(simqvfr::log_file()).size();
+    runtime = fake_dispatch();
+    LiveSettings on;
+    on.fgOn = true;
+    fg::wrap_dispatch(runtime, on);
+    within("warm_up", 60, warm_up);
+    within("moved_on", 120, moving);
+    within("picture_perfect", 90, picture_perfect);
+    within("off_and_on_live", 90, off_and_on);
+    within("size_live", 90, size_live);
+    within("memory_short_moving", 90, memory_short_moving);
+    within("session_end_pending", 60, end_with_copies_pending);
+    within("late_frame", 90, late_frame);
+    within("fault_in_the_mod", 120, fault_in_the_mod);
+    timeEndPeriod(1);
+    return test_result();
+}

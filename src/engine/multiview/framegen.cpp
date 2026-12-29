@@ -1,5 +1,6 @@
 // Frame generation's inputs (framegen_view): the core supplies what a mod hands otherwise.
 #include "engine/multiview/framegen.h"
+#include "engine/multiview/framegen_lease.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -77,6 +78,39 @@ void fg_refuse(int eye, bool byState, const char* why) {  // (under fg.lock)
             "d3d12 multiview: framegen: eye %d's inputs not copied this frame: %s (not fresh: the core repeats the "
             "real frame there)",
             eye, why);
+}
+
+// Leases (framegen_lease.h), under fg.lock. A lease holds its texture: the memory guard's shedding can't free one that
+// is still read on the reader's queue.
+struct FgLease {
+    ComPtr<ID3D12Resource> resource;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+    bool done() const { return !fence || fence->GetCompletedValue() >= value; }
+};
+std::vector<FgLease> fgLeases;
+FgLeaseCounts fgLeaseCounts;
+// The copy (its tag.seq) each entry held when framegen_view last handed it: a lease taken after the entry was written
+// again would pair one frame's poses with the next frame's vectors.
+uint64_t fgHandedSeq[4][kFgRing] = {};
+bool fgLeaseSeqCheck = true;  // (the tests' control turns it off)
+
+bool fg_entry_busy(const FgEntry& e) {
+    for (const FgLease& l : fgLeases) {
+        const ID3D12Resource* r = l.resource.Get();
+        if ((r == e.motion.Get() || r == e.depth.Get() || (e.reactive && r == e.reactive.Get())) && !l.done())
+            return true;
+    }
+    return false;
+}
+// The entry view `v`'s next copy goes into, -1: every one leased (counted).
+int fg_entry_for_copy(const FgView& v) {
+    bool busy[kFgRing];
+    for (int i = 0; i < kFgRing; ++i) busy[i] = !fgLeases.empty() && fg_entry_busy(v.ring[i]);
+    const int at = fg_free_entry(busy, kFgRing, v.next);
+    if (at < 0) ++fgLeaseCounts.noneFree;
+    if (at >= 0 && at != v.next) ++fgLeaseCounts.skipped;
+    return at;
 }
 
 // A ring texture of ours (w x h, format f, resting in NON_PIXEL_SHADER_RESOURCE): made again on a change, the old one
@@ -408,7 +442,9 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
         }
     }
     FgView& v = fg.views[eye];
-    FgEntry& e = v.ring[v.next];
+    const int at = fg_entry_for_copy(v);
+    if (at < 0) return fg_refuse(eye, false, "every ring entry is leased by the frame generator (none free)");
+    FgEntry& e = v.ring[at];
     e.tag.made = false;  // (its textures may be made again below: nothing handed from it until recorded)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const bool motionMade = sc.convert ? fg_texture(e.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest,
@@ -477,7 +513,7 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     e.scaled = sc.convert;
     e.scale[0] = sc.scale[0], e.scale[1] = sc.scale[1];
     e.frameMs = fg_frame_ms(gameFsr, in.frameMs);
-    v.next = (v.next + 1) % kFgRing;
+    v.next = (at + 1) % kFgRing;
     v.lastMade = e.tag.frame;
     ++fg.eyeCopies, ++fg.secEye;
 }
@@ -700,7 +736,13 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
             return;
         }
     FgView& v = fg.views[2 + eye];
-    FgEntry& e = v.ring[v.next];
+    const int at = fg_entry_for_copy(v);
+    if (at < 0) {
+        ++fg.refusedOther, ++fg.secRefusedOther;
+        fg.lastRefusal = "every focus ring entry is leased by the frame generator (none free)";
+        return;
+    }
+    FgEntry& e = v.ring[at];
     e.tag.made = false;  // (its textures may be made again below)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT df = n.depth->GetDesc().Format, vf = n.vectors->GetDesc().Format;
@@ -739,7 +781,7 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     e.formats[2] = e.oursFormats[2] = 0;
     e.depthStaged = false;
     e.reactiveWhy = "none for a focus view (the core reads the eye's in the box)";
-    v.next = (v.next + 1) % kFgRing;
+    v.next = (at + 1) % kFgRing;
     v.lastMade = frame;
     ++fg.focusCopies, ++fg.secFocus;
     if (opts.framegenVectorCheck) fg_check_record(l, eye, frame, e, n);
@@ -883,6 +925,7 @@ bool framegen_view(int view, FramegenView& out) {
     out.frameTimeMs = focusView ? 0.0f : e.frameMs;
     out.fresh = why == kFgFresh;
     out.why = why;
+    fgHandedSeq[view][index] = e.tag.seq;
     if (out.fresh) v.handedSeq = e.tag.seq;
     ++fg.handed[view], ++fg.secHanded[focusView ? 1 : 0];
     if (out.fresh) ++fg.freshN[view], ++fg.secFresh[focusView ? 1 : 0];
@@ -977,6 +1020,83 @@ const void* framegen_scale_device_for_tests() {
 }
 void framegen_session_for_tests(ID3D12Device* d) {
     fg_session(d);
+}
+
+FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value) {
+    if (!resource) return FgLeaseResult::NotRing;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    int view = -1, entry = -1;
+    for (int i = 0; i < 4 && view < 0; ++i)
+        for (int k = 0; k < kFgRing; ++k) {
+            const FgEntry& e = fg.views[i].ring[k];
+            if (resource == e.motion.Get() || resource == e.depth.Get() || (e.reactive && resource == e.reactive.Get()))
+                view = i, entry = k;
+        }
+    std::erase_if(fgLeases, [&](const FgLease& l) { return l.resource.Get() == resource || l.done(); });
+    if (view < 0) return FgLeaseResult::NotRing;
+    const FgEntry& e = fg.views[view].ring[entry];
+    if (value == kFgLeaseHeld && fgLeaseSeqCheck && (!e.tag.made || fgHandedSeq[view][entry] != e.tag.seq)) {
+        ++fgLeaseCounts.rewritten;
+        return FgLeaseResult::Rewritten;
+    }
+    ++fgLeaseCounts.leases;
+    if (fence && value) fgLeases.push_back({resource, fence, value});
+    return FgLeaseResult::Leased;
+}
+
+void framegen_leases_end() {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    fgLeases.clear();
+}
+
+FgLeaseCounts framegen_lease_counts() {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    return fgLeaseCounts;
+}
+
+void framegen_ring_for_tests(int view, ID3D12Device* on, int next) {
+    if (view < 0 || view > 3) return;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgView& v = fg.views[view];
+    v = FgView{};
+    std::memset(fgHandedSeq[view], 0, sizeof(fgHandedSeq[view]));
+    if (!on) return;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = d.Height = 8;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    for (int i = 0; i < kFgRing; ++i) {
+        FgEntry& e = v.ring[i];
+        d.Format = DXGI_FORMAT_R16G16_FLOAT;
+        on->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        nullptr, IID_PPV_ARGS(&e.motion));
+        d.Format = DXGI_FORMAT_R32_FLOAT;
+        on->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        nullptr, IID_PPV_ARGS(&e.depth));
+        e.w = e.h = 8;
+        e.tag.made = true;
+        e.tag.seq = ++v.seq;
+    }
+    v.next = next % kFgRing;
+}
+
+int framegen_copy_for_tests(int view) {
+    if (view < 0 || view > 3) return -1;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgView& v = fg.views[view];
+    const int at = fg_entry_for_copy(v);
+    if (at < 0) return -1;
+    v.ring[at].tag.seq = ++v.seq;
+    v.ring[at].tag.made = true;
+    v.next = (at + 1) % kFgRing;
+    return at;
+}
+
+void set_lease_check_for_tests(bool on) {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    fgLeaseSeqCheck = on;
 }
 
 uint64_t framegen_image_frame() {

@@ -38,6 +38,7 @@
 #include "layer/layer.h"
 #include "layer/config.h"
 #include "layer/framegen_paced/hooks.h"
+#include "layer/framegen_paced_d3d12/hooks.h"
 
 namespace simqvfr::layer {
 
@@ -717,7 +718,8 @@ OsdInput osd_input(int64_t now) {
         if (autoMode != 0)  // its kick-in as fps at this refresh
             in.fgAutoBelowFps = framegen_refresh_hz() * framegen_auto_below_percent() / 100.0;
         if ((autoMode != 2 && framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) ||
-            framegen_paced::osd(realFps, totalFps, slotGpuMs, refreshMs)) {
+            framegen_paced::osd(realFps, totalFps, slotGpuMs, refreshMs) ||
+            framegen_paced_d3d12::osd(realFps, totalFps, refreshMs)) {
             in.fg = OsdFg::On;
             in.fgOwn = true;
             in.fgMultiplier = 2;
