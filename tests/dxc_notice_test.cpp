@@ -21,13 +21,13 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// The child: the loader, then a twin's refusal twice (as twins.cpp and live_consts.cpp call it), the notices counted.
+// The child: the loader, then two twins refused (dxc_twin_refused, what twins.cpp and live_consts.cpp call), the
+// notices counted.
 int child() {
     const simqvfr::dxil::DxcStatus& d = simqvfr::dxil::dxc_load();
-    if (!d.compiler) {
-        simqvfr::mv12::impl::dxc_missing(d.error);
-        simqvfr::mv12::impl::dxc_missing(d.error);
-    }
+    // (two twins refused, by what twins.cpp and live_consts.cpp call: the notice by the loader's answer, either way)
+    simqvfr::mv12::impl::dxc_twin_refused();
+    simqvfr::mv12::impl::dxc_twin_refused();
     unsigned seen = 0;
     simqvfr::games::GameNotice n;
     int notices = 0;

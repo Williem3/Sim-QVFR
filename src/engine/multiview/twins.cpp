@@ -347,7 +347,7 @@ void make_twin_now(Job& job) {
         bias_still_asked(job, false, which);
     TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
     if (!s.why.empty()) {
-        if (s.why.rfind("no dxcompiler.dll", 0) == 0) dxc_missing(s.why);  // (the notice, once a session)
+        dxc_twin_refused();  // (the shader compiler missing: the notice, once a session)
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
         job.twin->refused.store(true);

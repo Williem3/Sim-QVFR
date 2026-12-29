@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 
 namespace simqvfr::dxc {
@@ -41,6 +42,37 @@ inline const char* file_state_text(FileState s) {
         default:
             return "there";
     }
+}
+
+// The newest Windows SDK's bin\10.*\x64 that has dxcompiler.dll (the core's last place); empty: none.
+inline std::wstring windows_sdk_folder() {
+    wchar_t root[MAX_PATH] = {};
+    DWORD size = sizeof(root);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", L"KitsRoot10",
+                     RRF_RT_REG_SZ, nullptr, root, &size) != ERROR_SUCCESS)
+        return {};
+    std::error_code ec;
+    std::filesystem::path best;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(root) / L"bin", ec)) {
+        const std::filesystem::path x64 = entry.path() / L"x64";
+        if (entry.path().filename().wstring().rfind(L"10.", 0) == 0 &&
+            std::filesystem::exists(x64 / L"dxcompiler.dll", ec) &&
+            (best.empty() || entry.path().filename().wstring() > best.parent_path().filename().wstring()))
+            best = x64;
+    }
+    return best.wstring();
+}
+// The folder the core will load dxcompiler.dll from, in its order (SIM_QVFR_DXC_DIR, `coreFolder`: Sim-QVFR's, the
+// Windows SDK): the first with a good one (x64, readable); none: `coreFolder` (what the check names).
+inline std::filesystem::path find_folder(const std::wstring& coreFolder) {
+    wchar_t env[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_DXC_DIR", env, MAX_PATH);
+    const std::wstring places[] = {n && n < MAX_PATH ? std::wstring(env) : std::wstring(), coreFolder,
+                                   windows_sdk_folder()};
+    for (const std::wstring& p : places)
+        if (!p.empty() && file_state((std::filesystem::path(p) / L"dxcompiler.dll").wstring()) == FileState::Ok)
+            return p;
+    return coreFolder;
 }
 
 }  // namespace simqvfr::dxc

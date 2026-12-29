@@ -519,7 +519,7 @@ ID3D12PipelineState* live_twin(List* l, ListState& s, const LivePlan& plan, cons
         err = "divisor edits from more than one row";
     else if (!dxc.compiler)
         err = dxc.error;
-    if (!dxc.compiler) dxc_missing(dxc.error);  // (the notice, once a session)
+    if (!dxc.compiler) dxc_twin_refused();  // (the notice, once a session)
     if (err.empty()) {
         const dxil::Result r = dxil::rewrite(code->data(), code->size(), o);
         ComPtr<ID3D12Device> d;

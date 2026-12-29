@@ -4230,21 +4230,7 @@ Dxc& dxc() {
 }
 
 std::wstring windows_sdk_bin() {
-    wchar_t root[MAX_PATH] = {};
-    DWORD size = sizeof(root);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", L"KitsRoot10",
-                     RRF_RT_REG_SZ, nullptr, root, &size) != ERROR_SUCCESS)
-        return {};
-    std::error_code ec;
-    std::filesystem::path best;
-    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(root) / L"bin", ec)) {
-        const std::filesystem::path x64 = entry.path() / L"x64";
-        if (entry.path().filename().wstring().rfind(L"10.", 0) == 0 &&
-            std::filesystem::exists(x64 / L"dxcompiler.dll", ec) &&
-            (best.empty() || entry.path().filename().wstring() > best.parent_path().filename().wstring()))
-            best = x64;
-    }
-    return best.wstring();
+    return dxc::windows_sdk_folder();  // (dxc_files.h: the launcher's check looks in the same places)
 }
 
 std::string narrow(const std::wstring& w);  // (below)

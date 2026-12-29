@@ -188,21 +188,24 @@ int SIM_QVFR_TEST_MAIN() {
             read(&aceGame, "[experiment]\r\nace_multiview_live_veil_fix=0\r\nace_multiview_live_resolve_clear=0\r\n");
         const auto otherAsked =
             read(&otherGame, "[experiment]\r\nace_multiview_live_veil_fix=1\r\nace_multiview_live_resolve_clear=2\r\n");
+        const auto aceClear2 = read(&aceGame, "[experiment]\r\nace_multiview_live_resolve_clear=2\r\n");
         const bool ok = aceDefault == std::make_pair(true, 1) && otherDefault == std::make_pair(false, 0) &&
-                        noGame == std::make_pair(false, 0) && aceOff == std::make_pair(false, 0) &&
-                        otherAsked == std::make_pair(true, 2);
+                        noGame == std::make_pair(false, 0) && otherAsked == std::make_pair(true, 2) &&
+                        aceClear2 == std::make_pair(true, 2);
         std::printf(
-            "qvfr settings gate specks defaults: ACE veil %d clear %d; ACE with 0 veil %d clear %d; another game veil "
-            "%d "
-            "clear %d (asked: %d, %d); no game veil %d clear %d -> %s\n",
-            aceDefault.first ? 1 : 0, aceDefault.second, aceOff.first ? 1 : 0, aceOff.second,
+            "qvfr settings gate specks defaults: ACE veil %d clear %d; ACE with clear 2 veil %d clear %d; another game "
+            "veil %d clear %d (asked: %d, %d); no game veil %d clear %d -> %s\n",
+            aceDefault.first ? 1 : 0, aceDefault.second, aceClear2.first ? 1 : 0, aceClear2.second,
             otherDefault.first ? 1 : 0, otherDefault.second, otherAsked.first ? 1 : 0, otherAsked.second,
             noGame.first ? 1 : 0, noGame.second, ok ? "PASS" : "CHECK");
         check(ok, "specks: the veil fix and the resolve clear on by default for ACE; another game off unless it asks");
+        // Control: ACE as before these defaults (both keys 0, the old defaults): the specks' fixes off.
+        const bool asBefore = aceOff == std::make_pair(false, 0);
         std::printf(
-            "qvfr settings gate specks defaults control: another game with nothing set, veil %d clear %d -> %s\n",
-            otherDefault.first ? 1 : 0, otherDefault.second,
-            !otherDefault.first && !otherDefault.second ? "FAIL as it must" : "CHECK");
+            "qvfr settings gate specks defaults control: ACE with both keys 0 (the old defaults), veil %d clear %d -> "
+            "%s\n",
+            aceOff.first ? 1 : 0, aceOff.second, asBefore ? "FAIL as it must" : "CHECK");
+        check(asBefore, "specks: the control: with the keys at 0 (as before) ACE's fixes are off");
         read(was, "");  // (the process's keys back as an empty ini gives them)
         layer::game = was;
     }

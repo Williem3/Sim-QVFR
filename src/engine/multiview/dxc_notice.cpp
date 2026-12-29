@@ -7,6 +7,7 @@
 
 #include <atomic>
 
+#include "engine/dxil_rewrite.h"
 #include "games/game_notice.h"
 #include "i18n.h"
 #include "log.h"
@@ -16,8 +17,8 @@ namespace impl {
 
 namespace {
 
-constexpr const wchar_t* kTitle = I18N(L"Focus view off: shader compiler files missing");
-constexpr const wchar_t* kLine1 = I18N(L"Sim-QVFR's dxcompiler.dll or dxil.dll is missing or doesn't load.");
+constexpr const wchar_t* kTitle = I18N(L"Focus view off: shader compiler missing");
+constexpr const wchar_t* kLine1 = I18N(L"Sim-QVFR's dxcompiler.dll is missing or doesn't load.");
 constexpr const wchar_t* kLine2 = I18N(L"Install Sim-QVFR again. Until then the game shows no focus view.");
 
 std::atomic<int> said{0};
@@ -39,6 +40,10 @@ void dxc_missing(const std::string& why) {
         "only); the headset notice asks to install Sim-QVFR again (said once a session)",
         why.c_str());
     games::game_notice(utf8(kTitle).c_str(), (utf8(kLine1) + "\n" + utf8(kLine2)).c_str(), 15000);
+}
+void dxc_twin_refused() {
+    const dxil::DxcStatus& d = dxil::dxc_load();  // (loaded once a process: here only its answer)
+    if (!d.compiler) dxc_missing(d.error);
 }
 int dxc_missing_count() {
     return said.load();
