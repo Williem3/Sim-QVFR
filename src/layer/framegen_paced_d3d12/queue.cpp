@@ -1,6 +1,8 @@
 // The D3D12 paced frame generator's queues: see queue.h.
 #include "layer/framegen_paced_d3d12/queue.h"
 
+#include "engine/d3d12_multiview.h"
+
 #include "layer/framegen_paced/clocks.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -39,6 +41,7 @@ bool wait_fence(ID3D12Fence* fence, uint64_t value, DWORD ms) {
 }  // namespace
 
 bool OurQueue::open(ID3D12Device* device, const char*& why) {
+    const mv12::OwnScope own;  // our queue, its fence, allocators, list and timestamps: never the game's
     D3D12_COMMAND_QUEUE_DESC d{};
     d.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     d.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
@@ -123,7 +126,8 @@ uint64_t OurQueue::submit() {
     ID3D12CommandList* lists[] = {list_.Get()};
     const int64_t at = framegen_paced::clock_ns();
     queue_->ExecuteCommandLists(1, lists);
-    if (FAILED(queue_->Signal(fence_.Get(), ++value_))) return 0;
+    if (FAILED(queue_->Signal(fence_.Get(), value_ + 1))) return 0;  // (counted only once it went through)
+    ++value_;
     allocatorValue_[current_] = value_;
     sent_.push_back({value_, at, current_});
     ++submissions_;
@@ -154,6 +158,7 @@ bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs, uint64_t& v
 }
 
 bool GameFence::open(ID3D12Device* device) {
+    const mv12::OwnScope own;
     return device && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)));
 }
 

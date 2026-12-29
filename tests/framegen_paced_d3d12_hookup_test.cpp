@@ -131,9 +131,24 @@ XrResult XRAPI_CALL fake_destroy_session(XrSession) {
     fakeXr->destroy_session();
     return XR_SUCCESS;
 }
+std::atomic<int> instancesDestroyed{0};  // the runtime's instance (its sessions and their images) gone
+XrResult XRAPI_CALL fake_destroy_instance(XrInstance) {
+    ++instancesDestroyed;
+    return XR_SUCCESS;
+}
 XrResult XRAPI_CALL fake_proc(XrInstance, const char* name, PFN_xrVoidFunction* f) {
-    *f = std::strcmp(name, "xrWaitSwapchainImage") ? nullptr : reinterpret_cast<PFN_xrVoidFunction>(&fake_wait_image);
+    *f = !std::strcmp(name, "xrWaitSwapchainImage") ? reinterpret_cast<PFN_xrVoidFunction>(&fake_wait_image)
+         : !std::strcmp(name, "xrDestroyInstance")  ? reinterpret_cast<PFN_xrVoidFunction>(&fake_destroy_instance)
+                                                    : nullptr;
     return *f ? XR_SUCCESS : XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+// The game's xrDestroyInstance, through the layer (its table hands the engine's).
+int destroy_instance() {
+    PFN_xrVoidFunction f = nullptr;
+    if (XR_FAILED(runtime.GetInstanceProcAddr(XR_NULL_HANDLE, "xrDestroyInstance", &f)) || !f) return -1;
+    const int before = instancesDestroyed;
+    reinterpret_cast<PFN_xrDestroyInstance>(f)(XR_NULL_HANDLE);
+    return instancesDestroyed - before;
 }
 Dispatch fake_dispatch() {
     Dispatch d;
@@ -280,12 +295,13 @@ struct Run {
     int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
     int extraChains = 0;   // more swapchains, each a quad layer of every frame
     int stuckAt = 0;       // our queue held for 60 s from this frame (a GPU that hangs, not removed)
+    int restartAt = 0, restartAt2 = 0;  // the session ended and begun again (the headset off and on), 5.5 s apart
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0, restartNs = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
@@ -409,6 +425,13 @@ class Game {
         if (!make_chain(w)) return false;
         if (keepRecord) recordChain_ = old;
         return true;
+    }
+    // The session ended and begun again after `ms` (the headset off and on: STOPPING, READY).
+    void restart(int ms) {
+        runtime.EndSession(session_);
+        Sleep((DWORD)ms);
+        const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+        runtime.BeginSession(session_, &bi);
     }
     // A small swapchain made (an overlay): where memory is short it gets one stand-in and frame generation goes off.
     void small_chain() {
@@ -548,6 +571,10 @@ Seen play(const Run& r) {
                         (unsigned long long)sent);
             seen.stuckNs = steady_ns();
         }
+        if ((r.restartAt && k == r.restartAt) || (r.restartAt2 && k == r.restartAt2)) {
+            player.restart(k == r.restartAt ? 5500 : 0);
+            seen.restartNs = steady_ns();
+        }
         if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
             fg::stall_presenter_for_tests(1000);
             seen.stallNs = steady_ns();
@@ -659,7 +686,7 @@ void moving() {
     }
     gate("moved_on",
          !s.errors && !s.debug && !s.chainErrors && b.moved * 10 >= b.refreshes * 4 && b.drawn * 10 >= b.refreshes * 4 &&
-             !b.other && !b.back && !b.poses,
+             !b.other && !b.back && !b.poses && count_of(s.log, "the runtime's session kept") == 0,
          b.text() + "; " + engine_line(s));
     gate("each_refresh_new", b.refreshes > 40 && b.repeats * 10 <= b.refreshes, b.text());
     {
@@ -761,7 +788,8 @@ void end_with_copies_pending() {
     const Seen s = play(r);
     const uint64_t busy = fg::released_while_busy_for_tests() - busyBefore;
     gate("session_end_pending",
-         !s.errors && !s.debug && s.endMs < 3000 && !busy && count_of(s.log, "they are kept, not freed") == 0,
+         !s.errors && !s.debug && s.endMs < 3000 && !busy && count_of(s.log, "they are kept, not freed") == 0 &&
+             count_of(s.log, "the runtime's session kept") == 0 && count_of(s.log, "still in use after") == 0,
          "the game's queue held up 300 ms with the last copies on it: the session ended in " + n(s.endMs) +
              " ms, the picture let go before the game's queue passed it " + n((int64_t)busy) + ", debug layer " +
              n(s.debug));
@@ -853,10 +881,42 @@ void end_deadline() {
          !s.errors && s.endMs < 6500 && count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0 &&
              count_of(s.log, "the runtime's session kept, not destroyed") > 0,
          "our queue held 60 s, six swapchains: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
+    // Then the game's xrDestroyInstance: kept too (it would take the kept session's images with it).
+    const int destroyed = destroy_instance();
+    gate("instance_after_kept", destroyed == 0,
+         "xrDestroyInstance after the kept session: the runtime's instance destroyed " + n(destroyed));
     Run c = r;
     c.faults.oldEndWaits = true;
     const Seen k = play(c);
     control("end_deadline", k.endMs >= 10000, "each wait with its own limit: the session ended in " + n(k.endMs) + " ms");
+    fg::Faults forget;
+    forget.forgetKept = true;
+    fg::set_faults(forget);
+    const int lost = destroy_instance();
+    fg::set_faults({});
+    control("instance_after_kept", lost > 0, "the kept session forgotten: the runtime's instance destroyed " + n(lost));
+}
+
+// The session ended and begun again twice (the headset off and on), the first time 5.5 s apart, longer than the end's
+// limit: pictures still move after the second begin, the presenter never left behind.
+void ended_and_begun() {
+    Run r;
+    r.frames = 70;
+    r.restartAt = 20;
+    r.restartAt2 = 40;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.restartNs + 8 * kPeriod, 0, 0);
+    gate("ended_and_begun",
+         !s.errors && after.moved > 0 && count_of(s.log, "did not give a frame call back") == 0 &&
+             count_of(s.log, "the runtime's session kept") == 0,
+         "ended and begun again twice: after the second " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.faults.noEndReset = true;
+    const Seen k = play(c);
+    control("ended_and_begun", k.errors > 0 || count_of(k.log, "did not give a frame call back") > 0,
+            "the end's limit not reset: errors " + n(k.errors) + ", presenter left behind " +
+                n(count_of(k.log, "did not give a frame call back")));
+    fg::forget_abandoned_for_tests();  // (the control left a presenter behind: later sessions start again)
 }
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
@@ -948,7 +1008,8 @@ int SIM_QVFR_TEST_MAIN() {
     within("late_frame", 90, late_frame);
     within("maker_hangs", 90, maker_hangs);
     within("maker_retry", 90, maker_retry);
-    within("end_deadline", 120, end_deadline);
+    within("ended_and_begun", 120, ended_and_begun);
+    within("end_deadline", 150, end_deadline);
     within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();

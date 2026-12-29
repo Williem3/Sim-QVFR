@@ -40,7 +40,8 @@ std::atomic<uint64_t> gameTotal{0};
 std::atomic<int64_t> refreshNs{0};
 std::atomic<int> mismatchLogs{0};
 std::atomic<unsigned> inputLogged{0};  // a bit for each picture::Input that was logged
-std::atomic<uint64_t> releasedBusy{0};  // the picture's objects let go with the game's queue not past our copies
+std::atomic<uint64_t> releasedBusy{0};
+std::atomic<bool> runtimeKept{false};  // a runtime session kept at its end (the instance is kept with it)  // the picture's objects let go with the game's queue not past our copies
 
 double now_ms() {
     return ms_of(clock_ns());
@@ -338,7 +339,11 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     ours.queue = s->ours.get();
     XrSessionCreateInfo ci = *info;
     ci.next = &ours;
-    const XrResult r = g.api.createSession(instance, &ci, session);
+    XrResult r = XR_SUCCESS;
+    {
+        const mv12::OwnScope own;  // (the runtime's own objects on the game's device: never the game's)
+        r = g.api.createSession(instance, &ci, session);
+    }
     if (XR_FAILED(r)) {
         logf("framegen paced d3d12: the runtime refused our own queue in the session binding (%d)", (int)r);
         why = "the runtime refused our own queue in the session binding";
@@ -373,6 +378,10 @@ void session_begun(XrSession session) {
     s->running = true;
     s->error = XR_SUCCESS;
     s->waited.clear();
+    if (!g.faults.noEndReset) {  // begun again (the headset off and on): a later end gets its whole limit again
+        s->endUntilNs = 0;
+        s->endKeep = false;
+    }
     s->thread = std::thread(present, s);
 }
 
@@ -387,15 +396,17 @@ DWORD end_left(Session& s, DWORD oldMs) {
         if (g.faults.oldEndWaits) return oldMs;
     }
     const int64_t at = clock_ns();
-    if (!s.endUntilNs) s.endUntilNs = at + kEndLimitNs;
-    return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs - at) / 1'000'000));
+    int64_t none = 0;
+    s.endUntilNs.compare_exchange_strong(none, at + kEndLimitNs);
+    return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs.load() - at) / 1'000'000));
 }
 
 bool session_gone() {
     const SessionPtr s = own();
     if (!s) return false;
     // The end's time from its first wait (xrEndSession's stop), else from here.
-    const int64_t endFrom = s->endUntilNs ? s->endUntilNs - kEndLimitNs : clock_ns();
+    const int64_t until = s->endUntilNs.load();
+    const int64_t endFrom = until ? until - kEndLimitNs : clock_ns();
     stop(s, "the end of the session");
     const bool alone = !abandoned;
     bool idle = true;
@@ -465,7 +476,17 @@ bool session_gone() {
     if (s->endKeep) new SessionPtr(s);  // left with what still uses it
     logf("framegen paced d3d12: the session's end took %.0f ms (its waits together at most %.0f ms from the first)",
          ms_of(clock_ns() - endFrom), ms_of(kEndLimitNs));
-    return alone && s->endKeep && (!idle || !s->goneChains.empty());
+    const bool keep = alone && s->endKeep && (!idle || !s->goneChains.empty());
+    if (keep) runtimeKept = true;
+    return keep;
+}
+
+bool runtime_session_kept() {
+    {
+        std::lock_guard lock(g.m);
+        if (g.faults.forgetKept) return false;
+    }
+    return runtimeKept;
 }
 
 bool our_queue_for_tests(uint64_t& done, uint64_t& sent) {

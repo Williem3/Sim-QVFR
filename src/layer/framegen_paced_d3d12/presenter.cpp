@@ -748,7 +748,7 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             logf(
                 "framegen paced d3d12: the session's end: swapchain %p kept, not destroyed (our queue still copies into "
                 "its images), %.0f ms before the end's limit",
-                (void*)c->h, ms_of(std::max<int64_t>(0, s.endUntilNs - clock_ns())));
+                (void*)c->h, ms_of(std::max<int64_t>(0, s.endUntilNs.load() - clock_ns())));
             std::lock_guard lock(g.m);
             s.goneChains.push_back(c);
             s.endKeep = true;

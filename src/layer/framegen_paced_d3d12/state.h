@@ -230,7 +230,7 @@ struct Session {
     bool makerLogged = false;
     // The session's end: all its waits share one limit from the first of them (end_left); what is still in use then is
     // kept with the session, never freed.
-    int64_t endUntilNs = 0;
+    std::atomic<int64_t> endUntilNs{0};  // (any thread: the game's destroys, the presenter's bury)
     bool endKeep = false;
     uint64_t lastWarpValue = 0;  // the presenter's: our queue's value of the last list that used the warp
     bool warpHeld = false;       // ... and the warp's textures are made
