@@ -18,7 +18,8 @@ struct LiveConstRule {
     uint32_t row;
     uint32_t components;  // bit 0 x .. bit 3 w
     uint32_t op;    // 0 keep, 1 x fx, 2 x fy, 3 / fx, 4 / fy, 5 x fx x fy, 6 hold, 7/8 += c x a source (x, y share),
-                    // 9 copy a source, 10 divisor from a source (a shader edit), 11 groups as given
+                    // 9 copy a source, 10 divisor from a source (a shader edit), 11 groups as given,
+                    // 12-16 the finer mip (live_exposure.h)
     uint32_t type;  // 0 float, 1 int, 2 uint, 3 float of whole pixels
     const char* pass;
     uint32_t srcRow = 0;
@@ -29,7 +30,8 @@ struct LiveConstRule {
 inline constexpr uint32_t kRulePs = 2, kRuleCs = 4;
 inline constexpr uint32_t kRuleKeep = 0, kRuleX = 1, kRuleY = 2, kRuleInvX = 3, kRuleInvY = 4, kRuleArea = 5,
                           kRuleHold = 6, kRuleAddX = 7, kRuleAddY = 8, kRuleCopy = 9, kRuleDivisor = 10,
-                          kRuleWholeGroups = 11;
+                          kRuleWholeGroups = 11, kRuleMipFiner = 12, kRuleFinerX = 13, kRuleFinerY = 14,
+                          kRuleFinerArea = 15, kRuleFiner = 16;
 inline constexpr uint32_t kCoefFm1 = 0, kCoef1mF = 1, kCoef1mInv = 2, kCoefInvM1 = 3, kSame = 4;
 inline constexpr uint32_t kRuleF = 0, kRuleI = 1, kRuleU = 2, kRulePx = 3;
 

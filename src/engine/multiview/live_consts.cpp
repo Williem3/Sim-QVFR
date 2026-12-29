@@ -55,55 +55,7 @@ uint64_t live_context_now() {
 }
 std::atomic<bool> liveControl{false};
 
-constexpr char kLivePatchShader[] = R"(
-cbuffer Src : register(b0) { uint4 src[4096]; };
-cbuffer P : register(b1) { float fx; float fy; float rx; float ry; uint rows; uint nOps; uint2 pad; uint4 ops[12]; };
-RWByteAddressBuffer dst : register(u0);
-uint value(uint b, float f, uint type) {
-    if (type == 0) return asuint(asfloat(b) * f);
-    if (type == 3) return asuint(floor(asfloat(b) * f + 0.5));
-    if (type == 1) return asuint(int(floor(float(asint(b)) * f + 0.5)));
-    return uint(floor(float(b) * f + 0.5));
-}
-uint pick(uint4 v, uint c) { return c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w; }
-uint add(uint b, float c, uint s) {
-    precise float p = c * asfloat(s);
-    precise float r = asfloat(b) + p;
-    return asuint(r);
-}
-uint source(uint b, uint op, uint2 o, uint j) {
-    const uint4 s = src[o.y & 0xfff];
-    const uint sc = (o.y >> 14) & 7;
-    const uint v = pick(s, sc == 4 ? j : sc);
-    if (op == 9) return v;
-    const float f = op == 7 ? fx : fy, r = op == 7 ? rx : ry;
-    const uint k = (o.y >> 12) & 3;
-    const float c = k == 0 ? f - 1.0 : k == 1 ? 1.0 - f : k == 2 ? 1.0 - r : r - 1.0;
-    return add(b, c, v);
-}
-[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
-    if (i >= rows) return;
-    uint4 v = src[i];
-    for (uint k = 0; k < nOps; ++k) {
-        const uint4 q = ops[k >> 1];
-        const uint2 o = (k & 1) ? q.zw : q.xy;
-        const uint op = (o.x >> 16) & 255, type = o.x >> 24, comps = (o.x >> 12) & 15;
-        if ((o.x & 0xfff) != i || op == 0 || op == 6 || op > 9) continue;
-        if (op >= 7) {
-            if (comps & 1) v.x = source(v.x, op, o, 0);
-            if (comps & 2) v.y = source(v.y, op, o, 1);
-            if (comps & 4) v.z = source(v.z, op, o, 2);
-            if (comps & 8) v.w = source(v.w, op, o, 3);
-            continue;
-        }
-        const float f = op == 1 ? fx : op == 2 ? fy : op == 3 ? rx : op == 4 ? ry : fx * fy;
-        if (comps & 1) v.x = value(v.x, f, type);
-        if (comps & 2) v.y = value(v.y, f, type);
-        if (comps & 4) v.z = value(v.z, f, type);
-        if (comps & 8) v.w = value(v.w, f, type);
-    }
-    dst.Store4(i * 16, v);
-})";
+// (the GPU patch: kLivePatchShader, d3d12_multiview_live_consts.h)
 
 // Our patch pipeline and buffers, once (on the first patched call; a refusal is logged and the launch size held).
 bool live_gpu_ready(List* l) {
@@ -401,6 +353,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
     std::memcpy(c + 3, &fa.ry, 4);
     c[4] = rows;
     c[5] = static_cast<uint32_t>(std::min<size_t>(p.ops.size(), kLiveMaxOps));
+    c[6] = s.liveFinerK;  // (the FINER ops' k: this list's metering pass's, 0 none)
     for (uint32_t i = 0; i < c[5]; ++i) {
         c[8 + 2 * i] = p.ops[i].packed();
         c[9 + 2 * i] = p.ops[i].packedSource();
@@ -607,7 +560,8 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         b.twin = live_twin(l, s, *plan, why);
         if (!b.twin) return live_hold_pass(LiveHold::kPass, plan->shader, why);
     }
-    const LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
+    LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
+    fa.fine = s.liveFinerK;
     Own own;
     for (const LiveParam& p : plan->params) {
         if (b.n >= 8) break;

@@ -7,6 +7,7 @@
 #include "focus_quality.h"
 #include "live_constants.h"
 #include "live_eyes.h"
+#include "live_exposure.h"
 #include "fsr_live.h"
 #include "live_fsr_trial.h"
 #include "live_msaa_trial.h"
@@ -94,6 +95,8 @@ struct Multiview {
     bool liveEyes = false;               // the core's live eyes offered (set_eye_region, drawn_eye_region)
     bool liveRegion = false;             // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
     bool liveMsaaTrial = true;           // [experiment] ace_live_msaa_trial, 1 by default, live (live_msaa_trial.h)
+    bool exposureFix = false;            // [experiment] ace_live_exposure_fix, 0 by default, live (live_exposure.h)
+    bool exposureLog = false;            // [experiment] ace_live_exposure_log, 0 by default, live (live_exposure.h)
     std::wstring ini;                    // the launch's ini (its live keys read again: ace_live_msaa_trial)
     std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
     ace::LiveFocusSize size;             // the box and density the player asks (set_size and set_box, live)
@@ -1373,6 +1376,64 @@ bool live_region_of(ID3D12GraphicsCommandList* list, simqvfr::live_dlss::Region&
 // no_dlss_check's readings (below), for live_inputs_now's anti-aliasing word too.
 std::atomic<uint8_t> noDlssNow{static_cast<uint8_t>(ace::NoDlss::kNotDrawing)};
 std::atomic<bool> gameFsrCalls{false};
+// Live eyes: ACE's constants the region changes (live_constants.h), handed to the core at the start and again when
+// [experiment] ace_live_exposure_fix changes (live_exposure.h). A core that refuses the fix's rules (one before
+// the finer mip) gets the rules without them.
+void give_live_constants(const SqvfrD3D12MultiView* t, bool exposureFix) {
+    if (!reaches(t, &SqvfrD3D12MultiView::set_live_constants) || !t->set_live_constants) {
+        simqvfr::log_line(
+            "ace multiview: live eyes: the core has no set_live_constants: ACE's constants stay at the launch "
+            "size (the periphery is held)");
+        return;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool fix = exposureFix && pass == 0;
+        const std::vector<ace::LiveConstRule> table = ace::live_rules(fix);
+        std::vector<SqvfrLiveConstantRule> rules(table.size());
+        for (size_t i = 0; i < table.size(); ++i) {
+            const ace::LiveConstRule& r = table[i];
+            rules[i] = {sizeof(SqvfrLiveConstantRule),
+                        r.stage,
+                        r.shader,
+                        0,
+                        r.reg,
+                        r.rows,
+                        r.row,
+                        r.components,
+                        r.op,
+                        r.type,
+                        r.srcRow,
+                        r.srcComp,
+                        r.coef};
+        }
+        const int32_t taken = t->set_live_constants(rules.data(), static_cast<uint32_t>(rules.size()));
+        simqvfr::logf("ace multiview: live eyes: %d of %zu constant rule(s) taken by the core%s", taken, rules.size(),
+                      fix ? " (with the exposure fix: the histogram at a finer mip, ace_live_exposure_fix=1)" : "");
+        if (!fix || taken == static_cast<int32_t>(rules.size())) return;
+        simqvfr::log_line(
+            "ace multiview: live eyes: the core refused the exposure fix's rules (a core before the finer mip): "
+            "the rules again without it");
+    }
+}
+// [experiment] ace_live_exposure_log: the core's dispatch probes on ACE's histogram and histogramAverage, a line a
+// second (live_exposure.h); off: none.
+void exposure_shots(void*, const SqvfrDispatchProbeShot* shots, uint32_t count) {
+    simqvfr::log_line(ace::exposure_line(shots, count).c_str());
+}
+void give_exposure_probes(const SqvfrD3D12MultiView* t, bool on) {
+    if (!reaches(t, &SqvfrD3D12MultiView::set_dispatch_probes) || !t->set_dispatch_probes) {
+        if (on)
+            simqvfr::log_line(
+                "ace multiview: live exposure log: the core has no dispatch probes (set_dispatch_probes): no line");
+        return;
+    }
+    const std::vector<SqvfrDispatchProbe> probes = ace::exposure_probes();
+    const int32_t taken =
+        on ? t->set_dispatch_probes(probes.data(), static_cast<uint32_t>(probes.size()), &exposure_shots, nullptr)
+           : t->set_dispatch_probes(nullptr, 0, nullptr, nullptr);
+    simqvfr::logf("ace multiview: live exposure log %s (ace_live_exposure_log=%d, read live): %d probe(s) taken",
+                  on ? "on: a line a second, \"ace live exposure:\"" : "off", on ? 1 : 0, taken);
+}
 // Why the launch size holds now, from what ACE really does (live_eyes.h), read a few times a second. Called from
 // frame_end, set_eye_scale and the menu's dlss_state on their own threads: one at a time.
 // `raw`: the same reading before live_msaa's override (what ACE really runs: the menu's and notices' words).
@@ -1423,6 +1484,21 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
                                   : "the trial off: its FSR hold stands; the scope and copies end once the eyes are "
                                     "back at the launch size",
                               fsrOn ? 1 : 0);
+            }
+            const bool fix = read_uint(mv.ini.c_str(), L"ace_live_exposure_fix", 0) != 0;
+            if (fix != mv.exposureFix && mv.table) {
+                mv.exposureFix = fix;
+                simqvfr::logf(
+                    "ace multiview: live eyes: exposure fix %s (ace_live_exposure_fix=%d, read live)",
+                    fix ? "on: ACE's histogram meters a finer mip of the live region (the core's finer mip line says k)"
+                        : "off: ACE's histogram at the game's mip of the live region, as before",
+                    fix ? 1 : 0);
+                give_live_constants(mv.table, fix);
+            }
+            const bool expLog = read_uint(mv.ini.c_str(), L"ace_live_exposure_log", 0) != 0;
+            if (expLog != mv.exposureLog && mv.table) {
+                mv.exposureLog = expLog;
+                give_exposure_probes(mv.table, expLog);
             }
             const bool on = read_uint(mv.ini.c_str(), L"ace_live_msaa_trial", 1) != 0;
             if (on != mv.liveMsaaTrial) {
@@ -2016,7 +2092,10 @@ public:
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 mv.liveEyes = start.liveEyes != 0;
                 if (mv.liveEyes) {
-                    give_live_constants(t);
+                    mv.exposureFix = read_uint(ini, L"ace_live_exposure_fix", 0) != 0;
+                    give_live_constants(t, mv.exposureFix);
+                    mv.exposureLog = read_uint(ini, L"ace_live_exposure_log", 0) != 0;
+                    if (mv.exposureLog) give_exposure_probes(t, true);
                     // (the mod's off switch for live periphery under ACE's MSAA: live_msaa_trial.h)
                     mv.ini = ini;
                     mv.liveMsaaTrial = read_uint(ini, L"ace_live_msaa_trial", 1) != 0;
@@ -2360,35 +2439,6 @@ public:
             return;
         }
         simqvfr::replay_probe_set_box(box, boxY);
-    }
-    // Live eyes: ACE's constants the region changes (live_constants.h), handed to the core once at the start.
-    static void give_live_constants(const SqvfrD3D12MultiView* t) {
-        if (!reaches(t, &SqvfrD3D12MultiView::set_live_constants) || !t->set_live_constants) {
-            simqvfr::log_line(
-                "ace multiview: live eyes: the core has no set_live_constants: ACE's constants stay at the launch "
-                "size (the periphery is held)");
-            return;
-        }
-        SqvfrLiveConstantRule rules[ace::kLiveConstRuleCount] = {};
-        for (size_t i = 0; i < ace::kLiveConstRuleCount; ++i) {
-            const ace::LiveConstRule& r = ace::kLiveConstRules[i];
-            rules[i] = {sizeof(SqvfrLiveConstantRule),
-                        r.stage,
-                        r.shader,
-                        0,
-                        r.reg,
-                        r.rows,
-                        r.row,
-                        r.components,
-                        r.op,
-                        r.type,
-                        r.srcRow,
-                        r.srcComp,
-                        r.coef};
-        }
-        const int32_t taken = t->set_live_constants(rules, static_cast<uint32_t>(ace::kLiveConstRuleCount));
-        simqvfr::logf("ace multiview: live eyes: %d of %zu constant rule(s) taken by the core", taken,
-                      ace::kLiveConstRuleCount);
     }
     void set_eye_scale(double scale) override {
         if (!mv.table) return simqvfr::replay_probe_set_eye_scale(scale);

@@ -460,6 +460,7 @@ RWTexture2D<float4> dst : register(u0);
             live_mirror_gate(r, g, errors);
             live_rowadd_gate(r, g, errors);
             live_divisor_gate(r, g, errors);
+            live_exposure_gate(r, g, errors);
             live_queue_gate(r, g, errors);
             msaa_census_gate(r, g, errors);
             mv::twin_queue(h1, m1);

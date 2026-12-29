@@ -765,7 +765,21 @@ enum {
      * of the shader the core makes and runs for the eyes only while live (row/components: what the shader divides by). */
     SQVFR_LIVE_OP_DIVISOR = 10,
     /* A dispatch that isn't by pixel (by particle, by item): its groups as the game gave them. */
-    SQVFR_LIVE_OP_WHOLE_GROUPS = 11
+    SQVFR_LIVE_OP_WHOLE_GROUPS = 11,
+    /* Appended to ABI 1 (2026-12-29): a pass that meters a picture at a mip level by thread id (an exposure
+     * histogram) reads k levels finer while live, so each texel covers the angle it did at the launch size within a
+     * mip step: k = round(log2(1 / share)) of the area's share, at most the level its dispatch's grid covers less the
+     * first mip of its view (SRV register t<srcRow>, the cbuffer's space). MIP_FINER: a uint level, - k; its dispatch's
+     * groups cover the region at the finer level (more groups than the game gave, if so). The ops below use the k of
+     * the MIP_FINER pass recorded before them on the same list: FINER_X/Y x the share x 2^k (a resolution), FINER_AREA
+     * x both shares x 4^k (a pixel count), FINER x 2^k (after a COPY: a divisor). With k 0 (the launch size, a share
+     * within a mip step, a grid or view not known) they act as SCALE_X/Y, SCALE_AREA and KEEP. A core before them
+     * refuses these rules (set_live_constants answers fewer taken): send the rules without them then. */
+    SQVFR_LIVE_OP_MIP_FINER = 12,
+    SQVFR_LIVE_OP_FINER_X = 13,
+    SQVFR_LIVE_OP_FINER_Y = 14,
+    SQVFR_LIVE_OP_FINER_AREA = 15,
+    SQVFR_LIVE_OP_FINER = 16
 };
 enum {
     SQVFR_LIVE_COEF_F_MINUS_1 = 0,
@@ -775,6 +789,36 @@ enum {
 };
 /* FLOAT_PIXELS: a float holding whole pixels (rounded to the nearest whole after the operation). */
 enum { SQVFR_LIVE_TYPE_FLOAT = 0, SQVFR_LIVE_TYPE_INT = 1, SQVFR_LIVE_TYPE_UINT = 2, SQVFR_LIVE_TYPE_FLOAT_PIXELS = 3 };
+/* Appended to ABI 1 (2026-12-29), with SqvfrD3D12MultiView::set_dispatch_probes: a diagnostic. Once a second the next
+ * dispatch of `shader` (a compute shader, FNV-1a 64 of its bytecode) has values read back on the game's own list, with
+ * no wait and none of the game's resource states changed (our compute shaders read them; UAV barriers only). Sized:
+ * the core reads each probe up to its `size` (the array's stride is the first probe's size). */
+typedef struct SqvfrDispatchProbe {
+    uint32_t size;  /* sizeof as the mod was built */
+    uint32_t space; /* the registers' space */
+    uint64_t shader;
+    uint32_t cbvReg, cbvRows; /* b<cbvReg> (a root CBV or root constants): rows 1-4 read before the dispatch; 0 none */
+    uint32_t uavBefore;       /* u<n>: the first 16 bytes of the buffer behind it, right before; SQVFR_PROBE_NONE */
+    uint32_t uavAfter[2];     /* u<n>: texel (0, 0) of the R32_FLOAT texture behind it, right after; SQVFR_PROBE_NONE */
+} SqvfrDispatchProbe;
+#define SQVFR_PROBE_NONE 0xffffffffu
+/* One probe's shot, its values as read (bits of `got`: 1 the rows, 2 the buffer before, 4 / 8 the textures after; what
+ * wasn't read is named once in the core's log). */
+typedef struct SqvfrDispatchProbeShot {
+    uint32_t size;                           /* sizeof as the core was built */
+    uint32_t probe;                          /* its index in the probes given */
+    uint64_t frame;                          /* the core's frame it was recorded in */
+    uint32_t launchW, launchH, liveW, liveH; /* the list's eye region under live eyes (liveW 0: the launch size) */
+    uint32_t finer;                          /* k of the list's finer mip (SQVFR_LIVE_OP_MIP_FINER), 0 none */
+    uint32_t groups[3];                      /* as dispatched (after the region's cut) */
+    uint32_t got;
+    uint32_t game[16]; /* the rows as the game wrote them */
+    uint32_t eyes[16]; /* ... as the eyes' dispatch read them (the live rules applied; the game's at the launch size) */
+    uint32_t before[4];
+    uint32_t after[2]; /* the texels' bits */
+} SqvfrDispatchProbeShot;
+/* The shots of one round, on the core's frame thread, about 10 frames after they were recorded. */
+typedef void (*SqvfrDispatchProbeFn)(void* context, const SqvfrDispatchProbeShot* shots, uint32_t count);
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */
     /* xrCreateInstance, before the game makes its device (call it before other D3D12 hooks of the mod: the game's own
@@ -891,6 +935,11 @@ typedef struct SqvfrD3D12MultiView {
      * also puts the core's hold of the size before in force (ace_multiview_focus_hold_size). A core before it: no
      * entry (make it at the first call that asks). */
     int32_t (*focus_size_next)(uint32_t out[4]);
+    /* Appended to ABI 1 (2026-12-29): the mod's dispatch probes (SqvfrDispatchProbe, replacing any before; count 0 or
+     * fn null: off), at most 16; `fn` gets each round's shots (a round once a second). Returns the probes taken (a bad
+     * one refused and logged). A core before it: no entry (no probe). */
+    int32_t (*set_dispatch_probes)(const SqvfrDispatchProbe* probes, uint32_t count, SqvfrDispatchProbeFn fn,
+                                   void* context);
 } SqvfrD3D12MultiView;
 
 enum {
