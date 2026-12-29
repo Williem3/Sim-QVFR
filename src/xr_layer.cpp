@@ -20,7 +20,6 @@
 #include "xr.h"
 #include "layer/xr_clock.h"
 #include "layer/framegen_paced/engine.h"
-#include "engine/framegen_wanted.h"
 #include "layer/framegen_paced/hooks.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/implicit_start.h"
@@ -372,8 +371,6 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         if (std::strcmp(info->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME) == 0)
             osd.colorScaleBias = true;
     game = &games::adapter_for(thisGame);
-    // Vectors wanted for the D3D12 paced engine with framegen_mode=copy too (engine/framegen_wanted.h): known from here.
-    simqvfr::framegenPacedD3d12Asked = game->framegen_paced_d3d12() ? 1 : 0;
     load_experiment();
     // (A game's QVFR its own start refused, ACE's fingerprints: load_experiment reported it, games/qvfr_off.h.)
     if (experiment.logCppExceptions)
