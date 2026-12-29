@@ -32,7 +32,8 @@ RWByteAddressBuffer o : register(u0);
 // At the frame's end, on our list: an eye's vectors (render px towards the frame before) and depth into the frame
 // generator's ring, and the proof's verdict (u2 at eye x 16: 1 proven, else the reasons' bits; the worst term; the
 // stamps found). Reasons: 2 now's rows not there, 4 the frame before's not there (a frame missing), 8 last frame's
-// inverse x this frame's previous not the identity within the limits (or not finite).
+// inverse x this frame's previous not the identity within the limits (or not finite), 16 a camera cut (the camera
+// moved or turned past the limits since last frame, by the inverse blocks' own camera place and axes).
 inline constexpr char kMvvVectorsCs[] = R"(
 ByteAddressBuffer rows : register(t0);
 Texture2DArray<float> depthIn : register(t1);
@@ -45,7 +46,15 @@ cbuffer K : register(b0) {
     float4 k2;  // the other terms' limit; depth terms t0, t1 (depth = t0 + t1 / metres)
     float4 tanNow, tanWas;
     float4 hm0, hm1, hm2;  // the head's turn rows (now's frame -> before's), w: its move
+    float4 k3;             // the cut's metres, the cosine of its angle; the jitter's change (before - now, render px)
 };
+// A camera's place and two axes (forward, up: unit) from its inverse view-projection rows.
+void camera_of(float4 r[4], out float3 place, out float3 fwd, out float3 up) {
+    place = r[2].xyz / r[2].w;
+    const float4 f = 0.5 * r[2] + r[3], u = r[1] + 0.5 * r[2] + r[3];
+    fwd = normalize(f.xyz / f.w - place);
+    up = normalize(u.xyz / u.w - place);
+}
 float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r * 16)); }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
     const uint eye = k0.z;
@@ -77,6 +86,13 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
         }
     }
     if (!ok) why |= 8;
+    {
+        float3 pn, fn, un, pb, fb, ub;
+        camera_of(inv, pn, fn, un);
+        camera_of(li, pb, fb, ub);
+        const float moved = length(pn - pb), turned = min(dot(fn, fb), dot(un, ub));
+        if (!(moved <= k3.x) || !(turned >= k3.y)) why |= 16;
+    }
     if ((k0.w & 1) == 0) why = 0;  // (the tests' control: the proof off)
     const bool proven = why == 0;
     if (id.x == 0 && id.y == 0) proof.Store4(eye * 16, uint4(proven ? 1 : why, asuint(worst), hn.x, hb.x));
@@ -98,7 +114,7 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
         const float4 c = world.x * pv[0] + world.y * pv[1] + world.z * pv[2] + pv[3];
         if (c.w > 1e-12) {
             const float2 n = c.xy / c.w;
-            cam = float2((n.x * 0.5 + 0.5) * w, (yUp ? 0.5 - 0.5 * n.y : 0.5 * n.y + 0.5) * h) - px;
+            cam = float2((n.x * 0.5 + 0.5) * w, (yUp ? 0.5 - 0.5 * n.y : 0.5 * n.y + 0.5) * h) - px - k3.zw;
             camOk = true;
         }
     }
@@ -117,6 +133,6 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
     }
     vecOut[id.xy] = proven && camOk && nearBy >= k1.z ? cam : head;
 })";
-inline constexpr uint32_t kMvvConsts = 32;  // (b0's dwords)
+inline constexpr uint32_t kMvvConsts = 36;  // (b0's dwords)
 
 }  // namespace simqvfr::mv12

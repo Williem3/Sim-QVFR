@@ -876,8 +876,9 @@ void set_msaa_vectors_log(bool on);
 void set_msaa_depth_fill_own_list(bool on);
 // [experiment] framegen_msaa_vectors (live, 0 by default): frame generation's eye vectors under the game's MSAA from its
 // resolve's own camera rows, proven each frame on the GPU (engine/multiview/msaa_vectors.h); the cockpit (nearer than
-// cockpitCm) by the head alone; limitPpm the proof's limit (millionths of the identity's terms).
-void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm);
+// cockpitCm) by the head alone; limitPpm the proof's limit (millionths of the identity's terms); a camera cut (moved
+// past cutCm or turned past cutDeg in a frame) shown as drawn.
+void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t cutCm, uint32_t cutDeg);
 // The poses each eye of the frame was rendered with (the projection views the game submits), at its xrEndFrame before
 // the layer's own work: the frame's vectors are made then. Tangents left, right, up, down.
 struct MsaaVectorsEye {

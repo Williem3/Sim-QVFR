@@ -164,8 +164,9 @@ struct MvvConsts {
     float k2[4] = {};     // the other terms' limit, t0, t1
     float tanNow[4] = {}, tanWas[4] = {};
     float hm[3][4] = {};  // the head's turn rows, w: its move
+    float k3[4] = {};     // the cut's metres and cosine; the jitter's change (before - now, render px)
 };
-static_assert(sizeof(MvvConsts) == 32 * 4, "b0 is 32 dwords");
+static_assert(sizeof(MvvConsts) == 36 * 4, "b0 is 36 dwords");
 inline constexpr uint32_t kMvvProofOn = 1, kMvvTermsKnown = 2;
 // The jitter terms may be off by `jitterPx` eye pixels (2 px / eye width in NDC each).
 inline MvvConsts mvv_consts(uint32_t stampNow, uint32_t eye, bool proofOn, bool termsKnown, uint32_t w, uint32_t h,
@@ -182,13 +183,50 @@ inline MvvConsts mvv_consts(uint32_t stampNow, uint32_t eye, bool proofOn, bool 
         for (int c = 0; c < 3; ++c) k.hm[r][c] = head.turn[r * 3 + c];
         k.hm[r][3] = head.move[r];
     }
+    k.k3[0] = 3, k.k3[1] = 0.9396926f;  // (the defaults: 3 m and 20 degrees a frame; mvv_cut_limits sets them)
     return k;
+}
+inline void mvv_cut_limits(MvvConsts& k, float metres, float degrees, const float (&jitterChange)[2]) {
+    k.k3[0] = metres, k.k3[1] = std::cos(degrees * 3.14159265f / 180);
+    k.k3[2] = jitterChange[0], k.k3[3] = jitterChange[1];
+}
+// A camera's place and its forward and up axes (unit) from its inverse view-projection: the place is the row of the
+// depth (clip (0, 0, c, 0) is the view's origin), the axes towards NDC (0, 0, 0.5) and (0, 1, 0.5).
+inline void mvv_camera_of(const Mat4& inv, float (&place)[3], float (&fwd)[3], float (&up)[3]) {
+    float f[4], u[4];
+    for (int j = 0; j < 4; ++j) {
+        f[j] = 0.5f * inv.r[2][j] + inv.r[3][j];
+        u[j] = inv.r[1][j] + 0.5f * inv.r[2][j] + inv.r[3][j];
+    }
+    float nf = 0, nu = 0;
+    for (int j = 0; j < 3; ++j) {
+        place[j] = inv.r[2][j] / inv.r[2][3];
+        fwd[j] = f[j] / f[3] - place[j], up[j] = u[j] / u[3] - place[j];
+        nf += fwd[j] * fwd[j], nu += up[j] * up[j];
+    }
+    for (int j = 0; j < 3; ++j) fwd[j] /= std::sqrt(nf), up[j] /= std::sqrt(nu);
+}
+// A camera cut between last frame and this one: moved past `metres` or turned past `degrees` (either axis).
+inline bool mvv_cut(const Mat4& lastInverse, const Mat4& inverse, float metres, float degrees, float* moved = nullptr,
+                    float* turnedDeg = nullptr) {
+    float pn[3], fn[3], un[3], pb[3], fb[3], ub[3];
+    mvv_camera_of(inverse, pn, fn, un);
+    mvv_camera_of(lastInverse, pb, fb, ub);
+    const float d = std::sqrt((pn[0] - pb[0]) * (pn[0] - pb[0]) + (pn[1] - pb[1]) * (pn[1] - pb[1]) +
+                              (pn[2] - pb[2]) * (pn[2] - pb[2]));
+    const float c =
+        std::fmin(fn[0] * fb[0] + fn[1] * fb[1] + fn[2] * fb[2], un[0] * ub[0] + un[1] * ub[1] + un[2] * ub[2]);
+    const float deg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, c))) * 180 / 3.14159265f;
+    if (moved) *moved = d;
+    if (turnedDeg) *turnedDeg = deg;
+    return !(d <= metres) || !(deg <= degrees);
 }
 // The proof's verdict bits (u2), named for the lines.
 inline const char* mvv_unknown_name(uint32_t bits) {
     if (bits & 2) return "this frame's rows not recorded at its resolve (no resolve, or another frame's)";
     if (bits & 4) return "the frame before's rows not there (a frame missing)";
     if (bits & 8) return "last frame's inverse x this frame's previous not the identity within the limits";
+    if (bits & 16) return "a camera cut (moved or turned past the limits since last frame)";
     return "?";
 }
 

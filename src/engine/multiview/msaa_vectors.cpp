@@ -43,7 +43,7 @@ std::atomic<ID3D12Resource*> mvvRoom{nullptr};  // the depth room the resolve re
 // stamps: resolve seen; the room written (known), maybe written (a dispatch's writes not all known) or aliased after it
 std::atomic<uint32_t> mvvResolved{0}, mvvDirty{0}, mvvMaybe{0}, mvvAliased{0};
 std::atomic<uint64_t> mvvUnknownWrites{0};  // dispatches after the resolve whose writes weren't all known
-std::atomic<uint32_t> mvvCockpitCm{150}, mvvLimitPpm{1000};
+std::atomic<uint32_t> mvvCockpitCm{150}, mvvLimitPpm{1000}, mvvCutCm{300}, mvvCutDeg{20};
 
 // Our passes compiled once, on a thread of their own (D3DCompile at O3 never on the game's threads): 0 not asked,
 // 1 compiling, 2 done, 3 failed. The blobs are device-free; everything else is made per device.
@@ -292,13 +292,14 @@ void second() {
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: framegen msaa vectors: last second: proofs read back %llu proven, %llu NOT (each such frame "
-        "shown as drawn); frames made %llu, handed %llu, held back %llu, not made %llu; resolves recorded %llu; since "
-        "on: worst term %.3g, not proven by reason: %s; held back by reason: %s; not made by reason: %s; dispatches "
+        "shown as drawn); frames made %llu, handed %llu, held back %llu, not made %llu; resolves recorded %llu; worst "
+        "term %.3g; since on: not proven by reason: %s; held back by reason: %s; not made by reason: %s; dispatches "
         "after a resolve with writes not all known: %llu",
         u(mvv.secSeen[0]), u(mvv.secSeen[1]), u(mvv.secSeen[2]), u(mvv.secSeen[3]), u(mvv.secSeen[4]),
         u(mvv.secSeen[5]), u(mvv.secSeen[6]), mvv.worst, unknown.c_str(), held.c_str(), notMade.c_str(),
         u(mvvUnknownWrites.load()));
     std::fill(std::begin(mvv.secSeen), std::end(mvv.secSeen), 0);
+    mvv.worst = 0;
 }
 
 // A reason a frame got no vectors: counted, its first line once. (under mvv.lock)
@@ -430,9 +431,16 @@ void mvv_resolve(List* l, ListState& s) {
 
 }  // namespace impl
 
-void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm) {
-    impl::mvvCockpitCm.store(cockpitCm);
-    impl::mvvLimitPpm.store(limitPpm ? limitPpm : 1);
+void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t cutCm, uint32_t cutDeg) {
+    limitPpm = limitPpm ? limitPpm : 1;
+    const bool changed = impl::mvvCockpitCm.exchange(cockpitCm) != cockpitCm |
+                         impl::mvvLimitPpm.exchange(limitPpm) != limitPpm | impl::mvvCutCm.exchange(cutCm) != cutCm |
+                         impl::mvvCutDeg.exchange(cutDeg) != cutDeg;
+    if (changed && on && impl::msaaVectorsOn.load())
+        logf(
+            "d3d12 multiview: framegen msaa vectors: now the cockpit nearer than %u cm, the proof's limit %u ppm, a "
+            "camera cut past %u cm or %u degrees a frame",
+            cockpitCm, limitPpm, cutCm, cutDeg);
     if (on && !impl::msaaVectorsOn.load()) impl::mvvRearm.store(true);
     if (impl::msaaVectorsOn.exchange(on) == on) return;
     if (!on) return log_line("d3d12 multiview: framegen msaa vectors off (framegen_msaa_vectors=0)");
@@ -440,8 +448,9 @@ void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm) {
         "d3d12 multiview: framegen msaa vectors ON (framegen_msaa_vectors=1; NOT proven for this game: its resolve's "
         "rows taken as a row-vector inverse view-projection of the frame and the frame before's view-projection; each "
         "frame checked on the GPU, last frame's inverse x this frame's previous within %.3g of the identity, %.0f eye "
-        "px on the jitter terms; cockpit nearer than %u cm by the head alone)",
-        impl::mvvLimitPpm.load() * 1e-6, static_cast<double>(impl::kMvvJitterPx), cockpitCm);
+        "px on the jitter terms; cockpit nearer than %u cm by the head alone; a camera cut past %u cm or %u degrees a "
+        "frame shown as drawn)",
+        impl::mvvLimitPpm.load() * 1e-6, static_cast<double>(impl::kMvvJitterPx), cockpitCm, cutCm, cutDeg);
 }
 
 void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
@@ -493,6 +502,25 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             terms[e][0] = static_cast<float>(proj.terms[e][0]), terms[e][1] = static_cast<float>(proj.terms[e][1]);
         }
     }
+    // The jitter's change between the frames (render px, before - now), where the drawn projection's offsets are known:
+    // the camera's vectors from jittered matrices carry it, the game's own (an upscaler's) never do.
+    float jitterChange[2][2] = {};
+    bool jitterKnown = true;
+    {
+        std::lock_guard<std::mutex> p(proj.seqLock);
+        const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+        for (int e = 0; e < 2; ++e) {
+            float jn[2], jb[2];
+            if (proj.fgSeq[e].at(f, jn) && proj.fgSeq[e].at(f - 1, jb))
+                jitterChange[e][0] = jb[0] - jn[0], jitterChange[e][1] = jb[1] - jn[1];
+            else
+                jitterKnown = false;
+        }
+    }
+    if (!jitterKnown && mvv.said.first(0x6a17))
+        log_line(
+            "d3d12 multiview: framegen msaa vectors: the drawn jitter not known (no projection read): vectors keep "
+            "the jitter's change between frames, if the game's matrices are jittered");
     int at[2] = {-1, -1};
     {
         std::lock_guard<std::mutex> f(fg.lock);
@@ -571,8 +599,9 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             D3D12_GPU_DESCRIPTOR_HANDLE gpu = mvv.heap->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += static_cast<UINT64>(base) * mvv.step;
             const MvvHead head = mvv_head(eyes[e].q, eyes[e].p, wasQ[e], wasP[e]);
-            const MvvConsts k = mvv_consts(now, static_cast<uint32_t>(e), true, termsKnown[e], w, h, cockpit,
-                                           kMvvJitterPx, limit, terms[e], eyes[e].tan, wasTan[e], head);
+            MvvConsts k = mvv_consts(now, static_cast<uint32_t>(e), true, termsKnown[e], w, h, cockpit, kMvvJitterPx,
+                                     limit, terms[e], eyes[e].tan, wasTan[e], head);
+            mvv_cut_limits(k, mvvCutCm.load() * 0.01f, static_cast<float>(mvvCutDeg.load()), jitterChange[e]);
             cl->SetComputeRoot32BitConstants(0, kMvvConsts, &k, 0);
             cl->SetComputeRootDescriptorTable(2, gpu);
             gpu.ptr += mvv.step;

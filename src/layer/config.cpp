@@ -117,6 +117,10 @@ LiveSettings read_live(const wchar_t* ini) {
         std::clamp<UINT>(GetPrivateProfileIntW(L"experiment", L"framegen_msaa_vectors_cockpit_cm", 150, ini), 0, 1000);
     l.fgMsaaVectorsLimitPpm = std::clamp<UINT>(
         GetPrivateProfileIntW(L"experiment", L"framegen_msaa_vectors_limit_ppm", 1000, ini), 1, 1000000);
+    l.fgMsaaVectorsCutCm =
+        std::clamp<UINT>(GetPrivateProfileIntW(L"experiment", L"framegen_msaa_vectors_cut_cm", 300, ini), 1, 100000);
+    l.fgMsaaVectorsCutDeg =
+        std::clamp<UINT>(GetPrivateProfileIntW(L"experiment", L"framegen_msaa_vectors_cut_deg", 20, ini), 1, 180);
     l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 1, ini) != 0;
     l.mvFocusTexturesMsaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures_msaa", 1, ini) != 0;
     l.mvShadowDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_shadow_dump", 0, ini) != 0;
@@ -698,7 +702,8 @@ void load_experiment() {
     mv12::set_msaa_trace(settings.mvMsaaTrace);
     mv12::set_msaa_vectors_log(settings.mvMsaaVectorsLog);
     mv12::set_msaa_depth_fill_own_list(settings.mvMsaaDepthFillOwn);
-    mv12::set_msaa_vectors(settings.fgMsaaVectors, settings.fgMsaaVectorsCockpitCm, settings.fgMsaaVectorsLimitPpm);
+    mv12::set_msaa_vectors(settings.fgMsaaVectors, settings.fgMsaaVectorsCockpitCm, settings.fgMsaaVectorsLimitPpm,
+                           settings.fgMsaaVectorsCutCm, settings.fgMsaaVectorsCutDeg);
     mv12::set_live_slice1_msaa(settings.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(settings.mvFocusTexturesMsaa);
     mv12::set_shadow_dump(settings.mvShadowDump);

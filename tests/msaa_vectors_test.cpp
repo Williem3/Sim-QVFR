@@ -226,6 +226,84 @@ void gate_rung() {
     control("hand_over", skipped.second, "a plain count hands after a skipped frame=" + std::to_string(skipped.second));
 }
 
+// A camera cut: a jump or a spin between frames is held back even when the previous block is consistent. Control:
+// limits past any jump find none.
+void cut_rung() {
+    const fw::Pose a = pose(0, 0, 0, 1.2f, 0), drive = pose(2.5f, 0.5f, 0.05f, 1.2f, -0.6f),
+                   jump = pose(0, 0, 50, 1.2f, -10), spin = pose(45, 0, 0, 1.2f, 0);
+    const Mat4 ia = f4(inverse(view_projection(a, kTan, kW)));
+    float moved = 0, deg = 0, jm = 0, jd = 0, sm = 0, sd = 0;
+    const bool driving = mvv_cut(ia, f4(inverse(view_projection(drive, kTan, kW))), 3, 20, &moved, &deg);
+    const bool jumped = mvv_cut(ia, f4(inverse(view_projection(jump, kTan, kW))), 3, 20, &jm, &jd);
+    const bool spun = mvv_cut(ia, f4(inverse(view_projection(spin, kTan, kW))), 3, 20, &sm, &sd);
+    gate("camera_cut", !driving && jumped && spun && std::fabs(moved - 0.602f) < 0.01f && std::fabs(sd - 45) < 0.5f,
+         "driving_cut=" + std::to_string(driving) + " (moved " + num(moved) + " m, turned " + num(deg) +
+             " deg) jump_50m_cut=" + std::to_string(jumped) + " (" + num(jm) +
+             " m) spin_45deg_cut=" + std::to_string(spun) + " (" + num(sd) + " deg)");
+    const bool loose = mvv_cut(ia, f4(inverse(view_projection(jump, kTan, kW))), 1e6f, 180);
+    control("camera_cut", !loose, "limits past any jump: the 50 m jump cut=" + std::to_string(loose));
+}
+
+// Far from the world's origin (1, 5, 10 km) in fp32: the proof's worst term and the camera's vectors' error.
+void far_rung() {
+    std::string text;
+    bool ok = true;
+    for (const float km : {1.0f, 5.0f, 10.0f}) {
+        const float x = km * 1000;
+        const fw::Pose was = pose(0, 0, x, 1.2f, x * 0.5f), now = pose(1.5f, 0.3f, x + 0.05f, 1.2f, x * 0.5f - 0.6f);
+        const D4 vpW = view_projection(was, kTan, kW), vpN = view_projection(now, kTan, kW);
+        float worst = 0;
+        const bool proven = mvv_proven(f4(inverse(vpW)), f4(vpW), 2 * 2 / kW, 1e-3f, &worst);
+        double off = 0;
+        for (double z = -3; z >= -60; z *= 1.7)
+            for (double dx = -0.4; dx <= 0.4; dx += 0.2) {
+                // (a world point ahead of the now-camera: its own frame mapped to the world by inverting its view)
+                const double ahead[3] = {dx * -z, 0.1, z};
+                float m[9];
+                fw::pose_matrix(now, m);
+                const double p[3] = {now.p[0] + m[0] * ahead[0] + m[1] * ahead[1] + m[2] * ahead[2],
+                                     now.p[1] + m[3] * ahead[0] + m[4] * ahead[1] + m[5] * ahead[2],
+                                     now.p[2] + m[6] * ahead[0] + m[7] * ahead[1] + m[8] * ahead[2]};
+                double pn[2], pw[2], d, dw;
+                if (!pixel_of(vpN, p, kW, kH, pn, d) || !pixel_of(vpW, p, kW, kH, pw, dw)) continue;
+                float v[2], metres;
+                if (!mvv_camera_vector(f4(inverse(vpN)), f4(vpW), static_cast<float>(pn[0]), static_cast<float>(pn[1]),
+                                       kW, kH, static_cast<float>(d), true, v, metres))
+                    continue;
+                // (in a 2000 px wide eye: the 64 px test eye's error times 2000 / 64)
+                off = std::max(
+                    {off, std::fabs(pn[0] + v[0] - pw[0]) * 2000 / kW, std::fabs(pn[1] + v[1] - pw[1]) * 2000 / kW});
+            }
+        ok = ok && proven && off < 0.5;
+        text += " " + num(km) + "km: proven=" + std::to_string(proven) + " worst_term=" + num(worst) +
+                " vector_error_px_at_2000=" + num(off);
+    }
+    gate("far_from_origin", ok, text.substr(1));
+}
+
+// Jittered matrices: the camera's vectors carry the jitter's change between frames; the pass takes it out (k3.zw:
+// before - now). Control: without it they're off by that change.
+void jitter_rung() {
+    const fw::Pose was = pose(0, 0, 0, 1.2f, 0), now = pose(1, 0.2f, 0.03f, 1.2f, -0.4f);
+    const double jb = 0.35, jn = -0.3;  // (render px, x)
+    const Mat4 invJ = f4(inverse(view_projection(now, kTan, kW, jn))), prevJ = f4(view_projection(was, kTan, kW, jb));
+    const Mat4 inv = f4(inverse(view_projection(now, kTan, kW))), prev = f4(view_projection(was, kTan, kW));
+    double off = 0, raw = 0;
+    for (float y = 0.5f; y < kH; y += 6)
+        for (float x = 0.5f; x < kW; x += 6) {
+            const float d = kNear / 10.0f;
+            float vj[2], v[2], m;
+            // (the jittered picture's pixel x shows the content of the plain picture's x - jn)
+            mvv_camera_vector(invJ, prevJ, x, y, kW, kH, d, true, vj, m);
+            mvv_camera_vector(inv, prev, x - static_cast<float>(jn), y, kW, kH, d, true, v, m);
+            const float change[2] = {static_cast<float>(jb - jn), 0};
+            off = std::max({off, std::fabs(vj[0] - change[0] - v[0]), std::fabs(vj[1] - change[1] - v[1])});
+            raw = std::max({raw, std::fabs(vj[0] - v[0])});
+        }
+    gate("jitter", off < 2e-3, "the jitter's change taken out, off by " + num(off) + " px");
+    control("jitter", raw > 0.5, "the change left in, off by " + num(raw) + " px");
+}
+
 // ---------------------------------------------------------------- the GPU passes on WARP
 
 struct Gpu {
@@ -581,7 +659,26 @@ void gpu() {
     gate("gpu_wrong_previous", wrong.proof[0][0] == 8 && wrong.proof[1][0] == 8 && wrongOff <= 1 && cam == 0,
          "proof_bits=" + std::to_string(wrong.proof[0][0]) + "," + std::to_string(wrong.proof[1][0]) +
              " all_by_head=" + std::to_string(cam == 0) + " off=" + num(wrongOff));
+    // 4. A camera cut: frame 1's camera 50 m away, its previous block consistent (the proof alone would pass).
+    const D4 jumped = view_projection(pose(0, 0, 50, 1.2f, -10), kTan, kW);
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vp[1]), vp[0]);
+        rows_pass(g, e, 40);
+        game_rows(g, 2 + e, e, inverse(jumped), vp[1]);
+        rows_pass(g, 2 + e, 41);
+    }
+    const Out cutOut = vectors_pass(g, consts(41, true));
+    const double cutOff = compare(cutOut, false, cam, hd);
+    gate("gpu_camera_cut", cutOut.proof[0][0] == 16 && cutOut.proof[1][0] == 16 && cutOff <= 1 && cam == 0,
+         "proof_bits=" + std::to_string(cutOut.proof[0][0]) + "," + std::to_string(cutOut.proof[1][0]) +
+             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(cutOff));
     // Control: the proof off: the camera's vectors handed for a frame whose rows don't prove.
+    for (int e = 0; e < 2; ++e) {
+        game_rows(g, e, e, inverse(vp[0]), vp[0]);
+        rows_pass(g, e, 30);
+        game_rows(g, 2 + e, e, inverse(vp[2]), vp[1]);
+        rows_pass(g, 2 + e, 31);
+    }
     const Out off = vectors_pass(g, consts(31, false));
     const double offOff = compare(off, false, cam, hd);
     control("gpu_wrong_previous", offOff > 1, "the proof off: off the head's fill by " + num(offOff) + " units");
@@ -592,6 +689,9 @@ void gpu() {
 int SIM_QVFR_TEST_MAIN() {
     proof();
     gate_rung();
+    cut_rung();
+    far_rung();
+    jitter_rung();
     lands();
     head_is_warps();
     gpu();
