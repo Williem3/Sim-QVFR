@@ -273,7 +273,7 @@ Failed fail_three(fg::SessionPicture& sp, const OneEye& one, int64_t slot) {
     Failed f;
     for (int i = 0; i < 3; ++i) {
         begin();
-        f.drawn += fg::record_moved(sp, list.Get(), p, one.uses, 0, one.real.Get(), 1, 0.5f);
+        f.drawn += fg::record_moved(sp, list.Get(), queue.Get(), p, one.uses, 0, one.real.Get(), 1, 0.5f);
         const uint64_t value = send();
         fg::picture_submitted(sp, p, fence.Get(), value, 0, 1, 0.5f, slot + i);
     }
