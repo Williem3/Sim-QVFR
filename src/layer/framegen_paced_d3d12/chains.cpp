@@ -139,8 +139,15 @@ bool destroy_swapchain(XrSwapchain chain, XrResult& result) {
         s->memoryBytes -= std::min(s->memoryBytes, c->bytes);
     }
     result = XR_SUCCESS;
+    bool now = false;
+    {
+        std::lock_guard lock(g.m);
+        now = g.faults.buryAtOnce;  // the planted defect: destroyed below while a frame may still show it
+    }
     if (!s->thread.joinable()) {
         s->ours.close();
+        bury(*s, g.api, true);
+    } else if (now) {
         bury(*s, g.api, true);
     }
     return true;
@@ -186,10 +193,9 @@ bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result) {
     const std::vector<StandIn> stands = s->stand_ins(*c);
     int pick = free_stand_in(stands, s->ours.done(), g.faults.noReadCheck);
     if (pick < 0) {
-        // Not after the hold in xrBeginFrame (a frame begun before the swapchain was made, the D3D11 order of the planted
-        // defect): one no frame uses, else any but the last handed over; xrWaitSwapchainImage waits for it.
-        for (int i = 0; i < (int)stands.size() && pick < 0; ++i)
-            if (!stands[i].inFrame && !stands[i].published) pick = i;
+        // None free yet (acquired before xrBeginFrame's hold, or a hold that ran out): never the one in the last frame
+        // handed over, which only a newer frame frees, but the other, which frees once the presenter takes that frame;
+        // xrWaitSwapchainImage waits for it.
         for (int i = 0; i < (int)stands.size() && pick < 0; ++i)
             if (!stands[i].published) pick = i;
         if (pick < 0) pick = 0;
@@ -199,7 +205,7 @@ bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result) {
     return true;
 }
 
-bool wait_image(XrSwapchain chain, XrResult& result) {
+bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
     const SessionPtr s = own();
     if (!s) return false;
     std::unique_lock lock(g.m);
@@ -209,9 +215,27 @@ bool wait_image(XrSwapchain chain, XrResult& result) {
     if (XR_FAILED(result)) return true;
     const int64_t from = clock_ns();
     const int image = c->acquired;
-    if (g.faults.holdInImageWait)  // the planted defect: D3D11's hold, here inside the image call
-        s->changed.wait_for(lock, std::chrono::milliseconds(kOldHoldMs),
-                            [&] { return !s->running || !s->uses(c.get(), image); });
+    const auto in_frame = [&] { return s->running && s->uses(c.get(), image); };
+    if (g.faults.holdInImageWait) {  // the planted defect: D3D11's hold, here inside the image call
+        s->changed.wait_for(lock, std::chrono::milliseconds(kOldHoldMs), [&] { return !in_frame(); });
+    } else if (in_frame() && !g.faults.handOutInFrame) {
+        // A stand-in a frame still uses is never handed out: the presenter may copy out of it. Until it frees, or the
+        // game's own timeout (XR_TIMEOUT_EXPIRED, as OpenXR has it; the image stays acquired).
+        static std::atomic<int> logs{0};
+        if (logs++ < 5)
+            logf(
+                "framegen paced d3d12: a stand-in was asked for before one was free: xrWaitSwapchainImage waits until "
+                "the presenter has moved on");
+        const int64_t until = timeout == XR_INFINITE_DURATION || timeout < 0 ? INT64_MAX : from + timeout;
+        while (in_frame()) {
+            if (clock_ns() >= until) {
+                result = XR_TIMEOUT_EXPIRED;
+                g.stats.imageWait.add(clock_ns() - from);
+                return true;
+            }
+            s->changed.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    }
     const uint64_t read = c->images[image].read;
     const bool check = !g.faults.noReadCheck, gameWaits = g.faults.gameWaits;
     if (gameWaits) ++g.stats.gameWaits;
@@ -239,6 +263,14 @@ bool release_image(XrSwapchain chain, XrResult& result) {
     c->released = std::exchange(c->acquired, -1);
     c->images[c->released].content = ++c->contents;
     return true;
+}
+
+bool stand_in_in_frame(XrSwapchain chain, uint32_t index) {
+    const SessionPtr s = own();
+    if (!s) return false;
+    std::lock_guard lock(g.m);
+    const ChainPtr c = s->of(chain);
+    return c && s->uses(c.get(), (int)index);
 }
 
 bool stand_in_read_done(XrSwapchain chain, uint32_t index) {

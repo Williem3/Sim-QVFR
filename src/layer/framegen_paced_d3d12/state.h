@@ -2,10 +2,9 @@
 // conditions, the log), chains.cpp (the stand-ins), presenter.cpp (the thread that sends the runtime its frames),
 // queue.cpp (our queue and the game queue's fence).
 //
-// The copy of the layers is ported from Sim-QVFR (layer/framegen.cpp), the rest from AMS2 QVFR (src/proxy/framegen.cpp),
-// PolyForm Noncommercial License 1.0.0.
+// Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0, except the copy of the layers
+// (Kept), which is Sim-QVFR's own (layer/framegen.cpp) and not part of the port.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
-// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
 #pragma once
 
 #include "layer/framegen_paced_d3d12/engine.h"
@@ -63,6 +62,8 @@ struct Chain {
     uint32_t realMips = 1;
     uint64_t shown = 0;   // the content in the last image given to the runtime
     bool filled = false;  // one was given
+    int heldIndex = -1;   // a runtime image acquired and not released yet (its wait timed out, or another's did)
+    bool heldWaited = false;
 };
 using ChainPtr = std::shared_ptr<Chain>;
 
@@ -102,6 +103,22 @@ struct Kept {
     bool uses(XrSpace space) const {
         return std::any_of(layers.begin(), layers.end(), [&](const Layer& l) { return l.header.space == space; });
     }
+    // Leaves out the layers that show a swapchain `shows` names; the others stay as they are.
+    template <class P>
+    void drop_layers(P&& shows) {
+        std::vector<Layer> kept;
+        for (Layer& l : layers) {
+            bool drop = false;
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_QUAD) drop |= shows(l.quad.subImage.swapchain);
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) drop |= shows(l.cylinder.subImage.swapchain);
+            if (l.header.type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR) drop |= shows(l.equirect.subImage.swapchain);
+            for (const auto& v : l.views) drop |= shows(v.subImage.swapchain);
+            if (!drop) kept.push_back(std::move(l));
+        }
+        layers = std::move(kept);
+        relink();
+    }
+    void relink();  // the headers and pointers into `layers` again (engine.cpp)
 };
 
 // A frame of the game, handed to the presenter.
@@ -135,6 +152,8 @@ struct Session {
     GameFence gameFence;
     std::thread thread;
     EarlyWait early;
+    bool abandoned = false;         // its presenter never came back from the runtime: no second one is started
+    std::atomic<bool> lost{false};  // so its frame calls answer XR_ERROR_SESSION_LOST
     HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 

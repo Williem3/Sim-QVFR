@@ -15,7 +15,6 @@ namespace {
 
 constexpr double kPickShare = 0.4;  // of a refresh: how long a due frame that is not finished yet may be waited for,
                                     // less how late our queue starts its work (rules.h QueueDelay)
-constexpr int kImageTries = 4;      // x 500 ms for a runtime image
 constexpr int kWaitBackMs = 2000;   // at the session's end: the runtime's xrWaitFrame (a refresh or two)
 constexpr int kStopMs = 3000;       // ... the presenter as a whole
 constexpr int kErrorLogs = 10;
@@ -80,36 +79,51 @@ struct Copy {
     uint32_t index = 0;
 };
 
-// The stand-ins that changed since the runtime's images last got them, into those images on our queue. One acquired
-// image always gets the stand-in and is released: the runtime shows the last released one.
-bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t& cpuNs) {
+// The stand-ins that changed since the runtime's images last got them, into those images on our queue, all of the
+// frame's at once: an image whose wait times out stays acquired (OpenXR: wait for it again, never acquire twice), the
+// others wait with it, and nothing is copied that refresh, so the runtime keeps showing the frame before whole, never one
+// eye's new picture beside the other's old one. False: not copied this refresh.
+bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs) {
     const int64_t from = clock_ns();
     std::vector<Copy> copies;
-    bool ok = true;
+    bool ready = true;
     for (const Frame::Use& u : f.uses) {
         Chain& c = *u.chain;
-        if (c.filled && c.shown == c.images[u.image].content) continue;
-        const XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-        uint32_t index = 0;
-        if (XR_FAILED(api.acquire(c.h, &ai, &index))) {
-            ok = false;
-            continue;
+        if (c.filled && c.shown == c.images[u.image].content && c.heldIndex < 0) continue;
+        if (c.heldIndex < 0) {
+            const XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            uint32_t index = 0;
+            if (XR_FAILED(api.acquire(c.h, &ai, &index)) || index >= c.real.size()) {
+                ready = false;
+                continue;
+            }
+            c.heldIndex = (int)index;
+            c.heldWaited = false;
         }
-        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wi.timeout = 500'000'000;
-        XrResult w = XR_TIMEOUT_EXPIRED;
-        for (int i = 0; i < kImageTries && w == XR_TIMEOUT_EXPIRED; ++i) w = api.waitImage(c.h, &wi);
-        if (w != XR_SUCCESS || index >= c.real.size()) {
-            const XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            if (w == XR_SUCCESS) api.release(c.h, &ri);
-            ok = false;
-            continue;
+        if (!c.heldWaited) {
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = std::max<int64_t>(1'000'000, periodNs / 2);  // half a refresh; tried again in the next one
+            const XrResult w = api.waitImage(c.h, &wi);
+            c.heldWaited = w == XR_SUCCESS;
+            if (!c.heldWaited && faults.releaseOnTimeout) c.heldIndex = -1;  // the planted defect: dropped, acquired
         }
-        copies.push_back({u, index});
+        if (c.heldWaited)
+            copies.push_back({u, (uint32_t)c.heldIndex});
+        else
+            ready = false;
+    }
+    if (!ready && !faults.releaseOnTimeout) {
+        static std::atomic<int> logs{0};
+        if (logs++ < 5)
+            logf(
+                "framegen paced d3d12: a runtime image was not ready in half a refresh: the frame before stays whole, "
+                "tried again in the next refresh");
+        cpuNs = clock_ns() - from;
+        return false;
     }
     if (copies.empty()) {
         cpuNs = clock_ns() - from;
-        return ok;
+        return ready;
     }
     uint64_t value = 0;
     if (ID3D12GraphicsCommandList* list = s.ours.begin()) {
@@ -147,8 +161,11 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     }
     // Released after the copy is submitted: OpenXR wants the work on the binding's queue (ours) by then.
     const XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    bool ok = value != 0;
     for (const Copy& k : copies) {
         Chain& c = *k.use.chain;
+        c.heldIndex = -1;
+        c.heldWaited = false;
         if (XR_FAILED(api.release(c.h, &ri)) || !value) {
             ok = false;
             continue;
@@ -162,7 +179,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             if (value) k.use.chain->images[k.use.image].read = value;
     }
     cpuNs = clock_ns() - from;
-    return ok && value;
+    return ok && ready;
 }
 
 // One refresh: the frame begun for `state`, up to its xrEndFrame.
@@ -196,7 +213,8 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     }
     int64_t copyCpu = 0;
     bool copied = true;
-    if (f && render) copied = protect("copy", [&] { copied = copy_changed(s, api, *f, faults, copyCpu); }) && copied;
+    if (f && render)
+        copied = protect("copy", [&] { copied = copy_changed(s, api, *f, faults, period, copyCpu); }) && copied;
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -332,6 +350,10 @@ void stop(const SessionPtr& s, const char* where) {
         return;
     }
     abandoned = true;
+    {
+        std::lock_guard lock(g.m);
+        s->abandoned = true;
+    }
     new SessionPtr(s);  // left to the threads that are still in the runtime
     logf("framegen paced d3d12: ERROR: the runtime did not give a frame call back at %s; off until the game restarts",
          where);

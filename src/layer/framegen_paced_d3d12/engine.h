@@ -78,6 +78,12 @@ struct Faults {
     bool skipBarrier = false;       // a runtime image is released in COPY_DEST
     bool joinForever = false;       // the end of a session waits for the presenter without a limit
     bool blankUntilCopied = false;  // the probe's rule: no new copy done, the frame ends without a picture
+    bool restartAbandoned = false;  // a second presenter started while the first is still stuck in the runtime
+    bool handOutInFrame = false;    // a stand-in a frame still uses handed to the game at once
+    bool releaseOnTimeout = false;  // a runtime image that timed out dropped, the others copied and released alone
+    bool blankOnMissing = false;    // a layer on a swapchain never released blanks the whole frame
+    bool buryAtOnce = false;        // a swapchain destroyed above destroyed below at once, frames or not
+    bool selectIgnoresKey = false;  // the launch's choice without [experiment] framegen_engine_d3d12
 };
 void set_faults(const Faults& f);
 
@@ -103,7 +109,7 @@ bool destroy_swapchain(XrSwapchain chain, XrResult& result);
 bool enumerate_images(XrSwapchain chain, uint32_t capacity, uint32_t* count, XrSwapchainImageBaseHeader* images,
                       XrResult& result);
 bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result);
-bool wait_image(XrSwapchain chain, XrResult& result);
+bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result);
 bool release_image(XrSwapchain chain, XrResult& result);
 bool destroy_space(XrSpace space);  // true: it goes once no frame uses it
 
@@ -113,7 +119,11 @@ int frames_per_game_frame();
 void totals(uint64_t& game, uint64_t& shown);
 double refresh_ms();
 
-// For the tests: the stand-in `index` of `chain` is free of our copies (its read fence is done).
+// For the tests: the stand-in `index` of `chain` is free of our copies (its read fence is done); a frame still uses it;
+// forget a presenter an earlier session left in the runtime (only one such session per process otherwise).
 bool stand_in_read_done(XrSwapchain chain, uint32_t index);
+bool stand_in_in_frame(XrSwapchain chain, uint32_t index);
+void forget_abandoned_for_tests();
+Faults faults();
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

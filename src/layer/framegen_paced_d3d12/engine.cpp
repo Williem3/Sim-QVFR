@@ -82,21 +82,29 @@ void settle() {
     log_window();
 }
 
-// The frame's swapchains. Under g.m. False: a layer shows a swapchain without an image.
+// The frame's swapchains. Under g.m. A layer on a swapchain that was never released (or not ours) is left out, the
+// others shown. False: one was left out.
 bool take_uses(Session& s, Frame& f) {
-    bool whole = true;
+    std::vector<XrSwapchain> missing;
     f.kept.each_chain([&](XrSwapchain h) {
         const ChainPtr c = s.of(h);
-        if (!c || !c->shared || c->released < 0) {
-            whole = false;
+        if (!c || !c->shared || c->released < 0) missing.push_back(h);
+    });
+    if (!missing.empty()) {
+        if (g.faults.blankOnMissing) {  // the planted defect: the whole frame blank
             f.kept.info.layerCount = 0;
-            return;
+            return false;
         }
+        f.kept.drop_layers(
+            [&](XrSwapchain h) { return std::find(missing.begin(), missing.end(), h) != missing.end(); });
+    }
+    f.kept.each_chain([&](XrSwapchain h) {
+        const ChainPtr c = s.of(h);
         c->published = c->released;
         if (std::none_of(f.uses.begin(), f.uses.end(), [&](const Frame::Use& u) { return u.chain == c; }))
             f.uses.push_back({c, c->released});
     });
-    return whole;
+    return missing.empty();
 }
 
 // The card's memory now, MB: false where the driver doesn't say.
@@ -142,6 +150,15 @@ void set_settings(const Settings& to) {
 void set_faults(const Faults& f) {
     std::lock_guard lock(g.m);
     g.faults = f;
+}
+
+Faults faults() {
+    std::lock_guard lock(g.m);
+    return g.faults;
+}
+
+void forget_abandoned_for_tests() {
+    abandoned = false;
 }
 
 Block decide(const Guards& c) {
@@ -278,6 +295,15 @@ void session_begun(XrSession session) {
     const SessionPtr s = own(session);
     if (!s || s->thread.joinable()) return;
     std::lock_guard lock(g.m);
+    // A presenter left behind in the runtime (stop) may still be inside its xrWaitFrame, xrBeginFrame or xrEndFrame: a
+    // second one would call the runtime out of order. The session ends instead, cleanly.
+    if (s->abandoned && !g.faults.restartAbandoned) {
+        s->lost = true;
+        logf(
+            "framegen paced d3d12: the session begun again, but its presenter never came back from the runtime: no "
+            "second one; its frame calls answer XR_ERROR_SESSION_LOST");
+        return;
+    }
     s->quit = false;
     s->running = true;
     s->error = XR_SUCCESS;
@@ -323,6 +349,7 @@ void session_released() {
 XrResult wait_frame(XrSession session, XrFrameState* state) {
     const SessionPtr s = own(session);
     if (!s) return XR_ERROR_HANDLE_INVALID;
+    if (s->lost) return XR_ERROR_SESSION_LOST;
     if (!state) return XR_ERROR_VALIDATION_FAILURE;
     std::unique_lock lock(g.m);
     settle();
@@ -352,6 +379,7 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
 XrResult begin_frame(XrSession session) {
     const SessionPtr s = own(session);
     if (!s) return XR_ERROR_HANDLE_INVALID;
+    if (s->lost) return XR_ERROR_SESSION_LOST;
     std::unique_lock lock(g.m);
     if (XR_FAILED(s->error)) return s->error;
     s->beginThread = GetCurrentThreadId();
@@ -381,6 +409,7 @@ XrResult begin_frame(XrSession session) {
 XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     const SessionPtr s = own(session);
     if (!s || !info) return XR_ERROR_HANDLE_INVALID;
+    if (s->lost) return XR_ERROR_SESSION_LOST;
     const FramePtr f = std::make_shared<Frame>();
     bool whole = f->kept.copy(*info);
     {
@@ -401,8 +430,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
             logf(
-                "framegen paced d3d12: a frame has a layer that is not shown (another type, or a swapchain without an "
-                "image)");
+                "framegen paced d3d12: a frame has a layer that is left out (another type, or a swapchain never "
+                "released); its other layers are shown");
     }
     // The game's queue gets this Signal and nothing else.
     f->done = s->gameFence.signal(s->gameQueue.Get());
@@ -416,6 +445,20 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
         ++g.stats.unseen;
     }
     return std::exchange(s->refused, XR_SUCCESS);
+}
+
+void Kept::relink() {
+    headers.clear();
+    for (Layer& l : layers) {
+        if (l.header.type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            l.projection.views = l.views.data();
+            l.projection.viewCount = (uint32_t)l.views.size();
+        }
+        if (l.header.next) l.header.next = &l.scaleBias;
+        headers.push_back(&l.header);
+    }
+    info.layerCount = (uint32_t)headers.size();
+    info.layers = headers.data();
 }
 
 bool Kept::copy(const XrFrameEndInfo& from) {
