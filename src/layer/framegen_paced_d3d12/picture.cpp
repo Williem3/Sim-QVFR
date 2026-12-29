@@ -217,6 +217,23 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
     const Handed &outer = mod.views[e], &focus = mod.views[2 + e];
     if (!outer.got || !outer.v.width || !outer.v.height) return Why::NoVectors;
     if (!outer.v.fresh) return Why::NotFresh;
+    // Live eyes: a size of its own since the frame before (the view's vectors, or the eye in its swapchain) means the
+    // frame before's maps and tones don't fit it: this frame shown twice, the next one moves again.
+    const XrRect2Di& rect = v.subImage.imageRect;
+    const bool resized = (sp.viewW[e] && (sp.viewW[e] != outer.v.width || sp.viewH[e] != outer.v.height)) ||
+                         (sp.eyeW[e] && (sp.eyeW[e] != (uint32_t)rect.extent.width ||
+                                         sp.eyeH[e] != (uint32_t)rect.extent.height)) ||
+                         (focus.got && sp.viewW[2 + e] &&
+                          (sp.viewW[2 + e] != focus.v.width || sp.viewH[2 + e] != focus.v.height));
+    sp.viewW[e] = outer.v.width;
+    sp.viewH[e] = outer.v.height;
+    sp.eyeW[e] = (uint32_t)rect.extent.width;
+    sp.eyeH[e] = (uint32_t)rect.extent.height;
+    if (focus.got) {
+        sp.viewW[2 + e] = focus.v.width;
+        sp.viewH[2 + e] = focus.v.height;
+    }
+    if (resized) return Why::SizeChanged;
     if (!before.time || before.time != sp.lastTime || before.space != now.space) return Why::FirstFrame;
     const float d[3] = {now.pose.p[0] - before.pose.p[0], now.pose.p[1] - before.pose.p[1],
                         now.pose.p[2] - before.pose.p[2]};
@@ -480,6 +497,8 @@ const char* why_text(Why w) {
             return "the mod's vectors or depth can't be copied";
         case Why::CopyNotMade:
             return "no free copy slot or list";
+        case Why::SizeChanged:
+            return "a view's or the eye's size changed since the frame before (live eyes): shown twice";
         case Why::kCount:
             break;
     }

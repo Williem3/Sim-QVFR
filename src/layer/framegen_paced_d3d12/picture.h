@@ -67,6 +67,7 @@ enum class Why {
     Rewritten,       // a ring entry held the next frame by the time it was leased
     NotCopyable,     // a mod's own vectors or depth the engine can't copy (a depth-stencil, samples, too small)
     CopyNotMade,     // no free copy slot or list (our queue still reads them)
+    SizeChanged,     // a view's or the eye's size changed since the frame before (live eyes): this frame twice
     kCount
 };
 const char* why_text(Why w);
@@ -116,6 +117,7 @@ struct SessionPicture {
 
     std::mutex m;
     EyeRecord record[2];
+    uint32_t viewW[4] = {}, viewH[4] = {}, eyeW[2] = {}, eyeH[2] = {};  // the sizes of the frame before
     XrTime lastTime = 0;  // the game's last frame's
     int readyRow = 0, missingRow = 0;
     Input missing = Input::NoImage;

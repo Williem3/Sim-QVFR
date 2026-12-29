@@ -225,6 +225,7 @@ struct Session {
     // which holds the session while it runs: 0 not yet, 1 being made, 2 ready, 3 failed. The presenter leaves the warp
     // alone until 2. Never joined: the session's end waits for it within its limit, else keeps the picture with it.
     std::atomic<int> warpBuilt{0};
+    std::atomic<bool> sizesMaking{false};  // the warp's maps of a new view size being made (the same thread, live eyes)
     int64_t makerStartNs = 0;  // the presenter's
     bool makerLogged = false;
     // The session's end: all its waits share one limit from the first of them (end_left); what is still in use then is

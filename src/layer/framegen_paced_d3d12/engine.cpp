@@ -9,6 +9,7 @@
 
 #include <utility>
 
+#include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
@@ -346,6 +347,7 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     }
     s->h = *session;
     logf("framegen paced d3d12: session on our own queue (DIRECT, high priority) on the game's device");
+    mv12::set_framegen_takes_live_eyes(true);  // live eyes: the core's input rings of a new size made on threads of theirs
     std::lock_guard lock(g.m);
     g.s = s;
     g.memory = true;
@@ -395,6 +397,7 @@ void session_gone() {
     const SessionPtr s = own();
     if (!s) return;
     const int64_t endFrom = clock_ns();
+    mv12::set_framegen_takes_live_eyes(false);  // (also stops the core's ring makers)
     stop(s, "the end of the session");
     const bool alone = !abandoned;
     bool idle = true;
@@ -427,7 +430,8 @@ void session_gone() {
         early = g.faults.releaseEarly;
     }
     // The warp maker (it holds the session while it runs), within what is left.
-    bool maker = s->warpBuilt.load() != 1;
+    const auto maker_done = [&] { return s->warpBuilt.load() != 1 && !s->sizesMaking.load(); };
+    bool maker = maker_done();
     bool forever = false;
     {
         std::lock_guard lock(g.m);
@@ -435,11 +439,11 @@ void session_gone() {
     }
     while (forever && !maker) {  // (the planted defect: the join without a limit it replaces)
         Sleep(10);
-        maker = s->warpBuilt.load() != 1;
+        maker = maker_done();
     }
     for (const int64_t until = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000; !maker && clock_ns() < until;) {
         Sleep(10);
-        maker = s->warpBuilt.load() != 1;
+        maker = maker_done();
     }
     if (alone) {
         // The planted defect is counted where it would free the objects, then waits all the same: freeing objects the

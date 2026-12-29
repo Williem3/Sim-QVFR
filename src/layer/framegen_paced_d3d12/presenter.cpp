@@ -31,6 +31,37 @@ constexpr int kGiveUpRefreshes = 30;  // a runtime image not ready in so many re
 enum class NotMoved { TooLate, NotReady, EyesNotDrawn, PastLimit };
 constexpr int64_t kStallLogNs = 250'000'000;  // a refresh this late after the one before: the presenter stalled
 constexpr int kStallLogs = 5;
+
+// The presenter's calls into the runtime (on its thread and the early-wait helper's): inside our own scope and marked as
+// the presenter's runtime calls, so a list the runtime makes inside one is never taken for the game's.
+Api below;
+template <typename F, F Api::*M>
+struct Mark;
+template <typename... A, XrResult(XRAPI_PTR* Api::*M)(A...)>
+struct Mark<XrResult(XRAPI_PTR*)(A...), M> {
+    static XrResult XRAPI_CALL call(A... a) {
+        const mv12::OwnScope own;
+        const mv12::PresenterRuntimeCall mark;
+        return (below.*M)(a...);
+    }
+};
+Api marked(const Api& from) {
+    below = from;
+    Api to = from;
+#define SQVFR_MARK(f) \
+    if (to.f) to.f = Mark<decltype(to.f), &Api::f>::call;
+    SQVFR_MARK(wait)
+    SQVFR_MARK(begin)
+    SQVFR_MARK(end)
+    SQVFR_MARK(acquire)
+    SQVFR_MARK(waitImage)
+    SQVFR_MARK(release)
+    SQVFR_MARK(locateViews)
+    SQVFR_MARK(destroySwapchain)
+    SQVFR_MARK(destroySpace)
+#undef SQVFR_MARK
+    return to;
+}
 constexpr int64_t kMakerLogNs = 5'000'000'000;  // the warp maker this long without an answer: said once
 std::atomic<unsigned> notMovedLogged{0};
 void log_not_moved(NotMoved why, const char* text) {
@@ -450,6 +481,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
                 }
                 if (hangMs) Sleep((DWORD)hangMs);  // (the planted defects: a hanging driver, a failed try)
                 const bool ok = !fail && session.picture.warp.ready(session.device.Get());
+                if (ok) session.picture.warp.set_sizes_by_worker(true);  // (live eyes: new sizes made here too)
                 session.warpBuilt = ok ? 2 : 3;
                 logf("framegen paced d3d12: picture: the warp %s on a thread of its own in %.0f ms (frames shown as "
                      "drawn meanwhile)",
@@ -615,9 +647,26 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
                 "generated pictures for this session, every frame shown as drawn");
         copied = fine && copied;
     }
-    // The picture turned off live: the warp's textures go once our queue is past its last list.
+    // The warp's maps of a new view size (live eyes) on the warp maker's thread, never the presenter's.
+    if (s.warpBuilt.load() == 2 && !s.pictureBroken && !s.sizesMaking.load() && s.picture.warp.sizes_wanted()) {
+        const SessionPtr held = own(s.h);
+        if (held.get() == &s) {
+            s.sizesMaking = true;
+            std::thread([held] {
+                SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12) warp maker");
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                {
+                    const mv12::OwnScope own;
+                    held->picture.warp.make_sizes();
+                }
+                held->sizesMaking = false;
+            }).detach();
+        }
+    }
+    // The picture turned off live: the warp's textures go once our queue is past its last list, and never while the
+    // maker makes maps (release() waits for it without a limit).
     if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue &&
-        !faults.keepWarpWhenOff && s.warpBuilt.load() == 2) {
+        !faults.keepWarpWhenOff && s.warpBuilt.load() == 2 && !s.sizesMaking.load()) {
         const uint64_t bytes = s.picture.warp.stats().bytes;
         {
             const mv12::OwnScope own;
@@ -759,7 +808,7 @@ void present(SessionPtr held) {
     Faults faults;
     {
         std::lock_guard lock(g.m);
-        api = g.api;
+        api = marked(g.api);
         faults = g.faults;
     }
     XrResult r = XR_SUCCESS;
