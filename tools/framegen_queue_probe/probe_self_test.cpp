@@ -222,9 +222,10 @@ void rung_slots() {
 }
 
 // Low 16 bits of the pattern's frame number, from its faint blocks along the top-left: brighter than the background
-// for 1 (RGBA8, green channel; the background is read below the blocks).
+// for 1 (RGBA8, green channel; the background is read near the bottom-right corner, away from the bar and digits).
 uint32_t decode_frame(const std::vector<uint32_t>& pixels, uint32_t width) {
-    const uint32_t background = (pixels[40 * width + 12] >> 8) & 0xFF;
+    const size_t height = pixels.size() / width;
+    const uint32_t background = (pixels[(height - 20) * width + width - 20] >> 8) & 0xFF;
     uint32_t frame = 0;
     for (uint32_t bit = 0; bit < 16; ++bit)
         if (((pixels[12 * width + bit * 24 + 12] >> 8) & 0xFF) > background) frame |= 1u << bit;
