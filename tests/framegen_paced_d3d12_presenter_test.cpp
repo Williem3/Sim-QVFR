@@ -14,6 +14,8 @@
 // | released images RENDER_TARGET on our queue (debug layer)  | one barrier left out                            |
 // | a runtime stuck in xrWaitFrame: the session ends in 3 s   | the join without a limit                        |
 // | a runtime that refuses our queue: today's engine has the session (tests/framegen_paced_d3d12_test.cpp: selection) |
+// | the headset's refresh lowered (50 to 33 Hz): each frame twice again, no gap, nothing left out | pace.h's period kept; a fresh pace without the frames in flight |
+// Every scene here shows copies (no generated picture): framegen_mode can't matter in them (hookup_test has the pictures).
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_picture_smoke.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
@@ -25,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -33,6 +36,7 @@
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/memory.h"
+#include "layer/framegen_paced_d3d12/refresh_watch.h"
 #include "layer/layer.h"
 #include "log.h"
 #include "test_util.h"
@@ -159,6 +163,8 @@ struct Plan {
     double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
     bool checkEarly = false;          // each picture compared with the game's xrEndFrame of the frame it shows
     XrDuration imageTimeout = XR_INFINITE_DURATION;  // the game's xrWaitSwapchainImage
+    int changeAt = 0;                                // at this frame the headset's refresh changes to `changeTo`
+    int64_t changeTo = 0;
     fg::Faults faults;
 };
 
@@ -176,6 +182,7 @@ struct Seen {
     int poseMismatch = 0;  // pictures read back with another frame's poses
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
+    int64_t changeNs = 0, restartNs = 0;  // the refresh changed; the engine's fresh pace first seen (steady_clock ns)
 };
 
 class Game {
@@ -438,6 +445,7 @@ Seen play(const Plan& p) {
         return seen;
     }
     const int mismatchBefore = in_log("a frame's record does not match");
+    const uint64_t restartsBefore = fg::refresh_restarts_for_tests();
     if (!p.alternating) {
         for (int i = 0; i < p.frames; ++i) {
             if (p.restartAt && i == p.restartAt) player.restart();
@@ -448,6 +456,12 @@ Seen play(const Plan& p) {
                     fg::hold_pictures_for_tests(false);
                 }).detach();
             }
+            if (p.changeAt && i == p.changeAt) {
+                fakeXr->frames.set_period(p.changeTo);
+                seen.changeNs = std::chrono::steady_clock::now().time_since_epoch().count();
+            }
+            if (seen.changeNs && !seen.restartNs && fg::refresh_restarts_for_tests() != restartsBefore)
+                seen.restartNs = std::chrono::steady_clock::now().time_since_epoch().count();
             if (p.offFrames && i == p.offFrom) {
                 const int64_t at = fakeXr->frames.slot_now();
                 fakeXr->frames.offFrom = at;
@@ -973,6 +987,83 @@ void stuck_runtime() {
     fg::forget_abandoned_for_tests();
 }
 
+// The headset's refresh lowered while the game runs (50 Hz to 33 Hz, as 120 to 80 Hz): pace.h alone would count each
+// refresh as two slots and the game would run at the refresh, each frame shown once. The engine sees the lasting
+// change and starts a fresh pace: each frame shown twice again, no refresh without a picture, nothing back in time.
+struct AfterChange {
+    int refreshes = 0, frames = 0, longest = 0, back = 0, blank = 0, aroundLongest = 0, skipped = 0;
+    std::string text() const {
+        return "after it: refreshes " + n(refreshes) + ", frames " + n(frames) + " (" +
+               std::to_string(refreshes ? (double)frames / refreshes : 0).substr(0, 4) +
+               " a refresh), longest run of one frame " + n(longest) + ", around the fresh pace " + n(aroundLongest) +
+               ", frames never shown around it " + n(skipped) + ", back " + n(back) + ", blank " + n(blank);
+    }
+};
+AfterChange after_change(const Seen& seen, int64_t fromNs) {
+    std::lock_guard lock(fakeXr->m);
+    AfterChange a;
+    int last = -1, run = 0;
+    for (const FakeXr12::Shown& s : fakeXr->shown) {
+        if (s.at < seen.changeNs || !s.render) continue;
+        const bool counted = s.at >= fromNs;
+        const bool around = seen.restartNs && std::llabs(s.at - seen.restartNs) < 500'000'000;
+        if (!s.layers) {
+            a.blank += counted || around;
+            continue;
+        }
+        if (s.red < 0) continue;
+        if (s.red == last) {
+            ++run;
+        } else {
+            if (last >= 0 && s.red < last && !(last > 200 && s.red < 50)) a.back += counted || around;
+            if (around && last >= 0 && s.red > last + 1) a.skipped += s.red - last - 1;
+            run = 1;
+            a.frames += counted;
+        }
+        last = s.red;
+        a.refreshes += counted;
+        if (counted) a.longest = std::max(a.longest, run);
+        if (around) a.aroundLongest = std::max(a.aroundLongest, run);
+    }
+    return a;
+}
+
+void refresh_lowered() {
+    Plan p;
+    p.frames = 200;
+    p.changeAt = 40;
+    p.changeTo = kPeriod * 3 / 2;
+    const Seen s = play(p);
+    const int64_t measureFrom = s.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000;
+    const AfterChange a = after_change(s, measureFrom);
+    const double share = a.refreshes ? (double)a.frames / a.refreshes : 0;
+    gate("refresh_lowered",
+         s.owned && !s.errors && !s.violations && !s.chainErrors && !s.debugErrors && !s.gameWaits && s.restartNs &&
+             a.refreshes > 20 && share > 0.4 && share < 0.6 && a.longest <= 2 && a.aroundLongest <= 4 && !a.skipped &&
+             !a.back && !a.blank && in_log("the headset's refresh changed") > 0,
+         a.text() + "; the fresh pace " + n((s.restartNs - s.changeNs) / 1'000'000) + " ms after the change; " +
+             summary(s));
+    Plan c = p;
+    c.faults.noRefreshRestart = true;
+    const Seen k = play(c);
+    const AfterChange ka = after_change(k, measureFrom - s.changeNs + k.changeNs);
+    control("refresh_lowered", ka.refreshes && (double)ka.frames / ka.refreshes > 0.8,
+            "pace.h's shortest period kept: " + ka.text());
+    Plan d = p;
+    d.faults.naiveRestart = true;
+    const Seen nv = play(d);
+    const AfterChange na = after_change(nv, measureFrom - s.changeNs + nv.changeNs);
+    control("refresh_lowered", na.aroundLongest > 4 || na.skipped > 0 || na.back > 0 || na.blank > 0,
+            "a fresh pace that drops the frames in flight: " + na.text());
+}
+
+// SQVFR_PRESENTER_ONLY=<scene>[,<scene>...]: those scenes alone.
+bool wanted(const char* scene) {
+    char only[256] = {};
+    if (!GetEnvironmentVariableA("SQVFR_PRESENTER_ONLY", only, sizeof(only))) return true;
+    return ("," + std::string(only) + ",").find("," + std::string(scene) + ",") != std::string::npos;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -1002,6 +1093,11 @@ int SIM_QVFR_TEST_MAIN() {
     fg::wrap_dispatch(runtime, on);
     check(runtime.WaitFrame != before.WaitFrame && runtime.CreateSession != before.CreateSession,
           "the engine is in the runtime's place");
+    if (wanted("refresh_lowered")) refresh_lowered();
+    if (std::getenv("SQVFR_PRESENTER_ONLY")) {
+        timeEndPeriod(1);
+        return test_result();
+    }
     runs();
     slow_game();
     read_fence();

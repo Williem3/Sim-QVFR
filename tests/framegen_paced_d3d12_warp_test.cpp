@@ -112,6 +112,7 @@ void turned_focus() {
     printf(" a focus view turned against the eye\n");
     scene.push_back(both(warp, 0, turned_focus_eye(false), 0.5f));
     scene.push_back(both(warp, 0, turned_focus_eye(true), 0.5f));
+    scene.push_back(both(warp, 0, turned_focus_eye(true), -0.5f));  // Picture Perfect: moved back
     gate("turned_focus");
 }
 
@@ -290,6 +291,7 @@ EyeData window_eye(int step) {
 void window_moves() {
     printf(" the focus window\n");
     for (int step = 0; step < 3; ++step) scene.push_back(both(warp, 1, window_eye(step), 0.5f));
+    for (int step = 0; step < 3; ++step) scene.push_back(both(warp, 1, window_eye(step), -0.5f));  // moved back
     gate("window_moves");
 }
 
@@ -497,6 +499,8 @@ void controls() {
     f.focusDropped = true;
     control("window_moves", "the focus vectors dropped",
             with(f, [](w12::Warp& w, std::vector<Seen>& s) { s.push_back(both(w, 1, window_eye(1), 0.5f)); }));
+    control("window_moves", "the focus vectors dropped, moved back (Picture Perfect)",
+            with(f, [](w12::Warp& w, std::vector<Seen>& s) { s.push_back(both(w, 1, window_eye(1), -0.5f)); }));
     f = {};
     f.focusPrevIsNow = true;
     control("window_moves", "the previous focus tangents replaced by this frame's",

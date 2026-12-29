@@ -53,18 +53,29 @@ struct Api {
 struct Settings {
     bool on = false;     // [experiment] framegen, live
     bool trace = false;  // [experiment] framegen_paced_trace=1: a line for each refresh of a frame with a picture (off)
+    // [experiment] framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent, live: the D3D11
+    // engine's Automatic (layer/framegen_paced/automatic.h), with generated pictures only.
+    bool automatic = false;
+    int belowPercent = 95, headroomPercent = 25;
 };
 
 // Why the game runs at its own rate (None: each frame of the game shown twice).
 enum class Block {
     None,
-    Off,       // turned off live
-    Starting,  // the session has no complete frame yet
-    Failed,    // the runtime did not give a frame call back: off until the game restarts
-    NoMemory,  // not enough graphics memory for the stand-ins
+    Off,        // turned off live
+    Starting,   // the session has no complete frame yet
+    Failed,     // the runtime did not give a frame call back: off until the game restarts
+    NoMemory,   // not enough graphics memory for the stand-ins
+    Broken,     // generated pictures can't be made (an exception, or a warp fault): off until the game restarts
+    NoImage,    // generated pictures without composed eyes (a menu, loading)
+    NoVectors,  // ... composed eyes without the mod's motion vectors
+    FullRate,   // automatic: the game holds the refresh
 };
+// `warps`: generated pictures are asked for (framegen_paced_picture=paced, framegen_mode not copy); only then do the
+// picture's conditions count, as on D3D11 (copies are asked for on purpose and stay at 2x).
 struct Guards {
     bool wanted = false, failed = false, memory = true, started = false;
+    bool warps = false, broken = false, image = true, vectors = true, fullRate = false;
 };
 Block decide(const Guards& g);
 const char* block_text(Block b);  // for the log
@@ -109,6 +120,13 @@ struct Faults {
     bool makerFailsOnce = false;    // the warp maker's first try fails
     bool noMakerRetry = false;      // a maker that failed never tried again
     bool makerWaitForever = false;  // the session's end waits for the warp maker without a limit
+    bool ignoreAutomatic = false;   // Automatic never fed: always 2x (the engine before it)
+    bool zeroGpuUnknown = false;    // a GPU time not known fed to Automatic as 0
+    bool ownRateNever = false;      // missing inputs or a broken picture keep 2x (the engine before it)
+    bool osdCountsRepeats = false;  // the overlay's total twice the game's frames, repeats counted as generated
+    bool noRefreshRestart = false;  // a lasting change of the headset's refresh not seen (pace.h's period kept)
+    bool naiveRestart = false;      // ... seen, a fresh pace without carrying the frames in flight over
+    bool switchHoldsGame = false;   // at a live switch of framegen_mode the game's next frame held three frames' slots
 };
 void set_faults(const Faults& f);
 
@@ -147,7 +165,10 @@ bool destroy_space(XrSpace space);  // true: it goes once no frame uses it
 // and the refreshes that showed something new; the refresh (ms, 0 not known yet).
 int frames_per_game_frame();
 void totals(uint64_t& game, uint64_t& shown);
+// Since the start: the refreshes that showed a new picture, a frame of the game's or one generated (a repeat is not).
+uint64_t pictures_shown();
 double refresh_ms();
+Block block_now();  // what the last frame of the game was decided by
 
 // For the tests: the stand-in `index` of `chain` is free of our copies (its read fence is done); a frame still uses it;
 // forget a presenter an earlier session left in the runtime (only one such session per process otherwise).
@@ -163,6 +184,10 @@ uint64_t released_while_busy_for_tests();
 bool our_queue_for_tests(uint64_t& done, uint64_t& sent);  // our fence's completed value and the last one sent  // the picture let go at a session's end before the game's queue passed it
 // A made-up card for the tests' memory checks: its budget and what else uses it, MB (0: the real card).
 void set_memory_for_tests(double budgetMb, double usedMb);
+// The game's GPU time for Automatic, ms (kGpuFromLoad: the GPU's load, as in play; kGpuUnknown: not known).
+inline constexpr double kGpuFromLoad = -1, kGpuUnknown = -2;
+void set_game_gpu_for_tests(double ms);
+uint64_t refresh_restarts_for_tests();  // lasting refresh changes the engine started a fresh pace for
 Faults faults();
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

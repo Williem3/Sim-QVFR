@@ -1,0 +1,67 @@
+// The D3D12 paced frame generator and a change of the headset's refresh while a session runs. pace.h and automatic.h
+// (shared with the D3D11 engine) keep the shortest period they ever saw, so that a runtime reporting twice the period for
+// a late application doesn't halve the pace. After a change to a longer period (120 Hz to 80 Hz) the same rule counts a
+// refresh as two slots: the game runs at the full refresh and 2x is lost (tests/framegen_paced_d3d12_test.cpp
+// refresh_change measures which changes do). Seen from outside: the reported period stays off the pace's for
+// kLastingNs of refreshes that really came at it, then a fresh Pace starts with its slots counted on, so the frames in
+// flight keep their order. Plain arithmetic.
+#pragma once
+
+#include <cstdint>
+#include <cstdlib>
+
+#include "layer/framegen_paced/pace.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12 {
+
+class RefreshWatch {
+  public:
+    static constexpr double kOff = 0.03;   // the reported period this far from the pace's: another refresh
+    static constexpr double kSame = 0.02;  // ... within this of the one before: the same one
+    static constexpr double kStep = 0.10;  // a refresh whose display time stepped by the period, give or take this
+    static constexpr int64_t kLastingNs = 2'000'000'000;  // of refreshes at the new period: lasting, not a late stretch
+
+    // Once a refresh of ours: the period the runtime reported, its display time's step from the refresh before (0 not
+    // known) and the pace's period now. True once the new period lasted; `to` is it.
+    bool refresh(int64_t reported, int64_t stepNs, int64_t paced, int64_t& to) {
+        if (reported <= 0 || paced <= 0 || std::llabs(reported - paced) <= (int64_t)(kOff * (double)paced)) {
+            candidate_ = seenNs_ = 0;  // the pace's own (a single odd one starts over)
+            return false;
+        }
+        if (!candidate_ || std::llabs(reported - candidate_) > (int64_t)(kSame * (double)candidate_)) {
+            candidate_ = reported;
+            seenNs_ = 0;
+        }
+        // A missed or late refresh (its step two periods) is not counted, nor does it start the count over.
+        if (stepNs > 0 && std::llabs(stepNs - reported) <= (int64_t)(kStep * (double)reported)) seenNs_ += stepNs;
+        if (seenNs_ < kLastingNs) return false;
+        to = candidate_;
+        candidate_ = seenNs_ = 0;
+        return true;
+    }
+    int64_t candidate() const { return candidate_; }
+    int64_t seen_ns() const { return seenNs_; }
+
+  private:
+    int64_t candidate_ = 0, seenNs_ = 0;
+};
+
+// A fresh pace at the refresh for display time `time` with `period`, its slots counted on from `pace`'s. Returns the
+// shift to add to every slot index the frames in flight hold. `lastDue` (in `pace`'s slots, 0 none) is the last due slot
+// handed to the game: the next frame is due after it. `every` the game's slots a frame now.
+inline int64_t restart_pace(framegen_paced::Pace& pace, int64_t time, int64_t period, int64_t lastDue, int every) {
+    using framegen_paced::Pace;
+    const int64_t before = pace.now().index;
+    Pace fresh;
+    fresh.tick(time - period, period);
+    const int64_t shift = fresh.tick(time, period).index - before;
+    // Its first frame would be due a lead after now; one in flight may be due as late: frames started on it (and given
+    // to no one) until the next is due after the last one handed out. The game then waits for `every` slots.
+    if (const int64_t last = lastDue + shift; lastDue > 0 && fresh.now().index + Pace::kStartLead <= last)
+        while (fresh.start(every).due < last) {
+        }
+    pace = fresh;
+    return shift;
+}
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12

@@ -546,8 +546,8 @@ const char* input_text(Input i) {
 PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     PictureSettings s;
     wchar_t picture[16] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"copy", picture, 16, ini);
-    s.warps = _wcsicmp(picture, L"paced") == 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
+    GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"paced", picture, 16, ini);
+    s.warps = _wcsicmp(picture, L"copy") != 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
     s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
     s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
     s.dumpCount =

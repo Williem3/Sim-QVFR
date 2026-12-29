@@ -25,14 +25,17 @@
 #include <vector>
 
 #include "layer/framegen_paced/clocks.h"
+#include "layer/framegen_paced/automatic.h"
 #include "layer/framegen_paced/early_wait.h"
 #include "layer/framegen_paced/pace.h"
 #include "layer/framegen_paced_d3d12/queue.h"
+#include "layer/framegen_paced_d3d12/refresh_watch.h"
 #include "layer/framegen_paced_d3d12/rules.h"
 #include "log.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
 
+using framegen_paced::Automatic;
 using framegen_paced::clock_ns;
 using framegen_paced::EarlyWait;
 using framegen_paced::ms_of;
@@ -206,6 +209,10 @@ struct Session {
     std::deque<Started> waited;  // not begun yet
     Started in;                  // begun, not ended yet
     bool inOpen = false;
+    int64_t lastDue = 0;           // the due slot of the last frame the game was let into
+    bool lastInterpolate = false;  // Picture Perfect at the game's last xrWaitFrame (the planted switchHoldsGame's)
+    RefreshWatch watch;            // the presenter's: a lasting change of the headset's refresh
+    int64_t lastDisplayTime = 0;   // ... its last refresh's display time
     uint64_t memoryBytes = 0;   // the stand-ins booked
     uint64_t plannedBytes = 0;  // what the start planned for them (memory.h)
     QueueDelay delay;           // the presenter's
@@ -304,10 +311,26 @@ struct State {
     Stats stats;
     XrTime realTime = 0;  // the game's last frame
     Faults faults;
+    // The picture's state at the game's last xrEndFrame (picture_ready; read where SessionPicture's lock is free): its
+    // inputs came for a few frames in a row (3 in, 30 out: a single missing frame doesn't switch), why not, broken.
+    bool pictureReady = false, pictureBroken = false;
+    Input pictureMissing = Input::NoImage;
+    Why pictureWhy = Why::NoComposedEyes;
+    // Automatic: its settings now, the game's last xrEndFrame and the time it was held to its pace since.
+    Automatic automatic;
+    int belowPercent = 0, headroomPercent = 0;
+    int64_t lastEndNs = 0, heldNs = 0;
+    bool gpuUnknownLogged = false, gpuSourceLogged = false;
 };
 extern State& g;                     // never destroyed: a thread may outlive the DLL's statics
 extern std::atomic<bool> abandoned;  // a presenter never came back from the runtime
 extern std::atomic<uint64_t> shownTotal;
+extern std::atomic<uint64_t> picturesTotal;  // refreshes with a new picture: a frame of the game's or a generated one
+extern std::atomic<int64_t> warpGpuNs;       // the last warp's GPU time (our queue's timestamps), 0 none yet
+extern std::atomic<uint64_t> refreshRestarts;
+// A lasting change of the headset's refresh seen by the presenter (refresh_watch.h): a fresh Pace, the frames in flight
+// carried over, Automatic started over. Under g.m. Returns the shift of the slots.
+int64_t refresh_changed(Session& s, int64_t time, int64_t period);
 
 Settings settings();
 

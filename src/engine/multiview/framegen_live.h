@@ -24,8 +24,9 @@ inline bool framegen_holds_live(bool framegenOn, bool takesLive) {
 }
 
 // An eye's copy under live eyes. `w` x `h`: the region the inputs would have at the launch size (the upscaler's render
-// size, else the eye's); `base`: depth, vectors, reactive mask's bases there; `scale`: a told vector scale in uv (the
-// render size), applied by the scale pass; the list's region: the launch eye and its live size (0: the launch size).
+// size, else the eye's); `base`: depth, vectors, reactive mask's bases there; `scale` with `uv`: a told vector scale in
+// uv (the render size), applied by the scale pass, by the share too (pixel vectors' scale stays); the list's region: the
+// launch eye and its live size (0: the launch size).
 struct FgLiveCopy {
     uint32_t w = 0, h = 0;
     uint32_t base[3][2] = {};
@@ -35,7 +36,7 @@ struct FgLiveCopy {
     uint32_t at_x(uint32_t v) const { return live ? static_cast<uint32_t>(std::lround(v * fx)) : v; }
     uint32_t at_y(uint32_t v) const { return live ? static_cast<uint32_t>(std::lround(v * fy)) : v; }
 };
-inline FgLiveCopy fg_live_copy(uint32_t w, uint32_t h, const uint32_t (&base)[3][2], const float (&scale)[2],
+inline FgLiveCopy fg_live_copy(uint32_t w, uint32_t h, const uint32_t (&base)[3][2], const float (&scale)[2], bool uv,
                                uint32_t launchW, uint32_t launchH, uint32_t liveW, uint32_t liveH, bool takesLive) {
     FgLiveCopy c;
     c.w = w, c.h = h;
@@ -50,8 +51,10 @@ inline FgLiveCopy fg_live_copy(uint32_t w, uint32_t h, const uint32_t (&base)[3]
     c.w = x(w) ? x(w) : 1;
     c.h = y(h) ? y(h) : 1;
     for (int i = 0; i < 3; ++i) c.base[i][0] = x(base[i][0]), c.base[i][1] = y(base[i][1]);
-    c.scale[0] = static_cast<float>(scale[0] * fx);
-    c.scale[1] = static_cast<float>(scale[1] * fy);
+    if (uv) {
+        c.scale[0] = static_cast<float>(scale[0] * fx);
+        c.scale[1] = static_cast<float>(scale[1] * fy);
+    }
     return c;
 }
 

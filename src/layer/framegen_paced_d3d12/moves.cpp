@@ -227,8 +227,8 @@ void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, u
         if (++sp.faultsRow >= kDrawFailLimit && !sp.broken) {
             sp.broken = true;
             logf(
-                "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn (%s); each frame shown "
-                "twice until the game restarts",
+                "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn (%s); the game at its "
+                "own rate until the game restarts",
                 sp.faultsRow, why);
         }
         return;
