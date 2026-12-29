@@ -78,7 +78,7 @@ void d3d11_unchanged() {
         return b && std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize()).find(word) !=
                         std::string::npos;
     };
-    const bool plainClean = pre && !has(plain.Get(), "thin.x"), withBlock = pre && has(with.Get(), "thin.x");
+    const bool plainClean = pre && !has(plain.Get(), "thin"), withBlock = pre && has(with.Get(), "thin");
     char what[400];
     std::snprintf(what, sizeof(what),
                   "%s gate d3d11_source: hash_without_the_block=%016llx want=%016llx preprocessed_plain_has_it=%d "
@@ -190,11 +190,17 @@ void run_scene(const char* name, const Band& b) {
         const EyeData e = band_eye(b);
         const Drawn on = draw12(e, fraction, true), off = draw12(e, fraction, false);
         const Remains ron = remains(b, on, fraction), roff = remains(b, off, fraction);
+        int differ = 0;  // (pixels the switch changes at all)
+        for (size_t i = 0; i < on.px.size() && i < off.px.size(); ++i)
+            differ += std::fabs(on.px[i].r - off.px[i].r) + std::fabs(on.px[i].g - off.px[i].g) +
+                          std::fabs(on.px[i].b - off.px[i].b) >
+                      1e-4f;
         const int errors = debug_errors();
         char what[400];
         const bool ok = on.ok && ron.left == 0 && ron.moved > 0 && errors == 0;
-        std::snprintf(what, sizeof(what), "%s gate %s_%s: left_where_it_stood=%d moved=%d debug_errors=%d -> %s",
-                      kThinName, name, mode, ron.left, ron.moved, errors, ok ? "PASS" : "CHECK");
+        std::snprintf(what, sizeof(what),
+                      "%s gate %s_%s: left_where_it_stood=%d moved=%d pixels_the_switch_changes=%d debug_errors=%d -> %s",
+                      kThinName, name, mode, ron.left, ron.moved, differ, errors, ok ? "PASS" : "CHECK");
         check(ok, what);
         std::snprintf(what, sizeof(what),
                       "%s gate %s_%s control: the switch off: left_where_it_stood=%d moved=%d -> %s", kThinName, name,
