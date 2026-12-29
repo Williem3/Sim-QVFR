@@ -668,8 +668,8 @@ void gate(const char* name) {
     std::snprintf(what, sizeof(what),
                   "%s gate %s: draws=%zu both_drawn=%d picture_max=%.6g push_max_px=%.6g land_wrong=%llu/%llu "
                   "debug_errors=%d moved_max=%.4g -> %s",
-                  kName, name, scene.size(), drawn, picture, push, moved, (unsigned long long)land,
-                  (unsigned long long)texels, debug, ok ? "PASS" : "CHECK (the D3D12 warp's picture or maps differ)");
+                  kName, name, scene.size(), drawn, picture, push, (unsigned long long)land, (unsigned long long)texels,
+                  debug, moved, ok ? "PASS" : "CHECK (the D3D12 warp's picture or maps differ)");
     check(ok, what);
     scene.clear();
 }
