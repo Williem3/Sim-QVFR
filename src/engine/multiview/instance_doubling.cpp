@@ -6,6 +6,8 @@
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/pipelines.h"
 #include "engine/multiview/focus_textures.h"
+#include "engine/d3d12_multiview_live_veil.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
@@ -552,32 +554,43 @@ bool resample_veil(List* l, ListState& s, const ViewRec& rec, const Geometry& g,
                     {cpu0 + static_cast<SIZE_T>(2 * i + 1) * heap->step});
     }
     barrierOriginal(l, static_cast<UINT>(to.size()), to.data());
+    if (liveSpecksLog.load(std::memory_order_relaxed)) {  // ([experiment] ace_multiview_live_specks_log)
+        LiveEyes de;
+        if (live_list(s, de)) live_specks_veil(l, s, rec.resource, v->viewFormat, de);
+    }
     psoOriginal(l, post.pso.Get());
     computeRootSigOriginal(l, post.root.Get());
+    // ([experiment] ace_multiview_live_veil_fix) live: each eye's pixel at its place in the packed region
+    LiveEyes le;
+    const bool liveMap = live_veil_fix_on() && live_list(s, le);
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t w = std::max(1u, rec.w >> (m0 + i)), h = std::max(1u, rec.h >> (m0 + i));
         const float* e0 = rows + 8;
         const float* e1 = rows + 16;
-        const float c[20] = {static_cast<float>(2 * g.eyeW),
-                             static_cast<float>(g.eyeH),
-                             static_cast<float>(g.focusW),
-                             static_cast<float>(g.focusH),
-                             e0[0],
-                             e0[2],
-                             e0[3],
-                             0,
-                             e1[0],
-                             e1[2],
-                             e1[3],
-                             0,
-                             e0[4],
-                             e0[5],
-                             e1[4],
-                             e1[5],
-                             static_cast<float>(w),
-                             static_cast<float>(h),
-                             s.comp ? static_cast<float>(2 * g.focusW) : 0.0f,  // (focus textures: the area
-                             s.comp ? static_cast<float>(g.focusH) : 0.0f};     // a target UV spans)
+        float c[20] = {static_cast<float>(2 * g.eyeW),
+                       static_cast<float>(g.eyeH),
+                       static_cast<float>(g.focusW),
+                       static_cast<float>(g.focusH),
+                       e0[0],
+                       e0[2],
+                       e0[3],
+                       0,
+                       e1[0],
+                       e1[2],
+                       e1[3],
+                       0,
+                       e0[4],
+                       e0[5],
+                       e1[4],
+                       e1[5],
+                       static_cast<float>(w),
+                       static_cast<float>(h),
+                       s.comp ? static_cast<float>(2 * g.focusW) : 0.0f,  // (focus textures: the area
+                       s.comp ? static_cast<float>(g.focusH) : 0.0f};     // a target UV spans)
+        float launch[20];
+        std::memcpy(launch, c, sizeof(c));
+        if (liveMap) veil_live_map(c, le.launchW, le.launchH, le.w, le.h);
+        if (!i) live_veil_said(rec.resource, le, liveMap, launch, c);  // (once a region and veil; the diagnostics' too)
         computeTableOriginal(l, 0, {gpu0 + static_cast<UINT64>(2 * i) * heap->step});
         computeConstsOriginal(l, 1, 20, c, 0);
         dispatchOriginal(l, (w + 7) / 8, (h + 7) / 8, 1);
