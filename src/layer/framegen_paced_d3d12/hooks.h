@@ -16,6 +16,8 @@ bool selected(const wchar_t* ini, const games::GameAdapter* adapter);
 // The runtime's calls answered by the engine for the sessions it runs, passed on for all others. Below everything else
 // of the layer's. A session it can't run is layer/framegen.h's.
 void wrap_dispatch(Dispatch& d, const LiveSettings& settings);
+// Both, as xrCreateInstance does it: `d` left exactly as it was when the launch didn't select the engine.
+bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter* adapter, const LiveSettings& settings);
 // The ini's framegen keys, live. Nothing without wrap_dispatch.
 void live(const LiveSettings& settings);
 // For the overlay, the menu, turbo: the engine has the session; its overlay line; the headset's refresh (0: not known).

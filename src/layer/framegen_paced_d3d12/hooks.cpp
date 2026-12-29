@@ -25,6 +25,10 @@ const char* refused_before_start(const XrSessionCreateInfo* info) {
     const auto* binding = info ? static_cast<const XrBaseInStructure*>(info->next) : nullptr;
     if (!binding || binding->type != XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) return "the game is not Direct3D 12";
     if (!experiment.cpuSettings) return "a baseline or log-only run";
+    // Composed by the layer (four views, or the replay): what the headset is shown is then the layer's own output
+    // swapchains, acquired by its compositor after the game's xrBeginFrame, where the engine's hold for a free stand-in
+    // has run (engine.cpp begin_frame). A game's own eye swapchains may be acquired before xrBeginFrame (not known for
+    // AC Evo), which only the slower fallback in xrWaitSwapchainImage covers.
     if (!experiment.views4Compose && !experiment.replayCompose) return "not QVFR composed by the layer on Direct3D 12";
     if (experiment.vectorXrLoaded) return "VectorXR is loaded";
     if (experiment.turbo) return "turbo mode is on";
@@ -118,7 +122,7 @@ XrResult XRAPI_CALL acquire_image_hook(XrSwapchain chain, const XrSwapchainImage
 
 XrResult XRAPI_CALL wait_image_hook(XrSwapchain chain, const XrSwapchainImageWaitInfo* info) {
     XrResult r = XR_SUCCESS;
-    return wait_image(chain, r) ? r : real.WaitSwapchainImage(chain, info);
+    return wait_image(chain, info ? info->timeout : XR_INFINITE_DURATION, r) ? r : real.WaitSwapchainImage(chain, info);
 }
 
 XrResult XRAPI_CALL release_image_hook(XrSwapchain chain, const XrSwapchainImageReleaseInfo* info) {
@@ -149,7 +153,7 @@ bool selected(const wchar_t* ini, const games::GameAdapter* adapter) {
     const bool asked = adapter && adapter->framegen_paced_d3d12();
     wchar_t engine[16] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_engine_d3d12", L"core", engine, 16, ini);
-    const bool paced = _wcsicmp(engine, L"paced") == 0;
+    const bool paced = _wcsicmp(engine, L"paced") == 0 || faults().selectIgnoresKey;
     if (!asked) return false;  // every game that didn't ask: nothing of this engine, nothing logged
     if (!paced) {
         logf("experiment: framegen engine d3d12 core%s (the paced one with [experiment] framegen_engine_d3d12=paced)",
@@ -160,6 +164,13 @@ bool selected(const wchar_t* ini, const games::GameAdapter* adapter) {
     GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"copy", picture, 16, ini);
     logf("experiment: framegen engine d3d12 paced, its picture: copy%s",
          _wcsicmp(picture, L"copy") == 0 ? "" : " (framegen_paced_picture core and paced come with the next stages)");
+    return true;
+}
+
+bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter* adapter,
+                      const LiveSettings& settings) {
+    if (!selected(ini, adapter)) return false;
+    wrap_dispatch(d, settings);
     return true;
 }
 
