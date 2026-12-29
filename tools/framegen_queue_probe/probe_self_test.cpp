@@ -6,11 +6,16 @@
 #include "probe_gpu.h"
 #include "probe_guard.h"
 #include "probe_log.h"
+#include "probe_orchestra.h"
 #include "probe_records.h"
 #include "probe_stats.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -97,6 +102,8 @@ int verdict_mismatches(bool permissive, std::string& first) {
     OwnQueueInput noSwapchain = own_ok();
     noSwapchain.setUp = noSwapchain.ran = 0;
     noSwapchain.setupError = "xrCreateSwapchain: XR_ERROR_RUNTIME_FAILURE";
+    OwnQueueInput notStarted;
+    notStarted.notStarted = "no headset: the runtime says XR_ERROR_FORM_FACTOR_UNAVAILABLE";
     const WaitSummary base = waits(0.2, 0.2, 0.0);
     struct Case {
         const char* what;
@@ -116,6 +123,7 @@ int verdict_mismatches(bool permissive, std::string& first) {
         {"headset not worn", worn, {}, "not judged", "not measured"},
         {"xrCreateSession refused", refused, {}, "refused", "not measured"},
         {"binding taken, swapchain failed", noSwapchain, {}, "unclear", "not measured"},
+        {"no session tried: no headset", notStarted, {}, "not measured", "not measured"},
     };
     int mismatches = 0;
     for (const Case& c : cases) {
@@ -132,7 +140,7 @@ int verdict_mismatches(bool permissive, std::string& first) {
 void rung_verdict() {
     std::string first;
     const int mismatches = verdict_mismatches(false, first);
-    gate("verdict", mismatches == 0, ("cases=10 mismatches=" + std::to_string(mismatches) + " " + first).c_str(),
+    gate("verdict", mismatches == 0, ("cases=11 mismatches=" + std::to_string(mismatches) + " " + first).c_str(),
          "a case decided against its expected verdict");
     const Verdict held = decide(own_ok(), {load_result(waits(0.2, 0.2, 0.0), waits(3.5, 3.5, 0.4))});
     logf("framegen_queue_probe self-test: a held verdict reads: VERDICT: %s", verdict_line(held).c_str());
@@ -368,6 +376,109 @@ void rung_guard() {
     control("runtime_guard", permissive != 0, values);
 }
 
+// A phase whose start fails (no headset) is "not measured", never "refused", and the run's exit code is not 0.
+void rung_start_failure() {
+    int teardowns = 0;
+    auto one = [&](char phase, std::vector<PhaseResult>&) {
+        return phase_with(
+            phase, [] { return std::string("no headset: the runtime says XR_ERROR_FORM_FACTOR_UNAVAILABLE"); },
+            [] { return PhaseResult{}; }, [](const PhaseResult&) {}, [&] { ++teardowns; }, [] {});
+    };
+    const std::vector<PhaseResult> phases = run_phases("BCA", one, [] { return false; });
+    const std::string verdict = verdict_of(phases, {0.55});
+    const int code = exit_code(phases);
+    char values[400];
+    std::snprintf(values, sizeof(values), "phases_run=%zu teardowns=%d exit=%d verdict=\"%s\"", phases.size(),
+                  teardowns, code, verdict.c_str());
+    gate("start_failure",
+         phases.size() == 1 && teardowns == 1 && code == kExitNotStarted &&
+             verdict.rfind("own queue: not measured (no headset", 0) == 0,
+         values, "a phase that never started must say not measured, stop the run, and exit 2");
+    // The old rule: a phase that never started counted as a session tried.
+    OwnQueueInput asTried = own_queue_input(phases);
+    asTried.tried = 1;
+    const std::string old = verdict_line(decide(asTried, {}));
+    control("start_failure", old.rfind("own queue: not measured (no headset", 0) != 0,
+            ("counted as tried: " + old).c_str());
+}
+
+// A phase whose thread is stuck in the runtime: nothing is torn down, no further phase runs, exit code 3, and the
+// verdict is still written from what is there.
+void rung_stuck() {
+    int teardowns = 0, keeps = 0;
+    std::vector<std::string> events;
+    auto one = [&](char phase, std::vector<PhaseResult>&) {
+        return phase_with(
+            phase, [] { return std::string(); },
+            [] {
+                PhaseResult result;
+                result.made = result.setUp = result.begun = true;
+                result.framesTried = result.framesEnded = result.shouldRender = result.shown = 100;
+                result.abandoned = true;
+                return result;
+            },
+            [&](const PhaseResult&) { events.push_back("verdict"); }, [&] { ++teardowns; }, [&] { ++keeps; });
+    };
+    const std::vector<PhaseResult> phases = run_phases("BCA", one, [] { return false; });
+    const std::string verdict = verdict_of(phases, {0.55});
+    const int code = exit_code(phases);
+    char values[400];
+    std::snprintf(values, sizeof(values),
+                  "phases_run=%zu teardowns=%d kept=%d exit=%d verdict_logged=%zu verdict=\"%s\"", phases.size(),
+                  teardowns, keeps, code, events.size(), verdict.c_str());
+    gate("stuck",
+         phases.size() == 1 && teardowns == 0 && keeps == 1 && code == kExitStuck && events.size() == 1 &&
+             verdict.rfind("own queue: accepted", 0) == 0,
+         values, "a stuck phase must keep its instance, stop the run, write the verdict and exit 3");
+    // The defect the gate is for: a runner that tears a stuck phase down anyway, through the same check.
+    int brokenTeardowns = 0, brokenKeeps = 0;
+    auto broken = [&](char phase, std::vector<PhaseResult>&) {
+        PhaseResult result;
+        result.phase = phase;
+        result.started = result.abandoned = true;
+        ++brokenTeardowns;
+        return result;
+    };
+    const std::vector<PhaseResult> brokenPhases = run_phases("BCA", broken, [] { return false; });
+    const bool brokenPasses = brokenPhases.size() == 1 && brokenTeardowns == 0 && brokenKeeps == 1;
+    control("stuck", !brokenPasses, "a runner that also tears a stuck phase down: teardowns=1 kept=0");
+}
+
+// A teardown that hangs: the verdict is logged before it starts, and the watchdog ends with a code other than 0.
+void rung_slow_teardown() {
+    constexpr unsigned kFakeLimitMs = 100;
+    constexpr int kFakeTeardownMs = 300;
+    auto attempt = [&](bool armed, int teardownMs, std::vector<std::string>& events) {
+        auto fired = std::make_shared<std::atomic<int>>(kExitDone);
+        {
+            TeardownWatchdog watchdog(kFakeLimitMs, [fired] { *fired = kExitTeardownHung; });
+            phase_with(
+                'B', [] { return std::string(); }, [] { return PhaseResult{}; },
+                [&](const PhaseResult&) { events.push_back("verdict"); },
+                [&] {
+                    if (armed) watchdog.arm();
+                    events.push_back("teardown");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(teardownMs));
+                },
+                [] {});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kFakeLimitMs * 2));
+        return fired->load();
+    };
+    std::vector<std::string> slowEvents, fastEvents, unarmedEvents;
+    const int slow = attempt(true, kFakeTeardownMs, slowEvents);
+    const int fast = attempt(true, 0, fastEvents);
+    const bool order = slowEvents.size() == 2 && slowEvents[0] == "verdict" && slowEvents[1] == "teardown";
+    char values[200];
+    std::snprintf(values, sizeof(values), "slow teardown exit=%d, fast teardown exit=%d, verdict before teardown=%d",
+                  slow, fast, order ? 1 : 0);
+    gate("slow_teardown", slow == kExitTeardownHung && fast == kExitDone && order, values,
+         "a hung teardown must end with exit 5 after the verdict; a quick one must not");
+    const int unarmed = attempt(false, kFakeTeardownMs, unarmedEvents);
+    std::snprintf(values, sizeof(values), "a watchdog that is never armed: exit=%d", unarmed);
+    control("slow_teardown", unarmed != kExitTeardownHung, values);
+}
+
 }  // namespace
 
 int self_test() {
@@ -378,6 +489,9 @@ int self_test() {
     rung_csv();
     rung_slots();
     rung_guard();
+    rung_start_failure();
+    rung_stuck();
+    rung_slow_teardown();
     Gpu gpu;
     if (!gpu.create(nullptr, true, D3D_FEATURE_LEVEL_11_0, true)) {
         gate("warp", false, "device=none", "no WARP device");

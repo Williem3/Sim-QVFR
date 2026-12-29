@@ -154,6 +154,7 @@ struct OwnQueueInput {
     uint64_t framesTried = 0, framesEnded = 0;
     uint64_t shouldRender = 0, shown = 0;  // frames the runtime asked a picture for, and those shown
     std::string setupError;                // what failed after xrCreateSession, when something did
+    std::string notStarted;                // why a phase on our queue could not even try a session
 };
 
 // One load level: B presenting, B paused (the baseline without any runtime call and without our copy) and A.
@@ -164,12 +165,12 @@ struct LoadResult {
 };
 
 struct Verdict {
-    std::string ownQueue;  // accepted, refused, unclear, not judged, not tested
+    std::string ownQueue;  // accepted, refused, unclear, not judged, not measured
     std::string ownReason;
     double shownShare = 0;
     std::string held;  // yes, no, unclear, not measured
     std::string heldReason;
-    double heldMs = 0;  // B's p90 residual wait over the paused baseline, the largest over the loads
+    double heldMs = 0;  // B's p90 residual wait over the paused baseline, of the load the reason names
 };
 
 inline std::string percent(double share) {
@@ -183,7 +184,8 @@ inline void decide_own_queue(const OwnQueueInput& in, Verdict& v) {
     const double endedShare =
         in.framesTried ? static_cast<double>(in.framesEnded) / static_cast<double>(in.framesTried) : 0;
     if (in.tried == 0) {
-        v.ownQueue = "not tested";
+        v.ownQueue = "not measured";
+        v.ownReason = in.notStarted.empty() ? "no session on our queue was tried" : in.notStarted;
     } else if (in.created == 0) {
         v.ownQueue = "refused";
         v.ownReason = "xrCreateSession refused our queue in the binding";
@@ -195,7 +197,7 @@ inline void decide_own_queue(const OwnQueueInput& in, Verdict& v) {
         v.ownReason = "the session never ran";
     } else if (in.shouldRender == 0) {
         v.ownQueue = "not judged";
-        v.ownReason = "the runtime asked for no pictures: the headset wasn't worn";
+        v.ownReason = "the runtime asked for no pictures (headset not worn?)";
     } else if (endedShare < kShownShare) {
         v.ownQueue = "refused";
         v.ownReason = "xrEndFrame failed for " + percent(1 - endedShare) + " of the frames";
@@ -234,6 +236,7 @@ inline void decide_held(const std::vector<LoadResult>& loads, Verdict& v) {
                       load.presenting.residualP99, load.presenting.waitP90, percent(load.presenting.heldShare).c_str(),
                       load.presenting.heldInCalls, base);
         why = text;
+        why += "; a wait at the same moment as our copy counts as ours";
         if (load.haveA && load.a.frames >= kMinFrames) {
             std::snprintf(text, sizeof(text), ", A (the game's queue in the binding) p90 %+.2f ms over it",
                           load.a.waitP90 - base);
@@ -251,11 +254,12 @@ inline void decide_held(const std::vector<LoadResult>& loads, Verdict& v) {
             held = "no";
             if (rawDelta > kHeldThresholdMs) why += "; the waits over the baseline are our own copy's";
         }
+        // The ms reported is the one of the load the reason names.
         if (held_rank(held) > held_rank(v.held) || (held == v.held && residualDelta > v.heldMs)) {
             v.held = held;
             v.heldReason = why;
+            v.heldMs = residualDelta;
         }
-        v.heldMs = std::max(v.heldMs, residualDelta);
     }
 }
 

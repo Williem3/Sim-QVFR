@@ -3,6 +3,8 @@
 
 #include "probe_log.h"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -124,17 +126,31 @@ std::wstring find_runtime(const std::string& which) {
     return {};
 }
 
+// Logs "RESULT: <why>", keeps it in xr.failure (the phase that could not start says it) and returns false.
+bool fail(Xr& xr, const char* format, ...) {
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    xr.failure = text;
+    logf("RESULT: %s", text);
+    return false;
+}
+
+// Loaded once for the whole run and never unloaded: each phase makes and destroys only its own instance.
+HMODULE g_loader = nullptr;
+
 bool load_loader(Xr& xr, const std::wstring& exeDir) {
     const std::wstring path = exeDir + L"\\openxr_loader.dll";
-    xr.loader = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!g_loader) g_loader = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    xr.loader = g_loader;
     if (!xr.loader) {
-        logf("RESULT: no OpenXR loader: %s is missing (it belongs beside the exe)", narrow(path).c_str());
-        return false;
+        return fail(xr, "no OpenXR loader: %s is missing (it belongs beside the exe)", narrow(path).c_str());
     }
     xr.getProcAddr = reinterpret_cast<PFN_xrGetInstanceProcAddr>(GetProcAddress(xr.loader, "xrGetInstanceProcAddr"));
     if (!xr.getProcAddr) {
-        logf("RESULT: %s has no xrGetInstanceProcAddr", narrow(path).c_str());
-        return false;
+        return fail(xr, "%s has no xrGetInstanceProcAddr", narrow(path).c_str());
     }
     xr.getProcAddr(XR_NULL_HANDLE, "xrEnumerateApiLayerProperties",
                    reinterpret_cast<PFN_xrVoidFunction*>(&xr.enumerateLayers));
@@ -167,7 +183,6 @@ bool has_extension(const std::vector<XrExtensionProperties>& extensions, const c
 Xr::~Xr() {
     if (instance != XR_NULL_HANDLE && xrDestroyInstance) xrDestroyInstance(instance);
     instance = XR_NULL_HANDLE;
-    if (loader) FreeLibrary(loader);
 }
 
 std::string Xr::text(XrResult result) const {
@@ -239,21 +254,19 @@ void log_loader_layers(const Xr& xr) {
         logf("  layer: %s (version %u) %s", layer.layerName, layer.layerVersion, layer.description);
 }
 
-bool xr_start(Xr& xr, const std::wstring& exeDir) {
+bool xr_start(Xr& xr, const std::wstring& exeDir, bool listLayers) {
     if (!load_loader(xr, exeDir)) return false;
-    log_loader_layers(xr);
+    if (listLayers) log_loader_layers(xr);
     uint32_t count = 0;
     XrResult result = xr.enumerateExtensions(nullptr, 0, &count, nullptr);
     if (XR_FAILED(result)) {
-        logf("RESULT: no OpenXR runtime (xrEnumerateInstanceExtensionProperties: %d). Is one installed?",
-             static_cast<int>(result));
-        return false;
+        return fail(xr, "no OpenXR runtime (xrEnumerateInstanceExtensionProperties: %d). Is one installed?",
+                    static_cast<int>(result));
     }
     std::vector<XrExtensionProperties> extensions(count, {XR_TYPE_EXTENSION_PROPERTIES});
     xr.enumerateExtensions(nullptr, count, &count, extensions.data());
     if (!has_extension(extensions, XR_KHR_D3D12_ENABLE_EXTENSION_NAME)) {
-        logf("RESULT: the runtime has no %s", XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
-        return false;
+        return fail(xr, "the runtime has no %s", XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
     }
     std::vector<const char*> enabled = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME};
     const bool convert = has_extension(extensions, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
@@ -266,10 +279,9 @@ bool xr_start(Xr& xr, const std::wstring& exeDir) {
     info.enabledExtensionNames = enabled.data();
     result = xr.createInstance(&info, &xr.instance);
     if (XR_FAILED(result)) {
-        logf("RESULT: no OpenXR runtime could start (xrCreateInstance: %d)", static_cast<int>(result));
-        return false;
+        return fail(xr, "no OpenXR runtime could start (xrCreateInstance: %d)", static_cast<int>(result));
     }
-    if (!load_functions(xr)) return false;
+    if (!load_functions(xr)) return fail(xr, "the runtime lacks a function the probe needs (listed above)");
     if (convert) {
         xr.getProcAddr(xr.instance, "xrConvertWin32PerformanceCounterToTimeKHR",
                        reinterpret_cast<PFN_xrVoidFunction*>(&xr.qpcToXrTime));
@@ -285,9 +297,8 @@ bool xr_start(Xr& xr, const std::wstring& exeDir) {
     systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     result = xr.xrGetSystem(xr.instance, &systemInfo, &xr.system);
     if (XR_FAILED(result)) {
-        logf("RESULT: no headset: %s says %s. Is it connected and switched on?", xr.runtimeName.c_str(),
-             xr.text(result).c_str());
-        return false;
+        return fail(xr, "no headset: %s says %s. Is it connected and switched on?", xr.runtimeName.c_str(),
+                    xr.text(result).c_str());
     }
     XrSystemProperties system = {XR_TYPE_SYSTEM_PROPERTIES};
     xr.xrGetSystemProperties(xr.instance, xr.system, &system);
@@ -295,8 +306,7 @@ bool xr_start(Xr& xr, const std::wstring& exeDir) {
     XrGraphicsRequirementsD3D12KHR requirements = {XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR};
     result = xr.xrGetD3D12GraphicsRequirementsKHR(xr.instance, xr.system, &requirements);
     if (XR_FAILED(result)) {
-        logf("RESULT: xrGetD3D12GraphicsRequirementsKHR failed: %s", xr.text(result).c_str());
-        return false;
+        return fail(xr, "xrGetD3D12GraphicsRequirementsKHR failed: %s", xr.text(result).c_str());
     }
     xr.adapter = requirements.adapterLuid;
     xr.minLevel = requirements.minFeatureLevel;

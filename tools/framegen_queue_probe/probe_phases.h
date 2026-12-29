@@ -48,8 +48,10 @@ struct Segment {
 
 struct PhaseResult {
     char phase = 'A';
-    bool made = false;   // xrCreateSession took the binding
-    bool setUp = false;  // and the space and swapchains could be made
+    bool started = false;    // its instance and device were made and a session was tried
+    std::string notStarted;  // otherwise why not (no runtime, no headset, no device)
+    bool made = false;       // xrCreateSession took the binding
+    bool setUp = false;      // and the space and swapchains could be made
     bool begun = false, abandoned = false;
     std::string createResult, setupError;
     uint64_t framesTried = 0, framesEnded = 0, beginsFailed = 0, shouldRender = 0, shown = 0, slotBusy = 0;
@@ -57,8 +59,11 @@ struct PhaseResult {
     std::vector<Segment> segments;
 };
 
+class TeardownWatchdog;
+
 // A fresh instance and device for each phase (main.cpp); the loads are calibrated inside, once the refresh is known.
-PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options);
+// The watchdog is armed before the session is torn down (unless a thread of ours is stuck in the runtime).
+PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, TeardownWatchdog& watchdog);
 
 // Set by Ctrl+C or closing the window: the phase ends its session the normal way.
 std::atomic<bool>& cancelled();

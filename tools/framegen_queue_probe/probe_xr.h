@@ -46,7 +46,7 @@ namespace simqvfr::queue_probe {
     X(xrGetD3D12GraphicsRequirementsKHR)
 
 struct Xr {
-    HMODULE loader = nullptr;
+    HMODULE loader = nullptr;  // the process's one loader, kept loaded across phases
     PFN_xrGetInstanceProcAddr getProcAddr = nullptr;
     PFN_xrEnumerateApiLayerProperties enumerateLayers = nullptr;
     PFN_xrEnumerateInstanceExtensionProperties enumerateExtensions = nullptr;
@@ -61,6 +61,7 @@ struct Xr {
     XrSystemId system = XR_NULL_SYSTEM_ID;
     std::string runtimeName;
     std::string systemName;
+    std::string failure;  // why xr_start failed, in plain words
     LUID adapter = {};
     D3D_FEATURE_LEVEL minLevel = D3D_FEATURE_LEVEL_11_0;
 
@@ -86,7 +87,7 @@ void use_runtime(const RuntimeChoice& choice);
 void implicit_layers(bool switchOff);
 // Loads exeDir\openxr_loader.dll, lists the layers it offers, makes the instance and finds the headset. A failure
 // is logged in plain words ("no OpenXR runtime", "no headset") and returns false.
-bool xr_start(Xr& xr, const std::wstring& exeDir);
+bool xr_start(Xr& xr, const std::wstring& exeDir, bool listLayers);
 // The loader's API layers, as the loader lists them.
 void log_loader_layers(const Xr& xr);
 

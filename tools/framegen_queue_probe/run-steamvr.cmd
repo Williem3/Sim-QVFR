@@ -25,7 +25,8 @@ echo    2. ORANGE, about 12 s. The bar moves in small even steps, the counter co
 echo    3. BLUE, about 12 s.
 echo  In the second half of each colour the test slows the graphics card down on purpose, so some
 echo  stutter there is expected. Between the colours the headset may show SteamVR's own waiting
-echo  scene for a few seconds.
+echo  scene for a few seconds. After each stop, and at each new colour, the bar and the counter
+echo  go on from another place: that is right too.
 echo  Wrong in any colour: flicker, black frames, the bar jumping back before it reaches the right.
 echo  Note what you saw, and in which colour.
 echo.

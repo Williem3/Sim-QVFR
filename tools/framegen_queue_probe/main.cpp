@@ -18,6 +18,7 @@
 #include "probe_guard.h"
 #include "probe_gpu.h"
 #include "probe_log.h"
+#include "probe_orchestra.h"
 #include "probe_phases.h"
 #include "probe_xr.h"
 
@@ -37,8 +38,6 @@ namespace simqvfr::queue_probe {
 int self_test();
 
 namespace {
-
-constexpr unsigned kTeardownMs = 5000;
 
 struct Arguments {
     std::string runtime, tag;
@@ -146,15 +145,6 @@ BOOL WINAPI on_console(DWORD) {
     return TRUE;  // the phase ends its session; the process ends after that
 }
 
-const Segment* find_segment(const std::vector<PhaseResult>& phases, char phase, size_t load, bool paused) {
-    for (const PhaseResult& result : phases)
-        if (result.phase == phase)
-            for (const Segment& segment : result.segments)
-                if (segment.loadIndex == load && segment.paused == paused && segment.endMs > segment.startMs)
-                    return &segment;
-    return nullptr;
-}
-
 std::string over(const Segment* segment, double base) {
     if (!segment) return "-";
     char text[32];
@@ -162,48 +152,21 @@ std::string over(const Segment* segment, double base) {
     return text;
 }
 
-OwnQueueInput own_queue_input(const std::vector<PhaseResult>& phases) {
-    OwnQueueInput own;
-    for (const PhaseResult& result : phases) {
-        if (result.phase == 'A') continue;
-        ++own.tried;
-        own.created += result.made ? 1 : 0;
-        own.setUp += result.made && result.setUp ? 1 : 0;
-        own.ran += result.begun && result.framesTried > 0 ? 1 : 0;
-        own.framesTried += result.framesTried;
-        own.framesEnded += result.framesEnded;
-        own.shouldRender += result.shouldRender;
-        own.shown += result.shown;
-        if (own.setupError.empty()) own.setupError = result.setupError;
-    }
-    return own;
-}
-
+// The per-load comparison, our queue's counts, and the one VERDICT line.
 void final_verdict(const std::vector<PhaseResult>& phases, const Options& options) {
-    std::vector<LoadResult> loads;
     for (size_t load = 0; load < options.loadShares.size(); ++load) {
-        LoadResult entry;
-        char name[32];
-        std::snprintf(name, sizeof(name), "load %.0f%%", options.loadShares[load] * 100);
-        entry.name = name;
         const Segment* paused = find_segment(phases, 'B', load, true);
         const Segment* presenting = find_segment(phases, 'B', load, false);
         const Segment* a = find_segment(phases, 'A', load, false);
         const Segment* c = find_segment(phases, 'C', load, false);
-        entry.havePaused = paused != nullptr;
-        entry.havePresenting = presenting != nullptr;
-        entry.haveA = a != nullptr;
-        if (paused) entry.paused = paused->game;
-        if (presenting) entry.presenting = presenting->game;
-        if (a) entry.a = a->game;
-        loads.push_back(entry);
         const double base = paused ? paused->game.waitP90 : 0;
         logf(
-            "framegen queue probe: %s: game queue wait p90 over the paused baseline (%.2f ms): B %s, C %s, A %s; game "
-            "frames per second: B %.1f (paused %.1f), C %.1f, A %.1f",
-            name, base, over(presenting, base).c_str(), over(c, base).c_str(), over(a, base).c_str(),
-            presenting ? presenting->game.framesPerSecond : 0, paused ? paused->game.framesPerSecond : 0,
-            c ? c->game.framesPerSecond : 0, a ? a->game.framesPerSecond : 0);
+            "framegen queue probe: load %.0f%%: game queue wait p90 over the paused baseline (%.2f ms): B %s, C %s, A "
+            "%s; game frames per second: B %.1f (paused %.1f), C %.1f, A %.1f",
+            options.loadShares[load] * 100, base, over(presenting, base).c_str(), over(c, base).c_str(),
+            over(a, base).c_str(), presenting ? presenting->game.framesPerSecond : 0,
+            paused ? paused->game.framesPerSecond : 0, c ? c->game.framesPerSecond : 0,
+            a ? a->game.framesPerSecond : 0);
     }
     const OwnQueueInput own = own_queue_input(phases);
     uint64_t beginsFailed = 0, slotBusy = 0;
@@ -221,70 +184,56 @@ void final_verdict(const std::vector<PhaseResult>& phases, const Options& option
         static_cast<unsigned long long>(own.framesTried), static_cast<unsigned long long>(own.shouldRender),
         static_cast<unsigned long long>(own.shown), static_cast<unsigned long long>(beginsFailed),
         static_cast<unsigned long long>(slotBusy), abandoned ? "; the frame loop got stuck in the runtime" : "");
-    logf("VERDICT: %s", verdict_line(decide(own, loads)).c_str());
+    logf("VERDICT: %s", verdict_of(phases, options.loadShares).c_str());
 }
 
-// Ends the process if the OpenXR teardown (a layer or the runtime) hangs: armed while an instance and the loader are
-// torn down, disarmed after. Everything is logged and every session ended by then.
-class TeardownWatchdog {
-  public:
-    TeardownWatchdog() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-    ~TeardownWatchdog() {
-        if (armed_)
-            SetEvent(event_);  // the detached thread closes the handle
-        else
-            CloseHandle(event_);
-    }
-    TeardownWatchdog(const TeardownWatchdog&) = delete;
-    TeardownWatchdog& operator=(const TeardownWatchdog&) = delete;
-    void arm() {
-        if (armed_ || !event_) return;
-        armed_ = true;
-        HANDLE event = event_;
-        std::thread([event] {
-            if (WaitForSingleObject(event, kTeardownMs) == WAIT_TIMEOUT) {
-                logf(
-                    "framegen_queue_probe: the OpenXR teardown (a layer or the runtime) did not end in %u ms: "
-                    "ending the process",
-                    kTeardownMs);
-                log_close();
-                TerminateProcess(GetCurrentProcess(), 0);
-            }
-            CloseHandle(event);
-        }).detach();
-    }
-
-  private:
-    HANDLE event_;
-    bool armed_ = false;
-};
+void end_process(const char* why, int code) {
+    logf("framegen_queue_probe: ending the process (exit code %d): %s", code, why);
+    log_close();
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+}
 
 // One phase with its own OpenXR instance and Direct3D 12 device, so it starts as a new process would: the runtime
 // keeps nothing of ours from the phase before, apart from what its own service remembers (which no new process of
-// ours would reset either).
-PhaseResult phase_in_fresh_instance(char phase, const Options& options, bool& stop) {
-    PhaseResult result;
-    result.phase = phase;
-    TeardownWatchdog watchdog;
-    Xr xr;
-    struct ArmOnExit {
-        TeardownWatchdog& watchdog;
-        ~ArmOnExit() { watchdog.arm(); }
-    } arm{watchdog};
-    if (!xr_start(xr, exe_folder())) {
-        stop = true;
-        return result;
-    }
-    Gpu gpu;
-    if (!gpu.create(&xr.adapter, false, xr.minLevel)) {
-        logf("RESULT: no Direct3D 12 device on the headset's graphics card");
-        stop = true;
-        return result;
-    }
-    logf("graphics card: %s", gpu.adapter_name().c_str());
-    result = run_phase(phase, xr, gpu, options);
-    stop = result.abandoned;
-    return result;
+// ours would reset either). The loader stays loaded. The verdict so far is logged before anything is torn down.
+PhaseResult phase_in_fresh_instance(char phase, const Options& options, std::vector<PhaseResult>& before) {
+    TeardownWatchdog watchdog(kTeardownMs, [] {
+        end_process("the OpenXR teardown (a layer or the runtime) did not end in 5 s; the verdict above stands",
+                    kExitTeardownHung);
+    });
+    auto xr = std::make_unique<Xr>();
+    auto gpu = std::make_unique<Gpu>();
+    const bool firstPhase = before.empty();
+    return phase_with(
+        phase,
+        [&]() -> std::string {
+            if (!xr_start(*xr, exe_folder(), firstPhase)) return xr->failure;
+            if (!gpu->create(&xr->adapter, false, xr->minLevel)) {
+                logf("RESULT: no Direct3D 12 device on the headset's graphics card");
+                return "no Direct3D 12 device on the headset's graphics card";
+            }
+            logf("graphics card: %s", gpu->adapter_name().c_str());
+            return "";
+        },
+        [&] { return run_phase(phase, *xr, *gpu, options, watchdog); },
+        [&](const PhaseResult& result) {
+            std::vector<PhaseResult> sofar = before;
+            sofar.push_back(result);
+            if (!result.started)
+                logf("framegen queue probe: phase %c did not start: %s", phase, result.notStarted.c_str());
+            logf("framegen queue probe: verdict after phase %c: %s", phase,
+                 verdict_of(sofar, options.loadShares).c_str());
+        },
+        [&] {
+            watchdog.arm();
+            gpu.reset();
+            xr.reset();
+        },
+        [&] {
+            // A thread of ours is still inside the runtime: nothing it may use is destroyed or unloaded.
+            (void)gpu.release();
+            (void)xr.release();
+        });
 }
 
 int run(int argc, wchar_t** argv) {
@@ -321,30 +270,24 @@ int run(int argc, wchar_t** argv) {
     const GuardDecision guard = decide_runtime({args.runtime, args.wearerPresent, runtime.path, runtime.name});
     if (!guard.allowed) {
         logf("RESULT: not started: %s", guard.why.c_str());
-        return 2;
+        return kExitNotStarted;
     }
     logf("framegen_queue_probe: runtime allowed: %s", guard.why.c_str());
     use_runtime(runtime);
     implicit_layers(args.noLayers);
     // B first: the question this probe is for is asked of a runtime that has not yet had a session from us.
-    std::vector<PhaseResult> phases;
-    for (char phase : args.options.phases) {
-        if (phase != 'A' && phase != 'B' && phase != 'C') continue;
-        if (cancelled()) break;
-        bool stop = false;
-        phases.push_back(phase_in_fresh_instance(phase, args.options, stop));
-        if (stop) break;
-    }
+    const std::vector<PhaseResult> phases = run_phases(
+        args.options.phases,
+        [&](char phase, std::vector<PhaseResult>& before) {
+            return phase_in_fresh_instance(phase, args.options, before);
+        },
+        [] { return cancelled().load(); });
     final_verdict(phases, args.options);
     logf("framegen_queue_probe: the log and the per-frame tables are in %s", narrow(folder.c_str()).c_str());
-    if (!phases.empty() && phases.back().abandoned) {
-        logf(
-            "framegen_queue_probe: ending the process now: a thread of ours is still inside the runtime, which ends "
-            "the session with the process");
-        log_close();
-        TerminateProcess(GetCurrentProcess(), 3);
-    }
-    return 0;
+    const int code = exit_code(phases);
+    if (code == kExitStuck)
+        end_process("a thread of ours is still inside the runtime, which ends the session with the process", code);
+    return code;
 }
 
 int guarded(int argc, wchar_t** argv) {

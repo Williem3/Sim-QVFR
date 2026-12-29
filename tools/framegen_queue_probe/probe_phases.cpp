@@ -1,6 +1,7 @@
 // The queue probe's phases (probe_phases.h): the frame threads and their runtime calls. What they record is summed
 // up in probe_summary.cpp.
 #include "probe_log.h"
+#include "probe_orchestra.h"
 #include "probe_run.h"
 
 #include <algorithm>
@@ -561,8 +562,8 @@ const char* what_to_see(char phase) {
             return "GREEN background, a white bar sliding to the right and starting again at the left every few "
                    "seconds, a counter counting up in the middle. Right: steady and smooth. Twice the picture stops "
                    "for "
-                   "about 3 s: that is on purpose. In the second half the graphics card is slowed down on purpose, so "
-                   "some stutter there is expected";
+                   "about 3 s, and afterwards the bar and the counter go on from another place: both are right. In "
+                   "the second half the graphics card is slowed down on purpose, so some stutter there is expected";
         case 'C':
             return "ORANGE background, the same bar, moving in small even steps; the counter counts at half speed. "
                    "Right: steady, even steps. Some stutter in the second half is expected. Wrong: flicker, black "
@@ -575,7 +576,7 @@ const char* what_to_see(char phase) {
     }
 }
 
-PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options) {
+PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, TeardownWatchdog& watchdog) {
     PhaseResult result;
     result.phase = phase;
     const bool own = phase != 'A';
@@ -587,6 +588,14 @@ PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options) {
     // On the heap: a thread left inside the runtime still uses both, so they are then kept until the process ends.
     auto sessionOwner = std::make_unique<Session>(xr, gpu);
     Session& session = *sessionOwner;
+    // Destroyed before the session: the watchdog runs from here on through the instance's teardown (main.cpp).
+    struct ArmBeforeTeardown {
+        TeardownWatchdog& watchdog;
+        const PhaseResult& result;
+        ~ArmBeforeTeardown() {
+            if (!result.abandoned) watchdog.arm();
+        }
+    } armBeforeTeardown{watchdog, result};
     const XrResult made = session.create(own ? gpu.own().get() : gpu.game().get(), own ? "own" : "game");
     result.createResult = xr.text(made);
     result.made = XR_SUCCEEDED(made);
