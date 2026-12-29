@@ -342,6 +342,7 @@ struct Run {
     int holdQueueAt = 0,
         holdQueueMs = 0;         // our queue held so long from this frame (a GPU busy past every wait's limit)
     bool harnessResets = false;  // the fake runtime's planted defect: its allocator reset after a timed-out wait
+    bool noReadBack = false;     // the fake runtime reads nothing back (the presenter never held by it)
     fg::Faults faults;
 };
 struct Seen {
@@ -365,6 +366,7 @@ struct Seen {
     int64_t holdQueueNs = 0;
     int readTimeouts = 0;           // the fake runtime's read-backs given up (their wait ran out)
     uint64_t destroyedCopying = 0;  // runtime swapchains destroyed while our copy into them was pending
+    uint64_t putOff = 0;            // ... their destroy put off for it
 };
 bool removalExpected = false;  // (the harness control's run: its device removed, the program ends there)
 
@@ -586,11 +588,12 @@ class Game {
 
 Seen play(const Run& r) {
     fakeXr = new FakeXr12(kPeriod, Blocks::InWait);  // left behind with a session the control leaves stuck
-    fakeXr->readRowW = r.stuckAt ? 0 : kEyeW;  // (a read-back waits for our queue, which doesn't move then)
-    fakeXr->readBack = !r.stuckAt;
+    fakeXr->readRowW = r.stuckAt || r.noReadBack ? 0 : kEyeW;  // (a read-back waits for our queue: stuck then)
+    fakeXr->readBack = !r.stuckAt && !r.noReadBack;
     fakeXr->readRowY = kH / 2;
     fakeXr->resetOnTimeout = r.harnessResets;
-    const uint64_t copyingBefore = fg::destroyed_while_copying_for_tests();
+    const uint64_t copyingBefore = fg::destroyed_while_copying_for_tests(),
+                   putOffBefore = fg::destroys_put_off_for_tests();
     fg::set_faults(r.faults);
     fg::set_memory_for_tests(0, 0);
     if (r.countMarks) fakeXr->markedNow = &simqvfr::mv12::impl::presenter_call_now;
@@ -750,6 +753,7 @@ Seen play(const Run& r) {
     seen.log = log_since(from);
     seen.readTimeouts = fakeXr->readTimeouts;
     seen.destroyedCopying = fg::destroyed_while_copying_for_tests() - copyingBefore;
+    seen.putOff = fg::destroys_put_off_for_tests() - putOffBefore;
     // A removed device makes every later scene a dead one's: the run stops here, with the reason.
     if (const HRESULT removed = device->GetDeviceRemovedReason(); FAILED(removed)) {
         if (removalExpected) {  // (the harness control: the old harness's reset takes the device, as it must)
@@ -1377,14 +1381,16 @@ void held_queue() {
     gate("held_queue", !s.debug && !s.chainErrors && s.readTimeouts > 0 && after.moved > 0 && !after.back,
          "our queue held 6 s: debug layer " + n(s.debug) + ", read-backs given up " + n(s.readTimeouts) + ", errors " +
              n(s.errors) + "; after it " + after.text());
+    // (no read-back here: the presenter isn't held by the fake runtime, so its own refreshes bury during the hold)
     Run rm = r;
     rm.resizeAt = 22;
+    rm.noReadBack = true;
     const Seen m = play(rm);
-    gate("held_queue_remake",
-         !m.debug && !m.destroyedCopying && count_of(m.log, "destroy put off: our queue still copies") > 0,
+    const int said = count_of(m.log, "destroy put off: our queue still copies");
+    gate("held_queue_remake", !m.debug && !m.destroyedCopying && m.putOff > 0 && said == 1,
          "the eyes' swapchain made again during the hold: destroyed while our copy into it was pending " +
-             n((int64_t)m.destroyedCopying) + ", put off " +
-             n(count_of(m.log, "destroy put off: our queue still copies")) + ", debug layer " + n(m.debug));
+             n((int64_t)m.destroyedCopying) + ", put off " + n((int64_t)m.putOff) + " times (said " + n(said) +
+             "), debug layer " + n(m.debug));
     Run c = rm;
     c.faults.destroyAfterTimeout = true;
     const Seen k = play(c);

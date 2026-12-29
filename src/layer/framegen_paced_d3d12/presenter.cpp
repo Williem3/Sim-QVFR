@@ -95,6 +95,7 @@ void wait_until(Session& s, int64_t ns, HANDLE event) {
 // True: another one than in the slot before.
 std::atomic<bool> holdForTests{false};
 std::atomic<uint64_t> destroyedWhileCopying{0};  // runtime swapchains destroyed while our copy into them was pending
+std::atomic<uint64_t> destroysPutOff{0};         // ... put off for it
 std::atomic<int> stallForTestsMs{0};
 
 bool pick(Session& s, int64_t slot, int64_t limitNs) {
@@ -795,6 +796,9 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
 uint64_t destroyed_while_copying_for_tests() {
     return destroyedWhileCopying;
 }
+uint64_t destroys_put_off_for_tests() {
+    return destroysPutOff;
+}
 
 void hold_pictures_for_tests(bool on) {
     holdForTests = on;
@@ -844,12 +848,12 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
             afterTimeout = g.faults.destroyAfterTimeout;
         }
         if (!done && !atEnd && !afterTimeout) {  // never destroyed below while our queue may still copy into it
-            if (all && s.buryLogs++ < kErrorLogs)
+            ++destroysPutOff;
+            if (!std::exchange(c->putOffSaid, true))
                 logf(
-                    "framegen paced d3d12: swapchain %p's destroy put off: our queue still copies into its images "
-                    "after "
-                    "%d ms (it goes in a later refresh, once our queue is past them)",
-                    (void*)c->h, kStopMs);
+                    "framegen paced d3d12: swapchain %p's destroy put off: our queue still copies into its images (it "
+                    "goes in a later refresh, once our queue is past them)",
+                    (void*)c->h);
             std::lock_guard lock(g.m);
             s.goneChains.push_back(c);
             continue;

@@ -75,6 +75,7 @@ struct Chain {
     int notReadyRow = 0;   // refreshes in a row its runtime image was not ready
     bool keptAtEnd = false;  // kept at the session's end: our queue still copied into it (never destroyed below)
     bool givenUp = false;  // ... so many that it is only looked at, no longer waited for
+    bool putOffSaid = false;  // its destroy put off (our queue still copied into it), said
 };
 using ChainPtr = std::shared_ptr<Chain>;
 
