@@ -310,7 +310,7 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
         k.react[2] = s.reactiveThreshold;
         k.react[3] = (float)bits;
     }
-    if (s.before && s.beforeW && s.beforeH) {
+    if (s.beforeImage && s.beforeW && s.beforeH) {
         k.beforeArea[2] = 1.0f / (float)s.beforeW;
         k.beforeArea[3] = 1.0f / (float)s.beforeH;
     }
@@ -1014,11 +1014,11 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         if (reactive_on()) read(given[v]->reactive, given[v]->reactiveState);
     }
     // The frame before's eye kept (Picture Perfect), when it is that frame's: its uncovered pixels and the border's.
-    s.before = nullptr;
+    s.beforeImage = nullptr;
     if (fraction < 0 && from_before_on())
         for (const Map& k : p.keepMap[eye])
             if (k.tex && k.time && k.time == s.beforeTime && k.w == s.w && k.h == s.h)
-                s.before = k.tex.Get(), s.beforeW = k.w, s.beforeH = k.h;
+                s.beforeImage = k.tex.Get(), s.beforeW = k.w, s.beforeH = k.h;
     struct Restore {
         Impl& p;
         ~Restore() {
@@ -1150,7 +1150,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
                  two ? Read{s.focus.depth, read_format(s.focus.depth->GetDesc().Format)} : Read{},
                  wk.react[0] > 0 ? Read{s.outer.reactive, read_format(s.outer.reactive->GetDesc().Format)} : Read{},
                  wk.react[1] > 0 ? Read{s.focus.reactive, read_format(s.focus.reactive->GetDesc().Format)} : Read{},
-                 s.before ? Read{s.before, format, 0} : Read{}},
+                 s.beforeImage ? Read{s.beforeImage, format, 0} : Read{}},
                 s.x, s.y))
         return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
     p.last = Failure::None;

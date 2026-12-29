@@ -74,7 +74,7 @@ struct EyeSource {
     int64_t time = 0, beforeTime = 0;
     float reactiveThreshold = 0.1f;  // framegen_reactive_threshold (the reactive mask by its value)
     // (set by the warp's draw, the tests may: the frame before's eye as the warp kept it, its own w x h at 0, 0)
-    ID3D12Resource* before = nullptr;
+    ID3D12Resource* beforeImage = nullptr;
     uint32_t beforeW = 0, beforeH = 0;
 };
 
