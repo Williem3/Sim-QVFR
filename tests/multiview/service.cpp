@@ -15,7 +15,6 @@
 
 namespace mv12test {
 
-
 bool service_checks() {
     // The debug layer on before any device (ours in early too: its objects share one set of tables), so every list
     // below is validated; the twins' cache a folder of this test's own, emptied first.
@@ -218,6 +217,19 @@ bool service_checks() {
           "post: stage 1 held off on an adapter that isn't NVIDIA's (WARP), on when overridden");
     check(errors("setup") == 0,
           "service: no debug layer error making the room, its views, the root signature, the twin");
+    // The screen and sky sections first (the service's gates below turn doubling off for the session at their end).
+    if (section("screen")) {
+        screen_mask_checks(r, errors);
+        ao_dispatch_checks(r, errors);
+        screen_tile_checks(r, errors);
+        screen_read_checks(r, errors);
+        mv::set_stages(0, true);  // (as the checks left them)
+        mv::set_post_chain(true);
+    }
+    sky_eye_run_checks(r, errors);  // (its own sections)
+    mv::set_stages(0, true);
+    mv::set_post_chain(true);
+    if (!section("service")) return true;
 #include "multiview/service_first_pass_focus_sizes.inl"
 #include "multiview/service_focus_groups_mix.inl"
 #include "multiview/service_focus_groups_putback.inl"
@@ -245,13 +257,6 @@ bool service_checks() {
 #include "multiview/service_composite_views_upscaler.inl"
 #include "multiview/service_ace_frame_freshness_dlss.inl"
 #include "multiview/service_dlss_per_eye_lifetimes.inl"
-    screen_mask_checks(r, errors);  // (before the refused twin below turns doubling off for the session)
-    ao_dispatch_checks(r, errors);
-    screen_tile_checks(r, errors);
-    screen_read_checks(r, errors);
-    sky_eye_run_checks(r, errors);
-    mv::set_stages(0, true);        // (as the checks above left them)
-    mv::set_post_chain(true);
     // All or none, in the service: (1) doubling on, a stereo pipeline made just now and drawn at once: its twin is made
     // (or waited for) on the drawing thread, the draw doubled, the eyes never mixed; (2) a stereo pipeline whose twin
     // is refused, drawn into the room targets: doubling off for the session from the next frame, every eye the game's.

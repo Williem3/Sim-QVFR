@@ -2493,7 +2493,7 @@ file(TO_CMAKE_PATH "$ENV{TEMP}" _temp)
 set(_scratch_root ${_temp}/sim-qvfr-tests/${_build_hash})
 set(_scratch_folders)
 foreach(_test IN LISTS _tests)
-  if(_test MATCHES "_test$")
+  if(_test MATCHES "_test$" AND NOT _test STREQUAL "d3d12_multiview_test")
     file(TO_NATIVE_PATH ${_scratch_root}/${_test} _scratch)
     list(APPEND _scratch_folders ${_scratch})
     add_test(NAME ${_test} COMMAND sim_qvfr_tests ${_test})
@@ -2503,6 +2503,25 @@ foreach(_test IN LISTS _tests)
       TIMEOUT 120)
   endif()
 endforeach()
+# The D3D12 four views' WARP service in parts, each its own process at the same time (tests/multiview/main.cpp's
+# kParts, the same names: d3d12_multiview_parts_test compares the lists). Each part takes 3 of ctest's -j slots, so a
+# -j 16 run has at most five of them on WARP at once.
+set(SIM_QVFR_MULTIVIEW_PARTS logic service screen sky-a sky-b sky-c)
+foreach(_part IN LISTS SIM_QVFR_MULTIVIEW_PARTS)
+  set(_name d3d12_multiview_test_${_part})
+  file(TO_NATIVE_PATH ${_scratch_root}/${_name} _scratch)
+  list(APPEND _scratch_folders ${_scratch})
+  add_test(NAME ${_name} COMMAND sim_qvfr_tests d3d12_multiview_test --part ${_part})
+  set_tests_properties(${_name} PROPERTIES
+    ENVIRONMENT "TEMP=${_scratch};TMP=${_scratch};SIM_QVFR_LOG=${_scratch}\\test.log"
+    FIXTURES_REQUIRED test_scratch
+    LABELS gpu
+    PROCESSORS 3
+    TIMEOUT 300)
+endforeach()
+add_test(NAME d3d12_multiview_parts_test COMMAND sim_qvfr_tests d3d12_multiview_test --check-parts
+  ${SIM_QVFR_MULTIVIEW_PARTS})
+set_tests_properties(d3d12_multiview_parts_test PROPERTIES TIMEOUT 60)
 # Tests that measure the machine's own timing run alone (ctest waits for the others, then starts nothing beside them).
 # Side by side with the suite, which keeps every logical processor busy, they measure the contention instead:
 # - load_test's live check compares the CPU sampler's share for a spinning thread with what the thread counted itself;
@@ -2544,9 +2563,6 @@ set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 # Assetto Corsa's player features: 15 sessions, eight of them past the verdict's 600 scene frames (about two minutes
 # alone).
 set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
-# The D3D12 four views' WARP service: every gate of the core's multi-view path in one process (past five minutes
-# alone with the sky and MSAA gates)
-set_tests_properties(d3d12_multiview_test PROPERTIES TIMEOUT 900)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)
