@@ -599,7 +599,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
                  input_text(input));
     }
-    // The game's queue gets this Signal (and the copies above, with their own) and nothing else.
+    // The game's queue gets this Signal (and the copies above, with their own) and nothing else. take_picture stays
+    // before it: its copies of the mod's textures must be on the game's queue ahead of the Signal that marks the frame
+    // drawn, so a frame the presenter takes (game fence passed) has its inputs copied too.
     f->done = s->gameFence.signal(s->gameQueue.Get());
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
