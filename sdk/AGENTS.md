@@ -1194,7 +1194,9 @@ pass and switches them in. What each side does:
   frame generation takes a live eye size: hand the live size with each frame. You do nothing more for it than hand your
   eye inputs at your upscaler call as always (`focus_aa_after_upscaler`, with the game's own launch values): the core
   reads the region of the list that call is on (`list_eye_region`) and copies the region, its bases and a uv vector
-  scale by the region's share, pixel vectors as they are; its jitter in the region's texels. So frame generation is no
+  scale by the region's share, pixel vectors as they are; its jitter in the region's texels. Under the paced engine a mod
+  hands launch values (the game's render size, bases and told vector scale, as the game gives them) and the core scales
+  them: don't scale them yourself. Focus views: their rings follow the focus size the same way. So frame generation is no
   reason of yours to hold the eyes at the launch size (`set_eye_region`'s `hold`). 0: it holds them, as before (the
   core engine, or any frame generation but the paced D3D12 one, `framegen_engine_d3d12=paced`). It can change when a
   session starts; read it where you decide your hold. A core before it has no entry: hold the eyes for frame generation
