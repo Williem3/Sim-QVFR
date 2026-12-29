@@ -1,12 +1,15 @@
 // [experiment] ace_msaa_vectors_log (live, 0 by default): a recorder for frame generation's vectors under the game's
-// MSAA (recon: framegen/ace-msaa-vectors). Numbers in the log only, bounded, never a wait on the game's threads; off it
-// costs one relaxed load at each call below.
+// MSAA (recon: framegen/ace-msaa-vectors). Numbers in the log only, bounded each time the key goes on (60 copies,
+// each reason once, the refused fills' summary 120 lines), never a wait on the game's threads; off it costs one
+// relaxed load at each call below.
 //   at each recognised MSAA resolve dispatch: its constant buffer's rows (the viewport, the inverse and previous
-//     view-projection blocks) copied by a pass of ours into a read-back ring, 30 frames an eye, read once their stamp is
-//     there; the states of the multisampled depth's and the depth room's slice 1 there (which list left them); why the
-//     game's resolve isn't made again for the focus views (the skip for focus textures included);
+//     view-projection blocks) copied by a pass of ours into a read-back ring, 4 a second at most (no slot written
+//     again before it is read), read once their stamp is there; the states of the multisampled depth's and the depth
+//     room's slice 1 there (which list left them); whether msaa_again is asked to make the game's resolve again for
+//     the focus views, and the skip for focus textures;
 //   at each refused MSAA depth fill: its reason, the carried state's own reason, which list left which state, counted;
-//   the R16G16_UNORM rooms (fmt 35): each pipeline that binds one as a render target, an SRV or a UAV, named once.
+//   the R16G16_UNORM rooms (fmt 35): each binding as a render target, an SRV or a UAV, with the pipeline set at the
+//     time, named once.
 #pragma once
 
 #include "engine/multiview/common.h"
