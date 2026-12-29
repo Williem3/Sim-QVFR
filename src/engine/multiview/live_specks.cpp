@@ -428,7 +428,7 @@ void live_resolve_pipe_for_tests(const void* pso, unsigned ms, unsigned depth, u
     ReleaseSRWLockExclusive(&impl::msaaPipeLock);
 }
 
-void set_live_specks(bool veilFix, int resolveClear, bool log) {
+void set_live_specks(bool veilFix, int resolveClear, bool log, const char* veilFrom, const char* clearFrom) {
     resolveClear = std::clamp(resolveClear, 0, 2);
     const bool v0 = impl::liveVeilFix.exchange(veilFix), l0 = impl::liveSpecksLog.exchange(log);
     const int r0 = impl::liveResolveClear.exchange(resolveClear);
@@ -436,13 +436,16 @@ void set_live_specks(bool veilFix, int resolveClear, bool log) {
     if (keysSaid && v0 == veilFix && r0 == resolveClear && l0 == log) return;
     keysSaid = true;
     logf(
-        "d3d12 multiview: live specks: veil fix %s (ace_multiview_live_veil_fix=%d), resolve clear %s "
-        "(ace_multiview_live_resolve_clear=%d), log %s (ace_multiview_live_specks_log=%d), read live",
-        veilFix ? "on" : "off", veilFix ? 1 : 0,
+        "d3d12 multiview: live specks: veil fix %s (ace_multiview_live_veil_fix=%d, %s), resolve clear %s "
+        "(ace_multiview_live_resolve_clear=%d, %s), log %s (ace_multiview_live_specks_log=%d), read live",
+        veilFix ? "on" : "off", veilFix ? 1 : 0, veilFrom ? veilFrom : "as given",
         resolveClear == 2   ? "every frame"
         : resolveClear == 1 ? "once per region change"
                             : "off",
-        resolveClear, log ? "on" : "off", log ? 1 : 0);
+        resolveClear, clearFrom ? clearFrom : "as given", log ? "on" : "off", log ? 1 : 0);
+}
+void live_specks_now(bool& veilFix, int& resolveClear, bool& log) {
+    veilFix = impl::liveVeilFix.load(), resolveClear = impl::liveResolveClear.load(), log = impl::liveSpecksLog.load();
 }
 
 }  // namespace simqvfr::mv12
