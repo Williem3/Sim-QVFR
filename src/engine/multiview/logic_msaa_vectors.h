@@ -129,6 +129,34 @@ inline bool mvv_camera_vector(const Mat4& inverse, const Mat4& previous, float x
     return true;
 }
 
+// The hand-over gate: vectors handed only after `need` proofs in a row, of consecutive frames, the last of them recent
+// (within kMvvGateLag frames of now). A failed proof, a skipped frame (no proof for it) or the key going on (reset)
+// starts it afresh.
+inline constexpr uint32_t kMvvGateLag = 8;
+struct MvvGate {
+    uint32_t streak = 0, lastStamp = 0;
+    bool lastProven = false;
+};
+inline void mvv_gate_proof(MvvGate& g, uint32_t stamp, bool proven) {
+    if (!proven) {
+        g.streak = 0, g.lastProven = false;
+    } else {
+        if (g.lastStamp && stamp != g.lastStamp + 1) g.streak = 0;  // (a frame between without a proof)
+        ++g.streak, g.lastProven = true;
+    }
+    g.lastStamp = stamp;
+}
+inline bool mvv_gate_allowed(const MvvGate& g, uint32_t need, uint32_t now) {
+    return g.lastProven && g.streak >= need && g.lastStamp && now - g.lastStamp <= kMvvGateLag;
+}
+inline const char* mvv_gate_why(const MvvGate& g, uint32_t need, uint32_t now) {
+    if (!g.lastStamp) return "no proof read back yet (since the key went on or a new device)";
+    if (!g.lastProven) return "the last proof read back failed";
+    if (g.streak < need) return "fewer proofs in a row than asked (since a failure or a skipped frame)";
+    if (now - g.lastStamp > kMvvGateLag) return "the last proof read back is too old";
+    return "allowed";
+}
+
 // The vectors pass's b0 (msaa_vectors_shader.h kMvvVectorsCs), as the core and the tests fill it.
 struct MvvConsts {
     uint32_t k0[4] = {};  // stamp now, stamp before, eye, flags (1 the proof on, 2 depth terms known)

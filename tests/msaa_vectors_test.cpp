@@ -15,7 +15,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "engine/multiview/logic_msaa_vectors.h"
@@ -197,6 +199,31 @@ void head_is_warps() {
     gate("head_is_warps", camOff < 2e-3 && twinOff < 1e-4,
          "camera_vs_warp_head_px=" + num(camOff) + " twin_vs_warp_px=" + num(twinOff));
     control("head_is_warps", flipped > 0.5, "NDC y down, off by " + num(flipped) + " px");
+}
+
+// The hand-over gate: 3 proofs of consecutive frames, the last recent. Control: a plain count of proofs (gaps ignored)
+// would hand vectors after a skipped frame.
+void gate_rung() {
+    const auto run = [](std::initializer_list<std::pair<uint32_t, bool>> proofs, uint32_t now) {
+        MvvGate g;
+        int naive = 0;
+        for (const auto& p : proofs) {
+            mvv_gate_proof(g, p.first, p.second);
+            naive = p.second ? naive + 1 : 0;
+        }
+        return std::make_pair(mvv_gate_allowed(g, 3, now), naive >= 3);
+    };
+    const bool three = run({{10, true}, {11, true}, {12, true}}, 13).first;
+    const auto skipped = run({{10, true}, {11, true}, {13, true}}, 14);
+    const bool failed = run({{10, true}, {11, false}, {12, true}, {13, true}}, 14).first;
+    const bool old = run({{10, true}, {11, true}, {12, true}}, 30).first;
+    MvvGate fresh;  // (the key going on, a new device: a fresh gate)
+    const bool none = mvv_gate_allowed(fresh, 3, 1);
+    gate("hand_over", three && !skipped.first && !failed && !old && !none,
+         "three_in_a_row=" + std::to_string(three) + " a_frame_skipped=" + std::to_string(skipped.first) +
+             " after_a_failure=" + std::to_string(failed) + " last_proof_old=" + std::to_string(old) +
+             " fresh=" + std::to_string(none));
+    control("hand_over", skipped.second, "a plain count hands after a skipped frame=" + std::to_string(skipped.second));
 }
 
 // ---------------------------------------------------------------- the GPU passes on WARP
@@ -564,6 +591,7 @@ void gpu() {
 
 int SIM_QVFR_TEST_MAIN() {
     proof();
+    gate_rung();
     lands();
     head_is_warps();
     gpu();

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <thread>
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -43,8 +44,15 @@ std::atomic<uint32_t> mvvResolved{0}, mvvDirty{0}, mvvAliased{0};  // stamps: re
 std::atomic<uint64_t> mvvUnknownWrites{0};  // dispatches after the resolve whose writes weren't all known
 std::atomic<uint32_t> mvvCockpitCm{150}, mvvLimitPpm{1000};
 
+// Our passes compiled once, on a thread of their own (D3DCompile at O3 never on the game's threads): 0 not asked,
+// 1 compiling, 2 done, 3 failed. The blobs are device-free; everything else is made per device.
+std::atomic<int> mvvCompiled{0};
+ComPtr<ID3DBlob> mvvRowsBlob, mvvVecBlob;  // (written before mvvCompiled is 2, read after)
+std::atomic<bool> mvvRearm{false};         // the key just went on: the proofs start afresh
+
 struct Mvv {
     std::mutex lock;
+    ID3D12Device* device = nullptr;  // (identity: the device everything below was made on)
     bool tried = false, ready = false;
     std::string why = "not made yet";
     ComPtr<ID3D12RootSignature> rowsRoot, vecRoot;
@@ -70,8 +78,7 @@ struct Mvv {
     uint32_t wasStamp = 0;
     float wasQ[2][4] = {}, wasP[2][3] = {}, wasTan[2][4] = {};
     // The proofs read back.
-    uint32_t streak = 0;
-    bool lastProven = false;
+    MvvGate gate;
     uint64_t proven = 0, unknown = 0, captures = 0, made = 0, handed = 0, held = 0, notMade = 0;
     float worst = 0;
     MvlReasons unknownWhy, notMadeWhy, heldWhy;
@@ -83,23 +90,61 @@ struct Mvv {
 };
 Mvv mvv;
 
+// A new session's device: everything of the old one let go (its lists ran on its own queue), the proofs afresh.
 // (under mvv.lock)
+void mvv_reset_for(ID3D12Device* d) {
+    mvv.rowsRoot.Reset(), mvv.vecRoot.Reset(), mvv.rowsPso.Reset(), mvv.vecPso.Reset();
+    mvv.rows.Reset(), mvv.proof.Reset(), mvv.proofBack.Reset(), mvv.heap.Reset(), mvv.fence.Reset();
+    for (auto& l : mvv.lists) l = Mvv::Lst{};
+    for (auto& p : mvv.proofs) p = Mvv::Proof{};
+    mvv.proofMapped = nullptr;
+    mvv.fenceValue = 0;
+    mvv.nextList = mvv.nextProof = 0;
+    mvv.tried = mvv.ready = false;
+    mvv.why = "not made yet";
+    mvv.wasStamp = 0;
+    mvv.gate = MvvGate{};
+    mvv.handSaid = false;
+    mvvRoom.store(nullptr);
+    if (mvv.device && d != mvv.device)
+        logf(
+            "d3d12 multiview: framegen msaa vectors: a new device (%p, was %p): our objects made again, the proofs "
+            "start afresh",
+            static_cast<void*>(d), static_cast<void*>(mvv.device));
+    mvv.device = d;
+}
+
+// (under mvv.lock; at xrEndFrame only, never at the game's recording)
 bool mvv_setup() {
+    if (device.Get() != mvv.device) mvv_reset_for(device.Get());
     if (mvv.ready) return true;
     if (mvv.tried || !device) return false;
+    int was = 0;
+    if (mvvCompiled.compare_exchange_strong(was, 1)) {
+        std::thread([] {
+            ComPtr<ID3DBlob> rowsCs, vecCs, errors;
+            const bool ok =
+                SUCCEEDED(D3DCompile(kMvvRowsCs, sizeof(kMvvRowsCs) - 1, "mv12_mvv_rows", nullptr, nullptr, "main",
+                                     "cs_5_0", 0, 0, &rowsCs, &errors)) &&
+                SUCCEEDED(D3DCompile(kMvvVectorsCs, sizeof(kMvvVectorsCs) - 1, "mv12_mvv_vectors", nullptr, nullptr,
+                                     "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vecCs, &errors));
+            mvvRowsBlob = rowsCs, mvvVecBlob = vecCs;
+            mvvCompiled.store(ok ? 2 : 3);
+        }).detach();
+        log_line("d3d12 multiview: framegen msaa vectors: our passes compiling on a thread of their own");
+        return false;
+    }
+    if (was == 1) return false;  // (still compiling: no frame waits for it)
     mvv.tried = true;
     Own own;
     const auto fail = [](const char* why) {
         mvv.why = why;
-        logf("d3d12 multiview: framegen msaa vectors: NOT set up: %s (no vectors this session)", why);
+        logf("d3d12 multiview: framegen msaa vectors: NOT set up: %s (no vectors on this device)", why);
         return false;
     };
-    ComPtr<ID3DBlob> rowsCs, vecCs, errors, blob;
-    if (FAILED(D3DCompile(kMvvRowsCs, sizeof(kMvvRowsCs) - 1, "mv12_mvv_rows", nullptr, nullptr, "main", "cs_5_0", 0, 0,
-                          &rowsCs, &errors)) ||
-        FAILED(D3DCompile(kMvvVectorsCs, sizeof(kMvvVectorsCs) - 1, "mv12_mvv_vectors", nullptr, nullptr, "main",
-                          "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vecCs, &errors)))
-        return fail("our passes didn't compile");
+    if (was != 2) return fail("our passes didn't compile");
+    const ComPtr<ID3DBlob> rowsCs = mvvRowsBlob, vecCs = mvvVecBlob;
+    ComPtr<ID3DBlob> errors, blob;
     {  // the rows pass: the game's CBV b0, 4 constants b1, our buffer u0
         D3D12_ROOT_PARAMETER p[3] = {};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -188,9 +233,13 @@ bool mvv_setup() {
 // The proofs whose list has run (never a wait: a slot not reached stays for the next frame). (under mvv.lock)
 void read_proofs() {
     const uint64_t done = mvv.fence ? mvv.fence->GetCompletedValue() : 0;
-    for (int i = 0; i < kMvvProofSlots; ++i) {
+    int order[kMvvProofSlots], n = 0;  // (the slots done, by their stamps: the gate takes them in frame order)
+    for (int i = 0; i < kMvvProofSlots; ++i)
+        if (mvv.proofs[i].pending && done >= mvv.proofs[i].value) order[n++] = i;
+    std::sort(order, order + n, [](int a, int b) { return mvv.proofs[a].stamp < mvv.proofs[b].stamp; });
+    for (int k = 0; k < n; ++k) {
+        const int i = order[k];
         Mvv::Proof& p = mvv.proofs[i];
-        if (!p.pending || done < p.value) continue;
         p.pending = false;
         uint32_t w[2][4];
         std::memcpy(w, mvv.proofMapped + static_cast<size_t>(i) * kMvvProofBytes, sizeof(w));
@@ -199,15 +248,12 @@ void read_proofs() {
         std::memcpy(&worst[1], &w[1][1], 4);
         const bool ok = w[0][0] == 1 && w[1][0] == 1;
         mvv.worst = std::max({mvv.worst, worst[0], worst[1]});
+        mvv_gate_proof(mvv.gate, p.stamp, ok);
         if (ok) {
             ++mvv.proven, ++mvv.secSeen[0];
-            ++mvv.streak;
-            mvv.lastProven = true;
             continue;
         }
         ++mvv.unknown, ++mvv.secSeen[1];
-        mvv.streak = 0;
-        mvv.lastProven = false;
         const uint32_t bits = w[0][0] != 1 ? w[0][0] : w[1][0];
         const bool fresh = mvv.unknownWhy.add(mvv_unknown_name(bits));
         if (fresh || mvv.failuresSaid < 8) {
@@ -288,7 +334,9 @@ void mvv_resolve(List* l, ListState& s) {
     const std::shared_ptr<const MsaaPipe> pipe = msaa_pipe(s.gamePso);
     if (!pipe || !pipe->shape.found) return;
     std::lock_guard<std::mutex> lock(mvv.lock);
-    if (!mvv_setup() || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || s.renderPass) return;
+    // (made at xrEndFrame only: no compile or object made on the game's recording thread)
+    if (!mvv.ready || mvv.device != device.Get() || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || s.renderPass)
+        return;
     const dxil::MsaaResolveShape& r = pipe->shape;
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
     int cbParam = -1;
@@ -355,6 +403,7 @@ void mvv_resolve(List* l, ListState& s) {
 void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm) {
     impl::mvvCockpitCm.store(cockpitCm);
     impl::mvvLimitPpm.store(limitPpm ? limitPpm : 1);
+    if (on && !impl::msaaVectorsOn.load()) impl::mvvRearm.store(true);
     if (impl::msaaVectorsOn.exchange(on) == on) return;
     if (!on) return log_line("d3d12 multiview: framegen msaa vectors off (framegen_msaa_vectors=0)");
     logf(
@@ -381,6 +430,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         std::memcpy(mvv.wasTan[e], eyes[e].tan, sizeof(eyes[e].tan));
     }
     mvv.wasStamp = now;
+    if (mvvRearm.exchange(false)) mvv.gate = MvvGate{};  // (the key just went on: proofs afresh)
     if (!mvv_setup()) return;
     read_proofs();
     second();
@@ -405,7 +455,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     if (done < L.value) return not_made("our lists still in flight (none free; never waited for)");
     if (mvv.proofs[proofAt].pending) return not_made("our proof slots all in flight (never waited for)");
     const uint32_t w = g.eyeW, h = g.eyeH;
-    const bool allowed = mvv.lastProven && mvv.streak >= kMvvStreak;
+    const bool allowed = mvv_gate_allowed(mvv.gate, kMvvStreak, now);
     float terms[2][2] = {};
     bool termsKnown[2] = {};  // (the drawn projection's: the warp's own distance, as framegen_view hands them)
     {
@@ -543,8 +593,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         ++mvv.handed, ++mvv.secSeen[3];
     } else {
         ++mvv.held, ++mvv.secSeen[4];
-        mvv.heldWhy.add(mvv.lastProven ? "fewer than 3 proofs in a row read back yet"
-                                       : "the last proof read back failed");
+        mvv.heldWhy.add(mvv_gate_why(mvv.gate, kMvvStreak, now));
     }
     lock.unlock();  // (no lock of ours across the submission)
     {
