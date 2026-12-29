@@ -355,6 +355,7 @@ void live_apply(const LiveSettings& l) {
                  mask.on ? 1 : 0, focus_shape_text(l.shape).c_str(), mask.area.radius * 100.0, mask.margin,
                  experiment.views4 ? 1 : 0);
         game->qvfr_set_focus_mask(mask.on, mask.area, mask.margin);  // games only store it (ACE rebuilds on a change)
+        mv12::set_focus_corners(mask.on, mask.area.radius, mask.area.points, mask.area.point, mask.margin);
         game->qvfr_set_focus_corridor(l.focusCorridor && !l.gaze,  // road focus, fixed foveation (the game logs a change)
                                       l.focusCorridorWidth, l.focusCorridorHeight, l.focusCorridorSpread,
                                       l.focusCorridorBlend, l.focusCorridorShow);

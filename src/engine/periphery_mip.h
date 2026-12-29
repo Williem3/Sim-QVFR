@@ -50,6 +50,8 @@ void set_live_tile_fix(bool on);
 void set_live_tile_wipe(bool on);
 // [experiment] ace_multiview_live_block (live): d3d12_multiview.h's.
 void set_live_block(uint32_t block);
+// [experiment] multiview_focus_mask's shape (live): d3d12_multiview.h's.
+void set_focus_corners(bool on, float radius, int points, const float* point, int marginTexels);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

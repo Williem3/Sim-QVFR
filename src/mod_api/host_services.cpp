@@ -990,6 +990,13 @@ mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start, const wc
         logf("d3d12 multiview: live mirror fix: %s (the mod %s SqvfrD3D12MultiViewStart::liveMirror%s)",
              o.liveMirror ? "offered" : "not offered", st.liveMirror ? "set" : "didn't set",
              st.liveMirror && !o.liveEyes ? "; live eyes off" : "");
+        // The focus corner mask: the mod's opt-in (0 from a mod built before it) and the player's key (0 by default).
+        const bool maskKey = GetPrivateProfileIntW(L"experiment", L"multiview_focus_mask", 0, ini) != 0;
+        o.focusMask = maskKey && st.focusMask != 0;
+        logf(
+            "d3d12 multiview: focus corners: %s (multiview_focus_mask=%d, the mod %s "
+            "SqvfrD3D12MultiViewStart::focusMask)",
+            o.focusMask ? "asked" : "off", maskKey ? 1 : 0, st.focusMask ? "set" : "didn't set");
     } else {
         o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
         o.peripheryMip = st.peripheryMip != 0;

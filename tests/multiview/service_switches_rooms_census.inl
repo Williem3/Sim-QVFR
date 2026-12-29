@@ -454,6 +454,7 @@ RWTexture2D<float4> dst : register(u0);
             live_dispatch_gate(r, g, errors);
             live_ahead_gate(r, g, errors);
             focus_hold_gate(r, g);
+            focus_corners_gate(r, g, errors);
             live_whole_gate(r, g, errors);
             live_copy_gate(r, g, errors);
             live_mirror_gate(r, g, errors);

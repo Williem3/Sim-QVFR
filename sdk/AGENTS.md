@@ -605,7 +605,9 @@ pass and switches them in. What each side does:
   it into a texture of its own, stretches it over the whole size by a compute pass (each eye's half clamped half a
   texel inside, no sRGB view: a texel hit exactly keeps the copy's value) and copies the result into the game's
   texture. The game's textures stay in their states; the core puts its compute pipeline and bindings back, and its two
-  views go in its tail of the game's bound shader-visible heap. Every other copy goes as the game made it, and so does
+  views go in its tail of the game's bound shader-visible heap, or, where the list has none of the game's tailed heaps
+  set (a copy-only list), in a small heap of its own, the list's heaps (or none) and tables set back after. Every
+  other copy goes as the game made it, and so does
   a copy recorded on a thread while the layer's call into the OpenXR runtime runs there (the runtime's own, or the
   layer's), or on a list made inside such a call (a runtime's work on a thread of its own outside these calls isn't
   told apart); a copy whose image was last written by a list whose region isn't known; at the launch size nothing
@@ -618,6 +620,23 @@ pass and switches them in. What each side does:
   isn't known (not latched) ...`, `... a write into the image P by a list whose region isn't known ... the known region
   kept`. 0 (and a mod
   built before it): every copy as the game made it.
+  **The focus corner mask** (appended to ABI 1 2026-12-29, for a mod that sets `SqvfrD3D12MultiViewStart.focusMask` =
+  1; used only with the player's `[experiment] multiview_focus_mask=1`, 0 by default, and `[quad] focus_mask`; the
+  corner radius and `focus_mask_margin` read live). Right after the game's whole clear of a focus view's depth to 0
+  (reversed) or 1 (normal), the core clears the texels of the rounded box's corners the compositor never shows, whole
+  8-texel cells more than the margin outside the rounded edge, to the near value (1 or 0), so the game's depth-tested
+  draws skip them; in slice 1, in focus textures and in multisampled rooms alike. The margin is the player's, at least
+  16 eye texels at the focus views' density and at least the upscaler's reach (8 input texels), so nothing shown, nor
+  what an effect or the upscaler reads next to it within the margin, changes. Where an upscaler reads the focus views
+  (the core's FSR or the mod's own), the core fills those texels of its own copies of the colour, depth and vectors
+  from the nearest texel the scene drew (along the corner's radius, half the margin outside the edge) before the
+  upscaler reads them; without that fill (a format with no typed load and store, the fill's pass not made) the mask is
+  off. A custom outline isn't served (the box stays whole). Set it only if no pass of your game that ignores the depth
+  writes something a shown texel reads within the margin. Lines: `... focus corners: asked|off (multiview_focus_mask=N,
+  the mod set|didn't set ...)` at the start, `... focus corners: on: N rectangle(s) a view, ... texels (P% of WxH) at
+  the near depth ...` once a size and shape, `... focus corners: off: <reason>` once a reason, `... focus corners: last
+  second: ...`, `... focus corners: focus view E not filled before the upscaler: <reason> ...`. 0 (and a mod built
+  before it): the whole box drawn.
   Live eyes and multisampled eye textures: a mod that sets `liveEyes` on a game with multisampled eye textures (the
   game's MSAA) gets live eyes there too, in slice-1 mode and with a focus past the eye's size through multisampled
   focus textures (the eyes are drawn into the region of the multisampled targets, their outside cleared by

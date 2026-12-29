@@ -596,6 +596,10 @@ void load_experiment() {
     // the focus mask at launch (live from then on: live_apply); a game that starts later keeps it until then
     game->qvfr_set_focus_mask(settings.focusMask, focus_area_from(focus_shape_words(settings.shape), settings.cornerRadius),
                               settings.focusMaskMargin);
+    {  // (the D3D12 four views' corner mask, [experiment] multiview_focus_mask: the same shape and margin)
+        const FocusArea a = focus_area_from(focus_shape_words(settings.shape), settings.cornerRadius);
+        mv12::set_focus_corners(settings.focusMask, a.radius, a.points, a.point, settings.focusMaskMargin);
+    }
     game->qvfr_set_focus_corridor(settings.focusCorridor && !settings.gaze,  // road focus, likewise (fixed foveation)
                                   settings.focusCorridorWidth, settings.focusCorridorHeight,
                                   settings.focusCorridorSpread, settings.focusCorridorBlend, settings.focusCorridorShow);

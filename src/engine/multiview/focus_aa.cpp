@@ -21,6 +21,7 @@
 #include "engine/multiview/frame.h"
 #include "engine/multiview/api_debug.h"
 #include "engine/multiview/api_focus.h"
+#include "engine/multiview/focus_corners.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -124,7 +125,9 @@ bool aa_texture(ID3D12Device* d, ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t
                 D3D12_RESOURCE_STATES state) {
     if (t) {
         const D3D12_RESOURCE_DESC od = t->GetDesc();
-        if (od.Width == w && od.Height == h && od.Format == f) return true;
+        if (od.Width == w && od.Height == h && od.Format == f &&
+            (!uav || (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+            return true;
         vram_unmade(kVramAa, alloc_bytes(d, od));  // (net: let go)
         bury(std::move(t));
     }
@@ -475,9 +478,11 @@ int focus_aa(const FocusAaInputs& in) {
                                     aa_typed((oursPath ? in.oursOut : in.gameOutput)->GetDesc().Format)};
     const bool remade =
         me.w != w || me.h != h || me.ow != ow || me.oh != oh || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
-    if (!aa_texture(d.Get(), me.colour, w, h, formats[0], false, read) ||
-        !aa_texture(d.Get(), me.depth, w, h, formats[1], false, read) ||
-        !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], false, read) ||
+    const bool fillable =
+        focus_corners_copies_uav();  // ([experiment] multiview_focus_mask: the corners filled in them)
+    if (!aa_texture(d.Get(), me.colour, w, h, formats[0], fillable, read) ||
+        !aa_texture(d.Get(), me.depth, w, h, formats[1], fillable, read) ||
+        !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], fillable, read) ||
         !aa_texture(d.Get(), me.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, true, read) ||
         !aa_texture(d.Get(), me.output, ow, oh, formats[3], true, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
         comp_refuse("focus AA: a texture of ours at the focus textures' size not made", state_of(in.list).comp.get());
@@ -581,6 +586,15 @@ int focus_aa(const FocusAaInputs& in) {
         barrierOriginal(in.list, nb, b);
     }
     prof::end(in.list, timedIn, prof::kAaCopyIn);
+    static std::atomic<int> notFilledSaid{0};
+    if (const char* why = nullptr;
+        fillable &&
+        !focus_corners_fill(in.list, g, me.colour.Get(), me.depth.Get(), me.vectorsIn.Get(), w, h, read, why) &&
+        notFilledSaid.fetch_add(1, std::memory_order_relaxed) < 8)
+        logf(
+            "d3d12 multiview: focus corners: focus view %d not filled before the upscaler: %s (the mask off from the "
+            "next frame)",
+            in.eye, why);
     const float density[2] = {src[0].density[0], src[0].density[1]};
     const float scale[2] = {(in.motionScale[0] ? in.motionScale[0] : 1.0f) * density[0],
                             (in.motionScale[1] ? in.motionScale[1] : 1.0f) * density[1]};

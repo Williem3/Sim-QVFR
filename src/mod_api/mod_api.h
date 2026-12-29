@@ -578,6 +578,14 @@ typedef struct SqvfrD3D12MultiViewStart {
      * any copy recorded inside a call into the OpenXR runtime, goes as the game made it. 0 (and a mod built before
      * it): every copy of the game's stays as it made it. */
     int32_t liveMirror;
+    /* Appended to ABI 1 (2026-12-29): 1, the focus corner mask (used only with the player's [experiment]
+     * multiview_focus_mask=1 and [quad] focus_mask): right after your game's whole clear of a focus view's depth to 0
+     * or 1, the core clears the corners the compositor never shows (more than a margin outside the rounded box) to
+     * the near value, so the game's depth-tested draws skip them; before an upscaler reads the focus views, the core
+     * fills those texels of its own copies from the nearest texel the scene drew. Set it only if your game's focus
+     * passes take a near depth there (no pass that ignores the depth writes something a shown texel reads within the
+     * margin). 0 (and a mod built before it): the whole box drawn, as before. */
+    int32_t focusMask;
 } SqvfrD3D12MultiViewStart;
 enum { SQVFR_MV12_STAGE_POST = 1, SQVFR_MV12_STAGE_PER_EYE = 2, SQVFR_MV12_STAGE_DLSS = 4 };
 

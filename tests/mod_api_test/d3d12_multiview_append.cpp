@@ -581,7 +581,7 @@ void d3d12_multiview_append() {
         const bool appended = offsetof(SqvfrD3D12MultiViewStart, liveMirror) ==
                                   offsetof(SqvfrD3D12MultiViewStart, liveEyes) + sizeof(lm.liveEyes) &&
                               offsetof(SqvfrD3D12MultiViewStart, liveMirror) + sizeof(lm.liveMirror) ==
-                                  sizeof(SqvfrD3D12MultiViewStart);
+                                  offsetof(SqvfrD3D12MultiViewStart, focusMask);  // (the next append follows it)
         const bool ok = optedOn && !eyesOff && zero.liveEyes && !zero.liveMirror && old.liveEyes && !old.liveMirror &&
                         appended;
         std::printf(
@@ -599,6 +599,48 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate live-mirror opt-in control: the older start read whole, opted=%d -> %s\n",
                     wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
         check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to the mirror fix");
+        fs::remove_all(dir, ec);
+    }
+    {  // The focus corner mask (appended 2026-12-29): SqvfrD3D12MultiViewStart::focusMask after liveMirror, the
+        // struct's new end. With the key on, a start cut before it (every mod built before it) and one that leaves it
+        // 0 keep the whole box; one that sets it is asked the mask; with the key off (its default), never.
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path dir = fs::path(tmp) / L"sim-qvfr-focus-mask-optin-test";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::wstring keyOn = (dir / L"on.ini").wstring(), keyNone = (dir / L"none.ini").wstring();
+        WritePrivateProfileStringW(L"experiment", L"multiview_focus_mask", L"1", keyOn.c_str());
+        WritePrivateProfileStringW(L"experiment", L"ace_multiview_live_eyes", L"0", keyNone.c_str());
+        SqvfrD3D12MultiViewStart fm{sizeof(SqvfrD3D12MultiViewStart)};
+        fm.focusMask = 1;
+        const bool optedOn = simqvfr::mod_api::mv12_start_options(&fm, keyOn.c_str()).focusMask;
+        const bool keyDefault = simqvfr::mod_api::mv12_start_options(&fm, keyNone.c_str()).focusMask;
+        SqvfrD3D12MultiViewStart fmZero{sizeof(SqvfrD3D12MultiViewStart)};
+        const bool zeroOn = simqvfr::mod_api::mv12_start_options(&fmZero, keyOn.c_str()).focusMask;
+        SqvfrD3D12MultiViewStart fmOld = fm;  // (an older mod: cut where the opt-in starts, its byte past the size)
+        fmOld.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiViewStart, focusMask));
+        const bool oldOn = simqvfr::mod_api::mv12_start_options(&fmOld, keyOn.c_str()).focusMask;
+        const bool appended =
+            offsetof(SqvfrD3D12MultiViewStart, focusMask) ==
+                offsetof(SqvfrD3D12MultiViewStart, liveMirror) + sizeof(fm.liveMirror) &&
+            offsetof(SqvfrD3D12MultiViewStart, focusMask) + sizeof(fm.focusMask) == sizeof(SqvfrD3D12MultiViewStart);
+        const bool ok = optedOn && !keyDefault && !zeroOn && !oldOn && appended;
+        std::printf(
+            "mod_api gate focus-mask opt-in: key on: opted=%d zero=%d older(cut)=%d; key by default: opted=%d; "
+            "appended=%d -> %s\n",
+            optedOn ? 1 : 0, zeroOn ? 1 : 0, oldOn ? 1 : 0, keyDefault ? 1 : 0, appended ? 1 : 0,
+            ok ? "PASS" : "CHECK (an older or unopted mod got the mask, or the field moved)");
+        check(ok,
+              "d3d12_multiview: focusMask appended after liveMirror; only a mod that set it, with the key, gets "
+              "the corner mask; an older mod, cut at its size, keeps the whole box");
+        SqvfrD3D12MultiViewStart fmWhole = fmOld;  // (control: the older start read whole: the byte past it opts in)
+        fmWhole.size = sizeof(SqvfrD3D12MultiViewStart);
+        const bool wholeOn = simqvfr::mod_api::mv12_start_options(&fmWhole, keyOn.c_str()).focusMask;
+        std::printf("mod_api gate focus-mask opt-in control: the older start read whole, opted=%d -> %s\n",
+                    wholeOn ? 1 : 0, wholeOn ? "FAIL as it must" : "CHECK (the control should fail)");
+        check(wholeOn, "d3d12_multiview: the control: the same bytes read whole opt in to the mask");
         fs::remove_all(dir, ec);
     }
     {  // Live constants (appended 2026-12-22): set_live_constants after drawn_eye_region, the table's new end. A core's

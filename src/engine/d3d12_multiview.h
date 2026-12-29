@@ -199,6 +199,10 @@ struct Options {
     // game's whole copy of a submitted swapchain image into a texture of its size replaced by the live region
     // stretched over the whole (live_mirror.cpp). Off: the game's copies as it made them.
     bool liveMirror = false;
+    // [experiment] multiview_focus_mask (SqvfrD3D12MultiViewStart::focusMask, the mod's opt-in, and the key): the
+    // focus views' corners the compositor never shows at the near depth after the game's focus depth clear, focus AA's
+    // copies filled there before an upscaler reads them (focus_corners.cpp). Off: the whole box drawn, as before.
+    bool focusMask = false;
 };
 
 // xrCreateInstance, before the game makes its device: the hooks (through a device of our own: the vtables are the
@@ -978,6 +982,19 @@ void set_live_tile_wipe(bool on);
 // at least one block and never above the launch size. "d3d12 multiview: live eyes: live sizes in whole N-pixel blocks
 // ..." on a change; the "live eyes: on" line names it.
 void set_live_block(uint32_t block);
+// [experiment] multiview_focus_mask: the player's [quad] focus_mask, its shape (corner radius as a share; a custom
+// outline's points: not served, the box stays whole) and margin, read live. "d3d12 multiview: focus corners: ..."
+// lines.
+// (the tests) the masked clears, the fills and those not filled; the control without the fill; the option switched
+// after early; the fill on copies of the tests' own.
+void set_focus_corners(bool on, float radius, int points, const float* point, int marginTexels);
+void focus_corners_counts(uint64_t& clears, uint64_t& fills, uint64_t& failed);
+void focus_corners_no_fill_for_tests(bool on);
+void focus_corners_margin_for_tests(int texels);  // (-1: the margin's own rule)
+void focus_mask_for_tests(bool on);
+bool focus_corners_fill_for_tests(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12Resource* colour,
+                                  ID3D12Resource* depth, ID3D12Resource* vectors, uint32_t w, uint32_t h,
+                                  D3D12_RESOURCE_STATES rest);
 // The tests: the frames of focus work seen before the list freezes (30 by default).
 void leave_out_collect_frames_for_tests(uint32_t frames);
 // The tests: a graphics pipeline's leave-out record put at `pso`'s address (as one made there and released), and the

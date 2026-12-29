@@ -17,5 +17,7 @@ void live_ahead_gate(Run& r, const mv::Geometry& g,
                      const std::function<int(const char*)>& errors);  // (live_ahead.cpp)
 void live_mirror_gate(Run& r, const mv::Geometry& g,
                       const std::function<int(const char*)>& errors);  // (live_mirror.cpp)
+void focus_corners_gate(Run& r, const mv::Geometry& g,
+                        const std::function<int(const char*)>& errors);  // (focus_corners.cpp)
 
 }  // namespace mv12test

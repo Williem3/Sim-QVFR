@@ -34,6 +34,7 @@
 #include "engine/multiview/msaa_diag.h"
 #include "engine/multiview/live_gpu_time.h"
 #include "engine/multiview/live_ahead.h"
+#include "engine/multiview/focus_corners.h"
 #include "engine/multiview/sky_eye.h"
 #include "engine/d3d12_multiview_msaa_diag.h"
 
@@ -595,6 +596,7 @@ void frame(const Geometry& given) {
         cull_second();
         flags_second();
         if (opts.focusTextures || compNow) comp_second();
+        if (opts.focusMask) focus_corners_second();  // ([experiment] multiview_focus_mask: clears and fills)
         if (opts.focusTextures) group_second();
         if (opts.liveEyes) live_second();
         ghost_second();
