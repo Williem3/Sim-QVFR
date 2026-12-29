@@ -8,8 +8,10 @@
 #include <dxgi1_4.h>
 
 #include <chrono>
+#include <optional>
 #include <utility>
 
+#include "engine/d3d12_multiview.h"
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
 
@@ -49,6 +51,13 @@ XrResult real_images(Chain& c) {
 // A stand-in like the runtime's images, with one mip, resting in the state the game expects after its image wait.
 bool make_stand_in(ID3D12Device* device, const Chain& c, bool writes, ComPtr<ID3D12Resource>& out, uint64_t& bytes) {
     if (c.real.empty() || !c.real[0]) return false;
+    // Ours, not the game's: the multi-view service must never take a stand-in for one of the game's targets (a room
+    // with a second slice for the focus views), or the final pass into it is never seen as the submitted image's.
+    std::optional<mv12::OwnScope> own;
+    {
+        std::lock_guard lock(g.m);
+        if (!g.faults.standInsUnowned) own.emplace();  // (the planted defect: made as the game's would be)
+    }
     D3D12_RESOURCE_DESC d = c.real[0]->GetDesc();
     d.MipLevels = 1;
     d.Flags = c.shared ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -119,14 +128,20 @@ bool create_swapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
         ci.usageFlags |= XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
         ci.mipCount = 1;  // a stand-in has one
     }
-    result = g.api.createSwapchain(session, &ci, chain);
+    {
+        const mv12::OwnScope own;  // (the runtime's images on the game's device: never the game's textures)
+        result = g.api.createSwapchain(session, &ci, chain);
+    }
     if (XR_FAILED(result)) return true;
     c->h = *chain;
     c->format = (DXGI_FORMAT)info->format;
     c->width = info->width;
     c->height = info->height;
     c->slices = info->arraySize;
-    result = real_images(*c);
+    {
+        const mv12::OwnScope own;
+        result = real_images(*c);
+    }
     if (XR_SUCCEEDED(result) && !c->real.empty() && c->real[0]) c->realMips = c->real[0]->GetDesc().MipLevels;
     // Decided before any stand-in is made: two, or one where memory is short (memory.h stand_ins_for).
     const bool staticImage = (info->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) != 0;

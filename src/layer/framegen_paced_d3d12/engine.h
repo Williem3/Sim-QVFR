@@ -102,6 +102,7 @@ struct Faults {
     bool oldEndWaits = false;       // every wait at the session's end with its own limit, one after the other
     bool unmarkedCalls = false;     // the presenter's calls into the runtime without the presenter's mark
     bool ignoreSizeChange = false;  // a frame of another view or eye size than the frame before moved on all the same
+    bool standInsUnowned = false;   // stand-ins made outside our own scope (the multi-view service may take them as rooms)
     bool forgetKept = false;        // xrDestroyInstance after a kept session destroys the runtime's instance all the same
     bool noEndReset = false;        // the session's end's limit and keep not reset when the session begins again
     int makerHangMs = 0;            // the warp maker held so long (a driver hanging in its shader or pipeline creation)

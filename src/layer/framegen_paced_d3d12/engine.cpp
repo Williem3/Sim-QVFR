@@ -340,7 +340,11 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
     ours.queue = s->ours.get();
     XrSessionCreateInfo ci = *info;
     ci.next = &ours;
-    const XrResult r = g.api.createSession(instance, &ci, session);
+    XrResult r = XR_SUCCESS;
+    {
+        const mv12::OwnScope own;  // (the runtime's own objects on the game's device: never the game's)
+        r = g.api.createSession(instance, &ci, session);
+    }
     if (XR_FAILED(r)) {
         logf("framegen paced d3d12: the runtime refused our own queue in the session binding (%d)", (int)r);
         why = "the runtime refused our own queue in the session binding";

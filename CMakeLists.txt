@@ -1378,10 +1378,11 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 # hook-up, from a made-up mod's vectors to the pictures read back, each check with its planted defect
 # (tests/framegen_paced_d3d12_hookup_test.cpp). Its optical flow on WARP against D3D11's flow_cs, with a fake unit that
 # refuses at each step or never signals, each check with its planted defect; NVIDIA's unit on the card only with
-# SIM_QVFR_NVOF_CARD=1 (tests/framegen_paced_d3d12_flow_test.cpp).
+# SIM_QVFR_NVOF_CARD=1 (tests/framegen_paced_d3d12_flow_test.cpp). Its stand-ins never taken for the game's targets by
+# the multi-view service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp).
 foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
         framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_sizes_test
-        framegen_paced_d3d12_flow_test)
+        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2624,7 +2625,7 @@ set(SIM_QVFR_GPU_TESTS
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
-  framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
+  framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
