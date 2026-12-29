@@ -157,7 +157,12 @@ bool load_loader(Xr& xr, const std::wstring& exeDir) {
     xr.getProcAddr(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
                    reinterpret_cast<PFN_xrVoidFunction*>(&xr.enumerateExtensions));
     xr.getProcAddr(XR_NULL_HANDLE, "xrCreateInstance", reinterpret_cast<PFN_xrVoidFunction*>(&xr.createInstance));
-    return xr.enumerateLayers && xr.enumerateExtensions && xr.createInstance;
+    if (!xr.enumerateLayers || !xr.enumerateExtensions || !xr.createInstance)
+        return fail(xr,
+                    "%s lacks xrEnumerateApiLayerProperties, xrEnumerateInstanceExtensionProperties or "
+                    "xrCreateInstance",
+                    narrow(path).c_str());
+    return true;
 }
 
 bool load_functions(Xr& xr) {
