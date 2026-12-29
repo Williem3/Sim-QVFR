@@ -109,6 +109,10 @@ class FakeFrames12 {
         cv_.notify_all();
     }
     int64_t slot_now() const { return baseSlot_ + (now() - baseNs_) / period_; }
+    int64_t period_now() {
+        std::lock_guard lock(m_);
+        return period_;
+    }
     // The headset's refresh changed: the slots after the next one come every `period` (a runtime's display rate change).
     void set_period(int64_t period) {
         std::lock_guard lock(m_);
@@ -510,6 +514,11 @@ XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInf
 XrResult XRAPI_CALL fake_release(XrSwapchain h, const XrSwapchainImageReleaseInfo*) {
     fakeXr->note_call();
     return fakeXr->release(h);
+}
+// XR_FB_display_refresh_rate's xrGetDisplayRefreshRateFB: the display's rate now.
+XrResult XRAPI_CALL fake_display_rate(XrSession, float* hz) {
+    *hz = (float)(1e9 / (double)fakeXr->frames.period_now());
+    return XR_SUCCESS;
 }
 XrResult XRAPI_CALL fake_destroy_space(XrSpace) {
     return XR_SUCCESS;

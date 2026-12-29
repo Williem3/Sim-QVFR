@@ -7,6 +7,8 @@
 
 #include <dxgi1_4.h>
 
+#include <cmath>
+#include <cstdio>
 #include <utility>
 
 #include "engine/d3d12_multiview.h"
@@ -49,6 +51,8 @@ std::atomic<uint64_t> releasedBusy{0};
 std::atomic<double> testGpuMs{kGpuFromLoad};
 std::atomic<bool> gpuLoadAsked{false};  // the GPU's load sampled for Automatic this session (probe/gpu_load.h)
 std::atomic<Block> blockNow{Block::Off};
+std::atomic<bool> copyAtLaunch{false};
+constexpr double kShowEveryMs = 1000;  // a reason that comes and goes: at most a line a second
 std::atomic<bool> runtimeKept{false};  // a runtime session kept at its end (the instance is kept with it)  // the picture's objects let go with the game's queue not past our copies
 
 double now_ms() {
@@ -85,13 +89,42 @@ void picture_broke(Session& s, const char* where) {
             where);
 }
 
+void say(Block b, int changes) {
+    char more[64] = "";
+    if (changes > 1) std::snprintf(more, sizeof(more), " (after %d changes in a second)", changes);
+    if (b == Block::NoVectors && copyAtLaunch)
+        logf(
+            "framegen paced d3d12: %s (framegen_mode was copy at launch: the mod makes no vectors until the game "
+            "restarts)%s",
+            block_text(b), more);
+    else if (b == Block::NoImage || b == Block::NoVectors)
+        logf("framegen paced d3d12: %s (the last frame: %s)%s", block_text(b), why_text(g.pictureWhy), more);
+    else
+        logf("framegen paced d3d12: %s%s", block_text(b), more);
+}
+
+// show()'s held line: the reason now, once its second has passed, if it isn't the one last logged. Under g.m.
+void flush_reason() {
+    const double at = now_ms();
+    if (!g.showChanges || at - g.showLoggedMs < kShowEveryMs) return;
+    if (g.shown != g.showLogged) {
+        g.showLoggedMs = at;
+        say(g.shown, g.showChanges);
+        g.showLogged = g.shown;
+    }
+    g.showChanges = 0;
+}
+
+// A change of the reason, logged; one that comes back within a second waits for the next second (log_window).
 void show(Block b) {
     if (b == g.shown) return;
     g.shown = b;
-    if (b == Block::NoImage || b == Block::NoVectors)
-        logf("framegen paced d3d12: %s (the last frame: %s)", block_text(b), why_text(g.pictureWhy));
-    else
-        logf("framegen paced d3d12: %s", block_text(b));
+    const double at = now_ms();
+    ++g.showChanges;
+    if (at - g.showLoggedMs < kShowEveryMs) return;
+    g.showLoggedMs = at;
+    say(b, std::exchange(g.showChanges, 0));
+    g.showLogged = b;
 }
 
 // The settings of Automatic, live.
@@ -196,7 +229,9 @@ void feed_automatic(Session& s, int64_t at, double busy) {
     const double testMs = testGpuMs;
     int64_t gpu = 0;
     const char* source = "the tests' own";
-    if (testMs >= 0) {
+    if (g.faults.gpuIgnored) {  // (the planted defect)
+        gpu = 1'000'000;
+    } else if (testMs >= 0) {
         gpu = (int64_t)(testMs * 1e6);
     } else if (testMs == kGpuFromLoad && busy >= 0) {
         gpu = (int64_t)(busy / 100.0 * (double)interval) - (g.armed ? warpGpuNs.load() : 0);
@@ -325,7 +360,34 @@ const char* block_text(Block b) {
 
 void set_api(const Api& api) {
     std::lock_guard lock(g.m);
+    const PFN_xrGetDisplayRefreshRateFB rate = g.api.displayRate;
     g.api = api;
+    if (!g.api.displayRate) g.api.displayRate = rate;
+}
+
+void set_display_rate(PFN_xrGetDisplayRefreshRateFB get) {
+    {
+        std::lock_guard lock(g.m);
+        g.api.displayRate = get;
+    }
+    logf("framegen paced d3d12: the display's rate %s",
+         get ? "from the runtime (XR_FB_display_refresh_rate, enabled by the game): a refresh change to a whole "
+               "multiple of the period is taken once the runtime says so"
+             : "not known (the game didn't enable XR_FB_display_refresh_rate): a refresh change to a whole multiple "
+               "of the period (2x, 3x) is not taken");
+}
+
+void reason_for_tests(Block b) {
+    std::lock_guard lock(g.m);
+    if (b == g.shown) {
+        flush_reason();
+        return;
+    }
+    show(b);
+}
+
+void set_copy_at_launch(bool on) {
+    copyAtLaunch = on;
 }
 
 SessionPtr own(XrSession session) {
@@ -338,6 +400,7 @@ SessionPtr own() {
 }
 
 void log_window(bool always) {
+    flush_reason();
     const double at = now_ms();
     const double sec = (at - g.windowMs) / 1000.0;
     if (sec * 1000 < kLogMs && !always) return;
@@ -533,6 +596,7 @@ bool session_gone() {
         g.automatic = Automatic{};  // a new session starts at 2x, without the last one's wait before the full rate
         g.belowPercent = g.headroomPercent = 0;
         g.gpuUnknownLogged = g.gpuSourceLogged = false;
+        g.unconfirmedLogged = false;
         gpuLoadAsked = false;
         warpGpuNs = 0;
         framesPerGameFrame = 1;
@@ -901,13 +965,13 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
     const auto carry = [&](Pace::Frame& f) {
         f.slot += shift;
         f.due += shift;
-        if (f.before) f.before += shift;
+        if (f.before) f.before = std::max<int64_t>(1, f.before + shift);  // (0 reads as "none")
     };
     for (Session::Started& w : s.waited) carry(w.at);
     carry(s.in.at);
     const auto carry_frame = [&](Frame& f) {
         carry(f.at);
-        if (f.ready) f.ready += shift;
+        if (f.ready) f.ready = std::max<int64_t>(1, f.ready + shift);
     };
     for (const FramePtr& p : s.pending) carry_frame(*p);
     if (s.current) carry_frame(*s.current);
@@ -924,6 +988,16 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
         "starts over at 2x",
         ms_of(period), 1000.0 / ms_of(period), (double)RefreshWatch::kLastingNs / 1e9, ms_of(was), (long long)shift);
     return shift;
+}
+
+void refresh_unconfirmed(int64_t to, int64_t paced, double rateHz) {
+    if (std::exchange(g.unconfirmedLogged, true)) return;
+    char rate[64] = "the runtime doesn't say its display's rate (XR_FB_display_refresh_rate not enabled by the game)";
+    if (rateHz > 0) std::snprintf(rate, sizeof(rate), "the runtime says %.1f Hz", rateHz);
+    logf(
+        "framegen paced d3d12: the runtime's period %.2f ms for %.1f s, %.0f times the pace's %.2f ms, and %s: taken "
+        "for frames shown every other refresh (a late presenter, motion smoothing), the pace kept (once a session)",
+        ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, std::round((double)to / (double)paced), ms_of(paced), rate);
 }
 
 double refresh_ms() {

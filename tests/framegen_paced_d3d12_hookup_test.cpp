@@ -1131,6 +1131,21 @@ void own_rate() {
     c.faults.ownRateNever = true;
     const Seen k = play(c);
     control("own_rate", k.twoXWhileOff > 0, "missing inputs keep 2x: sampled 2x while off " + n(k.twoXWhileOff));
+    // Launched with framegen_mode=copy, switched live to a moving mode: the mod makes no vectors this launch, said so.
+    Run copyStart = r;
+    copyStart.frames = 80;
+    copyStart.vectorsOffAt = 1;
+    copyStart.vectorsOnAt = 0;
+    fg::set_copy_at_launch(true);
+    const Seen cs = play(copyStart);
+    fg::set_copy_at_launch(false);
+    const std::string plain = "framegen_mode was copy at launch: the mod makes no vectors until the game restarts";
+    gate("own_rate_copy_at_launch", !cs.errors && count_of(cs.log, plain) == 1 && cs.blockAtEnd == fg::Block::NoVectors,
+         "launched in copy, no vectors: the line " + n(count_of(cs.log, plain)) + ", at the end " +
+             fg::block_text(cs.blockAtEnd));
+    const Seen moving = play(copyStart);
+    control("own_rate_copy_at_launch", count_of(moving.log, plain) == 0,
+            "launched in a moving mode, no vectors: the copy line " + n(count_of(moving.log, plain)));
 }
 
 // Automatic (framegen_automatic=1): a light game goes to the full rate after the hold, a heavy one back to 2x; no
@@ -1213,7 +1228,14 @@ void automatic() {
     const Seen g = automatic_run(30.0, 170);
     gate("automatic_gpu", !g.errors && !track.toFullNs && count_of(g.log, "automatic: to the full rate") == 0,
          "the game's GPU 30 ms a frame: to the full rate " + n(track.toFullNs != 0));
-    control("automatic_gpu", t.toFullNs != 0, "the GPU 2 ms a frame: to the full rate " + n(t.toFullNs != 0));
+    const Seen gi = automatic_run(30.0, 170, [] {
+        fg::Faults f;
+        f.gpuIgnored = true;
+        return f;
+    }());
+    control("automatic_gpu", track.toFullNs != 0,
+            "the GPU 30 ms a frame, its time ignored: to the full rate " + n(track.toFullNs != 0) + " (" +
+                n(count_of(gi.log, "automatic: to the full rate")) + " lines)");
     // A GPU time not known is never 0: 2x stays, said once.
     const Seen u = automatic_run(fg::kGpuUnknown, 170);
     const int said = count_of(u.log, "the game's GPU time not known");

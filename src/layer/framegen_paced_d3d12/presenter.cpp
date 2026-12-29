@@ -57,6 +57,7 @@ Api marked(const Api& from) {
     SQVFR_MARK(waitImage)
     SQVFR_MARK(release)
     SQVFR_MARK(locateViews)
+    SQVFR_MARK(displayRate)
     SQVFR_MARK(destroySwapchain)
     SQVFR_MARK(destroySpace)
 #undef SQVFR_MARK
@@ -600,7 +601,7 @@ bool after_slot(Frame& f, const Move& m, bool copied) {
 
 // One refresh: the frame begun for `state`, up to its xrEndFrame.
 void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begunNs, int64_t beginNs) {
-    int64_t slot, period, shift = 0;
+    int64_t slot, period, shift = 0, lasting = 0;
     bool render;
     Faults faults;
     {
@@ -609,9 +610,8 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         // A lasting change of the headset's refresh (refresh_watch.h): pace.h would keep the shorter period before it.
         const int64_t step = s.lastDisplayTime > 0 ? state.predictedDisplayTime - s.lastDisplayTime : 0;
         s.lastDisplayTime = state.predictedDisplayTime;
-        int64_t changed = 0;
-        if (s.watch.refresh(state.predictedDisplayPeriod, step, s.pace.period(), changed) && !g.faults.noRefreshRestart)
-            shift = refresh_changed(s, state.predictedDisplayTime, changed);
+        if (!s.watch.refresh(state.predictedDisplayPeriod, step, s.pace.period(), lasting) || g.faults.noRefreshRestart)
+            lasting = 0;
         slot = now.index;
         period = s.pace.period();
         render = s.shouldRender = state.shouldRender == XR_TRUE;
@@ -631,6 +631,21 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         }
         g.stats.begin.add(beginNs);
         s.changed.notify_all();  // the game may start its next frame
+    }
+    // A lasting new period: a whole multiple of the pace's only with the runtime's word for it (refresh_watch.h), asked
+    // with no lock held.
+    if (lasting) {
+        float hz = 0;
+        if (api.displayRate && XR_FAILED(api.displayRate(s.h, &hz))) hz = 0;
+        std::lock_guard lock(g.m);
+        const RefreshChange change = judge_refresh(lasting, s.pace.period(), hz);
+        if (change == RefreshChange::Restart || g.faults.wholeRestarts) {
+            shift = refresh_changed(s, state.predictedDisplayTime, lasting);
+            slot = s.pace.now().index;
+            period = s.pace.period();
+        } else {
+            refresh_unconfirmed(lasting, s.pace.period(), hz);
+        }
     }
     // The picture's own slots (its eyes' places, a pause of the warp) carried over too.
     if (shift && !s.pictureBroken) {
