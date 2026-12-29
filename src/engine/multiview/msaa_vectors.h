@@ -36,6 +36,8 @@ void mvv_resolve(List* l, ListState& s);
 // The game's ExecuteCommandLists, once the call returned (executeHook): the lists holding this frame's copies counted
 // as submitted on `q`.
 void mvv_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds);
+// A room texture released (erase_room): the logs' depth room forgotten; our copies go by the room's generation.
+void mvv_room_released(const void* r);
 // An old device's objects let go once their fence passed, also while the key is off (no lock held).
 void mvv_sweep_old();
 

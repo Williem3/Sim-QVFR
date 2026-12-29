@@ -83,9 +83,19 @@ struct Mvv {
     // Our copies of the depth room's mip 0, one per frame parity, made at the frame's end for `copyRoom` at its size,
     // resting in NON_PIXEL_SHADER_RESOURCE; their descriptors in one of two sets (a new set at each remake).
     ComPtr<ID3D12Resource> copy[2];
-    ID3D12Resource* copyRoom = nullptr;  // (identity only)
+    ID3D12Resource* copyRoom = nullptr;  // (identity only, with its generation: a room made again isn't it)
+    uint64_t copyRoomGen = 0;
     UINT64 copyW = 0;
     UINT copyH = 0, copySet = 0;
+    // A set given up at a remake is used again only once our fence passed a value signalled after it (a second remake
+    // within a few frames waits), never while the game's lists that bound it may run.
+    bool setPending[2] = {};
+    uint32_t setLeft[2] = {};  // (the stamp it was given up in)
+    uint64_t setRetire[2] = {};
+    // The depth room the latest resolve read (under the lock, with its generation: checked again before any use).
+    ID3D12Resource* roomNow = nullptr;
+    uint64_t roomGen = 0;
+    uint32_t roomStamp = 0;  // (the frame it was read in, recorded or refused)
     // This frame's copies: the game's lists they were recorded in, and how often and where each was submitted since.
     struct CopyList {
         const void* list = nullptr;  // (identity only)
@@ -94,7 +104,7 @@ struct Mvv {
         const void* queue = nullptr;
         bool otherQueue = false;
     } copyLists[kMvvCopyLists];
-    uint32_t copyStamp = 0, copyN = 0;
+    uint32_t copyStamp = 0, copyN = 0, copyEyes = 0;  // (copyEyes: the resolves recorded this frame)
     bool copyOverflow = false;
     // An old device's objects, held until its fence passed their last list (or the device was removed).
     struct Old {
@@ -145,8 +155,10 @@ void mvv_reset_for(ID3D12Device* d) {
     mvv.rowsPso.Reset(), mvv.vecPso.Reset(), mvv.copyPso.Reset();
     mvv.rows.Reset(), mvv.proof.Reset(), mvv.proofBack.Reset(), mvv.heap.Reset(), mvv.fence.Reset();
     mvv.copy[0].Reset(), mvv.copy[1].Reset();
-    mvv.copyRoom = nullptr, mvv.copyW = 0, mvv.copyH = 0;
-    mvv.copyStamp = mvv.copyN = 0;
+    mvv.copyRoom = nullptr, mvv.copyRoomGen = 0, mvv.copyW = 0, mvv.copyH = 0;
+    mvv.copyStamp = mvv.copyN = mvv.copyEyes = 0;
+    mvv.roomNow = nullptr, mvv.roomGen = 0, mvv.roomStamp = 0;
+    for (int i = 0; i < 2; ++i) mvv.setPending[i] = false, mvv.setRetire[i] = 0;
     mvvWatching.store(false);
     for (auto& l : mvv.lists) l = Mvv::Lst{};
     for (auto& p : mvv.proofs) p = Mvv::Proof{};
@@ -420,19 +432,29 @@ void not_made(const char* why) {
 }
 
 
-// Our depth copies for `room` at its size (made at the frame's end, never at the game's recording), their descriptors
-// in a fresh set; a frame whose copies are recorded keeps them until its own list is made. Null: ready. (under
-// mvv.lock)
-const char* copies_for(ID3D12Resource* room, uint32_t now) {
-    const D3D12_RESOURCE_DESC rd = real_desc(room);
-    if (mvv.copy[0] && mvv.copyRoom == room && mvv.copyW == rd.Width && mvv.copyH == rd.Height) return nullptr;
+// Our depth copies for the depth room this frame's resolve read, at its size (made at the frame's end, never at the
+// game's recording), their descriptors in the other set once it is free; a frame whose copies are recorded keeps them
+// until its own list is made. The room is looked up again by its generation first: one released (or made again at
+// the same address) since is never touched. Null: ready. (under mvv.lock)
+const char* copies_for(uint32_t now, uint64_t completed) {
+    ID3D12Resource* room = mvv.roomNow;
+    Room info{};
+    if (!room || !room_of(room, &info) || info.generation != mvv.roomGen)
+        return "the depth room was released since its resolve (our copies made for the next one)";
+    if (mvv.copy[0] && mvv.copyRoom == room && mvv.copyRoomGen == info.generation && mvv.copyW == info.width &&
+        mvv.copyH == info.height)
+        return nullptr;
     if (mvv.copyStamp == now && mvv.copyN) return nullptr;  // (this frame's are in use: remade at the next end)
+    const UINT next = mvv.copySet ^ 1;
+    if (mvv.setPending[next] || !mvv_fence_passed(completed, mvv.setRetire[next]))
+        return "our depth copies' other descriptor set still bound by lists that may run (a second remake soon after "
+               "the first): made once our fence passes them";
     for (auto& c : mvv.copy)
         if (c) bury(std::move(c));  // (let go after the frames that may use it)
     Own own;
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    d.Width = rd.Width, d.Height = rd.Height;
+    d.Width = info.width, d.Height = info.height;
     d.DepthOrArraySize = d.MipLevels = 1;
     d.Format = DXGI_FORMAT_R32_FLOAT;
     d.SampleDesc.Count = 1;
@@ -443,10 +465,11 @@ const char* copies_for(ID3D12Resource* room, uint32_t now) {
                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                                                    IID_PPV_ARGS(&c)))) {
             mvv.copy[0].Reset(), mvv.copy[1].Reset();
-            mvv.copyRoom = nullptr;
+            mvv.copyRoom = nullptr, mvv.copyRoomGen = 0;
             return "our depth copy not made (D3D12 refused it)";
         }
-    mvv.copySet ^= 1;  // (the old set's slots stay as they were for lists still in flight)
+    mvv.setPending[mvv.copySet] = true, mvv.setLeft[mvv.copySet] = now;  // (its slots stay for lists in flight)
+    mvv.copySet = next;
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = DXGI_FORMAT_R32_FLOAT;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -463,12 +486,12 @@ const char* copies_for(ID3D12Resource* room, uint32_t now) {
         c.ptr += mvv.step;
         uavOriginal(device.Get(), mvv.copy[p].Get(), nullptr, &uv, c);
     }
-    mvv.copyRoom = room, mvv.copyW = rd.Width, mvv.copyH = rd.Height;
+    mvv.copyRoom = room, mvv.copyRoomGen = info.generation, mvv.copyW = info.width, mvv.copyH = info.height;
     logf(
         "d3d12 multiview: framegen msaa vectors: our depth copies made for the depth room %p (%llux%u R32F, 2 x %.1f "
         "MB, one per frame parity): copied at its resolve, read at the frame's end",
-        static_cast<void*>(room), static_cast<unsigned long long>(rd.Width), rd.Height,
-        static_cast<double>(rd.Width) * rd.Height * 4 / (1024.0 * 1024.0));
+        static_cast<void*>(room), static_cast<unsigned long long>(info.width), info.height,
+        static_cast<double>(info.width) * info.height * 4 / (1024.0 * 1024.0));
     return nullptr;
 }
 }  // namespace
@@ -487,6 +510,12 @@ void mvv_resolve(List* l, ListState& s) {
     if (!mvv.ready || mvv.device != device.Get() || l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || s.renderPass)
         return;
     const dxil::MsaaResolveShape& r = pipe->shape;
+    const auto refuseFirst = [&](const char* why) {
+        if (mvv.said.first(reinterpret_cast<uintptr_t>(why)))
+            logf("d3d12 multiview: framegen msaa vectors: the resolve (cs %016llx) NOT recorded: %s",
+                 static_cast<unsigned long long>(pipe->hash), why);
+    };
+    if (s.predicated) return refuseFirst("it is predicated (it may not run: our copy after it would)");
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
     int cbParam = -1;
     for (size_t i = 0; shape && i < shape->params.size() && i < 64; ++i) {
@@ -508,12 +537,13 @@ void mvv_resolve(List* l, ListState& s) {
         return refuse("its viewport, inverse or previous rows are past its constant buffer's 32 rows");
     ID3D12Resource* room =
         nullptr;  // (the depth it reads: one sample, R32F, with mips: the game's depth for its passes)
+    uint64_t roomGen = 0;
     for (uint32_t i = 0; i < s.liveReadN && !room; ++i) {
         ID3D12Resource* rd = static_cast<ID3D12Resource*>(const_cast<void*>(s.liveRead[i]));
         Room info{};
         if (rd && room_of(rd, &info) && info.samples == 1 && info.mips > 1 &&
             (info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS))
-            room = rd;
+            room = rd, roomGen = info.generation;
     }
     if (!room) {  // (what it reads, named once: where else the depth could come from)
         std::string reads;
@@ -549,13 +579,15 @@ void mvv_resolve(List* l, ListState& s) {
             "(viewport, from component %d), %d (inverse), %d (previous) of %u, NDC y %s, recorded at each resolve",
             static_cast<unsigned long long>(pipe->hash), static_cast<void*>(room), r.offsetRow, r.offsetComp, r.inverse,
             r.previous, n, r.yUp ? "up" : "down");
-    if (mvv.copyRoom != room || !mvv.copy[0] || !mvv.copyRoot)
+    mvv.roomNow = room, mvv.roomGen = roomGen, mvv.roomStamp = stamp;
+    if (mvv.copyRoom != room || mvv.copyRoomGen != roomGen || !mvv.copy[0] || !mvv.copyRoot)
         return refuse("our depth copy isn't made for this depth room at its size yet (made at the frame's end)");
     D3D12_RESOURCE_STATES st{};
     if (state_in_flight(s, room, 0)) return refuse("a split barrier on the depth room begun and not ended in its list");
     if (state_in_list(s, room, 0, st) && !(st & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         return refuse("its list left the depth room in a state without the non-pixel shader read");
-    if (mvv.copyStamp != stamp) mvv.copyStamp = stamp, mvv.copyN = 0, mvv.copyOverflow = false;
+    if (mvv.copyStamp != stamp) mvv.copyStamp = stamp, mvv.copyN = mvv.copyEyes = 0, mvv.copyOverflow = false;
+    ++mvv.copyEyes;
     bool listed = false;
     for (uint32_t i = 0; i < mvv.copyN; ++i)
         listed = listed || (mvv.copyLists[i].list == l && mvv.copyLists[i].gen == s.recordGen);
@@ -624,6 +656,11 @@ void mvv_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds) {
     }
 }
 
+void mvv_room_released(const void* r) {
+    ID3D12Resource* was = static_cast<ID3D12Resource*>(const_cast<void*>(r));
+    mvvRoom.compare_exchange_strong(was, nullptr);  // (the logs' own; the copies go by the room's generation)
+}
+
 void mvv_sweep_old() {
     if (!mvvGraveyardN.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(mvv.lock);
@@ -686,12 +723,23 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         return not_made("the device was removed (our fence answers UINT64_MAX): no proof read, nothing made");
     read_proofs(completed);
     second();
-    ID3D12Resource* room = mvvRoom.load(std::memory_order_relaxed);
+    {  // (a value after every game list submitted so far on our queue: a descriptor set given up frees once passed)
+        const uint64_t marker = ++mvv.fenceValue;
+        {
+            Own own;
+            queue->Signal(mvv.fence.Get(), marker);
+        }
+        for (int i = 0; i < 2; ++i)
+            if (mvv.setPending[i] && now > mvv.setLeft[i]) mvv.setPending[i] = false, mvv.setRetire[i] = marker;
+    }
     Geometry g;
-    if (room)
-        if (const char* why = copies_for(room, now)) return not_made(why);
-    if (mvvResolved.load(std::memory_order_relaxed) != now || mvv.copyStamp != now || !mvv.copyN)
+    if (mvvResolved.load(std::memory_order_relaxed) != now || mvv.copyStamp != now || !mvv.copyN) {
+        if (mvv.roomStamp == now)  // (a resolve of this frame read it: our copies for it, ready by the next)
+            if (const char* why = copies_for(now, completed)) return not_made(why);
         return not_made("no resolve of this frame recorded (its rows and depth copy)");
+    }
+    if (mvv.copyEyes < 2) return not_made("both eyes' resolves not recorded this frame (one eye's depth would be old)");
+    ID3D12Resource* room = mvv.roomNow;
     if (wasStamp != now - 1) return not_made("the poses of the frame before not kept (a frame without this path)");
     // (our copies belong to this frame only if every list holding them was submitted once, on our queue, and that call
     // returned before ours: then they run before ours)

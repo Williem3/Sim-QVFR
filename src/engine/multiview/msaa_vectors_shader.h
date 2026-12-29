@@ -156,7 +156,7 @@ float4 row_at(uint slot, uint r) { return asfloat(rows.Load4(slot * 528 + 16 + r
     const float4 vp = row_at(sn, R);
     const float2 offset = comp == 0 ? vp.xy : (comp == 1 ? vp.yz : vp.zw);
     const float d = depthIn.Load(int4(int2(offset) + int2(id.xy), 0, 0));
-    depthOut[id.xy] = d;
+    depthOut[id.xy] = hn.x == k0.x ? d : 0;  // (an eye without this frame's rows: no depth of an older frame)
     const float2 px = float2(id.xy) + 0.5;
     float2 cam = 0;
     bool camOk = false;

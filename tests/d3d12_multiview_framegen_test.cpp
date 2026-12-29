@@ -395,6 +395,32 @@ struct Game {
     }
 };
 
+// The depth room (2 mips, a room of the service) and its views at slots 1 (SRV) and 4 (UAV), filled once.
+bool make_room(Game& g) {
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, kAtlas, kEye, 1, 2, DXGI_FORMAT_R32_FLOAT, {1, 0},
+                                D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    g.room.Reset();
+    if (FAILED(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &d, kRest, nullptr, IID_PPV_ARGS(&g.room))))
+        return false;
+    const UINT step = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE c = g.heap->GetCPUDescriptorHandleForHeapStart();
+    c.ptr += step;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    g.dev->CreateShaderResourceView(g.room.Get(), &sv, c);
+    c.ptr += 3ull * step;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g.dev->CreateUnorderedAccessView(g.room.Get(), nullptr, &uv, c);
+    return true;
+}
+
 bool make(Game& g) {
     ComPtr<IDXGIFactory4> f;
     ComPtr<IDXGIAdapter> warp;
@@ -545,7 +571,7 @@ RWTexture2D<float> u[] : register(u0, space0);
 // (PS -> COPY_SOURCE, a copy out, back) on another at the same time, both submitted late in one call; then the
 // layer's end of frame (the poses), the GPU waited for, the next frame's geometry.
 enum class Submit { kLate, kAfterEnd, kTwice };
-void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate) {
+void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate, int eyes = 2) {
     const D4 now = view_projection(camera(f)), was = view_projection(camera(f - 1)), inv = inverse(now);
     for (int e = 0; e < 2; ++e) {
         float r[16][4] = {};
@@ -573,7 +599,7 @@ void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate) {
         g.barrier(0, D3D12_RESOURCE_STATE_COPY_DEST, kRest);
         g.l[0]->SetComputeRootSignature(g.root.Get());
         g.l[0]->SetPipelineState(g.pso.Get());
-        for (int e = 0; e < 2; ++e) {
+        for (int e = 0; e < eyes; ++e) {
             const UINT64 at = static_cast<UINT64>((f % 2) * 2 + e) * 256;
             g.l[0]->SetComputeRootConstantBufferView(0, g.cb->GetGPUVirtualAddress() + at);
             g.l[0]->SetComputeRootDescriptorTable(1, g.heap->GetGPUDescriptorHandleForHeapStart());
@@ -844,6 +870,54 @@ void preflight() {
                     a3.made - a2.made == 2 ? "FAIL as it must" : "CHECK");
         check(late && twice && !se && a3.made - a2.made == 2,
               "msaa vectors: the resolve's list submitted late or twice makes no frame");
+    }
+    // One eye's resolve missing this frame: no frame (that eye's depth would be two frames old). Control: both eyes.
+    {
+        for (int i = 0; i < 2; ++i) frame(g, f++);
+        const mv::MsaaVectorsTestCounts e0 = mv::msaa_vectors_counts_for_tests();
+        frame(g, f++, false, Submit::kLate, 1);
+        const mv::MsaaVectorsTestCounts e1 = mv::msaa_vectors_counts_for_tests();
+        frame(g, f++);
+        const mv::MsaaVectorsTestCounts e2 = mv::msaa_vectors_counts_for_tests();
+        const bool refused = e1.made == e0.made && e1.lastNotMade && std::strstr(e1.lastNotMade, "both eyes");
+        std::printf("msaa vectors gate one eye: its resolve alone: made +%llu (%s) -> %s\n",
+                    static_cast<unsigned long long>(e1.made - e0.made), e1.lastNotMade ? e1.lastNotMade : "none",
+                    refused ? "PASS" : "CHECK");
+        std::printf("msaa vectors gate one eye control: both eyes again: made +%llu -> %s\n",
+                    static_cast<unsigned long long>(e2.made - e1.made),
+                    e2.made == e1.made + 1 ? "FAIL as it must" : "CHECK");
+        check(refused && e2.made == e1.made + 1, "msaa vectors: a frame with one eye's resolve isn't made");
+    }
+    // The depth room released and made again (same size; the address may come back, its generation never does):
+    // nothing of the old one used, no debug layer error; frames again from its copies. Control: the first frame after
+    // the remake isn't made (the old room's copies aren't the new one's).
+    {
+        g.wait();
+        const void* was = g.room.Get();
+        if (!make_room(g)) return check(false, "msaa vectors: the depth room made again");
+        const bool sameAddress = g.room.Get() == was;
+        const mv::MsaaVectorsTestCounts r0 = mv::msaa_vectors_counts_for_tests();
+        frame(g, f++);
+        const mv::MsaaVectorsTestCounts r1 = mv::msaa_vectors_counts_for_tests();
+        uint64_t handed = r1.handed;
+        double off = 0;
+        int checked = 0;
+        for (int i = 0; i < 8; ++i) {
+            frame(g, f);
+            const mv::MsaaVectorsTestCounts c1 = mv::msaa_vectors_counts_for_tests();
+            if (c1.handed > handed) off = std::max(off, vectors_off(g, f)), ++checked, handed = c1.handed;
+            ++f;
+        }
+        const int re = g.errors("the room made again");
+        const bool again = checked >= 3 && off < 0.01 && !re;
+        std::printf(
+            "msaa vectors gate room made again: same address=%d, %d handed frames checked after it, worst vector error "
+            "%.4f px, debug layer errors %d -> %s\n",
+            sameAddress ? 1 : 0, checked, off, re, again ? "PASS" : "CHECK");
+        std::printf("msaa vectors gate room made again control: the first frame after it: made +%llu (%s) -> %s\n",
+                    static_cast<unsigned long long>(r1.made - r0.made), r1.lastNotMade ? r1.lastNotMade : "none",
+                    r1.made == r0.made ? "FAIL as it must" : "CHECK");
+        check(again && r1.made == r0.made, "msaa vectors: the depth room released and made again");
     }
     const mv::MsaaVectorsTestCounts last = mv::msaa_vectors_counts_for_tests();
     std::printf("msaa vectors preflight: not made by reason, since on: %s\n", last.notMadeReasons.c_str());
