@@ -8,9 +8,9 @@
 // After the list is sent, submitted() names the fence value that marks it done: the descriptors, constants and retired
 // textures it used are written again only once that value is reached. One thread at a time (the presenter's).
 //
-// Optical flow (stage 3) goes in where `FlowInput` is named below: the flow's vectors of an eye, made on the same queue,
-// read by flow_cs into the flow map, then by want_ps and choose_ps (the D3D11 warp's draw). Until then the push is the
-// game's vectors alone, as the D3D11 warp's with use_flow off.
+// Optical flow (stage 3): draw() takes a `FlowInput` (flow.h): flow_cs's map of the eye and the tones it came from, made
+// on the same queue, read by want_ps and choose_ps as in the D3D11 warp's draw. Without one the push is the game's
+// vectors alone, as the D3D11 warp's with use_flow off.
 //
 // Ported from AMS2 QVFR (src/proxy/framegen_warp.h), itself from this repository's warp (layer/framegen_warp.h,
 // layer/framegen.cpp) with its defaults; the landing maps are AMS2 QVFR's. PolyForm Noncommercial License 1.0.0.
@@ -26,6 +26,10 @@
 #include <mutex>
 
 #include "layer/framegen_paced/warp.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12::flow12 {
+struct FlowInput;
+}
 
 namespace simqvfr::layer::framegen_paced_d3d12::warp12 {
 
@@ -102,6 +106,7 @@ struct Faults {
 struct Stats {
     uint64_t drawn = 0, withFocus = 0, checked = 0, failed = 0;  // eyes; checked: with the frame before's tone
     uint64_t focusReduced = 0;                                   // eyes whose focus view was read at the eye's density
+    uint64_t withFlow = 0;                                       // eyes drawn with the optical flow's map
     uint64_t noDescriptors = 0;  // eyes not drawn: the descriptor or constant ring still in use by the GPU
     uint64_t bytes = 0;          // this object's textures now
 };
@@ -134,9 +139,10 @@ class Warp {
     // Optional, for both eyes before the first draw: frame N's tone (and with flow, stage 3, the flow's work).
     bool prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s, DXGI_FORMAT format);
     // Eye `eye` (0, 1) moved on by `fraction` of its vectors into `target`, through views of `format` (castable from
-    // both textures' own). False: not drawn, the target as it was, the inputs back in their states.
+    // both textures' own). False: not drawn, the target as it was, the inputs back in their states. `flow`: the optical
+    // flow's map of this frame's eye (flow12::Flow::record_map on this list), null: without.
     bool draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s, ID3D12Resource* target, DXGI_FORMAT format,
-              float fraction);
+              float fraction, const flow12::FlowInput* flow = nullptr);
     // The list with everything recorded since the last call was sent: done once `fence` reaches `value`.
     void submitted(ID3D12Fence* fence, uint64_t value);
     Stats stats() const;

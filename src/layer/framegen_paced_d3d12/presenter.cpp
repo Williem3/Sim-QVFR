@@ -321,7 +321,8 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             const Chain& c = *k.use.chain;
             const int eyes = (m.p->eyeUse[0] == k.i) + (m.p->eyeUse[1] == k.i);
             const int drawn =
-                record_moved(s.picture, list, *m.p, f.pictureUses, k.i, c.real[k.index], c.realMips, m.fraction);
+                record_moved(s.picture, list, s.ours.get(), *m.p, f.pictureUses, k.i, c.real[k.index], c.realMips,
+                             m.fraction);
             moved[i] = drawn == eyes;
             m.moved += drawn;
             m.failed += eyes - drawn;

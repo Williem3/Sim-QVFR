@@ -524,6 +524,7 @@ PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     s.warps = _wcsicmp(picture, L"paced") == 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
     s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
     s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
+    s.flow = flow12::flow_setting_of(ini);
     return s;
 }
 

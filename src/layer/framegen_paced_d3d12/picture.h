@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "layer/framegen_paced_d3d12/flow.h"
 #include "layer/framegen_paced_d3d12/warp.h"
 #include "xr.h"
 
@@ -43,6 +44,7 @@ struct PictureSettings {
     bool interpolate = false;        // framegen_mode=interpolate (Picture Perfect)
     bool sharp = true, head = true;  // the sharp reads, the eyes' own move: on in play
     uint64_t dumpFrame = 0;          // framegen_paced_dump
+    bool flow = false;               // framegen_flow: NVIDIA's optical flow where the card has it (flow.h)
 };
 // The start's keys (framegen_paced_picture, framegen_paced_dump) and the live mode (FramegenMode as an int).
 PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode);
@@ -147,6 +149,7 @@ struct SessionPicture {
     uint64_t noneFreeLogged = 0, skippedLogged = 0, rewrittenLogged = 0;  // mv12's lease counts at the last line
     // The presenter's.
     warp12::Warp warp;
+    flow12::Flow flow;
     struct Eyes {  // where the eyes were in a refresh (xrLocateViews), for their own move
         int64_t slot = 0;
         XrSpace space = XR_NULL_HANDLE;
@@ -217,13 +220,17 @@ bool picture_ready(SessionPicture& sp, Input& missing, Why& why);  // (and the l
 // needs a new picture. `stepNs` the game's time between this frame's start and the one's before (0: not known).
 float picture_fraction(const SessionPicture& sp, const FramePicture& p, int64_t slot, int64_t due, int64_t before,
                        int64_t periodNs, int64_t stepNs, bool& draw);
-// The frame was taken: the warp's pipeline, the sharp reads, frame N's tone (both eyes).
+// The frame was taken: the warp's pipeline, the sharp reads, frame N's tone (both eyes), with framegen_flow the optical
+// flow's tone and turned. Then, once that list is sent with `ours` at `value` (0: it was not), picture_prepared: the
+// flow's runs go to the unit.
 bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12Device* device, FramePicture& p,
                      const std::vector<PictureUse>& uses);
+void picture_prepared(SessionPicture& sp, ID3D12Fence* ours, uint64_t value);
 // Swapchain `use` of the frame (its stand-in), moved on by `fraction`, into the runtime's image `real` (RENDER_TARGET,
 // left so). Eyes that can't be warped are copied; the rest of the image too where another layer shows a part of it.
-// Returns the eyes moved.
-int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePicture& p,
+// `queue` ours, before `list` is sent: an eye's optical flow that is through gets its Wait there. Returns the eyes
+// moved.
+int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, FramePicture& p,
                  const std::vector<PictureUse>& uses, int use, ID3D12Resource* real, uint32_t realMips, float fraction);
 // Where the eyes are in `slot` (the runtime's xrLocateViews, null: not known), kept for the slots after it.
 void locate_eyes(SessionPicture& sp, PFN_xrLocateViews locate, XrSession session, XrSpace space, int64_t slot,

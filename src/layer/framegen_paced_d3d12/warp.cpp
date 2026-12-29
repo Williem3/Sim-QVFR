@@ -22,6 +22,7 @@
 #include "layer/framegen_paced/flow.h"
 #include "engine/multiview/framegen_live.h"
 #include "layer/framegen_paced/warp_shader.h"
+#include "layer/framegen_paced_d3d12/flow.h"
 #include "log.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12::warp12 {
@@ -339,7 +340,7 @@ struct Warp::Impl {
     ComPtr<ID3D12Device> dev;
     bool failed = false;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> push, reduce, tone, land;
+    ComPtr<ID3D12PipelineState> push, reduce, tone, land, want, choose;
     struct WarpPso {
         DXGI_FORMAT format;
         ComPtr<ID3D12PipelineState> pso;
@@ -352,6 +353,7 @@ struct Warp::Impl {
     uint8_t* mapped = nullptr;
     // Kept between frames, per eye: frame N's tone and the one's before. Per view (outer, focus) within a draw.
     Map toneMap[2][2], pushMap[2], landMap[2], reducedMotion, reducedDepth;
+    Map toldMap[2], depthMap[2], wantMap[2];  // with the flow, per view: the game's push, the chosen depth, want_ps's
     struct Retired {
         ComPtr<ID3D12Resource> tex;
         uint64_t value;
@@ -473,7 +475,10 @@ bool Warp::Impl::make_pipeline(const Bytecode& code) {
     push = graphics_pso(kPush, {DXGI_FORMAT_R16G16_FLOAT});
     reduce = graphics_pso(kReduce, {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT});
     tone = graphics_pso(kTone, {framegen_paced::flow::kImageFormat});
-    if (FAILED(dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&land))) || !push || !reduce || !tone) {
+    want = graphics_pso(kWant, {DXGI_FORMAT_R8_UNORM});
+    choose = graphics_pso(kChoose, {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT});
+    if (FAILED(dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&land))) || !push || !reduce || !tone || !want ||
+        !choose) {
         logf("framegen paced d3d12: the warp's pipeline states could not be made");
         return false;
     }
@@ -833,7 +838,7 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
 }
 
 bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& source, ID3D12Resource* target,
-                DXGI_FORMAT format, float fraction) {
+                DXGI_FORMAT format, float fraction, const flow12::FlowInput* fin) {
     if (eye < 0 || eye > 1 || !source.colour || !target || !list || !source.w || !source.h || source.colour == target)
         return impl_->fail("no image", Failure::Passing);
     EyeSource s = source;
@@ -914,6 +919,13 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         return p.fail(p.byWorker ? "the warp's maps of the new size are being made on a thread of its own"
                                  : "no texture for the push",
                       Failure::Passing);
+    // The optical flow's map (the D3D11 warp's draw with flow): the game's push into `told`, want_ps and choose_ps make
+    // the push and the depth from it. Not without the frame before's tone, as there.
+    bool flow = fin && fin->map && fin->tone && fin->turned && before >= 0;
+    for (int v = 0; v < count && flow; ++v)
+        flow = p.make_map(p.toldMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false) &&
+               p.make_map(p.depthMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R32_FLOAT, false) &&
+               p.make_map(p.wantMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R8_UNORM, false);
 
     const Head head = w11::head_of(s.pose, s.before);
     if (reduced) {
@@ -929,23 +941,43 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         p.to(p.reducedMotion, kShaderRead);
         p.to(p.reducedDepth, kShaderRead);
     }
-    const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, false, fraction, head, p.sharp,
+    const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, flow, fraction, head, p.sharp,
                                      (uint32_t)cd.Width, cd.Height);
     if (!p.constants(&wk, sizeof(wk), p.warpVa))
         return ++p.counts.noDescriptors, p.fail("the constant ring is full", Failure::Passing);
+    Read depthOf[2] = {{views[0]->depth, depthFormat[0]}, count == 2 ? Read{views[1]->depth, depthFormat[1]} : Read{}};
     for (int v = 0; v < count; ++v) {
         Map &push = p.pushMap[v], &landing = p.landMap[v];
         const PushCb k =
-            push_constants(s, *views[v], w11::head_in_view(head, views[v]->turn, views[v]->prevTurn), true);
-        p.to(push, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            push_constants(s, *views[v], w11::head_in_view(head, views[v]->turn, views[v]->prevTurn), !flow);
+        Map& pushed = flow ? p.toldMap[v] : push;  // with the flow, choose_ps adds the eye's own move
+        p.to(pushed, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!p.constants(&k, sizeof(k), p.pushVa) ||
-            !p.pass({&push}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.push.Get(), 1,
-                    {{views[v]->motion, motionFormat[v]}, {views[v]->depth, depthFormat[v]}}))
-            return ++p.counts.noDescriptors,
-                   p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
-        p.to(push, kShaderRead);
-        if (!p.clear_land(landing) || !p.compute(p.land.Get(), views[v]->w, views[v]->h, landing, 1,
-                                                 {{push.tex.Get(), push.format}, {views[v]->depth, depthFormat[v]}}))
+            !p.pass({&pushed}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.push.Get(), 1,
+                    {{views[v]->motion, motionFormat[v]}, depthOf[v]}))
+            return ++p.counts.noDescriptors, p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
+        p.to(pushed, kShaderRead);
+        if (flow) {
+            Map &told = p.toldMap[v], &want = p.wantMap[v], &depth = p.depthMap[v];
+            const Read map{fin->map, DXGI_FORMAT_R16G16_FLOAT};
+            p.to(want, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (!p.pass({&want}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.want.Get(), 1,
+                        {{told.tex.Get(), told.format}, {}, {}, {}, {}, {}, {},
+                         {fin->tone, DXGI_FORMAT_R8_UNORM}, {fin->turned, DXGI_FORMAT_R8_UNORM}, {}, map}))
+                return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
+            p.to(want, kShaderRead);
+            p.to(push, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            p.to(depth, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (!p.pass({&push, &depth}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.choose.Get(), 1,
+                        {{told.tex.Get(), told.format}, depthOf[v], {}, {}, {}, {}, {}, {}, {}, {}, map,
+                         {want.tex.Get(), want.format}}))
+                return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
+            p.to(push, kShaderRead);
+            p.to(depth, kShaderRead);
+            depthOf[v] = {depth.tex.Get(), depth.format};
+        }
+        if (!p.clear_land(landing) ||
+            !p.compute(p.land.Get(), views[v]->w, views[v]->h, landing, 1, {{push.tex.Get(), push.format}, depthOf[v]}))
             return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
         if (p.faults.landBarrierLeftOut)
             landing.state = kShaderRead;  // the planted defect: tracked as moved, never moved
@@ -959,9 +991,9 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     if (!p.pass({}, target, s.slice, format, s.w, s.h, warp, 0,
                 {{s.colour, format, s.slice},
                  {p.pushMap[0].tex.Get(), DXGI_FORMAT_R16G16_FLOAT},
-                 {views[0]->depth, depthFormat[0]},
+                 depthOf[0],
                  two ? Read{p.pushMap[1].tex.Get(), DXGI_FORMAT_R16G16_FLOAT} : Read{},
-                 two ? Read{views[1]->depth, depthFormat[1]} : Read{},
+                 two ? depthOf[1] : Read{},
                  tone ? Read{tone->tex.Get(), tone->format} : Read{},
                  {p.landMap[0].tex.Get(), DXGI_FORMAT_R32_UINT},
                  two ? Read{p.landMap[1].tex.Get(), DXGI_FORMAT_R32_UINT} : Read{},
@@ -980,6 +1012,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     p.counts.withFocus += two;
     p.counts.checked += before >= 0;
     p.counts.focusReduced += reduced;
+    p.counts.withFlow += flow;
     return true;
 }
 
