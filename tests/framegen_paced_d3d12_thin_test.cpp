@@ -428,6 +428,231 @@ void before_scene(const char* name, const World& w) {
     check(off.ok && badOff > 0, what);
 }
 
+// ---------------------------------------------------------------- Picture Perfect with the head turning and moving
+
+// A world: a wall of vertical stripes `wall` m ahead (world z = -wall), a car (a red block 2 m ahead, 0.5 m wide,
+// y -0.4..0.3) driving `drive` m a frame along x. The eye at `pose` sees it; the frame before at `before`, the car
+// `drive` m back. Frame N moved back half a step (Picture Perfect) is the world half a frame back seen from frame N's
+// pose (the runtime turns it with the head), moved on by the eye's drift when there is one: that is the truth here.
+struct HeadWorld {
+    w11::Pose pose, before;
+    float wall = 10, drive = 0.12f, carX = 0;
+    float drift[3] = {};
+};
+float wall_stripe(float x) {
+    return std::fmod(std::floor(x / 0.3f + 1000), 2.0f) ? 0.75f : 0.2f;
+}
+// What the eye at `pose` (moved by `offset` m in its own frame) sees through tangents (tx, ty), the car at `carX`:
+// 1 car, 0 wall; its colour and its distance along the view (metres).
+int hit(const w11::Pose& pose, const float (&offset)[3], float tx, float ty, float wall, float carX, float& colour,
+        float& metres, float (&at)[3]) {
+    float m[9];
+    w11::pose_matrix(pose, m);
+    const float d[3] = {m[0] * tx + m[1] * ty - m[2], m[3] * tx + m[4] * ty - m[5], m[6] * tx + m[7] * ty - m[8]};
+    float o[3];
+    for (int r = 0; r < 3; ++r)
+        o[r] = pose.p[r] + m[r * 3] * offset[0] + m[r * 3 + 1] * offset[1] + m[r * 3 + 2] * offset[2];
+    const auto along = [&](float z) { return (z - o[2]) / d[2]; };  // (the ray to world z)
+    const float tc = along(-2);
+    const float cx = o[0] + d[0] * tc, cy = o[1] + d[1] * tc;
+    if (tc > 0 && cx >= carX && cx < carX + 0.5f && cy >= -0.4f && cy < 0.3f) {
+        colour = 0.9f, metres = tc;  // (the view's z is -1 a tangent unit: t along it is the distance along the view)
+        at[0] = cx, at[1] = cy, at[2] = -2;
+        return 1;
+    }
+    const float tw = along(-wall);
+    colour = wall_stripe(o[0] + d[0] * tw), metres = tw;
+    at[0] = o[0] + d[0] * tw, at[1] = o[1] + d[1] * tw, at[2] = -wall;
+    return 0;
+}
+// A world point's pixel (centre coordinates) in an eye at `pose`, w x h over kTan; false: behind.
+bool pixel_at(const w11::Pose& pose, const float (&p)[3], float w, float h, float& x, float& y) {
+    float m[9];
+    w11::pose_matrix(pose, m);
+    const float d[3] = {p[0] - pose.p[0], p[1] - pose.p[1], p[2] - pose.p[2]};
+    float e[3];
+    for (int r = 0; r < 3; ++r) e[r] = m[r] * d[0] + m[3 + r] * d[1] + m[6 + r] * d[2];  // (into the eye's frame)
+    if (e[2] > -1e-4f) return false;
+    const float tx = e[0] / -e[2], ty = e[1] / -e[2];
+    x = (tx - kTan[0]) / (kTan[1] - kTan[0]) * w, y = (kTan[2] - ty) / (kTan[2] - kTan[3]) * h;
+    return true;
+}
+float tan_x(float x, float w) {
+    return kTan[0] + x / w * (kTan[1] - kTan[0]);
+}
+float tan_y(float y, float h) {
+    return kTan[2] - y / h * (kTan[2] - kTan[3]);
+}
+EyeData head_eye(const HeadWorld& hw, bool now, int64_t time) {
+    const w11::Pose& pose = now ? hw.pose : hw.before;
+    const float carX = now ? hw.carX : hw.carX - hw.drive;
+    const float none[3] = {};
+    ViewData v;
+    v.w = kViewW, v.h = kViewH;
+    std::vector<float> depth;
+    for (uint32_t y = 0; y < kViewH; ++y)
+        for (uint32_t x = 0; x < kViewW; ++x) {
+            float c, metres, at[3];
+            const int what =
+                hit(pose, none, tan_x(x + 0.5f, kViewW), tan_y(y + 0.5f, kViewH), hw.wall, carX, c, metres, at);
+            depth.push_back(kNear / metres);
+            // its vector: where it stood in the frame before (the car `drive` back), in the view's pixels
+            if (what == 1) at[0] -= hw.drive;
+            float bx = x + 0.5f, by = y + 0.5f;
+            pixel_at(hw.before, at, kViewW, kViewH, bx, by);
+            v.v.push_back(now ? Vec2{bx - (x + 0.5f), by - (y + 0.5f)} : Vec2{});
+        }
+    v.motion = tex_of(kViewW, kViewH, DXGI_FORMAT_R32G32_FLOAT, v.v);
+    v.depth = tex_of(kViewW, kViewH, DXGI_FORMAT_R32_FLOAT, depth);
+    v.depthTerms[1] = kNear;
+    std::memcpy(v.tan, kTan, sizeof(v.tan));
+    std::memcpy(v.prevTan, kTan, sizeof(v.prevTan));
+    std::vector<Pixel> image;
+    for (uint32_t y = 0; y < kEyeH; ++y)
+        for (uint32_t x = 0; x < kEyeW; ++x) {
+            float c, metres, at[3];
+            const int what =
+                hit(pose, none, tan_x(x + 0.5f, kEyeW), tan_y(y + 0.5f, kEyeH), hw.wall, carX, c, metres, at);
+            image.push_back(what ? Pixel{c, 0.1f, 0.1f, 1} : Pixel{c, c, c, 1});
+        }
+    EyeData e = make_eye(kEyeW, kEyeH, kTan, image, v);
+    e.pose = hw.pose, e.before = hw.before;
+    std::memcpy(e.drift, hw.drift, sizeof(e.drift));
+    e.time = time, e.beforeTime = time - 1000;
+    return e;
+}
+// The pixels frame N's car uncovers moved back half a step, their colour against the truth: off by more than a tenth.
+struct Uncovered {
+    int n = 0, bad = 0;
+};
+Uncovered against_truth(const HeadWorld& hw, const EyeData& now, const Drawn& d) {
+    Uncovered u;
+    const float none[3] = {};
+    for (uint32_t y = 1; y + 1 < kEyeH; ++y)
+        for (uint32_t x = 1; x + 1 < kEyeW; ++x) {
+            const float tx = tan_x(x + 0.5f, kEyeW), ty = tan_y(y + 0.5f, kEyeH);
+            float cN, mN, aN[3], cT, mT, aT[3];
+            if (!hit(hw.pose, none, tx, ty, hw.wall, hw.carX, cN, mN, aN)) continue;  // (frame N: the car here)
+            if (hit(hw.pose, hw.drift, tx, ty, hw.wall, hw.carX - hw.drive / 2, cT, mT, aT)) continue;  // (truth: wall)
+            float l, r, ml, mr, al[3], ar[3];  // (not at a stripe's edge: its neighbours the same)
+            hit(hw.pose, hw.drift, tan_x(x - 1.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, l, ml, al);
+            hit(hw.pose, hw.drift, tan_x(x + 2.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, r, mr, ar);
+            if (l != cT || r != cT) continue;
+            ++u.n;
+            u.bad += std::fabs(d.px[y * kEyeW + x].r - cT) > 0.1f;
+        }
+    (void)now;
+    return u;
+}
+void head_scene(const char* name, const HeadWorld& hw) {
+    static int64_t at = 5000000;
+    at += 10000;
+    const EyeData before = head_eye(hw, false, at), now = head_eye(hw, true, at + 1000);
+    Extra x;
+    x.before = &before;
+    w12::set_from_before(true);
+    const Drawn on = draw12(now, -0.5f, 2, x);
+    w12::set_before_by_push_for_tests(true);
+    const Drawn pushed = draw12(now, -0.5f, 2, x);
+    w12::set_before_by_push_for_tests(false);
+    w12::set_from_before(false);
+    const Drawn off = draw12(now, -0.5f, 2, x);
+    w12::set_from_before(true);
+    const Uncovered uOn = against_truth(hw, now, on), uPush = against_truth(hw, now, pushed),
+                    uOff = against_truth(hw, now, off);
+    const int errors = debug_errors();
+    char what[400];
+    // (the gate: within a twentieth of the uncovered pixels of the truth; the controls: twice as far off at least)
+    const bool ok = on.ok && uOn.n > 50 && uOn.bad * 20 <= uOn.n && errors == 0;
+    std::snprintf(what, sizeof(what),
+                  "%s gate before_%s: uncovered pixels off the truth %d of %d (the push alone %d, the switch off %d) "
+                  "debug_errors=%d -> %s",
+                  kThinName, name, uOn.bad, uOn.n, uPush.bad, uOff.bad, errors, ok ? "PASS" : "CHECK");
+    check(ok, what);
+    std::snprintf(what, sizeof(what),
+                  "%s gate before_%s control: the push alone (the head's turn and move, the drift "
+                  "left in) %d, the switch off %d -> %s",
+                  kThinName, name, uPush.bad, uOff.bad,
+                  uPush.bad > 2 * uOn.bad && uOff.bad > 2 * uOn.bad ? "FAIL as it must" : "CHECK (no worse without)");
+    check(uPush.bad > 2 * uOn.bad && uOff.bad > 2 * uOn.bad, what);
+}
+
+// The kept copy follows the eye's format: RGBA8 then RGBA16F at the same size, live, the debug layer clean.
+uint16_t to_half(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    const uint32_t sign = (b >> 16) & 0x8000, e = (b >> 23) & 0xff, m = b & 0x7fffff;
+    if (e < 113) return (uint16_t)sign;
+    if (e > 142) return (uint16_t)(sign | 0x7c00);
+    return (uint16_t)(sign | ((e - 112) << 10) | (m >> 13));
+}
+EyeData as_format(EyeData e, DXGI_FORMAT f) {
+    const auto* px = reinterpret_cast<const Pixel*>(e.colour.bytes.data());
+    const size_t n = (size_t)e.colour.w * e.colour.h;
+    if (f == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        std::vector<uint32_t> c(n);
+        for (size_t i = 0; i < n; ++i)
+            c[i] = (uint32_t)(px[i].r * 255) | (uint32_t)(px[i].g * 255) << 8 | (uint32_t)(px[i].b * 255) << 16 |
+                   0xff000000u;
+        e.colour = tex_of(e.colour.w, e.colour.h, f, c);
+        e.target = tex_of(e.colour.w, e.colour.h, f, std::vector<uint32_t>{});
+    } else {
+        std::vector<uint64_t> c(n);
+        for (size_t i = 0; i < n; ++i)
+            c[i] = (uint64_t)to_half(px[i].r) | (uint64_t)to_half(px[i].g) << 16 | (uint64_t)to_half(px[i].b) << 32 |
+                   (uint64_t)to_half(1) << 48;
+        e.colour = tex_of(e.colour.w, e.colour.h, f, c);
+        e.target = tex_of(e.colour.w, e.colour.h, f, std::vector<uint64_t>{});
+    }
+    e.view = f;
+    return e;
+}
+void keep_formats() {
+    World w;
+    bool drawn = true;
+    int64_t at = 7000000;
+    for (const DXGI_FORMAT f :
+         {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM}) {
+        at += 10000;
+        const EyeData before = as_format(world_eye(w, 0, at), f), now = as_format(world_eye(w, w.pan, at + 1000), f);
+        Extra x;
+        x.before = &before;
+        drawn = drawn && draw12(now, -0.5f, 2, x).ok;
+    }
+    const int errors = debug_errors();
+    char what[200];
+    std::snprintf(what, sizeof(what),
+                  "%s gate keep_formats: RGBA8, RGBA16F, RGBA8 at one size: drawn=%d debug_errors=%d -> %s", kThinName,
+                  drawn ? 1 : 0, errors, drawn && errors == 0 ? "PASS" : "CHECK");
+    check(drawn && errors == 0, what);
+    thinWarp.keep_before(false);
+}
+
+// A wire one outer texel wide (2 eye px) moving 0.5, 1, 2 and 3 eye px a frame over a far wall: F2 must not take any
+// of its pixels away where it lands (its land map), against the switch off.
+void wire_scene() {
+    for (const float drive : {0.5f, 1.0f, 2.0f, 3.0f})
+        for (const float fraction : {0.5f, -0.5f}) {
+            Band b;
+            b.width = kScale, b.halo = 0.5f, b.drive = drive, b.metres = 5;
+            const EyeData e = band_eye(b);
+            const Drawn off = draw12(e, fraction, 0), on = draw12(e, fraction, 2);
+            int lost = 0, wire = 0;
+            const float diff = luma(b.colour) - luma(b.back);
+            for (size_t i = 0; i < on.px.size(); ++i) {
+                const bool offWire = (luma(off.px[i]) - luma(b.back)) / diff > 0.5f;
+                wire += offWire;
+                lost += offWire && (luma(on.px[i]) - luma(b.back)) / diff < 0.5f;
+            }
+            char what[260];
+            const bool ok = on.ok && off.ok && wire > 0 && lost == 0;
+            std::snprintf(what, sizeof(what), "%s gate wire_%gpx_%s: its pixels %d (off), lost with it on %d -> %s",
+                          kThinName, drive, fraction > 0 ? "extrapolate" : "interpolate", wire, lost,
+                          ok ? "PASS" : "CHECK");
+            check(ok, what);
+        }
+}
+
 // keep_ps's cost: the warp's own textures with Picture Perfect's copies kept and without, and the prepare's WARP time
 // (the card's comes from ACE's run).
 void keep_cost() {
@@ -529,6 +754,19 @@ int SIM_QVFR_TEST_MAIN() {
     World underside;
     underside.car = true, underside.darkBar = true;
     before_scene("dark_underside", underside);
+    HeadWorld turn;  // the head turning 30 degrees a second at 45 frames a second
+    turn.before = look(0, 0, 0, 0, 0), turn.pose = look(0.0116f, 0, 0, 0, 0), turn.carX = -0.1f;
+    head_scene("head_turn", turn);
+    HeadWorld move;  // the head moving 10 cm sideways, the wall 3 m ahead
+    move.before = look(0, 0, 0, 0, 0), move.pose = look(0, 0, 0.1f, 0, 0), move.wall = 3, move.carX = -0.1f;
+    head_scene("head_move", move);
+    HeadWorld drift;  // the eye's own move since frame N (the drift): 5 cm sideways
+    drift.before = look(0, 0, 0, 0, 0), drift.pose = look(0, 0, 0, 0, 0), drift.wall = 3, drift.carX = -0.1f;
+    drift.drift[0] = 0.05f;
+    head_scene("drift", drift);
+    keep_formats();
+    printf(" a wire moving a few pixels\n");
+    wire_scene();
     keep_cost();
     time_on_off();
     w12::set_thin_parts_for_tests(-1);

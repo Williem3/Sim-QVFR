@@ -210,7 +210,15 @@ Why view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours
     if (from.reactive12 && to.reactiveBits != 0 && picture_settings().reactive) {
         const Why mask = input_of(out, plan, ours, view, 2, from.reactive12, handed.desc[2], from.reactiveState,
                                   from.width, from.height, to.reactive, to.reactiveState);
-        if (mask != Why::Complete) {
+        const DXGI_FORMAT maskFormat = handed.desc[2].Format;
+        if (mask == Why::Complete && !warp12::read_format_of(maskFormat)) {  // (a leased one skips input_of's check)
+            to.reactive = nullptr;
+            if (!std::exchange(sp.reactiveLogged, true))
+                logf(
+                    "framegen paced d3d12: picture: view %d's reactive mask in a format the warp can't read (%d): its "
+                    "pixels move on",
+                    view, (int)maskFormat);
+        } else if (mask != Why::Complete) {
             to.reactive = nullptr;
             if (!std::exchange(sp.reactiveLogged, true))
                 logf("framegen paced d3d12: picture: view %d's reactive mask not read (%s): its pixels move on", view,

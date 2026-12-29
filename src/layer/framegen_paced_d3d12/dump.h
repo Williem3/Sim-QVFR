@@ -33,6 +33,7 @@ struct Dump {
     bool write_when_done(uint64_t done);
     bool written() const { return finished_; }  // the writer's files are out (or it gave up)
     uint64_t frame() const { return frame_; }
+    bool writing() const { return writer_.joinable() && !finished_; }  // its writer still at its files
     void note(const std::string& line) { text_ += line; }  // more of inputs.txt (before its writer starts)
 
   private:

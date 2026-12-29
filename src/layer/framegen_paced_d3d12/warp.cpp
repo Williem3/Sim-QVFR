@@ -33,7 +33,8 @@ using Microsoft::WRL::ComPtr;
 namespace w11 = framegen_paced::warp;
 
 // t0-t14, u0-u1 (warp_shader.h); t15-t17 the D3D12 block's: the reactive masks, the frame before's eye
-constexpr UINT kSrvs = 18, kUavs = 2, kTable = kSrvs + kUavs;
+std::atomic<bool> beforeByPushForTests{false};  // (the tests' planted defect: set_before_by_push_for_tests)
+constexpr UINT kSrvs = 19, kUavs = 2, kTable = kSrvs + kUavs;  // (t18: the outer view's vectors, raw)
 constexpr UINT kTables = 512;                                  // ~36 frames of two eyes with a focus view each
 constexpr UINT kConstantUnit = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT kConstantUnits = 1024;  // 256 KB
@@ -138,11 +139,11 @@ struct Read {
 
 // The null descriptors' formats by slot, as the shader declares them (t6, t7 uint, t10 int2).
 constexpr DXGI_FORMAT kNullSrv[kSrvs] = {
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT,  DXGI_FORMAT_R32_FLOAT,   DXGI_FORMAT_R16G16_FLOAT,
-    DXGI_FORMAT_R32_FLOAT,      DXGI_FORMAT_R8_UNORM,      DXGI_FORMAT_R32_UINT,    DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R8_UNORM,      DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_FLOAT,
-    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R32_FLOAT,     DXGI_FORMAT_R32_FLOAT,   DXGI_FORMAT_R8_UNORM,
-    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R8G8B8A8_UNORM};
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT,   DXGI_FORMAT_R32_FLOAT,   DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R32_FLOAT,      DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R32_UINT,    DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R32_FLOAT,      DXGI_FORMAT_R32_FLOAT,   DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8_UNORM,       DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT};
 constexpr DXGI_FORMAT kNullUav[kUavs] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R16G16_FLOAT};
 
 // The typeless family of a format, to tell whether a view of `view` fits a texture of `texture`.
@@ -314,6 +315,9 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
         k.beforeArea[2] = 1.0f / (float)s.beforeW;
         k.beforeArea[3] = 1.0f / (float)s.beforeH;
     }
+    k.vecUnit[0] = s.outer.unit[0];
+    k.vecUnit[1] = s.outer.unit[1];
+    k.vecUnit[2] = beforeByPushForTests.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     return k;
 }
 
@@ -333,6 +337,9 @@ bool thin_on() {
 namespace {
 std::atomic<int> thinPartsForTests{-1};
 std::atomic<bool> reactiveOn{true}, fromBeforeOn{true};
+}  // namespace
+void set_before_by_push_for_tests(bool on) {
+    beforeByPushForTests.store(on);
 }  // namespace
 void set_reactive(bool on) {
     if (reactiveOn.exchange(on) != on)
@@ -441,7 +448,7 @@ struct Warp::Impl {
         std::vector<ID3D12Resource*> old;  // (identity) the pair let go: read no more once it left `retired`
         bool failSaid = false;
         uint64_t retryAtMs = 0, retryMs = 5000;  // a pair that couldn't be made: asked again then (doubling)
-    } slots[5];
+    } slots[7];                                  // 0-1 push and land, 2 reduced, 3-4 flow, 5-6 the eyes' kept frames
     mutable std::mutex sizesLock;
     bool byWorker = false;
     ComPtr<ID3D12Fence> fence;
@@ -626,7 +633,7 @@ static bool create_map(ID3D12Device* dev, Map& m, UINT w, UINT h, DXGI_FORMAT fo
 }
 
 bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
-    if (m.tex && m.w == w && m.h == h) return true;
+    if (m.tex && m.w == w && m.h == h && m.format == format) return true;
     counts.bytes -= m.bytes;
     if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still use it
     if (!create_map(dev.Get(), m, w, h, format, uav)) return false;
@@ -923,6 +930,7 @@ void Warp::keep_before(bool on) {
     Impl& p = *impl_;
     if (p.keepBefore == on) return;
     p.keepBefore = on;
+    p.keepFailSaid = false;  // (said again after the next switching on)
     if (on) return;
     for (auto& eye : p.keepMap)  // (let go once the lists sent before are done)
         for (Map& m : eye) {
@@ -959,19 +967,27 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
     if (made && keep) {
         Map& k = p.keepMap[eye][p.keepMap[eye][0].time == s.beforeTime && s.beforeTime ? 1 : 0];
         ID3D12PipelineState* pso = p.keep_pso(format);
+        // (both of the eye's maps on the warp maker's thread like the others: frame N alone until they are there)
+        Map* const maps[2] = {&p.keepMap[eye][0], &p.keepMap[eye][1]};
+        const DXGI_FORMAT formats[2] = {format, format};
+        constexpr bool kNoUav[2] = {false, false};
         k.time = 0;
-        const bool madeKeep = pso && p.make_map(k, s.w, s.h, format, false);
+        const bool madeKeep = pso && p.sized_n(5 + eye, maps, formats, kNoUav, 2, s.w, s.h);
         if (madeKeep) {
             p.to(k, D3D12_RESOURCE_STATE_RENDER_TARGET);
             if (p.pass({&k}, nullptr, 0, DXGI_FORMAT_UNKNOWN, s.w, s.h, pso, 0, {{s.colour, format, s.slice}})) {
                 p.to(k, kShaderRead);
                 k.time = s.time;
             }
-        } else if (!std::exchange(p.keepFailSaid, true)) {  // (it goes on without: frame N alone, as before)
+        } else if (!(p.byWorker && pso) && !std::exchange(p.keepFailSaid, true)) {  // (frame N alone, as before)
+            const bool removed = p.dev && p.dev->GetDeviceRemovedReason() != S_OK;
             logf(
                 "framegen paced d3d12: Picture Perfect's frame before not kept (%s, %ux%u an eye): its uncovered "
                 "pixels from frame N alone",
-                pso ? "no memory for its copy" : "no pipeline for the eye's format", s.w, s.h);
+                !pso      ? "no pipeline for the eye's format"
+                : removed ? "the device was removed"
+                          : "no memory for its copy",
+                s.w, s.h);
         }
     }
     p.barriers.push_back(transition(s.colour, kShaderRead, s.colourState));
@@ -1026,7 +1042,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     s.beforeImage = nullptr;
     if (fraction < 0 && from_before_on())
         for (const Map& k : p.keepMap[eye])
-            if (k.tex && k.time && k.time == s.beforeTime && k.w == s.w && k.h == s.h)
+            if (k.tex && k.time && k.time == s.beforeTime && k.w == s.w && k.h == s.h && k.format == format)
                 s.beforeImage = k.tex.Get(), s.beforeW = k.w, s.beforeH = k.h;
     struct Restore {
         Impl& p;
@@ -1159,7 +1175,8 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
                  two ? Read{s.focus.depth, read_format(s.focus.depth->GetDesc().Format)} : Read{},
                  wk.react[0] > 0 ? Read{s.outer.reactive, read_format(s.outer.reactive->GetDesc().Format)} : Read{},
                  wk.react[1] > 0 ? Read{s.focus.reactive, read_format(s.focus.reactive->GetDesc().Format)} : Read{},
-                 s.beforeImage ? Read{s.beforeImage, format, 0} : Read{}},
+                 s.beforeImage ? Read{s.beforeImage, format, 0} : Read{},
+                 s.beforeImage ? Read{s.outer.motion, motionFormat[0]} : Read{}},
                 s.x, s.y))
         return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
     p.last = Failure::None;

@@ -33,6 +33,7 @@ cbuffer Warp : register(b0) {
     float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
     float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
     float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
+    float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone)
 #endif
 };
 // push_ps, one view.
@@ -65,6 +66,7 @@ Texture2D<float> gameFocusDepthIn : register(t14);
 Texture2D<float> reactiveIn : register(t15);       // the outer view's reactive mask, over its vectors' texels
 Texture2D<float> focusReactiveIn : register(t16);  // the focus view's
 Texture2DArray<float4> beforeIn : register(t17);   // the frame before's eye, as the warp kept it
+Texture2D<float2> rawIn : register(t18);           // the outer view's vectors as the game drew them
 #endif
 RWTexture2D<uint> landOut : register(u0);
 RWTexture2D<float2> flowOut : register(u1);
@@ -242,10 +244,21 @@ float4 read_before(float2 at) {
     return beforeIn.SampleLevel(linearClamp, float3((clamp(at, 0.5, size.xy - 0.5) + beforeArea.xy) * beforeArea.zw, 0), 0);
 }
 bool has_before() { return beforeArea.z > 0 && pushInfo.x < 0; }
+// Where frame N's pixel s stood in the frame before's picture: s plus its own vector as the game drew it (the head's
+// turn and move and the content's motion in it; the push has the head taken out and the eye's drift in, so it can't
+// say). Outside the picture: the vector at its edge.
+float2 before_at(float2 s) {
+    float2 uv = uv_in(outerTan, tangents(clamp(s, 0.5, size.xy - 0.5)));
+    int2 a = clamp(int2(floor(uv * size.zw + jit.xy)), int2(0, 0), int2(size.zw) - 1);
+    float2 v = rawIn.Load(int3(a, 0)) * vecUnit.xy;  // the view's pixels
+    float2 k = float2((outerTan.y - outerTan.x) / (outTan.y - outTan.x) * size.x / size.z,
+                      (outerTan.z - outerTan.w) / (outTan.z - outTan.w) * size.y / size.w);  // eye px a view pixel
+    return s + v * k;
+}
 // The reactive mask's hold at the eye's pixel x, as the core engine's warp (flags_at): its flags (react.w 1-255, each
 // texel held fully where its byte has one, a one-texel bilinear feather), or its value over the threshold (react.w -1).
 uint mask_byte(Texture2D<float> m, int2 t, int2 last) { return uint(round(saturate(m.Load(int3(clamp(t, 0, last), 0))) * 255)); }
-float bits_hold(Texture2D<float> m, float2 tp, uint bits) {
+float bits_hold(Texture2D<float> m, float2 tp, uint bits) {  // (tp in the mask's own texels)
     uint2 dims;
     m.GetDimensions(dims.x, dims.y);
     int2 last = int2(dims) - 1, i = int2(floor(tp - 0.5));
@@ -263,7 +276,9 @@ float flags_at(float2 x) {
     float2 ftp = fuv * float2(fd) + jit.zw * float2(fd) / max(focus.zw, 1);  // (its own size: the focus maps may be reduced)
     if (react.w > 0) {
         uint bits = uint(react.w);
-        float h = inside(uv) ? bits_hold(reactiveIn, uv * size.zw + jit.xy, bits) : 0;
+        uint2 od;  // (the mask's own size, as the focus one's below)
+        reactiveIn.GetDimensions(od.x, od.y);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * float2(od) + jit.xy * float2(od) / size.zw, bits) : 0;
         return fw > 0 ? lerp(h, bits_hold(focusReactiveIn, ftp, bits), fw) : h;
     }
     float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
@@ -380,7 +395,7 @@ float4 background(float2 q, float2 f, float2 n, float d) {
     // Picture Perfect: the background moved back from frame N stood in the frame before where its whole vector says;
     // what frame N's nearer surface hid there, the frame before showed.
     [branch] if (has_before()) {
-        float2 b = q - f + f / -pushInfo.x;
+        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : before_at(q - f);
         if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
     }
 #endif
@@ -416,6 +431,8 @@ bool layered(int view, float2 q, out float4 c) {
     // texels are all farther. Where such a surface went away (its push apart from here), the pixel's share of its colour
     // (against the colour one texel beyond, on the far side) is what stays behind: there, what stands behind instead.
     // A pixel holding less than a tenth of the two colours' difference keeps its own; the two must differ by 5% at all.
+    // Not where the nearer surface lands now (the land map within a texel: a thin one moving a pixel or two). Cost: nine
+    // gathers for every pixel with one surface in its four texels; the 25 loads and the rest only near an edge.
     [branch] if (((uint)thin.x & 2) != 0 && view == 0 && size.z < size.x * 0.9 && farthest <= nearest * thr.z) {
         float2 own = pushIn.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(size.zw) - 1), 0));
         float2 sp;
@@ -446,7 +463,13 @@ bool layered(int view, float2 q, out float4 c) {
                 int2 away = int2(sign(float2(a0 - na)));
                 int2 nb = clamp(na + away, int2(0, 0), last), fa = clamp(a0 + away, int2(0, 0), last);
                 float2 nPush = pushIn.Load(int3(na, 0)), bPush = pushIn.Load(int3(nb, 0));
-                [branch] if (dNear * thr.z < dHere && length(nPush - bPush) > 1 && length(bPush - own) < 1 &&
+                bool lands = false;  // (the nearer surface lands within a texel of q: its pixels, not its remains)
+                int2 at = clamp(int2(floor(tp)), int2(0, 0), last);
+                [unroll] for (int j = 0; j < 9; ++j) {
+                    uint lv = landIn.Load(int3(clamp(at + int2(j % 3 - 1, j / 3 - 1), int2(0, 0), last), 0));
+                    lands = lands || (lv != kNowhere && float(lv >> 20) <= key_of(dNear * thr.z) + 1);
+                }
+                [branch] if (!lands && dNear * thr.z < dHere && length(nPush - bPush) > 1 && length(bPush - own) < 1 &&
                              distance_of(depthIn.Load(int3(fa, 0))) * thr.z >= dHere) {
                     float2 un = (float2(na) + 0.5 - jit.xy) / size.zw, uf = (float2(fa) + 0.5 - jit.xy) / size.zw;
                     float3 cn = read(pixel_of(float2(outerTan.x + un.x * (outerTan.y - outerTan.x),
@@ -707,7 +730,7 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
     // Picture Perfect: content from outside frame N's picture (its first step leaves the eye) was inside the frame
     // before's, a whole vector on.
     [branch] if (has_before() && (any(p < 0) || any(p > size.xy))) {
-        float2 b = p + fq / -pushInfo.x;
+        float2 b = vecUnit.z > 0 ? p + fq / -pushInfo.x : before_at(p);
         if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
     }
 #endif

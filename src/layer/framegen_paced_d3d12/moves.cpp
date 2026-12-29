@@ -342,6 +342,13 @@ void release_picture(SessionPicture& sp) {
     sp.copyFence.Reset();
     sp.copyValue = 0;
     sp.copySent = 0;
+    // (a dump still writing its files isn't joined here, under the picture's lock, within the session's end: kept for
+    // the process, its writer finishes on its own)
+    for (auto& d : sp.dumps)
+        if (d && d->writing()) {
+            static auto* writing = new std::vector<std::unique_ptr<Dump>>;  // (never destroyed, as abandoned_copies)
+            writing->push_back(std::move(d));
+        }
     sp.dumps.clear();
 }
 
