@@ -100,6 +100,8 @@ struct Faults {
     bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
     bool moveAnyLate = false;       // a frame however far past its due slot still moved on
     bool oldEndWaits = false;       // every wait at the session's end with its own limit, one after the other
+    bool forgetKept = false;        // xrDestroyInstance after a kept session destroys the runtime's instance all the same
+    bool noEndReset = false;        // the session's end's limit and keep not reset when the session begins again
     int makerHangMs = 0;            // the warp maker held so long (a driver hanging in its shader or pipeline creation)
     bool makerFailsOnce = false;    // the warp maker's first try fails
     bool noMakerRetry = false;      // a maker that failed never tried again
@@ -122,6 +124,9 @@ void session_ending(XrSession session);  // before xrEndSession: no call of the 
 // Before the session and its spaces go. True: our queue still writes into the runtime's swapchain images (a card that
 // hangs), so the runtime's session must not be destroyed: it is kept with ours.
 bool session_gone();
+// A runtime session was kept at its end (session_gone true), for the rest of the process: the runtime's instance is
+// kept too, or it would take that session's images with it.
+bool runtime_session_kept();
 void session_released();                 // after the runtime's session went
 XrResult wait_frame(XrSession session, XrFrameState* state);
 XrResult begin_frame(XrSession session);

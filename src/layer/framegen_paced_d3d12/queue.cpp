@@ -123,7 +123,8 @@ uint64_t OurQueue::submit() {
     ID3D12CommandList* lists[] = {list_.Get()};
     const int64_t at = framegen_paced::clock_ns();
     queue_->ExecuteCommandLists(1, lists);
-    if (FAILED(queue_->Signal(fence_.Get(), ++value_))) return 0;
+    if (FAILED(queue_->Signal(fence_.Get(), value_ + 1))) return 0;  // (counted only once it went through)
+    ++value_;
     allocatorValue_[current_] = value_;
     sent_.push_back({value_, at, current_});
     ++submissions_;
