@@ -160,7 +160,7 @@ bool mvv_setup() {
     }
     {  // the vectors pass: b0 constants, t0 our rows (root), t1 the depth (table), u0-u1 the ring (table), u2 proof
         D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0},
-            uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1};
+            uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0};
         D3D12_ROOT_PARAMETER p[5] = {};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         p[0].Constants = {0, 0, kMvvConsts};
@@ -433,9 +433,9 @@ void mvv_resolve(List* l, ListState& s) {
 
 void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t cutCm, uint32_t cutDeg) {
     limitPpm = limitPpm ? limitPpm : 1;
-    const bool changed = impl::mvvCockpitCm.exchange(cockpitCm) != cockpitCm |
-                         impl::mvvLimitPpm.exchange(limitPpm) != limitPpm | impl::mvvCutCm.exchange(cutCm) != cutCm |
-                         impl::mvvCutDeg.exchange(cutDeg) != cutDeg;
+    const bool changed = (impl::mvvCockpitCm.exchange(cockpitCm) != cockpitCm) |
+                         (impl::mvvLimitPpm.exchange(limitPpm) != limitPpm) |
+                         (impl::mvvCutCm.exchange(cutCm) != cutCm) | (impl::mvvCutDeg.exchange(cutDeg) != cutDeg);
     if (changed && on && impl::msaaVectorsOn.load())
         logf(
             "d3d12 multiview: framegen msaa vectors: now the cockpit nearer than %u cm, the proof's limit %u ppm, a "
@@ -661,8 +661,8 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     lock.unlock();  // (no lock of ours across the submission)
     {
         Own own;
-        ID3D12CommandList* lists[] = {run.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        ID3D12CommandList* ours[] = {run.Get()};
+        queue->ExecuteCommandLists(1, ours);
         queue->Signal(fence.Get(), value);
     }
     if (!allowed) return;

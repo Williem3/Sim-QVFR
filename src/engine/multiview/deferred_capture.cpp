@@ -519,7 +519,7 @@ bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RES
 }
 
 // As closed_state_exact, for a list of ours run on `queue` (never submitted through the game's path).
-bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* queue, D3D12_RESOURCE_STATES& out,
+bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* onQueue, D3D12_RESOURCE_STATES& out,
                            const char*& why) {
     CarriedRecord rec;
     rec.explicitBarrier = true;
@@ -534,7 +534,7 @@ bool closed_state_on_queue(ID3D12Resource* r, UINT sub, const void* queue, D3D12
         c = &all->second;
     if (c) out = c->state, rec.submitted = c->submitted, rec.queue = c->queue;
     ReleaseSRWLockShared(&closedLock);
-    why = c ? carried_state_refusal(rec, queue) : "no closed list left it a state";
+    why = c ? carried_state_refusal(rec, onQueue) : "no closed list left it a state";
     return c != nullptr;
 }
 

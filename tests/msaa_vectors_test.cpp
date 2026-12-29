@@ -192,9 +192,9 @@ void head_is_warps() {
                 mvv_camera_vector(inv, prev, x, y, kW, kH, kNear / metres, true, v, m);
                 mvv_head_vector(mh, tanNow, tanWas, kW, kH, x, y, metres, t);
                 mvv_camera_vector(inv, prev, x, y, kW, kH, kNear / metres, false, vf, m);
-                camOff = std::max({camOff, std::fabs(v[0] - wv.x), std::fabs(v[1] - wv.y)});
-                twinOff = std::max({twinOff, std::fabs(t[0] - wv.x), std::fabs(t[1] - wv.y)});
-                flipped = std::max({flipped, std::fabs(vf[0] - wv.x), std::fabs(vf[1] - wv.y)});
+                camOff = std::max({camOff, (double)std::fabs(v[0] - wv.x), (double)std::fabs(v[1] - wv.y)});
+                twinOff = std::max({twinOff, (double)std::fabs(t[0] - wv.x), (double)std::fabs(t[1] - wv.y)});
+                flipped = std::max({flipped, (double)std::fabs(vf[0] - wv.x), (double)std::fabs(vf[1] - wv.y)});
             }
     gate("head_is_warps", camOff < 2e-3 && twinOff < 1e-4,
          "camera_vs_warp_head_px=" + num(camOff) + " twin_vs_warp_px=" + num(twinOff));
@@ -305,8 +305,9 @@ void jitter_rung() {
             mvv_camera_vector(invJ, prevJ, x, y, kW, kH, d, true, vj, m);
             mvv_camera_vector(inv, prev, x - static_cast<float>(jn), y, kW, kH, d, true, v, m);
             const float change[2] = {static_cast<float>(jb - jn), 0};
-            off = std::max({off, std::fabs(vj[0] - change[0] - v[0]), std::fabs(vj[1] - change[1] - v[1])});
-            raw = std::max({raw, std::fabs(vj[0] - v[0])});
+            off = std::max(
+                {off, (double)std::fabs(vj[0] - change[0] - v[0]), (double)std::fabs(vj[1] - change[1] - v[1])});
+            raw = std::max(raw, (double)std::fabs(vj[0] - v[0]));
         }
     gate("jitter", off < 2e-3, "the jitter's change taken out, off by " + num(off) + " px");
     control("jitter", raw > 0.5, "the change left in, off by " + num(raw) + " px");
@@ -370,7 +371,7 @@ bool gpu_setup(Gpu& g) {
     }
     {
         D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0},
-            uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1};
+            uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0};
         D3D12_ROOT_PARAMETER p[5] = {};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         p[0].Constants = {0, 0, kMvvConsts};
@@ -600,10 +601,10 @@ void gpu() {
     // The car drives on and turns, the head moves in it: three frames' camera poses, and the head's own (the layer's).
     const fw::Pose head[3] = {pose(0, 0, 0, 1.2f, 0), pose(1, 0.5f, 0.01f, 1.2f, -0.01f),
                               pose(2.5f, 1, 0.02f, 1.21f, -0.01f)};
-    const fw::Pose cam[3] = {pose(0, 0, 0, 1.2f, 0), pose(2, 0.5f, 0.02f, 1.2f, -0.5f),
-                             pose(4.5f, 1, 0.05f, 1.21f, -1.1f)};
+    const fw::Pose camPose[3] = {pose(0, 0, 0, 1.2f, 0), pose(2, 0.5f, 0.02f, 1.2f, -0.5f),
+                                 pose(4.5f, 1, 0.05f, 1.21f, -1.1f)};
     D4 vp[3];
-    for (int f = 0; f < 3; ++f) vp[f] = view_projection(cam[f], kTan, kW);
+    for (int f = 0; f < 3; ++f) vp[f] = view_projection(camPose[f], kTan, kW);
     const float terms[2] = {0, kNear};
     const MvvHead h = mvv_head(head[2].q, head[2].p, head[1].q, head[1].p);
     const auto consts = [&](uint32_t now, bool proofOn) {
@@ -614,7 +615,9 @@ void gpu() {
         return ks;
     };
     // The CPU's expectation: the camera's vector where proven and past the cockpit, else the head's own.
+    std::string worstAt;
     const auto compare = [&](const Out& o, bool proven, int& camPx, int& headPx) {
+        worstAt.clear();
         const Mat4 inv = f4(inverse(vp[2])), prev = f4(vp[1]);
         double worst = 0;
         camPx = headPx = 0;
@@ -629,9 +632,30 @@ void gpu() {
                     (useCam ? camPx : headPx) += 1;
                     const float* want = useCam ? cv : hv;
                     const float* got = &o.v[e][(static_cast<size_t>(y) * static_cast<size_t>(kW) + x) * 2];
-                    for (int c = 0; c < 2; ++c)
-                        worst = std::max(worst, std::fabs(got[c] - want[c]) / (0.05 + 0.002 * std::fabs(want[c])));
+                    for (int c = 0; c < 2; ++c) {
+                        const double off = std::fabs(got[c] - want[c]) / (0.05 + 0.002 * std::fabs(want[c]));
+                        if (off > worst) {
+                            worst = off;
+                            char t[200];
+                            std::snprintf(t, sizeof(t), " (worst: eye %d px %d,%d got %.3f,%.3f want %.3f,%.3f %s)", e,
+                                          x, y, got[0], got[1], want[0], want[1], useCam ? "camera" : "head");
+                            worstAt = t;
+                        }
+                    }
                 }
+        int zeros = 0, zx0 = 1 << 30, zx1 = -1, zy0 = 1 << 30, zy1 = -1;
+        for (int e = 0; e < 2; ++e)
+            for (int y = 0; y < static_cast<int>(kH); ++y)
+                for (int x = 0; x < static_cast<int>(kW); ++x) {
+                    const float* got = &o.v[e][(static_cast<size_t>(y) * static_cast<size_t>(kW) + x) * 2];
+                    if (got[0] == 0 && got[1] == 0) {
+                        ++zeros;
+                        zx0 = std::min(zx0, x), zx1 = std::max(zx1, x), zy0 = std::min(zy0, y), zy1 = std::max(zy1, y);
+                    }
+                }
+        char z[160];
+        std::snprintf(z, sizeof(z), " zero_pixels=%d x %d-%d y %d-%d", zeros, zx0, zx1, zy0, zy1);
+        worstAt += z;
         return worst;  // (1 or less: within RG16F's rounding)
     };
     int cam = 0, hd = 0;
@@ -647,14 +671,14 @@ void gpu() {
     gate("gpu_proven", ok.proof[0][0] == 1 && ok.proof[1][0] == 1 && okOff <= 1 && cam > 0 && hd > 0,
          "proof=" + std::to_string(ok.proof[0][0]) + "," + std::to_string(ok.proof[1][0]) +
              " by_camera_px=" + std::to_string(cam) + " cockpit_by_head_px=" + std::to_string(hd) +
-             " off_in_rounding_units=" + num(okOff));
+             " off_in_rounding_units=" + num(okOff) + worstAt);
     // 2. A frame missing: only stamp 21's rows (the slot before holds stamp 10).
     for (int e = 0; e < 2; ++e) rows_pass(g, 2 + e, 21);
     const Out miss = vectors_pass(g, consts(21, true));
     const double missOff = compare(miss, false, cam, hd);
     gate("gpu_frame_missing", miss.proof[0][0] == 4 && miss.proof[1][0] == 4 && missOff <= 1 && cam == 0,
          "proof_bits=" + std::to_string(miss.proof[0][0]) + "," + std::to_string(miss.proof[1][0]) +
-             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(missOff));
+             " all_by_head=" + std::to_string(cam == 0) + " off=" + num(missOff) + worstAt);
     // 3. A wrong previous: the frame before's rows carry frame 0's inverse (frame 1 skipped).
     for (int e = 0; e < 2; ++e) {
         game_rows(g, e, e, inverse(vp[0]), vp[0]);

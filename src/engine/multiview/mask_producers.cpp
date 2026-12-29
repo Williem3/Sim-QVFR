@@ -637,11 +637,11 @@ void depth_fill_own_list(List* l, ListState& s) {
         ownListRefused.fetch_add(1, std::memory_order_relaxed);
     }
     static std::mutex saidLock;
-    static SeenOnce<uint64_t, 32> said;
+    static SeenOnce<uint64_t, 32> fillSaid;
     bool first = false;
     {
         std::lock_guard<std::mutex> lock(saidLock);
-        first = said.first(reinterpret_cast<uint64_t>(s.gamePso) * 31 + reinterpret_cast<uintptr_t>(ok ? "" : why));
+        first = fillSaid.first(reinterpret_cast<uint64_t>(s.gamePso) * 31 + reinterpret_cast<uintptr_t>(ok ? "" : why));
     }
     if (first)
         logf(
