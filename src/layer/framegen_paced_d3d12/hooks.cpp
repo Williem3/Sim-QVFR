@@ -229,6 +229,9 @@ void live(const LiveSettings& settings) {
     Settings s;
     s.on = settings.fgOn;
     s.trace = traceStart;
+    s.automatic = settings.fgAutomatic;
+    s.belowPercent = settings.fgAutoBelow;
+    s.headroomPercent = settings.fgAutoHeadroom;
     set_settings(s);
     // The picture: the launch's choice, the mode live (framegen_mode=copy: each frame twice even when paced).
     PictureSettings p = pictureStart;
@@ -251,7 +254,7 @@ double refresh_hz() {
 }
 
 bool osd(double& realFps, double& totalFps, double& refreshMs) {
-    static uint64_t lastGame = 0;
+    static uint64_t lastGame = 0, lastPictures = 0;
     static LARGE_INTEGER lastAt{};
     if (!wrapped || frames_per_game_frame() != 2) return false;
     LARGE_INTEGER now, frequency;
@@ -259,14 +262,15 @@ bool osd(double& realFps, double& totalFps, double& refreshMs) {
     QueryPerformanceFrequency(&frequency);
     uint64_t frames = 0, shown = 0;
     totals(frames, shown);
+    const uint64_t pictures = pictures_shown();
     const double seconds =
         static_cast<double>(now.QuadPart - lastAt.QuadPart) / static_cast<double>(frequency.QuadPart);
-    const uint64_t games = frames - lastGame;
-    lastGame = frames, lastAt = now;
+    const uint64_t games = frames - lastGame, made = pictures - lastPictures;
+    lastGame = frames, lastPictures = pictures, lastAt = now;
     if (seconds <= 0.05 || seconds > 10) return false;
     realFps = static_cast<double>(games) / seconds;
-    // Each frame twice: the headset gets two refreshes of it (copies count, not only new pictures).
-    totalFps = 2 * realFps;
+    // What the headset got as new pictures: the game's frames and the generated ones; a repeat (a copy) is not one.
+    totalFps = faults().osdCountsRepeats ? 2 * realFps : static_cast<double>(made) / seconds;
     refreshMs = refresh_ms();
     return true;
 }

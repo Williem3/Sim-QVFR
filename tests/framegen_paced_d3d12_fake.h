@@ -52,30 +52,31 @@ class FakeFrames12 {
         if (inFlight_++) ++violations;
         cv_.wait(lock, [&] { return !waited_ && !hang; });
         int64_t j = lastSlot_ + 1;
-        while (now() > j * period_ + period_ / 2) ++j;
+        while (now() > time_of(j) + period_ / 2) ++j;
         lastSlot_ = j;
+        const int64_t at = time_of(j);
         lock.unlock();
-        if (blocks_ == Blocks::InWait) hold_until(start_ + std::chrono::nanoseconds(j * period_));
+        if (blocks_ == Blocks::InWait) hold_until(start_ + std::chrono::nanoseconds(at));
         lock.lock();
         waited_ = true;
         slot_ = j;
         --inFlight_;
-        st->predictedDisplayTime = (j + 2) * period_;
+        st->predictedDisplayTime = time_of(j + 2);
         st->predictedDisplayPeriod = period_;
         st->shouldRender = j >= offFrom && j < offTo ? XR_FALSE : XR_TRUE;
         return XR_SUCCESS;
     }
     XrResult begin() {
-        int64_t slot = 0;
+        int64_t at = 0;
         {
             std::lock_guard lock(m_);
             if (!waited_) {
                 ++violations;
                 return XR_ERROR_CALL_ORDER_INVALID;
             }
-            slot = slot_;
+            at = time_of(slot_);
         }
-        if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(slot * period_));
+        if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(at));
         std::unique_lock lock(m_);
         cv_.wait(lock, [&] { return !hangBegin; });
         waited_ = false;
@@ -107,13 +108,23 @@ class FakeFrames12 {
         hang = hangBegin = hangEnd = false;
         cv_.notify_all();
     }
-    int64_t slot_now() const { return now() / period_; }
+    int64_t slot_now() const { return baseSlot_ + (now() - baseNs_) / period_; }
+    // The headset's refresh changed: the slots after the next one come every `period` (a runtime's display rate change).
+    void set_period(int64_t period) {
+        std::lock_guard lock(m_);
+        const int64_t j = lastSlot_ + 1;
+        baseNs_ = time_of(j);
+        baseSlot_ = j;
+        period_ = period;
+    }
 
   private:
     int64_t now() const {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_).count();
     }
-    const int64_t period_;
+    int64_t time_of(int64_t slot) const { return baseNs_ + (slot - baseSlot_) * period_; }
+    int64_t period_;
+    int64_t baseNs_ = 0, baseSlot_ = 0;  // the slots from baseSlot_ on are period_ apart from baseNs_
     const Blocks blocks_;
     const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
     std::mutex m_;

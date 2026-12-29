@@ -14,6 +14,7 @@
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/state.h"
+#include "probe/gpu_load.h"
 #include "quad/menu_panel.h"
 #include "quad/osd.h"
 
@@ -22,6 +23,9 @@ namespace simqvfr::layer::framegen_paced_d3d12 {
 State& g = *new State;
 std::atomic<bool> abandoned{false};
 std::atomic<uint64_t> shownTotal{0};
+std::atomic<uint64_t> picturesTotal{0};
+std::atomic<int64_t> warpGpuNs{0};
+std::atomic<uint64_t> refreshRestarts{0};
 
 namespace {
 
@@ -42,6 +46,9 @@ std::atomic<int64_t> refreshNs{0};
 std::atomic<int> mismatchLogs{0};
 std::atomic<unsigned> inputLogged{0};  // a bit for each picture::Input that was logged
 std::atomic<uint64_t> releasedBusy{0};
+std::atomic<double> testGpuMs{kGpuFromLoad};
+std::atomic<bool> gpuLoadAsked{false};  // the GPU's load sampled for Automatic this session (probe/gpu_load.h)
+std::atomic<Block> blockNow{Block::Off};
 std::atomic<bool> runtimeKept{false};  // a runtime session kept at its end (the instance is kept with it)  // the picture's objects let go with the game's queue not past our copies
 
 double now_ms() {
@@ -81,18 +88,40 @@ void picture_broke(Session& s, const char* where) {
 void show(Block b) {
     if (b == g.shown) return;
     g.shown = b;
-    logf("framegen paced d3d12: %s", block_text(b));
+    if (b == Block::NoImage || b == Block::NoVectors)
+        logf("framegen paced d3d12: %s (the last frame: %s)", block_text(b), why_text(g.pictureWhy));
+    else
+        logf("framegen paced d3d12: %s", block_text(b));
+}
+
+// The settings of Automatic, live.
+void configure_automatic(const Settings& c) {
+    if (g.belowPercent == c.belowPercent && g.headroomPercent == c.headroomPercent) return;
+    g.belowPercent = c.belowPercent;
+    g.headroomPercent = c.headroomPercent;
+    g.automatic.belowShare = c.belowPercent / 100.0;
+    g.automatic.headroomShare = c.headroomPercent / 100.0;
+    g.automatic.settings_changed();
 }
 
 // Before a frame of the game. Under g.m.
 void settle() {
     if (g.windowMs == 0) g.windowMs = now_ms();
+    const Settings set = settings();
+    configure_automatic(set);
     Guards c;
-    c.wanted = settings().on;
+    c.wanted = set.on;
     c.failed = abandoned;
     c.memory = g.memory;
     c.started = g.realTime != 0;
+    c.warps = picture_settings().warps;
+    const bool hold = g.faults.ownRateNever;  // (the planted defect: 2x whatever the picture's inputs)
+    c.broken = g.pictureBroken && !hold;
+    c.image = hold || g.pictureReady || g.pictureMissing != Input::NoImage;
+    c.vectors = hold || g.pictureReady;
+    c.fullRate = set.automatic && g.automatic.now() == Automatic::Mode::Full;
     const Block b = decide(c);
+    blockNow = b;
     show(b);
     g.armed = b == Block::None;
     g.windowOn |= g.armed;
@@ -154,6 +183,47 @@ SessionShape shape_now() {
     return s;
 }
 
+// A frame of the game for Automatic (layer/framegen_paced/automatic.h), as the D3D11 engine feeds it: its interval
+// (xrEndFrame to xrEndFrame), its CPU need (that interval less the time it was held to its pace) and its GPU time.
+// `busy` the GPU's load now (percent, every process, its busiest engine; -1 not read): times the interval, less our
+// warp's own GPU time at 2x (it goes at the full rate), as the core engine takes it. Never 0 for a time not known: the
+// whole interval then, so 2x stays. Under g.m.
+void feed_automatic(Session& s, int64_t at, double busy) {
+    const int64_t last = std::exchange(g.lastEndNs, at), held = std::exchange(g.heldNs, 0);
+    const Settings c = settings();
+    if (!c.automatic || g.faults.ignoreAutomatic || !g.pictureReady || !last || !picture_settings().warps) return;
+    const int64_t period = s.pace.period(), interval = at - last;
+    const double testMs = testGpuMs;
+    int64_t gpu = 0;
+    const char* source = "the tests' own";
+    if (testMs >= 0) {
+        gpu = (int64_t)(testMs * 1e6);
+    } else if (testMs == kGpuFromLoad && busy >= 0) {
+        gpu = (int64_t)(busy / 100.0 * (double)interval) - (g.armed ? warpGpuNs.load() : 0);
+        source = "the GPU's load (every process, its busiest engine) over the frame's interval, less our warp's own";
+    }
+    if (gpu <= 0) {
+        if (!std::exchange(g.gpuUnknownLogged, true))
+            logf(
+                "framegen paced d3d12: automatic: the game's GPU time not known (%s): counted as its whole interval, "
+                "so 2x stays until it is",
+                testMs == kGpuFromLoad ? "the GPU's load not read" : "not given");
+        gpu = g.faults.zeroGpuUnknown ? 0 : interval;
+    } else if (!std::exchange(g.gpuSourceLogged, true)) {
+        logf("framegen paced d3d12: automatic: the game's GPU time from %s (%.2f ms now)", source, ms_of(gpu));
+    }
+    const Automatic::Switch sw = g.automatic.frame(at, period, interval, std::max<int64_t>(0, interval - held), gpu);
+    if (!sw.happened) return;
+    if (sw.to == Automatic::Mode::Full)
+        logf(
+            "framegen paced d3d12: automatic: to the full rate: the game needs %.2f ms on the CPU and %.2f ms on the "
+            "GPU (90%% of its frames), under %.2f ms",
+            sw.cpuMs, sw.gpuMs, ms_of(g.automatic.return_need_ns()));
+    else
+        logf("framegen paced d3d12: automatic: to 2x: the game held %.0f%% of the refresh, under %d%%",
+             100 * sw.delivered, g.belowPercent);
+}
+
 }  // namespace
 
 std::atomic<double> testBudgetMb{0}, testUsedMb{0};
@@ -207,12 +277,26 @@ void forget_abandoned_for_tests() {
     abandoned = false;
 }
 
+void set_game_gpu_for_tests(double ms) {
+    testGpuMs = ms;
+}
+
+uint64_t refresh_restarts_for_tests() {
+    return refreshRestarts;
+}
+
+// As the D3D11 engine's (layer/framegen_paced/engine.cpp): copies asked for (framegen_paced_picture=copy, or
+// framegen_mode=copy) stay at 2x; generated pictures go back to the game's own rate while they can't be made.
 Block decide(const Guards& c) {
     if (!c.wanted) return Block::Off;
     if (c.failed) return Block::Failed;
+    if (c.warps && c.broken) return Block::Broken;
     if (!c.memory) return Block::NoMemory;
     if (!c.started) return Block::Starting;
-    return Block::None;
+    if (!c.warps) return Block::None;
+    if (!c.image) return Block::NoImage;
+    if (!c.vectors) return Block::NoVectors;
+    return c.fullRate ? Block::FullRate : Block::None;
 }
 
 const char* block_text(Block b) {
@@ -227,6 +311,14 @@ const char* block_text(Block b) {
             return "off until the game restarts: the runtime did not give a frame call back";
         case Block::NoMemory:
             return "off: not enough graphics memory for frame generation; the game at its own rate";
+        case Block::Broken:
+            return "off until the game restarts: the generated pictures could not be made; the game at its own rate";
+        case Block::NoImage:
+            return "waiting for composed eyes (a menu, loading); the game at its own rate";
+        case Block::NoVectors:
+            return "waiting for the mod's motion vectors; the game at its own rate";
+        case Block::FullRate:
+            return "automatic: the game holds the refresh, nothing is generated";
     }
     return "off";
 }
@@ -274,6 +366,10 @@ void log_window(bool always) {
         ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
         s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.wentBack,
         (U)s.heldBack, (U)s.handedOut, (U)s.gameWaits);
+    const Automatic::Time t = g.automatic.take_time();
+    if (settings().automatic && t.twoXSeconds + t.fullSeconds > 0)
+        logf("framegen paced d3d12: automatic: %.1f s at 2x, %.1f s at the full rate, %d changes", t.twoXSeconds,
+             t.fullSeconds, t.switches);
     if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs || s.pastLimit)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
@@ -430,6 +526,15 @@ bool session_gone() {
         }
         g.armed = false;
         g.realTime = 0;
+        g.pictureReady = g.pictureBroken = false;
+        g.pictureMissing = Input::NoImage;
+        g.pictureWhy = Why::NoComposedEyes;
+        g.lastEndNs = g.heldNs = 0;
+        g.automatic = Automatic{};  // a new session starts at 2x, without the last one's wait before the full rate
+        g.belowPercent = g.headroomPercent = 0;
+        g.gpuUnknownLogged = g.gpuSourceLogged = false;
+        gpuLoadAsked = false;
+        warpGpuNs = 0;
         framesPerGameFrame = 1;
     }
     gone.clear();
@@ -535,13 +640,18 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     settle();
     s->waitThread = GetCurrentThreadId();
     const int every = g.armed ? 2 : 1;
+    int hold = every;
+    if (const bool between = picture_settings().interpolate; between != std::exchange(s->lastInterpolate, between))
+        if (g.faults.switchHoldsGame) hold = 3 * every;  // (the planted defect)
     const int64_t from = clock_ns();
-    s->changed.wait(lock, [&] { return XR_FAILED(s->error) || !s->running || s->pace.ready(every); });
+    s->changed.wait(lock, [&] { return XR_FAILED(s->error) || !s->running || s->pace.ready(hold); });
     if (XR_FAILED(s->error)) return s->error;
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
     Session::Started f;
     // Picture Perfect: each frame due a slot later, the slot before it showing it moved back half a step.
     f.at = s->pace.start(every, g.armed && picture_settings().interpolate);
+    s->lastDue = f.at.due;
+    g.heldNs += clock_ns() - from;
     f.shouldRender = s->shouldRender;
     f.startNs = clock_ns();
     f.beforeNs = std::exchange(s->lastStartNs, f.startNs);
@@ -670,6 +780,29 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
                  input_text(input));
     }
+    // The picture's state for the next frame's conditions (its lock, none of the engine's held): broken, or its inputs
+    // ready. An exception may have left its lock held: never taken again then.
+    bool ready = false, warpBroken = false;
+    Input missing = Input::NoImage;
+    Why why = Why::NoComposedEyes;
+    const bool excepted = s->pictureBroken && !ignoreBroken;
+    if (!excepted) {
+        ready = picture_ready(s->picture, missing, why);
+        std::lock_guard picture(s->picture.m);
+        warpBroken = s->picture.broken;
+    }
+    // Automatic's GPU time: the GPU's load, sampled from the first frame it is on (probe/gpu_load.h; the layer runs it
+    // with four views already, and stops it at the session's end).
+    double busy = -1;
+    if (settings().automatic && testGpuMs.load() == kGpuFromLoad) {
+        const GpuLoad load = gpu_load_latest();
+        if (load.valid) {
+            busy = load.busy;
+        } else if (!gpuLoadAsked.exchange(true)) {
+            const LUID luid = s->device->GetAdapterLuid();
+            gpu_load_start(static_cast<uint32_t>(luid.HighPart), luid.LowPart);
+        }
+    }
     // The game's queue gets this Signal (and the copies above, with their own) and nothing else. take_picture stays
     // before it: its copies of the mod's textures must be on the game's queue ahead of the Signal that marks the frame
     // drawn, so a frame the presenter takes (game fence passed) has its inputs copied too.
@@ -678,6 +811,11 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);
     g.realTime = f->at.time;
+    g.pictureReady = ready;
+    g.pictureBroken = excepted || warpBroken;
+    g.pictureMissing = missing;
+    g.pictureWhy = why;
+    feed_automatic(*s, clock_ns(), busy);
     ++g.stats.game;
     g.stats.noInputs += tried && input != Input::Ready;
     s->pending.push_back(f);
@@ -741,6 +879,51 @@ int frames_per_game_frame() {
 void totals(uint64_t& frames, uint64_t& shown) {
     frames = gameTotal;
     shown = shownTotal;
+}
+
+uint64_t pictures_shown() {
+    return picturesTotal;
+}
+
+Block block_now() {
+    return blockNow;
+}
+
+int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
+    const int64_t was = s.pace.period();
+    int64_t shift = 0;
+    if (g.faults.naiveRestart) {  // (the planted defect: the frames in flight left with the old slots)
+        s.pace = Pace{};
+        s.pace.tick(time, period);
+    } else {
+        shift = restart_pace(s.pace, time, period, s.lastDue, g.armed ? 2 : 1);
+    }
+    const auto carry = [&](Pace::Frame& f) {
+        f.slot += shift;
+        f.due += shift;
+        if (f.before) f.before += shift;
+    };
+    for (Session::Started& w : s.waited) carry(w.at);
+    carry(s.in.at);
+    const auto carry_frame = [&](Frame& f) {
+        carry(f.at);
+        if (f.ready) f.ready += shift;
+    };
+    for (const FramePtr& p : s.pending) carry_frame(*p);
+    if (s.current) carry_frame(*s.current);
+    if (s.lastDue) s.lastDue += shift;
+    // Automatic keeps the same rule as the pace: it starts over at 2x with its settings.
+    g.automatic = Automatic{};
+    g.belowPercent = g.headroomPercent = 0;
+    g.lastEndNs = g.heldNs = 0;
+    refreshNs = period;
+    ++refreshRestarts;
+    logf(
+        "framegen paced d3d12: the headset's refresh changed: %.2f ms (%.1f Hz) for %.1f s, the pace had %.2f ms: "
+        "a fresh pace from this refresh on, the frames in flight kept in their order (slots %+lld); Automatic "
+        "starts over at 2x",
+        ms_of(period), 1000.0 / ms_of(period), (double)RefreshWatch::kLastingNs / 1e9, ms_of(was), (long long)shift);
+    return shift;
 }
 
 double refresh_ms() {
