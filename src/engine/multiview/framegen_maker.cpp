@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <memory>
 
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/core.h"
@@ -98,7 +99,8 @@ bool fg_ring_make(FgRingSet& set, SizeKey key, const FgRingFormats& f, int failA
     if (ok) return true;
     // (what it had made let go, its bookings given back: a failure books nothing for good)
     for (int i = 0; i < kFgRing; ++i)
-        for (ComPtr<ID3D12Resource>* t : {&set.motion[i], &set.depth[i], &set.reactive[i]})
+        for (ComPtr<ID3D12Resource>* t :
+             {std::addressof(set.motion[i]), std::addressof(set.depth[i]), std::addressof(set.reactive[i])})
             if (*t) {
                 if (!keepBookings) vram_unmade(kVramFramegen, alloc_bytes(device.Get(), (*t)->GetDesc()));
                 t->Reset();
@@ -110,7 +112,8 @@ void FgMaker::stop() {
     if (thread_.joinable()) thread_.join();
     // (textures made and not put in place: released here, the memory guard told)
     for (int i = 0; i < kFgRing; ++i)
-        for (ComPtr<ID3D12Resource>* t : {&made_.motion[i], &made_.depth[i], &made_.reactive[i]})
+        for (ComPtr<ID3D12Resource>* t :
+             {std::addressof(made_.motion[i]), std::addressof(made_.depth[i]), std::addressof(made_.reactive[i])})
             if (*t) {
                 vram_unmade(kVramFramegen, alloc_bytes(device.Get(), (*t)->GetDesc()));
                 t->Reset();
