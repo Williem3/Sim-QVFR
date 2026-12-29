@@ -1017,6 +1017,10 @@ void leave_out_collect_frames_for_tests(uint32_t frames);
 // reproduced whatever the heap gives.
 void leave_out_graphics_at_for_tests(void* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
 void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs);
+// (the tests) the shader hashes the logs name a pipeline by (0 0: none); the control: a pipeline made leaves an
+// earlier one's entry at its address, as before
+std::pair<uint64_t, uint64_t> pipeline_hashes_for_tests(const void* pso);
+void pipeline_forget_off_for_tests(bool off);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).

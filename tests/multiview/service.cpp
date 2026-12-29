@@ -218,14 +218,11 @@ bool service_checks() {
     check(errors("setup") == 0,
           "service: no debug layer error making the room, its views, the root signature, the twin");
     // The screen and sky sections first (the service's gates below turn doubling off for the session at their end).
-    if (section("screen")) {
-        screen_mask_checks(r, errors);
-        ao_dispatch_checks(r, errors);
-        screen_tile_checks(r, errors);
-        screen_read_checks(r, errors);
-        mv::set_stages(0, true);  // (as the checks left them)
-        mv::set_post_chain(true);
-    }
+    // (four parts: each its own process; the stages as each left them)
+    if (section("screen-masks")) screen_mask_checks(r, errors), mv::set_stages(0, true), mv::set_post_chain(true);
+    if (section("screen-ao")) ao_dispatch_checks(r, errors), mv::set_stages(0, true), mv::set_post_chain(true);
+    if (section("screen-tiles")) screen_tile_checks(r, errors), mv::set_stages(0, true), mv::set_post_chain(true);
+    if (section("screen-reads")) screen_read_checks(r, errors), mv::set_stages(0, true), mv::set_post_chain(true);
     sky_eye_run_checks(r, errors);  // (its own sections)
     mv::set_stages(0, true);
     mv::set_post_chain(true);

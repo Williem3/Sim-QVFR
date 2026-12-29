@@ -17,7 +17,8 @@ int sim_qvfr_test_failures = 0;  // (test_util.h, SIM_QVFR_TEST_SHARED_COUNT: th
 namespace {
 // The parts, each a section of the gates (CMakeLists.txt registers one ctest test per part, the same names: the
 // d3d12_multiview_parts check compares the two lists).
-constexpr const char* kParts[] = {"logic", "service", "screen", "sky-a", "sky-b", "sky-c"};
+constexpr const char* kParts[] = {"logic",        "service", "screen-masks", "screen-ao", "screen-tiles",
+                                  "screen-reads", "sky-a",   "sky-b",        "sky-c"};
 const char* part = nullptr;  // (--part: this process's; null: every part)
 std::map<std::string, double> sectionMs;
 std::string sectionNow;

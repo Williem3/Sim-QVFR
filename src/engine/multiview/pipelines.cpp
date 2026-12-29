@@ -11,7 +11,6 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-
 // A compute pipeline's thread group size (its CS's PSV0), for cutting its dispatches to the focus views (F1b).
 SRWLOCK threadsLock = SRWLOCK_INIT;
 SRWLOCK packingLock = SRWLOCK_INIT;
@@ -301,6 +300,20 @@ void packing_push(PackingWork&& work) {
     }
     packingWake.notify_one();
 }
+// A pipeline made at an address: the shader hashes and thread counts of an earlier one there let go, on every path and
+// whatever the stages and census are (the writers below then set its own where they name it; else none, never the
+// earlier one's). One map access per pipeline made, nothing per draw.
+std::atomic<bool> forgetOff{false};  // (the tests' control: as before, an earlier pipeline's entry left)
+void pipeline_made_at(void* object) {
+    if (!object || ownCalls || forgetOff.load(std::memory_order_relaxed)) return;
+    auto* pso = static_cast<ID3D12PipelineState*>(object);
+    AcquireSRWLockExclusive(&vsHashLock);
+    vsHashes.erase(pso);
+    ReleaseSRWLockExclusive(&vsHashLock);
+    AcquireSRWLockExclusive(&threadsLock);
+    computeThreads.erase(pso);
+    ReleaseSRWLockExclusive(&threadsLock);
+}
 void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
     // (a pipeline made at a released one's address isn't it: focus culling's record of the old one goes even while
     // culling is off now, or cs_hash names this one by the old shader: live eyes' rules, the trace, the logs)
@@ -362,6 +375,7 @@ HRESULT STDMETHODCALLTYPE gfxPsoHook(ID3D12Device* d, const D3D12_GRAPHICS_PIPEL
     const HRESULT hr = clock.d3d12([&] { return gfxPsoOriginal(d, desc, riid, out); });
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
     if (desc && !ownCalls) cached_blob(desc->CachedPSO.CachedBlobSizeInBytes, hr);
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         const std::vector<uint8_t> s = stream_of_desc(*desc);
         note_pipeline(d, *out, s.data(), s.size());
@@ -372,6 +386,7 @@ HRESULT STDMETHODCALLTYPE computePsoHook(ID3D12Device* d, const D3D12_COMPUTE_PI
                                          void** out) {
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return computePsoOriginal(d, desc, riid, out); });
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     // (the logs name it by its CS)
     if (SUCCEEDED(hr) && out && *out && desc && (opts.census || opts.stages) && !ownCalls) {
         uint64_t h = 14695981039346656037ull;
@@ -390,6 +405,7 @@ HRESULT STDMETHODCALLTYPE streamPsoHook(ID3D12Device2* d, const D3D12_PIPELINE_S
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return streamPsoOriginal(d, desc, riid, out); });
     if (SUCCEEDED(hr) && !ownCalls) bump(kPipelinesMade);
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     if (desc && !ownCalls) {
         StreamCopy look;
         copy_stream(desc->pPipelineStateSubobjectStream, desc->SizeInBytes, look);
@@ -406,6 +422,7 @@ HRESULT STDMETHODCALLTYPE libGfxHook(ID3D12PipelineLibrary* lib, LPCWSTR name,
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return libGfxOriginal(lib, name, desc, riid, out); });
     library_load(hr, name);
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         ComPtr<ID3D12Device> d;
         if (SUCCEEDED(lib->GetDevice(IID_PPV_ARGS(&d)))) {
@@ -419,6 +436,7 @@ HRESULT STDMETHODCALLTYPE libComputeHook(ID3D12PipelineLibrary* lib, LPCWSTR nam
                                          const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** out) {
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return libComputeOriginal(lib, name, desc, riid, out); });
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     if (SUCCEEDED(hr) && out && *out && !ownCalls) erase_twin(static_cast<ID3D12PipelineState*>(*out), 0);
     if (SUCCEEDED(hr) && out && *out && desc) note_compute(*out, desc->CS);
     return hr;
@@ -428,6 +446,7 @@ HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR nam
     HookClock clock(kHookPipelines);
     const HRESULT hr = clock.d3d12([&] { return libStreamOriginal(lib, name, desc, riid, out); });
     library_load(hr, name);
+    if (SUCCEEDED(hr) && out && *out) pipeline_made_at(*out);
     if (SUCCEEDED(hr) && desc && out && *out && riid == __uuidof(ID3D12PipelineState)) {
         ComPtr<ID3D12Device> d;
         if (SUCCEEDED(lib->GetDevice(IID_PPV_ARGS(&d))))
@@ -496,6 +515,12 @@ ID3D12PipelineState* twin_now(ID3D12PipelineState* pso) {
 
 void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs) {
     impl::note_compute(pso, cs);
+}
+std::pair<uint64_t, uint64_t> pipeline_hashes_for_tests(const void* pso) {
+    return impl::pso_hashes(pso);
+}
+void pipeline_forget_off_for_tests(bool off) {
+    impl::forgetOff.store(off, std::memory_order_relaxed);
 }
 
 }  // namespace simqvfr::mv12

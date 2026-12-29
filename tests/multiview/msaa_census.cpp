@@ -156,4 +156,64 @@ void msaa_census_gate(Run& r, const mv::Geometry& g, const std::function<int(con
     mv::live_eyes_for_tests(false);
 }
 
+// Pipeline A made with the stages on (its shader's hash kept by address), released; pipelines B made with the stages
+// and census off until one gets A's address: the logs' hash for it is B's or none, never A's. Control: the entry left
+// as before (A's hash named for B). The msaa census gate above met that once: an earlier shader's threads named.
+void pipeline_entry_gate(Run& r) {
+    constexpr char kA[] = R"(RWTexture2D<float4> o : register(u0);
+[numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID) { o[id] = float4(1, 0, 0, 1); })";
+    constexpr char kB[] = R"(RWTexture2D<float4> o : register(u0);
+[numthreads(4, 4, 1)] void main(uint2 id : SV_DispatchThreadID) { o[id] = float4(0, 1, 0, 1); })";
+    std::string err;
+    const auto a = dxil::compile_hlsl(kA, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+    const auto b = dxil::compile_hlsl(kB, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp.DescriptorTable = {1, &range};
+    const std::vector<uint8_t> blob = serialize({1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> root;
+    r.device->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&root));
+    auto make = [&](const std::vector<uint8_t>& cs) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.CS = {cs.data(), cs.size()};
+        ComPtr<ID3D12PipelineState> pso;
+        r.device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+        return pso;
+    };
+    // 1: B at A's address named by its own hash or none; 0: by A's; -1: no address reused in 64 pipelines
+    auto attempt = [&](bool control) {
+        mv::pipeline_forget_off_for_tests(control);
+        mv::set_stages(mv::kStagePost, true);
+        ComPtr<ID3D12PipelineState> first = make(a);
+        void* const at = first.Get();
+        const uint64_t ha = mv::pipeline_hashes_for_tests(at).first;
+        first.Reset();
+        mv::set_stages(0, true);
+        int result = -1;
+        for (int k = 0; k < 64 && result < 0; ++k) {
+            ComPtr<ID3D12PipelineState> second = make(b);
+            if (second.Get() == at) result = ha != 0 && mv::pipeline_hashes_for_tests(at).first == ha ? 0 : 1;
+        }
+        mv::pipeline_forget_off_for_tests(false);
+        return result;
+    };
+    const int now = attempt(false), old = attempt(true);
+    if (now < 0 || old < 0) {
+        std::printf("note no pipeline made at a released one's address in 64 tries: the stale-entry gate not run\n");
+        return;
+    }
+    std::printf(
+        "d3d12 multiview gate pipeline entry: a pipeline at a released one's address named by its own hash "
+        "or none=%d -> %s\n",
+        now, now == 1 ? "PASS" : "CHECK (the released one's hash named for it)");
+    check(now == 1, "pipelines: one made at a released one's address never takes its shader's hash");
+    std::printf(
+        "d3d12 multiview gate pipeline entry control: the entry left as before, the released one's hash "
+        "named=%d -> %s\n",
+        old == 0 ? 1 : 0, old == 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    check(old == 0, "pipelines: the control names the released one's hash");
+}
+
 }  // namespace mv12test
