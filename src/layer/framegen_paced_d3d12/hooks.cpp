@@ -64,7 +64,13 @@ XrResult XRAPI_CALL create_session_hook(XrInstance instance, const XrSessionCrea
 XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
     if (!owns(session)) return real.DestroySession(session);
     sessionOurs = false;
-    session_gone();
+    if (session_gone()) {  // (the card still writes into the runtime's images: destroying them would be a use after free)
+        log_line(
+            "framegen paced d3d12: the runtime's session kept, not destroyed: our queue still writes into its "
+            "swapchains' images");
+        session_released();
+        return XR_SUCCESS;
+    }
     const XrResult r = real.DestroySession(session);
     session_released();
     return r;
@@ -72,7 +78,13 @@ XrResult XRAPI_CALL destroy_session_hook(XrSession session) {
 
 XrResult XRAPI_CALL destroy_instance_hook(XrInstance instance) {
     sessionOurs = false;
-    session_gone();
+    if (session_gone()) {  // (as at xrDestroySession: the instance would take the session with it)
+        log_line(
+            "framegen paced d3d12: the runtime's instance kept, not destroyed: our queue still writes into its "
+            "session's swapchain images");
+        session_released();
+        return XR_SUCCESS;
+    }
     const XrResult r = realDestroyInstance(instance);
     session_released();
     return r;

@@ -119,7 +119,9 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
 bool owns(XrSession session);
 void session_begun(XrSession session);   // after xrBeginSession: the presenter starts
 void session_ending(XrSession session);  // before xrEndSession: no call of the presenter's stays in the runtime
-void session_gone();                     // before the session and its spaces go
+// Before the session and its spaces go. True: our queue still writes into the runtime's swapchain images (a card that
+// hangs), so the runtime's session must not be destroyed: it is kept with ours.
+bool session_gone();
 void session_released();                 // after the runtime's session went
 XrResult wait_frame(XrSession session, XrFrameState* state);
 XrResult begin_frame(XrSession session);
@@ -149,7 +151,8 @@ void stall_presenter_for_tests(int ms);  // the presenter's next refresh held so
 bool picture_lock_held_for_tests();     // the session's picture lock is held now (by nobody who will let it go)
 bool picture_broken_for_tests();
 uint64_t warp_bytes_for_tests();        // the warp's textures now
-uint64_t released_while_busy_for_tests();  // the picture let go at a session's end before the game's queue passed it
+uint64_t released_while_busy_for_tests();
+bool our_queue_for_tests(uint64_t& done, uint64_t& sent);  // our fence's completed value and the last one sent  // the picture let go at a session's end before the game's queue passed it
 // A made-up card for the tests' memory checks: its budget and what else uses it, MB (0: the real card).
 void set_memory_for_tests(double budgetMb, double usedMb);
 Faults faults();
