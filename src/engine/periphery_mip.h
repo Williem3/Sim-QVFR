@@ -45,6 +45,8 @@ int runtime_call_depth();  // (the tests: the marks on this thread now)
 void set_sky_eye_log(bool on);
 // [experiment] ace_multiview_sky_eye_fix (live): d3d12_multiview.h's.
 void set_sky_eye_fix(bool on);
+// [experiment] ace_multiview_msaa_vectors_log (live): d3d12_multiview.h's.
+void set_msaa_vectors_log(bool on);
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);
 // ... and where its value came from ("ACE's default", "set in the ini", ...: a literal), for its lines.
