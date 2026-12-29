@@ -10,6 +10,7 @@
 #include "engine/multiview/focus_frame.h"
 #include "engine/multiview/live_gpu_time.h"
 #include "engine/multiview/live_ahead.h"
+#include "engine/multiview/live_passes.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -560,6 +561,7 @@ void live_bind(List* l, ListState& s, bool compute, const LiveEyes& le, LiveBoun
         b.twin = live_twin(l, s, *plan, why);
         if (!b.twin) return live_hold_pass(LiveHold::kPass, plan->shader, why);
     }
+    if (plan->finerOps && !plan->finer && !s.liveFinerRan) s.liveFinerK = live_finer_other_list(*plan, le);
     LiveFactors fa = live_factors(le.launchW, le.launchH, le.w, le.h);
     fa.fine = s.liveFinerK;
     Own own;

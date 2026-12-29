@@ -14,6 +14,11 @@
 
 namespace mv12test {
 
+// histogramAverage's shape: its pixelCount (0.x) as its dispatch reads it, out.
+constexpr char kAverageCs[] = R"(
+cbuffer A : register(b0) { uint pixelCount; float minLog; float logRange; float up; float4 r1; float4 r2; };
+RWByteAddressBuffer outBuf : register(u0);
+[numthreads(1, 1, 1)] void main() { outBuf.Store(0, pixelCount); })";
 constexpr char kMeterCs[] = R"(
 cbuffer H : register(b0) { float minLog; float oneOver; uint2 res; uint mip; uint useFlags; uint2 pad; };
 Texture2D<float4> colorTex : register(t0);
@@ -53,12 +58,15 @@ void live_exposure_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     std::string err;
     const auto cs = dxil::compile_hlsl(kMeterCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
     const uint64_t hash = mv::live_hash(cs.data(), cs.size());
+    const auto avgCs = dxil::compile_hlsl(kAverageCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+    const uint64_t avgHash = mv::live_hash(avgCs.data(), avgCs.size());
     auto rules_of = [&](bool fix) {
         std::vector<mv::LiveRule> out;
         for (const ace::LiveConstRule& a : ace::live_rules(fix)) {
-            if (a.shader != ace::kHistogramCs) continue;
+            if (a.shader != ace::kHistogramCs && a.shader != ace::kHistogramAverageCs) continue;
             mv::LiveRule m;
-            m.stage = a.stage, m.shader = hash, m.reg = a.reg, m.rows = a.rows, m.row = a.row;
+            m.stage = a.stage, m.shader = a.shader == ace::kHistogramCs ? hash : avgHash, m.reg = a.reg;
+            m.rows = a.rows, m.row = a.row;
             m.components = a.components, m.op = static_cast<uint8_t>(a.op), m.type = static_cast<uint8_t>(a.type);
             m.srcRow = a.srcRow, m.srcComp = static_cast<uint8_t>(a.srcComp), m.coef = static_cast<uint8_t>(a.coef);
             out.push_back(m);
@@ -264,6 +272,113 @@ void live_exposure_gate(Run& r, const mv::Geometry& g, const std::function<int(c
             ok ? "PASS" : "CHECK");
         check(ok, "live exposure: the finer mip covers the region once, the probe reads with no state left wrong");
     }
+    // Both passes, as ACE's histogram then histogramAverage (its pixelCount 512, the launch's 32 x 16 texels), at the
+    // 25% the loop left: on one list, and each on its own list of one ExecuteCommandLists; the average reads 512 (x
+    // the share's area x 4^k, k 2) either way. Control: at a new region (50%) the average alone, before any metering
+    // pass there: k 0, 512 x 0.25 = 128, named.
+    D3D12_ROOT_PARAMETER ap[2] = {};
+    ap[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    ap[0].Descriptor = {0, 0};
+    ap[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ap[1].Descriptor = {0, 0};
+    const std::vector<uint8_t> avgRootBlob = serialize({2, ap, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    ComPtr<ID3D12RootSignature> avgRoot;
+    r.device->CreateRootSignature(0, avgRootBlob.data(), avgRootBlob.size(), IID_PPV_ARGS(&avgRoot));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC ad{};
+    ad.pRootSignature = avgRoot.Get();
+    ad.CS = {avgCs.data(), avgCs.size()};
+    ComPtr<ID3D12PipelineState> avgPso;
+    r.device->CreateComputePipelineState(&ad, IID_PPV_ARGS(&avgPso));
+    ComPtr<ID3D12Resource> avgCb = buffer(up, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+                           avgOut = buffer(def, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_COMMON),
+                           avgBack = buffer(rbh, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    {
+        void* m = nullptr;
+        avgCb->Map(0, nullptr, &m);
+        const uint32_t words[12] = {(kAtlasW >> 2) * (kEye >> 2), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        std::memcpy(m, words, sizeof(words));
+        avgCb->Unmap(0, nullptr);
+    }
+    ComPtr<ID3D12CommandAllocator> alloc2;
+    ComPtr<ID3D12GraphicsCommandList> list2;
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2));
+    r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr, IID_PPV_ARGS(&list2));
+    list2->Close();
+    auto record_hist = [&](ID3D12GraphicsCommandList* l) {
+        ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+        l->SetDescriptorHeaps(1, heaps);
+        l->SetPipelineState(pso.Get());
+        l->SetComputeRootSignature(root.Get());
+        l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
+        l->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+        l->Dispatch(8, 4, 1);
+    };
+    auto record_avg = [&](ID3D12GraphicsCommandList* l) {
+        l->SetPipelineState(avgPso.Get());
+        l->SetComputeRootSignature(avgRoot.Get());
+        l->SetComputeRootConstantBufferView(0, avgCb->GetGPUVirtualAddress());
+        l->SetComputeRootUnorderedAccessView(1, avgOut->GetGPUVirtualAddress());
+        l->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Transition = {avgOut.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        l->ResourceBarrier(1, &b);
+        l->CopyBufferRegion(avgBack.Get(), 0, avgOut.Get(), 0, 4);
+    };
+    // 0: both on one list; 1: the histogram on one list, the average on another; 2: the average alone.
+    auto both = [&](int how) {
+        r.allocator->Reset();
+        r.list->Reset(r.allocator.Get(), nullptr);
+        alloc2->Reset();
+        list2->Reset(alloc2.Get(), nullptr);
+        if (how != 2) record_hist(r.list.Get());
+        if (how == 0) record_avg(r.list.Get());
+        if (how != 0) record_avg(list2.Get());
+        r.list->Close();
+        list2->Close();
+        ID3D12CommandList* lists[] = {r.list.Get(), list2.Get()};
+        r.queue->ExecuteCommandLists(2, lists);
+        r.wait();
+        void* m = nullptr;
+        uint32_t v = 0;
+        avgBack->Map(0, nullptr, &m);
+        std::memcpy(&v, m, 4);
+        avgBack->Unmap(0, nullptr);
+        return v;
+    };
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t oneList = both(0);
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t twoLists = both(1);
+    const int pairErrs = errors("live exposure pair");
+    char otherNeedle[96];
+    std::snprintf(otherNeedle, sizeof(otherNeedle), "finer mip: cs %016llx: its FINER ops on a list with no metering",
+                  static_cast<unsigned long long>(avgHash));
+    const bool otherSaid = !log_last_here(otherNeedle).empty();
+    const bool pairOk = oneList == 512 && twoLists == 512 && otherSaid && pairErrs == 0;
+    allOk = allOk && pairOk;
+    std::printf(
+        "d3d12 multiview gate live-exposure pair 25%%: pixelCount as the average read it: one list %u, two lists %u "
+        "(512: the region's texels at k 2), the other list's k named=%d, debug errors=%d -> %s\n",
+        oneList, twoLists, otherSaid ? 1 : 0, pairErrs, pairOk ? "PASS" : "CHECK");
+    check(pairOk, "live exposure: histogram and histogramAverage agree on k on one list and on two");
+    mv::set_eye_region(0.5, 0.5);
+    mv::frame_from(g, 3.0, 0);
+    both(2);  // (the first frame of a share)
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t alone = both(2);
+    char zeroNeedle[96];
+    std::snprintf(zeroNeedle, sizeof(zeroNeedle), "finer mip: cs %016llx: its FINER ops at k 0",
+                  static_cast<unsigned long long>(avgHash));
+    const bool zeroSaid = !log_last_here(zeroNeedle).empty();
+    std::printf(
+        "d3d12 multiview gate live-exposure pair control: 50%%, the average alone before any metering there: %u "
+        "(k 0), named=%d -> %s\n",
+        alone, zeroSaid ? 1 : 0, alone == 128 && zeroSaid ? "FAIL as it must" : "CHECK");
+    check(alone == 128 && zeroSaid, "live exposure: the control: with no metering pass at the region, k 0, named");
+    mv::set_eye_region(0.25, 0.25);
+    mv::frame_from(g, 3.0, 0);
+    pass();
     const bool finerSaid = !log_last_here("live eyes: finer mip: cs").empty();
     std::printf("d3d12 multiview gate live-exposure line: the finer mip named=%d -> %s\n", finerSaid ? 1 : 0,
                 finerSaid ? "PASS" : "CHECK");

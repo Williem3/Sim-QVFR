@@ -220,10 +220,31 @@ void line_checks() {
     const std::string line = ace::exposure_line(s, 2);
     const bool ok = line.find("resolution 433x172 (game 361x145), mipLevel 2 (game 3)") != std::string::npos &&
                     line.find("pixelCount 74476 (game 52345), skipped 1200 -> metered 73276") != std::string::npos &&
-                    line.find("finer k 1") != std::string::npos &&
+                    line.find("finer k 1 (histogram) 1 (average);") != std::string::npos &&
                     line.find("luminance 0.18200, exposure 2.25000") != std::string::npos;
     std::printf("ace_live_exposure gate line: %s -> %s\n", line.c_str(), ok ? "PASS" : "CHECK");
     check(ok, "exposure line: the rows, the skipped count and the outputs named");
+    // The shots as a newer core would hand them (each 64 bytes longer): stepped by shots[0].size, the same line; the
+    // second's k changed: named as differing. Control: stepped by the struct's size, the second shot is lost.
+    std::vector<uint8_t> wide(2 * (sizeof(SqvfrDispatchProbeShot) + 64), 0);
+    for (int i = 0; i < 2; ++i) {
+        SqvfrDispatchProbeShot c = s[i];
+        c.size = sizeof(SqvfrDispatchProbeShot) + 64;
+        std::memcpy(wide.data() + i * c.size, &c, sizeof(c));
+    }
+    const auto* w = reinterpret_cast<const SqvfrDispatchProbeShot*>(wide.data());
+    const bool stepped = ace::exposure_line(w, 2) == line;
+    s[1].finer = 0;
+    const bool differ = ace::exposure_line(s, 2).find("finer k 1 (histogram) 0 (average) DIFFER") != std::string::npos;
+    std::printf(
+        "ace_live_exposure gate line stride: 64 bytes longer shots, the same line=%d; k differing named=%d -> %s\n",
+        stepped ? 1 : 0, differ ? 1 : 0, stepped && differ ? "PASS" : "CHECK");
+    check(stepped && differ, "exposure line: shots stepped by their size; differing k named");
+    const bool lost = w[1].probe != 1;  // (the struct's stride lands inside the first shot's tail)
+    std::printf(
+        "ace_live_exposure gate line stride control: stepped by sizeof, the second shot's probe read=%u -> %s\n",
+        w[1].probe, lost ? "FAIL as it must" : "CHECK");
+    check(lost, "exposure line: the control: the struct's own stride misreads a newer core's shots");
     uint32_t slot[64] = {};
     for (uint32_t i = 0; i < 16; ++i) slot[i] = 100 + i;
     slot[mv::kProbeBeforeAt / 4] = 7;

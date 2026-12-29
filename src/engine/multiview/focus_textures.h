@@ -592,6 +592,7 @@ struct ListState {
     uint32_t liveUpscaler = 0;
     // (live eyes, kLiveMipFiner) the levels finer this list's metering pass reads at: the FINER ops' k after it
     uint32_t liveFinerK = 0;
+    bool liveFinerRan = false;  // (its metering pass was judged on this list, whatever its k)
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };

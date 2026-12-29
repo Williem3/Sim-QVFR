@@ -817,7 +817,8 @@ typedef struct SqvfrDispatchProbeShot {
     uint32_t before[4];
     uint32_t after[2]; /* the texels' bits */
 } SqvfrDispatchProbeShot;
-/* The shots of one round, on the core's frame thread, about 10 frames after they were recorded. */
+/* The shots of one round, on the core's frame thread, about 10 frames after they were recorded: `count` shots,
+ * shots[0].size bytes apart (step by it, and read each only as far as its size: a newer core's are longer). */
 typedef void (*SqvfrDispatchProbeFn)(void* context, const SqvfrDispatchProbeShot* shots, uint32_t count);
 typedef struct SqvfrD3D12MultiView {
     uint32_t size; /* sizeof as the core was built */

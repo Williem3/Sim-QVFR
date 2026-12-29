@@ -41,11 +41,54 @@ bool live_finer_view(const ListState& s, uint32_t space, uint32_t reg, ViewRec& 
     return false;
 }
 std::atomic<uint64_t> liveFinerDispatches{0};
+// The metering pass's last k > 0 and the region it was for (a pass with FINER ops on another list takes it there).
+std::mutex liveFinerLastLock;
+uint64_t liveFinerLastPack = 0, liveFinerLastShader = 0;
+uint32_t liveFinerLastK = 0;
+void live_finer_note(uint64_t shader, const LiveEyes& le, uint32_t k) {
+    std::lock_guard<std::mutex> g(liveFinerLastLock);
+    liveFinerLastPack = live_pack(le), liveFinerLastShader = shader, liveFinerLastK = k;
+}
+// A pass with FINER ops while the list has no k of its own (its metering pass recorded on another list, or not this
+// frame): the metering pass's last k at the same region, else 0 (each said once a shader, region and answer).
+uint32_t live_finer_other_list(const LivePlan& plan, const LiveEyes& le) {
+    uint64_t lastPack = 0, lastShader = 0;
+    uint32_t lastK = 0;
+    {
+        std::lock_guard<std::mutex> g(liveFinerLastLock);
+        lastPack = liveFinerLastPack, lastShader = liveFinerLastShader, lastK = liveFinerLastK;
+    }
+    bool same = false;
+    const uint32_t k = live_finer_fallback(live_pack(le), lastPack, lastK, same);
+    if (!lastK) return 0;  // (no metering pass used a finer mip: as before, nothing to say)
+    static std::mutex saidLock;
+    static std::unordered_set<uint64_t> saidOther;
+    const uint64_t key = (plan.shader * 0x9E3779B97F4A7C15ull) ^ live_pack(le) ^ (uint64_t{k} << 60);
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> g(saidLock);
+        first = saidOther.size() < 64 && saidOther.insert(key).second;
+    }
+    if (first && same)
+        logf(
+            "d3d12 multiview: live eyes: finer mip: cs %016llx: its FINER ops on a list with no metering pass: k %u "
+            "of cs %016llx at the same region %ux%u",
+            static_cast<unsigned long long>(plan.shader), k, static_cast<unsigned long long>(lastShader), le.w, le.h);
+    else if (first)
+        logf(
+            "d3d12 multiview: live eyes: finer mip: cs %016llx: its FINER ops at k 0 on a list with no metering pass, "
+            "region %ux%u, while cs %016llx last metered k %u at another region: its values as SCALE's (a count that "
+            "doesn't match its histogram)",
+            static_cast<unsigned long long>(plan.shader), le.w, le.h, static_cast<unsigned long long>(lastShader),
+            lastK);
+    return k;
+}
 // A metering pass (its plan has a MIP_FINER rule) while live: the list's k (live_finer_k) set for the FINER ops of its
 // constants and the ones after it, and its groups over the region at the finer level. False: k 0 (the cut as before).
 // One line a shader, region and answer (64 at most).
 bool live_finer_dispatch(ListState& s, const LivePlan& plan, const LiveEyes& le, UINT& x, UINT& y) {
     s.liveFinerK = 0;
+    s.liveFinerRan = true;
     const LiveFactors f = live_factors(le.launchW, le.launchH, le.w, le.h);
     const uint32_t want = live_finer_want(f.fx, f.fy);
     uint32_t n[3] = {}, level = 0, k = 0, gx = x, gy = y, first = 0, mips = 0;
@@ -98,6 +141,7 @@ bool live_finer_dispatch(ListState& s, const LivePlan& plan, const LiveEyes& le,
     }
     if (!k) return false;
     s.liveFinerK = k;
+    live_finer_note(plan.shader, le, k);
     liveFinerDispatches.fetch_add(1, std::memory_order_relaxed);
     if (gx != x || gy != y) liveCutDispatches.fetch_add(1, std::memory_order_relaxed);
     x = gx;

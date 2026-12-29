@@ -221,7 +221,6 @@ D3D12_GPU_VIRTUAL_ADDRESS buffer_va(const ViewRec& v, const char*& why) {
 
 void dprobe_before(List* l, ListState& s) {
     now = -1;
-    if (l->GetType() == D3D12_COMMAND_LIST_TYPE_COPY) return;
     const uint64_t h = shader_of(s);
     if (!h) return;
     std::lock_guard<std::mutex> g(lock);
@@ -229,7 +228,10 @@ void dprobe_before(List* l, ListState& s) {
     int at = -1;
     for (size_t i = 0; i < defs.size() && at < 0; ++i)
         if (defs[i].shader == h && !(round.taken >> i & 1)) at = static_cast<int>(i);
-    if (at < 0 || !gpu_ready(l)) return;
+    if (at < 0) return;
+    if (const char* why = live_record_refused(s.renderPass, l->GetType(), LiveRecord::kPatch))
+        return say_refused(h, "its dispatch", why);  // (as live eyes' patches: the next one of the round tried)
+    if (!gpu_ready(l)) return;
     const DispatchProbe& p = defs[static_cast<size_t>(at)];
     round.taken |= 1u << at;
     DispatchProbeShot& shot = round.shots[at];
@@ -240,6 +242,7 @@ void dprobe_before(List* l, ListState& s) {
     round.ops[at].clear();
     now = at;
     D3D12_GPU_VIRTUAL_ADDRESS cbv = 0, uav = 0;
+    ID3D12Resource* before = nullptr;
     if (p.cbvRows) {  // (the game's cbuffer as its dispatch reads it: a root CBV's address, or root constants as set)
         const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
         const char* why = "its cbuffer isn't a root CBV or root constants of its root signature";
@@ -267,20 +270,8 @@ void dprobe_before(List* l, ListState& s) {
             why = "the register isn't recorded in its tables";
         else
             uav = buffer_va(v, why);
-        if (why) {
-            say_refused(h, "the buffer before", why);
-        } else {  // (after the game's own writes to it: a UAV barrier, no state change)
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            b.UAV.pResource = v.resource;
-            if (safe_barriers(kSiteProbe, &b, 1)) {
-                Own own;
-                l->ResourceBarrier(1, &b);
-            } else {
-                uav = 0;
-                say_refused(h, "the buffer before", "safe validation refused its barrier");
-            }
-        }
+        if (why) say_refused(h, "the buffer before", why);
+        before = v.resource;
     }
     const uint32_t what = (cbv ? kProbeGotRows : 0) | (uav ? kProbeGotBefore : 0);
     if (!what) return;
@@ -294,7 +285,14 @@ void dprobe_before(List* l, ListState& s) {
         l->SetComputeRootUnorderedAccessView(1, gpu.buf->GetGPUVirtualAddress());
         l->SetComputeRootConstantBufferView(2, cbv ? cbv : gpu.dummy->GetGPUVirtualAddress());
         l->SetComputeRootUnorderedAccessView(3, uav ? uav : gpu.buf->GetGPUVirtualAddress());
+        // (UAV barriers on the game's buffer around our read, no state change: after its writes before, and before
+        // the game's dispatch that resets it, so neither overtakes our read)
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = before;
+        if (uav) l->ResourceBarrier(1, &ub);
         l->Dispatch(1, 1, 1);
+        if (uav) l->ResourceBarrier(1, &ub);
         slot_back(l, static_cast<uint32_t>(at));
     }
     restore_compute(l, s);  // (the game's pipeline and compute arguments back)
@@ -375,6 +373,7 @@ void dprobe_after(List* l, ListState& s, UINT x, UINT y, UINT z) {
         l->SetComputeRootUnorderedAccessView(1, gpu.buf->GetGPUVirtualAddress());
         l->SetComputeRootDescriptorTable(2, {g0});
         l->Dispatch(1, 1, 1);
+        l->ResourceBarrier(nb, ub);  // (the game's next write to them after our read)
         slot_back(l, static_cast<uint32_t>(at));
     }
     restore_compute(l, s);

@@ -10,6 +10,7 @@
 // (recon: ace/four-views-live-exposure)
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -62,17 +63,29 @@ inline float as_float(uint32_t bits) {
 }
 // One line for a round's shots (the histogram's and histogramAverage's, either may be missing): what the eyes'
 // dispatches read (the game's values in brackets where the rules changed them), the skipped pixels, the outputs.
+// The shots are shots[0].size bytes apart; each is read as far as its own size (the rest 0).
 inline std::string exposure_line(const SqvfrDispatchProbeShot* shots, uint32_t count) {
+    SqvfrDispatchProbeShot hs{}, as{};
     const SqvfrDispatchProbeShot *h = nullptr, *a = nullptr;
-    for (uint32_t i = 0; i < count; ++i) (shots[i].probe == 0 ? h : a) = &shots[i];
+    const uint32_t stride = count && shots ? shots[0].size : 0;
+    for (uint32_t i = 0; stride >= offsetof(SqvfrDispatchProbeShot, got) && i < count; ++i) {
+        const auto* at = reinterpret_cast<const uint8_t*>(shots) + static_cast<size_t>(i) * stride;
+        SqvfrDispatchProbeShot one{};
+        std::memcpy(&one, at, stride < sizeof(one) ? stride : sizeof(one));
+        if (one.probe == 0)
+            hs = one, h = &hs;
+        else
+            as = one, a = &as;
+    }
     std::string line = "ace live exposure:";
     char one[320];
     const SqvfrDispatchProbeShot* any = h ? h : a;
     if (!any) return line + " no shot";
     if (any->liveW)
-        std::snprintf(one, sizeof(one), " live %ux%u of %ux%u (share %.3f), finer k %u;", any->liveW, any->liveH,
-                      any->launchW, any->launchH, static_cast<double>(any->liveW) / (any->launchW ? any->launchW : 1),
-                      any->finer);
+        std::snprintf(one, sizeof(one), " live %ux%u of %ux%u (share %.3f), finer k %u (histogram) %u (average)%s;",
+                      any->liveW, any->liveH, any->launchW, any->launchH,
+                      static_cast<double>(any->liveW) / (any->launchW ? any->launchW : 1), h ? h->finer : 0,
+                      a ? a->finer : 0, h && a && h->finer != a->finer ? " DIFFER: the count doesn't match" : "");
     else
         std::snprintf(one, sizeof(one), " the launch size;");
     line += one;

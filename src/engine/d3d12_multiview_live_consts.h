@@ -188,7 +188,14 @@ struct LivePlan {
     // finerSrv: the SRV register (the cbuffer's space) whose view the level is read from
     bool finer = false;
     uint32_t finerSrv = 0, finerSpace = 0;
+    bool finerOps = false;  // (kLiveFinerX..kLiveFiner) its values take the list's k
 };
+// The k for a pass with FINER ops on a list where no metering pass (MIP_FINER) ran: the k the metering pass last used
+// at the same region (`lastPack` its live_pack, 0 none), else 0. `same` says whether the region matched.
+inline uint32_t live_finer_fallback(uint64_t pack, uint64_t lastPack, uint32_t lastK, bool& same) {
+    same = lastPack && pack == lastPack;
+    return same ? lastK : 0;
+}
 
 // The plan: each shader's own rules (its hash and stage) for the cbuffers they name, and the wildcard rules (hash 0) of
 // its stage for every other cbuffer it binds (a shader with rules of its own for one cbuffer still reads the wildcard's
@@ -236,6 +243,7 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
             plan.finerSrv = r->srcRow;
             plan.finerSpace = r->space;
         }
+        if (r->op >= kLiveFinerX && r->op <= kLiveFiner) plan.finerOps = true;
         if (r->op == kLiveDivisor) {
             plan.edits.push_back({r->row, r->components, r->op, r->type, r->srcRow, r->srcComp, r->coef});
             continue;

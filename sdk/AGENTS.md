@@ -707,7 +707,9 @@ pass and switches them in. What each side does:
   1/2^L) less its view's first mip; that dispatch's groups then cover the region at the finer level (more groups than
   the game gave when needed). The pass's resolution takes `FINER_X/Y` (x share x 2^k), a divisor `COPY` made takes
   `FINER` after the copy (x 2^k), and a pixel count in a later pass on the same list `FINER_AREA` (x both shares x
-  4^k): they use the k of the last `MIP_FINER` dispatch on that list, and act as `SCALE_X/Y`, `SCALE_AREA` and `KEEP`
+  4^k): they use the k of the last `MIP_FINER` dispatch on that list (on a list with none, the k that pass last used at
+  the same region, said once: `... finer mip: cs H: its FINER ops on a list with no metering pass: k K of cs M at the
+  same region WxH`, or at another region k 0: `... its FINER ops at k 0 on a list with no metering pass ...`), and act as `SCALE_X/Y`, `SCALE_AREA` and `KEEP`
   when k is 0 (the launch size, a share within a mip step, a grid or view not known). Opt in only for such a pass; a
   core before them refuses the rules (`set_live_constants` answers fewer taken): send your rules again without them.
   Log: `d3d12 multiview: live eyes: finer mip: cs H: region WxH of LWxLH (share a x b), its grid at level L of a WxH
@@ -1175,7 +1177,8 @@ pass and switches them in. What each side does:
   groups likewise need its threads, recorded then (else `k 0 (its threads aren't known)`).
   Once a second the next dispatch of each is read on the game's own list by compute shaders of the core (root views
   and a table in the heap's tail; UAV barriers only: no state of the game's changed, no wait); about 10 frames later
-  `fn` gets that round's `SqvfrDispatchProbeShot`s: the rows as the game wrote them and as the eyes' dispatch read them
+  `fn` gets that round's `SqvfrDispatchProbeShot`s (`shots[0].size` bytes apart: step by it, read each as far as its
+  size): the rows as the game wrote them and as the eyes' dispatch read them
   (the live rules applied with the list's region and finer-mip k), the values, the groups as dispatched, and `got`
   (bits 1 rows, 2 before, 4 / 8 after) for what was read. Count 0 or `fn` null turns them off. Log: `d3d12 multiview:
   dispatch probes: N set ...`, `... probe I (cs H) refused: <why>`, `d3d12 multiview: dispatch probe: cs H: <what> not
