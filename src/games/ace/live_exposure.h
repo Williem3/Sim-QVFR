@@ -2,7 +2,7 @@
 // the colour by thread id over `resolution` (0.zw), the flags at threadId / the launch resolution (the eyes' twin's
 // divisor, pad 1.zw); histogramAverage (cs dfb314944c242179) takes pixelCount (0.x) less the skipped pixels as the
 // percentile window's count. Live, the region is metered at the same mip of a smaller picture, each texel covering
-// 1 / share more angle. Both switches are [experiment] keys, 0 by default, read live:
+// 1 / share more angle. Both switches are [experiment] keys, read live (the fix 1 by default, the log 0):
 //  - ace_live_exposure_fix: the rules meter k = round(log2(1 / share)) levels finer (the core's MIP_FINER), with the
 //    resolution and the flags divisor x 2^k and pixelCount x 4^k;
 //  - ace_live_exposure_log: once a second a line with both passes' rows, the skipped count before histogramAverage

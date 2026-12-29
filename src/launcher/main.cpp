@@ -43,6 +43,7 @@
 #include "../engine/nvapi_gpus.h"
 #include "../games/ace/vr_settings.h"
 #include "../games/game.h"
+#include "../engine/dxc_files.h"
 #include "../ini.h"
 #include "../lang.h"
 #include "../mod_api/mod_trust.h"
@@ -1352,6 +1353,18 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
                 in.modTooOldVersion = m.version;
                 in.modFloor = simqvfr::first_party_mod_floor(m.id);
             }
+    }
+    {  // ACE's four views: the shader compiler's files beside Sim-QVFR (the core loads them from its own folder)
+        const Settings settings = load_settings(ini);
+        if (std::strcmp(games::launcher_game().id, "ace") == 0 && settings.aceFourViews &&
+            in.mode == LaunchMode::Qvfr) {
+            // (the core's places in its order; layer_folder() is the folder of sim-qvfr.dll: the core's own)
+            const fs::path found = simqvfr::dxc::find_folder(layer_folder());
+            in.dxcompilerPath = (found / L"dxcompiler.dll").wstring();
+            in.dxilPath = (found / L"dxil.dll").wstring();
+            in.dxcompilerState = static_cast<int>(simqvfr::dxc::file_state(in.dxcompilerPath));
+            in.dxilState = static_cast<int>(simqvfr::dxc::file_state(in.dxilPath));
+        }
     }
     in.layers = launcher_layer_plan();
     in.toolkitTurbo = exe.empty() ? -1 : toolkit_turbo(exe);

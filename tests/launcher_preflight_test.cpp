@@ -2,6 +2,8 @@
 // runtime and layer, OpenXR Toolkit's place and Turbo mode, eye tracking, and the files' hashes.
 #include "launcher_test_kit.h"
 
+#include "engine/dxc_files.h"
+
 int SIM_QVFR_TEST_MAIN() {
     folder = temp_path(L"simqvfr-launcher-preflight-test");
     std::error_code ec;
@@ -24,6 +26,60 @@ int SIM_QVFR_TEST_MAIN() {
         check(worst_tone(checks) == CheckTone::Ok && find(checks, "build") && find(checks, "steam") &&
                   find(checks, "cheeky_loader") && !find(checks, "game_running"),
               "preflight: all clear: build, Steam and the game folder pass");
+
+        // ACE's four views: the shader compiler's files beside Sim-QVFR (engine/dxc_files.h), read from the files
+        // themselves. dxcompiler.dll missing, or not a DLL (a damaged copy): a Bad check that holds the launch for a
+        // confirm and names the file; dxil.dll missing: a Warn; both there as x64 DLLs (control: a copy of
+        // kernel32.dll under each name): Ok; not looked at (another game, the replay, Off): no check.
+        {
+            const fs::path dir = fs::path(folder) / L"dxc";
+            fs::create_directories(dir, ec);
+            const std::wstring compiler = (dir / L"dxcompiler.dll").wstring(),
+                               validator = (dir / L"dxil.dll").wstring();
+            auto run = [&]() {
+                PreflightInput d = in;
+                d.dxcompilerPath = compiler, d.dxilPath = validator;
+                d.dxcompilerState = static_cast<int>(simqvfr::dxc::file_state(compiler));
+                d.dxilState = static_cast<int>(simqvfr::dxc::file_state(validator));
+                return preflight_checks(d);
+            };
+            const std::vector<Check> missing = run();
+            const Check* m = find(missing, "shader-compiler");
+            const bool missingOk = m && m->tone == CheckTone::Bad && m->confirm &&
+                                   m->detail.find(L"dxcompiler.dll") != std::wstring::npos &&
+                                   m->fix == CheckFix::OpenReleases;
+            {
+                std::ofstream junk(compiler, std::ios::binary);
+                junk << "not a DLL";
+            }
+            const std::vector<Check> damaged = run();
+            const Check* dm = find(damaged, "shader-compiler");
+            const bool damagedOk = dm && dm->tone == CheckTone::Bad &&
+                                   simqvfr::dxc::file_state(compiler) == simqvfr::dxc::FileState::NotDll;
+            wchar_t sys[MAX_PATH] = {};
+            GetSystemDirectoryW(sys, MAX_PATH);
+            fs::copy_file(fs::path(sys) / L"kernel32.dll", compiler, fs::copy_options::overwrite_existing, ec);
+            const std::vector<Check> noValidator = run();
+            const Check* nv = find(noValidator, "shader-compiler");
+            // (dxil.dll only checks and signs the twins' shaders: without it they are made unchecked, a Warn)
+            const bool noValidatorOk =
+                nv && nv->tone == CheckTone::Warn && !nv->confirm && nv->detail.find(L"dxil.dll") != std::wstring::npos;
+            fs::copy_file(fs::path(sys) / L"kernel32.dll", validator, fs::copy_options::overwrite_existing, ec);
+            const std::vector<Check> there = run();
+            const Check* t = find(there, "shader-compiler");
+            const bool thereOk = t && t->tone == CheckTone::Ok;
+            const bool notLooked = !find(checks, "shader-compiler");
+            const bool ok = missingOk && damagedOk && noValidatorOk && notLooked;
+            std::printf(
+                "launcher_preflight gate shader compiler: missing named=%d, damaged named=%d, dxil.dll missing "
+                "a warning=%d, "
+                "not looked at: no check=%d -> %s\n",
+                missingOk ? 1 : 0, damagedOk ? 1 : 0, noValidatorOk ? 1 : 0, notLooked ? 1 : 0, ok ? "PASS" : "CHECK");
+            check(ok, "preflight: the shader compiler's files missing or damaged: a Bad check naming the file");
+            std::printf("launcher_preflight gate shader compiler control: both files there as x64 DLLs, Ok=%d -> %s\n",
+                        thereOk ? 1 : 0, thereOk ? "FAIL as it must" : "CHECK");
+            check(thereOk, "preflight: the control: the files there pass the check");
+        }
 
         // Administrator rights: the game would inherit them and its OpenXR loader ignore the layer folder.
         check(find(checks, "elevated") && find(checks, "elevated")->tone == CheckTone::Ok,

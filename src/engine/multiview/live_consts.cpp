@@ -1,5 +1,6 @@
 // Live eyes' constants: the eyes' calls read a patched copy of the game's constants.
 #include "engine/multiview/live_consts.h"
+#include "engine/multiview/dxc_notice.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/rooms.h"
@@ -517,7 +518,8 @@ ID3D12PipelineState* live_twin(List* l, ListState& s, const LivePlan& plan, cons
     if (plan.edits.size() > 1 && o.divComps != (plan.edits[0].components | plan.edits[1].components))
         err = "divisor edits from more than one row";
     else if (!dxc.compiler)
-        err = "no dxcompiler.dll (" + dxc.error + ")";
+        err = dxc.error;
+    if (!dxc.compiler) dxc_twin_refused();  // (the notice, once a session)
     if (err.empty()) {
         const dxil::Result r = dxil::rewrite(code->data(), code->size(), o);
         ComPtr<ID3D12Device> d;

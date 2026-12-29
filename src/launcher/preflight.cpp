@@ -427,6 +427,35 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
             tr(L"Neither dxgi.dll nor version.dll there is Cheeky Foveated DLSS’s loader."));
     }
 
+    // ACE's four views: the shader compiler the core makes their twins with (the places it looks in, in its order:
+    // SIM_QVFR_DXC_DIR, Sim-QVFR's folder, the Windows SDK). dxcompiler.dll: needed (Bad when no place has a good one);
+    // dxil.dll beside it: only checks and signs the twins' shaders (a Warn: without it they are made unchecked).
+    if (in.dxcompilerState >= 0) {
+        constexpr int kThere = 4;  // (dxc::FileState::Ok)
+        if (in.dxcompilerState != kThere) {
+            Check& c = add("shader-compiler", CheckTone::Bad, tr(L"Shader compiler file missing"),
+                           trf(L"{file} beside Sim-QVFR is missing or damaged, and no other place has one. {game}’s "
+                               L"four views need it to draw the focus view: without it the game shows no focus view. "
+                               L"Install Sim-QVFR again (its installer, or the zip from the releases page).",
+                               {{L"file", in.dxcompilerPath}, {L"game", shortName}}));
+            c.fix = CheckFix::OpenReleases;
+            c.fixLabel = tr(L"Download Sim-QVFR");
+            c.confirm = method;
+        } else if (in.dxilState != kThere) {
+            Check& c = add("shader-compiler", CheckTone::Warn, tr(L"Shader checker file missing"),
+                           trf(L"{file} is missing or damaged. {game}’s four views still work: their shaders are made "
+                               L"without being checked, and in the rare case the graphics driver refuses one, that "
+                               L"part of the picture has no focus view. Install Sim-QVFR again to put it back.",
+                               {{L"file", in.dxilPath}, {L"game", shortName}}));
+            c.fix = CheckFix::OpenReleases;
+            c.fixLabel = tr(L"Download Sim-QVFR");
+        } else {
+            add("shader-compiler", CheckTone::Ok, tr(L"Shader compiler files there"),
+                trf(L"dxcompiler.dll and dxil.dll in {folder}, for {game}’s four views.",
+                    {{L"folder", std::filesystem::path(in.dxcompilerPath).parent_path().wstring()},
+                     {L"game", shortName}}));
+        }
+    }
     // Sim-QVFR's own DLSS, when it is on: its nvngx_dlss.dll (the one Sim-QVFR includes, or
     // the player's choice) and its version (made for the 310 series, DLSS 4).
     if (in.ownDlss) {

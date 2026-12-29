@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include "engine/d3d12_multiview_specks.h"
 #include "launcher/settings.h"
 #include "layer/config.h"
 #include "layer/state.h"
@@ -162,6 +163,51 @@ int SIM_QVFR_TEST_MAIN() {
             aceDefault ? 1 : 0, aceOff ? 1 : 0, otherDefault ? 1 : 0, otherAsked ? 1 : 0, noGame ? 1 : 0,
             ok ? "PASS" : "CHECK");
         check(ok, "patch ahead: on by default for ACE, off with 0; another game off unless it asks");
+    }
+    // The MSAA live specks' fixes (engine/d3d12_multiview_specks.h): the veil fix and the resolve clear on (1) by
+    // default for ACE, off for another game or none; a key the player set wins either way.
+    {
+        InfoGame aceGame(&ace::kGame);
+        games::GameInfo otherInfo = ace::kGame;
+        otherInfo.id = "other";
+        InfoGame otherGame(&otherInfo);
+        games::GameAdapter* const was = layer::game;
+        const auto read = [&](games::GameAdapter* g, const char* text) {
+            write_ini(ini, text);
+            layer::game = g;
+            layer::read_live(ini.c_str());
+            bool veil = false, log = false;
+            int clear = -1;
+            mv12::live_specks_now(veil, clear, log);
+            return std::make_pair(veil, clear);
+        };
+        const auto aceDefault = read(&aceGame, "");
+        const auto otherDefault = read(&otherGame, "");
+        const auto noGame = read(nullptr, "");
+        const auto aceOff =
+            read(&aceGame, "[experiment]\r\nace_multiview_live_veil_fix=0\r\nace_multiview_live_resolve_clear=0\r\n");
+        const auto otherAsked =
+            read(&otherGame, "[experiment]\r\nace_multiview_live_veil_fix=1\r\nace_multiview_live_resolve_clear=2\r\n");
+        const auto aceClear2 = read(&aceGame, "[experiment]\r\nace_multiview_live_resolve_clear=2\r\n");
+        const bool ok = aceDefault == std::make_pair(true, 1) && otherDefault == std::make_pair(false, 0) &&
+                        noGame == std::make_pair(false, 0) && otherAsked == std::make_pair(true, 2) &&
+                        aceClear2 == std::make_pair(true, 2);
+        std::printf(
+            "qvfr settings gate specks defaults: ACE veil %d clear %d; ACE with clear 2 veil %d clear %d; another game "
+            "veil %d clear %d (asked: %d, %d); no game veil %d clear %d -> %s\n",
+            aceDefault.first ? 1 : 0, aceDefault.second, aceClear2.first ? 1 : 0, aceClear2.second,
+            otherDefault.first ? 1 : 0, otherDefault.second, otherAsked.first ? 1 : 0, otherAsked.second,
+            noGame.first ? 1 : 0, noGame.second, ok ? "PASS" : "CHECK");
+        check(ok, "specks: the veil fix and the resolve clear on by default for ACE; another game off unless it asks");
+        // Control: ACE as before these defaults (both keys 0, the old defaults): the specks' fixes off.
+        const bool asBefore = aceOff == std::make_pair(false, 0);
+        std::printf(
+            "qvfr settings gate specks defaults control: ACE with both keys 0 (the old defaults), veil %d clear %d -> "
+            "%s\n",
+            aceOff.first ? 1 : 0, aceOff.second, asBefore ? "FAIL as it must" : "CHECK");
+        check(asBefore, "specks: the control: with the keys at 0 (as before) ACE's fixes are off");
+        read(was, "");  // (the process's keys back as an empty ini gives them)
+        layer::game = was;
     }
     DeleteFileW(ini.c_str());
     return test_result();

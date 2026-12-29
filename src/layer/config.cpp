@@ -129,10 +129,19 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 0, ini) != 0;
     // (the MSAA live specks' keys, read with the live keys and handed to the core here: no settings fields; each
     // change logged by the core: "d3d12 multiview: live specks: ...")
-    mv12::set_live_specks(
-        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_veil_fix", 0, ini) != 0,
-        static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_resolve_clear", 0, ini)),
-        GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_specks_log", 0, ini) != 0);
+    // (on by default for ACE, as patch ahead: shown by ACE start 13; a key the player set wins)
+    {
+        const games::GameInfo* specksGame = game ? game->info() : nullptr;
+        const bool aceDefault = live_patch_ahead_default(specksGame ? specksGame->id : nullptr);
+        const int veil =
+            static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_veil_fix", -1, ini));
+        const int clear =
+            static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_resolve_clear", -1, ini));
+        const char* const from = aceDefault ? "ACE's default" : "the default for other games";
+        mv12::set_live_specks(veil >= 0 ? veil != 0 : aceDefault, clear >= 0 ? clear : (aceDefault ? 1 : 0),
+                              GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_specks_log", 0, ini) != 0,
+                              veil >= 0 ? "set in the ini" : from, clear >= 0 ? "set in the ini" : from);
+    }
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
     // (on by default for ACE only: another mod that asked for live eyes keeps its patches in place, as before)
     const games::GameInfo* playing = game ? game->info() : nullptr;  // (null: not a supported game)

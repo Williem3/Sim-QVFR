@@ -2,6 +2,7 @@
 // resources and shader flags as metadata (DxilMetadataHelper.cpp's layouts). Our values are named %sq.* so the
 // module's numbered values keep their numbers; the edits add lines and rewrite metadata nodes, nothing else.
 #include "engine/dxil_rewrite.h"
+#include "engine/dxc_files.h"
 #include "engine/dxil_sky.h"
 #include "engine/dxil_tiles.h"
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -4232,38 +4234,48 @@ Dxc& dxc() {
 }
 
 std::wstring windows_sdk_bin() {
-    wchar_t root[MAX_PATH] = {};
-    DWORD size = sizeof(root);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", L"KitsRoot10",
-                     RRF_RT_REG_SZ, nullptr, root, &size) != ERROR_SUCCESS)
-        return {};
-    std::error_code ec;
-    std::filesystem::path best;
-    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(root) / L"bin", ec)) {
-        const std::filesystem::path x64 = entry.path() / L"x64";
-        if (entry.path().filename().wstring().rfind(L"10.", 0) == 0 &&
-            std::filesystem::exists(x64 / L"dxcompiler.dll", ec) &&
-            (best.empty() || entry.path().filename().wstring() > best.parent_path().filename().wstring()))
-            best = x64;
-    }
-    return best.wstring();
+    return dxc::windows_sdk_folder();  // (dxc_files.h: the launcher's check looks in the same places)
 }
 
-bool try_folder(Dxc& d, const std::wstring& folder) {
-    if (folder.empty()) return false;
+std::string narrow(const std::wstring& w);  // (below)
+// One place dxcompiler.dll (and dxil.dll beside it) is looked for: loaded, or what stopped it, in `report` ("place
+// path: what"; a LoadLibrary error with its code).
+bool try_folder(Dxc& d, const std::wstring& folder, const char* place, std::string& report) {
+    const auto say = [&](const std::string& what) {
+        report += (report.empty() ? "" : "; ") + std::string(place) + ": " + what;
+    };
+    if (folder.empty()) return say("none"), false;
     const std::filesystem::path dir(folder);
-    std::error_code ec;
-    if (!std::filesystem::exists(dir / L"dxcompiler.dll", ec)) return false;
+    const std::wstring compiler = (dir / L"dxcompiler.dll").wstring(), validator = (dir / L"dxil.dll").wstring();
+    const dxc::FileState cs = dxc::file_state(compiler);
+    if (cs != dxc::FileState::Ok) return say(narrow(compiler) + " " + dxc::file_state_text(cs)), false;
+    char code[64];
     // dxil.dll first, by its full path: dxcompiler then finds the one already loaded.
-    if (std::filesystem::exists(dir / L"dxil.dll", ec))
-        d.validator = LoadLibraryExW((dir / L"dxil.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    d.compiler = LoadLibraryExW((dir / L"dxcompiler.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!d.compiler) return false;
+    const dxc::FileState vs = dxc::file_state(validator);
+    std::string validatorWhat = std::string("dxil.dll ") + dxc::file_state_text(vs);
+    if (vs == dxc::FileState::Ok) {
+        d.validator = LoadLibraryExW(validator.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!d.validator) {
+            const DWORD e = GetLastError();
+            std::snprintf(code, sizeof(code), "LoadLibrary error %lu (0x%08lx)", e, e);
+            validatorWhat = "dxil.dll " + std::string(code);
+        } else {
+            validatorWhat = "dxil.dll loaded";
+        }
+    }
+    d.compiler = LoadLibraryExW(compiler.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!d.compiler) {
+        const DWORD e = GetLastError();
+        std::snprintf(code, sizeof(code), "LoadLibrary error %lu (0x%08lx)", e, e);
+        return say(narrow(compiler) + " " + code + ", " + validatorWhat), false;
+    }
     d.compilerCreate = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(d.compiler, "DxcCreateInstance"));
     if (d.validator)
         d.validatorCreate = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(d.validator, "DxcCreateInstance"));
+    if (!d.compilerCreate) return say(narrow(compiler) + " has no DxcCreateInstance, " + validatorWhat), false;
     d.status.folder = folder;
-    return d.compilerCreate != nullptr;
+    say(narrow(compiler) + " loaded, " + validatorWhat);
+    return true;
 }
 
 std::string narrow(const std::wstring& w) {
@@ -4371,11 +4383,16 @@ const DxcStatus& dxc_load(const wchar_t* folder) {
     std::call_once(d.once, [&] {
         wchar_t env[MAX_PATH] = {};
         const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_DXC_DIR", env, MAX_PATH);
-        const std::wstring tries[] = {folder ? std::wstring(folder) : std::wstring(),
-                                      n && n < MAX_PATH ? std::wstring(env) : std::wstring(), core_directory(),
-                                      windows_sdk_bin()};
-        for (const std::wstring& t : tries)
-            if (try_folder(d, t)) break;
+        // (SIM_QVFR_DXC_DIR_ONLY=1: only the folder asked and SIM_QVFR_DXC_DIR, the tests' way to make it fail)
+        wchar_t only[4] = {};
+        const bool onlyAsked = GetEnvironmentVariableW(L"SIM_QVFR_DXC_DIR_ONLY", only, 4) == 1 && only[0] == L'1';
+        const std::wstring tries[] = {
+            folder ? std::wstring(folder) : std::wstring(), n && n < MAX_PATH ? std::wstring(env) : std::wstring(),
+            onlyAsked ? std::wstring() : core_directory(), onlyAsked ? std::wstring() : windows_sdk_bin()};
+        const char* const places[] = {"asked", "SIM_QVFR_DXC_DIR", "Sim-QVFR's folder", "the Windows SDK"};
+        std::string report;
+        for (size_t i = 0; i < std::size(tries); ++i)
+            if (try_folder(d, tries[i], places[i], report)) break;
         d.status.compiler = d.compilerCreate != nullptr;
         if (d.validatorCreate) {
             ComPtr<IDxcValidator> v;
@@ -4389,12 +4406,14 @@ const DxcStatus& dxc_load(const wchar_t* folder) {
             }
         }
         if (!d.status.compiler) {
-            d.status.error = "no dxcompiler.dll (SIM_QVFR_DXC_DIR, the core's folder, the Windows SDK)";
-            log_line(
-                "dxil rewrite: no dxcompiler.dll found (SIM_QVFR_DXC_DIR, the core's folder, the Windows SDK): "
-                "rewrites off");
+            d.status.error = "no dxcompiler.dll (" + report + ")";
+            logf(
+                "dxil rewrite: no dxcompiler.dll found: %s: rewrites off (the four views draw no focus views; "
+                "install Sim-QVFR again)",
+                report.c_str());
             return;
         }
+        logf("dxil rewrite: shader compiler: %s", report.c_str());
         logf("dxil rewrite: dxcompiler.dll from %s; validator %s", narrow(d.status.folder).c_str(),
              d.status.validator ? ("dxil.dll " + std::to_string(d.status.validatorMajor) + "." +
                                    std::to_string(d.status.validatorMinor))

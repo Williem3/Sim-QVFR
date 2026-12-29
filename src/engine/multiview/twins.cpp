@@ -1,5 +1,6 @@
 // Root signatures with our parameters, and the twin pipelines made on the worker (texture detail per view included).
 #include "engine/multiview/twins.h"
+#include "engine/multiview/dxc_notice.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -346,6 +347,7 @@ void make_twin_now(Job& job) {
         bias_still_asked(job, false, which);
     TwinShaders s = twin_shaders(vs, ps, opts.space, opts.reg, cache_dir(), job.perEye, job.masks, false, bias);
     if (!s.why.empty()) {
+        dxc_twin_refused();  // (the shader compiler missing: the notice, once a session)
         if (!job.perEye) set_kind(job.game, kPipeTwinRefused);
         job.twin->why = s.why;
         job.twin->refused.store(true);

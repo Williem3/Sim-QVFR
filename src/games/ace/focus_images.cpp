@@ -95,7 +95,7 @@ struct Multiview {
     bool liveEyes = false;               // the core's live eyes offered (set_eye_region, drawn_eye_region)
     bool liveRegion = false;             // the core tells an evaluation's region (list_eye_region): ACE's DLAA served
     bool liveMsaaTrial = true;           // [experiment] ace_live_msaa_trial, 1 by default, live (live_msaa_trial.h)
-    bool exposureFix = false;            // [experiment] ace_live_exposure_fix, 0 by default, live (live_exposure.h)
+    bool exposureFix = true;             // [experiment] ace_live_exposure_fix, 1 by default, live (live_exposure.h)
     bool exposureLog = false;            // [experiment] ace_live_exposure_log, 0 by default, live (live_exposure.h)
     std::wstring ini;                    // the launch's ini (its live keys read again: ace_live_msaa_trial)
     std::atomic<double> liveScale{1.0};  // the periphery share last asked (set_eye_scale), sent again on a hold change
@@ -1486,7 +1486,7 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
                                     "back at the launch size",
                               fsrOn ? 1 : 0);
             }
-            const bool fix = read_uint(mv.ini.c_str(), L"ace_live_exposure_fix", 0) != 0;
+            const bool fix = read_uint(mv.ini.c_str(), L"ace_live_exposure_fix", 1) != 0;
             if (fix != mv.exposureFix && mv.table) {
                 mv.exposureFix = fix;
                 simqvfr::logf(
@@ -2093,7 +2093,12 @@ public:
                 mv.post = (start.stages & SQVFR_MV12_STAGE_POST) != 0;
                 mv.liveEyes = start.liveEyes != 0;
                 if (mv.liveEyes) {
-                    mv.exposureFix = read_uint(ini, L"ace_live_exposure_fix", 0) != 0;
+                    // (1 by default since ACE start 13: the cockpit x1.13-1.15 at periphery 15 without, x0.99 with)
+                    const UINT exposureKey = read_uint(ini, L"ace_live_exposure_fix", 7777);  // (7777: not set)
+                    mv.exposureFix = exposureKey != 0;
+                    simqvfr::logf("ace multiview: live eyes: exposure fix %s (ace_live_exposure_fix=%u, %s)",
+                                  mv.exposureFix ? "on" : "off", mv.exposureFix ? 1u : 0u,
+                                  exposureKey == 7777 ? "the default" : "set in the ini");
                     give_live_constants(t, mv.exposureFix);
                     mv.exposureLog = read_uint(ini, L"ace_live_exposure_log", 0) != 0;
                     if (mv.exposureLog) give_exposure_probes(t, true);
