@@ -171,6 +171,7 @@ void lease_ring() {
     mv12::framegen_lease(one, fence.Get(), at);
     const int before = mv12::framegen_copy_for_tests(0);
     fence->Signal(at);
+    fenceValue = at;  // (the queue's next signals go past it, or waits for them would end at once)
     const int after = mv12::framegen_copy_for_tests(0);
     gate("lease_fence", before == -1 && after == 1,
          "before_the_fence=" + std::to_string(before) + " after_the_fence=" + std::to_string(after),
@@ -285,11 +286,12 @@ void draw_failures() {
         fg::SessionPicture sp;
         const OneEye noVectors(DXGI_FORMAT_R8G8B8A8_UNORM, false);  // a passing cause: no vectors this frame
         const Failed f = fail_three(sp, noVectors, 1000);
-        const int said = count_in_log("then generated frames tried again") - logs;
+        const int said = count_in_log("then generated frames tried again") - logs, errors = debug_errors();
         gate("passing_cause",
-             !f.brokenAfter && !f.drawsInPause && f.drawsAfter && f.drawn == 0 && said == 1 && debug_errors() == 0,
+             !f.brokenAfter && !f.drawsInPause && f.drawsAfter && f.drawn == 0 && said == 1 && errors == 0,
              "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_in_the_pause=" + n(f.drawsInPause) +
-                 " draws_after_it=" + n(f.drawsAfter) + " said=" + std::to_string(said),
+                 " draws_after_it=" + n(f.drawsAfter) + " said=" + std::to_string(said) +
+                 " debug_errors=" + std::to_string(errors),
              "a passing cause ended the warp for the session, or it never paused or never came back");
         fg::release_picture(sp);
     }
@@ -297,10 +299,12 @@ void draw_failures() {
         fg::SessionPicture sp;
         const OneEye badFormat(DXGI_FORMAT_R32G32_FLOAT, true);  // a fault: the image can't be viewed so
         const Failed f = fail_three(sp, badFormat, 2000);
+        const int errors = debug_errors();
         gate("fault",
              f.brokenAfter && !f.drawsAfter && f.drawn == 0 && count_in_log("until the game restarts") >= 1 &&
-                 debug_errors() == 0,
-             "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_later=" + n(f.drawsAfter),
+                 errors == 0,
+             "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_later=" + n(f.drawsAfter) +
+                 " debug_errors=" + std::to_string(errors),
              "a fault that stays was tried again, or not said");
         fg::release_picture(sp);
     }
