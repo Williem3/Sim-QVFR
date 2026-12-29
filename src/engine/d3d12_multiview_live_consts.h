@@ -41,7 +41,14 @@ enum LiveOpKind : uint8_t {
     // (row, components) read (srcRow, the same components) instead (the twin made once, used only while live).
     kLiveDivisor = 10,
     kLiveWholeGroups = 11,  // a dispatch that isn't by pixel (by particle, by item): its groups as the game gave them
-    kLiveOps = 12,
+    // A pass that meters a picture at a mip level by thread id: while live the eyes read k levels finer (k: the list's
+    // live_finer_k, set at the MIP_FINER pass's dispatch), so a texel covers the angle it did at the launch size.
+    kLiveMipFiner = 12,   // (a uint) v - k (never below 0); srcRow: the SRV register t<srcRow> the level is read from
+    kLiveFinerX = 13,     // v x fx x 2^k (a resolution at that level)
+    kLiveFinerY = 14,     // v x fy x 2^k
+    kLiveFinerArea = 15,  // v x fx x fy x 4^k (a pixel count at that level)
+    kLiveFiner = 16,      // v x 2^k (a divisor a COPY before it made)
+    kLiveOps = 17,
 };
 // The coefficient of an add: f - 1, 1 - f, 1 - 1/f, 1/f - 1 (f the axis's share).
 enum LiveCoef : uint8_t { kLiveCoefFm1 = 0, kLiveCoef1mF = 1, kLiveCoef1mInv = 2, kLiveCoefInvM1 = 3, kLiveCoefs = 4 };
@@ -83,6 +90,8 @@ inline const char* live_rule_bad(const LiveRule& r) {
     if ((r.op == kLiveAddX || r.op == kLiveAddY) && (r.coef >= kLiveCoefs || r.type != kLiveFloat))
         return "an add's coefficient past 3, or its value not a float";
     if (r.op == kLiveDivisor && r.srcComp != kLiveSameComp) return "a divisor's source is its own components";
+    if (r.op == kLiveMipFiner && (r.type != kLiveUint || r.srcRow >= 128))
+        return "a finer mip's level not a uint, or its SRV register past t127";
     return nullptr;
 }
 
@@ -175,7 +184,18 @@ struct LivePlan {
     // (kLiveDivisor) the edits the eyes' twin of the shader carries: each (row, components) divisor read from srcRow
     std::vector<LiveOp> edits;
     bool wholeGroups = false;  // (kLiveWholeGroups) its dispatches aren't cut to the region
+    // (kLiveMipFiner) the pass meters at a level its grid covers: its dispatch sets the list's k (and its groups);
+    // finerSrv: the SRV register (the cbuffer's space) whose view the level is read from
+    bool finer = false;
+    uint32_t finerSrv = 0, finerSpace = 0;
+    bool finerOps = false;  // (kLiveFinerX..kLiveFiner) its values take the list's k
 };
+// The k for a pass with FINER ops on a list where no metering pass (MIP_FINER) ran: the k the metering pass last used
+// at the same region (`lastPack` its live_pack, 0 none), else 0. `same` says whether the region matched.
+inline uint32_t live_finer_fallback(uint64_t pack, uint64_t lastPack, uint32_t lastK, bool& same) {
+    same = lastPack && pack == lastPack;
+    return same ? lastK : 0;
+}
 
 // The plan: each shader's own rules (its hash and stage) for the cbuffers they name, and the wildcard rules (hash 0) of
 // its stage for every other cbuffer it binds (a shader with rules of its own for one cbuffer still reads the wildcard's
@@ -218,6 +238,12 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
             plan.wholeGroups = true;
             continue;
         }
+        if (r->op == kLiveMipFiner) {
+            plan.finer = true;
+            plan.finerSrv = r->srcRow;
+            plan.finerSpace = r->space;
+        }
+        if (r->op >= kLiveFinerX && r->op <= kLiveFiner) plan.finerOps = true;
         if (r->op == kLiveDivisor) {
             plan.edits.push_back({r->row, r->components, r->op, r->type, r->srcRow, r->srcComp, r->coef});
             continue;
@@ -272,6 +298,7 @@ inline LivePlan live_plan(const std::vector<LiveRule>& rules, const LiveShader* 
 // The share each way as floats and their reciprocals (one multiply each, on the CPU and the GPU alike: the same bits).
 struct LiveFactors {
     float fx = 1, fy = 1, rx = 1, ry = 1;
+    uint32_t fine = 0;  // (the FINER ops) the levels finer the list's metering pass reads at: k
 };
 inline LiveFactors live_factors(uint32_t launchW, uint32_t launchH, uint32_t w, uint32_t h) {
     LiveFactors f;
@@ -301,6 +328,20 @@ inline uint32_t live_apply_value(uint32_t bits, uint8_t op, uint8_t type, const 
         case kLiveScaleArea:
             k = f.fx * f.fy;
             break;
+        case kLiveFinerX:
+            k = f.fx * static_cast<float>(1u << f.fine);
+            break;
+        case kLiveFinerY:
+            k = f.fy * static_cast<float>(1u << f.fine);
+            break;
+        case kLiveFinerArea:
+            k = f.fx * f.fy * static_cast<float>(1u << (2 * f.fine));
+            break;
+        case kLiveFiner:
+            k = static_cast<float>(1u << f.fine);
+            break;
+        case kLiveMipFiner:
+            return bits - std::min(bits, f.fine);  // (a uint level; the type's check says so)
         default:
             return bits;
     }
@@ -390,6 +431,113 @@ inline uint32_t live_groups(uint32_t groups, uint32_t threads, uint32_t launchEy
     const double share = static_cast<double>(liveEye) / launchEye;
     const double cut = std::ceil(static_cast<double>(groups) * share - 1e-6);
     return static_cast<uint32_t>(std::clamp(cut, 1.0, static_cast<double>(groups)));
+}
+
+// The GPU patch (live_copy): the game's cbuffer rows copied with the ops applied, as live_apply does them (pad.x of P:
+// the FINER ops' k).
+inline constexpr char kLivePatchShader[] = R"(
+cbuffer Src : register(b0) { uint4 src[4096]; };
+cbuffer P : register(b1) { float fx; float fy; float rx; float ry; uint rows; uint nOps; uint fine; uint pad; uint4 ops[12]; };
+RWByteAddressBuffer dst : register(u0);
+uint value(uint b, float f, uint type) {
+    if (type == 0) return asuint(asfloat(b) * f);
+    if (type == 3) return asuint(floor(asfloat(b) * f + 0.5));
+    if (type == 1) return asuint(int(floor(float(asint(b)) * f + 0.5)));
+    return uint(floor(float(b) * f + 0.5));
+}
+uint pick(uint4 v, uint c) { return c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w; }
+uint add(uint b, float c, uint s) {
+    precise float p = c * asfloat(s);
+    precise float r = asfloat(b) + p;
+    return asuint(r);
+}
+uint source(uint b, uint op, uint2 o, uint j) {
+    const uint4 s = src[o.y & 0xfff];
+    const uint sc = (o.y >> 14) & 7;
+    const uint v = pick(s, sc == 4 ? j : sc);
+    if (op == 9) return v;
+    const float f = op == 7 ? fx : fy, r = op == 7 ? rx : ry;
+    const uint k = (o.y >> 12) & 3;
+    const float c = k == 0 ? f - 1.0 : k == 1 ? 1.0 - f : k == 2 ? 1.0 - r : r - 1.0;
+    return add(b, c, v);
+}
+[numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+    if (i >= rows) return;
+    uint4 v = src[i];
+    for (uint k = 0; k < nOps; ++k) {
+        const uint4 q = ops[k >> 1];
+        const uint2 o = (k & 1) ? q.zw : q.xy;
+        const uint op = (o.x >> 16) & 255, type = o.x >> 24, comps = (o.x >> 12) & 15;
+        if ((o.x & 0xfff) != i || op == 0 || op == 6 || op == 10 || op == 11 || op > 16) continue;
+        if (op == 12) {
+            if (comps & 1) v.x -= min(fine, v.x);
+            if (comps & 2) v.y -= min(fine, v.y);
+            if (comps & 4) v.z -= min(fine, v.z);
+            if (comps & 8) v.w -= min(fine, v.w);
+            continue;
+        }
+        if (op >= 7 && op <= 9) {
+            if (comps & 1) v.x = source(v.x, op, o, 0);
+            if (comps & 2) v.y = source(v.y, op, o, 1);
+            if (comps & 4) v.z = source(v.z, op, o, 2);
+            if (comps & 8) v.w = source(v.w, op, o, 3);
+            continue;
+        }
+        const float s = float(1u << fine);
+        const float f = op == 1 ? fx : op == 2 ? fy : op == 3 ? rx : op == 4 ? ry : op == 5 ? fx * fy
+                      : op == 13 ? fx * s : op == 14 ? fy * s : op == 15 ? fx * fy * (s * s) : s;
+        if (comps & 1) v.x = value(v.x, f, type);
+        if (comps & 2) v.y = value(v.y, f, type);
+        if (comps & 4) v.z = value(v.z, f, type);
+        if (comps & 8) v.w = value(v.w, f, type);
+    }
+    dst.Store4(i * 16, v);
+})";
+
+// ---- the finer mip (kLiveMipFiner): a metering pass's level while live ----
+// The levels finer for a region: round(log2(1 / share)), the share the area's (its square root per axis), so each
+// texel at the finer level covers the angle a texel did at the launch size within a mip step (x 0.71 to 1.41); 0 at
+// the launch size; at most `most`.
+inline uint32_t live_finer_want(float fx, float fy, uint32_t most = 15) {
+    const double share = std::sqrt(static_cast<double>(fx) * fy);
+    if (!(share > 0) || share >= 1) return 0;
+    const double k = std::floor(std::log2(1.0 / share) + 0.5);
+    return static_cast<uint32_t>(std::clamp(k, 0.0, static_cast<double>(most)));
+}
+// The level a by-pixel grid (groups x threads, a thread a texel) covers of a texture texW x texH with `mips` levels:
+// on both axes at least the level's size and less than one group past it. False: none (k stays 0).
+inline bool live_finer_level(uint32_t gx, uint32_t gy, uint32_t tx, uint32_t ty, uint32_t texW, uint32_t texH,
+                             uint32_t mips, uint32_t& level) {
+    if (!tx || !ty || !texW || !texH) return false;
+    for (uint32_t l = 0; l < mips && l < 16; ++l) {
+        const uint64_t w = std::max(1u, texW >> l), h = std::max(1u, texH >> l);
+        const uint64_t cx = uint64_t{gx} * tx, cy = uint64_t{gy} * ty;
+        if (cx >= w && cx < w + tx && cy >= h && cy < h + ty) {
+            level = l;
+            return true;
+        }
+    }
+    return false;
+}
+// k for one dispatch: `want` at most the cbuffer's level as the view sees it (the grid's level less the view's first
+// mip), and 0 when the view doesn't hold that level (the grid is then not the cbuffer's level).
+inline uint32_t live_finer_k(uint32_t want, uint32_t level, uint32_t viewFirst, uint32_t viewMips) {
+    if (level < viewFirst || level - viewFirst >= viewMips) return 0;
+    return std::min(want, level - viewFirst);
+}
+// Its groups at the finer level: the region (n eyes side by side, n = texW / launchW, of liveW x liveH each) at level
+// - k, each axis rounded up to whole texels and groups; may exceed the game's groups (the finer level is larger).
+// False: a texture that isn't n launch eyes wide or one high (the groups then as live_groups cuts them, k 0).
+inline bool live_finer_groups(uint32_t tx, uint32_t ty, uint32_t texW, uint32_t texH, uint32_t launchW,
+                              uint32_t launchH, uint32_t liveW, uint32_t liveH, uint32_t level, uint32_t k,
+                              uint32_t& gx, uint32_t& gy) {
+    if (!tx || !ty || !launchW || !launchH || k > level || texH != launchH || (texW != launchW && texW != 2 * launchW))
+        return false;
+    const uint64_t n = texW / launchW, at = level - k;
+    const uint64_t w = (n * liveW + (1ull << at) - 1) >> at, h = (uint64_t{liveH} + (1ull << at) - 1) >> at;
+    gx = static_cast<uint32_t>(std::max<uint64_t>(1, (w + tx - 1) / tx));
+    gy = static_cast<uint32_t>(std::max<uint64_t>(1, (h + ty - 1) / ty));
+    return true;
 }
 
 }  // namespace simqvfr::mv12
