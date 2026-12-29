@@ -59,9 +59,21 @@ struct MirrorPass {
     uint32_t h = 0;
     DXGI_FORMAT family = DXGI_FORMAT_UNKNOWN;
     std::unordered_map<int, bool> viewable;  // (by view format: typed load and store on this device)
-    // Another device's pipeline and root signature, kept: lists recorded before may still use them.
-    std::vector<ComPtr<ID3D12DeviceChild>> retired;
+    // Another device's pipeline and root signature, kept for the frames in flight (kGraveFrames, as the engine's own
+    // grave): lists recorded before may still use them; then let go, and the old device with them.
+    std::vector<std::pair<uint64_t, ComPtr<ID3D12DeviceChild>>> retired;
 } mirror;
+std::atomic<uint32_t> retiredN{0};  // (mirror.retired's size: looked at without the lock)
+
+// The retired objects whose frames have passed let go (mirror.lock held).
+void retired_prune() {
+    if (mirror.retired.empty()) return;
+    const uint64_t now = frames.load(std::memory_order_relaxed);
+    auto& v = mirror.retired;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& e) { return now >= e.first; }), v.end());
+    retiredN.store(static_cast<uint32_t>(v.size()), std::memory_order_relaxed);
+}
+void reset_queues(const char* why);  // (below)
 
 // Our objects let go (mirror.lock held): a device change buries the textures and keeps the pipeline (lists in flight);
 // a removed device lets everything go at once (its GPU work is gone).
@@ -72,10 +84,11 @@ void mirror_drop(bool removed) {
         bury(std::move(mirror.in));
         bury(std::move(mirror.out));
         mirror.in.Reset(), mirror.out.Reset();
-        if (mirror.retired.size() > 8) mirror.retired.erase(mirror.retired.begin(), mirror.retired.begin() + 2);
-        if (mirror.root) mirror.retired.push_back(mirror.root);
-        if (mirror.pso) mirror.retired.push_back(mirror.pso);
+        const uint64_t due = frames.load(std::memory_order_relaxed) + kGraveFrames;
+        if (mirror.root) mirror.retired.emplace_back(due, mirror.root);
+        if (mirror.pso) mirror.retired.emplace_back(due, mirror.pso);
     }
+    retiredN.store(static_cast<uint32_t>(mirror.retired.size()), std::memory_order_relaxed);
     mirror.root.Reset(), mirror.pso.Reset();
     mirror.viewable.clear();
     mirror.tried = mirror.ready = false;
@@ -89,6 +102,7 @@ void mirror_device(ID3D12Device* d) {
         logf("d3d12 multiview: live mirror fix: the list's device %p isn't our pass's %p: made again on it",
              static_cast<void*>(d), static_cast<void*>(mirror.device.Get()));
         mirror_drop(false);
+        reset_queues("another device");
     }
     mirror.device = d;
 }
@@ -210,6 +224,15 @@ std::mutex queueLock;
 std::unordered_set<const void*> passLists;
 ID3D12CommandQueue* passQueue = nullptr;  // (identity only)
 std::atomic<bool> twoQueues{false};
+// The queue check starts again (a new session, another device): "for the session" holds.
+void reset_queues(const char* why) {
+    std::lock_guard<std::mutex> guard(queueLock);
+    if (twoQueues.exchange(false))
+        logf("d3d12 multiview: live mirror fix: on again (%s): its queue check starts over", why);
+    passLists.clear();
+    passQueue = nullptr;
+}
+std::atomic<bool> unlatchedForTests{false};  // (the tests: the writing list's region not known, as list_geometry's)
 
 // Each swapchain image's region as last written (live_image_written).
 SRWLOCK imageLock = SRWLOCK_INIT;
@@ -229,16 +252,41 @@ ID3D12Resource* live_chain_target(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts
     return n && rts && plain_rtv(rts[0], p) && p.resource && chain_image(p.resource) ? p.resource : nullptr;
 }
 void live_image_written(List* l, ListState& s, ID3D12Resource* image) {
-    if (!opts.liveEyes || ownCalls || runtimeCalls || runtime_list(l)) return;  // (only the game's own writes)
+    // (only the game's own writes, and only while the fix is asked: the mod's opt-in and the key)
+    if (!opts.liveEyes || !opts.liveMirror || !liveMirrorFix.load(std::memory_order_relaxed) || ownCalls ||
+        runtimeCalls || runtime_list(l))
+        return;
     LiveEyes le;
+    const bool armed = liveArmed.load(std::memory_order_relaxed);
     live_list(s, le);  // (the writing list's region: latched by its work, the game's)
     LiveImageRegion r;
-    r.le = s.liveLatched ? s.live : LiveEyes{};
     r.frame = frames.load(std::memory_order_relaxed);
+    if (!armed)
+        r.le = {};  // (live eyes never asked: the launch size for every list)
+    else if (s.liveLatched && !unlatchedForTests.load(std::memory_order_relaxed))
+        r.le = s.live;
+    else
+        r.latched = false;  // (armed, yet this list's region not known: not taken for the launch size)
+    bool kept = false;
     AcquireSRWLockExclusive(&imageLock);
     if (imageRegions.size() > 64) imageRegions.clear();
-    imageRegions[image] = r;
+    LiveImageRegion& at = imageRegions[image];
+    if (!r.latched && at.latched && at.frame == r.frame)
+        kept = true;  // (this frame's known region stays: a later write by such a list doesn't overwrite it)
+    else
+        at = r;
     ReleaseSRWLockExclusive(&imageLock);
+    static std::atomic<bool> keptSaid{false}, unlatchedSaid{false};
+    if (kept && !keptSaid.exchange(true))
+        logf(
+            "d3d12 multiview: live mirror fix: a write into the image %p by a list whose region isn't known (not "
+            "latched) after one whose region is, in frame %llu: the known region kept (said once)",
+            static_cast<void*>(image), static_cast<unsigned long long>(r.frame));
+    else if (!kept && !r.latched && !unlatchedSaid.exchange(true))
+        logf(
+            "d3d12 multiview: live mirror fix: the image %p written in frame %llu by a list whose region isn't known "
+            "(not latched): its mirror copy left as it is until a known write (said once)",
+            static_cast<void*>(image), static_cast<unsigned long long>(r.frame));
 }
 void live_image_copied(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst,
                        const D3D12_TEXTURE_COPY_LOCATION* src) {
@@ -264,6 +312,10 @@ void live_mirror_list_made(const void* list) {
 }
 void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (!opts.liveMirror) return;
+    if (retiredN.load(std::memory_order_relaxed)) {  // (another device's objects let go once their frames passed)
+        std::lock_guard<std::mutex> guard(mirror.lock);
+        retired_prune();
+    }
     std::lock_guard<std::mutex> guard(queueLock);
     if (passLists.empty()) return;
     for (UINT i = 0; i < n; ++i) {
@@ -277,8 +329,12 @@ void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
     }
 }
 void live_mirror_reset_for(ID3D12Device* d) {
-    std::lock_guard<std::mutex> guard(mirror.lock);
-    if (mirror.device && mirror.device.Get() != d) mirror_drop(false);
+    {
+        std::lock_guard<std::mutex> guard(mirror.lock);
+        if (mirror.device && mirror.device.Get() != d) mirror_drop(false);
+        retired_prune();
+    }
+    reset_queues("a new session");
 }
 
 bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
@@ -294,9 +350,11 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
     // (the region the image holds: the game's write into it this frame or the last, never this list's own latch)
     LiveImageRegion rec;
     c.regionKnown = live_image_region(src->pResource, rec);
+    c.regionLatched = !c.regionKnown || rec.latched;
     const LiveEyes le = rec.le;
     c.live = le.on();
-    if (c.regionKnown && !c.live && !c.inRuntimeCall && !c.runtimeList) return false;  // (the launch size: as given)
+    if (c.regionKnown && c.regionLatched && !c.live && !c.inRuntimeCall && !c.runtimeList)
+        return false;  // (the launch size: as given)
     c.texToTex = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     c.srcSub = src->SubresourceIndex;
     c.dstSub = c.texToTex ? dst->SubresourceIndex : 0;
@@ -320,6 +378,7 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
     ComPtr<ID3D12Device> d;
     if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return false;
     std::lock_guard<std::mutex> guard(mirror.lock);
+    retired_prune();
     if (FAILED(d->GetDeviceRemovedReason())) {
         mirror_drop(true);
         return say_left("the device was removed", dst, x, y, src, box);
@@ -427,6 +486,29 @@ void live_mirror_opt_for_tests(bool on) {
 }
 uint64_t live_mirror_draws() {
     return impl::liveMirrorDraws.load(std::memory_order_relaxed);
+}
+void live_mirror_unlatched_for_tests(bool on) {
+    impl::unlatchedForTests.store(on, std::memory_order_relaxed);
+}
+void live_mirror_session_for_tests(ID3D12Device* d) {
+    impl::live_mirror_reset_for(d);
+}
+bool live_mirror_device_for_tests(ID3D12Device* d) {
+    std::lock_guard<std::mutex> guard(impl::mirror.lock);
+    if (!d) {  // (the change's own path without a device of its own: our objects retired)
+        if (impl::mirror.device) impl::mirror_drop(false);
+        return true;
+    }
+    impl::mirror_device(d);
+    return impl::pass_ready(d);
+}
+uint32_t live_mirror_retired_for_tests() {
+    std::lock_guard<std::mutex> guard(impl::mirror.lock);
+    impl::retired_prune();
+    return static_cast<uint32_t>(impl::mirror.retired.size());
+}
+int runtime_call_depth() {
+    return impl::runtimeCalls;
 }
 void runtime_call(bool enter) {
     impl::runtimeCalls += enter ? 1 : (impl::runtimeCalls > 0 ? -1 : 0);

@@ -19,6 +19,7 @@ struct LiveMirrorCopy {
     bool runtimeList = false;    // on a list made inside such a call
     bool mirrorSource = false;   // a submitted swapchain image
     bool regionKnown = true;     // the image's region recorded this frame or the last (the game's write into it)
+    bool regionLatched = true;   // ... by a list whose region was known (latched)
     bool live = false;           // ... and smaller than the launch size
     bool texToTex = false;       // both sides subresource-indexed textures (a footprint side: a readback)
     uint32_t srcSub = 0, dstSub = 0;
@@ -44,6 +45,7 @@ inline const char* live_mirror_refused(const LiveMirrorCopy& c) {
     if (c.runtimeList) return "on a list made inside a call into the OpenXR runtime (not the game's)";
     if (!c.mirrorSource) return "its source isn't a swapchain image";
     if (!c.regionKnown) return "no write of the game's into the image seen this frame or the last (its region unknown)";
+    if (!c.regionLatched) return "the image was last written by a list whose region isn't known (not latched)";
     if (!c.live) return "the image holds the eyes at their launch size";
     if (!c.texToTex) return "a side is a buffer footprint (a readback)";
     if (c.srcSub || c.dstSub) return "a subresource past 0";

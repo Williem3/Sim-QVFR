@@ -903,6 +903,14 @@ void set_live_mirror_fix(bool on);
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
 void live_mirror_opt_for_tests(bool on);  // (Options::liveMirror switched after early)
+// (the tests) the writing list's region taken as not known (list_geometry's refusal); a new session's reset on `d`
+// (what session() calls); our pass made for device `d` (the old one's objects retired; null: retired, no device); the
+// retired objects still held after the frames in flight; the calls into the runtime marked on this thread now.
+void live_mirror_unlatched_for_tests(bool on);
+void live_mirror_session_for_tests(ID3D12Device* d);
+bool live_mirror_device_for_tests(ID3D12Device* d);
+uint32_t live_mirror_retired_for_tests();
+int runtime_call_depth();
 // Calls into the OpenXR runtime (the layer marks each one on its thread): no copy recorded inside one, nor on a list
 // made inside one, is ever taken for the mirror fix (a runtime's own copy of the image on the game's device).
 void runtime_call(bool enter);

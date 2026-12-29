@@ -1304,6 +1304,11 @@ target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
 # (tests/framegen_paced_test.cpp), its warp on a WARP device against the same math on the CPU
 # (tests/framegen_paced_warp_test.cpp), and the whole with its presenter and two devices against a fake runtime in real
 # time (tests/framegen_paced_presenter_test.cpp).
+# The layer's marks around its calls into the OpenXR runtime against a fake runtime (tests/runtime_mark_test.cpp).
+sim_qvfr_test(runtime_mark_test tests/runtime_mark_test.cpp)
+target_include_directories(runtime_mark_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(runtime_mark_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(runtime_mark_test PRIVATE sim_qvfr_layer)
 foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_presenter_test)
   sim_qvfr_test(${_paced} tests/${_paced}.cpp)
   target_include_directories(${_paced} PRIVATE src ${THIRD_PARTY}/openxr/include)

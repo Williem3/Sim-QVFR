@@ -417,7 +417,9 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     if (ownCalls) return omOriginal(l, n, rts, single, ds);
     grp_flush(l, kGrpTargets);
     om_bind(l, n, rts, single, ds);
-    state_of(l).chainTarget = opts.liveEyes ? live_chain_target(n, rts) : nullptr;
+    state_of(l).chainTarget = opts.liveEyes && opts.liveMirror && liveMirrorFix.load(std::memory_order_relaxed)
+                                  ? live_chain_target(n, rts)
+                                  : nullptr;
     if (opts.liveEyes) {
         live_bound(l, n, rts, single, ds);
         live_mixed_targets(state_of(l), n, rts, single);

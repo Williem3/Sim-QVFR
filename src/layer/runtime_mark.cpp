@@ -1,5 +1,8 @@
-// Calls into the OpenXR runtime marked on their thread (mv12::runtime_call): D3D12 work recorded inside one, and lists
-// made inside one, are the runtime's (or the layer's own below the game's call), never the game's.
+// The layer's calls into the OpenXR runtime marked on the calling thread (mv12::runtime_call): D3D12 work recorded on
+// that thread inside such a call, and lists made inside one, are the runtime's (or the layer's own below it), never
+// the game's. Work a runtime records on a thread of its own outside these calls carries no mark.
+// The paced frame generator's presenter thread calls the runtime past these marks (framegen_paced::wrap_dispatch is
+// set below them): safe while live eyes hold the launch size with frame generation on, as they do (no mirror pass then).
 #include "layer/layer.h"
 #include "engine/periphery_mip.h"
 

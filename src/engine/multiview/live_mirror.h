@@ -26,6 +26,7 @@ void live_image_copied(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION*
 struct LiveImageRegion {
     LiveEyes le;  // (the launch size: le.w, le.h 0)
     uint64_t frame = 0;
+    bool latched = true;  // (false: written by a list whose region isn't known: le not taken for the launch size)
 };
 bool live_image_region(const void* image, LiveImageRegion& out);  // (this frame or the last only)
 

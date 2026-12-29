@@ -347,7 +347,10 @@ float4 main() : SV_Target { return c; })";
         ID3D12Resource* from = nullptr;
         ID3D12GraphicsCommandList* list = nullptr;
         ID3D12CommandAllocator* alloc = nullptr;
-        bool runtime = false;  // (recorded inside a call into the runtime)
+        bool runtime = false;        // (recorded inside a call into the runtime)
+        bool unlatched = false;      // (the game's write into the image again, by a list whose region isn't known)
+        bool onlyUnlatched = false;  // (... its only write this frame)
+        ID3D12CommandQueue* queue = nullptr;
     };
     const D3D12_VIEWPORT vpImage{0, 0, float(W), float(H), 0, 1}, vpDrawn{0, 0, 16, 16, 0, 1};
     const D3D12_RECT scImage{0, 0, LONG(W), LONG(H)}, scDrawn{0, 0, 16, 16};
@@ -369,7 +372,12 @@ float4 main() : SV_Target { return c; })";
             l->SetGraphicsRoot32BitConstants(0, 5, none, 0);
             l->SetPipelineState(gfxPso.Get());
             l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            l->DrawInstanced(3, 1, 0, 0);
+            if (!c.onlyUnlatched) l->DrawInstanced(3, 1, 0, 0);
+            if (c.unlatched || c.onlyUnlatched) {  // (a late draw, as a UI's, by a list whose region isn't known)
+                mv::live_mirror_unlatched_for_tests(true);
+                l->DrawInstanced(3, 1, 0, 0);
+                mv::live_mirror_unlatched_for_tests(false);
+            }
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
             l->ResourceBarrier(1, &b);
         }
@@ -402,8 +410,14 @@ float4 main() : SV_Target { return c; })";
         if (c.runtime) mv::runtime_call(false);
         l->Close();
         ID3D12CommandList* lists[] = {l};
-        r.queue->ExecuteCommandLists(1, lists);
-        r.wait();
+        ID3D12CommandQueue* q = c.queue ? c.queue : r.queue.Get();
+        q->ExecuteCommandLists(1, lists);
+        if (q == r.queue.Get()) return r.wait();
+        q->Signal(r.fence.Get(), ++r.value);
+        const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        r.fence->SetEventOnCompletion(r.value, e);
+        WaitForSingleObject(e, INFINITE);
+        CloseHandle(e);
     };
     const D3D12_BOX whole{0, 0, 0, W, H, 1};
     D3D12_TEXTURE_COPY_LOCATION intoTarget{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -565,6 +579,132 @@ float4 main() : SV_Target { return c; })";
     std::printf("d3d12 multiview gate live-mirror size change control: against the old size, off=%d -> %s\n", old2,
                 old2 > 0 ? "FAIL as it must" : "CHECK");
     check(old2 > 0, "live mirror: the control: the old size's picture differs");
+    // A late write into the image by a list whose region isn't known, after the game's known one in the same frame:
+    // the known region kept, the stretch drawn. Then such a write alone: the copy as given, its reason said. Control:
+    // the same frames without it, drawn (above).
+    {
+        Rec late = plain;
+        late.unlatched = true;
+        const int keptLines = log_count("the known region kept");
+        const uint64_t d0 = mv::live_mirror_draws();
+        const bool liveLate = frames(0.5, 0.75, 32, 48, [&] { record(late); });
+        const int lateRef =
+            mirror_reference_wrong(readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2, 32, 48);
+        const bool lateOk = liveLate && mv::live_mirror_draws() - d0 >= 6 && lateRef == 0 &&
+                            log_count("the known region kept") > keptLines;
+        std::printf(
+            "d3d12 multiview gate live-mirror unlatched after latched: drawn=%llu, off the reference=%d, kept line "
+            "new=%d -> %s\n",
+            static_cast<unsigned long long>(mv::live_mirror_draws() - d0), lateRef,
+            log_count("the known region kept") > keptLines ? 1 : 0, lateOk ? "PASS" : "CHECK");
+        check(lateOk, "live mirror: a later write by a list whose region isn't known keeps this frame's region");
+        Rec alone1 = plain;
+        alone1.onlyUnlatched = true;
+        const int reason0 = log_count("a copy left as it is: the image was last written by a list whose region");
+        const uint64_t d1 = mv::live_mirror_draws();
+        frames(0.5, 0.75, 32, 48, [&] { record(alone1); });
+        const bool none = mv::live_mirror_draws() == d1;
+        const bool raw = rawWrong(readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2) == 0;
+        const bool said =
+            log_count("a copy left as it is: the image was last written by a list whose region") > reason0;
+        std::printf(
+            "d3d12 multiview gate live-mirror unlatched alone: drawn=%d, as given=%d, new reason line=%d -> %s\n",
+            none ? 0 : 1, raw ? 1 : 0, said ? 1 : 0, none && raw && said ? "PASS" : "CHECK");
+        check(none && raw && said, "live mirror: a write only by a list whose region isn't known leaves the copy");
+        std::printf("d3d12 multiview gate live-mirror unlatched control: the known write only, drawn=%llu -> %s\n",
+                    static_cast<unsigned long long>(mv::live_mirror_draws() - d0),
+                    lateOk ? "FAIL as it must" : "CHECK");
+    }
+    // A list with our pass on a second queue: the pass off for the session (said), the copies as given; a new
+    // session's reset (what session() calls) turns it on again. Control: before the reset, still off.
+    {
+        ComPtr<ID3D12CommandQueue> q2;
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        r.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&q2));
+        if (q2) {
+            const int offLines = log_count("off for the session: lists with our pass went to two queues");
+            Rec other2 = plain;
+            other2.queue = q2.Get();
+            mv::frame_from(g, 3.0, 0);
+            record(other2);  // (our pass recorded, then submitted on the second queue)
+            const int reason0 = log_count("a copy left as it is: lists with our pass went to two queues");
+            const uint64_t d0 = mv::live_mirror_draws();
+            frames(0.5, 0.75, 32, 48, [&] { record(plain); });
+            const bool offSaid = log_count("off for the session: lists with our pass went to two queues") > offLines;
+            const bool stillOff = mv::live_mirror_draws() == d0 &&
+                                  log_count("a copy left as it is: lists with our pass went to two queues") > reason0;
+            const int onLines = log_count("live mirror fix: on again (a new session)");
+            mv::live_mirror_session_for_tests(r.device.Get());
+            const uint64_t d1 = mv::live_mirror_draws();
+            frames(0.5, 0.75, 32, 48, [&] { record(plain); });
+            const bool backOn =
+                mv::live_mirror_draws() - d1 >= 6 && log_count("live mirror fix: on again (a new session)") > onLines;
+            std::printf("d3d12 multiview gate live-mirror two queues: off said=%d, the new session on again=%d -> %s\n",
+                        offSaid ? 1 : 0, backOn ? 1 : 0, offSaid && backOn ? "PASS" : "CHECK");
+            check(offSaid && backOn, "live mirror: a second queue turns it off; a new session on again");
+            std::printf("d3d12 multiview gate live-mirror two queues control: before the reset, drawn=%d -> %s\n",
+                        stillOff ? 0 : 1, stillOff ? "FAIL as it must" : "CHECK");
+            check(stillOff, "live mirror: the control: off until the new session");
+        } else {
+            std::printf("d3d12 multiview gate live-mirror two queues: a second queue not made -> CHECK\n");
+            check(false, "live mirror: a second queue for the two-queue gate");
+        }
+    }
+    // Another device: our pass made on it, then back on the game's: its objects retired, let go once the frames in
+    // flight passed, and the other device with them. Control: before those frames, still held.
+    {
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> warp;
+        ComPtr<ID3D12Device> otherDevice;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))))
+            D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&otherDevice));
+        auto refs = [](IUnknown* o) {
+            o->AddRef();
+            return o->Release();
+        };
+        if (otherDevice && otherDevice.Get() != r.device.Get()) {
+            const bool madeThere = mv::live_mirror_device_for_tests(otherDevice.Get());
+            mv::live_mirror_device_for_tests(r.device.Get());
+            const uint32_t heldNow = mv::live_mirror_retired_for_tests();
+            const ULONG refsNow = refs(otherDevice.Get());
+            for (int i = 0; i < 20; ++i) mv::frame_from(g, 3.0, 0);
+            const uint32_t heldAfter = mv::live_mirror_retired_for_tests();
+            const ULONG refsAfter = refs(otherDevice.Get());
+            const bool released = madeThere && heldNow > 0 && heldAfter == 0 && refsAfter == 1;
+            std::printf(
+                "d3d12 multiview gate live-mirror device change: made on the otherDevice=%d, retired then %u, after the "
+                "frames %u, its refs %lu -> %lu -> %s\n",
+                madeThere ? 1 : 0, heldNow, heldAfter, refsNow, refsAfter, released ? "PASS" : "CHECK");
+            check(released, "live mirror: another device's objects let go after the frames in flight, the device too");
+            std::printf(
+                "d3d12 multiview gate live-mirror device change control: before the frames, held=%u refs=%lu -> %s\n",
+                heldNow, refsNow, heldNow > 0 && refsNow > 1 ? "FAIL as it must" : "CHECK");
+            check(heldNow > 0 && refsNow > 1, "live mirror: the control: held while lists may use them");
+            const uint64_t d0 = mv::live_mirror_draws();
+            frames(0.5, 0.75, 32, 48, [&] { record(plain); });  // (made again on the game's device)
+            check(mv::live_mirror_draws() - d0 >= 6, "live mirror: drawn again on the game's device after the change");
+        } else {
+            // (D3D12 hands back the one device an adapter has: the change's own path, retiring our objects, taken
+            // without a device of its own; the otherDevice device's release isn't seen here)
+            mv::live_mirror_device_for_tests(nullptr);
+            const uint32_t heldNow = mv::live_mirror_retired_for_tests();
+            for (int i = 0; i < 20; ++i) mv::frame_from(g, 3.0, 0);
+            const uint32_t heldAfter = mv::live_mirror_retired_for_tests();
+            const bool released = heldNow > 0 && heldAfter == 0;
+            std::printf(
+                "d3d12 multiview gate live-mirror device change: one device an adapter here: retired %u, after the "
+                "frames in flight %u -> %s\n",
+                heldNow, heldAfter, released ? "PASS" : "CHECK");
+            check(released, "live mirror: retired objects let go after the frames in flight, not by count");
+            std::printf("d3d12 multiview gate live-mirror device change control: before the frames, held=%u -> %s\n",
+                        heldNow, heldNow > 0 ? "FAIL as it must" : "CHECK");
+            check(heldNow > 0, "live mirror: the control: held while lists may use them");
+            const uint64_t d0 = mv::live_mirror_draws();
+            frames(0.5, 0.75, 32, 48, [&] { record(plain); });  // (made again)
+            check(mv::live_mirror_draws() - d0 >= 6, "live mirror: drawn again after the objects were retired");
+        }
+    }
     // Each case that leaves the copy as the game gave it, live: nothing drawn, the copy as given, its reason said in a
     // new line (none for the mod not opted in). Control: the whole copy above, every condition met, drawn.
     struct Alone {

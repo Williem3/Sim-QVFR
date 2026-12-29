@@ -36,6 +36,7 @@ void set_live_read_fix(bool on);
 void set_live_mirror_fix(bool on);
 // Calls into the OpenXR runtime marked on their thread: d3d12_multiview.h's.
 void runtime_call(bool enter);
+int runtime_call_depth();  // (the tests: the marks on this thread now)
 // [experiment] ace_multiview_live_tile_fix, ace_multiview_live_tile_wipe (live): d3d12_multiview.h's.
 void set_live_tile_fix(bool on);
 void set_live_tile_wipe(bool on);
