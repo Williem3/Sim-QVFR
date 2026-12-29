@@ -9,6 +9,7 @@
 
 #include <utility>
 
+#include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
@@ -449,7 +450,8 @@ bool session_gone() {
         Sleep(10);
         maker = s->warpBuilt.load() != 1;
     }
-    for (const int64_t until = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000; !maker && clock_ns() < until;) {
+    for (const int64_t makerUntil = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000;
+         !maker && clock_ns() < makerUntil;) {
         Sleep(10);
         maker = s->warpBuilt.load() != 1;
     }
