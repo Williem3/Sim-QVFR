@@ -34,6 +34,7 @@ namespace w11 = framegen_paced::warp;
 
 // t0-t14, u0-u1 (warp_shader.h); t15-t17 the D3D12 block's: the reactive masks, the frame before's eye
 std::atomic<bool> beforeByPushForTests{false};  // (the tests' planted defect: set_before_by_push_for_tests)
+std::atomic<bool> beforeHeadOffForTests{false};                // (... set_before_head_term_off_for_tests)
 constexpr UINT kSrvs = 19, kUavs = 2, kTable = kSrvs + kUavs;  // (t18: the outer view's vectors, raw)
 constexpr UINT kTables = 512;                                  // ~36 frames of two eyes with a focus view each
 constexpr UINT kConstantUnit = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
@@ -292,6 +293,7 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
     k.hist[2] = (float)half_of(s.h);
     k.hist[3] = w11::kColourMismatch;
     rows(head.turn, k.hrot);
+    for (int r = 0; r < 3; ++r) k.hrot[r][3] = head.move[r];  // (read by the frame-before read only)
     std::memcpy(k.drift, s.drift, sizeof(s.drift));
     k.drift[3] = s.drift[0] || s.drift[1] || s.drift[2] ? 1.0f : 0.0f;
     k.look[0] = sharp ? 1.0f : 0.0f;
@@ -318,6 +320,7 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
     k.vecUnit[0] = s.outer.unit[0];
     k.vecUnit[1] = s.outer.unit[1];
     k.vecUnit[2] = beforeByPushForTests.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    k.vecUnit[3] = !s.outer.headInVectors && !beforeHeadOffForTests.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     return k;
 }
 
@@ -340,7 +343,10 @@ std::atomic<bool> reactiveOn{true}, fromBeforeOn{true};
 }  // namespace
 void set_before_by_push_for_tests(bool on) {
     beforeByPushForTests.store(on);
-}  // namespace
+}
+void set_before_head_term_off_for_tests(bool on) {
+    beforeHeadOffForTests.store(on);
+}
 void set_reactive(bool on) {
     if (reactiveOn.exchange(on) != on)
         logf("framegen paced d3d12: the warp's reactive mask %s (framegen_paced_d3d12_reactive=%d)",
