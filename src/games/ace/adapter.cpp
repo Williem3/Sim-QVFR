@@ -34,6 +34,10 @@ constexpr double kAssumedNearM = 0.1;
 class AceAdapter final : public simqvfr::games::GameAdapter {
 public:
     const simqvfr::games::GameInfo* info() const override { return &kGame; }
+    // AC Evo's frames may be paced by the D3D12 paced frame generator, with framegen_engine_d3d12=paced (default core):
+    // its begin, end and image calls come from one thread, its waits from any, on a DIRECT queue (recon:
+    // framegen/paced-d3d12-design).
+    bool framegen_paced_d3d12() const override { return true; }
 
     bool qvfr_start(const simqvfr::games::QvfrStart&) override {
         simqvfr::log_line("ace: the layer's views4 is not ACE's QVFR (the API path is): not started");

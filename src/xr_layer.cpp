@@ -21,6 +21,7 @@
 #include "layer/xr_clock.h"
 #include "layer/framegen_paced/engine.h"
 #include "layer/framegen_paced/hooks.h"
+#include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/implicit_start.h"
 #include "layer/layer.h"
 #include "layer/mirror.h"
@@ -504,7 +505,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     gipa(*instance, "xrDestroyActionSet", reinterpret_cast<PFN_xrVoidFunction*>(&d.DestroyActionSet));
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
     // The paced frame generator ([experiment] framegen_engine): in the runtime's place for everything above.
-    if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info())) {
+    if (ok && experiment.framegen && framegen_paced_d3d12::selected(live.ini.c_str(), game)) {
+        framegen_paced_d3d12::wrap_dispatch(d, read_live(live.ini.c_str()));
+    } else if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info())) {
         framegen_paced::wrap_dispatch(d, read_live(live.ini.c_str()));
         // The display's rate, for a change of refresh, only where the game enabled the extension itself.
         PFN_xrGetDisplayRefreshRateFB rate = nullptr;
