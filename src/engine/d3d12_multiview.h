@@ -898,7 +898,7 @@ void set_live_mask_fix(bool on);
 // by an index (dxil Options::screenReads: water, glass) land at the launch coordinates, as before that fix (no twin
 // made again). "d3d12 multiview: live read fix: in force: ..." once a frame has used it.
 void set_live_read_fix(bool on);
-// [experiment] ace_multiview_live_mirror_fix (live, 1 by default): while the eyes are live, the game's whole copy of a
+// [experiment] ace_multiview_live_mirror_fix (live, 0 by default): while the eyes are live, the game's whole copy of a
 // submitted swapchain image into a texture of its size (the desktop mirror) is replaced by a pass of ours that stretches
 // the live region over the whole; 0: the game's copy as given. "d3d12 multiview: live mirror fix: ..." lines
 // (live_mirror.cpp; "in force" on each change).
@@ -930,6 +930,7 @@ void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType);
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
 void live_mirror_own_heap_for_tests(bool on);  // (off: no heap of our own for a list without our tail, as before)
+uint64_t live_mirror_work_for_tests();         // (work past the key's check: none with the key 0)
 void live_mirror_any_hook_gen_for_tests(bool on);  // (the control: heaps taken as known though the hooks moved)
 bool state_hooks_for_tests(bool on);  // (the state hooks put in or taken out: lists begun before don't follow theirs)
 void live_mirror_opt_for_tests(bool on);  // (Options::liveMirror switched after early)

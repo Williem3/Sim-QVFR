@@ -124,7 +124,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLeaveOutDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_leave_out_dump", 0, ini) != 0;
     l.mvLiveMaskFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mask_fix", 1, ini) != 0;
     l.mvLiveReadFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_read_fix", 1, ini) != 0;
-    l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 1, ini) != 0;
+    l.mvLiveMirrorFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_mirror_fix", 0, ini) != 0;
     l.mvFocusHoldSize = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_hold_size", 1, ini) != 0;
     l.mvLivePatchAhead = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_patch_ahead", 0, ini) != 0;
     l.mvSkyEyeLog = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_log", 0, ini) != 0;

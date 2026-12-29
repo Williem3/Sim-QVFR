@@ -741,6 +741,23 @@ float4 main() : SV_Target { return c; })";
     mv::live_mirror_opt_for_tests(true);
     mv::set_live_mirror_fix(false);
     leftAlone("the key off", "in force: off (ace_multiview_live_mirror_fix=0", [&] { record(plain); }, targetRaw);
+    {   // The key at 0 (its default): nothing of the fix runs past its check (no write recorded, no copy looked at, no
+        // submission's lists looked up, so no heap or texture made), the game's copy as given. Control: the key at 1.
+        const uint64_t w0 = mv::live_mirror_work_for_tests();
+        frames(0.5, 0.75, 32, 48, [&] { record(plain); });
+        const uint64_t offWork = mv::live_mirror_work_for_tests() - w0;
+        const bool raw = targetRaw();
+        std::printf("d3d12 multiview gate live-mirror key 0: work past the check %llu, the copy as given %d -> %s\n",
+                    static_cast<unsigned long long>(offWork), raw ? 1 : 0, offWork == 0 && raw ? "PASS" : "CHECK");
+        check(offWork == 0 && raw, "live mirror: the key at 0: nothing of the fix runs, the copy goes as given");
+        mv::set_live_mirror_fix(true);
+        const uint64_t w1 = mv::live_mirror_work_for_tests();
+        frames(0.5, 0.75, 32, 48, [&] { record(plain); });
+        const uint64_t onWork = mv::live_mirror_work_for_tests() - w1;
+        std::printf("d3d12 multiview gate live-mirror key 0 control: the key at 1, work %llu -> %s\n",
+                    static_cast<unsigned long long>(onWork), onWork > 0 ? "FAIL as it must" : "CHECK");
+        check(onWork > 0, "live mirror: the control: the key at 1 runs the fix");
+    }
     mv::set_live_mirror_fix(true);
     Rec inRuntime = plain;
     inRuntime.runtime = true;

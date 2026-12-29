@@ -20,7 +20,8 @@ namespace impl {
 std::string live_name_copy(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y,
                            const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box);  // (live_passes.cpp)
 
-std::atomic<bool> liveMirrorFix{true};
+std::atomic<bool> liveMirrorFix{false};        // ([experiment] ace_multiview_live_mirror_fix: 0 by default)
+std::atomic<uint64_t> liveMirrorWork{0};       // (the tests: work past the key's check, nothing with it at 0)
 std::atomic<bool> liveMirrorKeepState{false};  // (the tests' control: our compute state left bound)
 std::atomic<bool> liveMirrorOwnHeap{true};     // (the tests' control off: no heap of our own, as before)
 std::atomic<bool> liveMirrorAnyHookGen{false};  // (the tests' control: heaps taken as known though the hooks moved)
@@ -274,6 +275,7 @@ bool runtime_list(const void* list) {
 // The lists that recorded our pass and aren't submitted yet, and the one queue they go to.
 std::mutex queueLock;
 std::unordered_set<const void*> passLists;
+std::atomic<bool> passListsAny{false};    // (none: a submission takes no lock)
 ID3D12CommandQueue* passQueue = nullptr;  // (identity only)
 std::atomic<bool> twoQueues{false};
 // The queue check starts again (a new session, another device): "for the session" holds.
@@ -308,6 +310,7 @@ void live_image_written(List* l, ListState& s, ID3D12Resource* image) {
     if (!opts.liveEyes || !opts.liveMirror || !liveMirrorFix.load(std::memory_order_relaxed) || ownCalls ||
         runtimeCalls || runtime_list(l))
         return;
+    liveMirrorWork.fetch_add(1, std::memory_order_relaxed);
     LiveEyes le;
     const bool armed = liveArmed.load(std::memory_order_relaxed);
     live_list(s, le);  // (the writing list's region: latched by its work, the game's)
@@ -364,8 +367,10 @@ void live_mirror_list_made(const void* list) {
         runtimeLists.erase(list);  // (an address the game's list took again)
 }
 void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
-    if (!opts.liveMirror) return;
+    if (!opts.liveMirror || !passListsAny.load(std::memory_order_relaxed)) return;
+    liveMirrorWork.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> guard(queueLock);
+    passListsAny.store(!passLists.empty(), std::memory_order_relaxed);
     if (passLists.empty()) return;
     for (UINT i = 0; i < n; ++i) {
         if (!passLists.erase(cmds[i])) continue;
@@ -409,6 +414,7 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
     if (ownCalls || !opts.liveEyes || !opts.liveMirror || src->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
         !liveMirrorFix.load(std::memory_order_relaxed) || !chain_image(src->pResource))
         return false;
+    liveMirrorWork.fetch_add(1, std::memory_order_relaxed);
     LiveMirrorCopy c;
     c.mirrorSource = true;
     c.inRuntimeCall = runtimeCalls > 0;
@@ -554,6 +560,7 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
         std::lock_guard<std::mutex> q(queueLock);
         if (passLists.size() > 256) passLists.clear();
         passLists.insert(l);
+        passListsAny.store(true, std::memory_order_relaxed);
     }
     static std::atomic<uint64_t> drewSaid{0};  // (once a region and heap way)
     if (const uint64_t key = live_pack(le) ^ (ownHeap ? 1ull << 63 : 0); drewSaid.exchange(key) != key) {
@@ -581,6 +588,9 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
 
 void set_live_mirror_fix(bool on) {
     impl::liveMirrorFix.store(on, std::memory_order_relaxed);
+}
+uint64_t live_mirror_work_for_tests() {
+    return impl::liveMirrorWork.load(std::memory_order_relaxed);
 }
 void live_mirror_any_hook_gen_for_tests(bool on) {
     impl::liveMirrorAnyHookGen.store(on, std::memory_order_relaxed);

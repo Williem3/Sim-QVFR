@@ -383,7 +383,7 @@ struct LiveSettings {
     bool mvLiveReadFix = true;  // [experiment] ace_multiview_live_read_fix (live, 1: on; mv12::set_live_read_fix)
     bool mvLivePatchAhead = false;  // [experiment] ace_multiview_live_patch_ahead (live, 0: off)
     bool mvFocusHoldSize = true;    // [experiment] ace_multiview_focus_hold_size (live; once a mod reads the next size)
-    bool mvLiveMirrorFix = true;  // [experiment] ace_multiview_live_mirror_fix (live, 1: on; mv12::set_live_mirror_fix)
+    bool mvLiveMirrorFix = false;   // [experiment] ace_multiview_live_mirror_fix (live, 0 by default; 1: on)
     bool mvSkyEyeLog = false;   // [experiment] ace_multiview_sky_eye_log (at launch, 0: off; mv12::set_sky_eye_log)
     bool mvSkyEyeFix = false;   // [experiment] ace_multiview_sky_eye_fix (live, 0: off; mv12::set_sky_eye_fix)
     bool mvLiveTileFix = true;  // [experiment] ace_multiview_live_tile_fix (live, 1: on; mv12::set_live_tile_fix)
