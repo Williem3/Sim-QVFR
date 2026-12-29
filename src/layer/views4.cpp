@@ -631,6 +631,15 @@ void replay_compose() {
     float regionX = 1, regionY = 1, eyeX = 1, eyeY = 1;
     images->eye_region(regionX, regionY);
     live_tag_shares(quad.v4Tag, regionX, regionY, eyeX, eyeY);
+    if (eyeX != regionX || eyeY != regionY) {  // (the tag and the frame's shares apart: a held image, a resize)
+        static uint64_t apart = 0;
+        if (++apart <= 5 || apart % 600 == 0)
+            logf(
+                "replay compose: the image's live tag %ux%u (%.3f x %.3f of %ux%u) and the frame's shares %.3f x %.3f "
+                "disagree (%llu composed frame(s) so far): the eyes read by the tag",
+                quad.v4Tag.w, quad.v4Tag.h, eyeX, eyeY, quad.v4Tag.launchW, quad.v4Tag.launchH, regionX, regionY,
+                static_cast<unsigned long long>(apart));
+    }
     ID3D12Resource* app = quad.appImages[quad.appAcquired];
     EyeComposition eyes[2] = {};
     const HelmetSettings& helmet = helmetSettings;

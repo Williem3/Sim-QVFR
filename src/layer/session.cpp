@@ -1047,8 +1047,12 @@ XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSw
     }
     if (XR_SUCCEEDED(r) && (experiment.views4Compose || experiment.replayCompose)) {
         std::lock_guard guard(quad.mutex);
-        if (swapchain == quad.appChain)
+        if (swapchain == quad.appChain) {
             quad.appAcquired = *index;
+            // (its live tag from an earlier frame no longer trusted: only this frame's final pass sets it again)
+            if (experiment.replayCompose && *index < quad.appImages.size())
+                mv12::image_tag_acquired(quad.appImages[*index]);
+        }
     }
     return r;
 }

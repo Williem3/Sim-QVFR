@@ -8,6 +8,7 @@
 #include "../src/games/adapter.h"
 #include "../src/games/ace/game.h"
 #include "../src/quad/frame_records.h"
+#include "engine/d3d12_multiview.h"
 
 #include <atomic>
 #include <chrono>
@@ -571,7 +572,7 @@ std::vector<uint8_t> read_back(ID3D12Resource* image, UINT& pitch) {
 XrCompositionLayerDepthInfoKHR aceDepth[2] = {{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
                                               {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
 XrResult game_api_frame(XrSwapchain chain, uint32_t eyeW, uint32_t eyeH, uint32_t liveW, uint32_t liveH,
-                        bool release = true) {
+                        bool release = true, const std::function<void(ID3D12Resource*)>& afterAcquire = {}) {
     using namespace simqvfr;
     using namespace simqvfr::layer;
     XrFrameState state{XR_TYPE_FRAME_STATE};
@@ -586,6 +587,7 @@ XrResult game_api_frame(XrSwapchain chain, uint32_t eyeW, uint32_t eyeH, uint32_
     if (release) {
         uint32_t index = 0;
         layerAcquireSwapchainImage(chain, nullptr, &index);
+        if (afterAcquire) afterAcquire(chain_of(chain)->images[index].Get());  // (the core's final pass, as it tags)
         const float magenta[4] = {1, 0, 1, 1}, colors[2][4] = {{1, 0, 0, 1}, {0, 0, 1, 1}};
         D3D12_RENDER_TARGET_VIEW_DESC v = {};
         v.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -883,6 +885,51 @@ void replay_uncomposed_checks(const std::function<void(bool, const char*)>& chec
     std::printf("quad flow gate uncomposed same-shares: %zu bytes, identical %d -> %s\n", tagged.size(), sameOk ? 1 : 0,
                 sameOk ? "PASS" : "CHECK");
     check(sameOk, "uncomposed: the tag at the frame's own shares composes the same bytes as before");
+
+    // A launch-size tag with the frame's shares below 1 on a composed frame: the frame's shares, as before (the same
+    // bytes as no tag at all).
+    fakeFocus.fx = 0.6f, fakeFocus.fy = 0.6f;
+    views4_live_tag_for_tests(true, whole);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 43);
+    std::vector<uint8_t> launchTagged, untaggedBytes;
+    if (rt.submittedChain == quad.outChain)
+        launchTagged = read_back(output_chain(quad.outChain, "launch tag").images[rt.submittedImage].Get(), pitchA);
+    views4_live_tag_for_tests(true, none);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 43);
+    if (rt.submittedChain == quad.outChain)
+        untaggedBytes = read_back(output_chain(quad.outChain, "launch tag").images[rt.submittedImage].Get(), pitchB);
+    const bool launchOk = !launchTagged.empty() && launchTagged == untaggedBytes;
+    std::printf("quad flow gate uncomposed launch-tag: shares 0.6 x 0.6, the same bytes as no tag %d -> %s\n",
+                launchOk ? 1 : 0, launchOk ? "PASS" : "CHECK");
+    check(launchOk, "uncomposed: a launch-size tag never overrides the frame's shares on a composed frame");
+
+    // The core's own tag (mv12::image_live_tag) through the layer's acquire: set by "its final pass" after ACE's
+    // acquire, no focus image: the eyes alone. Set before the acquire (an earlier frame's) and the image drawn whole:
+    // not trusted, ACE's layer as given. Control: the core's rules off: the old tag trusted over the whole image.
+    views4_live_tag_for_tests(false, none);
+    fakeFocus.have = false;
+    const auto tagNow = [&](ID3D12Resource* img) { mv12::image_live_tag_set_for_tests(img, 48, 48, eyeW, eyeH); };
+    game_api_frame(ace, eyeW, eyeH, 48, 48, true, tagNow);
+    const bool coreAlone = rt.submittedChain == quad.outChain && quad.v4EyesAlone;
+    for (auto& img : chain_of(ace)->images) mv12::image_live_tag_set_for_tests(img.Get(), 48, 48, eyeW, eyeH);
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool coreOld = ace_as_given(true);
+    std::printf(
+        "quad flow gate uncomposed core-tag: after the acquire, eyes alone %d; an earlier frame's over a "
+        "whole image, ACE's layer as given %d -> %s\n",
+        coreAlone ? 1 : 0, coreOld ? 1 : 0, coreAlone && coreOld ? "PASS" : "CHECK");
+    check(coreAlone && coreOld, "uncomposed: the core's tag trusted only from this frame's final pass");
+    mv12::live_tag_rules_for_tests(true);
+    for (auto& img : chain_of(ace)->images) mv12::image_live_tag_set_for_tests(img.Get(), 48, 48, eyeW, eyeH);
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool oldCropped = rt.submittedChain == quad.outChain && quad.v4EyesAlone;
+    mv12::live_tag_rules_for_tests(false);
+    std::printf(
+        "quad flow gate uncomposed core-tag control: rules off, a whole image cropped to the old tag %d -> %s\n",
+        oldCropped ? 1 : 0, oldCropped ? "FAIL as it must" : "CHECK");
+    for (auto& img : chain_of(ace)->images) mv12::image_tag_acquired(img.Get());
     check(rt.violations == 0, "uncomposed: runtime rules held");
 
     views4_live_tag_for_tests(false, none);

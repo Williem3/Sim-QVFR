@@ -768,6 +768,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     grp_flush(l, kGrpCopy);
     ei_cut(state_of(l), kEiCutWrite);
     if (opts.liveEyes) live_written(state_of(l), dst, 0, UINT64_MAX);  // (a buffer: our copies of it made again)
+    if (opts.liveEyes) live_image_written_tag(dst, 2, "a whole copy into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
     if (ghostProbeOn.load(std::memory_order_relaxed))
         ghost_clear_seen(l, state_of(l), dst, kClearCopyResource, 0, nullptr);

@@ -23,9 +23,10 @@ inline void live_tag_rect(const LiveTag& t, uint32_t eye, int32_t (&r)[4]) {
     r[3] = static_cast<int32_t>(t.h);
 }
 
-// The shares the compositor reads each eye by: the tag's when the image has one, else the frame's (eye_region).
+// The shares the compositor reads each eye by: the tag's when the image was drawn below its launch size, else the
+// frame's (eye_region) as before: a launch-size tag never overrides them.
 inline void live_tag_shares(const LiveTag& t, float regionX, float regionY, float& fx, float& fy) {
-    if (t.known)
+    if (t.below())
         fx = t.fx(), fy = t.fy();
     else
         fx = regionX, fy = regionY;

@@ -292,24 +292,86 @@ std::atomic<bool> unlatchedForTests{false};  // (the tests: the writing list's r
 SRWLOCK imageLock = SRWLOCK_INIT;
 std::unordered_map<const void*, LiveImageRegion> imageRegions;
 
-// Each swapchain image's live tag (live_final_tag): its region (0, 0 the launch size) and the frame it was set in.
+// Each swapchain image's live tag (live_final_tag): its region (0, 0 the launch size), the frame it was set in,
+// whether it is still trusted (a final pass seen since the image's acquire, nothing written over it since) and whether
+// that pass was a live one (later full-screen passes in the same acquire don't change it then).
+struct ImageTag {
+    LiveEyes le;
+    uint64_t frame = 0;
+    bool trusted = false, liveFinal = false;
+};
 SRWLOCK tagLock = SRWLOCK_INIT;
-std::unordered_map<const void*, LiveImageRegion> imageTags;
-void tag_set(const void* image, const LiveEyes& le, const char* why) {
-    LiveImageRegion r;
-    r.le = le, r.frame = frames.load(std::memory_order_relaxed);
-    bool changed = false;
-    AcquireSRWLockExclusive(&tagLock);
-    if (imageTags.size() > 64) imageTags.clear();
-    LiveImageRegion& at = imageTags[image];
-    changed = at.le.w != le.w || at.le.h != le.h;
-    at = r;
-    ReleaseSRWLockExclusive(&tagLock);
-    static std::atomic<int> tagSaid{0};
-    if (changed && tagSaid.fetch_add(1, std::memory_order_relaxed) < 32)
-        logf("d3d12 multiview: live eyes: the swapchain image %p tagged %s (%ux%u an eye of %ux%u): %s",
-             const_cast<void*>(image), le.on() ? "at the live size" : "at the launch size", le.on() ? le.w : le.launchW,
+std::unordered_map<const void*, ImageTag> imageTags;
+std::atomic<bool> tagRulesOff{false};  // (the tests' control: the acquire and same-acquire rules off)
+bool tag_fresh(uint64_t at, uint64_t now) {
+    return now >= at && now - at <= 1;  // (this frame's or the last's: a list recorded across the frame's edge)
+}
+// The final passes' decisions as runs (one line when a run ends; short runs counted into the next line).
+struct TagRun {
+    std::mutex lock;
+    uint32_t w = UINT32_MAX, h = 0, launchW = 0, launchH = 0;
+    uint64_t passes = 0, shortRuns = 0;
+    const char* why = nullptr;
+} tagRun;
+void tag_run_note(const LiveEyes& le, const char* why) {
+    std::lock_guard<std::mutex> guard(tagRun.lock);
+    if (tagRun.w == le.w && tagRun.h == le.h && tagRun.launchW == le.launchW) {
+        ++tagRun.passes;
+        return;
+    }
+    if (tagRun.w != UINT32_MAX) {
+        if (tagRun.passes < 30) {
+            ++tagRun.shortRuns;
+        } else {
+            logf(
+                "d3d12 multiview: live eyes: %llu final pass(es) tagged their swapchain image %s %ux%u (an eye of "
+                "%ux%u; %s), %llu shorter run(s) before; now %ux%u (%s)",
+                static_cast<unsigned long long>(tagRun.passes), tagRun.w ? "at the live size" : "at the launch size",
+                tagRun.w ? tagRun.w : tagRun.launchW, tagRun.w ? tagRun.h : tagRun.launchH, tagRun.launchW,
+                tagRun.launchH, tagRun.why, static_cast<unsigned long long>(tagRun.shortRuns), le.w ? le.w : le.launchW,
+                le.w ? le.h : le.launchH, why);
+            tagRun.shortRuns = 0;
+        }
+    } else {
+        logf("d3d12 multiview: live eyes: the first final pass tags its swapchain image %s %ux%u (an eye of %ux%u): %s",
+             le.on() ? "at the live size" : "at the launch size", le.on() ? le.w : le.launchW,
              le.on() ? le.h : le.launchH, le.launchW, le.launchH, why);
+    }
+    tagRun.w = le.w, tagRun.h = le.h, tagRun.launchW = le.launchW, tagRun.launchH = le.launchH;
+    tagRun.passes = 1, tagRun.why = why;
+}
+// (under tagLock) the table's entry for `image`; the table emptied, said, if it ever holds 64 images.
+ImageTag& tag_entry(const void* image) {
+    if (imageTags.size() >= 64 && !imageTags.count(image)) {
+        imageTags.clear();
+        static std::atomic<uint64_t> emptied{0};
+        const uint64_t n = ++emptied;
+        if (n <= 4 || n % 100 == 0)
+            logf(
+                "d3d12 multiview: live eyes: the swapchain images' tag table held 64 images: emptied (%llu time(s)): "
+                "their frames go out as before until their next final pass",
+                static_cast<unsigned long long>(n));
+    }
+    return imageTags[image];
+}
+// A write over the image after its final pass: its tag no longer trusted (the old behaviour for it). Said once a
+// reason.
+void tag_untrust(const void* image, int reason, const char* what) {
+    if (tagRulesOff.load(std::memory_order_relaxed)) return;
+    bool was = false;
+    AcquireSRWLockExclusive(&tagLock);
+    const auto it = imageTags.find(image);
+    if (it != imageTags.end()) {
+        was = it->second.trusted && it->second.le.on();
+        it->second.trusted = it->second.liveFinal = false;
+    }
+    ReleaseSRWLockExclusive(&tagLock);
+    static std::atomic<uint32_t> untrustSaid{0};
+    if (was && !(untrustSaid.fetch_or(1u << reason) & (1u << reason)))
+        logf(
+            "d3d12 multiview: live eyes: the swapchain image %p's live tag no longer trusted: %s (its frame goes out "
+            "as before, said once)",
+            const_cast<void*>(image), what);
 }
 
 bool chain_image(const void* r) {
@@ -380,33 +442,73 @@ void live_final_tag(ListState& s) {
     static std::atomic<uint64_t> scaledAtFinal{0};
     const uint64_t scaled = liveScaledPasses.load(std::memory_order_relaxed);
     const bool ran = scaledAtFinal.exchange(scaled, std::memory_order_relaxed) != scaled;
-    LiveEyes launch = le;
-    launch.w = launch.h = 0;
-    tag_set(s.finalTarget.resource, liveNow && ran ? le : launch,
-            liveNow && ran ? "its final pass by a live list, its eyes scaled"
-            : liveNow      ? "its final pass by a live list, no eye pass scaled since the last"
-                           : "its final pass at the launch size");
+    LiveEyes put = le;
+    if (!(liveNow && ran)) put.w = put.h = 0;
+    const char* why = liveNow && ran ? "its final pass by a live list, its eyes scaled"
+                      : liveNow      ? "its final pass by a live list, no eye pass scaled since the last"
+                                     : "its final pass at the launch size";
+    bool kept = false;
+    AcquireSRWLockExclusive(&tagLock);
+    ImageTag& at = tag_entry(s.finalTarget.resource);
+    if (at.trusted && at.liveFinal && !tagRulesOff.load(std::memory_order_relaxed)) {
+        kept = !put.on();  // (a further full-screen pass into it in the same acquire: the live tag stands)
+    }
+    if (!kept) {
+        at.le = put;
+        at.frame = frames.load(std::memory_order_relaxed);
+        at.trusted = true;
+        at.liveFinal = put.on();
+    }
+    ReleaseSRWLockExclusive(&tagLock);
+    if (kept) {
+        static std::atomic<uint64_t> keptN{0};
+        const uint64_t n = ++keptN;
+        if (n == 1 || n % 3600 == 0)
+            logf(
+                "d3d12 multiview: live eyes: a further full-screen pass into the swapchain image %p after its live "
+                "final pass (%s): its live tag kept (%llu such passes)",
+                static_cast<void*>(s.finalTarget.resource), why, static_cast<unsigned long long>(n));
+        return;
+    }
+    tag_run_note(put, why);
 }
 void live_image_whole(List* l, ListState& s, ID3D12Resource* image) {
     if (!opts.liveEyes || ownCalls || !image || runtimeCalls || runtime_list(l)) return;
     LiveEyes le;
     if (live_list(s, le) && le.on()) return;  // (a live list's write: the final pass's tag stands)
-    LiveImageRegion r;
-    AcquireSRWLockShared(&tagLock);
+    bool untrusted = false;
+    AcquireSRWLockExclusive(&tagLock);  // (read and write under one hold)
     const auto it = imageTags.find(image);
-    const bool liveNow = it != imageTags.end() && it->second.le.on();
-    if (liveNow) r = it->second;
-    ReleaseSRWLockShared(&tagLock);
-    if (!liveNow) return;  // (nothing to set back)
-    LiveEyes launch = r.le;
-    launch.w = launch.h = 0;
-    tag_set(image, launch, "written by a list at the launch size");
+    if (it != imageTags.end() && it->second.trusted && it->second.le.on() && !it->second.liveFinal &&
+        !tagRulesOff.load(std::memory_order_relaxed)) {
+        it->second.trusted = false;  // (a launch-size draw over a live tag not from this acquire's final pass)
+        untrusted = true;
+    }
+    ReleaseSRWLockExclusive(&tagLock);
+    static std::atomic<bool> wholeSaid{false};
+    if (untrusted && !wholeSaid.exchange(true))
+        logf(
+            "d3d12 multiview: live eyes: the swapchain image %p's live tag no longer trusted: drawn by a list at the "
+            "launch size (its frame goes out as before, said once)",
+            static_cast<void*>(image));
 }
 void live_image_copied_tag(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst) {
-    if (!opts.liveEyes || !dst || !dst->pResource || !liveArmed.load(std::memory_order_relaxed) ||
+    (void)l, (void)s;
+    if (!opts.liveEyes || !dst || !dst->pResource || ownCalls || !liveArmed.load(std::memory_order_relaxed) ||
         !chain_image(dst->pResource))
         return;
-    live_image_whole(l, s, dst->pResource);
+    tag_untrust(dst->pResource, 0, "a copy into it");
+}
+void live_image_written_tag(ID3D12Resource* image, int reason, const char* what) {
+    if (!opts.liveEyes || !image || ownCalls || runtimeCalls || !liveArmed.load(std::memory_order_relaxed) ||
+        !chain_image(image))
+        return;
+    tag_untrust(image, reason, what);
+}
+void live_tags_forget(const void* image) {
+    AcquireSRWLockExclusive(&tagLock);
+    imageTags.erase(image);
+    ReleaseSRWLockExclusive(&tagLock);
 }
 bool live_image_region(const void* image, LiveImageRegion& out) {
     AcquireSRWLockShared(&imageLock);
@@ -700,15 +802,35 @@ void runtime_call(bool enter) {
 bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH) {
     w = h = launchW = launchH = 0;
     if (!image) return false;
-    impl::LiveImageRegion r;
+    impl::ImageTag t;
     AcquireSRWLockShared(&impl::tagLock);
     const auto it = impl::imageTags.find(image);
     const bool found = it != impl::imageTags.end();
-    if (found) r = it->second;
+    if (found) t = it->second;
     ReleaseSRWLockShared(&impl::tagLock);
-    if (!found) return false;
-    w = r.le.w, h = r.le.h, launchW = r.le.launchW, launchH = r.le.launchH;
+    // (only a tag its final pass set for this acquire, this frame or the last: in doubt, the old behaviour)
+    if (!found || !t.trusted || !impl::tag_fresh(t.frame, impl::frames.load(std::memory_order_relaxed))) return false;
+    w = t.le.w, h = t.le.h, launchW = t.le.launchW, launchH = t.le.launchH;
     return true;
+}
+void image_tag_acquired(const void* image) {
+    if (!image || impl::tagRulesOff.load(std::memory_order_relaxed)) return;
+    AcquireSRWLockExclusive(&impl::tagLock);
+    const auto it = impl::imageTags.find(image);
+    if (it != impl::imageTags.end()) it->second.trusted = it->second.liveFinal = false;
+    ReleaseSRWLockExclusive(&impl::tagLock);
+}
+void live_tag_rules_for_tests(bool off) {
+    impl::tagRulesOff.store(off, std::memory_order_relaxed);
+}
+void image_live_tag_set_for_tests(const void* image, uint32_t w, uint32_t h, uint32_t launchW, uint32_t launchH) {
+    AcquireSRWLockExclusive(&impl::tagLock);
+    impl::ImageTag& t = impl::tag_entry(image);
+    t.le.launchW = launchW, t.le.launchH = launchH, t.le.w = w, t.le.h = h;
+    t.frame = impl::frames.load(std::memory_order_relaxed);
+    t.trusted = true;
+    t.liveFinal = t.le.on();
+    ReleaseSRWLockExclusive(&impl::tagLock);
 }
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h) {
     impl::LiveImageRegion r;
