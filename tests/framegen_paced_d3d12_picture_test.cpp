@@ -3,7 +3,8 @@
 // - the lease on real ring entries: a copy goes past a leased one, none free when all are, free again once the reader's
 //   fence passes, all let go at the session's end; an entry written again after it was handed is refused (control: that
 //   check off);
-// - whatever else the picture decides per frame, in the sections below.
+// - generated frames that could not be drawn: a passing cause (inputs missing, a ring in use) pauses the warp and it
+//   is tried again; a fault (a format the warp can't use) ends it for the session;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
@@ -14,20 +15,88 @@
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
+#include "layer/framegen_paced_d3d12/picture.h"
+#include "layer/framegen_paced_d3d12/state.h"
+#include "log.h"
 #include "test_util.h"
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 namespace mv12 = simqvfr::mv12;
+namespace fg = simqvfr::layer::framegen_paced_d3d12;
 constexpr const char* kName = "framegen_paced_d3d12_picture";
 
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12Fence> fence;
+ComPtr<ID3D12CommandQueue> queue;
+ComPtr<ID3D12CommandAllocator> allocator;
+ComPtr<ID3D12GraphicsCommandList> list;
+uint64_t fenceValue = 0;
+size_t logStart = 0;
+
+// The debug layer's errors since the last call.
+int debug_errors() {
+    ComPtr<ID3D12InfoQueue> q;
+    if (FAILED(device.As(&q))) return 0;
+    int errors = 0;
+    for (UINT64 i = 0, count = q->GetNumStoredMessages(); i < count; ++i) {
+        SIZE_T size = 0;
+        q->GetMessage(i, nullptr, &size);
+        std::string b(size, '\0');
+        auto* m = reinterpret_cast<D3D12_MESSAGE*>(b.data());
+        if (SUCCEEDED(q->GetMessage(i, m, &size)) &&
+            (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
+            if (errors < 3) std::printf("     debug layer: %s\n", m->pDescription);
+            ++errors;
+        }
+    }
+    q->ClearStoredMessages();
+    return errors;
+}
+
+// The list begun, then sent and waited for: the fence value it was sent with.
+void begin() {
+    allocator->Reset();
+    list->Reset(allocator.Get(), nullptr);
+}
+uint64_t send() {
+    list->Close();
+    ID3D12CommandList* lists[1] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(fence.Get(), ++fenceValue);
+    while (fence->GetCompletedValue() < fenceValue) Sleep(1);
+    return fenceValue;
+}
+
+ComPtr<ID3D12Resource> texture(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags,
+                               D3D12_RESOURCE_STATES state, uint32_t slices = 1) {
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = (UINT16)slices;
+    d.MipLevels = 1;
+    d.Format = f;
+    d.SampleDesc.Count = 1;
+    d.Flags = flags;
+    ComPtr<ID3D12Resource> r;
+    device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r));
+    return r;
+}
+int count_in_log(const std::string& text) {
+    const std::string log = read_text(simqvfr::log_file()).substr(logStart);
+    int c = 0;
+    for (size_t at = 0; (at = log.find(text, at)) != std::string::npos; at += text.size()) ++c;
+    return c;
+}
 
 void gate(const char* name, bool ok, const std::string& values, const char* why) {
     char what[512];
@@ -118,6 +187,95 @@ void lease_ring() {
     mv12::set_framegen_for_tests(false);
 }
 
+// A stand-in chain of one 64 x 48 image, `format` its swapchain's, and a frame whose eye 0 is all of it.
+struct OneEye {
+    fg::Chain chain;
+    std::vector<fg::PictureUse> uses;
+    ComPtr<ID3D12Resource> motion, depth, real;
+    OneEye(DXGI_FORMAT format, bool vectors) {
+        chain.format = format;
+        chain.width = 64, chain.height = 48;
+        chain.images.resize(1);
+        chain.images[0].res = texture(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET);
+        real = texture(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                       D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (vectors) {
+            motion = texture(32, 24, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            depth = texture(32, 24, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        uses.push_back({&chain, 0});
+    }
+    void into(fg::FramePicture& p) const {
+        const float tan[4] = {-1, 1, 1, -1};
+        fg::warp12::EyeSource& e = p.eye[0];
+        e.colour = chain.images[0].res.Get();
+        e.w = 64, e.h = 48;
+        std::memcpy(e.tan, tan, sizeof(tan));
+        e.outer.motion = motion.Get();
+        e.outer.depth = depth.Get();
+        e.outer.w = 32, e.outer.h = 24;
+        std::memcpy(e.outer.tan, tan, sizeof(tan));
+        std::memcpy(e.outer.prevTan, tan, sizeof(tan));
+        p.eyeUse[0] = 0;
+        p.moves = true;
+    }
+};
+
+// Three generated frames in a row not drawn, each in a list of its own, from `slot` on: the slots' draws asked after.
+struct Failed {
+    bool brokenAfter = false, drawsInPause = true, drawsAfter = false;
+    int drawn = 0;
+};
+Failed fail_three(fg::SessionPicture& sp, const OneEye& one, int64_t slot) {
+    fg::FramePicture p;
+    one.into(p);
+    Failed f;
+    for (int i = 0; i < 3; ++i) {
+        begin();
+        f.drawn += fg::record_moved(sp, list.Get(), p, one.uses, 0, one.real.Get(), 1, 0.5f);
+        const uint64_t value = send();
+        fg::picture_submitted(sp, p, fence.Get(), value, 0, 1, 0.5f, slot + i);
+    }
+    bool draw = false;
+    f.brokenAfter = sp.broken;
+    fg::picture_fraction(sp, p, slot + 3, slot + 2, slot, 11'000'000, 0, draw);
+    f.drawsInPause = draw;
+    fg::picture_fraction(sp, p, slot + 200, slot + 199, slot + 197, 11'000'000, 0, draw);
+    f.drawsAfter = draw;
+    return f;
+}
+
+void draw_failures() {
+    printf(" generated frames not drawn\n");
+    const int logs = count_in_log("then generated frames tried again");
+    {
+        fg::SessionPicture sp;
+        const OneEye noVectors(DXGI_FORMAT_R8G8B8A8_UNORM, false);  // a passing cause: no vectors this frame
+        const Failed f = fail_three(sp, noVectors, 1000);
+        const int said = count_in_log("then generated frames tried again") - logs;
+        gate("passing_cause",
+             !f.brokenAfter && !f.drawsInPause && f.drawsAfter && f.drawn == 0 && said == 1 && debug_errors() == 0,
+             "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_in_the_pause=" + n(f.drawsInPause) +
+                 " draws_after_it=" + n(f.drawsAfter) + " said=" + std::to_string(said),
+             "a passing cause ended the warp for the session, or it never paused or never came back");
+        fg::release_picture(sp);
+    }
+    {
+        fg::SessionPicture sp;
+        const OneEye badFormat(DXGI_FORMAT_R32G32_FLOAT, true);  // a fault: the image can't be viewed so
+        const Failed f = fail_three(sp, badFormat, 2000);
+        gate("fault",
+             f.brokenAfter && !f.drawsAfter && f.drawn == 0 && count_in_log("until the game restarts") >= 1 &&
+                 debug_errors() == 0,
+             "drawn=" + n(f.drawn) + " broken=" + n(f.brokenAfter) + " draws_later=" + n(f.drawsAfter),
+             "a fault that stays was tried again, or not said");
+        fg::release_picture(sp);
+    }
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -132,6 +290,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(false, "a WARP device");
         return test_result();
     }
+    std::printf("debug layer: %s\n", debug ? "on" : "not installed");
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list));
+    list->Close();
+    logStart = read_text(simqvfr::log_file()).size();
     lease_ring();
+    draw_failures();
     return test_result();
 }

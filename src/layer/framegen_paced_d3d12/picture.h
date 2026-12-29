@@ -76,6 +76,7 @@ struct CopySlot {
 struct PictureCounts {
     uint64_t frames = 0, ready = 0, leased = 0, copied = 0, copyFailed = 0;  // game frames; their inputs
     uint64_t drawn = 0, failed = 0, generated = 0, back = 0;                 // eyes; pictures (moved back)
+    uint64_t backoffs = 0;  // times the warp paused for a passing cause
     double warpGpuMs = 0;                                                    // of the submissions that warped
     uint64_t warpSubmissions = 0;
 };
@@ -113,8 +114,13 @@ struct SessionPicture {
         XrSpace space = XR_NULL_HANDLE;
         XrVector3f at[2] = {};
     } eyes[8];
-    int drawFailsRow = 0;
-    bool broken = false;
+    // Failures of the eyes not drawn in the list being recorded; in a row, by kind (moves.cpp picture_submitted).
+    warp12::Failure frameFailure = warp12::Failure::None;
+    const char* frameFailWhy = "";
+    int faultsRow = 0, passingRow = 0;
+    int64_t backoffUntil = 0;  // a passing cause: no warp before this slot
+    int backoffLogs = 0;
+    bool broken = false;         // a fault: no warp until the game restarts
     std::unique_ptr<Dump> dump;  // framegen_paced_dump's, once
 };
 
@@ -184,10 +190,12 @@ float drift_eyes(SessionPicture& sp, FramePicture& p, int64_t due, int64_t slot)
 // The kept projection layer's eye poses: moved by the drift the picture was drawn with, or (`moved` false) as the game
 // drew them. The runtime turns the picture from there.
 void place_eyes(FramePicture& p, Kept& kept, bool moved);
-// The list that read the frame was sent: done once `ours` reaches `value` (0: not sent). `moved` / `failed`: its eyes
-// warped and not (the latter copied as the game drew them), by `fraction`. Also writes a finished dump.
+// The list that read the frame was sent in `slot`: done once `ours` reaches `value` (0: not sent). `moved` / `failed`:
+// its eyes warped and not (the latter copied as the game drew them), by `fraction`. Three failures in a row: a fault
+// (warp.h Failure) ends the warp for the session; a passing cause pauses it for a while, then it is tried again. Also
+// writes a finished dump.
 void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, uint64_t value, int moved, int failed,
-                       float fraction);
+                       float fraction, int64_t slot);
 // A submission that warped took `gpuMs` on the GPU (our queue's timestamps), for the second's line.
 void picture_gpu(SessionPicture& sp, double gpuMs);
 // The second's line ("framegen paced d3d12: picture: ..."), under no engine lock.
