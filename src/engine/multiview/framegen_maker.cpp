@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/resource_guard.h"
@@ -21,12 +23,23 @@ FgMaker::State FgMaker::want(SizeKey key, const FgRingFormats& f, uint64_t frame
         if (ok_) {
             in = std::move(made_);
             swap = true;
+            retryMs_ = kRetryFirstMs;
+        } else {
+            retryAtMs_ = GetTickCount64() + retryMs_;  // (asked again then, doubling)
+            retryMs_ = std::min(retryMs_ * 2, kRetryMaxMs);
         }
         made_ = FgRingSet{};
         if (plan_.made(making_, ok_)) start(plan_.to_make(), f);
     }
-    // The ring let go before is read no more: the next size may be made.
-    if (plan_.letting_go() && frame >= letGoUntil_) {
+    // A size that couldn't be made: asked again once its time came.
+    if (plan_.failed() && retryAtMs_ && GetTickCount64() >= retryAtMs_) {
+        plan_.forget_failed();
+        failSaid = false;
+        retryAtMs_ = 0;
+    }
+    // The ring let go before is read no more: the next size may be made. (Not in the call that swapped: the ring it
+    // let go is handed to let_go after it.)
+    if (!swap && plan_.letting_go() && frame >= letGoUntil_) {
         bool read = false;
         for (ID3D12Resource* r : letGo_) read = read || leased(r);
         if (!read) {
@@ -59,20 +72,38 @@ void FgMaker::start(SizeKey key, const FgRingFormats& f) {
     makingFormats_ = f;
     ok_ = false;
     done_.store(false, std::memory_order_release);
-    thread_ = std::thread([this, key, f] {
+    const int failAfter = failAfterForTests;
+    const bool keep = keepBookingsForTests;
+    thread_ = std::thread([this, key, f, failAfter, keep] {
         SetThreadDescription(GetCurrentThread(), L"Sim-QVFR frame generation ring maker");
         const Own own;  // (our creations: never taken for the game's)
-        const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        bool ok = true;
-        for (int i = 0; i < kFgRing && ok; ++i) {
-            ok = fg_texture(made_.motion[i], key.w, key.h, f.motion, rest, f.motionFlags) &&
-                 fg_texture(made_.depth[i], key.w, key.h, f.depth, rest, D3D12_RESOURCE_FLAG_NONE) &&
-                 (f.reactive == DXGI_FORMAT_UNKNOWN ||
-                  fg_texture(made_.reactive[i], key.w, key.h, f.reactive, rest, D3D12_RESOURCE_FLAG_NONE));
-        }
-        ok_ = ok;
+        ok_ = fg_ring_make(made_, key, f, failAfter, keep);
         done_.store(true, std::memory_order_release);
     });
+}
+
+bool fg_ring_make(FgRingSet& set, SizeKey key, const FgRingFormats& f, int failAfter, bool keepBookings) {
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    int made = 0;
+    const auto one = [&](ComPtr<ID3D12Resource>& t, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
+        if (failAfter >= 0 && made >= failAfter) return false;
+        const bool ok = fg_texture(t, key.w, key.h, format, rest, flags);
+        made += ok;
+        return ok;
+    };
+    bool ok = true;
+    for (int i = 0; i < kFgRing && ok; ++i)
+        ok = one(set.motion[i], f.motion, f.motionFlags) && one(set.depth[i], f.depth, D3D12_RESOURCE_FLAG_NONE) &&
+             (f.reactive == DXGI_FORMAT_UNKNOWN || one(set.reactive[i], f.reactive, D3D12_RESOURCE_FLAG_NONE));
+    if (ok) return true;
+    // (what it had made let go, its bookings given back: a failure books nothing for good)
+    for (int i = 0; i < kFgRing; ++i)
+        for (ComPtr<ID3D12Resource>* t : {&set.motion[i], &set.depth[i], &set.reactive[i]})
+            if (*t) {
+                if (!keepBookings) vram_unmade(kVramFramegen, alloc_bytes(device.Get(), (*t)->GetDesc()));
+                t->Reset();
+            }
+    return false;
 }
 
 void FgMaker::stop() {
@@ -90,6 +121,8 @@ void FgMaker::stop() {
     letGoUntil_ = 0;
     lastW = lastH = 0;
     failSaid = false;
+    retryAtMs_ = 0;
+    retryMs_ = kRetryFirstMs;
     done_.store(false, std::memory_order_release);
 }
 

@@ -617,6 +617,7 @@
                             "ace gate p1-framegen-live-rings control: not taken, copied at once (no wait)=%d -> %s\n",
                             atOnce ? 1 : 0, atOnce ? "FAIL as it must" : "PASS (CHECK: the control should fail)");
                         check(atOnce, "framegen control: the old path copies at once");
+                        framegen_maker_checks();  // (the real makers, this session's device)
                     }
                     mv::set_framegen_for_tests(false);
                 }

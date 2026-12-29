@@ -123,6 +123,9 @@ class SizePlan {
         if (!letGo_.empty()) letGo_.erase(letGo_.begin());
     }
     bool letting_go() const { return !letGo_.empty(); }
+    // A size that couldn't be made may be asked again (its retry's time came, or the memory guard has room again).
+    bool failed() const { return failed_.any(); }
+    void forget_failed() { failed_ = {}; }
     // Sizes whose textures live now: in use, being made, let go and maybe still read.
     int alive() const {
         return (current_.any() ? 1 : 0) + static_cast<int>(making_.size()) + static_cast<int>(letGo_.size());

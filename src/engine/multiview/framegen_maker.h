@@ -42,7 +42,10 @@ class FgMaker {
     FgMaker() = default;
     FgMaker(const FgMaker&) = delete;
     FgMaker& operator=(const FgMaker&) = delete;
-    ~FgMaker() { stop(); }
+    // (a process's end: never joined under the loader's lock; stop() at the session's end did it)
+    ~FgMaker() {
+        if (thread_.joinable()) thread_.detach();
+    }
 
     // Under fg.lock, at the eye's upscaler call. `frame` the core's frame now; `leased(r)`: a lease of the frame
     // generator still holds r.
@@ -55,10 +58,16 @@ class FgMaker {
     void stop();
     // (the log's and the tests') sizes whose textures live now; the last copy's size, for the switching frame.
     int alive() const { return plan_.alive(); }
+    bool making() const { return thread_.joinable() && !done_.load(std::memory_order_acquire); }
     SizeKey current() const { return plan_.current(); }
     void set_rule(bool on) { plan_.rule = on; }
     uint32_t lastW = 0, lastH = 0;
     bool failSaid = false;
+    // (the tests) the make fails after this many textures (-1 never); the old fault: a failed make's bookings kept.
+    int failAfterForTests = -1;
+    bool keepBookingsForTests = false;
+    // A failed size is asked again after this long (doubling, at most kRetryMaxMs), or once the guard has room.
+    static constexpr uint64_t kRetryFirstMs = 5000, kRetryMaxMs = 80000;
 
   private:
     void start(SizeKey key, const FgRingFormats& f);
@@ -71,11 +80,15 @@ class FgMaker {
     FgRingSet made_;
     std::vector<ID3D12Resource*> letGo_;  // (identity only: the grave holds them)
     uint64_t letGoUntil_ = 0;
+    uint64_t retryAtMs_ = 0, retryMs_ = kRetryFirstMs;
 };
 
 // The core's makers, one a view (the eyes 0-1, the focus views 2-3; framegen_maker.cpp); fg_session and the shedding
 // stop them.
 extern FgMaker fgMakers[4];
+// A ring of one size made (fg_texture each): false, everything it had made let go and its bookings given back. The
+// tests' faults: fail after `failAfter` textures, keep the bookings (the old fault).
+bool fg_ring_make(FgRingSet& set, SizeKey key, const FgRingFormats& f, int failAfter = -1, bool keepBookings = false);
 // fg_texture (framegen.cpp): a ring texture of ours, booked with the memory guard.
 bool fg_texture(ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES state,
                 D3D12_RESOURCE_FLAGS flags);
