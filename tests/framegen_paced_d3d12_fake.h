@@ -170,6 +170,13 @@ struct FakeXr12 {
     int chainErrors = 0, sessions = 0, refused = 0;
     bool readBack = true;
     UINT readRowW = 0, readRowY = 0;  // a row of the left eye read back too (at most 1024 texels)
+    // Each call of the frame loop and the images (the presenter's and its helper's) counted by whether it came inside the
+    // presenter's runtime-call mark; null: not counted.
+    bool (*markedNow)() = nullptr;
+    std::atomic<int> markedCalls{0}, unmarkedCalls{0};
+    void note_call() {
+        if (markedNow) ++(markedNow() ? markedCalls : unmarkedCalls);
+    }
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
     int ends = 0;
@@ -461,12 +468,15 @@ XrResult XRAPI_CALL fake_create_session(XrInstance, const XrSessionCreateInfo* i
     return fakeXr->create_session(i, s);
 }
 XrResult XRAPI_CALL fake_wait(XrSession, const XrFrameWaitInfo*, XrFrameState* s) {
+    fakeXr->note_call();
     return fakeXr->wait(s);
 }
 XrResult XRAPI_CALL fake_begin(XrSession, const XrFrameBeginInfo*) {
+    fakeXr->note_call();
     return fakeXr->frames.begin();
 }
 XrResult XRAPI_CALL fake_end(XrSession, const XrFrameEndInfo* i) {
+    fakeXr->note_call();
     return fakeXr->end(i);
 }
 XrResult XRAPI_CALL fake_create_swapchain(XrSession, const XrSwapchainCreateInfo* i, XrSwapchain* h) {
@@ -479,12 +489,15 @@ XrResult XRAPI_CALL fake_images(XrSwapchain h, uint32_t n, uint32_t* c, XrSwapch
     return fakeXr->list_images(h, n, c, i);
 }
 XrResult XRAPI_CALL fake_acquire(XrSwapchain h, const XrSwapchainImageAcquireInfo*, uint32_t* i) {
+    fakeXr->note_call();
     return fakeXr->acquire(h, i);
 }
 XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInfo* info) {
+    fakeXr->note_call();
     return fakeXr->wait_image(h, info ? info->timeout : 0);
 }
 XrResult XRAPI_CALL fake_release(XrSwapchain h, const XrSwapchainImageReleaseInfo*) {
+    fakeXr->note_call();
     return fakeXr->release(h);
 }
 XrResult XRAPI_CALL fake_destroy_space(XrSpace) {

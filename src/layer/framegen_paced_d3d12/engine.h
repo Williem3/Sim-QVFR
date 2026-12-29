@@ -100,6 +100,8 @@ struct Faults {
     bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
     bool moveAnyLate = false;       // a frame however far past its due slot still moved on
     bool oldEndWaits = false;       // every wait at the session's end with its own limit, one after the other
+    bool unmarkedCalls = false;     // the presenter's calls into the runtime without the presenter's mark
+    bool ignoreSizeChange = false;  // a frame of another view or eye size than the frame before moved on all the same
     int makerHangMs = 0;            // the warp maker held so long (a driver hanging in its shader or pipeline creation)
     bool makerFailsOnce = false;    // the warp maker's first try fails
     bool noMakerRetry = false;      // a maker that failed never tried again

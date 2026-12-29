@@ -49,6 +49,10 @@
 
 #pragma comment(lib, "winmm.lib")
 
+namespace simqvfr::mv12::impl {
+bool presenter_call_now();  // engine/multiview/live_mirror.h: inside the paced presenter's call into the runtime
+}
+
 namespace {
 
 using namespace simqvfr::layer;
@@ -279,13 +283,16 @@ struct Run {
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
     int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
     int extraChains = 0;   // more swapchains, each a quad layer of every frame
+    int liveAt = 0;        // the eyes from 512 to 448 texels inside the same swapchain (live eyes), the mod's vectors too
+    bool countMarks = false;  // the runtime counts the presenter's calls with and without its mark
     int stuckAt = 0;       // our queue held for 20 s from this frame (a GPU that hangs, not removed)
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0, stuckNs = 0, liveNs = 0;
+    int markedCalls = 0, unmarkedCalls = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
@@ -410,6 +417,12 @@ class Game {
         if (keepRecord) recordChain_ = old;
         return true;
     }
+    // Live eyes: the eyes `w` texels wide inside the same swapchain from now on, the mod's vectors of that size.
+    bool live_eyes(UINT w) {
+        wait_value(fence_.Get(), value_);
+        eyeW_ = w;
+        return mod->make(w);
+    }
     // A small swapchain made (an overlay): where memory is short it gets one stand-in and frame generation goes off.
     void small_chain() {
         XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -497,6 +510,7 @@ Seen play(const Run& r) {
     fakeXr->readRowY = kH / 2;
     fg::set_faults(r.faults);
     fg::set_memory_for_tests(0, 0);
+    if (r.countMarks) fakeXr->markedNow = &simqvfr::mv12::impl::presenter_call_now;
     fg::PictureSettings ps;
     ps.warps = r.warps;
     ps.interpolate = r.warps && r.interpolate;
@@ -544,6 +558,14 @@ Seen play(const Run& r) {
             seen.stalls = fakeXr->stallValue;
             seen.stuckNs = steady_ns();
         }
+        if (r.liveAt && k == r.liveAt) {
+            if (!player.live_eyes(448)) ++seen.errors;
+            {
+                std::lock_guard lock(fakeXr->m);
+                fakeXr->readRowW = 448;
+            }
+            seen.liveNs = steady_ns();
+        }
         if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
             fg::stall_presenter_for_tests(1000);
             seen.stallNs = steady_ns();
@@ -567,6 +589,9 @@ Seen play(const Run& r) {
     mod->vectors = true;
     seen.debug = debug_errors();
     seen.chainErrors = fakeXr->chainErrors;
+    seen.markedCalls = fakeXr->markedCalls;
+    seen.unmarkedCalls = fakeXr->unmarkedCalls;
+    fakeXr->markedNow = nullptr;
     {
         std::lock_guard lock(fakeXr->m);
         seen.shown = fakeXr->shown;
@@ -841,6 +866,42 @@ void end_deadline() {
     control("end_deadline", k.endMs >= 10000, "each wait with its own limit: the session ended in " + n(k.endMs) + " ms");
 }
 
+// The presenter's calls into the runtime (its frame loop, the images, its early-wait helper) all inside the presenter's
+// runtime-call mark, so a list the runtime makes there is never taken for the game's.
+void runtime_calls_marked() {
+    Run r;
+    r.frames = 30;
+    r.countMarks = true;
+    const Seen s = play(r);
+    gate("runtime_calls_marked", !s.errors && s.markedCalls > 0 && s.unmarkedCalls == 0,
+         "the presenter's calls into the runtime: marked " + n(s.markedCalls) + ", not marked " + n(s.unmarkedCalls));
+    Run c = r;
+    c.faults.unmarkedCalls = true;
+    const Seen k = play(c);
+    control("runtime_calls_marked", k.unmarkedCalls > 0,
+            "the calls without the mark: marked " + n(k.markedCalls) + ", not marked " + n(k.unmarkedCalls));
+}
+
+// Live eyes: the eyes from 512 to 448 texels inside the same swapchain and the mod's vectors with them. The frame of the
+// change shown twice for its reason, the frames after it moved on again (the warp's maps of the new size made on its
+// maker's thread meanwhile).
+void live_sizes() {
+    Run r;
+    r.frames = 60;
+    r.liveAt = 25;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.liveNs + 8 * kPeriod, 0, 0);
+    const int reason = count_of(s.log, "size changed since the frame before");
+    gate("live_sizes", !s.errors && !s.debug && after.moved > 0 && !after.other && !after.back && reason > 0,
+         "the eyes from 512 to 448 texels: after it " + after.text() + "; the reason's line " + n(reason) + "; " +
+             engine_line(s));
+    Run c = r;
+    c.faults.ignoreSizeChange = true;
+    const Seen k = play(c);
+    control("live_sizes", count_of(k.log, "size changed since the frame before") == 0,
+            "the size change not seen: the reason's line " + n(count_of(k.log, "size changed since the frame before")));
+}
+
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
     std::atomic<bool> done{false};
@@ -927,6 +988,8 @@ int SIM_QVFR_TEST_MAIN() {
     within("maker_hangs", 90, maker_hangs);
     within("maker_retry", 90, maker_retry);
     within("end_deadline", 120, end_deadline);
+    within("runtime_calls_marked", 90, runtime_calls_marked);
+    within("live_sizes", 90, live_sizes);
     within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();

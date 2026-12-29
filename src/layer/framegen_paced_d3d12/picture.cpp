@@ -233,7 +233,12 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
         sp.viewW[2 + e] = focus.v.width;
         sp.viewH[2 + e] = focus.v.height;
     }
-    if (resized) return Why::SizeChanged;
+    bool ignore = false;
+    {
+        std::lock_guard lock(g.m);
+        ignore = g.faults.ignoreSizeChange;  // (the planted defect)
+    }
+    if (resized && !ignore) return Why::SizeChanged;
     if (!before.time || before.time != sp.lastTime || before.space != now.space) return Why::FirstFrame;
     const float d[3] = {now.pose.p[0] - before.pose.p[0], now.pose.p[1] - before.pose.p[1],
                         now.pose.p[2] - before.pose.p[2]};

@@ -808,7 +808,7 @@ void present(SessionPtr held) {
     Faults faults;
     {
         std::lock_guard lock(g.m);
-        api = marked(g.api);
+        api = g.faults.unmarkedCalls ? g.api : marked(g.api);
         faults = g.faults;
     }
     XrResult r = XR_SUCCESS;
