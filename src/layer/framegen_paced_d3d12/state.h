@@ -175,8 +175,9 @@ struct Session {
     std::deque<Started> waited;  // not begun yet
     Started in;                  // begun, not ended yet
     bool inOpen = false;
-    uint64_t memoryBytes = 0;  // the stand-ins booked
-    QueueDelay delay;          // the presenter's
+    uint64_t memoryBytes = 0;   // the stand-ins booked
+    uint64_t plannedBytes = 0;  // what the start planned for them (memory.h)
+    QueueDelay delay;           // the presenter's
 
     // The presenter's thread.
     bool stuck = false;
@@ -204,11 +205,15 @@ struct Session {
             });
         });
     }
-    // The game's side of a chain's stand-ins (rules.h). Under g.m.
-    std::vector<StandIn> stand_ins(const Chain& c) const {
+    // The game's side of a chain's stand-ins (rules.h). Under g.m. `releaseCopied` (memory short, one stand-in a
+    // chain): a stand-in whose content the runtime's image already has is free again, though its frame is still shown;
+    // frame generation is off then, so nothing needs it a second time.
+    std::vector<StandIn> stand_ins(const Chain& c, bool releaseCopied = false) const {
         std::vector<StandIn> out(c.images.size());
-        for (int i = 0; i < (int)c.images.size(); ++i)
-            out[i] = {uses(&c, i), i == c.published && c.images.size() > 1, c.images[i].read};
+        for (int i = 0; i < (int)c.images.size(); ++i) {
+            const bool copied = releaseCopied && c.filled && c.heldIndex < 0 && c.shown == c.images[i].content;
+            out[i] = {uses(&c, i) && !copied, i == c.published && c.images.size() > 1, c.images[i].read};
+        }
         return out;
     }
 };
@@ -253,5 +258,7 @@ SessionPtr own(XrSession session);
 SessionPtr own();
 // The log's window, once a second (engine.cpp). Under g.m.
 void log_window(bool always = false);
+// The card's memory now, MB (a test's made-up one if set: set_memory_for_tests). False: the driver doesn't say.
+bool card_memory(ID3D12Device* device, double& usedMb, double& budgetMb);
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

@@ -22,6 +22,7 @@
 #include <dxgi1_4.h>
 #include <timeapi.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,7 @@
 
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
+#include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/layer.h"
 #include "log.h"
 #include "test_util.h"
@@ -147,6 +149,9 @@ struct Plan {
     int restartAt = 0;                // at this frame the session is ended and begun again
     int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
     int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
+    UINT chainW = kW, chainH = kH;    // the eyes' swapchain
+    double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
+    XrDuration imageTimeout = XR_INFINITE_DURATION;  // the game's xrWaitSwapchainImage
     fg::Faults faults;
 };
 
@@ -155,7 +160,8 @@ struct Seen {
     int errors = 0, violations = 0, chainErrors = 0, debugErrors = 0;
     int refreshes = 0, pictures = 0, blank = 0, back = 0, twice = 0, frames = 0, mixed = 0, pictureAfterOff = 0;
     int readBeforeDone = 0, inFrame = 0, mismatches = 0, timeouts = 0;
-    int64_t imageWaitMaxNs = 0, endSessionNs = 0;
+    int64_t imageWaitMaxNs = 0, endSessionNs = 0, beginMaxNs = 0;
+    int standIns = 0, doubled = 0;  // the eyes' swapchain's images as the game got them; frames each shown twice
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
 };
@@ -181,6 +187,7 @@ class Game {
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
         if (!make_chains()) return false;
+        seen.standIns = (int)chains_.front().targets.size();
         if (plan_.quadOnUnreleased) {
             Chain q;
             if (!make_chain(q, 16, 16)) return false;
@@ -203,10 +210,13 @@ class Game {
             for (Chain& c : chains_) runtime.DestroySwapchain(c.h);
             if (!make_chains()) ++seen.errors;
         }
+        const auto beginFrom = std::chrono::steady_clock::now();
         if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) {
             ++seen.errors;
             return;
         }
+        seen.beginMaxNs = std::max<int64_t>(seen.beginMaxNs, (std::chrono::steady_clock::now() - beginFrom).count());
+        seen.doubled += fg::frames_per_game_frame() == 2;
         if (began_) began_();
         const bool render = state.shouldRender == XR_TRUE;
         if (render) {
@@ -288,13 +298,14 @@ class Game {
     bool make_chains() {
         chains_.assign(plan_.twoChains ? 2 : 1, Chain{});
         for (Chain& c : chains_)
-            if (!make_chain(c, plan_.twoChains ? kW / 2 : kW, kH)) return false;
+            if (!make_chain(c, plan_.twoChains ? plan_.chainW / 2 : plan_.chainW, plan_.chainH)) return false;
         for (int e = 0; e < 2; ++e) {
             views_[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
             views_[e].pose.orientation.w = 1;
             const bool own = plan_.twoChains;
             views_[e].subImage.swapchain = chains_[own ? e : 0].h;
-            views_[e].subImage.imageRect = {{own ? 0 : (int32_t)(e * kW / 2), 0}, {(int32_t)(kW / 2), (int32_t)kH}};
+            views_[e].subImage.imageRect = {{own ? 0 : (int32_t)(e * plan_.chainW / 2), 0},
+                                            {(int32_t)(plan_.chainW / 2), (int32_t)plan_.chainH}};
         }
         if (plan_.timeoutEvery) {
             std::lock_guard lock(fakeXr->m);
@@ -308,9 +319,9 @@ class Game {
             ++seen.errors;
             return false;
         }
-        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, plan_.imageTimeout};
         const auto from = std::chrono::steady_clock::now();
-        if (XR_FAILED(runtime.WaitSwapchainImage(c.h, &wi))) ++seen.errors;
+        if (runtime.WaitSwapchainImage(c.h, &wi) != XR_SUCCESS) ++seen.errors;
         const int64_t waited = (std::chrono::steady_clock::now() - from).count();
         if (!plan_.acquireEarly) seen.imageWaitMaxNs = std::max<int64_t>(seen.imageWaitMaxNs, waited);
         seen.readBeforeDone += !fg::stand_in_read_done(c.h, c.index);
@@ -393,6 +404,7 @@ Seen play(const Plan& p) {
     fakeXr->stallEvery = p.stallEvery;
     fakeXr->stallMs = p.stallMs;
     fg::set_faults(p.faults);
+    fg::set_memory_for_tests(p.budgetMb, p.usedMb);
     debug_errors();
     counting->waits = 0;
     counting->signals = 0;
@@ -471,6 +483,7 @@ Seen play(const Plan& p) {
     }
     player.end(seen);
     fg::set_faults({});
+    fg::set_memory_for_tests(0, 0);
     seen.violations = fakeXr->frames.violations;
     seen.chainErrors = fakeXr->chainErrors;
     seen.debugErrors = debug_errors();
@@ -728,6 +741,53 @@ Stuck stuck_in(int which, const fg::Faults& faults) {
     return out;
 }
 
+// The stand-ins' size as memory.h counts it, against what the device really takes for them.
+void memory_sizes() {
+    bool all = true;
+    std::string text;
+    const std::array<std::array<UINT, 2>, 3> sizes = {{{64, 32}, {2048, 1024}, {5776, 2320}}};
+    for (const std::array<UINT, 2>& wh : sizes) {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = wh[0];
+        d.Height = wh[1];
+        d.DepthOrArraySize = d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        const uint64_t real = device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+        const uint64_t ours = fg::texture_bytes(wh[0], wh[1], 1, 4);
+        all = all && ours >= real * 99 / 100 && ours <= real * 101 / 100;
+        text += (text.empty() ? "" : ", ") + n(wh[0]) + "x" + n(wh[1]) + ": " + n((int64_t)ours) +
+                " against the device's " + n((int64_t)real);
+    }
+    gate("memory_sizes", all, text);
+}
+
+// Over the limit in the middle of a session: never an error to the game, no doubling from then on, one stand-in for
+// the swapchain made after, and still a picture in every refresh.
+void memory_short() {
+    Plan p;
+    p.frames = 40;
+    p.chainW = 2048;
+    p.chainH = 1024;
+    p.budgetMb = 25;  // 85% less 6 MB used: the start's plan (the menu and the overlay, ~14 MB) fits, the eyes'
+    p.usedMb = 6;     // 2 x 8.4 MB then do not
+    const Seen s = play(p);
+    gate("memory_short",
+         s.owned && !s.errors && s.standIns == 1 && !s.doubled && !s.blank && s.pictures > 0 &&
+             s.beginMaxNs < 500'000'000 && in_log("would pass 85% of the budget") > 0,
+         "made-up card of 25 MB, 6 used: the eyes' swapchain got " + n(s.standIns) + " stand-in, doubled frames " +
+             n(s.doubled) + ", the longest xrBeginFrame " + n(s.beginMaxNs / 1'000'000) + " ms; " + summary(s));
+    p.frames = 4;
+    p.faults.holdCopied = true;
+    p.imageTimeout = 100'000'000;  // so the planted defect, which never frees the image, can't hold the test forever
+    const Seen c = play(p);
+    control("memory_short", c.beginMaxNs >= 1'000'000'000,
+            "the one stand-in held while its frame is shown: the longest xrBeginFrame " + n(c.beginMaxNs / 1'000'000) +
+                " ms");
+}
+
 // Last: a stuck runtime leaves the engine off until the game restarts.
 void stuck_runtime() {
     {  // the join's control first: it ends once the runtime is let go
@@ -816,6 +876,8 @@ int SIM_QVFR_TEST_MAIN() {
     headset_off();
     remade_chain();
     restarted();
+    memory_sizes();
+    memory_short();
     refused_queue();
     stuck_runtime();
     timeEndPeriod(1);

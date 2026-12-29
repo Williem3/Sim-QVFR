@@ -9,7 +9,11 @@
 
 #include <utility>
 
+#include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
+#include "layer/state.h"
+#include "quad/menu_panel.h"
+#include "quad/osd.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
 
@@ -23,9 +27,7 @@ constexpr size_t kPendingMax = 8;
 constexpr double kLogMs = 1000;             // the log's window: one line a second
 constexpr int64_t kHoldNs = 2'000'000'000;  // xrBeginFrame for a free stand-in at most; then the game goes on
 constexpr int kMismatchLogs = 5;
-constexpr double kMemoryShare = 0.85;   // of the card's budget: the stand-ins only below it
-constexpr double kPlannedFactor = 2.2;  // the stand-ins of every chain against the output's at the recommended size
-                                        // (design section 6: 151-231 MB against 107 at 2888x2320)
+constexpr double kMemoryShare = 0.85;  // of the card's budget: the stand-ins only below it
 
 std::mutex settingsMutex;
 Settings now;
@@ -107,8 +109,48 @@ bool take_uses(Session& s, Frame& f) {
     return missing.empty();
 }
 
-// The card's memory now, MB: false where the driver doesn't say.
+// What the session's stand-ins will take, from what the layer knows now (memory.h).
+SessionShape shape_now() {
+    SessionShape s;
+    s.nativeW = quad.nativeW;
+    s.nativeH = quad.nativeH;
+    s.maxW = quad.maxW;
+    s.maxH = quad.maxH;
+    s.outputDensityMax = experiment.outputDensityMax.load(std::memory_order_relaxed);
+    s.focusFraction = experiment.focusFraction;
+    s.focusY = experiment.focus_y();
+    const Views4Layout& l = experiment.views4Layout;
+    s.outer = l.outer;
+    s.focus = l.focus;
+    s.focusHeight = l.focusHeight;
+    s.cropWidth = l.cropWidth;
+    s.cropHeight = l.cropHeight;
+    s.fixedOutput = experiment.fixedOutput;
+    s.focusLayer = experiment.focusLayer;
+    s.composed = experiment.views4Compose || experiment.replayCompose;
+    s.panelW = kPanelWidth;
+    s.panelH = kPanelHeight;
+    s.osdW = kOsdImageWidth;
+    s.osdH = kOsdHeight;
+    s.images = kImages;
+    return s;
+}
+
+}  // namespace
+
+std::atomic<double> testBudgetMb{0}, testUsedMb{0};
+
+void set_memory_for_tests(double budgetMb, double usedMb) {
+    testBudgetMb = budgetMb;
+    testUsedMb = usedMb;
+}
+
 bool card_memory(ID3D12Device* device, double& usedMb, double& budgetMb) {
+    if (testBudgetMb > 0) {
+        budgetMb = testBudgetMb;
+        usedMb = testUsedMb + (g.s ? (double)g.s->memoryBytes / 1e6 : 0);
+        return true;
+    }
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter3> adapter;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
@@ -121,21 +163,7 @@ bool card_memory(ID3D12Device* device, double& usedMb, double& budgetMb) {
     return true;
 }
 
-// What the stand-ins of a session will take, from the headset's recommended eye size: MB, 0 not known.
-double planned_mb(XrInstance instance, XrSystemId system) {
-    if (!g.api.viewConfigurationViews) return 0;
-    uint32_t n = 0;
-    XrViewConfigurationView v[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
-    if (XR_FAILED(
-            g.api.viewConfigurationViews(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, v)) ||
-        n != 2)
-        return 0;
-    const double eyes = 4.0 * ((double)v[0].recommendedImageRectWidth * v[0].recommendedImageRectHeight +
-                               (double)v[1].recommendedImageRectWidth * v[1].recommendedImageRectHeight);
-    return kPlannedFactor * kImages * eyes / 1e6;
-}
-
-}  // namespace
+namespace {}  // namespace
 
 Settings settings() {
     std::lock_guard lock(settingsMutex);
@@ -249,22 +277,34 @@ bool create_session(XrInstance instance, XrSystemId system, const XrSessionCreat
         why = "the game's queue in the binding is not a DIRECT one";
         return false;
     }
+    // The memory check (design section 6): the stand-ins of every swapchain the session will have, against 85% of the
+    // card's budget less what is used. Refused: today's engine, and no frame generation (hooks.cpp).
+    const std::vector<ChainPlan> plan = plan_session(shape_now());
+    const double plannedMb = (double)plan_bytes(plan) / 1e6;
     double usedMb = 0, budgetMb = 0;
-    const double plannedMb = planned_mb(instance, system);
     if (card_memory(binding->device, usedMb, budgetMb)) {
-        const bool fits = usedMb + plannedMb <= kMemoryShare * budgetMb;
-        logf("framegen paced d3d12: memory: about %.0f MB of ours planned, %.0f of %.0f MB used, %.0f%% the limit: %s",
-             plannedMb, usedMb, budgetMb, 100 * kMemoryShare, fits ? "fits" : "not enough");
+        const double freeMb = kMemoryShare * budgetMb - usedMb;
+        const bool fits = plannedMb <= freeMb;
+        logf(
+            "framegen paced d3d12: memory at the start: %s; 4 bytes a texel (a guess: the formats come later); the "
+            "game's "
+            "other swapchains not known (a guess: none); "
+            "%.0f MB planned, %.0f MB free (%.0f%% of the budget %.0f MB less %.0f used): %s",
+            plan_text(plan).c_str(), plannedMb, freeMb, 100 * kMemoryShare, budgetMb, usedMb,
+            fits ? "fits" : "not enough");
         if (!fits) {
             why = "not enough graphics memory";
             return false;
         }
     } else {
-        logf("framegen paced d3d12: memory: the driver gives no budget; about %.0f MB of ours planned", plannedMb);
+        logf("framegen paced d3d12: memory at the start: %s; %.0f MB planned; the driver gives no budget",
+             plan_text(plan).c_str(), plannedMb);
     }
+    (void)system;
     const auto s = std::make_shared<Session>();
     s->device = binding->device;
     s->gameQueue = binding->queue;
+    s->plannedBytes = plan_bytes(plan);
     if (!s->ours.open(binding->device, why) || !s->gameFence.open(binding->device)) {
         if (!why) why = "the game queue's fence could not be made";
         return false;
@@ -397,8 +437,8 @@ XrResult begin_frame(XrSession session) {
         if (!s->running) return true;
         const uint64_t ours = s->ours.done();
         return std::all_of(s->chains.begin(), s->chains.end(), [&](const ChainPtr& c) {
-            return !c->shared || c->images.size() < 2 ||
-                   free_stand_in(s->stand_ins(*c), ours, g.faults.noReadCheck) >= 0;
+            return !c->shared || (c->images.size() < 2 && g.memory) ||
+                   free_stand_in(s->stand_ins(*c, !g.memory && !g.faults.holdCopied), ours, g.faults.noReadCheck) >= 0;
         });
     };
     while (!all_free() && clock_ns() - from < kHoldNs) s->changed.wait_for(lock, std::chrono::milliseconds(1));
@@ -496,8 +536,8 @@ int frames_per_game_frame() {
     return framesPerGameFrame;
 }
 
-void totals(uint64_t& game, uint64_t& shown) {
-    game = gameTotal;
+void totals(uint64_t& frames, uint64_t& shown) {
+    frames = gameTotal;
     shown = shownTotal;
 }
 

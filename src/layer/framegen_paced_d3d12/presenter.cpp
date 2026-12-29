@@ -97,6 +97,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                 ready = false;
                 continue;
             }
+            std::lock_guard lock(g.m);  // the game's side reads it (stand_ins)
             c.heldIndex = (int)index;
             c.heldWaited = false;
         }
@@ -105,7 +106,10 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             wi.timeout = std::max<int64_t>(1'000'000, periodNs / 2);  // half a refresh; tried again in the next one
             const XrResult w = api.waitImage(c.h, &wi);
             c.heldWaited = w == XR_SUCCESS;
-            if (!c.heldWaited && faults.releaseOnTimeout) c.heldIndex = -1;  // the planted defect: dropped, acquired
+            if (!c.heldWaited && faults.releaseOnTimeout) {  // the planted defect: dropped while still acquired
+                std::lock_guard lock(g.m);
+                c.heldIndex = -1;
+            }
         }
         if (c.heldWaited)
             copies.push_back({u, (uint32_t)c.heldIndex});
@@ -162,22 +166,24 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
     // Released after the copy is submitted: OpenXR wants the work on the binding's queue (ours) by then.
     const XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     bool ok = value != 0;
-    for (const Copy& k : copies) {
-        Chain& c = *k.use.chain;
-        c.heldIndex = -1;
-        c.heldWaited = false;
-        if (XR_FAILED(api.release(c.h, &ri)) || !value) {
-            ok = false;
-            continue;
-        }
-        c.filled = true;
-        c.shown = c.images[k.use.image].content;
-    }
+    std::vector<bool> released(copies.size());
+    for (size_t i = 0; i < copies.size(); ++i) released[i] = XR_SUCCEEDED(api.release(copies[i].use.chain->h, &ri));
     {
-        std::lock_guard lock(g.m);
-        for (const Copy& k : copies)
-            if (value) k.use.chain->images[k.use.image].read = value;
+        std::lock_guard lock(g.m);  // the game's side reads these (stand_ins)
+        for (size_t i = 0; i < copies.size(); ++i) {
+            Chain& c = *copies[i].use.chain;
+            c.heldIndex = -1;
+            c.heldWaited = false;
+            if (!released[i] || !value) {
+                ok = false;
+                continue;
+            }
+            c.images[copies[i].use.image].read = value;
+            c.filled = true;
+            c.shown = c.images[copies[i].use.image].content;
+        }
     }
+    s.changed.notify_all();  // a stand-in may be free again (memory short)
     cpuNs = clock_ns() - from;
     return ok && ready;
 }

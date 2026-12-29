@@ -10,6 +10,7 @@
 #include <chrono>
 #include <utility>
 
+#include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/state.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -59,24 +60,41 @@ bool make_stand_in(ID3D12Device* device, const Chain& c, bool writes, ComPtr<ID3
     return true;
 }
 
-// Booked against the card's budget: past kMemoryShare a message, and no frame generation from here on.
-void book(Session& s, uint64_t bytes) {
-    ComPtr<IDXGIFactory4> factory;
-    ComPtr<IDXGIAdapter3> adapter;
-    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-    s.memoryBytes += bytes;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
-        FAILED(factory->EnumAdapterByLuid(s.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) ||
-        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget)
-        return;
-    const bool fits = (double)info.CurrentUsage <= kMemoryShare * (double)info.Budget;
-    logf("framegen paced d3d12: memory: %.1f MB of ours, %.0f of %.0f MB used%s", (double)s.memoryBytes / 1e6,
-         (double)info.CurrentUsage / 1e6, (double)info.Budget / 1e6,
-         fits ? "" : ": past the limit, frame generation off (the density stays as it is)");
-    if (!fits) {
+// Whether this swapchain's stand-ins still fit, decided before they are made. Past the limit (once a session): frame
+// generation off for the session, a message, and this and later swapchains get one stand-in each (memory.h); nothing a
+// generated picture alone would need is made. Never OUT_OF_MEMORY to the game, never a lower density.
+bool fits(Session& s, uint64_t bytes) {
+    double usedMb = 0, budgetMb = 0;
+    if (!card_memory(s.device.Get(), usedMb, budgetMb)) return true;
+    return usedMb + (double)bytes / 1e6 <= kMemoryShare * budgetMb;
+}
+
+void go_short(Session& s, const Chain& c, uint64_t bytes) {
+    {
         std::lock_guard lock(g.m);
+        if (!g.memory) return;
         g.memory = false;
     }
+    double usedMb = 0, budgetMb = 0;
+    card_memory(s.device.Get(), usedMb, budgetMb);
+    logf(
+        "framegen paced d3d12: memory: the stand-ins of %ux%u (%.1f MB) would pass %.0f%% of the budget %.0f MB "
+        "(%.0f used): frame generation off for this session, the density stays as it is; this and later swapchains one "
+        "stand-in each; still used by ours: %.1f MB",
+        c.width, c.height, (double)bytes / 1e6, 100 * kMemoryShare, budgetMb, usedMb, (double)s.memoryBytes / 1e6);
+}
+
+// Each swapchain's line: what ours take now, against the start's plan.
+void book(Session& s, const Chain& c) {
+    s.memoryBytes += c.bytes;
+    double usedMb = 0, budgetMb = 0;
+    const bool known = card_memory(s.device.Get(), usedMb, budgetMb);
+    const double off = s.plannedBytes ? 100.0 * ((double)s.memoryBytes / (double)s.plannedBytes - 1) : 0;
+    logf(
+        "framegen paced d3d12: memory: %ux%u, %zu stand-ins %.1f MB; ours %.1f MB against %.1f MB planned at the start "
+        "(%+.0f%%)%s",
+        c.width, c.height, c.images.size(), (double)c.bytes / 1e6, (double)s.memoryBytes / 1e6,
+        (double)s.plannedBytes / 1e6, off, known ? "" : "; the driver gives no budget");
 }
 
 }  // namespace
@@ -107,11 +125,35 @@ bool create_swapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
     c->slices = info->arraySize;
     result = real_images(*c);
     if (XR_SUCCEEDED(result) && !c->real.empty() && c->real[0]) c->realMips = c->real[0]->GetDesc().MipLevels;
-    c->images.resize(info->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT ? 1 : kImages);
+    // Decided before any stand-in is made: two, or one where memory is short (memory.h stand_ins_for).
+    const bool staticImage = (info->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) != 0;
+    bool memoryShort = false;
+    {
+        std::lock_guard lock(g.m);
+        memoryShort = !g.memory;
+    }
+    uint64_t one = 0;
+    if (XR_SUCCEEDED(result) && !c->real.empty() && c->real[0]) {
+        D3D12_RESOURCE_DESC d = c->real[0]->GetDesc();
+        d.MipLevels = 1;
+        one = s->device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+    }
+    if (!memoryShort && !fits(*s, one * stand_ins_for(staticImage, false))) {
+        go_short(*s, *c, one * stand_ins_for(staticImage, false));
+        memoryShort = true;
+    }
+    c->images.resize(stand_ins_for(staticImage, memoryShort));
     const bool writes = (info->usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) != 0;
     for (Chain::Image& i : c->images) {
         if (XR_FAILED(result)) break;
-        if (!make_stand_in(s->device.Get(), *c, writes, i.res, c->bytes)) result = XR_ERROR_OUT_OF_MEMORY;
+        if (!make_stand_in(s->device.Get(), *c, writes, i.res, c->bytes)) result = XR_ERROR_RUNTIME_FAILURE;
+    }
+    if (XR_FAILED(result) && c->images.size() > 1 && !c->real.empty()) {  // the card said no: one stand-in, as short
+        go_short(*s, *c, c->bytes);
+        c->images.assign(1, {});
+        c->bytes = 0;
+        result = make_stand_in(s->device.Get(), *c, writes, c->images[0].res, c->bytes) ? XR_SUCCESS
+                                                                                        : XR_ERROR_RUNTIME_FAILURE;
     }
     logf("framegen paced d3d12: swapchain %p (%u x %u, %u slices, format %d, %zu images): %zu stand-ins%s, %.1f MB: %d",
          (void*)c->h, c->width, c->height, c->slices, (int)c->format, c->real.size(), c->images.size(),
@@ -121,7 +163,7 @@ bool create_swapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
         *chain = XR_NULL_HANDLE;
         return true;
     }
-    book(*s, c->bytes);
+    book(*s, *c);
     std::lock_guard lock(g.m);
     s->chains.push_back(c);
     return true;
@@ -190,7 +232,7 @@ bool acquire_image(XrSwapchain chain, uint32_t* index, XrResult& result) {
     s->imageThread = GetCurrentThreadId();
     result = c->acquired >= 0 ? XR_ERROR_CALL_ORDER_INVALID : XR_SUCCESS;
     if (XR_FAILED(result)) return true;
-    const std::vector<StandIn> stands = s->stand_ins(*c);
+    const std::vector<StandIn> stands = s->stand_ins(*c, !g.memory && !g.faults.holdCopied);
     int pick = free_stand_in(stands, s->ours.done(), g.faults.noReadCheck);
     if (pick < 0) {
         // None free yet (acquired before xrBeginFrame's hold, or a hold that ran out): never the one in the last frame
@@ -215,7 +257,8 @@ bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
     if (XR_FAILED(result)) return true;
     const int64_t from = clock_ns();
     const int image = c->acquired;
-    const auto in_frame = [&] { return s->running && s->uses(c.get(), image); };
+    const bool releaseCopied = !g.memory && !g.faults.holdCopied;
+    const auto in_frame = [&] { return s->running && s->stand_ins(*c, releaseCopied)[image].inFrame; };
     if (g.faults.holdInImageWait) {  // the planted defect: D3D11's hold, here inside the image call
         s->changed.wait_for(lock, std::chrono::milliseconds(kOldHoldMs), [&] { return !in_frame(); });
     } else if (in_frame() && !g.faults.handOutInFrame) {

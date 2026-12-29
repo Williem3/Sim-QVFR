@@ -4,6 +4,7 @@
 // may draw into (free_stand_in), the order of the reasons that keep it off (engine.h decide), and which launches run it
 // (hooks.h selected: the game's mod and the ini key, default core). Each check has a control with the rule broken.
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "games/identity_adapter.h"
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
+#include "layer/framegen_paced_d3d12/memory.h"
 #include "layer/framegen_paced_d3d12/rules.h"
 #include "layer/state.h"
 #include "test_util.h"
@@ -192,6 +194,67 @@ void selection() {
     for (const std::wstring& file : {core, paced, unset}) DeleteFileW(file.c_str());
 }
 
+// The start's memory plan against the swapchains the layer really makes for three headsets, made here the way the layer
+// makes them: the game's eye target at its own resolution setting (5% above what it was offered, which the plan can't
+// know), the output through the layer's own sizing (quad/output_density.h, as quad_adopt_chain), the focus layer at the
+// focus views' size, the menu and the overlay; each texture on D3D12's 64 KiB.
+struct Headset {
+    const char* name;
+    fg::SessionShape shape;
+};
+uint64_t really_made(const fg::SessionShape& s, double gameScale) {
+    std::vector<fg::ChainPlan> made;
+    const double eyeW = s.outer * s.cropWidth + s.focus, eyeH = std::max(s.outer * s.cropHeight, s.focusHeight);
+    made.push_back({"game", 2 * fg::scaled(s.nativeW, eyeW * gameScale), fg::scaled(s.nativeH, eyeH * gameScale)});
+    double density = std::max({1.0, s.focus / s.focusFraction, s.focusHeight / s.focusY});
+    const simqvfr::OutputChainSize o = simqvfr::output_chain_size(s.nativeW, s.nativeH, s.maxW, s.maxH,
+                                                                  s.outputDensityMax, 0, density, 1, false, false);
+    made.push_back({"output", 2 * o.eyeW, o.eyeH});
+    if (s.focusLayer)
+        made.push_back({"focus", 2 * fg::scaled(s.nativeW, s.focus), fg::scaled(s.nativeH, s.focusHeight)});
+    made.push_back({"menu", s.panelW, s.panelH});
+    made.push_back({"overlay", s.osdW, s.osdH});
+    return fg::plan_bytes(made);
+}
+void memory_estimate() {
+    fg::SessionShape base;
+    base.panelW = 1024, base.panelH = 1072, base.osdW = 1344, base.osdH = 496;
+    Headset pimax{"Pimax-like large eyes 5190x4168", base};
+    pimax.shape.nativeW = 5190, pimax.shape.nativeH = 4168, pimax.shape.maxW = 16384, pimax.shape.maxH = 16384;
+    pimax.shape.outer = 0.6, pimax.shape.focus = 0.35, pimax.shape.focusHeight = 0.35;
+    Headset dense{"focus density 200%, 2888x2320", base};
+    dense.shape.nativeW = 2888, dense.shape.nativeH = 2320, dense.shape.maxW = 16384, dense.shape.maxH = 16384;
+    dense.shape.outputDensityMax = 200, dense.shape.outer = 0.5, dense.shape.focus = 0.7, dense.shape.focusHeight = 0.7;
+    dense.shape.focusLayer = true;
+    Headset little{"small eyes 1440x1600", base};
+    little.shape.nativeW = 1440, little.shape.nativeH = 1600, little.shape.maxW = 8192, little.shape.maxH = 8192;
+    little.shape.outer = 1.0, little.shape.focus = 0.35, little.shape.focusHeight = 0.35;
+    bool all = true, oldOut = true;
+    std::string text;
+    for (const Headset& h : {pimax, dense, little}) {
+        const double made = (double)really_made(h.shape, 1.05);
+        const double plan = (double)fg::plan_bytes(fg::plan_session(h.shape));
+        const double old = (double)fg::old_estimate(h.shape);
+        const double off = plan / made - 1, oldOff = old / made - 1;
+        all = all && off > -0.10 && off < 0.10;
+        oldOut = oldOut && (oldOff <= -0.10 || oldOff >= 0.10);
+        char line[200];
+        std::snprintf(line, sizeof(line), "%s%s: made %.0f MB, planned %.0f (%+.0f%%), the old estimate %.0f (%+.0f%%)",
+                      text.empty() ? "" : "; ", h.name, made / 1e6, plan / 1e6, 100 * off, old / 1e6, 100 * oldOff);
+        text += line;
+    }
+    gate("memory_estimate", all, text);
+    control("memory_estimate", oldOut, "the recommended-size estimate is off by 10% or more on every one");
+}
+
+void memory_rules() {
+    check(fg::stand_ins_for(false, false) == 2, "memory: two stand-ins a swapchain");
+    check(fg::stand_ins_for(true, false) == 1, "memory: one for a static image");
+    check(fg::stand_ins_for(false, true) == 1, "memory: one each while memory is short");
+    check(fg::texture_bytes(64, 32, 1, 4) == 65536 && fg::texture_bytes(1024, 1024, 1, 4) == 4194304,
+          "memory: textures on 64 KiB");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -201,5 +264,7 @@ int SIM_QVFR_TEST_MAIN() {
     stand_ins();
     reasons();
     selection();
+    memory_estimate();
+    memory_rules();
     return test_result();
 }

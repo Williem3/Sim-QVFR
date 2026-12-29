@@ -84,6 +84,7 @@ struct Faults {
     bool blankOnMissing = false;    // a layer on a swapchain never released blanks the whole frame
     bool buryAtOnce = false;        // a swapchain destroyed above destroyed below at once, frames or not
     bool selectIgnoresKey = false;  // the launch's choice without [experiment] framegen_engine_d3d12
+    bool holdCopied = false;        // memory short: a stand-in held while its frame is shown, though already copied
 };
 void set_faults(const Faults& f);
 
@@ -124,6 +125,8 @@ double refresh_ms();
 bool stand_in_read_done(XrSwapchain chain, uint32_t index);
 bool stand_in_in_frame(XrSwapchain chain, uint32_t index);
 void forget_abandoned_for_tests();
+// A made-up card for the tests' memory checks: its budget and what else uses it, MB (0: the real card).
+void set_memory_for_tests(double budgetMb, double usedMb);
 Faults faults();
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12
