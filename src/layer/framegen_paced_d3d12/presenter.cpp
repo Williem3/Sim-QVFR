@@ -423,6 +423,31 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
+    // The warp is made on a thread of its own the first time a picture is wanted; until it is, frames as drawn.
+    if (s.warpBuilt.load() != 2) {
+        int none = 0;
+        if (s.warpBuilt.compare_exchange_strong(none, 1)) {
+            if (s.warpBuilder.joinable()) s.warpBuilder.join();
+            s.warpBuilder = std::thread([&s] {
+                SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12) warp maker");
+                const mv12::OwnScope own;
+                const int64_t from = clock_ns();
+                const bool ok = s.picture.warp.ready(s.device.Get());
+                s.warpBuilt = ok ? 2 : 3;
+                logf("framegen paced d3d12: picture: the warp %s on a thread of its own in %.0f ms (frames shown as "
+                     "drawn meanwhile)",
+                     ok ? "made" : "could not be made", ms_of(clock_ns() - from));
+            });
+        }
+        {
+            std::lock_guard lock(g.m);
+            ++g.stats.warpNotReady;
+        }
+        log_not_moved(NotMoved::NotReady,
+                      "the warp is not ready (its shaders or pipeline): the picture before stays (a new frame: as "
+                      "drawn)");
+        return true;
+    }
     m.p = p;
     m.slot = slot;
     // The tone reads the eyes' stand-ins: only while they hold this frame's content.
@@ -432,6 +457,13 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     if (!past) return true;  // its own slot: as drawn, with the game's poses
     bool draw = false;
     const float fraction = picture_fraction(s.picture, *p, slot, f.at.due, f.at.before, period, f.stepNs, draw);
+    if (settings().trace)
+        logf(
+            "framegen paced d3d12: picture trace: refresh for %lld, slot %lld: the frame due %lld (before %lld, first "
+            "shown %lld), step %.2f ms, period %.2f ms: fraction %.3f, moved before %.3f, draw %d, %.2f ms after "
+            "xrBeginFrame",
+            (long long)time, (long long)slot, (long long)f.at.due, (long long)f.at.before, (long long)f.at.first(),
+            ms_of(f.stepNs), ms_of(period), fraction, p->moved, (int)draw, ms_of(clock_ns() - begunNs));
     if (!draw) {  // moved as far as it goes: the picture before stays
         m.prepare = false;
         return !shown_already(f);
@@ -478,6 +510,10 @@ void after_slot(Frame& f, const Move& m, bool copied) {
         log_not_moved(NotMoved::TooLate,
                       "too late in the refresh for a warp: the picture before stays (a new frame: as drawn)");
     }
+    if (settings().trace)
+        logf("framegen paced d3d12: picture trace: slot %lld: copied %d, as drawn %d, late %d, eyes moved %d, not %d, "
+             "fraction %.3f",
+             (long long)m.slot, (int)copied, (int)m.asDrawn, (int)m.late, m.moved, m.failed, m.fraction);
     if (!copied) return;  // the images as they were: their poses too
     const bool moved = !m.asDrawn && m.moved && !m.failed;
     if (!moved) m.p->moved = 0;
@@ -541,13 +577,14 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     }
     // The picture turned off live: the warp's textures go once our queue is past its last list.
     if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue &&
-        !faults.keepWarpWhenOff) {
+        !faults.keepWarpWhenOff && s.warpBuilt.load() == 2) {
         const uint64_t bytes = s.picture.warp.stats().bytes;
         {
             const mv12::OwnScope own;
             s.picture.warp.release();
         }
         s.warpHeld = false;
+        s.warpBuilt = 0;  // (made again, on its thread, when the picture is back)
         logf("framegen paced d3d12: picture: the warp's textures let go (%.1f MB): the picture is turned off",
              (double)bytes / 1e6);
     }

@@ -220,6 +220,10 @@ struct Session {
     // again in the session, and every frame is shown as drawn.
     std::shared_ptr<std::atomic<bool>> pictureBrokenShared = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool>& pictureBroken = *pictureBrokenShared;
+    // The warp is made (its shaders compiled once a process, seconds) on a thread of its own, never the presenter's:
+    // 0 not yet, 1 being made, 2 ready, 3 failed. The presenter leaves the warp alone until 2.
+    std::thread warpBuilder;
+    std::atomic<int> warpBuilt{0};
     uint64_t lastWarpValue = 0;  // the presenter's: our queue's value of the last list that used the warp
     bool warpHeld = false;       // ... and the warp's textures are made
 
@@ -231,6 +235,7 @@ struct Session {
     DWORD waitThread = 0, beginThread = 0, imageThread = 0;  // the game's, for the log
 
     ~Session() {
+        if (warpBuilder.joinable()) warpBuilder.join();
         if (done) CloseHandle(done);
         if (timer) CloseHandle(timer);
     }

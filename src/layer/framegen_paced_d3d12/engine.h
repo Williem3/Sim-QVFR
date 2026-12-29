@@ -51,7 +51,8 @@ struct Api {
 };
 
 struct Settings {
-    bool on = false;  // [experiment] framegen, live
+    bool on = false;     // [experiment] framegen, live
+    bool trace = false;  // [experiment] framegen_paced_trace=1: a line for each refresh of a frame with a picture (off)
 };
 
 // Why the game runs at its own rate (None: each frame of the game shown twice).

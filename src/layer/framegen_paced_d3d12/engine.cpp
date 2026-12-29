@@ -411,6 +411,7 @@ void session_gone() {
         std::lock_guard lock(g.m);
         early = g.faults.releaseEarly;
     }
+    if (alone && s->warpBuilder.joinable()) s->warpBuilder.join();  // (its warp is ours to let go below)
     if (alone) {
         // The planted defect is counted where it would free the objects, then waits all the same: freeing objects the
         // GPU still uses would take the test's device with it.
