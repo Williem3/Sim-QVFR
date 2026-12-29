@@ -465,7 +465,7 @@ struct Warp::Impl {
     ID3D12PipelineState* keep_pso(DXGI_FORMAT format);  // keep_ps by the eye's format
     std::vector<WarpPso> keeps;
     Map keepMap[2][2];  // each eye's frame kept (Picture Perfect, framegen_paced_d3d12_from_before), by its time
-    bool keepBefore = false;
+    bool keepBefore = false, keepFailSaid = false;
     bool make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav);
     // Both maps of slot `slot` at w x h: true when in place; false: being made (or not to be made) on the warp maker's.
     bool sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa, bool ua, DXGI_FORMAT fb, bool ub);
@@ -951,12 +951,18 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
         Map& k = p.keepMap[eye][p.keepMap[eye][0].time == s.beforeTime && s.beforeTime ? 1 : 0];
         ID3D12PipelineState* pso = p.keep_pso(format);
         k.time = 0;
-        if (pso && p.make_map(k, s.w, s.h, format, false)) {
+        const bool madeKeep = pso && p.make_map(k, s.w, s.h, format, false);
+        if (madeKeep) {
             p.to(k, D3D12_RESOURCE_STATE_RENDER_TARGET);
             if (p.pass({&k}, nullptr, 0, DXGI_FORMAT_UNKNOWN, s.w, s.h, pso, 0, {{s.colour, format, s.slice}})) {
                 p.to(k, kShaderRead);
                 k.time = s.time;
             }
+        } else if (!std::exchange(p.keepFailSaid, true)) {  // (it goes on without: frame N alone, as before)
+            logf(
+                "framegen paced d3d12: Picture Perfect's frame before not kept (%s, %ux%u an eye): its uncovered "
+                "pixels from frame N alone",
+                pso ? "no memory for its copy" : "no pipeline for the eye's format", s.w, s.h);
         }
     }
     p.barriers.push_back(transition(s.colour, kShaderRead, s.colourState));

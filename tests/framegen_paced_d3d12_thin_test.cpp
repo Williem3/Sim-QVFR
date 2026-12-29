@@ -415,6 +415,32 @@ void before_scene(const char* name, const World& w) {
     check(off.ok && badOff > 0, what);
 }
 
+// keep_ps's cost: the warp's own textures with Picture Perfect's copies kept and without, and the prepare's WARP time
+// (the card's comes from ACE's run).
+void keep_cost() {
+    World w;
+    const EyeData before = world_eye(w, 0, 1000), now = world_eye(w, w.pan, 2000);
+    Extra x;
+    x.before = &before;
+    thinWarp.keep_before(false);
+    draw12(now, -0.5f, 2);  // (sizes settle)
+    const uint64_t without = thinWarp.stats().bytes;
+    const auto from = std::chrono::steady_clock::now();
+    draw12(now, -0.5f, 2, x);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+    const uint64_t with = thinWarp.stats().bytes;
+    const uint64_t perEye = (uint64_t)kEyeW * kEyeH * 16;  // (this test's eye: R32G32B32A32_FLOAT)
+    char what[300];
+    std::snprintf(
+        what, sizeof(what),
+        "%s gate keep_cost: the warp's textures %llu bytes kept, %llu without: %llu more (one eye's copy %llu "
+        "here; at 2888x2320 RGBA8 26.8 MB a copy, two an eye) ; prepare and draw with it %.2f WARP ms -> %s",
+        kThinName, (unsigned long long)with, (unsigned long long)without, (unsigned long long)(with - without),
+        (unsigned long long)perEye, ms, with - without >= perEye ? "PASS" : "CHECK");
+    check(with - without >= perEye, what);
+    thinWarp.keep_before(false);
+}
+
 void time_on_off() {
     Band b;
     const EyeData e = band_eye(b);
@@ -490,6 +516,7 @@ int SIM_QVFR_TEST_MAIN() {
     World underside;
     underside.car = true, underside.darkBar = true;
     before_scene("dark_underside", underside);
+    keep_cost();
     time_on_off();
     w12::set_thin_parts_for_tests(-1);
     w12::set_thin(true);
