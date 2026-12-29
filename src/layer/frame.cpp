@@ -21,10 +21,12 @@
 #include "probe/probe.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/frame_threads.h"
 
 namespace simqvfr::layer {
 
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info) {
+    frame_threads_note(FrameCall::kEnd);  // ([experiment] frame_threads_log: its summary said here)
     turbo_frame_ended();
     simqvfr::vectors::frame_ended();  // the vector helper's frame boundary (a view's consecutive calls)
     simqvfr::upscale::frame_ended();  // the upscaler service's: the jitter's phase, live settings, a view's history

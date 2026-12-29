@@ -27,6 +27,7 @@
 #include "quad/car_lighting.h"
 #include "quad/color_grade.h"
 #include "quad/compositor.h"
+#include "quad/live_tag.h"
 #include "quad/d3d11_compositor.h"
 #include "quad/fixed_output.h"
 #include "quad/focus_offset.h"
@@ -381,11 +382,12 @@ struct LiveSettings {
     bool mvLeaveOutDump = false;
     bool mvLiveMaskFix = true;  // [experiment] ace_multiview_live_mask_fix (live, 1: on; mv12::set_live_mask_fix)
     bool mvLiveReadFix = true;  // [experiment] ace_multiview_live_read_fix (live, 1: on; mv12::set_live_read_fix)
-    bool mvLivePatchAhead = false;  // [experiment] ace_multiview_live_patch_ahead (live, 0: off)
+    bool mvLivePatchAhead = false;  // [experiment] ace_multiview_live_patch_ahead (live, 1 by default for ACE, 0: off)
     bool mvFocusHoldSize = true;    // [experiment] ace_multiview_focus_hold_size (live; once a mod reads the next size)
     bool mvLiveMirrorFix = false;   // [experiment] ace_multiview_live_mirror_fix (live, 0 by default; 1: on)
     bool mvSkyEyeLog = false;   // [experiment] ace_multiview_sky_eye_log (at launch, 0: off; mv12::set_sky_eye_log)
     bool mvSkyEyeFix = false;   // [experiment] ace_multiview_sky_eye_fix (live, 0: off; mv12::set_sky_eye_fix)
+    bool mvSkyOwnMap = false;   // [experiment] ace_multiview_sky_own_map (live, 0: off; mv12::set_sky_own_map)
     bool mvLiveTileFix = true;  // [experiment] ace_multiview_live_tile_fix (live, 1: on; mv12::set_live_tile_fix)
     bool mvLiveTileWipe = false;  // [experiment] ace_multiview_live_tile_wipe (live, 0: off; mv12::set_live_tile_wipe)
     uint32_t mvLiveBlock = 16;    // [experiment] ace_multiview_live_block (live: 16, 32 or 64; mv12::set_live_block)
@@ -681,6 +683,15 @@ struct Quad {
     uint32_t focusW = 0, focusH = 0, focusWantW = 0, focusWantH = 0;
     bool focusFailed = false;
     bool v4Layered = false;  // this frame went out as two layers (replay_compose -> views4_submit)
+    // Live periphery (quad/live_tag.h): the last released eye image's tag, kept until the next release; why that
+    // release wasn't composed; the frame it came in (endFrames + 1 then); eyes alone: composed without a focus image
+    // (its output image's index, for frame generation's guard only).
+    LiveTag v4Tag;
+    const char* v4Why = nullptr;
+    uint64_t v4ReleaseEnd = 0;
+    bool v4EyesAlone = false;
+    uint32_t v4AloneIndex = UINT32_MAX;
+    UncomposedRun v4Uncomposed;
     // [experiment] focus_layer_periphery_upscale: the periphery enlarged into a swapchain of its own (upChain, both eyes
     // side by side, upW x upH each), submitted in place of ACE's image; made at xrEndFrame as focusChain.
     XrSwapchain upChain = XR_NULL_HANDLE;

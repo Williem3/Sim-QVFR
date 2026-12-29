@@ -915,12 +915,13 @@ void set_focus_hold_size(bool on);
 void focus_hold_session();
 uint64_t focus_held_frames();
 void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
-// [experiment] ace_multiview_live_patch_ahead (live, 0 by default): a live constant patch whose source is in an upload
-// heap made in a list of ours run right before the game's list, all of its patches under one barrier pair, not between
-// its draws; others in place. A recording started with the key off stays in place. "d3d12 multiview: live eyes:
-// patches by source last second: ..." (with the key either way). (the tests) our list after the game's (the control);
-// counts; a source's heap as the patches see it (0 not known, else D3D12_HEAP_TYPE: only an UPLOAD range known whole
-// goes ahead), and a range noted as a buffer made there (no sentinel: the tests' address of a newer buffer).
+// [experiment] ace_multiview_live_patch_ahead (live; the layer turns it on for ACE, off for other games; 0: off): a
+// live constant patch whose source is in an upload heap made in a list of ours run right before the game's list, all of
+// its patches under one barrier pair, not between its draws; others in place. A recording started with the key off
+// stays in place. "d3d12 multiview: live eyes: patches by source last second: ..." (with the key either way). (the
+// tests) our list after the game's (the control); counts; a source's heap as the patches see it (0 not known, else
+// D3D12_HEAP_TYPE: only an UPLOAD range known whole goes ahead), and a range noted as a buffer made there (no sentinel:
+// the tests' address of a newer buffer).
 void set_live_patch_ahead(bool on);
 void live_ahead_after_for_tests(bool on);
 void live_ahead_counts(uint64_t& ahead, uint64_t& inPlace, uint64_t& preLists, uint64_t& upload);
@@ -930,6 +931,7 @@ void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType);
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
 void live_mirror_own_heap_for_tests(bool on);  // (off: no heap of our own for a list without our tail, as before)
+void live_scaled_pass_for_tests();             // (an eye pass scaled into the region: the final pass's tag live)
 uint64_t live_mirror_work_for_tests();         // (work past the key's check: none with the key 0)
 void live_mirror_any_hook_gen_for_tests(bool on);  // (the control: heaps taken as known though the hooks moved)
 bool state_hooks_for_tests(bool on);  // (the state hooks put in or taken out: lists begun before don't follow theirs)
@@ -948,6 +950,31 @@ void runtime_call(bool enter);
 // The region a swapchain image was last written with (the game's draw or copy into it, this frame or the last): the
 // launch eye size and the region's (w, h 0: the launch size). False: no such write seen.
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// The live size a swapchain image's final pass was drawn at (the layer's uncomposed frames): w, h 0 the launch size
+// (drawn whole, or no eye pass scaled for it). False: no trusted tag (live eyes not asked, no final pass into it since
+// its acquire, a write over it since, or older than the last frame): the old behaviour.
+bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH);
+// Why an image has (or lacks) a trusted tag, for the layer's "at work" line.
+enum TagState : int {
+    kTagTrusted = 0,
+    kTagNone,         // never tagged (or forgotten: its chain gone or made again)
+    kTagAcquired,     // set before this acquire, no final pass since
+    kTagStale,        // set more than a frame ago
+    kTagClear,        // written over: a clear,
+    kTagWholeCopy,    // a whole copy,
+    kTagResolve,      // a resolve,
+    kTagCopyRegion,   // a copy (CopyTextureRegion),
+    kTagLaunchDraw,   // a draw by a list at the launch size,
+    kTagLaunchFinal,  // a full-screen pass by a list at the launch size after the live final pass
+    kTagStates
+};
+int image_live_tag_state(const void* image);
+// The game acquired this swapchain image: its tag no longer trusted until a final pass draws into it again.
+void image_tag_acquired(const void* image);
+void live_tag_old_keep_for_tests(bool on);     // (the control: a live tag kept for any list's later pass)
+void live_tag_launch_list_for_tests(bool on);  // (the writing list taken as one at the launch size)
+void live_tag_rules_for_tests(bool off);  // (the control: the acquire and same-acquire rules off)
+void image_live_tag_set_for_tests(const void* image, uint32_t w, uint32_t h, uint32_t launchW, uint32_t launchH);
 // [experiment] ace_multiview_sky_eye_log (at launch, 0 by default): 1 measures the sky's shared ray grid against both
 // eyes (sky_eye.cpp: the shaders read for it, a copy of the rows once a frame, "d3d12 multiview: sky eye: ..." lines);
 // 0 none of it. "d3d12 multiview: sky eye: measuring on|off" when set. The tests: the copies recorded so far.
@@ -964,6 +991,15 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held = nullptr)
 void sky_eye_old_for_tests(int ways);
 // (the tests) the next `n` frame counts' first sky pipeline's textures read as not told (an index copy not back)
 void sky_eye_miss_for_tests(int n);
+// (the tests) reads whose sky pipelines named different grids, so far (the game's sky for every view)
+uint64_t sky_eye_differ_reads_for_tests();
+// (the tests) a fake grid writer whose grid goes back and forth, released and made again at its address, then one
+// real change: the "changed" lines said after it was made again (`alternatingAfter`: still taken as back and forth);
+// `control`: the change check kept across the writer made again (as before)
+// `readBetween`: a read while no writer is known, between the release and the new one (the made-again line still
+// said; its control, old way 2048, loses it)
+int sky_eye_change_case_for_tests(bool control, int* alternatingAfter = nullptr, int* madeAgainSaid = nullptr,
+                                  bool readBetween = false);
 // (the tests) `n` new textures into the chain's hop 0 at once: whether its cap's line was said (the chain kept as it was)
 bool sky_eye_chain_cap_for_tests(int n);
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
@@ -974,6 +1010,16 @@ bool sky_eye_chain_cap_for_tests(int n);
 // the session's objects let go as another device's session would.
 void set_sky_eye_fix(bool on);
 void sky_eye_fix_launch_for_tests(int on);
+// [experiment] ace_multiview_sky_own_map (0 by default, live once on at launch): 1 makes the right eye and its focus
+// view read the right eye's own version of the sky's map where the game made one (ACE: a grid and an upscale per eye,
+// the sky reading the left eye's through one index): found only for certain (its twin in the chain from the right
+// eye's grid, same shader, size and format, made in the same frame count, its view like the left's, readable at the
+// sky's draw as recorded), else the game's sky. Wins over the stretching fix when both are on. "d3d12 multiview: sky
+// own map: ..." lines. The tests: the launch's choice set again, and the pairs in force now (`clear`: then let go
+// unsaid, as a run's start).
+void set_sky_own_map(bool on);
+void sky_own_launch_for_tests(int on);
+int sky_own_pairs_for_tests(bool clear = false);
 void sky_eye_rows_for_tests(float (&h)[2][8]);
 void sky_eye_reset_for_tests();
 // (the tests) the measuring on, and a pipeline read as a sky (its shaders read on the packing worker, after its twin)
@@ -1015,6 +1061,22 @@ void leave_out_collect_frames_for_tests(uint32_t frames);
 // reproduced whatever the heap gives.
 void leave_out_graphics_at_for_tests(void* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
 void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs);
+// (the tests) the shader hashes the logs name a pipeline by (0 0: none); the control: a pipeline made leaves an
+// earlier one's entry at its address, as before
+std::pair<uint64_t, uint64_t> pipeline_hashes_for_tests(const void* pso);
+void pipeline_forget_off_for_tests(bool off);
+// (the tests) a pipeline made at `pso` (its generation one more); its generation; the packing worker's checks of a
+// compute shader queued at generation `gen`, run now (as the worker, late); the control: written whatever was made
+// since; whether an MSAA resolve record is kept at `pso`
+void pipeline_made_for_tests(const void* pso);
+uint64_t pipeline_gen_for_tests(const void* pso);
+void packing_check_for_tests(const void* pso, const std::vector<uint8_t>& cs, bool msaa, bool sky, uint64_t gen);
+void packing_claim_off_for_tests(bool off);
+// (the tests) the control: a compute stream loaded from a pipeline library isn't noted (as before); a compute
+// pipeline's thread group size as x*10000 + y*100 + z (0: not known)
+void library_compute_off_for_tests(bool off);
+uint32_t compute_threads_for_tests(const void* pso);
+bool msaa_pipe_known_for_tests(const void* pso);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
@@ -1241,6 +1303,7 @@ struct TwinShaders {
     // The sky eye fix (dxil Options::skyEye): the samples at the eye's screen UV remapped per eye (0: none, skyWhy
     // says why); skyRefused as tileRefused. Also from the cache (a sidecar file).
     int skySamples = 0;
+    int skyOwnHandles = 0;  // (the sky own map: its handles that look up the right eye's index)
     std::string skyWhy, skyRefused;
 };
 // perEye: a per-eye pipeline's twin (kPerEyeToPair, its pixel shader's focus view from viewport 1; F1b stage 2).

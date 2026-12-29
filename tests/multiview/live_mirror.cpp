@@ -1039,6 +1039,140 @@ float4 main() : SV_Target { return c; })";
                     static_cast<unsigned long long>(off1.lines - off0.lines), offQuiet ? "FAIL as it must" : "CHECK");
         check(offQuiet, "live gpu time: the control: off, nothing timed or said");
     }
+    // The image's live tag (the layer's uncomposed frames), each frame acquired as the layer says it: the final pass
+    // into it by a live list, its eyes scaled, tags the live size before post_prepare (which refuses it here: no
+    // doubled pass to stand on); one with no eye pass scaled tags the launch size. A further full-screen pass in the
+    // same acquire keeps a live tag; an acquire with no final pass (a loading image drawn whole), a clear or a copy
+    // into the image after its final pass, or the chain made again at the same address leave no trusted tag. Control:
+    // with the acquire and same-acquire rules off, the old tag stays trusted and the second pass tags the launch size.
+    {
+        mv::set_stages(mv::kStagePost, false);
+        const uint64_t copies0 = mv::count(mv::kFinalCopies);
+        uint32_t tw = 0, th = 0, tlw = 0, tlh = 0;
+        const auto tag = [&] { return mv::image_live_tag(image.Get(), tw, th, tlw, tlh); };
+        Rec fin = plain;
+        fin.heaps = false;  // (no game dispatch: with the post stage on, one with no rule would hold the launch size)
+        const auto acquire = [&] { mv::image_tag_acquired(image.Get()); };
+        const auto liveFrame = [&] {
+            acquire();
+            mv::live_scaled_pass_for_tests();
+            record(fin);
+        };
+        // (a list of the game's own into the image: a clear of it, or a copy of `target` into it)
+        const auto write = [&](bool clear) {
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            D3D12_RESOURCE_BARRIER b[2] = {};
+            b[0].Transition = {image.Get(), 0, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               clear ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST};
+            b[1].Transition = {target.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            r.list->ResourceBarrier(clear ? 1 : 2, b);
+            if (clear) {
+                const float black[4] = {0, 0, 0, 1};
+                r.list->ClearRenderTargetView(imageRtv, black, 0, nullptr);
+            } else {
+                D3D12_TEXTURE_COPY_LOCATION to{image.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                    from{target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                r.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            }
+            for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+            r.list->ResourceBarrier(clear ? 1 : 2, b);
+            r.list->Close();
+            ID3D12CommandList* lists[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, lists);
+            r.wait();
+        };
+        bool stood = false;
+        for (int t = 0; t < 10 && !stood; ++t) stood = frames(0.5, 0.75, 32, 48, liveFrame);
+        const bool liveTag = tag() && tw == 32 && th == 48 && tlw == W / 2;
+        const uint32_t lw1 = tw, lh1 = th;
+        const bool refused = mv::count(mv::kFinalCopies) == copies0;
+        acquire();
+        record(fin);  // (a new acquire, no eye pass scaled since the last final pass: the launch size)
+        const bool noPass = tag() && tw == 0 && th == 0;
+        liveFrame();
+        record(fin);  // (a second full-screen pass in the same acquire, no eye pass scaled for it)
+        const bool twoKept = tag() && tw == 32;
+        acquire();
+        mv::set_stages(0, true);
+        record(fin);  // (a new acquire, the image drawn whole with no final pass: a loading image)
+        mv::set_stages(mv::kStagePost, false);
+        const bool loadingUntrusted = !tag();
+        liveFrame();
+        write(true);
+        const bool clearUntrusted = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagClear;
+        liveFrame();
+        write(false);
+        const bool copyUntrusted = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagCopyRegion;
+        // A full-screen pass, then a draw, by a list at the launch size after the live final pass: untrusted.
+        liveFrame();
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        const bool launchPass = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagLaunchFinal;
+        liveFrame();
+        mv::set_stages(0, true);
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        mv::set_stages(mv::kStagePost, false);
+        const bool launchDraw = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagLaunchDraw;
+        // (control: the first review's keep, for any list: the launch-size list's pass leaves the live tag)
+        liveFrame();
+        mv::live_tag_old_keep_for_tests(true);
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        mv::live_tag_old_keep_for_tests(false);
+        const bool oldKept = tag() && tw == 32;
+        liveFrame();
+        mv::swapchain_gone(&chainKey);
+        mv::swapchain_images(&chainKey, &chain, 1);  // (the chain made again, its image at the same address)
+        const bool remadeUntagged = !tag();
+        for (int t = 0; t < 10; ++t)
+            if (frames(1.0, 1.0, 0, 0, liveFrame)) break;
+        const bool wholeTag = tag() && tw == 0 && th == 0;
+        const bool tagOk = stood && liveTag && refused && noPass && twoKept && loadingUntrusted && clearUntrusted &&
+                           copyUntrusted && launchPass && launchDraw && remadeUntagged && wholeTag &&
+                           log_count("final pass tags its swapchain image at the live size") +
+                                   log_count("final pass(es) tagged their swapchain image at the live size") >
+                               0;
+        std::printf(
+            "d3d12 multiview gate live-tag: live %ux%u, post_prepare refused %d, no eye pass launch %d, two passes "
+            "kept %d, loading untrusted %d, clear %d, copy %d, a launch-size list's pass %d and draw %d, chain remade "
+            "%d, a launch-size frame launch %d -> %s\n",
+            lw1, lh1, refused ? 1 : 0, noPass ? 1 : 0, twoKept ? 1 : 0, loadingUntrusted ? 1 : 0,
+            clearUntrusted ? 1 : 0, copyUntrusted ? 1 : 0, launchPass ? 1 : 0, launchDraw ? 1 : 0,
+            remadeUntagged ? 1 : 0, wholeTag ? 1 : 0, tagOk ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate live-tag launch-list control: any list's later pass keeps the tag, live "
+            "%d -> %s\n",
+            oldKept ? 1 : 0, oldKept ? "FAIL as it must" : "CHECK");
+        check(oldKept, "live tag: the control: kept for any list, a launch-size list's pass leaves the live tag");
+        check(tagOk,
+              "live tag: trusted from the live final pass to the next acquire, kept by a second pass, never "
+              "after a loading image, a clear, a copy or the chain made again");
+        // Control: the rules off (the first patch's way): the old live tag trusted after a new acquire drawn whole,
+        // and a second pass in one acquire tags the launch size.
+        mv::live_tag_rules_for_tests(true);
+        for (int t = 0; t < 10; ++t)
+            if (frames(0.5, 0.75, 32, 48, liveFrame)) break;
+        acquire();
+        mv::set_stages(0, true);
+        record(fin);
+        mv::set_stages(mv::kStagePost, false);
+        const bool oldTrusted = tag() && tw == 32;
+        liveFrame();
+        record(fin);
+        const bool secondLaunch = tag() && tw == 0;
+        mv::live_tag_rules_for_tests(false);
+        std::printf(
+            "d3d12 multiview gate live-tag control: rules off, an old live tag trusted after a loading frame %d, a "
+            "second pass tags the launch size %d -> %s\n",
+            oldTrusted ? 1 : 0, secondLaunch ? 1 : 0, oldTrusted && secondLaunch ? "FAIL as it must" : "CHECK");
+        check(oldTrusted && secondLaunch, "live tag: the control: without the rules both faults show");
+        mv::set_stages(0, true);
+    }
     bool aloneOk = true;
     for (const Alone& a : alone) aloneOk = aloneOk && a.ok;
     if (!sok || stateWrong || !drawOk || !imageOk || !resized || !aloneOk || fullWrong)

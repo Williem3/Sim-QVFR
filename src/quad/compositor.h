@@ -98,6 +98,7 @@ public:
     // Draws both eyes into `output` (a double-wide swapchain image), side by side.
     // focusState: the focus image's state before and after (RENDER_TARGET for a swapchain image; the replay probe's focus
     // image rests as a shader resource).
+    // (focusImage null: the eyes alone, its view a null one; for a focus weight of 0)
     bool compose(ID3D12Resource* focusImage, ID3D12Resource* output, const EyeComposition (&eyes)[2],
                  D3D12_RESOURCE_STATES focusState = D3D12_RESOURCE_STATE_RENDER_TARGET);
     // Draws the helmet layer into `target` (a kHelmetLayerFormat swapchain image in RENDER_TARGET state):

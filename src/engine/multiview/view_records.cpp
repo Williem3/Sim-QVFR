@@ -201,8 +201,12 @@ void census_root(ID3D12RootSignature* r, const void* blob, SIZE_T size) {
     ComPtr<ID3D12VersionedRootSignatureDeserializer> de;
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
     if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&de))) ||
-        FAILED(de->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) || !v)
+        FAILED(de->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) || !v) {
+        AcquireSRWLockExclusive(&rootShapeLock);  // (not read: a released one's shape at its address never taken)
+        rootShapes.erase(r);
+        ReleaseSRWLockExclusive(&rootShapeLock);
         return;
+    }
     auto shape = std::make_shared<RootShape>(root_shape(v->Desc_1_1));
     AcquireSRWLockExclusive(&rootShapeLock);
     rootShapes[r] = std::move(shape);

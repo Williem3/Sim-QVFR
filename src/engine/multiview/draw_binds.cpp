@@ -422,6 +422,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     state_of(l).chainTarget = opts.liveEyes && opts.liveMirror && liveMirrorFix.load(std::memory_order_relaxed)
                                   ? live_chain_target(n, rts)
                                   : nullptr;
+    state_of(l).tagTarget =
+        opts.liveEyes && liveArmed.load(std::memory_order_relaxed) ? live_chain_target(n, rts) : nullptr;
     if (opts.liveEyes) {
         live_bound(l, n, rts, single, ds);
         live_mixed_targets(state_of(l), n, rts, single);
@@ -453,6 +455,8 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         D3D12_RECT liveRects[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];  // (live eyes: in the region)
         clearRtvOriginal(l, h, c, n, live_clear_rects(state_of(l), h, n, r, liveRects));
     }
+    if (!ownCalls && opts.liveEyes && liveArmed.load(std::memory_order_relaxed))
+        if (PlainRtv p; plain_rtv(h, p) && p.resource) live_image_written_tag(p.resource, kTagClear, "a clear of it");
     if (!ownCalls && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
         if (View gv; view_of(h, gv) && !gv.depth) {
             ghost_clear_seen(l, state_of(l), gv.resource, kClearRtv, n, r);

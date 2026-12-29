@@ -170,6 +170,9 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // for it at launch: every other session's twins and files as they were)
     if (sky_eye_rule_asked())
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " sky1");
+    // (skyown1: the sky's own map per eye, rows 11 and 13; only a session that asked for it at launch)
+    if (sky_own_rule_asked())
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " skyown1");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -399,7 +402,8 @@ void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, ui
 
 // The sky eye fix: a twin's remapped samples, why none, and why the rule was refused, beside its shaders.
 std::string sky_text(const TwinShaders& t) {
-    return "sky " + std::to_string(t.skySamples) + "\nwhy " + t.skyWhy + "\nrefused " + t.skyRefused + "\n";
+    return "sky " + std::to_string(t.skySamples) + "\nwhy " + t.skyWhy + "\nrefused " + t.skyRefused + "\n" +
+           (sky_own_rule_asked() ? "own " + std::to_string(t.skyOwnHandles) + "\n" : std::string());
 }
 bool sky_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
     std::istringstream in(std::string(bytes.begin(), bytes.end()));
@@ -410,7 +414,7 @@ bool sky_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
         std::getline(in, *text);
         if (!text->empty() && (*text)[0] == ' ') text->erase(0, 1);
     }
-    return true;
+    return !sky_own_rule_asked() || ((in >> word >> t.skyOwnHandles) && word == "own" && t.skyOwnHandles >= 0);
 }
 // One line a pixel shader and twin kind: what the sky rule did in its twin (or why not), when it met a sky.
 std::mutex skySaidLock;
@@ -425,9 +429,13 @@ void note_sky(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps, bool focusF
     if (t.skySamples)
         logf(
             "d3d12 multiview: sky eye fix: ps %016llx: %d sample(s) at its eye's screen UV remapped per eye in its %s "
-            "twin (%s)",
+            "twin (%s)%s",
             static_cast<unsigned long long>(h), t.skySamples, focusFlag ? "focus-flag" : "doubled",
-            t.fromCache ? "from the disk cache" : "rewritten");
+            t.fromCache ? "from the disk cache" : "rewritten",
+            sky_own_rule_asked() ? ("; sky own map: " + std::to_string(t.skyOwnHandles) +
+                                    " bindless handle(s) look up the right eye's index")
+                                       .c_str()
+                                 : "");
     else
         logf(
             "d3d12 multiview: sky eye fix: ps %016llx: its %s twin made without the sky rule (refused: %s): the "
@@ -523,6 +531,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
                 dxil::disassemble(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength);
             const dxil::EyeUvShape uv = vsIr.empty() ? dxil::EyeUvShape{} : dxil::eye_uv_shape(vsIr);
             po.skyEye = uv.found;
+            po.skyOwnMap = uv.found && sky_own_rule_asked();
             po.skyUvName = uv.name, po.skyUvRow = uv.row, po.skyUvCol = uv.col, po.skyUvX = uv.compX,
             po.skyUvY = uv.compY;
             if (!uv.found) t.skyWhy = "no eye screen UV output: " + uv.why;
@@ -592,6 +601,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.readsWhy = p.readsWhy;
         t.readsAt = p.readsAt;
         t.skySamples = p.skySamples;
+        t.skyOwnHandles = p.skyOwnHandles;
         if (po.skyEye && !p.skyWhy.empty()) t.skyWhy = p.skyWhy;
     } else if (mipBias) {
         t.biasWhy = "no pixel shader";

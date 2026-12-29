@@ -586,7 +586,13 @@ pass and switches them in. What each side does:
   room per region at the pass's first draw (each room in its own pixels, half and quarter resolution ones too; again
   after frames at the launch size), and leaves the focus views at the launch size's constants (their image is
   the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
-  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
+  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. The core also tags
+  each swapchain image with the size its final pass was drawn at (no mod work): a frame the layer can't compose (no
+  focus image, faded out, an output wait timed out, an `xrEndFrame` without a new release) goes out at that size, eye e
+  at e x the live width (or, with no focus image, the eyes composed alone), and composed frames read the eyes by that
+  tag rather than by a held focus image's shares. Lines: `d3d12 multiview: live eyes: the swapchain image <p> tagged
+  at the live size|at the launch size (...)`, `views4 uncomposed: run N: M frame(s) without focus views (<reason>)
+  ...`, `replay compose: eyes alone (<reason>) ...`. What only the mod can
   resize stays the mod's: the game's own constants, its compute dispatch sizes, its copies (but one: the mirror copy
   below, if you opt in) and its upscaler call; until it does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
   culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended
@@ -699,6 +705,22 @@ pass and switches them in. What each side does:
   only while live; pair it with a `COPY` that fills that row (for a bound test at the region's size and a uv at the
   launch size's). Log: `... pipeline P (cs H): its eyes' twin made (N divisor(s) from row R read from row S), used
   only while live` or `... its eyes' twin can't be made (<why>)` (the launch size then holds).
+  **The finer mip** (appended to ABI 1 2026-12-29: `MIP_FINER` 12, `FINER_X` 13, `FINER_Y` 14, `FINER_AREA` 15,
+  `FINER` 16), for a pass that meters a picture at a mip level by thread id, such as an auto exposure histogram: live,
+  the same mip of a smaller picture covers more angle a texel, so the meter sees a different picture. `MIP_FINER` on
+  the level (a uint, `srcRow` the SRV register `t<srcRow>` of the cbuffer's space it reads) makes the eyes read k levels
+  finer, k = round(log2(1 / share)) of the area's share, at most the level its grid covers (one or two launch eyes at
+  1/2^L) less its view's first mip; that dispatch's groups then cover the region at the finer level (more groups than
+  the game gave when needed). The pass's resolution takes `FINER_X/Y` (x share x 2^k), a divisor `COPY` made takes
+  `FINER` after the copy (x 2^k), and a pixel count in a later pass on the same list `FINER_AREA` (x both shares x
+  4^k): they use the k of the last `MIP_FINER` dispatch on that list (on a list with none, the k that pass last used at
+  the same region, said once: `... finer mip: cs H: its FINER ops on a list with no metering pass: k K of cs M at the
+  same region WxH`, or at another region k 0: `... its FINER ops at k 0 on a list with no metering pass ...`), and act as `SCALE_X/Y`, `SCALE_AREA` and `KEEP`
+  when k is 0 (the launch size, a share within a mip step, a grid or view not known). Opt in only for such a pass; a
+  core before them refuses the rules (`set_live_constants` answers fewer taken): send your rules again without them.
+  Log: `d3d12 multiview: live eyes: finer mip: cs H: region WxH of LWxLH (share a x b), its grid at level L of a WxH
+  texture (view mips m-n), k K: read at level L-K, groups AxB -> CxD` or `... k 0 (<why>): its level and groups as the
+  region's cut gives them` (once a shader, region and answer).
   Log: `d3d12 multiview: live eyes: constants: N rule(s) taken (...), R refused`, `... rule I (shader H) refused:
   <why>`, `... pipeline P (shader|cs H): N parameter(s) patched for the eyes`, `... our patch ready ...` or `... our
   patch can't be made (<why>) ...`, `... live eyes: shader H: <why>: the launch size held from the next frame on
@@ -1153,6 +1175,21 @@ pass and switches them in. What each side does:
   set's first use. Lines: `focus textures: set WxH handed back N ms after its first use; M ms of it allowed for the
   mod's waits (last: ...)` and `focus textures: set WxH refused: no hand-back ... (last: ...)`. A core before it has no
   entry (check the table's `size`): the 1 s rule as before. ACE's mod reports its waits.
+  **Dispatch probes** (`set_dispatch_probes(probes, count, fn, context)`, appended to ABI 1 2026-12-29), a
+  diagnostic: up to 16 `SqvfrDispatchProbe`s, each a compute shader (its hash) with what to read: `cbvRows` (1-4) of
+  `b<cbvReg>` (a root CBV or root constants) before the dispatch, the first 16 bytes of the buffer behind `u<uavBefore>`
+  before it, texel (0, 0) of the R32_FLOAT textures behind `uavAfter[0..1]` after it (`SQVFR_PROBE_NONE` for none).
+  Shaders are known by their hash with `SQVFR_MV12_STAGE_POST` started (as for the `post:` lines); the finer mip's
+  groups likewise need its threads, recorded then (else `k 0 (its threads aren't known)`).
+  Once a second the next dispatch of each is read on the game's own list by compute shaders of the core (root views
+  and a table in the heap's tail; UAV barriers only: no state of the game's changed, no wait); about 10 frames later
+  `fn` gets that round's `SqvfrDispatchProbeShot`s (`shots[0].size` bytes apart: step by it, read each as far as its
+  size): the rows as the game wrote them and as the eyes' dispatch read them
+  (the live rules applied with the list's region and finer-mip k), the values, the groups as dispatched, and `got`
+  (bits 1 rows, 2 before, 4 / 8 after) for what was read. Count 0 or `fn` null turns them off. Log: `d3d12 multiview:
+  dispatch probes: N set ...`, `... probe I (cs H) refused: <why>`, `d3d12 multiview: dispatch probe: cs H: <what> not
+  read: <why> (once a shader and reason)`. A core before it has no entry: no probe. ACE's mod uses it for its exposure
+  line (`[experiment] ace_live_exposure_log`, live, 0 by default: `ace live exposure: ...` a second).
   **The size to come** (`focus_size_next(out)`, appended to ABI 1 2026-12-28): the size the core will draw each focus
   view at once the change in progress settles (a size or mode it was sent, focus textures still to be made): `out[0]` x
   `out[1]` drawn, `out[2]` x `out[3]` its output. It answers 1 while such a change is pending (the size before is still

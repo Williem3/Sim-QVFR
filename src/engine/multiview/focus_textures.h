@@ -347,6 +347,8 @@ struct ListState {
     PlainRtv finalTarget{};
     // (live eyes) a swapchain image bound as the first render target: its draws record the region it is written with
     ID3D12Resource* chainTarget = nullptr;
+    // (live eyes asked) the same, apart from the mirror fix: a draw into it by a launch-size list clears its live tag
+    ID3D12Resource* tagTarget = nullptr;
     // Root UAVs set (bits by parameter: a buffer the pass writes), and the compute root arguments as the game set them
     // (put back after our own dispatch: the veil resample). Kinds: 0 none or a table (computeTables), 2 constants,
     // 3 CBV, 4 SRV, 5 UAV.
@@ -590,6 +592,9 @@ struct ListState {
     bool liveReadRoom = false, liveReadsKnown = false;
     // (live eyes) the mod's scopes open on this list: the game's upscaler call recording now (live_upscaler_scope)
     uint32_t liveUpscaler = 0;
+    // (live eyes, kLiveMipFiner) the levels finer this list's metering pass reads at: the FINER ops' k after it
+    uint32_t liveFinerK = 0;
+    bool liveFinerRan = false;  // (its metering pass was judged on this list, whatever its k)
     // (live eyes) an eye texture the game's copy now running writes the region into: its outside cleared after it
     ID3D12Resource* liveEyeTex = nullptr;
 };

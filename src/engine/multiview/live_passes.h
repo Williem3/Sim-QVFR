@@ -13,6 +13,8 @@ namespace impl {
 
 extern std::atomic<uint64_t> liveCutDispatches, liveRectClears;
 void live_dispatch_groups(ListState& s, UINT& x, UINT& y);
+// (kLiveMipFiner) the k a pass with FINER ops takes on a list with no metering pass of its own.
+uint32_t live_finer_other_list(const LivePlan& plan, const LiveEyes& le);
 unsigned long long cs_hash(const void* pso);  // (below)
 void live_unknown_dispatch(ListState& s, bool post, const UINT (&groups)[3]);
 void live_census_dispatch(ListState& s, bool post, const UINT (&groups)[3]);

@@ -24,6 +24,7 @@
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/implicit_start.h"
 #include "layer/layer.h"
+#include "layer/frame_threads.h"
 #include "layer/mirror.h"
 
 namespace simqvfr::layer {
@@ -88,6 +89,8 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
         SIMQVFR_INTERCEPT(EndFrame)
         SIMQVFR_INTERCEPT(AcquireSwapchainImage)
         SIMQVFR_INTERCEPT(ReleaseSwapchainImage)
+        if (frame_threads_on())  // ([experiment] frame_threads_log: the game's image waits too; else not in its path)
+            SIMQVFR_INTERCEPT(WaitSwapchainImage)
         SIMQVFR_INTERCEPT(SuggestInteractionProfileBindings)
         SIMQVFR_INTERCEPT(AttachSessionActionSets)
         SIMQVFR_INTERCEPT(SyncActions)

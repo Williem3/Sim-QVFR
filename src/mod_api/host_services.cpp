@@ -28,6 +28,7 @@
 #include "../engine/multi_view_shaders.h"
 #include "../engine/d3d12_multiview.h"
 #include "../engine/d3d12_multiview_live_gpu_time.h"
+#include "../engine/d3d12_multiview_probe.h"
 #include "../engine/texture_widen.h"
 #include "../engine/upscale_service.h"
 #include "../engine/vectors_service.h"
@@ -1408,6 +1409,55 @@ static int32_t mv12_focus_size_next(uint32_t out[4]) {
         return 0;
     }
 }
+// The mod's dispatch probes: each read up to its own size (the first's size is the stride); the shots handed back in
+// the ABI's struct (its size set), the mod's callback guarded.
+static int32_t mv12_set_dispatch_probes(const SqvfrDispatchProbe* probes, uint32_t count, SqvfrDispatchProbeFn fn,
+                                        void* context) {
+    try {
+        std::vector<mv12::DispatchProbe> taken;
+        if (probes && count && fn && probes->size >= offsetof(SqvfrDispatchProbe, cbvReg)) {
+            for (uint32_t i = 0; i < count && i < 64; ++i) {
+                const SqvfrDispatchProbe p = sqvfr::read_sized(sqvfr::sized_at(probes, i));
+                mv12::DispatchProbe m;
+                m.shader = p.shader;
+                m.space = p.space;
+                m.cbvReg = p.cbvReg;
+                m.cbvRows = p.cbvRows;
+                const uint32_t size = sqvfr::sized_at(probes, i)->size;
+                m.uavBefore = size >= offsetof(SqvfrDispatchProbe, uavAfter) ? p.uavBefore : mv12::kProbeNone;
+                for (int t = 0; t < 2; ++t)
+                    m.uavAfter[t] =
+                        size >= offsetof(SqvfrDispatchProbe, uavAfter) + 4 * (t + 1) ? p.uavAfter[t] : mv12::kProbeNone;
+                taken.push_back(m);
+            }
+        }
+        mv12::DispatchProbeFn handed;
+        if (!taken.empty())
+            handed = [fn, context](const std::vector<mv12::DispatchProbeShot>& shots) {
+                std::vector<SqvfrDispatchProbeShot> out(shots.size());
+                for (size_t i = 0; i < shots.size(); ++i) {
+                    const mv12::DispatchProbeShot& c = shots[i];
+                    SqvfrDispatchProbeShot& o = out[i];
+                    o.size = sizeof(SqvfrDispatchProbeShot);
+                    o.probe = c.probe, o.frame = c.frame;
+                    o.launchW = c.launchW, o.launchH = c.launchH, o.liveW = c.liveW, o.liveH = c.liveH;
+                    o.finer = c.finer, o.got = c.got;
+                    std::memcpy(o.groups, c.groups, sizeof(o.groups));
+                    std::memcpy(o.game, c.game, sizeof(o.game));
+                    std::memcpy(o.eyes, c.eyes, sizeof(o.eyes));
+                    std::memcpy(o.before, c.before, sizeof(o.before));
+                    o.after[0] = c.after[0][0], o.after[1] = c.after[1][0];
+                }
+                try {
+                    fn(context, out.data(), static_cast<uint32_t>(out.size()));
+                } catch (...) {
+                }
+            };
+        return mv12::set_dispatch_probes(taken, std::move(handed));
+    } catch (...) {
+        return 0;
+    }
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1447,7 +1497,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_focus_upscale_wait,
                                               mv12_focus_aa_restart,
                                               mv12_live_upscaler_scope,
-                                              mv12_focus_size_next};
+                                              mv12_focus_size_next,
+                                              mv12_set_dispatch_probes};
     return &table;
 }
 

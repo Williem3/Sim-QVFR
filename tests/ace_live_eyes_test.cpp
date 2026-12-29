@@ -10,6 +10,8 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+
+#include <windows.h>
 #include <thread>
 #include <vector>
 
@@ -1012,6 +1014,34 @@ void declared_checks() {
 // frame generation still holds (code 4); a vector scale not understood holds (code 1). Control: today's rule (the MSAA
 // lift only) on the same reading: held as FSR.
 void fsr_checks() {
+    {  // [experiment] ace_live_fsr_trial as the mod reads it: on without the key, off with 0, on with 1
+        const auto read_fsr_key = [](const std::wstring& path) {  // (focus_images.cpp's read)
+            return ace::live_fsr_trial_on(
+                GetPrivateProfileIntW(L"experiment", L"ace_live_fsr_trial", ace::kLiveFsrTrialDefault, path.c_str()));
+        };
+        wchar_t dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, dir);
+        const std::wstring ini = std::wstring(dir) + L"sim-qvfr-ace-live-fsr-key.ini";
+        const auto put = [&](const char* text) {
+            DeleteFileW(ini.c_str());
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, ini.c_str(), L"wb") == 0 && f) {
+                std::fputs(text, f);
+                std::fclose(f);
+            }
+        };
+        put("");
+        const bool byDefault = read_fsr_key(ini);
+        put("[experiment]\r\nace_live_fsr_trial=0\r\n");
+        const bool off = read_fsr_key(ini);
+        put("[experiment]\r\nace_live_fsr_trial=1\r\n");
+        const bool on = read_fsr_key(ini);
+        DeleteFileW(ini.c_str());
+        const bool ok = byDefault && !off && on;
+        std::printf("live-eyes gate fsr trial key: no key %d, 0 %d, 1 %d -> %s\n", byDefault ? 1 : 0, off ? 1 : 0,
+                    on ? 1 : 0, ok ? "PASS" : "CHECK");
+        check(ok, "live eyes: ace_live_fsr_trial on by default, off with 0");
+    }
     ace::LiveEyesInputs fsr;
     fsr.fsr = true, fsr.dlssSeen = false;
     ace::LiveFsrFacts all;
