@@ -228,17 +228,17 @@
                             {
                                 std::vector<ID3D12Resource*> made;
                                 mv::focus_aa_textures_for_tests(made);
-                                for (ID3D12Resource* t : made) t->AddRef();
+                                for (ID3D12Resource* tex : made) tex->AddRef();
                                 int other = 0;  // (another device's address: only compared, never used)
                                 mv::focus_aa_device_change_for_tests(reinterpret_cast<ID3D12Device*>(&other));
                                 mv::focus_aa_device_change_for_tests(r.device.Get());  // (back: made again at use)
                                 int buried = 0;
-                                for (ID3D12Resource* t : made) buried += mv::grave_holds_for_tests(t) ? 1 : 0;
+                                for (ID3D12Resource* tex : made) buried += mv::grave_holds_for_tests(tex) ? 1 : 0;
                                 for (int i = 0; i < 18; ++i) frame(densities[1], acePso.Get(), true);
                                 int stillBuried = 0, lastRef = 0;
-                                for (ID3D12Resource* t : made) {
-                                    stillBuried += mv::grave_holds_for_tests(t) ? 1 : 0;
-                                    lastRef += t->Release() == 0 ? 1 : 0;  // (ours the last: let go by the grave)
+                                for (ID3D12Resource* tex : made) {
+                                    stillBuried += mv::grave_holds_for_tests(tex) ? 1 : 0;
+                                    lastRef += tex->Release() == 0 ? 1 : 0;  // (ours the last: let go by the grave)
                                 }
                                 const int n = static_cast<int>(made.size());
                                 const bool graveOk = n > 0 && buried == n && stillBuried == 0 && lastRef == n;
