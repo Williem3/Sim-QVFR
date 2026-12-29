@@ -74,6 +74,10 @@ struct PushCb {
 };
 static_assert(sizeof(PushCb) == 11 * 16);
 
+// The format a shader reads a texture of `f` in (a typeless one: its family's float or unorm); UNKNOWN: none the warp
+// reads (vectors and depth formats only).
+DXGI_FORMAT read_format_of(DXGI_FORMAT f);
+
 // The D3D11 warp's set_warp, set_view and reduce constants (warp.cpp there), for both engines' tests to share.
 // `colourW` x `colourH`: the colour texture's size. `flow`: the optical flow's vectors are in (stage 3).
 WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, bool flow, float fraction,

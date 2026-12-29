@@ -240,6 +240,10 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
 
 }  // namespace
 
+DXGI_FORMAT read_format_of(DXGI_FORMAT f) {
+    return read_format(f);
+}
+
 WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, bool flow, float fraction,
                       const Head& head, bool sharp, uint32_t colourW, uint32_t colourH) {
     const w11::Thresholds t = w11::thresholds_of(w11::kSuppression);

@@ -65,7 +65,7 @@ int composed_layer(const Kept& kept, ComposedEyes& eyes) {
 
 // The eye's image in the frame's swapchains: its index in `uses`, -1 where the warp can't draw it.
 int eye_use(SessionPicture& sp, const XrSwapchainSubImage& image, const std::vector<PictureUse>& uses, Why& why) {
-    why = Why::EyeMisfit;
+    why = Why::EyeNotShown;  // no shown stand-in of that swapchain in the frame, until one is found
     const XrRect2Di& r = image.imageRect;
     for (size_t i = 0; i < uses.size(); ++i) {
         const Chain& c = *uses[i].chain;
@@ -74,12 +74,17 @@ int eye_use(SessionPicture& sp, const XrSwapchainSubImage& image, const std::vec
                           (uint32_t)(r.offset.x + r.extent.width) <= c.width &&
                           (uint32_t)(r.offset.y + r.extent.height) <= c.height && image.imageArrayIndex < c.slices;
         if (fits) return (int)i;
+        why = Why::EyeMisfit;
     }
-    if (!std::exchange(sp.misfitLogged, true))
+    if (why == Why::EyeMisfit && !std::exchange(sp.misfitLogged, true))
         logf(
-            "framegen paced d3d12: picture: the composed eye (%d x %d from (%d, %d), slice %u) does not fit its "
+            "framegen paced d3d12: picture: the composed eye (%d x %d from (%d, %d), slice %u) is not inside its "
             "swapchain: no generated frames",
             r.extent.width, r.extent.height, r.offset.x, r.offset.y, image.imageArrayIndex);
+    if (why == Why::EyeNotShown && !std::exchange(sp.notShownLogged, true))
+        log_line(
+            "framegen paced d3d12: picture: the composed eye's swapchain has no stand-in shown in the frame (a depth "
+            "swapchain, or none of its images in the frame): no generated frames");
     return -1;
 }
 
@@ -126,7 +131,8 @@ Why input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int whi
     }
     const D3D12_RESOURCE_DESC d = from->GetDesc();
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.Width < w || d.Height < h ||
-        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || plan.count >= (int)std::size(plan.jobs))
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || !warp12::read_format_of(d.Format) ||
+        plan.count >= (int)std::size(plan.jobs))
         return Why::NotCopyable;
     plan.jobs[plan.count++] = {from, (D3D12_RESOURCE_STATES)state, view, which, w, h};
     to = nullptr;  // filled once the copy is planned into a slot
@@ -218,10 +224,11 @@ bool make_copy(ID3D12Device* device, const D3D12_RESOURCE_DESC& like, uint32_t w
                ComPtr<ID3D12Resource>& to) {
     if (to) {
         const D3D12_RESOURCE_DESC d = to->GetDesc();
-        if (d.Width == w && d.Height == h && d.Format == like.Format) return true;
+        if (d.Width == w && d.Height == h && d.Format == warp12::read_format_of(like.Format)) return true;
         to.Reset();  // (a free slot: our queue no longer reads it)
     }
     D3D12_RESOURCE_DESC d = like;
+    d.Format = warp12::read_format_of(like.Format);  // a typeless source: the copy in its family's readable format
     d.Width = w;
     d.Height = h;
     d.DepthOrArraySize = d.MipLevels = 1;
@@ -325,6 +332,8 @@ const char* why_text(Why w) {
             return "inputs complete";
         case Why::NoComposedEyes:
             return "no composed eyes (a menu, loading, or QVFR not composed by the layer)";
+        case Why::EyeNotShown:
+            return "the composed eye's swapchain has no stand-in shown in the frame";
         case Why::EyeMisfit:
             return "the composed eye is not inside its swapchain";
         case Why::NoVectors:
@@ -354,6 +363,7 @@ Input input_of_why(Why w) {
         case Why::Complete:
             return Input::Ready;
         case Why::NoComposedEyes:
+        case Why::EyeNotShown:
         case Why::EyeMisfit:
             return Input::NoImage;
         case Why::NoVectors:

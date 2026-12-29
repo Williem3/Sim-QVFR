@@ -55,6 +55,7 @@ const char* input_text(Input i);                       // for the log
 enum class Why {
     Complete,
     NoComposedEyes,  // a menu, loading, or QVFR not composed by the layer
+    EyeNotShown,     // the eye's swapchain has no stand-in shown in the frame (a depth swapchain, none of its images)
     EyeMisfit,       // the composed eye is not inside its swapchain
     NoVectors,       // the mod handed no vectors for the view
     NotFresh,        // the mod's vectors are of another frame, or were handed already
@@ -113,7 +114,8 @@ struct SessionPicture {
     int readyRow = 0, missingRow = 0;
     Input missing = Input::NoImage;
     Why why = Why::NoComposedEyes;  // the last frame's
-    bool ready = false, misfitLogged = false, formatLogged = false, copyLogged = false, firstLogged = false;
+    bool ready = false, misfitLogged = false, notShownLogged = false, formatLogged = false, copyLogged = false,
+         firstLogged = false;
     uint64_t withInputs = 0;  // game frames with complete inputs (framegen_paced_dump counts them)
     std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
     // The copies' lists on the game's queue: an allocator each, free once the copy fence (ours, signalled on the game's

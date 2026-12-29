@@ -9,6 +9,8 @@
 //   first, depth not handed yet, vectors of another frame, complete) and the second's line that counts them;
 // - a mod's own textures copied into the engine's 3 slots on the game's queue: a held frame keeps its slot, a slot
 //   comes back once our fence passed its last read (FramePicture's end), and the copies' lists come back by themselves;
+// - an eye whose swapchain has no stand-in shown and one not inside its swapchain: two reasons, two lines; a mod's
+//   typeless vectors and depth copied in their family's readable format;
 // - framegen_paced_dump: a list never sent writes nothing; a sent one is written by the dump's own thread;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
@@ -372,6 +374,66 @@ void copies() {
     simqvfr::layer::game = nullptr;
 }
 
+void eyes_and_formats() {
+    printf(" take_picture: the eye's swapchain, a typeless source\n");
+    simqvfr::layer::game = &mod;
+    fg::Why notShown, misfit;
+    {
+        fg::SessionPicture sp;
+        Output o;
+        o.chain.shared = false;  // (a depth swapchain's: its stand-ins never shown)
+        fg::FramePicture p;
+        notShown = take(sp, o, 0, 1000, p);
+    }
+    {
+        fg::SessionPicture sp;
+        Output o;
+        o.chain.width = 100;  // the right eye at 64..128 is not inside it
+        fg::FramePicture p;
+        misfit = take(sp, o, 0, 1000, p);
+    }
+    const bool saidBoth = count_in_log("has no stand-in shown in the frame (a depth swapchain") == 1 &&
+                          count_in_log("is not inside its swapchain: no generated frames") == 1;
+    gate("eye_reasons", notShown == fg::Why::EyeNotShown && misfit == fg::Why::EyeMisfit && saidBoth,
+         std::string("not_shown=") + fg::why_text(notShown) + " misfit=" + fg::why_text(misfit) +
+             " both_said=" + n(saidBoth),
+         "one reason (and one text) for two causes");
+
+    for (int e = 0; e < 2; ++e) {
+        mod.motion[e] = texture(32, 24, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mod.depth[e] = texture(32, 24, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    fg::SessionPicture sp;
+    Output o;
+    fg::Why why;
+    DXGI_FORMAT motion = DXGI_FORMAT_UNKNOWN, depth = DXGI_FORMAT_UNKNOWN;
+    {
+        fg::FramePicture first;
+        take(sp, o, 0, 1000, first);
+        fg::FramePicture p;
+        why = take(sp, o, 1, 2000, p);
+        if (p.eye[0].outer.motion) motion = p.eye[0].outer.motion->GetDesc().Format;
+        if (p.eye[0].outer.depth) depth = p.eye[0].outer.depth->GetDesc().Format;
+    }
+    idle();
+    gate("typeless_copy",
+         why == fg::Why::Complete && motion == DXGI_FORMAT_R16G16_FLOAT && depth == DXGI_FORMAT_R32_FLOAT &&
+             debug_errors() == 0,
+         std::string("frame=") + fg::why_text(why) + " copy_formats=" + std::to_string((int)motion) + "," +
+             std::to_string((int)depth),
+         "a typeless source's copy left typeless (or refused)");
+    fg::release_picture(sp);
+    for (int e = 0; e < 2; ++e) {  // (back to typed ones for the sections after)
+        mod.motion[e] = texture(32, 24, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mod.depth[e] = texture(32, 24, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    simqvfr::layer::game = nullptr;
+}
+
 // ---------------------------------------------------------------- the dump
 
 uint64_t file_bytes(const std::wstring& path) {
@@ -584,5 +646,6 @@ int SIM_QVFR_TEST_MAIN() {
     reasons();
     dump();
     copies();
+    eyes_and_formats();
     return test_result();
 }
