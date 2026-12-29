@@ -50,7 +50,7 @@ void note_created(void* out, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS f
     ReleaseSRWLockExclusive(&createdLock);
 }
 void forget_address(void* out) {  // a resource made at an address a room texture had (its sentinel should have gone)
-    if (!out) return;
+    if (!out || module_ending()) return;  // (a resource made while the process ends: our tables left alone)
     if (aa_auto()) {
         AcquireSRWLockExclusive(&createdLock);
         created.erase(out);

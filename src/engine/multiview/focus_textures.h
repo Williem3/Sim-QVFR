@@ -42,6 +42,9 @@ struct Companion {
     ~Companion() {
         if (!tex) return;
         if (!graveOpen.load(std::memory_order_acquire)) return;  // (process exit: released with the process)
+        // (also once the module ends: another file's global, destroyed before graveClose, can hold a retired set's last
+        // reference, and the tables comp_forget_book and bury lock may be gone: log.h module_ending)
+        if (module_ending()) return;
         comp_forget_book(tex.Get());  // (its address may be a game resource's next: no state of ours left there)
         bury(std::move(tex));
     }
