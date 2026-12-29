@@ -37,6 +37,7 @@
 #include "layer/framegen_paced/hooks.h"
 #include "layer/xr_clock.h"
 #include "layer/layer.h"
+#include "layer/frame_threads.h"
 #include "layer/mirror.h"
 #include "layer/report_queue.h"
 #include "layer/turbo.h"
@@ -740,6 +741,7 @@ XrResult XRAPI_CALL layerEndSession(XrSession session) {
 }
 
 XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
+    frame_threads_note(FrameCall::kWait);  // ([experiment] frame_threads_log: the game's thread)
     // Frame generation (layer/framegen.h) fills the slot before the game's when armed.
     if (state && experiment.framegen) {
         const bool vectorXr = experiment.vectorXrLoaded ||
@@ -793,6 +795,7 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
 }
 
 XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* info) {
+    frame_threads_note(FrameCall::kBegin);
     // Turbo: the runtime's wait for this frame, started in the game's xrWaitFrame, finishes before the runtime's
     // xrBeginFrame (its wait, begin, end order). Its hold is the frame's wait for the overlay and the pacing line.
     gameBegins.fetch_add(1, std::memory_order_relaxed);
@@ -1026,6 +1029,7 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
 XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquireInfo* info,
                                                uint32_t* index) {
     const XrResult r = next.AcquireSwapchainImage(swapchain, info, index);
+    if (XR_SUCCEEDED(r)) frame_threads_note(FrameCall::kAcquire, swapchain);
     if (XR_SUCCEEDED(r))
         game->swapchain_acquired(swapchain, *index, next.EnumerateSwapchainImages);
     if (XR_SUCCEEDED(r) && experiment.d3d11CaptureFrame)

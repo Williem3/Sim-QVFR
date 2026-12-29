@@ -29,6 +29,7 @@
 #include "xr.h"
 #include "dev_build.h"
 #include "layer/layer.h"
+#include "layer/frame_threads.h"
 #include "layer/mirror.h"
 #include "layer/views4_internal.h"
 
@@ -776,6 +777,7 @@ static void replay_focus_chain(XrSession session) {
 
 // The game's eye image is composed (views4_compose, replay_compose) before the runtime gets it back.
 XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* info) {
+    frame_threads_note(FrameCall::kRelease, swapchain);  // ([experiment] frame_threads_log)
     game->swapchain_releasing(swapchain);  // the game's last change before the runtime reads the image (ATS's corner)
     if (experiment.d3d11CaptureFrame)
         d3d11_capture_release(swapchain, endFrames);

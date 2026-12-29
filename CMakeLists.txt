@@ -379,7 +379,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/framegen_paced/picture.cpp src/layer/framegen_paced/presenter.cpp src/layer/framegen_paced/warp.cpp
   src/layer/framegen_paced/flow.cpp src/layer/framegen_paced/shared_devices.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp src/layer/mirror/shared.cpp
-  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/mirror/mirror_thread.cpp
+  src/layer/mirror/game_side.cpp src/layer/mirror/wrappers.cpp src/layer/runtime_mark.cpp src/layer/frame_threads.cpp src/layer/mirror/mirror_thread.cpp
   src/layer/fixed_output.cpp
   src/layer/implicit_start.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -1320,6 +1320,11 @@ sim_qvfr_test(runtime_mark_test tests/runtime_mark_test.cpp)
 target_include_directories(runtime_mark_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(runtime_mark_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(runtime_mark_test PRIVATE sim_qvfr_layer)
+# The game's frame and swapchain calls' threads ([experiment] frame_threads_log, tests/frame_threads_test.cpp).
+sim_qvfr_test(frame_threads_test tests/frame_threads_test.cpp)
+target_include_directories(frame_threads_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(frame_threads_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(frame_threads_test PRIVATE sim_qvfr_layer)
 foreach(_paced framegen_paced_test framegen_paced_warp_test framegen_paced_presenter_test)
   sim_qvfr_test(${_paced} tests/${_paced}.cpp)
   target_include_directories(${_paced} PRIVATE src ${THIRD_PARTY}/openxr/include)

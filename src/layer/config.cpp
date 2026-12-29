@@ -32,6 +32,7 @@
 #include "quad/qvfr_settings.h"
 #include "quad/settings_menu.h"
 #include "layer/layer.h"
+#include "layer/frame_threads.h"
 
 namespace simqvfr::layer {
 
@@ -709,6 +710,7 @@ void load_experiment() {
     experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
     // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
+    frame_threads_set(GetPrivateProfileIntW(L"experiment", L"frame_threads_log", 0, ini.c_str()) != 0);
     {
         wchar_t fb[32] = {};
         GetPrivateProfileStringW(L"experiment", L"vectors_flow_backend", L"auto", fb, 32, ini.c_str());
