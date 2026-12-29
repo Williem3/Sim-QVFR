@@ -42,8 +42,29 @@ void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
     if (!plan || !plan->known || plan->hold || plan->wholeGroups) return;
     uint32_t n[3] = {};
     if (!threads_of(s.gamePso, n)) n[0] = n[1] = 0;  // (not known: by the share)
-    const UINT cx = live_groups(x, n[0], le.launchW, le.w, true), cy = live_groups(y, n[1], le.launchH, le.h, false);
+    uint32_t howX = 0, howY = 0;
+    const UINT cx = live_groups(x, n[0], le.launchW, le.w, true, &howX),
+               cy = live_groups(y, n[1], le.launchH, le.h, false, &howY);
     if (cx != x || cy != y) liveCutDispatches.fetch_add(1, std::memory_order_relaxed);
+    // (once a shader and region: a grid that matches no texture of the eye's size or 1/2-1/8 of it, cut by the
+    // share: a tile grid or a smaller mip, whose last row or column can lie partly outside the region)
+    if ((x > 1 && !howX) || (y > 1 && !howY)) {
+        static std::mutex cutSaidLock;
+        static std::unordered_set<uint64_t> cutSaid;
+        const uint64_t key = (plan->shader * 0x9E3779B97F4A7C15ull) ^ live_pack(le);
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> guard(cutSaidLock);
+            first = cutSaid.size() < 64 && cutSaid.insert(key).second;
+        }
+        if (first)
+            logf(
+                "d3d12 multiview: live eyes: dispatch cut by the share: cs %016llx (%ux%u threads) groups %ux%u -> "
+                "%ux%u for the region %ux%u of %ux%u: x %s, y %s (a grid matching no texture of the eye's size or "
+                "1/2-1/8 of it; once a shader and region, 64 at most)",
+                static_cast<unsigned long long>(plan->shader), n[0], n[1], x, y, cx, cy, le.w, le.h, le.launchW,
+                le.launchH, howX ? "by a texture" : "by the share", howY ? "by a texture" : "by the share");
+    }
     x = cx;
     y = cy;
 }
