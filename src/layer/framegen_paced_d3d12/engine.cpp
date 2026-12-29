@@ -453,7 +453,8 @@ bool session_gone() {
         Sleep(10);
         maker = maker_done();
     }
-    for (const int64_t until = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000; !maker && clock_ns() < until;) {
+    for (const int64_t makerUntil = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000;
+         !maker && clock_ns() < makerUntil;) {
         Sleep(10);
         maker = maker_done();
     }
