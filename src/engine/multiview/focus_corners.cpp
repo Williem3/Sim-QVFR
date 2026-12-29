@@ -3,7 +3,9 @@
 // the near depth right after the game's focus depth clear (a second clear with rectangles of whole cells), so the
 // scene's draws skip them; where an upscaler reads the focus views, focus AA's own copies of them get those texels
 // filled from the nearest texel the scene drew before it reads them (never the game's textures). The rounded box only:
-// a custom outline stays whole (recon: ace/four-views-focus-corner-mask).
+// a custom outline stays whole (recon: ace/four-views-focus-corner-mask). A frame's clear and fill take the shape it
+// was drawn with (Geometry::cornerRadius, cornerMargin); the compositor takes the live setting, so a corner that opens
+// up while the player moves the slider shows the fill's stretched neighbouring colour for the frames in flight.
 #include "engine/multiview/focus_corners.h"
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/census.h"
@@ -20,7 +22,10 @@ FocusArea shapeArea;
 int shapeMargin = 0;
 bool shapeOn = false;
 
-std::atomic<bool> fillOk{false};  // (focus AA's copies took the fill at least once, none failed since)
+// Each eye: whether focus AA's last call for it filled its copies (1) or not (0: not yet, failed, refused, or no
+// fill possible): that eye's corners are cleared only after a fill (an upscaler never reads a masked texel).
+std::atomic<uint8_t> eyeFilled[2] = {};
+std::atomic<const char*> unfillable{nullptr};  // (a format of focus AA's copies takes no typed load and store)
 std::atomic<uint64_t> clearsN{0}, cornerTexelsN{0}, fillsN{0}, fillsFailedN{0};
 std::atomic<bool> noFillForTests{false};
 std::atomic<int> marginForTests{-1};  // (the tests' margin in texels, past the floors; -1: none)
@@ -35,26 +40,38 @@ struct Cached {
 std::mutex cacheLock;
 Cached cached;
 
-// One reason the mask isn't drawn, said once each (and once when it is again).
-std::atomic<const char*> saidWhy{nullptr};
+// Each reason the mask isn't drawn, said once (all of them again once it is on again).
+std::mutex saidLock;
+std::vector<const char*> saidWhy;
 void say_off(const char* why) {
-    if (saidWhy.exchange(why) != why) logf("d3d12 multiview: focus corners: off: %s", why);
+    {
+        std::lock_guard<std::mutex> guard(saidLock);
+        if (std::find(saidWhy.begin(), saidWhy.end(), why) != saidWhy.end()) return;
+        saidWhy.push_back(why);
+    }
+    logf("d3d12 multiview: focus corners: off: %s", why);
 }
 
-// The mask for a w x h view of `g` now: false (and why) where it isn't drawn.
+// Why a frame's shape has no mask: the live shape's reason (for the lines only).
+const char* shape_off_why() {
+    bool on = false;
+    FocusArea a;
+    AcquireSRWLockShared(&shapeLock);
+    on = shapeOn, a = shapeArea;
+    ReleaseSRWLockShared(&shapeLock);
+    return !on           ? "the player's focus mask is off ([quad] focus_mask=0)"
+           : a.outline() ? "a custom outline: the corner mask follows the rounded box only"
+                         : "the box isn't rounded ([quad] corner_radius_percent 0)";
+}
+// The mask for a w x h view of the frame `g` (its own shape): false (and why) where it isn't drawn.
 bool corners_now(const Geometry& g, uint32_t w, uint32_t h, FocusArea& area, uint32_t& margin, const char*& why) {
     why = nullptr;
     if (!opts.focusMask) return why = "not asked", false;
-    bool on = false;
-    int marginTexels = 0;
-    AcquireSRWLockShared(&shapeLock);
-    on = shapeOn, area = shapeArea, marginTexels = shapeMargin;
-    ReleaseSRWLockShared(&shapeLock);
-    if (!on) return why = "the player's focus mask is off ([quad] focus_mask=0)", false;
-    if (area.outline()) return why = "a custom outline: the corner mask follows the rounded box only", false;
-    if (area.radius <= 0) return why = "the box isn't rounded ([quad] corner_radius_percent 0)", false;
+    if (!(g.cornerRadius > 0)) return why = shape_off_why(), false;
     if (!w || !h || !g.eyeW || !(g.box > 0)) return why = "no focus view size yet", false;
-    margin = focus_corner_margin(marginTexels, static_cast<double>(w) / (g.eyeW * g.box));
+    area = FocusArea{};
+    area.radius = g.cornerRadius;
+    margin = focus_corner_margin(g.cornerMargin, static_cast<double>(w) / (g.eyeW * g.box));
     if (const int m = marginForTests.load(std::memory_order_relaxed); m >= 0) margin = static_cast<uint32_t>(m);
     return true;
 }
@@ -147,6 +164,7 @@ bool fill_ready(ID3D12Device* d) {  // (fill.lock held)
 bool typed_rw(ID3D12Device* d, DXGI_FORMAT f) {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{f};
     return SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+           (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
            (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) &&
            (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
 }
@@ -155,6 +173,41 @@ bool typed_rw(ID3D12Device* d, DXGI_FORMAT f) {
 
 bool focus_corners_copies_uav() {
     return opts.focusMask;
+}
+bool focus_corners_formats_ok(ID3D12Device* d, const DXGI_FORMAT (&f)[3]) {
+    for (const DXGI_FORMAT one : f)
+        if (!typed_rw(d, one)) {
+            static std::atomic<int> formatSaid{0};
+            if (formatSaid.fetch_add(1) < 4)
+                logf(
+                    "d3d12 multiview: focus corners: focus AA's copy format %d takes no typed UAV load and store here: "
+                    "plain copies, the mask off (focus AA as before)",
+                    static_cast<int>(one));
+            unfillable.store("a format of focus AA's copies takes no typed load and store");
+            eyeFilled[0].store(0), eyeFilled[1].store(0);
+            return false;
+        }
+    unfillable.store(nullptr);
+    return true;
+}
+void focus_corners_eye_refused(int eye) {
+    eyeFilled[eye & 1].store(0, std::memory_order_relaxed);
+}
+void focus_corners_frame(Geometry& g) {
+    g.cornerRadius = 0, g.cornerMargin = 0;
+    if (!opts.focusMask) return;
+    AcquireSRWLockShared(&shapeLock);
+    if (shapeOn && !shapeArea.outline()) g.cornerRadius = shapeArea.radius, g.cornerMargin = shapeMargin;
+    ReleaseSRWLockShared(&shapeLock);
+}
+bool focus_corners_history_reset(const Geometry& g, int eye) {
+    // (the area drawn grows: a smaller radius, a wider margin, or the mask off: the upscaler's history once anew)
+    static float lastRadius[2] = {};
+    static int32_t lastMargin[2] = {};
+    const int e = eye & 1;
+    const bool grows = lastRadius[e] > 0 && (g.cornerRadius < lastRadius[e] || g.cornerMargin > lastMargin[e]);
+    lastRadius[e] = g.cornerRadius, lastMargin[e] = g.cornerMargin;
+    return grows;
 }
 
 void focus_corners_clear(List* l, ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, float depth) {
@@ -167,9 +220,13 @@ void focus_corners_clear(List* l, ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
     if (!corners_now(g, g.focusW, g.focusH, area, margin, why)) return say_off(why);
     const float nearValue = focus_corner_near(depth);
     if (nearValue < 0) return say_off("the game's focus depth clear isn't 0 or 1 (no far plane known)");
-    // (the safety rule: an upscaler reads the focus views; without the fill a masked texel would reach it)
-    if ((aa_auto() || opts.focusAa) && (!fillOk.load(std::memory_order_relaxed) || noFillForTests.load()))
-        return say_off("an upscaler reads the focus views and their fill hasn't run yet (or failed)");
+    // (the safety rule, per eye: its corners cleared only once focus AA's last call for it filled its copies; not
+    // yet, failed, refused, or no fill possible: that eye's view drawn whole)
+    if (const char* noFill = unfillable.load()) return say_off(noFill);
+    const bool eyes[2] = {eyeFilled[0].load(std::memory_order_relaxed) == 1,
+                          eyeFilled[1].load(std::memory_order_relaxed) == 1};
+    if (!eyes[0] && !eyes[1])
+        return say_off("focus AA hasn't filled its copies of either eye (not yet, failed, refused, or no upscaler)");
     std::vector<D3D12_RECT> rects;
     uint64_t texels = 0;
     {
@@ -178,8 +235,9 @@ void focus_corners_clear(List* l, ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
         texels = c.texels;
         for (int e = 0; e < 2; ++e)
             for (const CornerRect& r : c.rects)
-                rects.push_back({static_cast<LONG>(r.l + e * g.focusW), static_cast<LONG>(r.t),
-                                 static_cast<LONG>(r.r + e * g.focusW), static_cast<LONG>(r.b)});
+                if (eyes[e])
+                    rects.push_back({static_cast<LONG>(r.l + e * g.focusW), static_cast<LONG>(r.t),
+                                     static_cast<LONG>(r.r + e * g.focusW), static_cast<LONG>(r.b)});
     }
     if (rects.empty()) return say_off("the margin covers the corners (nothing to mask)");
     {
@@ -187,23 +245,43 @@ void focus_corners_clear(List* l, ListState& s, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
         clearDsvOriginal(l, dsv, D3D12_CLEAR_FLAG_DEPTH, nearValue, 0, static_cast<UINT>(rects.size()), rects.data());
     }
     clearsN.fetch_add(1, std::memory_order_relaxed);
-    cornerTexelsN.fetch_add(2 * texels, std::memory_order_relaxed);
-    static std::atomic<uint64_t> onSaid{0};  // (once a size, shape and margin)
-    const uint64_t key = (uint64_t{g.focusW} << 40) ^ (uint64_t{g.focusH} << 20) ^ margin ^
-                         (static_cast<uint64_t>(area.radius * 1000) << 56) ^ (nearValue > 0.5f ? 1ull << 63 : 0);
-    if (onSaid.exchange(key) != key) {
-        saidWhy.store(nullptr);
+    cornerTexelsN.fetch_add((eyes[0] + eyes[1]) * texels, std::memory_order_relaxed);
+    struct OnKey {  // (the line once a size, shape, margin, near value and eyes)
+        uint32_t w = 0, h = 0, margin = 0;
+        float radius = 0, nearValue = -1;
+        bool left = false, right = false;
+        bool operator==(const OnKey&) const = default;
+    };
+    static std::mutex onLock;
+    static OnKey onSaid;
+    const OnKey key{g.focusW, g.focusH, margin, area.radius, nearValue, eyes[0], eyes[1]};
+    bool sayOn = false;
+    {
+        std::lock_guard<std::mutex> guard(onLock);
+        sayOn = !(onSaid == key);
+        onSaid = key;
+    }
+    if (sayOn) {
+        {
+            std::lock_guard<std::mutex> guard(saidLock);
+            saidWhy.clear();
+        }
         logf(
             "d3d12 multiview: focus corners: on: %zu rectangle(s) a view, %llu texels (%.1f%% of %ux%u) at the near "
-            "depth %.0f after the game's clear to %.0f; margin %u texels (radius %.0f%%); %s",
-            rects.size() / 2, static_cast<unsigned long long>(texels), 100.0 * texels / (double(g.focusW) * g.focusH),
-            g.focusW, g.focusH, nearValue, depth, margin, area.radius * 100.0,
-            aa_auto() || opts.focusAa ? "focus AA's copies filled before the upscaler" : "no upscaler reads them");
+            "depth %.0f after the game's clear to %.0f; margin %u texels (radius %.0f%%); eyes %s (each after focus "
+            "AA filled its copies)",
+            rects.size() / (eyes[0] + eyes[1]), static_cast<unsigned long long>(texels),
+            100.0 * texels / (double(g.focusW) * g.focusH), g.focusW, g.focusH, nearValue, depth, margin,
+            area.radius * 100.0,
+            eyes[0] && eyes[1] ? "both"
+            : eyes[0]          ? "left only"
+                               : "right only");
     }
 }
 
-bool focus_corners_fill(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12Resource* colour, ID3D12Resource* depth,
-                        ID3D12Resource* vectors, uint32_t w, uint32_t h, D3D12_RESOURCE_STATES rest, const char*& why) {
+bool focus_corners_fill(ID3D12GraphicsCommandList* l, const Geometry& g, int eye, ID3D12Resource* colour,
+                        ID3D12Resource* depth, ID3D12Resource* vectors, uint32_t w, uint32_t h,
+                        D3D12_RESOURCE_STATES rest, const char*& why) {
     why = nullptr;
     FocusArea area;
     uint32_t margin = 0;
@@ -216,7 +294,7 @@ bool focus_corners_fill(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12R
     }
     const auto fail_with = [&](const char* reason) {
         why = reason;
-        fillOk.store(false, std::memory_order_relaxed);
+        eyeFilled[eye & 1].store(0, std::memory_order_relaxed);
         fillsFailedN.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
@@ -267,7 +345,7 @@ bool focus_corners_fill(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12R
     l->SetComputeRootDescriptorTable(1, gpu);
     l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
     barrierOriginal(l, 3, back);
-    fillOk.store(true, std::memory_order_relaxed);
+    eyeFilled[eye & 1].store(1, std::memory_order_relaxed);
     if (fillsN.fetch_add(1, std::memory_order_relaxed) == 0)
         logf(
             "d3d12 multiview: focus corners: focus AA's copies filled in the corners (%ux%u, margin %u, %u x %u "
@@ -313,14 +391,18 @@ void focus_corners_no_fill_for_tests(bool on) {
 void focus_corners_margin_for_tests(int texels) {
     impl::marginForTests.store(texels, std::memory_order_relaxed);
 }
+void focus_corners_filled_for_tests(bool left, bool right) {
+    impl::eyeFilled[0].store(left ? 1 : 0), impl::eyeFilled[1].store(right ? 1 : 0);
+    impl::unfillable.store(nullptr);
+}
 void focus_mask_for_tests(bool on) {
     impl::opts.focusMask = on;
 }
-bool focus_corners_fill_for_tests(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12Resource* colour,
+bool focus_corners_fill_for_tests(ID3D12GraphicsCommandList* l, const Geometry& g, int eye, ID3D12Resource* colour,
                                   ID3D12Resource* depth, ID3D12Resource* vectors, uint32_t w, uint32_t h,
                                   D3D12_RESOURCE_STATES rest) {
     const char* why = nullptr;
-    const bool ok = impl::focus_corners_fill(l, g, colour, depth, vectors, w, h, rest, why);
+    const bool ok = impl::focus_corners_fill(l, g, eye, colour, depth, vectors, w, h, rest, why);
     if (!ok) logf("d3d12 multiview: focus corners: the tests' copies not filled: %s", why ? why : "?");
     return ok;
 }

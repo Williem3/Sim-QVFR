@@ -620,23 +620,25 @@ pass and switches them in. What each side does:
   isn't known (not latched) ...`, `... a write into the image P by a list whose region isn't known ... the known region
   kept`. 0 (and a mod
   built before it): every copy as the game made it.
-  **The focus corner mask** (appended to ABI 1 2026-12-29, for a mod that sets `SqvfrD3D12MultiViewStart.focusMask` =
-  1; used only with the player's `[experiment] multiview_focus_mask=1`, 0 by default, and `[quad] focus_mask`; the
-  corner radius and `focus_mask_margin` read live). Right after the game's whole clear of a focus view's depth to 0
-  (reversed) or 1 (normal), the core clears the texels of the rounded box's corners the compositor never shows, whole
-  8-texel cells more than the margin outside the rounded edge, to the near value (1 or 0), so the game's depth-tested
-  draws skip them; in slice 1, in focus textures and in multisampled rooms alike. The margin is the player's, at least
-  16 eye texels at the focus views' density and at least the upscaler's reach (8 input texels), so nothing shown, nor
-  what an effect or the upscaler reads next to it within the margin, changes. Where an upscaler reads the focus views
-  (the core's FSR or the mod's own), the core fills those texels of its own copies of the colour, depth and vectors
-  from the nearest texel the scene drew (along the corner's radius, half the margin outside the edge) before the
-  upscaler reads them; without that fill (a format with no typed load and store, the fill's pass not made) the mask is
-  off. A custom outline isn't served (the box stays whole). Set it only if no pass of your game that ignores the depth
-  writes something a shown texel reads within the margin. Lines: `... focus corners: asked|off (multiview_focus_mask=N,
-  the mod set|didn't set ...)` at the start, `... focus corners: on: N rectangle(s) a view, ... texels (P% of WxH) at
-  the near depth ...` once a size and shape, `... focus corners: off: <reason>` once a reason, `... focus corners: last
-  second: ...`, `... focus corners: focus view E not filled before the upscaler: <reason> ...`. 0 (and a mod built
-  before it): the whole box drawn.
+  **The focus corner mask** (appended to ABI 1 2026-12-29, for a mod that sets `SqvfrD3D12MultiViewStart.focusMask` = 1;
+  used only with the player's `[experiment] multiview_focus_mask=1`, 0 by default, and `[quad] focus_mask`; the corner
+  radius and `focus_mask_margin` read live). Right after the game's whole clear of a focus view's depth to 0 (reversed)
+  or 1 (normal), the core clears the texels of the rounded box's corners the compositor never shows, whole 8-texel cells
+  more than the margin outside the rounded edge, to the near value (1 or 0), so the game's depth-tested draws skip them;
+  in slice 1, in focus textures and in multisampled rooms alike. The margin is the player's, at least 16 eye texels at
+  the focus views' density and at least the upscaler's reach (8 input texels), so nothing shown, nor what an effect or
+  the upscaler reads next to it within the margin, changes. Each eye's corners are cleared only after focus AA filled
+  its own copies of that eye (the colour, depth and vectors the core's FSR or the mod's upscaler reads) from the nearest
+  texel the scene drew, along the corner's radius half the margin outside the edge; without focus AA, where it refused
+  that view, or with a copy format that takes no typed UAV load and store, that eye's view is drawn whole. A frame's
+  clear and fill take the shape the frame was drawn with; the compositor takes the live setting, so a corner that opens
+  up while the player moves the slider shows the fill's stretched neighbouring colour for the frames in flight, and the
+  upscaler's history starts over once when the drawn area grows. A custom outline isn't served (the box stays whole).
+  Set it only if no pass of your game that ignores the depth writes something a shown texel reads within the margin.
+  Lines: `... focus corners: asked|off (multiview_focus_mask=N, the mod set|didn't set ...)` at the start, `... focus
+  corners: on: N rectangle(s) a view, ... texels (P% of WxH) at the near depth ...` once a size and shape, `... focus
+  corners: off: <reason>` once a reason, `... focus corners: last second: ...`, `... focus corners: focus view E not
+  filled before the upscaler: <reason> ...`. 0 (and a mod built before it): the whole box drawn.
   Live eyes and multisampled eye textures: a mod that sets `liveEyes` on a game with multisampled eye textures (the
   game's MSAA) gets live eyes there too, in slice-1 mode and with a focus past the eye's size through multisampled
   focus textures (the eyes are drawn into the region of the multisampled targets, their outside cleared by

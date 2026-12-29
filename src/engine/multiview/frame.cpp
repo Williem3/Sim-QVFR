@@ -565,6 +565,7 @@ void frame(const Geometry& given) {
     AcquireSRWLockExclusive(&geometryLock);
     const bool changed = geometry.focusW != g.focusW || geometry.focusH != g.focusH || geometry.capped != g.capped ||
                          geometry.companion != g.companion;
+    focus_corners_frame(g);  // ([experiment] multiview_focus_mask: this frame's shape, the clear's and the fill's)
     geometry = g;
     slotGeometry[next] = g;
     ReleaseSRWLockExclusive(&geometryLock);

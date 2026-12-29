@@ -157,8 +157,10 @@ void focus_corners_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     big.box = big.boxY = 1.0;
     for (auto& c : big.centre) c[0] = c[1] = 0;
     constexpr uint32_t kView = kEye, kSlice = kAtlasW;  // (one focus view; the slice holds both side by side)
+    const bool texturesBefore = mv::focus_textures_on_for_tests();
     mv::set_focus_textures(false);
     mv::focus_mask_for_tests(true);
+    mv::focus_corners_filled_for_tests(true, true);  // (each eye's fill taken as done: the clear's own rule)
     mv::focus_corners_margin_for_tests(1);
     mv::set_focus_corners(true, 1.0f, 0, nullptr, 16);
     for (int i = 0; i < 3; ++i) mv::frame_from(big, 1.0, 0);
@@ -246,6 +248,81 @@ void focus_corners_gate(Run& r, const mv::Geometry& g, const std::function<int(c
         static_cast<unsigned long long>(offClears), wrong(off, 0.0f, true) == 0 ? 1 : 0,
         offClears == 0 && wrong(off, 0.0f, true) != 0 ? "FAIL as it must" : "CHECK");
     check(offClears == 0 && wrong(off, 0.0f, true) != 0, "focus corners: the control: the mask off, no near corner");
+    // Per eye: the right eye's last fill failed: its corners left at the clear, the left eye's at the near value.
+    // And the frame's own shape: the radius moved to 50% after the frame was made, before its list's clear: the clear
+    // takes the frame's 100% (control: against the live 50%'s rectangles it differs).
+    std::vector<float> oneEye, moved;
+    uint64_t oneClears = 0, movedClears = 0;
+    mv::focus_corners_filled_for_tests(true, false);
+    cleared(0.0f, 1, 3, oneEye, oneClears);
+    mv::focus_corners_filled_for_tests(true, true);
+    int leftWrong = 0, rightWrong = 0;
+    for (size_t i = 0; i < oneEye.size() && i < inRect.size(); ++i) {
+        const bool right = i % kSlice >= kView;
+        const float want = !right && inRect[i] ? 1.0f : 0.0f;
+        (right ? rightWrong : leftWrong) += oneEye[i] != want ? 1 : 0;
+    }
+    const bool eyeOk = oneClears == 1 && oneEye.size() == inRect.size() && leftWrong == 0 && rightWrong == 0;
+    std::printf(
+        "d3d12 multiview gate focus-corners per eye: the right eye's fill failed: left texels off %d, right texels "
+        "off %d (its corners at the clear) -> %s\n",
+        leftWrong, rightWrong, eyeOk ? "PASS" : "CHECK");
+    check(eyeOk, "focus corners: an eye whose fill failed keeps its corners at the clear");
+    {
+        // (the frame made at 100%, the shape moved live to 50% before the list's clear: cleared() makes a frame
+        // first, so this case records its clear with no frame between)
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = DXGI_FORMAT_D32_FLOAT;
+        ComPtr<ID3D12Resource> room =
+            tex(r, kSlice, kView, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE, 1, &cv);
+        if (room && mv::is_room(room.Get())) {
+            D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+            dv.Format = DXGI_FORMAT_D32_FLOAT;
+            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            const D3D12_CPU_DESCRIPTOR_HANDLE dsv{dsvs->GetCPUDescriptorHandleForHeapStart().ptr + 3 * dstep};
+            r.device->CreateDepthStencilView(room.Get(), &dv, dsv);
+            uint64_t c0 = 0, f0 = 0, x0 = 0, c1 = 0;
+            mv::focus_corners_counts(c0, f0, x0);
+            mv::frame_from(big, 1.0, 0);
+            mv::set_focus_corners(true, 0.5f, 0, nullptr, 16);
+            r.allocator->Reset();
+            r.list->Reset(r.allocator.Get(), nullptr);
+            r.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+            r.list->Close();
+            ID3D12CommandList* ls[] = {r.list.Get()};
+            r.queue->ExecuteCommandLists(1, ls);
+            r.wait();
+            mv::set_focus_corners(true, 1.0f, 0, nullptr, 16);
+            mv::focus_corners_counts(c1, f0, x0);
+            movedClears = c1 - c0;
+            UINT w = 0, h = 0, row = 0;
+            const std::vector<uint8_t> bytes = read_sub(r, room.Get(), 1, D3D12_RESOURCE_STATE_DEPTH_WRITE, w, h, row);
+            moved.assign(size_t(w) * h, 0);
+            for (UINT y = 0; y < h && bytes.size() >= size_t(row) * h; ++y)
+                std::memcpy(&moved[size_t(y) * w], &bytes[size_t(y) * row], w * 4);
+        }
+    }
+    const auto half = mv::focus_corner_rects(simqvfr::focus_area_from({}, 0.5), kView, kView, margin);
+    std::vector<uint8_t> inHalf(inRect.size(), 0);
+    for (const mv::CornerRect& q : half)
+        for (uint32_t y = q.t; y < q.b; ++y)
+            for (uint32_t x = q.l; x < q.r; ++x)
+                inHalf[size_t(y) * kSlice + x] = inHalf[size_t(y) * kSlice + x + kView] = 1;
+    int movedVsHalf = 0;  // (texels the live 50% would leave at the clear, at the near value by the frame's 100%)
+    for (size_t i = 0; i < moved.size() && i < inRect.size(); ++i)
+        movedVsHalf += inRect[i] && !inHalf[i] && moved[i] == 1.0f ? 1 : 0;
+    const bool snapOk = movedClears == 1 && wrong(moved, 0.0f, true) == 0;
+    std::printf(
+        "d3d12 multiview gate focus-corners frame shape: the radius moved to 50%% after the frame, the clear by the "
+        "frame's 100%%: texels off %d -> %s\n",
+        wrong(moved, 0.0f, true), snapOk ? "PASS" : "CHECK");
+    check(snapOk, "focus corners: a frame's clear takes the shape the frame was made with");
+    std::printf(
+        "d3d12 multiview gate focus-corners frame shape control: by the live 50%%, %d texel(s) at the near value "
+        "would be at the clear -> %s\n",
+        movedVsHalf, movedVsHalf > 0 ? "FAIL as it must" : "CHECK");
+    check(movedVsHalf > 0, "focus corners: the control: the live shape would clear fewer texels");
     // The draw: focus view 0's depth (as cleared, reversed) into a depth of its own (one view's size: no room), a
     // full-screen triangle at depth 0.5 with GREATER: drawn where the depth is the clear's, not in the corners.
     int shadedMasked = -1, unshadedVisible = -1;
@@ -375,7 +452,8 @@ void focus_corners_gate(Run& r, const mv::Geometry& g, const std::function<int(c
         mv::Geometry fg = big;
         fg.focusW = fg.focusH = 256;
         fg.eyeW = fg.eyeH = kEye;  // (the fixture's geometry carries no eye size: the frames' own do)
-        mv::focus_corners_fill_for_tests(r.list.Get(), fg, c.Get(), d.Get(), v.Get(), 256, 256, rest);
+        fg.cornerRadius = 1.0f, fg.cornerMargin = 16;  // (the frame's shape, as frame() takes it)
+        mv::focus_corners_fill_for_tests(r.list.Get(), fg, 0, c.Get(), d.Get(), v.Get(), 256, 256, rest);
         r.list->Close();
         ID3D12CommandList* ls[] = {r.list.Get()};
         r.queue->ExecuteCommandLists(1, ls);
@@ -426,7 +504,9 @@ void focus_corners_gate(Run& r, const mv::Geometry& g, const std::function<int(c
           "focus corners: the control: without the fill dark, near texels reach the inputs");
     mv::focus_mask_for_tests(false);
     mv::focus_corners_margin_for_tests(-1);
+    mv::focus_corners_filled_for_tests(false, false);
     mv::set_focus_corners(false, 0.0f, 0, nullptr, 16);
+    mv::set_focus_textures(texturesBefore);
     for (int i = 0; i < 2; ++i) mv::frame_from(g, 3.0, 0);
 }
 

@@ -994,9 +994,11 @@ void focus_corners_counts(uint64_t& clears, uint64_t& fills, uint64_t& failed);
 void focus_corners_no_fill_for_tests(bool on);
 void focus_corners_margin_for_tests(int texels);  // (-1: the margin's own rule)
 void focus_mask_for_tests(bool on);
-bool focus_corners_fill_for_tests(ID3D12GraphicsCommandList* l, const Geometry& g, ID3D12Resource* colour,
+bool focus_corners_fill_for_tests(ID3D12GraphicsCommandList* l, const Geometry& g, int eye, ID3D12Resource* colour,
                                   ID3D12Resource* depth, ID3D12Resource* vectors, uint32_t w, uint32_t h,
                                   D3D12_RESOURCE_STATES rest);
+void focus_corners_filled_for_tests(bool left, bool right);  // (each eye's last fill taken as done or not)
+bool focus_textures_on_for_tests();  // (the key as it stands: a gate that switches it puts it back)
 // The tests: the frames of focus work seen before the list freezes (30 by default).
 void leave_out_collect_frames_for_tests(uint32_t frames);
 // The tests: a graphics pipeline's leave-out record put at `pso`'s address (as one made there and released), and the

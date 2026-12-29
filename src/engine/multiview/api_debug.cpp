@@ -492,6 +492,9 @@ uint64_t vram_refused() {
 void set_vram_guard_rooms(bool asBefore) {
     opts.vramGuardRooms = asBefore;
 }
+bool focus_textures_on_for_tests() {
+    return opts.focusTextures;
+}
 void set_focus_textures(bool on) {
     opts.focusTextures = on;
     if (on) aa_state_hooks(true);  // (focus groups follow the graphics state; the tests' sets go out with their own)

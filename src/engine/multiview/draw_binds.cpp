@@ -523,7 +523,7 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
                 focus_corners_clear(l, s, th, f, depth);  // ([experiment] multiview_focus_mask: after a whole clear)
         } else {
             clearDsvOriginal(l, v.second, f, depth, stencil, 0, nullptr);
-            if (!n) focus_corners_clear(l, state_of(l), v.second, f, depth);
+            if (!n && !v.mip) focus_corners_clear(l, state_of(l), v.second, f, depth);  // (a mip: not a view's depth)
         }
         bump(kSliceClears);
         flush_writes(state_of(l));

@@ -203,6 +203,11 @@ struct Geometry {
     // (ace_multiview_focus_jitter), not the mod's: rows 2-5 move with it and the upscaler is told it.
     bool coreShift = false;
     float predicted[2][2] = {};  // ... the eye's jitter it took out (eye px as drawn, the measured sequence's)
+    // [experiment] multiview_focus_mask: the corner mask this frame is drawn with (focus_corners_frame), so a focus
+    // depth's clear and focus AA's fill of the same frame, deferred lists too, take one shape: the rounded box's
+    // radius (0: none) and the player's margin in texels.
+    float cornerRadius = 0;
+    int32_t cornerMargin = 0;
 };
 
 // A mod's render scale (SqvfrD3D12MultiViewFrame::renderScale): 0 or not a number 1 (DLAA), else within 0.5..1.

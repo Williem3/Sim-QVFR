@@ -173,6 +173,7 @@ void aa_tally_log() {  // (under aa.lock) one line a second while it runs
 
 int aa_refuse(const char* why, int eye) {  // (under aa.lock)
     ++aa.notDone[eye & 1];
+    focus_corners_eye_refused(eye);  // (its corners drawn whole until a fill of it runs again)
     aa_count(why);
     if (say(kSayFocusAa, 12))
         logf("d3d12 multiview: focus aa: focus view %d not anti-aliased: %s (the game's own output stays)", eye, why);
@@ -478,8 +479,10 @@ int focus_aa(const FocusAaInputs& in) {
                                     aa_typed((oursPath ? in.oursOut : in.gameOutput)->GetDesc().Format)};
     const bool remade =
         me.w != w || me.h != h || me.ow != ow || me.oh != oh || std::memcmp(me.formats, formats, sizeof(formats)) != 0;
-    const bool fillable =
-        focus_corners_copies_uav();  // ([experiment] multiview_focus_mask: the corners filled in them)
+    // ([experiment] multiview_focus_mask: the corners filled in them, where each format takes typed UAV loads and
+    // stores; else plain copies and the mask off, focus AA as before)
+    const DXGI_FORMAT copyFormats[3] = {formats[0], formats[1], formats[2]};
+    const bool fillable = focus_corners_copies_uav() && focus_corners_formats_ok(d.Get(), copyFormats);
     if (!aa_texture(d.Get(), me.colour, w, h, formats[0], fillable, read) ||
         !aa_texture(d.Get(), me.depth, w, h, formats[1], fillable, read) ||
         !aa_texture(d.Get(), me.vectorsIn, w, h, formats[2], fillable, read) ||
@@ -551,7 +554,9 @@ int focus_aa(const FocusAaInputs& in) {
     // (a frame it didn't run in: the history it holds isn't the frame before)
     const uint64_t frameNow = frames.load(std::memory_order_relaxed);
     const bool gap = me.lastFrame && frameNow > me.lastFrame + 1;
-    const int reset = focus_aa_reset(me.history, place, (in.flags & kFocusAaReset) != 0 || gap,
+    // (the corner mask's drawn area grew: its history once anew, so no masked corner of before is taken in)
+    const bool cornersGrew = focus_corners_history_reset(g, in.eye);
+    const int reset = focus_aa_reset(me.history, place, (in.flags & kFocusAaReset) != 0 || gap || cornersGrew,
                                      std::clamp(opts.focusAaJumpPercent, 1u, 100u) / 100.0, shift);
     float moved[2] = {0, 0};  // (the box's move as the log tells it, before the history takes this frame's place)
     if (me.history.have)
@@ -589,7 +594,7 @@ int focus_aa(const FocusAaInputs& in) {
     static std::atomic<int> notFilledSaid{0};
     if (const char* why = nullptr;
         fillable &&
-        !focus_corners_fill(in.list, g, me.colour.Get(), me.depth.Get(), me.vectorsIn.Get(), w, h, read, why) &&
+        !focus_corners_fill(in.list, g, in.eye, me.colour.Get(), me.depth.Get(), me.vectorsIn.Get(), w, h, read, why) &&
         notFilledSaid.fetch_add(1, std::memory_order_relaxed) < 8)
         logf(
             "d3d12 multiview: focus corners: focus view %d not filled before the upscaler: %s (the mask off from the "
