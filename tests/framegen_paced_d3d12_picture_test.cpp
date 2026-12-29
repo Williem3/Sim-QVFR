@@ -7,6 +7,7 @@
 //   is tried again; a fault (a format the warp can't use) ends it for the session;
 // - take_picture with a mod of no game in particular handing vectors and depth of its own: each frame's reason (the
 //   first, depth not handed yet, vectors of another frame, complete) and the second's line that counts them;
+// - framegen_paced_dump: a list never sent writes nothing; a sent one is written by the dump's own thread;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
@@ -26,6 +27,7 @@
 #include "../src/games/adapter.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
+#include "layer/framegen_paced_d3d12/dump.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/state.h"
 #include "layer/layer.h"
@@ -289,6 +291,48 @@ void draw_failures() {
     }
 }
 
+// ---------------------------------------------------------------- the dump
+
+uint64_t file_bytes(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)
+               ? ((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow
+               : 0;
+}
+
+void dump() {
+    printf(" framegen_paced_dump\n");
+    const OneEye one(DXGI_FORMAT_R8G8B8A8_UNORM, true);
+    fg::FramePicture p;
+    one.into(p);
+    const std::wstring folder = simqvfr::log_directory() + L"\\framegen-paced-dump-";
+    bool unsentWritten = true;
+    {
+        fg::Dump d;
+        begin();
+        d.record(device.Get(), list.Get(), p, 7);
+        list->Close();  // never sent
+        d.submitted(0);
+        unsentWritten = !d.written() || GetFileAttributesW((folder + L"7").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    const bool unsentSaid = count_in_log("game frame 7's copies were not sent: nothing written") == 1;
+    uint64_t colour = 0, text = 0;
+    {
+        fg::Dump d;
+        begin();
+        d.record(device.Get(), list.Get(), p, 8);
+        const uint64_t value = send();
+        d.submitted(value);
+        d.write_when_done(fence->GetCompletedValue());
+    }  // (its writer joined)
+    colour = file_bytes(folder + L"8\\eye0_colour.bin");
+    text = file_bytes(folder + L"8\\inputs.txt");
+    gate("dump", !unsentWritten && unsentSaid && colour == 64 * 48 * 4 && text > 0 && debug_errors() == 0,
+         "unsent_written=" + n(unsentWritten) + " unsent_said=" + n(unsentSaid) + " colour_bytes=" + n(colour) +
+             " text_bytes=" + n(text),
+         "buffers the GPU never filled written, or a sent dump not written");
+}
+
 // ---------------------------------------------------------------- take_picture
 
 // A mod of no game in particular: the eyes' vectors and depth in textures of its own (not the core's rings).
@@ -457,5 +501,6 @@ int SIM_QVFR_TEST_MAIN() {
     lease_ring();
     draw_failures();
     reasons();
+    dump();
     return test_result();
 }

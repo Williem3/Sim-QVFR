@@ -124,20 +124,39 @@ bool Dump::record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const F
     if (!ok) {
         items_.clear();
         written_ = true;
+        finished_ = true;
         logf("framegen paced d3d12: dump: game frame %llu's inputs not copied (a read-back buffer not made)",
              (unsigned long long)frame);
     }
     return ok;
 }
 
+Dump::~Dump() {
+    if (writer_.joinable()) writer_.join();
+}
+
 void Dump::submitted(uint64_t value) {
-    if (recorded_ && value_ == UINT64_MAX) value_ = value;
+    if (!recorded_ || written_ || value_ != UINT64_MAX) return;
+    if (value) {
+        value_ = value;
+        return;
+    }
+    written_ = true;  // the buffers were never filled: never written
+    finished_ = true;
+    items_.clear();
+    logf("framegen paced d3d12: dump: game frame %llu's copies were not sent: nothing written",
+         (unsigned long long)frame_);
 }
 
 bool Dump::write_when_done(uint64_t done) {
     if (written_) return true;
     if (!recorded_ || value_ == UINT64_MAX || done < value_) return false;
     written_ = true;
+    writer_ = std::thread([this] { write(); });
+    return true;
+}
+
+void Dump::write() {
     const std::wstring folder = log_directory() + L"\\framegen-paced-dump-" + std::to_wstring(frame_);
     CreateDirectoryW(folder.c_str(), nullptr);
     bool ok = true;
@@ -161,7 +180,7 @@ bool Dump::write_when_done(uint64_t done) {
     logf("framegen paced d3d12: dump: game frame %llu's inputs written (%zu files%s) to %ls",
          (unsigned long long)frame_, items_.size(), ok ? "" : ", some failed", folder.c_str());
     items_.clear();
-    return true;
+    finished_ = true;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12
