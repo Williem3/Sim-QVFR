@@ -240,10 +240,24 @@ std::vector<w11::Vec2> vec2_of(const std::vector<uint8_t>& bytes) {
 
 // NVIDIA's unit as a test sees it: a copy queue of its own that waits for the fences it is given, writes the vectors
 // the test made up into the output, and sets the run's fence (or, `never`, doesn't). `fail`: the step that refuses.
-enum class Fail { None, Load, Create, Formats, FormatsMissing, Caps, NoGrid4, Size, Init, Register, Execute, Never };
+enum class Fail {
+    None,
+    Load,
+    Create,
+    Formats,
+    FormatsMissing,
+    Caps,
+    NoGrid4,
+    Size,
+    Init,
+    Register,
+    RegisterLate,
+    Execute,
+    Never
+};
 const char* fail_name(Fail f) {
-    constexpr const char* kNames[] = {"none",   "load", "create", "formats",  "formats_missing", "caps",
-                                      "grid_4", "size", "init",   "register", "execute",         "never"};
+    constexpr const char* kNames[] = {"none", "load", "create",   "formats",       "formats_missing", "caps", "grid_4",
+                                      "size", "init", "register", "register_late", "execute",         "never"};
     return kNames[(int)f];
 }
 
@@ -300,10 +314,11 @@ class Fake final : public f12::Library {
         return f12::kOk;
     }
     int init(void*, uint32_t, uint32_t) override { return fail_ == Fail::Init ? f12::kInvalidParam : f12::kOk; }
-    int register_texture(void*, ID3D12Resource* t, f12::FencePoint, f12::FencePoint, void*& handle) override {
+    int register_texture(void*, ID3D12Resource* t, f12::FencePoint, f12::FencePoint out, void*& handle) override {
         if (fail_ == Fail::Register) return f12::kInvalidParam;
         handle = t;
         ++registered;
+        if (fail_ != Fail::RegisterLate && out.fence) queue_->Signal(out.fence, out.value);  // (the unit has it)
         return f12::kOk;
     }
     int unregister_texture(void*) override {
@@ -424,15 +439,16 @@ w12::EyeSource eye_of(ID3D12Resource* colour, uint32_t w, uint32_t h, int64_t ti
 }
 
 // One game frame through the flow's steps 1 and 2 (record and sent) on our queue. False: our queue was held up.
-bool take(f12::Flow& f, int eye, const w12::EyeSource& s, bool& asked) {
+// `sent` false: the list is told to the flow as not sent (sent(0)), as a presenter whose submit failed would.
+bool take(f12::Flow& f, int eye, const w12::EyeSource& s, bool& asked, DWORD ms = 2000, bool sent = true) {
     uint64_t v = 0;
     const bool done = submit(
         [&](ID3D12GraphicsCommandList* l) {
             asked = f.record(l, eye, s, kColour);
             f.close_list(l);
         },
-        v, 2000);
-    f.sent(fence12.Get(), v);
+        v, ms);
+    f.sent(fence12.Get(), sent ? v : 0);
     return done;
 }
 // Steps 3 to 5 for the eye's draw, tried for up to `ms`. `gated`: gate() said yes; `input`: record_map() handed one.
@@ -780,7 +796,8 @@ void refusals() {
     refuse(Fail::NoGrid4, false, "none of 4 x 4");
     refuse(Fail::Size, false, "its size range (");
     refuse(Fail::Init, false, "its settings (nvOFInit)");
-    refuse(Fail::Register, false, "a texture's registration");
+    refuse(Fail::Register, false, "a texture's registration (nvOFRegisterResourceD3D12)");
+    refuse(Fail::RegisterLate, false, "its fence not reached in 500 ms");
     refuse(Fail::Execute, false, "a run (nvOFExecuteD3D12)");
 }
 
@@ -856,6 +873,107 @@ void eye_sizes() {
     std::snprintf(what, sizeof(what), "%s gate eye_sizes control: fault=size_rule_off sessions_made=%d -> %s", kName,
                   c.creates, fails ? "FAIL as it must" : "PASS (CHECK: the planted defect went unseen)");
     check(fails, what);
+}
+
+// ---------------------------------------------------------------- our own queue's backlog
+
+struct Backlog {
+    bool on = false, gated = false, queue = true, finished = false;
+    int offLines = 0;
+};
+// Frame B's list sent behind a Wait our queue holds for 250 ms (a track load's backlog), then let go: the unit's run
+// starts only then, so its 100 ms aren't spent waiting for our queue.
+Backlog backlog_run(bool clockAtSent) {
+    constexpr UINT w = 128, h = 96;
+    const ComPtr<ID3D12Resource> c = tex12(w, h, kColour, bytes_of(image(w, h, 0)), 16,
+                                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ComPtr<ID3D12Fence> blocker;
+    d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&blocker));
+    Backlog r;
+    mark_log();
+    {
+        f12::Flow f;
+        f.set_library(std::make_unique<Fake>(Fail::None, made_up(f12::cells(w / 2), f12::cells(h / 2))));
+        f.set_wanted(true);
+        f12::Faults faults;
+        faults.clockAtSent = clockAtSent;
+        f.set_faults(faults);
+        const w11::Pose p = look(0, 0);
+        const w12::EyeSource a = eye_of(c.Get(), w, h, 1000, 0, p, p), b = eye_of(c.Get(), w, h, 2000, 1000, p, p);
+        bool asked = false, gated = false, input = false;
+        r.queue &= take(f, 0, a, asked);
+        q12->Wait(blocker.Get(), 1);  // our queue held up
+        take(f, 0, b, asked, 0);      // (behind it: not done yet)
+        for (int t = 0; t < 25; ++t) {
+            Sleep(10);
+            f.gate(q12.Get(), 0, b.time);  // (looked at while held: drawn without it, not late)
+        }
+        blocker->Signal(1);
+        r.queue &= wait12(fenceValue, 5000);
+        for (int t = 0; t < 500 && f.fence_for_tests()->GetCompletedValue() < 1; ++t) Sleep(2);
+        r.finished = f.fence_for_tests()->GetCompletedValue() >= 1;
+        r.queue &= draw(f, 0, b, 200, gated, input);
+        r.gated = gated && input;
+        r.on = f.on();
+        f.release();
+    }
+    r.offLines = lines_with("framegen paced d3d12: optical flow off:");
+    debug_errors();
+    return r;
+}
+
+void backlog() {
+    std::printf(" our own queue's backlog\n");
+    const Backlog r = backlog_run(false);
+    const bool ok = r.queue && r.finished && r.gated && r.on && r.offLines == 0;
+    char what[512];
+    std::snprintf(what, sizeof(what),
+                  "%s gate backlog: held_ms=250 run_finished=%d gated_after=%d on=%d off_lines=%d queue_ok=%d -> %s",
+                  kName, r.finished, r.gated, r.on, r.offLines, r.queue,
+                  ok ? "PASS" : "CHECK (our queue's backlog was counted against the unit)");
+    check(ok, what);
+    const Backlog c = backlog_run(true);
+    const bool fails = !(c.on && c.offLines == 0);
+    std::snprintf(what, sizeof(what), "%s gate backlog control: fault=clock_at_sent on=%d off_lines=%d -> %s", kName,
+                  c.on, c.offLines, fails ? "FAIL as it must" : "PASS (CHECK: the planted defect went unseen)");
+    check(fails, what);
+}
+
+// ---------------------------------------------------------------- a tone whose list wasn't sent
+
+// Frame A's tone drawn in a list the presenter couldn't send (sent(0)), then frame B: A is not its frame before.
+bool unsent_asks(bool keep) {
+    constexpr UINT w = 128, h = 96;
+    const ComPtr<ID3D12Resource> c = tex12(w, h, kColour, bytes_of(image(w, h, 0)), 16,
+                                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    f12::Flow f;
+    f.set_library(std::make_unique<Fake>(Fail::None, made_up(f12::cells(w / 2), f12::cells(h / 2))));
+    f.set_wanted(true);
+    f12::Faults faults;
+    faults.keepUnsentTone = keep;
+    f.set_faults(faults);
+    const w11::Pose p = look(0, 0);
+    bool asked = false;
+    take(f, 0, eye_of(c.Get(), w, h, 1000, 0, p, p), asked, 2000, false);
+    take(f, 0, eye_of(c.Get(), w, h, 2000, 1000, p, p), asked);
+    uint64_t v = 0;
+    submit([](ID3D12GraphicsCommandList*) {}, v);
+    f.sent(fence12.Get(), v);
+    f.release();
+    return asked;
+}
+
+void unsent_tone() {
+    std::printf(" a tone whose list wasn't sent\n");
+    const bool asked = unsent_asks(false);
+    char what[256];
+    std::snprintf(what, sizeof(what), "%s gate unsent_tone: run_asked_on_it=%d -> %s", kName, asked,
+                  !asked ? "PASS" : "CHECK (a tone that was never drawn served as the frame before)");
+    check(!asked, what);
+    const bool control = unsent_asks(true);
+    std::snprintf(what, sizeof(what), "%s gate unsent_tone control: fault=keep_unsent_tone run_asked_on_it=%d -> %s",
+                  kName, control, control ? "FAIL as it must" : "PASS (CHECK: the planted defect went unseen)");
+    check(control, what);
 }
 
 // ---------------------------------------------------------------- a unit that never signals
@@ -1056,6 +1174,8 @@ int SIM_QVFR_TEST_MAIN() {
     flow_cs();
     refusals();
     eye_sizes();
+    backlog();
+    unsent_tone();
     // NVIDIA's unit next, before the fake that hangs.
     card_moved();
     if (!open12(adapter.Get())) check(false, "the WARP device again");

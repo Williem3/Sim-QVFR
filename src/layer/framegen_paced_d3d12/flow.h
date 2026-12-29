@@ -44,6 +44,8 @@ using framegen_paced::flow::kImageFormat;                            // R8_UNORM
 using framegen_paced::flow::kVectorFormat;                           // R16G16_SINT: the unit's vectors, 1/32 pixel
 inline constexpr DXGI_FORMAT kMapFormat = DXGI_FORMAT_R16G16_FLOAT;  // flow_cs's map, the eye's pixels
 inline constexpr int64_t kLateNs = 100'000'000;  // a run's result later than this: the flow off for the session
+// (counted from when our fence reached the value the run waits for, seen on the CPU: our own queue's backlog is not
+// the unit's)
 
 // A run as the CPU sees it.
 enum class Seen { Done, Waiting, Late };
@@ -72,9 +74,11 @@ struct Counts {
 
 // Defects planted by tests/framegen_paced_d3d12_flow_test.cpp to prove each check can fail. All off in play.
 struct Faults {
-    bool noLateCheck = false;  // the Wait queued without the CPU's check, and no 100 ms limit
-    bool scaleWrong = false;   // flow_cs's sizes as if the tone were at the eye's size
-    bool sizeRuleOff = false;  // eyes of two sizes make the session anew each time
+    bool noLateCheck = false;     // the Wait queued without the CPU's check, and no 100 ms limit
+    bool scaleWrong = false;      // flow_cs's sizes as if the tone were at the eye's size
+    bool sizeRuleOff = false;     // eyes of two sizes make the session anew each time
+    bool clockAtSent = false;     // the 100 ms counted from sent(), our own queue's backlog in it
+    bool keepUnsentTone = false;  // a tone drawn in a list that wasn't sent kept as the frame before (no run asked)
 };
 
 enum class MapKind { Tone, Turned, Vectors, Map };

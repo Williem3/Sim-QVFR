@@ -42,6 +42,7 @@ constexpr UINT kConstantUnit = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT kConstantUnits = 128;       // 32 KB
 constexpr uint64_t kPending = UINT64_MAX;  // recorded, not sent yet
 constexpr DWORD kReleaseWaitMs = 200;      // for a run that went, at the session's end
+constexpr DWORD kRegisterWaitMs = 500;     // for a texture's registration (its output fence), at registration only
 constexpr int kOnLogs = 4;                 // "optical flow on" lines a process (a size change logs again)
 
 // The entries of warp_shader.h the flow runs: the shared shader, unchanged.
@@ -216,6 +217,8 @@ struct Flow::Impl {
         int madeTone = -1;    // the tone record() drew into its list (reset when that list isn't sent)
         int64_t time = 0;     // the frame of the run
         int64_t sentNs = 0;   // when it went to the unit
+        uint64_t waits = 0;   // our fence's value the run waits for
+        int64_t startNs = 0;  // when the CPU first saw our fence there (0: not yet): the 100 ms count from here
         int64_t mapTime = 0;  // the frame flow_cs's map is of
         uint64_t value = 0;   // the flow fence's when the run is through
         bool waited = false, late = false, used = false;
@@ -235,7 +238,9 @@ struct Flow::Impl {
     Ring tableRing, constantRing;
     ComPtr<ID3D12Resource> upload;
     uint8_t* mapped = nullptr;
-    ComPtr<ID3D12Fence> flowFence, registerFence, ours;
+    ComPtr<ID3D12Fence> flowFence, registerFence, registeredFence, ours;
+    uint64_t registeredValue = 0;  // registeredFence: one rising value a registration (the SDK's sample's way)
+    bool removedLogged = false;
     uint64_t flowValue = 0;
     void* session = nullptr;
     UINT sessionW = 0, sessionH = 0;
@@ -254,6 +259,8 @@ struct Flow::Impl {
     Counts counts, logged;
 
     uint64_t done() const { return ours ? ours->GetCompletedValue() : 0; }
+    // NVIDIA's guide says nothing of unregistering or destroying on a removed device: neither is called then.
+    bool removed() const { return dev && dev->GetDeviceRemovedReason() != S_OK; }
     void turn_off(const char* where, int status);
     bool ready(ID3D12Device* device);
     bool make_pipeline(const Bytecode& code);
@@ -323,6 +330,7 @@ bool Flow::Impl::make_pipeline(const Bytecode& code) {
     if (SUCCEEDED(hr)) hr = upload->Map(0, &none, reinterpret_cast<void**>(&mapped));
     if (SUCCEEDED(hr)) hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&flowFence));
     if (SUCCEEDED(hr)) hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&registerFence));
+    if (SUCCEEDED(hr)) hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&registeredFence));
     if (FAILED(hr)) {
         logf(
             "framegen paced d3d12: the optical flow's root signature, heaps, constants or fences could not be made "
@@ -376,7 +384,7 @@ bool Flow::Impl::ready(ID3D12Device* device) {
 }
 
 void Flow::Impl::retire(Map& m) {
-    if (m.handle && library) library->unregister_texture(m.handle);
+    if (m.handle && library && !removed()) library->unregister_texture(m.handle);
     counts.bytes -= m.bytes;
     if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still read it
     m = Map{};
@@ -386,7 +394,7 @@ void Flow::Impl::close_session() {
     for (Eye& e : eyes)
         for (Map* m : {&e.tone[0], &e.tone[1], &e.turned, &e.vectors, &e.map}) retire(*m);
     for (Eye& e : eyes) e = Eye{};
-    if (session && library) library->destroy(session);
+    if (session && library && !removed()) library->destroy(session);
     session = nullptr;
     sessionW = sessionH = 0;
 }
@@ -490,12 +498,17 @@ bool Flow::Impl::make(Map& m, UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE
     m.bytes = dev->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
     counts.bytes += m.bytes;
     if (!registered) return true;
-    // Its first use waits for nothing: the register fence stays at 0.
-    const FencePoint none{registerFence.Get(), 0};
-    const int s = library->register_texture(session, m.tex.Get(), none, none, m.handle);
+    // Its first use waits for nothing (the register fence stays at 0); the unit sets its own rising value once it has
+    // the texture, waited for here on the CPU, bounded (registration only: a session's start or a new size).
+    const FencePoint none{registerFence.Get(), 0}, registered{registeredFence.Get(), ++registeredValue};
+    const int s = library->register_texture(session, m.tex.Get(), none, registered, m.handle);
     if (s != kOk) {
         m.handle = nullptr;
         turn_off("a texture's registration (nvOFRegisterResourceD3D12)", s);
+        return false;
+    }
+    if (!wait_fence(registeredFence.Get(), registered.value, kRegisterWaitMs)) {
+        turn_off("a texture's registration (its fence not reached in 500 ms)", kLate);
         return false;
     }
     return true;
@@ -503,10 +516,13 @@ bool Flow::Impl::make(Map& m, UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE
 
 bool Flow::Impl::make_eye(Eye& e, UINT w, UINT h) {
     const UINT cw = cells(w), ch = cells(h);
-    return make(e.tone[0], w, h, kImageFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, true) &&
-           make(e.tone[1], w, h, kImageFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, true) &&
-           make(e.turned, w, h, kImageFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, true) &&
-           make(e.vectors, cw, ch, kVectorFormat, D3D12_RESOURCE_FLAG_NONE, true) &&
+    // Everything the unit is given with unordered access, as NVIDIA's D3D12 sample makes them (it may write any of
+    // them); render target too on the three we draw.
+    constexpr D3D12_RESOURCE_FLAGS drawn =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return make(e.tone[0], w, h, kImageFormat, drawn, true) && make(e.tone[1], w, h, kImageFormat, drawn, true) &&
+           make(e.turned, w, h, kImageFormat, drawn, true) &&
+           make(e.vectors, cw, ch, kVectorFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true) &&
            make(e.map, cw, ch, kMapFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false);
 }
 
@@ -634,10 +650,19 @@ void Flow::Impl::poll() {
     const int64_t now = clock_ns();
     for (Eye& e : eyes) {
         if (e.run != Eye::Run::Sent) continue;
-        switch (seen_of(completed, e.value, e.sentNs, now, !faults.noLateCheck)) {
+        // The unit's 100 ms start when our fence reached what the run waits for (our backlog is not the unit's).
+        if (!e.startNs && completed < e.value) {
+            if (faults.clockAtSent)
+                e.startNs = e.sentNs;
+            else if (ours && ours->GetCompletedValue() >= e.waits)
+                e.startNs = now;
+            else
+                continue;
+        }
+        switch (seen_of(completed, e.value, e.startNs ? e.startNs : now, now, !faults.noLateCheck)) {
             case Seen::Done: {
                 e.run = Eye::Run::Done;
-                const int64_t took = now - e.sentNs;
+                const int64_t took = now - (e.startNs ? e.startNs : e.sentNs);
                 ++counts.done;
                 counts.doneNs += took;
                 counts.longestNs = std::max(counts.longestNs, took);
@@ -646,7 +671,7 @@ void Flow::Impl::poll() {
             case Seen::Late:
                 hung = true;  // stays Sent: release() leaves what it was given alone
                 unitHung = true;
-                turn_off("its result (not there 100 ms after the run went)", kLate);
+                turn_off("its result (not there 100 ms after our queue had what it waits for)", kLate);
                 break;
             case Seen::Waiting:
                 break;
@@ -767,9 +792,14 @@ void Flow::sent(ID3D12Fence* ours, uint64_t value) {
     while (!p.retired.empty() && p.retired.front().value <= done) p.retired.pop_front();
     using Run = Impl::Eye::Run;
     for (Impl::Eye& e : p.eyes) {
+        const bool unsent = !value || !ours;
+        // A tone drawn in a list that wasn't sent is not there: never the next frame's frame before, with or without a
+        // run (the first frame, a turned pass that failed). (The tests' planted defect keeps the old reset.)
+        if (unsent && e.madeTone >= 0 && (!p.faults.keepUnsentTone || e.run == Run::Recorded))
+            e.tone[e.madeTone].time = 0;
+        e.madeTone = -1;
         if (e.run != Run::Recorded) continue;
-        if (!value || !ours || p.off) {  // the list wasn't sent: what it drew is not there
-            if (e.madeTone >= 0) e.tone[e.madeTone].time = 0;
+        if (unsent || p.off) {
             e.run = Run::None;
             continue;
         }
@@ -784,6 +814,8 @@ void Flow::sent(ID3D12Fence* ours, uint64_t value) {
         p.flowValue = through.value;
         e.value = through.value;
         e.sentNs = clock_ns();
+        e.waits = value;
+        e.startNs = 0;
         e.run = Run::Sent;
         ++p.counts.runs;
     }
@@ -908,10 +940,19 @@ ID3D12Fence* Flow::fence_for_tests() const {
 
 void Flow::release() {
     Impl& p = *impl_;
-    bool going = p.hung;
-    if (p.session && !going)
+    const bool removed = p.removed();
+    // A run out: waited for a little; one called late is looked at once more (it may have finished since).
+    bool going = false;
+    if (p.session && !removed)
         for (const Impl::Eye& e : p.eyes)
-            if (e.run == Impl::Eye::Run::Sent && !wait_fence(p.flowFence.Get(), e.value, kReleaseWaitMs)) going = true;
+            if (e.run == Impl::Eye::Run::Sent && !wait_fence(p.flowFence.Get(), e.value, p.hung ? 0 : kReleaseWaitMs))
+                going = true;
+    if (p.hung && p.session && !removed && !going) {
+        unitHung = false;
+        log_line(
+            "framegen paced d3d12: optical flow: the late run finished after all: its session let go as usual (the "
+            "flow stays off for this session only)");
+    }
     std::unique_ptr<Library> library = std::move(p.library);
     bool librarySet = p.librarySet, loaded = p.loaded;
     if (p.session && going) {
@@ -925,13 +966,18 @@ void Flow::release() {
         abandoned().push_back(std::move(a));
         librarySet = loaded = false;
         logf("framegen paced d3d12: optical flow: a run never finished; its session and textures are left as they are");
+    } else if (p.session && removed) {
+        log_line(
+            "framegen paced d3d12: optical flow: the device was removed: the unit's session and textures are not let "
+            "go "
+            "through it (NVIDIA's guide says nothing of that case)");
     } else if (p.session && library) {
         for (Impl::Eye& e : p.eyes)
             for (Map* m : {&e.tone[0], &e.tone[1], &e.turned, &e.vectors})
                 if (m->handle) library->unregister_texture(m->handle), m->handle = nullptr;
         library->destroy(p.session);
     }
-    const bool wanted = p.wanted, stuck = p.hung || going;
+    const bool wanted = p.wanted, stuck = going;
     const Faults faults = p.faults;
     Counts counts = p.counts;
     counts.bytes = 0;
