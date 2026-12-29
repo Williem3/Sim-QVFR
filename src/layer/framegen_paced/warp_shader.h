@@ -247,14 +247,15 @@ bool has_before() { return beforeArea.z > 0 && pushInfo.x < 0; }
 // Where frame N's pixel s stood in the frame before's picture: s plus its own vector as the game drew it (the head's
 // turn and move and the content's motion in it; the push has the head taken out and the eye's drift in, so it can't
 // say). Outside the picture: the vector at its edge.
-float2 before_at(float2 s) {
-    float2 uv = uv_in(outerTan, tangents(clamp(s, 0.5, size.xy - 0.5)));
+float2 raw_eye(float2 x) {  // the game's own vector at the eye's pixel x, in the eye's pixels
+    float2 uv = uv_in(outerTan, tangents(clamp(x, 0.5, size.xy - 0.5)));
     int2 a = clamp(int2(floor(uv * size.zw + jit.xy)), int2(0, 0), int2(size.zw) - 1);
     float2 v = rawIn.Load(int3(a, 0)) * vecUnit.xy;  // the view's pixels
     float2 k = float2((outerTan.y - outerTan.x) / (outTan.y - outTan.x) * size.x / size.z,
                       (outerTan.z - outerTan.w) / (outTan.z - outTan.w) * size.y / size.w);  // eye px a view pixel
-    return s + v * k;
+    return v * k;
 }
+float2 before_at(float2 s) { return s + raw_eye(s); }
 // The reactive mask's hold at the eye's pixel x, as the core engine's warp (flags_at): its flags (react.w 1-255, each
 // texel held fully where its byte has one, a one-texel bilinear feather), or its value over the threshold (react.w -1).
 uint mask_byte(Texture2D<float> m, int2 t, int2 last) { return uint(round(saturate(m.Load(int3(clamp(t, 0, last), 0))) * 255)); }
@@ -395,7 +396,19 @@ float4 background(float2 q, float2 f, float2 n, float d) {
     // Picture Perfect: the background moved back from frame N stood in the frame before where its whole vector says;
     // what frame N's nearer surface hid there, the frame before showed.
     [branch] if (has_before()) {
-        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : before_at(q - f);
+        // (the background's own vector and push where frame N shows it, as background() below finds it: at q - f
+        // frame N may show the nearer surface, whose vector isn't the background's)
+        float2 w = n - f, pb = q - f;
+        float2 c[5] = {q - f, q - f - w, q - f - w * 1.35, q - f * 0.66, q - f * 0.33};
+        bool seen = false;
+        [unroll] for (int j = 0; j < 5; ++j) {
+            [branch] if (!seen && nearest_at(c[j]) * thr.z > d) {
+                pb = c[j];
+                seen = true;
+            }
+        }
+        float2 fb = seen ? push(pb) : f;
+        float2 b = vecUnit.z > 0 ? q - f + f / -pushInfo.x : q - fb + raw_eye(pb);
         if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
     }
 #endif

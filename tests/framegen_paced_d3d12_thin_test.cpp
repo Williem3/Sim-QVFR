@@ -436,11 +436,11 @@ void before_scene(const char* name, const World& w) {
 // pose (the runtime turns it with the head), moved on by the eye's drift when there is one: that is the truth here.
 struct HeadWorld {
     w11::Pose pose, before;
-    float wall = 10, drive = 0.12f, carX = 0;
+    float wall = 10, drive = 0.3f, carX = 0;
     float drift[3] = {};
 };
 float wall_stripe(float x) {
-    return std::fmod(std::floor(x / 0.3f + 1000), 2.0f) ? 0.75f : 0.2f;
+    return std::fmod(std::floor(x / 1.0f + 1000), 2.0f) ? 0.75f : 0.2f;
 }
 // What the eye at `pose` (moved by `offset` m in its own frame) sees through tangents (tx, ty), the car at `carX`:
 // 1 car, 0 wall; its colour and its distance along the view (metres).
@@ -523,7 +523,12 @@ EyeData head_eye(const HeadWorld& hw, bool now, int64_t time) {
 }
 // The pixels frame N's car uncovers moved back half a step, their colour against the truth: off by more than a tenth.
 struct Uncovered {
-    int n = 0, bad = 0;
+    int n = 0, bad = 0, x0 = 1 << 20, x1 = -1, y0 = 1 << 20, y1 = -1;
+    std::string box() const {
+        return bad ? " in x " + std::to_string(x0) + "-" + std::to_string(x1) + " y " + std::to_string(y0) + "-" +
+                         std::to_string(y1)
+                   : "";
+    }
 };
 Uncovered against_truth(const HeadWorld& hw, const EyeData& now, const Drawn& d) {
     Uncovered u;
@@ -535,11 +540,20 @@ Uncovered against_truth(const HeadWorld& hw, const EyeData& now, const Drawn& d)
             if (!hit(hw.pose, none, tx, ty, hw.wall, hw.carX, cN, mN, aN)) continue;  // (frame N: the car here)
             if (hit(hw.pose, hw.drift, tx, ty, hw.wall, hw.carX - hw.drive / 2, cT, mT, aT)) continue;  // (truth: wall)
             float l, r, ml, mr, al[3], ar[3];  // (not at a stripe's edge: its neighbours the same)
-            hit(hw.pose, hw.drift, tan_x(x - 1.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, l, ml, al);
-            hit(hw.pose, hw.drift, tan_x(x + 2.5f, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, r, mr, ar);
-            if (l != cT || r != cT) continue;
+            // (and not within a view texel and a pixel of the car's edge in the truth: a surface's edge moves with
+            // its vectors' texels, kScale eye px, so no draw places it closer)
+            const float reach = kScale + 1;
+            const int wl =
+                hit(hw.pose, hw.drift, tan_x(x + 0.5f - reach, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, l, ml, al);
+            const int wr =
+                hit(hw.pose, hw.drift, tan_x(x + 0.5f + reach, kEyeW), ty, hw.wall, hw.carX - hw.drive / 2, r, mr, ar);
+            if (wl || wr || l != cT || r != cT) continue;
             ++u.n;
-            u.bad += std::fabs(d.px[y * kEyeW + x].r - cT) > 0.1f;
+            if (std::fabs(d.px[y * kEyeW + x].r - cT) > 0.1f) {
+                ++u.bad;
+                u.x0 = std::min<int>(u.x0, x), u.x1 = std::max<int>(u.x1, x);
+                u.y0 = std::min<int>(u.y0, y), u.y1 = std::max<int>(u.y1, y);
+            }
         }
     (void)now;
     return u;
@@ -564,17 +578,19 @@ void head_scene(const char* name, const HeadWorld& hw) {
     char what[400];
     // (the gate: within a twentieth of the uncovered pixels of the truth; the controls: twice as far off at least)
     const bool ok = on.ok && uOn.n > 50 && uOn.bad * 20 <= uOn.n && errors == 0;
-    std::snprintf(what, sizeof(what),
-                  "%s gate before_%s: uncovered pixels off the truth %d of %d (the push alone %d, the switch off %d) "
-                  "debug_errors=%d -> %s",
-                  kThinName, name, uOn.bad, uOn.n, uPush.bad, uOff.bad, errors, ok ? "PASS" : "CHECK");
+    std::snprintf(
+        what, sizeof(what),
+        "%s gate before_%s: uncovered pixels off the truth %d of %d%s (the push alone %d, the switch off %d%s) "
+        "debug_errors=%d -> %s",
+        kThinName, name, uOn.bad, uOn.n, uOn.box().c_str(), uPush.bad, uOff.bad, uOff.box().c_str(), errors,
+        ok ? "PASS" : "CHECK");
     check(ok, what);
-    std::snprintf(what, sizeof(what),
-                  "%s gate before_%s control: the push alone (the head's turn and move, the drift "
-                  "left in) %d, the switch off %d -> %s",
+    // (the control: the push alone, the head's turn and move and the drift left in, must be twice as far off; frame N
+    // alone, the switch off, is printed: where frame N itself shows the background elsewhere it may be right)
+    std::snprintf(what, sizeof(what), "%s gate before_%s control: the push alone %d (the switch off %d) -> %s",
                   kThinName, name, uPush.bad, uOff.bad,
-                  uPush.bad > 2 * uOn.bad && uOff.bad > 2 * uOn.bad ? "FAIL as it must" : "CHECK (no worse without)");
-    check(uPush.bad > 2 * uOn.bad && uOff.bad > 2 * uOn.bad, what);
+                  uPush.bad > 2 * uOn.bad ? "FAIL as it must" : "CHECK (no worse without)");
+    check(uPush.bad > 2 * uOn.bad, what);
 }
 
 // The kept copy follows the eye's format: RGBA8 then RGBA16F at the same size, live, the debug layer clean.
@@ -754,15 +770,17 @@ int SIM_QVFR_TEST_MAIN() {
     World underside;
     underside.car = true, underside.darkBar = true;
     before_scene("dark_underside", underside);
-    HeadWorld turn;  // the head turning 30 degrees a second at 45 frames a second
-    turn.before = look(0, 0, 0, 0, 0), turn.pose = look(0.0116f, 0, 0, 0, 0), turn.carX = -0.1f;
+    // (the head's motion as many of this eye's pixels as ACE's would see: 30 degrees a second at 45 fps is about 19 px
+    // of its 2888, here a turn of about 10 px of 320, so a misplaced read lands on another stripe)
+    HeadWorld turn;
+    turn.before = look(0, 0, 0, 0, 0), turn.pose = look(0.08f, 0, 0, 0, 0), turn.carX = -0.1f;
     head_scene("head_turn", turn);
-    HeadWorld move;  // the head moving 10 cm sideways, the wall 3 m ahead
-    move.before = look(0, 0, 0, 0, 0), move.pose = look(0, 0, 0.1f, 0, 0), move.wall = 3, move.carX = -0.1f;
+    HeadWorld move;  // the head moving 30 cm sideways, the wall 3 m ahead (about 10 px of parallax)
+    move.before = look(0, 0, 0, 0, 0), move.pose = look(0, 0, 0.3f, 0, 0), move.wall = 3, move.carX = -0.1f;
     head_scene("head_move", move);
-    HeadWorld drift;  // the eye's own move since frame N (the drift): 5 cm sideways
+    HeadWorld drift;  // the eye's own move since frame N (the drift), sideways
     drift.before = look(0, 0, 0, 0, 0), drift.pose = look(0, 0, 0, 0, 0), drift.wall = 3, drift.carX = -0.1f;
-    drift.drift[0] = 0.05f;
+    drift.drift[0] = 0.2f;  // (about 9 px at the wall 3 m ahead: a misplaced read lands on another stripe)
     head_scene("drift", drift);
     keep_formats();
     printf(" a wire moving a few pixels\n");
