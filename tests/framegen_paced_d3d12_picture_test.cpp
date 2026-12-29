@@ -688,7 +688,11 @@ Lost fault_three(bool keepList) {
         auto frame = [&](bool fault) {
             fg::FramePicture p;
             time += 1000;
-            if (!fault) return take(sp, o, (int)(time / 1000) & 1, time, p);
+            if (!fault) {
+                const fg::Why why = take(sp, o, (int)(time / 1000) & 1, time, p);
+                idle();  // (its copy done: its list free again; two of the three lists are lost to the faults)
+                return why;
+            }
             fg::picture_fault_in_copy_for_tests(true);
             r.faulted += !guarded([&] { take(sp, o, (int)(time / 1000) & 1, time, p); });
             fg::picture_fault_in_copy_for_tests(false);
