@@ -782,14 +782,31 @@ float4 main() : SV_Target { return c; })";
             "a copy left as it is: on a list made inside a call into the OpenXR runtime",
             [&] { record(onRuntimeList); }, targetRaw);
     }
-    // A runtime's list made on a thread of ours in our own scope (the paced D3D12 presenter calls the runtime inside
-    // mv12::OwnScope), recorded later outside it, as a runtime's own thread would.
+    // A runtime's list made inside the paced D3D12 presenter's call to it (its thread in mv12::OwnScope, the call marked
+    // by mv12::PresenterRuntimeCall), recorded later outside it, as a runtime's own thread would. Control: a list made
+    // in our own scope alone (the compositor's, our deferred lists) isn't taken for the runtime's.
     ComPtr<ID3D12CommandAllocator> ownAlloc;
     ComPtr<ID3D12GraphicsCommandList> ownList;
     r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ownAlloc));
+    ComPtr<ID3D12GraphicsCommandList> scopeList;
     if (ownAlloc) {
         const mv::OwnScope own;
-        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr, IID_PPV_ARGS(&ownList));
+        {
+            const mv::PresenterRuntimeCall call;
+            r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr,
+                                        IID_PPV_ARGS(&ownList));
+        }
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr,
+                                    IID_PPV_ARGS(&scopeList));
+    }
+    if (scopeList) {
+        scopeList->Close();
+        const bool taken = mv::runtime_list_for_tests(scopeList.Get());
+        std::printf(
+            "d3d12 multiview gate live-mirror presenter list control: a list made in our own scope alone kept as the "
+            "runtime's=%d -> %s\n",
+            taken ? 1 : 0, taken ? "CHECK (any own scope's list taken for the runtime's)" : "FAIL as it must");
+        check(!taken, "live mirror: the control: a list of our own scope alone isn't the runtime's");
     }
     if (ownList) {
         ownList->Close();
@@ -797,7 +814,8 @@ float4 main() : SV_Target { return c; })";
         onOwnList.list = ownList.Get();
         onOwnList.alloc = ownAlloc.Get();
         // (its reason is the runtime list's, said once an image by the gate above: no new line)
-        leftAlone("a list made in our own scope", nullptr, [&] { record(onOwnList); }, targetRaw);
+        leftAlone("a list made inside the paced presenter's call into the runtime", nullptr,
+                  [&] { record(onOwnList); }, targetRaw);
     }
     // (no fresh write here: the gates above wrote the image only inside the runtime's call or on its lists)
     leftAlone(

@@ -956,6 +956,17 @@ int runtime_call_depth();
 // Calls into the OpenXR runtime (the layer marks each one on its thread): no copy recorded inside one, nor on a list
 // made inside one, is ever taken for the mirror fix (a runtime's own copy of the image on the game's device).
 void runtime_call(bool enter);
+// The paced D3D12 presenter's calls into the runtime, on its thread inside OwnScope (layer/framegen_paced_d3d12): a list
+// made inside one is the runtime's, never the game's, also when another thread records it later. Only those: lists made
+// in any other scope of ours stay as they are.
+void presenter_runtime_call(bool enter);
+struct PresenterRuntimeCall {
+    PresenterRuntimeCall() { presenter_runtime_call(true); }
+    ~PresenterRuntimeCall() { presenter_runtime_call(false); }
+    PresenterRuntimeCall(const PresenterRuntimeCall&) = delete;
+    PresenterRuntimeCall& operator=(const PresenterRuntimeCall&) = delete;
+};
+bool runtime_list_for_tests(const void* list);  // (the tests) a list kept as the runtime's
 // The region a swapchain image was last written with (the game's draw or copy into it, this frame or the last): the
 // launch eye size and the region's (w, h 0: the launch size). False: no such write seen.
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);

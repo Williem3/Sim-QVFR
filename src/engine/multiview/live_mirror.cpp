@@ -265,8 +265,10 @@ std::shared_ptr<HeapRec> tailed_heap(const ListState& s) {
     return heap;
 }
 
-// Calls into the runtime on this thread (runtime_call), and the lists made inside one.
+// Calls into the runtime on this thread (runtime_call; presenter_runtime_call: the paced presenter's, inside its
+// OwnScope), and the lists made inside one.
 thread_local int runtimeCalls = 0;
+thread_local int presenterCalls = 0;
 std::mutex runtimeListsLock;
 std::unordered_set<const void*> runtimeLists;
 bool runtime_list(const void* list) {
@@ -548,9 +550,12 @@ bool live_image_region(const void* image, LiveImageRegion& out) {
     return found && live_carried_fresh(out.frame, frames.load(std::memory_order_relaxed));
 }
 
+bool presenter_call_now() {
+    return presenterCalls > 0;
+}
 void live_mirror_list_made(const void* list) {
     std::lock_guard<std::mutex> guard(runtimeListsLock);
-    if (runtimeCalls || ownCalls)  // (inside a call into the runtime, or in our own scope: never the game's)
+    if (runtimeCalls || presenterCalls)  // (inside a call into the runtime: never the game's)
         runtimeLists.insert(list);
     else
         runtimeLists.erase(list);  // (an address the game's list took again)
@@ -827,6 +832,12 @@ int runtime_call_depth() {
 }
 void runtime_call(bool enter) {
     impl::runtimeCalls += enter ? 1 : (impl::runtimeCalls > 0 ? -1 : 0);
+}
+void presenter_runtime_call(bool enter) {
+    impl::presenterCalls += enter ? 1 : (impl::presenterCalls > 0 ? -1 : 0);
+}
+bool runtime_list_for_tests(const void* list) {
+    return impl::runtime_list(list);
 }
 bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH) {
     w = h = launchW = launchH = 0;
