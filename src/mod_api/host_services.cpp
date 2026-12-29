@@ -864,13 +864,19 @@ double host_fixation_metres(void* f) {
 }
 
 // Frame generation wants a mod's motion vectors this launch: the launch's ini (engine/framegen_wanted.h), else the
-// mods' ini.
+// mods' ini. The same answer for the whole launch once the game's adapter is known (whether it asks for the D3D12 paced
+// engine); a call before that answers as an older core, unkept.
 static int32_t host_framegen_wanted() {
-    static const bool wanted = [] {
-        const wchar_t* ini = host_ini_path();
-        return simqvfr::framegen_wanted_ini(ini && *ini ? ini : mods_ini().c_str());
-    }();
-    return wanted ? 1 : 0;
+    static std::atomic<int> kept{-1};
+    if (const int k = kept.load(); k >= 0) return k;
+    const int asked = simqvfr::framegenPacedD3d12Asked.load();
+    const wchar_t* ini = host_ini_path();
+    const int wanted = simqvfr::framegen_wanted_ini(ini && *ini ? ini : mods_ini().c_str(), asked > 0) ? 1 : 0;
+    if (asked >= 0) {
+        int none = -1;
+        if (!kept.compare_exchange_strong(none, wanted)) return kept.load();
+    }
+    return wanted;
 }
 
 // Texture widening (engine/texture_widen.h); nothing thrown crosses the table.
