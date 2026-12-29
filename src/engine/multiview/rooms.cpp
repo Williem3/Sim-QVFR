@@ -38,6 +38,7 @@ bool room_wanted(const Desc* desc, D3D12_HEAP_FLAGS heapFlags, void* caller) {
 SRWLOCK createdLock = SRWLOCK_INIT;
 std::atomic<uint64_t> aaSubmitSeqNow{0}, aaUnfollowedSeq{0};  // (note_submitted: the last unfollowed list's)
 void note_created(void* out, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags) {
+    if (out) sky_note_created(out, flags);  // (the own map: its age as made, against its address's old views)
     if (!out || !aa_auto()) return;
     Created c;
     c.state = static_cast<uint32_t>(state);
@@ -235,6 +236,7 @@ HRESULT STDMETHODCALLTYPE committed3Hook(ID3D12Device10* d, const D3D12_HEAP_PRO
         });
     // (live eyes' copy bounds: a buffer made with an initial layout counts as the others do; DESC1 starts as DESC)
     if (SUCCEEDED(hr) && out && desc) {
+        sky_note_created(*out, desc->Flags);  // (the own map: its age as made)
         live_buffer_made(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc));
         live_buffer_heap(*out, reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc), hp ? hp->Type : D3D12_HEAP_TYPE(0));
     }

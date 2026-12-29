@@ -1019,6 +1019,11 @@ void sky_eye_fix_launch_for_tests(int on);
 void set_sky_own_map(bool on);
 void sky_own_launch_for_tests(int on);
 int sky_own_pairs_for_tests(bool clear = false);
+// (the tests) the own map's guards: `r` taken as made now (a texture made again at its address after its views),
+// the heap scans so far, and whether any frame slot's constants hold a pair now (as a list not yet run reads them)
+void sky_made_now_for_tests(const void* r);
+uint64_t sky_own_scans_for_tests();
+bool sky_own_rows_hold_pairs_for_tests();
 void sky_eye_rows_for_tests(float (&h)[2][8]);
 void sky_eye_reset_for_tests();
 // (the tests) the measuring on, and a pipeline read as a sky (its shaders read on the packing worker, after its twin)

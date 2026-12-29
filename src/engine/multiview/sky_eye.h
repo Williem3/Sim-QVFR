@@ -25,6 +25,11 @@ void sky_pipeline_made(const void* pso);
 void sky_rule_twin(const void* pso);
 // (a resource made at an address: a texture of the grid's map there before is that no more)
 void sky_texture_made(const void* resource);
+// (a resource made, the own map asked at launch) a UAV-capable one's age as made (view_age_tick): a view record of its
+// address older than that is an earlier resource's
+void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags);
+// (a resource released, its liveness followed) a pair naming it let go at once, the rows of every frame slot too
+void sky_texture_gone(const void* resource);
 // (every list's barriers) the transitions of the chain's textures the own map follows; nothing while none is watched.
 void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b);
 // (the state log: an enhanced barrier naming a watched texture)

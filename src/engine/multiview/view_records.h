@@ -56,6 +56,9 @@ struct HeapRec {
     uint64_t generation = 0;
     std::unique_ptr<std::atomic<uint32_t>[]> ids;
     std::unique_ptr<std::atomic<SIZE_T>[]> origin;
+    // (viewAges on at its making) each slot's view's age: viewAgeNow when the view was written (a copy keeps its
+    // source's), 0 never written; a record left from a texture released before tells by its age
+    std::unique_ptr<std::atomic<uint32_t>[]> age;
     std::mutex ringLock;
     DescriptorRing ring;
 };
@@ -65,6 +68,13 @@ extern std::atomic<uint64_t> heapGeneration;
 extern std::atomic<uint64_t> descCopied, descUntracked;
 extern std::atomic<bool> recording;
 extern std::atomic<UINT> viewStep;
+// The views' ages (the sky's own map, asked at launch): heaps made from then on keep each slot's; one more each view
+// written and each resource made (view_age_tick).
+extern std::atomic<bool> viewAges;
+extern std::atomic<uint32_t> viewAgeNow;
+inline uint32_t view_age_tick() {
+    return viewAgeNow.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 extern std::atomic<uint64_t> recViews, recViewTicks, recBarriers, recBarrierTicks;
 std::shared_ptr<HeapRec> heap_at_cpu(SIZE_T cpu, UINT& index);
 std::shared_ptr<HeapRec> heap_at_gpu(UINT64 gpu, UINT& index);
@@ -88,6 +98,7 @@ inline bool is_live(ID3D12Resource* r) {
     return yes;
 }
 void forget_post(ID3D12Resource* r);
+bool keep_live(ID3D12Resource* r);
 void forget_closed(ID3D12Resource* r);
 extern std::atomic<SIZE_T> maskWatch[64];
 extern std::atomic<uint64_t> maskWatchHit;

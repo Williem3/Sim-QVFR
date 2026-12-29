@@ -543,6 +543,7 @@ HRESULT STDMETHODCALLTYPE heapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_
     rec->generation = heapGeneration.fetch_add(1) + 1;
     rec->ids.reset(new std::atomic<uint32_t>[rec->count]());
     if (visible) rec->origin.reset(new std::atomic<SIZE_T>[rec->count]());
+    if (viewAges.load(std::memory_order_relaxed)) rec->age.reset(new std::atomic<uint32_t>[rec->count]());
     uint32_t ringN = rec->maskAt != UINT32_MAX ? rec->maskAt - desc->NumDescriptors : tail;
     // (focus culling: fixed slots for its views, written once each, so its dispatches never wait on the ring)
     constexpr uint32_t kCullFixed = 32;

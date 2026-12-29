@@ -4,6 +4,7 @@
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
 #include "engine/multiview/rooms.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -50,6 +51,8 @@ std::atomic<uint64_t> heapGeneration{0};
 std::atomic<uint64_t> descCopied{0}, descUntracked{0};
 std::atomic<bool> recording{false};  // the census or a stage is on: views and copies recorded
 std::atomic<UINT> viewStep{0};       // a CBV/SRV/UAV descriptor's size on the game's device
+std::atomic<bool> viewAges{false};   // (the sky own map asked at launch: each slot's view age kept)
+std::atomic<uint32_t> viewAgeNow{0};
 // What the always-on recording costs on the game's threads (logged each second): views recorded (the intern), and
 // barriers noted in a list's state map (F1b), with their QPC ticks.
 std::atomic<uint64_t> recViews{0}, recViewTicks{0}, recBarriers{0}, recBarrierTicks{0};
@@ -90,6 +93,20 @@ void forget_live(ID3D12Resource* r) {
     ReleaseSRWLockExclusive(&liveLock);
     forget_post(r);  // (ours made for it: a veil's, a hand-back's)
     forget_records(r, "released");
+    sky_texture_gone(r);  // (the sky's own map: a pair naming it let go at once)
+}
+// (the sky's own map) a texture's release followed from now on, the post stage on or not: false if it can't be
+bool keep_live(ID3D12Resource* r) {
+    if (!r) return false;
+    if (is_live(r)) return true;
+    AcquireSRWLockExclusive(&liveLock);
+    live.insert(r);
+    ReleaseSRWLockExclusive(&liveLock);
+    if (attach_sentinel(r, kKindLive, 0)) return true;
+    AcquireSRWLockExclusive(&liveLock);
+    live.erase(r);
+    ReleaseSRWLockExclusive(&liveLock);
+    return false;
 }
 // A resource the game made (F1b: a view of it may be made again while it lives).
 void note_live(void* object) {
@@ -161,6 +178,7 @@ void census_view(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r, uint8_t kind,
     }
     heap->ids[index].store(intern(rec), std::memory_order_relaxed);
     if (heap->visible) heap->origin[index].store(0, std::memory_order_relaxed);
+    if (heap->age) heap->age[index].store(view_age_tick(), std::memory_order_relaxed);
 }
 // A descriptor copy of n descriptors from src to dst (CBV/SRV/UAV heaps): the records follow, and a shader-visible
 // slot notes the CPU-heap slot its bytes came from.
@@ -180,6 +198,9 @@ void census_copy(SIZE_T dst, SIZE_T src, UINT n, UINT step) {
         for (UINT i = 0; i < run; ++i) {
             const uint32_t id = s ? s->ids[si + i].load(std::memory_order_relaxed) : 0;
             d->ids[di + i].store(id, std::memory_order_relaxed);
+            if (d->age)  // (a copy's view is as old as its source's: a CPU heap's slot written before)
+                d->age[di + i].store(s && s->age ? s->age[si + i].load(std::memory_order_relaxed) : view_age_tick(),
+                                     std::memory_order_relaxed);
             if (d->visible) {
                 SIZE_T from = 0;
                 if (s && !s->visible)
