@@ -28,7 +28,9 @@ constexpr double kPictureLogMs = 1000;
 constexpr int kGiveUpRefreshes = 30;  // a runtime image not ready in so many refreshes in a row: only looked at then
 
 // Why a picture was not moved on, each logged the first time in the process.
-enum class NotMoved { TooLate, NotReady, EyesNotDrawn };
+enum class NotMoved { TooLate, NotReady, EyesNotDrawn, PastLimit };
+constexpr int64_t kStallLogNs = 250'000'000;  // a refresh this late after the one before: the presenter stalled
+constexpr int kStallLogs = 5;
 std::atomic<unsigned> notMovedLogged{0};
 void log_not_moved(NotMoved why, const char* text) {
     if (!(notMovedLogged.fetch_or(1u << (int)why) & (1u << (int)why)))
@@ -430,6 +432,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
             if (s.warpBuilder.joinable()) s.warpBuilder.join();
             s.warpBuilder = std::thread([&s] {
                 SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12) warp maker");
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // never ahead of the game's
                 const mv12::OwnScope own;
                 const int64_t from = clock_ns();
                 const bool ok = s.picture.warp.ready(s.device.Get());
@@ -455,6 +458,17 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     m.asDrawn = true;
     const int64_t past = slot - f.at.due;
     if (!past) return true;  // its own slot: as drawn, with the game's poses
+    if (!may_move(past) && !faults.moveAnyLate) {  // too far past it: as drawn (a moved image copied back)
+        {
+            std::lock_guard lock(g.m);
+            ++g.stats.pastLimit;
+        }
+        log_not_moved(NotMoved::PastLimit,
+                      "a frame shown 5 or more slots past its due one: as drawn, its vectors no longer tell where things "
+                      "are");
+        m.prepare = false;
+        return true;
+    }
     bool draw = false;
     const float fraction = picture_fraction(s.picture, *p, slot, f.at.due, f.at.before, period, f.stepNs, draw);
     if (settings().trace)
@@ -542,6 +556,13 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         period = s.pace.period();
         render = s.shouldRender = state.shouldRender == XR_TRUE;
         faults = g.faults;
+        if (period > 0 && now.spanned * period > kStallLogNs && s.stallLogs < kStallLogs) {
+            ++s.stallLogs;
+            logf(
+                "framegen paced d3d12: a refresh came %.0f ms after the one before (%lld slots): the presenter or the "
+                "runtime stalled (at most %d such lines a session)",
+                ms_of(now.spanned * period), (long long)now.spanned, kStallLogs);
+        }
         if (now.spanned > Pace::kStallSlots) {
             ++g.stats.gaps;
         } else {

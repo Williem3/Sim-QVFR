@@ -275,12 +275,13 @@ struct Run {
     int shortAt = 0;  // memory short from this frame (a new swapchain finds no room)
     int crashAt = 0;  // the mod's view call faults at this frame
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
+    int stallAt = 0;       // the runtime's xrWaitFrame holds the presenter 1 s from this frame
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
@@ -503,6 +504,15 @@ Seen play(const Run& r) {
             player.small_chain();
             seen.shortNs = steady_ns();
         }
+        if (r.stallAt && k == r.stallAt) {  // the presenter held in the runtime for a second, the game with it
+            fakeXr->frames.hang = true;
+            FakeXr12* x = fakeXr;
+            std::thread([x] {
+                Sleep(1000);
+                x->frames.release();
+            }).detach();
+            seen.stallNs = steady_ns();
+        }
         if (r.crashAt && k == r.crashAt) {
             mod->crashOnce = true;
             seen.crashNs = steady_ns();
@@ -713,6 +723,26 @@ void end_with_copies_pending() {
             "let go without waiting for the game's queue: before it passed " + n((int64_t)cBusy));
 }
 
+// The presenter held a second in the runtime: the frame shown after it, far past its due slot, as drawn (not moved on
+// by what its vectors said a second ago); the stall in the log.
+void late_frame() {
+    Run r;
+    r.frames = 60;
+    r.stallAt = 30;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.stallNs, 0, 0);
+    gate("late_frame",
+         !s.errors && !s.debug && !after.other && after.moved > 0 &&
+             count_of(s.log, "5 or more slots past its due one") > 0 &&
+             count_of(s.log, "the presenter or the runtime stalled") > 0,
+         "the presenter held 1 s: after it " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.faults.moveAnyLate = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.stallNs, 0, 0);
+    control("late_frame", ka.other > 0, "any lateness moved on: after the stall " + ka.text());
+}
+
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
     std::atomic<bool> done{false};
@@ -733,7 +763,11 @@ void within(const char* scene, int seconds, void (*run)()) {
 void warm_up() {
     Run r;
     r.frames = 10;
-    play(r);
+    const Seen s = play(r);
+    for (const char* key : {"the warp's shaders compiled in", "the warp made on a thread of its own in"}) {  // the split
+        const size_t at = s.log.find(key);
+        if (at != std::string::npos) std::printf("  log: %s\n", s.log.substr(at, s.log.find('\n', at) - at).c_str());
+    }
 }
 
 // Last: its control leaves a game thread blocked for good on the picture's lock.
@@ -814,6 +848,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("size_live", 90, size_live);
     within("memory_short_moving", 90, memory_short_moving);
     within("session_end_pending", 60, end_with_copies_pending);
+    within("late_frame", 90, late_frame);
     // Needs picture.cpp to hold no lock across the mod's call (the stage 2 branch); SQVFR_HOOKUP_FAULT=1 runs it.
     if (GetEnvironmentVariableA("SQVFR_HOOKUP_FAULT", nullptr, 0)) within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);

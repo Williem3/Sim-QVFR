@@ -270,12 +270,13 @@ void log_window(bool always) {
         ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
         s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.wentBack,
         (U)s.heldBack, (U)s.handedOut, (U)s.gameWaits);
-    if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs)
+    if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs || s.pastLimit)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
             "drawn: too late in the refresh %llu, the warp not ready %llu, eyes not drawn %llu, frames without their "
-            "inputs %llu",
-            (U)s.moved, (U)s.movedBack, (U)s.tooLate, (U)s.warpNotReady, (U)s.eyesNotDrawn, (U)s.noInputs);
+            "inputs %llu, too far past their slot %llu",
+            (U)s.moved, (U)s.movedBack, (U)s.tooLate, (U)s.warpNotReady, (U)s.eyesNotDrawn, (U)s.noInputs,
+            (U)s.pastLimit);
     if (g.s)
         logf("framegen paced d3d12: threads: waits on %lu, begins and ends on %lu, images on %lu; lead %d slots",
              g.s->waitThread, g.s->beginThread, g.s->imageThread, g.s->pace.lead());

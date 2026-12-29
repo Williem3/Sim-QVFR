@@ -98,6 +98,7 @@ struct Faults {
     bool moveWhenShort = false;     // frames moved on after memory went short
     bool releaseEarly = false;      // the picture's objects let go at the session's end before the game's queue is past them
     bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
+    bool moveAnyLate = false;       // a frame however far past its due slot still moved on
 };
 void set_faults(const Faults& f);
 

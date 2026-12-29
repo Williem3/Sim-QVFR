@@ -255,6 +255,18 @@ void memory_rules() {
           "memory: textures on 64 KiB");
 }
 
+// A frame far past its due slot is shown as drawn; one or two late ones still move on.
+void move_limit() {
+    const bool ok = fg::may_move(1) && fg::may_move(2) && fg::may_move(4) && !fg::may_move(5) && !fg::may_move(101);
+    gate("move_limit", ok,
+         "slots past due 1, 2, 4 moved: " + std::to_string(fg::may_move(1) && fg::may_move(2) && fg::may_move(4)) +
+             "; 5 and 101 as drawn: " + std::to_string(!fg::may_move(5) && !fg::may_move(101)));
+    // The control: the rule before it (any lateness moved on, capped by move_on) moves the frame 101 slots late; the
+    // hook-up test's late_frame has the control through the whole engine (moveAnyLate).
+    const auto before = [](int64_t past) { return past >= 0; };
+    control("move_limit", before(101), "any lateness moved on: 101 slots past moved " + std::to_string(before(101)));
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -266,5 +278,6 @@ int SIM_QVFR_TEST_MAIN() {
     selection();
     memory_estimate();
     memory_rules();
+    move_limit();
     return test_result();
 }
