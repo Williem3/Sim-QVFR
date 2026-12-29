@@ -150,7 +150,16 @@ LiveSettings read_live(const wchar_t* ini) {
                               live_patch_ahead_default(playing ? playing->id : nullptr) ? 1 : 0, ini) != 0;
     l.mvSkyEyeLog = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_log", 0, ini) != 0;
     l.mvSkyEyeFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_fix", 0, ini) != 0;
-    l.mvSkyOwnMap = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_own_map", 0, ini) != 0;
+    // (on by default for ACE, as patch ahead: ACE starts 13 and 14 matched both eyes' sky with it; a key the player
+    // set wins; the game is chosen before load_experiment reads this, so the default is in force at launch too)
+    {
+        const int own = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_own_map", -1, ini));
+        const bool aceDefault = live_patch_ahead_default(playing ? playing->id : nullptr);
+        l.mvSkyOwnMap = own >= 0 ? own != 0 : aceDefault;
+        mv12::set_sky_own_map_source(own >= 0     ? "set in the ini"
+                                     : aceDefault ? "ACE's default"
+                                                  : "the default for other games");
+    }
     l.mvLiveTileFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_fix", 1, ini) != 0;
     l.mvLiveTileWipe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_wipe", 0, ini) != 0;
     l.mvLiveBlock = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_block", 16, ini);

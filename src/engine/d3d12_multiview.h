@@ -1022,7 +1022,7 @@ bool sky_eye_chain_cap_for_tests(int n);
 // the session's objects let go as another device's session would.
 void set_sky_eye_fix(bool on);
 void sky_eye_fix_launch_for_tests(int on);
-// [experiment] ace_multiview_sky_own_map (0 by default, live once on at launch): 1 makes the right eye and its focus
+// [experiment] ace_multiview_sky_own_map (1 by default for ACE, 0 for other games; live once on at launch): 1 makes the right eye and its focus
 // view read the right eye's own version of the sky's map where the game made one (ACE: a grid and an upscale per eye,
 // the sky reading the left eye's through one index): found only for certain (its twin in the chain from the right
 // eye's grid, same shader, size and format, made in the same frame count, its view like the left's, readable at the

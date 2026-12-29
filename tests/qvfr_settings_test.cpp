@@ -164,6 +164,37 @@ int SIM_QVFR_TEST_MAIN() {
             ok ? "PASS" : "CHECK");
         check(ok, "patch ahead: on by default for ACE, off with 0; another game off unless it asks");
     }
+    // [experiment] ace_multiview_sky_own_map: on by default for ACE, off with 0; off for any other game or none
+    // unless the ini asks.
+    {
+        InfoGame aceGame(&ace::kGame);
+        games::GameInfo otherInfo = ace::kGame;
+        otherInfo.id = "other";
+        InfoGame otherGame(&otherInfo);
+        games::GameAdapter* const was = layer::game;
+        write_ini(ini, "");
+        layer::game = &aceGame;
+        const bool aceDefault = layer::read_live(ini.c_str()).mvSkyOwnMap;
+        layer::game = &otherGame;
+        const bool otherDefault = layer::read_live(ini.c_str()).mvSkyOwnMap;
+        layer::game = nullptr;
+        const bool noGame = layer::read_live(ini.c_str()).mvSkyOwnMap;
+        write_ini(ini, "[experiment]\r\nace_multiview_sky_own_map=0\r\n");
+        layer::game = &aceGame;
+        const bool aceOff = layer::read_live(ini.c_str()).mvSkyOwnMap;
+        write_ini(ini, "[experiment]\r\nace_multiview_sky_own_map=1\r\n");
+        layer::game = &otherGame;
+        const bool otherAsked = layer::read_live(ini.c_str()).mvSkyOwnMap;
+        layer::game = was;
+        write_ini(ini, "");
+        const bool ok = aceDefault && !otherDefault && !noGame && !aceOff && otherAsked;
+        std::printf(
+            "qvfr settings gate sky own map default: ACE %d, ACE with 0 %d, another game %d (asked 1: %d), no game "
+            "%d -> %s\n",
+            aceDefault ? 1 : 0, aceOff ? 1 : 0, otherDefault ? 1 : 0, otherAsked ? 1 : 0, noGame ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok, "sky own map: on by default for ACE, off with 0; another game off unless it asks");
+    }
     // The MSAA live specks' fixes (engine/d3d12_multiview_specks.h): the veil fix and the resolve clear on (1) by
     // default for ACE, off for another game or none; a key the player set wins either way.
     {

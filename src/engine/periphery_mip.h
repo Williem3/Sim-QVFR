@@ -47,6 +47,8 @@ void set_sky_eye_log(bool on);
 void set_sky_eye_fix(bool on);
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);
+// ... and where its value came from ("ACE's default", "set in the ini", ...: a literal), for its lines.
+void set_sky_own_map_source(const char* from);
 // [experiment] ace_multiview_live_tile_fix, ace_multiview_live_tile_wipe (live): d3d12_multiview.h's.
 void set_live_tile_fix(bool on);
 void set_live_tile_wipe(bool on);

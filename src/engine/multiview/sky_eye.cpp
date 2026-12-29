@@ -42,6 +42,7 @@ std::atomic<bool> skyRemapping{false};
 // [experiment] ace_multiview_sky_own_map: as now (live), and as at launch (the twins' lookup then).
 std::atomic<bool> skyOwn{false};
 std::atomic<int> skyOwnAtLaunch{-1};
+std::atomic<const char*> skyOwnFrom{"set in the ini"};  // (where its value came from: the lines')
 std::atomic<bool> ownInRows{false};  // (the rows sky_eye_rows wrote last hold the own map's pairs)
 bool sky_own_rule_asked() {
     return skyOwnAtLaunch.load(std::memory_order_relaxed) == 1;
@@ -3279,8 +3280,8 @@ void sky_eye_rows(float (&h)[2][8]) {
     const bool own = skyOwn.load(std::memory_order_relaxed);
     if (static int saidOwn = -1; saidOwn != (own ? 1 : 0)) {
         saidOwn = own ? 1 : 0;
-        logf("d3d12 multiview: sky own map: in force: %s (ace_multiview_sky_own_map=%d, read live)%s%s",
-             own ? "on" : "off", saidOwn,
+        logf("d3d12 multiview: sky own map: in force: %s (ace_multiview_sky_own_map=%d, %s, read live)%s%s",
+             own ? "on" : "off", saidOwn, skyOwnFrom.load(std::memory_order_relaxed),
              own && !sky_own_rule_asked() ? ": the key was 0 at launch: no twin looks the right eye's index up" : "",
              own && on ? "; the stretching fix (ace_multiview_sky_eye_fix) is on too: the own map wins, no remap" : "");
     }
@@ -3336,6 +3337,9 @@ void set_sky_eye_fix(bool on) {
 }
 void sky_eye_fix_launch_for_tests(int on) {
     impl::skyFixAtLaunch.store(on, std::memory_order_relaxed);
+}
+void set_sky_own_map_source(const char* from) {
+    if (from) impl::skyOwnFrom.store(from, std::memory_order_relaxed);
 }
 void set_sky_own_map(bool on) {
     impl::skyOwn.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: sky_eye_rows)
