@@ -369,7 +369,8 @@ XrResult begin_frame(XrSession session) {
         if (!s->running) return true;
         const uint64_t ours = s->ours.done();
         return std::all_of(s->chains.begin(), s->chains.end(), [&](const ChainPtr& c) {
-            return !c->shared || c->images.size() < 2 || free_stand_in(s->stand_ins(*c), ours) >= 0;
+            return !c->shared || c->images.size() < 2 ||
+                   free_stand_in(s->stand_ins(*c), ours, g.faults.noReadCheck) >= 0;
         });
     };
     while (!all_free() && clock_ns() - from < kHoldNs) s->changed.wait_for(lock, std::chrono::milliseconds(1));
