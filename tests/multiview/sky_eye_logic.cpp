@@ -203,6 +203,48 @@ void sky_eye_logic_checks() {
                     b.why.c_str(), ok ? "PASS" : "CHECK");
         check(ok, "sky eye: a grid that spans no frustum, or a map of no size, refused");
     }
+    // A grid whose origin is a texel's corner (half a texel off the left eye's centres): still the left eye's.
+    {
+        mv::SkyGrid corner = gl;
+        for (int c = 0; c < 3; ++c) corner.origin[c] -= 0.5 * (corner.dx[c] + corner.dy[c]);
+        const mv::SkyEyeProjection eyes[2] = {sky_projection(left), sky_projection(right)};
+        const mv::SkyRemap r[2] = {mv::sky_remap(corner, eyes[0]), mv::sky_remap(corner, eyes[1])};
+        const std::string v = mv::sky_verdict(r, mv::sky_edges(corner, eyes));
+        const bool ok = v.rfind("one grid for both eyes, it is the left eye's", 0) == 0 && r[0].shiftTexels > 0.4;
+        std::printf("d3d12 multiview gate sky eye corner origin: shifts %.2f %.2f, verdict \"%s\" -> %s\n",
+                    r[0].shiftTexels, r[1].shiftTexels, v.c_str(), ok ? "PASS" : "CHECK");
+        check(ok, "sky eye: a grid half a texel off the left eye's is still the left eye's");
+    }
+    // The line's average: an 8-frame jitter of the eyes' edges and shifts (+-0.05 degrees, +-0.04 texels) says
+    // nothing new; a move of 0.2 degrees does (the control).
+    {
+        mv::SkyMeasure base;
+        base.kind = mv::SkyMeasure::kGrid;
+        base.edges.ok = true;
+        const double edges[4] = {-55.08, 45.54, 44.55, -44.55};
+        for (int i = 0; i < 4; ++i) base.edges.grid[i] = base.edges.eye[0][i] = base.edges.eye[1][i] = edges[i];
+        base.shift[1] = 27.49, base.clamped[1] = 17.2;
+        mv::SkyLine line;
+        int sayings = 0;
+        uint64_t ms = 0;
+        for (int f = 0; f < 64; ++f, ms += 11) {  // (90 frames a second)
+            mv::SkyMeasure m = base, out;
+            const double j = ((f % 8) - 3.5) / 3.5;  // (-1..1 over the pattern)
+            for (int i = 0; i < 4; ++i) m.edges.eye[1][i] += 0.05 * j;
+            m.shift[1] += 0.04 * j;
+            sayings += line.add(m, ms, out) ? 1 : 0;
+        }
+        mv::SkyMeasure moved = base, out;
+        moved.edges.eye[1][1] += 0.2;
+        int movedSayings = 0;
+        for (int f = 0; f < 200; ++f, ms += 11) movedSayings += line.add(moved, ms, out) ? 1 : 0;
+        const bool movedSaid = movedSayings == 1 && std::fabs(out.edges.eye[1][1] - (45.54 + 0.2)) < 1e-9 + 0.001;
+        std::printf("d3d12 multiview gate sky eye line quiet: 64 jittered frames said %d time(s) -> %s\n", sayings,
+                    sayings == 1 ? "PASS" : "CHECK");
+        std::printf("d3d12 multiview gate sky eye line quiet control: a 0.2 degree move said %d time(s) -> %s\n",
+                    movedSayings, movedSaid ? "FAIL as it must" : "CHECK");
+        check(sayings == 1 && movedSaid, "sky eye: the line quiet under jitter, said on a real change");
+    }
     std::printf("d3d12 multiview gate sky eye logic: cases %zu, wrong %d -> %s\n", std::size(cases), bad,
                 bad ? "CHECK" : "PASS");
 }

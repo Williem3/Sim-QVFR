@@ -186,21 +186,130 @@ inline SkyEdges sky_edges(const SkyGrid& g, const SkyEyeProjection (&eyes)[2]) {
     return out;
 }
 
-// Whose grid it is, from both eyes' remaps (and, for a grid fitting neither, the edges: one spanning both eyes is a
-// centred one).
-inline const char* sky_verdict(const SkyRemap (&r)[2], const SkyEdges& edges) {
-    if (!r[0].ok || !r[1].ok) return "not known (a remap refused)";
-    if (r[0].identity && r[1].identity) return "the grid fits each eye that reads it: nothing to remap";
-    if (r[0].identity) return "one grid for both eyes, it is the left eye's";
-    if (r[1].identity) return "one grid for both eyes, it is the right eye's";
+// One frame count's measurement as the line says it: the grid measured (its edges, each eye's shift and clamped share),
+// or none (no grid read, or its map's size not known: the left eye's frustum taken, the eyes' edges only).
+struct SkyMeasure {
+    enum Kind : uint8_t { kGrid, kNoGrid, kNoSize };
+    Kind kind = kNoGrid;
+    SkyEdges edges;
+    bool ok[2] = {true, true};
+    double shift[2] = {}, clamped[2] = {};
+    std::string why[2];
+    uint32_t dispatches = 0, buffers = 0;
+    bool gridEarlier = false;  // the grid from the frame count before the sky's
+    int frames = 0;            // measurements in it (an average); 0: none yet
+};
+// An eye fits the grid within this many map texels (a corner origin's half texel, a projection's jitter).
+inline constexpr double kSkyFitTexels = 0.75;
+// The line's numbers are the mean of this many measurements (a temporal AA's jitter pattern: 8 frames), said again
+// only on a change of its verdict or of more than kSkySayDegrees, kSkySayTexels or kSkySayPercent, at most once in
+// kSkySayEveryMs.
+inline constexpr int kSkyAverageFrames = 8;
+inline constexpr double kSkySayDegrees = 0.1, kSkySayTexels = 0.1, kSkySayPercent = 0.1;
+inline constexpr uint64_t kSkySayEveryMs = 1000;
+
+// Whose grid it is, by the eyes' shifts against each other (one at most a quarter of the other's: that eye's), both
+// within kSkyFitTexels (the grid fits both), else by the edges (one spanning both eyes: a centred one).
+inline const char* sky_verdict_of(const SkyMeasure& m) {
+    if (m.kind != SkyMeasure::kGrid) return "no grid measured";
+    if (!m.ok[0] || !m.ok[1]) return "not known (a remap refused)";
+    const double a = m.shift[0], b = m.shift[1];
+    if (a < kSkyFitTexels && b < kSkyFitTexels) return "the grid fits each eye that reads it: nothing to remap";
+    if (a <= b / 4) return "one grid for both eyes, it is the left eye's";
+    if (b <= a / 4) return "one grid for both eyes, it is the right eye's";
     constexpr double kDegrees = 0.5;
-    if (edges.ok) {
-        const double left = std::min(edges.eye[0][0], edges.eye[1][0]),
-                     right = std::max(edges.eye[0][1], edges.eye[1][1]);
-        if (std::fabs(edges.grid[0] - left) < kDegrees && std::fabs(edges.grid[1] - right) < kDegrees)
+    if (m.edges.ok) {
+        const double left = std::min(m.edges.eye[0][0], m.edges.eye[1][0]),
+                     right = std::max(m.edges.eye[0][1], m.edges.eye[1][1]);
+        if (std::fabs(m.edges.grid[0] - left) < kDegrees && std::fabs(m.edges.grid[1] - right) < kDegrees)
             return "one grid for both eyes, it is the centre's (spanning both eyes)";
     }
     return "one grid for both eyes, it is neither eye's (another camera)";
+}
+// The same from both eyes' remaps and the edges.
+inline const char* sky_verdict(const SkyRemap (&r)[2], const SkyEdges& edges) {
+    SkyMeasure m;
+    m.kind = SkyMeasure::kGrid;
+    m.edges = edges;
+    for (int e = 0; e < 2; ++e) m.ok[e] = r[e].ok, m.shift[e] = r[e].shiftTexels;
+    return sky_verdict_of(m);
+}
+
+// The last kSkyAverageFrames measurements of one kind (a change of kind starts again).
+struct SkyAverage {
+    SkyMeasure ring[kSkyAverageFrames];
+    int n = 0, at = 0;
+    void add(const SkyMeasure& m) {
+        if (n && ring[(at + kSkyAverageFrames - 1) % kSkyAverageFrames].kind != m.kind) n = 0;
+        ring[at] = m;
+        at = (at + 1) % kSkyAverageFrames;
+        n = std::min(n + 1, kSkyAverageFrames);
+    }
+    bool full() const { return n == kSkyAverageFrames; }
+    void restart() { n = 0; }
+    SkyMeasure mean() const {
+        SkyMeasure out = ring[(at + kSkyAverageFrames - 1) % kSkyAverageFrames];  // (the newest's kind and texts)
+        out.frames = n;
+        if (!n) return out;
+        out.edges = SkyEdges{};
+        out.edges.ok = true;
+        for (int e = 0; e < 2; ++e) out.shift[e] = out.clamped[e] = 0;
+        for (int k = 0; k < n; ++k) {
+            const SkyMeasure& m = ring[(at + kSkyAverageFrames - 1 - k) % kSkyAverageFrames];
+            out.edges.ok = out.edges.ok && m.edges.ok;
+            for (int i = 0; i < 4; ++i) {
+                out.edges.grid[i] += m.edges.grid[i] / n;
+                for (int e = 0; e < 2; ++e) out.edges.eye[e][i] += m.edges.eye[e][i] / n;
+            }
+            for (int e = 0; e < 2; ++e) out.shift[e] += m.shift[e] / n, out.clamped[e] += m.clamped[e] / n;
+        }
+        return out;
+    }
+};
+// The line's rule over a stream of measurements: a change seen restarts the average, and the line is said once a whole
+// average has been made after it (never a mean of the old and the new), at most once in kSkySayEveryMs. True: say
+// `out` (the mean) now.
+struct SkyLine {
+    SkyAverage average;
+    SkyMeasure said;
+    uint64_t saidMs = 0;
+    bool fresh = false;  // a change seen: the next whole average is the one said
+    bool add(const SkyMeasure& m, uint64_t ms, SkyMeasure& out);
+};
+inline bool sky_changed(const SkyMeasure& before, const SkyMeasure& now);
+inline bool SkyLine::add(const SkyMeasure& m, uint64_t ms, SkyMeasure& out) {
+    average.add(m);
+    if (!average.full()) return false;
+    const SkyMeasure mean = average.mean();
+    if (!fresh) {
+        if (!sky_changed(said, mean)) return false;
+        fresh = true;
+        average.restart();
+        return false;
+    }
+    if (said.frames && ms < saidMs + kSkySayEveryMs) return false;
+    fresh = false;
+    said = mean, saidMs = ms, out = mean;
+    return true;
+}
+
+// Whether `now` says something `said` didn't: another verdict or kind, other counts, or a number moved past its step.
+inline bool sky_changed(const SkyMeasure& before, const SkyMeasure& now) {
+    if (!before.frames) return true;
+    if (before.kind != now.kind || std::string(sky_verdict_of(before)) != sky_verdict_of(now) ||
+        before.dispatches != now.dispatches || before.buffers != now.buffers || before.gridEarlier != now.gridEarlier ||
+        before.ok[0] != now.ok[0] || before.ok[1] != now.ok[1])
+        return true;
+    for (int i = 0; i < 4; ++i) {
+        if (std::fabs(before.edges.grid[i] - now.edges.grid[i]) > kSkySayDegrees) return true;
+        for (int e = 0; e < 2; ++e)
+            if (std::fabs(before.edges.eye[e][i] - now.edges.eye[e][i]) > kSkySayDegrees) return true;
+    }
+    for (int e = 0; e < 2; ++e)
+        if (std::fabs(before.shift[e] - now.shift[e]) > kSkySayTexels ||
+            std::fabs(before.clamped[e] - now.clamped[e]) > kSkySayPercent)
+            return true;
+    return false;
 }
 
 }  // namespace simqvfr::mv12

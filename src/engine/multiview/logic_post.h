@@ -378,6 +378,7 @@ struct TableShape {
     // (focus culling) a table's UAV ranges, and the register and space of root constants or a root SRV/UAV
     std::vector<SrvRange> uavRanges;
     uint32_t reg = 0, space = 0;
+    uint8_t visibility = 0;  // D3D12_SHADER_VISIBILITY (0: all)
 };
 // The descriptor (from the table's start) a table gives SRV register `reg` of `space`; false: not in the table.
 inline bool srv_descriptor(const TableShape& t, uint32_t space, uint32_t reg, uint32_t& at) {
@@ -400,6 +401,7 @@ inline RootShape root_shape(const D3D12_ROOT_SIGNATURE_DESC1& d) {
         const D3D12_ROOT_PARAMETER1& p = d.pParameters[i];
         TableShape& t = shape.params[i];
         t.type = static_cast<uint8_t>(p.ParameterType);
+        t.visibility = static_cast<uint8_t>(p.ShaderVisibility);
         if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
             t.constants = p.Constants.Num32BitValues;
             t.reg = p.Constants.ShaderRegister;

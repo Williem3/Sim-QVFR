@@ -890,6 +890,11 @@ void set_live_mask_fix(bool on);
 // by an index (dxil Options::screenReads: water, glass) land at the launch coordinates, as before that fix (no twin
 // made again). "d3d12 multiview: live read fix: in force: ..." once a frame has used it.
 void set_live_read_fix(bool on);
+// [experiment] ace_multiview_sky_eye_log (at launch, 0 by default): 1 measures the sky's shared ray grid against both
+// eyes (sky_eye.cpp: the shaders read for it, a copy of the rows once a frame, "d3d12 multiview: sky eye: ..." lines);
+// 0 none of it. "d3d12 multiview: sky eye: measuring on|off" when set. The tests: the copies recorded so far.
+void set_sky_eye_log(bool on);
+uint64_t sky_eye_copies_for_tests();
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.

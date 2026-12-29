@@ -13,13 +13,19 @@ namespace impl {
 
 // The pipelines found by structure (dxil_sky.h), each a count so the hooks skip it all while there are none.
 extern std::atomic<uint32_t> skyGridsN, skyDrawsN;
+// [experiment] ace_multiview_sky_eye_log: off, no shader is read for it (the counts stay 0: no hook work).
+bool sky_eye_log_on();
 // (the packing worker) a compute pipeline's shader read: a ray grid's writer, by its constants' rows.
 void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
                     const std::function<const std::string&()>& ir);
 void sky_grid_forget(const void* pso);
 // (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
 // it: the rows each eye projects with.
-void sky_draw_check(ID3D12PipelineState* pso, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps);
+// (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)
+void sky_draw_check(ID3D12PipelineState* pso, const std::shared_ptr<Twin>& twin, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>& ps);
+// A session's device (start, and its end with null): our objects of another device let go.
+void sky_eye_reset_for(ID3D12Device* d);
 // After a dispatch of a ray grid's writer, and before a stereo draw of a sky pipeline: their rows copied out (once a
 // frame each) by a dispatch of ours, read kSkyLag frames later.
 void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);

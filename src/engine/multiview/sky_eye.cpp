@@ -29,6 +29,12 @@ namespace simqvfr::mv12 {
 namespace impl {
 
 std::atomic<uint32_t> skyGridsN{0}, skyDrawsN{0};
+extern SRWLOCK liveBufLock;  // (live_consts.cpp: the game's buffers as made, while live eyes are on)
+std::atomic<bool> skyLog{false};
+std::atomic<uint64_t> skyCopies{0};
+bool sky_eye_log_on() {
+    return skyLog.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -95,18 +101,31 @@ struct Cap {
     D3D12_GPU_VIRTUAL_ADDRESS gridVa[4] = {};
     uint64_t countFrame = 0;
     uint32_t noGrid = 0;
-    std::string said;  // the last verdict line's key
+    SkyLine line;   // the line's numbers over the last measurements, and as last said
+    Slot gridSlot;  // the last grid measured (its dispatch's counts, sizes and rows)
 };
 Cap cap;
 
+// Our objects are the session device's: another device (a new session) or the session's end lets them go, with
+// the pipelines found (their addresses are the old device's).
+void drop_objects() {
+    cap.ready.store(false, std::memory_order_release);
+    if (cap.readback && cap.mapped) cap.readback->Unmap(0, nullptr);
+    cap.mapped = nullptr;
+    if (cap.buffer) bury(std::move(cap.buffer));
+    if (cap.readback) bury(std::move(cap.readback));
+    cap.root.Reset(), cap.pso.Reset();
+    cap.tried = false;
+    std::lock_guard<std::mutex> lock(cap.lock);
+    for (Slot& s : cap.slot) s = Slot{};
+    std::fill(std::begin(cap.eyeOf), std::end(cap.eyeOf), 0);
+}
+
 bool cap_setup() {
-    if (cap.ready.load(std::memory_order_acquire)) return true;
+    if (cap.ready.load(std::memory_order_acquire) && cap.device == device.Get()) return true;
     std::lock_guard<std::mutex> lock(cap.setupLock);
     if (cap.device != device.Get()) {  // (a new session's device: everything made again)
-        if (cap.readback && cap.mapped) cap.readback->Unmap(0, nullptr);
-        cap.mapped = nullptr;
-        cap.buffer.Reset(), cap.readback.Reset(), cap.root.Reset(), cap.pso.Reset();
-        cap.tried = false;
+        drop_objects();
         cap.device = device.Get();
     }
     if (cap.tried) return cap.ready.load();
@@ -176,9 +195,12 @@ void not_read(const char* what, const char* why) {
     logf("d3d12 multiview: sky eye: %s not read here: %s", what, why);
 }
 
-// Where list `l` can take our dispatch and copy, and the root CBV of (space, reg) bound now (0: none, `why` set).
+
+// Where list `l` can take our dispatch and copy, and the root CBV of (space, reg) the reading stage sees (compute: all
+// of them; the sky: one visible to the vertex shader) bound now; 0: none (`why` set), or its buffer known to end
+// before the last row read.
 D3D12_GPU_VIRTUAL_ADDRESS root_cbv(List* l, const ListState& s, bool compute, uint32_t space, uint32_t reg,
-                                   const char*& why) {
+                                   const int* rows, uint32_t n, const char*& why) {
     why = nullptr;
     if (s.renderPass) return why = "inside a render pass", 0;
     const D3D12_COMMAND_LIST_TYPE t = l->GetType();
@@ -189,11 +211,20 @@ D3D12_GPU_VIRTUAL_ADDRESS root_cbv(List* l, const ListState& s, bool compute, ui
     for (size_t i = 0; i < shape->params.size() && i < 64; ++i) {
         const TableShape& p = shape->params[i];
         if (!p.rootCbv || p.cbvReg != reg || p.cbvSpace != space) continue;
+        if (!compute && p.visibility != D3D12_SHADER_VISIBILITY_ALL && p.visibility != D3D12_SHADER_VISIBILITY_VERTEX)
+            continue;  // (another stage's buffer at that register)
         const D3D12_GPU_VIRTUAL_ADDRESS va = compute ? (s.computeKind[i] == 3 ? s.computeVa[i] : 0) : s.gfxCbv[i];
-        if (!va) why = "its constant buffer isn't bound yet";
+        if (!va) return why = "its constant buffer isn't bound yet", 0;
+        int last = 0;
+        for (uint32_t k = 0; k < n; ++k) last = std::max(last, rows[k]);
+        D3D12_GPU_VIRTUAL_ADDRESS end = 0;  // (0: its size not known)
+        AcquireSRWLockShared(&liveBufLock);
+        if (auto it = liveBufs.upper_bound(va); it != liveBufs.begin() && (--it)->second.end > va) end = it->second.end;
+        ReleaseSRWLockShared(&liveBufLock);
+        if (end && va + (uint64_t(last) + 1) * 16 > end) return why = "its buffer ends before the last row read", 0;
         return va;
     }
-    return why = "its constant buffer isn't a root CBV (a table)", 0;
+    return why = "its constant buffer isn't a root CBV the stage sees (a table)", 0;
 }
 
 // Our copy of `n` rows of the buffer at `va` into the slot's bytes at `at`, stamped with frame `f`; the list's
@@ -221,6 +252,7 @@ void copy_rows(List* l, ListState& s, D3D12_GPU_VIRTUAL_ADDRESS va, const int* r
     l->ResourceBarrier(1, &b);
     restore_compute(l, s);
     s.boundTwin = nullptr;  // (restore_compute bound the game's pipeline)
+    skyCopies.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool stamped(const uint8_t* p, uint64_t f) {
@@ -232,6 +264,7 @@ bool stamped(const uint8_t* p, uint64_t f) {
 }  // namespace
 
 void sky_grid_forget(const void* pso) {
+    if (!skyGridsN.load(std::memory_order_relaxed)) return;
     AcquireSRWLockExclusive(&skyLock);
     if (grids.erase(pso)) skyGridsN.store(static_cast<uint32_t>(grids.size()), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&skyLock);
@@ -274,7 +307,8 @@ void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& 
     ReleaseSRWLockExclusive(&skyLock);
 }
 
-void sky_draw_check(ID3D12PipelineState* pso, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps) {
+void sky_draw_check(ID3D12PipelineState* pso, const std::shared_ptr<Twin>& twin, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>& ps) {
     AcquireSRWLockExclusive(&skyLock);  // (a pipeline made again at an old address isn't the old one)
     if (draws.erase(pso)) skyDrawsN.store(static_cast<uint32_t>(draws.size()), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&skyLock);
@@ -289,6 +323,11 @@ void sky_draw_check(ID3D12PipelineState* pso, const std::vector<uint8_t>& vs, co
     auto d = std::make_shared<DrawPipe>();
     d->hash = pso_hashes(pso);
     d->uv = std::move(uv);
+    bool current = false;  // (still the pipeline its twin was made for: not released, not made again at its address)
+    AcquireSRWLockShared(&twinLock);
+    if (const auto it = twins.find(pso); it != twins.end()) current = it->second == twin;
+    ReleaseSRWLockShared(&twinLock);
+    if (!current) return;
     static std::atomic<int> lines{0};
     const dxil::EyeUvShape& u = d->uv;
     if (lines.fetch_add(1) < 16)
@@ -312,13 +351,14 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
     if (!g) return;
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     const uint32_t slot = static_cast<uint32_t>(f % kSkySlots);
+    const int rows[kGridRows] = {g->shape.originRow, g->shape.dxRow, g->shape.dyRow};
     const char* why = nullptr;
-    const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, true, g->shape.cbSpace, g->shape.cbReg, why);
+    const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, true, g->shape.cbSpace, g->shape.cbReg, rows, kGridRows, why);
     bool first = false;
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         Slot& sl = cap.slot[slot];
-        if (cap.countFrame != f) {  // (this frame's dispatches of a grid's writer: how many, with how many buffers)
+        if (cap.countFrame != f) {  // (this frame count's dispatches of a grid's writer: how many, how many buffers)
             cap.countFrame = f;
             std::fill(std::begin(cap.gridVa), std::end(cap.gridVa), 0);
             if (sl.gridFrame != f) sl.gridDispatches = sl.gridDistinct = 0;
@@ -339,7 +379,7 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
         if (first) {
             sl.gridFrame = f;
             const PassEntry tables = scan_tables(s.computeRoot, s.computeTables);
-            sl.w = tables.otherUavW, sl.h = tables.otherUavH;
+            sl.w = tables.otherUavW, sl.h = tables.otherUavH;  // (0: its map not in a table we follow)
             sl.groups[0] = x, sl.groups[1] = y;
             sl.threads[0] = g->threads[0], sl.threads[1] = g->threads[1];
             sl.cs = g->hash;
@@ -348,7 +388,6 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y) {
     }
     if (!va) return not_read("a ray grid's constants", why);
     if (!first || !cap_setup()) return;
-    const int rows[kGridRows] = {g->shape.originRow, g->shape.dxRow, g->shape.dyRow};
     copy_rows(l, s, va, rows, kGridRows, slot, kGridAt, f);
 }
 
@@ -361,8 +400,13 @@ void sky_eye_draw(List* l, ListState& s) {
         std::lock_guard<std::mutex> lock(cap.lock);
         if (cap.slot[slot].eyeFrame == f) return;
     }
+    int rows[kEyeRows];
+    for (int e = 0; e < 2; ++e) {
+        for (int k = 0; k < 4; ++k) rows[e * 7 + k] = d->uv.view[e][k];
+        for (int c = 0; c < 3; ++c) rows[e * 7 + 4 + c] = d->uv.proj[e][c];
+    }
     const char* why = nullptr;
-    const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, false, d->uv.cbSpace, d->uv.cbReg, why);
+    const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, false, d->uv.cbSpace, d->uv.cbReg, rows, kEyeRows, why);
     if (!va) return not_read("the sky's eye rows", why);
     if (!cap_setup()) return;
     {
@@ -374,11 +418,6 @@ void sky_eye_draw(List* l, ListState& s) {
         sl.draw = d->hash;
         sl.uv = d->uv;
         cap.eyeOf[slot] = f;
-    }
-    int rows[kEyeRows];
-    for (int e = 0; e < 2; ++e) {
-        for (int k = 0; k < 4; ++k) rows[e * 7 + k] = d->uv.view[e][k];
-        for (int c = 0; c < 3; ++c) rows[e * 7 + 4 + c] = d->uv.proj[e][c];
     }
     copy_rows(l, s, va, rows, kEyeRows, slot, kEyeAt, f);
 }
@@ -401,60 +440,96 @@ SkyEyeProjection eye_of(const uint8_t* p, const dxil::EyeUvShape& uv, int e) {
     return out;
 }
 
-void say_verdict(const Slot& sl, bool gridRead, const SkyGrid& grid, const SkyEyeProjection (&eyes)[2]) {
-    char line[1024];
-    if (!gridRead) {
-        if (++cap.noGrid < kNoGridFrames) return;
-        // (no grid read: its map assumed the left eye's frustum; the eyes' edges said)
-        SkyEdges e;
-        SkyGrid own;  // (the left eye's own frustum as a grid, for the edges only)
-        own.w = own.h = 2;
-        SkyMat3 inv;
-        if (sky_inverse(sky_eye_matrix(eyes[0]), inv)) {
-            const SkyMat3 m = sky_multiply(inv, sky_uv_to_clip());
-            for (int c = 0; c < 3; ++c) {
-                own.origin[c] = m[c][0] * 0.25 + m[c][1] * 0.25 + m[c][2];
-                own.dx[c] = m[c][0] * 0.5, own.dy[c] = m[c][1] * 0.5;
-            }
-            e = sky_edges(own, eyes);
-        }
+// The left eye's own frustum as a grid (its map's UV the eye's): the fallback when no grid was measured.
+bool left_eye_grid(const SkyEyeProjection& left, SkyGrid& own) {
+    own.w = own.h = 2;
+    SkyMat3 inv;
+    if (!sky_inverse(sky_eye_matrix(left), inv)) return false;
+    const SkyMat3 m = sky_multiply(inv, sky_uv_to_clip());
+    for (int c = 0; c < 3; ++c) {
+        own.origin[c] = m[c][0] * 0.25 + m[c][1] * 0.25 + m[c][2];
+        own.dx[c] = m[c][0] * 0.5, own.dy[c] = m[c][1] * 0.5;
+    }
+    return true;
+}
+
+// One measurement (a frame count's): what was read, and the numbers the line gives.
+SkyMeasure measure(const Slot& sl, const Slot* gridSlot, const uint8_t* gridRows, const SkyEyeProjection (&eyes)[2]) {
+    SkyMeasure m;
+    if (!gridSlot) {
+        m.kind = SkyMeasure::kNoGrid;
+        SkyGrid own;
+        if (left_eye_grid(eyes[0], own)) m.edges = sky_edges(own, eyes);
+        return m;
+    }
+    m.dispatches = gridSlot->gridDispatches, m.buffers = gridSlot->gridDistinct;
+    m.gridEarlier = gridSlot != &sl;
+    if (!gridSlot->w || !gridSlot->h) {
+        m.kind = SkyMeasure::kNoSize;
+        SkyGrid own;
+        if (left_eye_grid(eyes[0], own)) m.edges = sky_edges(own, eyes);
+        return m;
+    }
+    SkyGrid grid;
+    float r[3][4];
+    std::memcpy(r, gridRows, sizeof(r));
+    for (int c = 0; c < 3; ++c) grid.origin[c] = r[0][c], grid.dx[c] = r[1][c], grid.dy[c] = r[2][c];
+    grid.w = gridSlot->w, grid.h = gridSlot->h;
+    m.kind = SkyMeasure::kGrid;
+    m.edges = sky_edges(grid, eyes);
+    for (int e = 0; e < 2; ++e) {
+        const SkyRemap rm = sky_remap(grid, eyes[e]);
+        m.ok[e] = rm.ok, m.shift[e] = rm.shiftTexels, m.clamped[e] = rm.clampedPercent;
+        if (!rm.ok) m.why[e] = rm.why;
+    }
+    return m;
+}
+
+// The line for an averaged measurement (whose verdict sky_verdict_of gives from the averaged numbers).
+std::string line_of(const SkyMeasure& m, const Slot& gs) {
+    char line[1200];
+    const SkyEdges& e = m.edges;
+    if (m.kind != SkyMeasure::kGrid) {
         std::snprintf(line, sizeof(line),
-                      "d3d12 multiview: sky eye: no ray grid's constants read with the sky drawn (%u frames; %s): its "
-                      "map taken as the left eye's (eye 0's projection); edges in the left eye's view (degrees, left "
-                      "right top bottom): left eye %.2f %.2f %.2f %.2f, right eye %.2f %.2f %.2f %.2f",
-                      cap.noGrid,
-                      skyGridsN.load() ? "its writer known, its dispatch or buffer not read"
-                                       : "no compute shader writes one by structure",
+                      "d3d12 multiview: sky eye: %s: its map taken as the left eye's (eye 0's projection); edges in "
+                      "the left eye's view (degrees, left right top bottom): left eye %.2f %.2f %.2f %.2f, right eye "
+                      "%.2f %.2f %.2f %.2f",
+                      m.kind == SkyMeasure::kNoSize
+                          ? "grid: its rows read, its map's size isn't known (its UAV not in a table we follow: a root "
+                            "UAV, or bindless)"
+                      : skyGridsN.load() ? "no ray grid's constants read with the sky drawn (its writer known, its "
+                                           "dispatch or buffer not read)"
+                                         : "no ray grid's constants read with the sky drawn (no compute shader writes "
+                                           "one by structure)",
                       e.eye[0][0], e.eye[0][1], e.eye[0][2], e.eye[0][3], e.eye[1][0], e.eye[1][1], e.eye[1][2],
                       e.eye[1][3]);
-    } else {
-        cap.noGrid = 0;
-        const SkyRemap r[2] = {sky_remap(grid, eyes[0]), sky_remap(grid, eyes[1])};
-        const SkyEdges e = sky_edges(grid, eyes);
-        const char* verdict =
-            sl.gridDistinct > 1 ? "more than one grid a frame: which one the sky reads isn't known" : sky_verdict(r, e);
-        std::snprintf(line, sizeof(line),
-                      "d3d12 multiview: sky eye: grid: %u dispatch(es) a frame with %u buffer(s) (cs %016llx, %ux%u "
-                      "groups of %ux%u, map %ux%u, cb space%u b%u rows %d/%d/%d); edges in the left eye's view "
-                      "(degrees, left right top bottom): grid %.2f %.2f %.2f %.2f, left eye %.2f %.2f %.2f %.2f, right "
-                      "eye %.2f %.2f %.2f %.2f; each eye's read off by left %.2f right %.2f map texels, past the "
-                      "grid's outer texel centres "
-                      "left %.1f%% right %.1f%%%s%s: %s",
-                      sl.gridDispatches, sl.gridDistinct, static_cast<unsigned long long>(sl.cs), sl.groups[0],
-                      sl.groups[1], sl.threads[0], sl.threads[1], sl.w, sl.h, sl.grid.cbSpace, sl.grid.cbReg,
-                      sl.grid.originRow, sl.grid.dxRow, sl.grid.dyRow, e.grid[0], e.grid[1], e.grid[2], e.grid[3],
-                      e.eye[0][0], e.eye[0][1], e.eye[0][2], e.eye[0][3], e.eye[1][0], e.eye[1][1], e.eye[1][2],
-                      e.eye[1][3], r[0].shiftTexels, r[1].shiftTexels, r[0].clampedPercent, r[1].clampedPercent,
-                      r[0].ok ? "" : (" (left: " + r[0].why + ")").c_str(),
-                      r[1].ok ? "" : (" (right: " + r[1].why + ")").c_str(), verdict);
+        return line;
     }
-    // (said once, and again when it changes: the line less its frame counts, the angles to a tenth of a degree)
-    std::string key = line;
-    if (const size_t at = key.find(" frames; "); !gridRead && at != std::string::npos)
-        key.erase(0, at);  // (the frame count grows)
-    if (key == cap.said) return;
-    cap.said = key;
-    log_line(line);
+    char notes[256] = "";
+    if (m.gridEarlier)
+        std::snprintf(notes + std::strlen(notes), sizeof(notes) - std::strlen(notes),
+                      "; the grid from the frame count before the sky's");
+    if (m.buffers > 1)
+        std::snprintf(notes + std::strlen(notes), sizeof(notes) - std::strlen(notes),
+                      "; %u buffers in one frame count: the first one's grid measured (two frames' grids in one "
+                      "count, or more than one grid)",
+                      m.buffers);
+    for (int k = 0; k < 2; ++k)
+        if (!m.ok[k])
+            std::snprintf(notes + std::strlen(notes), sizeof(notes) - std::strlen(notes), "; %s eye refused: %s",
+                          k ? "right" : "left", m.why[k].c_str());
+    std::snprintf(line, sizeof(line),
+                  "d3d12 multiview: sky eye: grid: %u dispatch(es) a frame count with %u buffer(s) (cs %016llx, %ux%u "
+                  "groups of %ux%u, map %ux%u, cb space%u b%u rows %d/%d/%d); edges in the left eye's view (degrees, "
+                  "left right top bottom, over %d frames): grid %.2f %.2f %.2f %.2f, left eye %.2f %.2f %.2f %.2f, "
+                  "right eye %.2f %.2f %.2f %.2f; each eye's read off by left %.2f right %.2f map texels, past the "
+                  "grid's outer texel centres left %.1f%% right %.1f%%%s: %s",
+                  m.dispatches, m.buffers, static_cast<unsigned long long>(gs.cs), gs.groups[0], gs.groups[1],
+                  gs.threads[0], gs.threads[1], gs.w, gs.h, gs.grid.cbSpace, gs.grid.cbReg, gs.grid.originRow,
+                  gs.grid.dxRow, gs.grid.dyRow, m.frames, e.grid[0], e.grid[1], e.grid[2], e.grid[3], e.eye[0][0],
+                  e.eye[0][1], e.eye[0][2], e.eye[0][3], e.eye[1][0], e.eye[1][1], e.eye[1][2], e.eye[1][3], m.shift[0],
+                  m.shift[1], m.clamped[0], m.clamped[1], notes, sky_verdict_of(m));
+    return line;
 }
 
 }  // namespace
@@ -462,25 +537,62 @@ void say_verdict(const Slot& sl, bool gridRead, const SkyGrid& grid, const SkyEy
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
-    std::lock_guard<std::mutex> lock(cap.lock);
-    for (const uint32_t slot : slots_in_frame_order(cap.eyeOf, now, kSkyLag)) {
-        Slot& sl = cap.slot[slot];
-        const uint64_t f = cap.eyeOf[slot];
-        cap.eyeOf[slot] = 0;
-        const uint8_t* p = cap.mapped + uint64_t(slot) * kSkySlotBytes;
-        if (sl.eyeFrame != f || !stamped(p + kEyeAt + kEyeRows * 16, f)) continue;
-        const SkyEyeProjection eyes[2] = {eye_of(p + kEyeAt, sl.uv, 0), eye_of(p + kEyeAt, sl.uv, 1)};
-        SkyGrid grid;
-        const bool gridRead = sl.gridFrame == f && stamped(p + kGridAt + kGridRows * 16, f) && sl.w && sl.h;
-        if (gridRead) {
-            float r[3][4];
-            std::memcpy(r, p + kGridAt, sizeof(r));
-            for (int c = 0; c < 3; ++c) grid.origin[c] = r[0][c], grid.dx[c] = r[1][c], grid.dy[c] = r[2][c];
-            grid.w = sl.w, grid.h = sl.h;
+    std::string say;  // (written after the lock: the recording threads take it)
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        for (const uint32_t slot : slots_in_frame_order(cap.eyeOf, now, kSkyLag)) {
+            Slot& sl = cap.slot[slot];
+            const uint64_t f = cap.eyeOf[slot];
+            cap.eyeOf[slot] = 0;
+            const uint8_t* p = cap.mapped + uint64_t(slot) * kSkySlotBytes;
+            if (sl.eyeFrame != f || !stamped(p + kEyeAt + kEyeRows * 16, f)) continue;
+            const SkyEyeProjection eyes[2] = {eye_of(p + kEyeAt, sl.uv, 0), eye_of(p + kEyeAt, sl.uv, 1)};
+            // (the grid of the same frame count, else of the count before: a game may record its grid for the next
+            // frame before the frame is counted)
+            const Slot* gs = nullptr;
+            const uint8_t* gp = nullptr;
+            const uint32_t before = static_cast<uint32_t>((f - 1) % kSkySlots);
+            const uint8_t* pb = cap.mapped + uint64_t(before) * kSkySlotBytes;
+            if (sl.gridFrame == f && stamped(p + kGridAt + kGridRows * 16, f))
+                gs = &sl, gp = p + kGridAt;
+            else if (cap.slot[before].gridFrame == f - 1 && stamped(pb + kGridAt + kGridRows * 16, f - 1))
+                gs = &cap.slot[before], gp = pb + kGridAt;
+            if (gs) cap.noGrid = 0;
+            if (!gs && ++cap.noGrid < kNoGridFrames) continue;
+            const SkyMeasure m = measure(sl, gs, gp, eyes);
+            if (gs) cap.gridSlot = *gs;
+            SkyMeasure avg;
+            if (cap.line.add(m, GetTickCount64(), avg)) say = line_of(avg, cap.gridSlot);
         }
-        say_verdict(sl, gridRead, grid, eyes);
     }
+    if (!say.empty()) log_line(say.c_str());
+}
+
+void sky_eye_reset_for(ID3D12Device* d) {
+    std::lock_guard<std::mutex> lock(cap.setupLock);
+    if (cap.device == d) return;
+    const bool had = cap.device != nullptr;
+    drop_objects();
+    cap.device = d;
+    if (!had) return;  // (the first session's: the pipelines the game made before it stay found)
+    AcquireSRWLockExclusive(&skyLock);
+    grids.clear(), draws.clear();
+    skyGridsN.store(0, std::memory_order_relaxed), skyDrawsN.store(0, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&skyLock);
 }
 
 }  // namespace impl
+
+void set_sky_eye_log(bool on) {
+    static int saidOn = -1;
+    impl::skyLog.store(on, std::memory_order_relaxed);
+    if (saidOn == (on ? 1 : 0)) return;
+    saidOn = on ? 1 : 0;
+    logf("d3d12 multiview: sky eye: measuring %s (ace_multiview_sky_eye_log=%d)%s", on ? "on" : "off", saidOn,
+         on ? ": the sky's shared ray grid against both eyes, a copy of its rows once a frame" : "");
+}
+uint64_t sky_eye_copies_for_tests() {
+    return impl::skyCopies.load(std::memory_order_relaxed);
+}
+
 }  // namespace simqvfr::mv12

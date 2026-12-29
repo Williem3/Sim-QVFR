@@ -20,6 +20,7 @@
 #include "engine/multiview/screen_masks.h"
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/deferred_submit.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 
@@ -880,6 +881,7 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
         aa_reset_for(d);
     }
     if (opts.screenMasks) masks_reset_for(d);
+    if (sky_eye_log_on()) sky_eye_reset_for(d);  // (the sky's measuring: its objects are a device's)
     if (!hooked.load() || !d) return false;
     device = d;
     queue = q;
