@@ -557,6 +557,8 @@ struct AceOpts {
     bool inFlightRun = true;  // (inFlightAt) the recorded frame run after the release
     UINT lower = 0;           // the sky's bindless range's first register
     bool oneRightView = false;
+    bool reuseWriter = false;    // (transOnWriter) the writers' list run once moving the maps there and back, reset,
+                                 // recorded again with the move, and submitted after the sky's (its order not known)
     bool transOnWriter = false;  // (otherList) the maps made readable at the end of the writers' list, not the sky's
     bool otherQueue = false;     // (otherList) the writers' list on another direct queue, a fence before the sky's
     int raceAt = -1;             // this frame the pairs let go between its rows and their copies (the tests' hook)
@@ -868,7 +870,14 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     const D3D12_GPU_DESCRIPTOR_HANDLE srvs{gpu0.ptr + kOut * 4 * inc};
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
-    ComPtr<ID3D12CommandAllocator> alloc2;
+    ComPtr<ID3D12CommandAllocator> alloc2, alloc3, alloc4;
+    ComPtr<ID3D12GraphicsCommandList> list4;
+    if (ao.reuseWriter) {
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc3));
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc4));
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc4.Get(), nullptr, IID_PPV_ARGS(&list4));
+        list4->Close();
+    }
     ComPtr<ID3D12GraphicsCommandList> list2;
     ComPtr<ID3D12CommandQueue> queue2;
     ComPtr<ID3D12Fence> fence2;
@@ -962,8 +971,16 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                      (kMaps < 2 || b[i].Transition.pResource != upMaps[1 * kUp + upRead].Get())
                  ? theirs[nTheirs++]
                  : mine[nMine++]) = b[i];
+        ID3D12GraphicsCommandList* again = nullptr;  // (reuseWriter: its second recording, submitted after the sky's)
         if (ao.otherList) {  // (the writers' list submitted first; the sky's list its own)
             if (nTheirs) l->ResourceBarrier(nTheirs, theirs);
+            if (ao.reuseWriter && nTheirs) {  // (this recording moves them back: its next one moves them for the sky)
+                D3D12_RESOURCE_BARRIER back[4];
+                std::memcpy(back, theirs, sizeof(back));
+                for (UINT i = 0; i < nTheirs; ++i)
+                    std::swap(back[i].Transition.StateBefore, back[i].Transition.StateAfter);
+                l->ResourceBarrier(nTheirs, back);
+            }
             l->Close();
             ID3D12CommandList* w[] = {l};
             if (ao.otherQueue) {  // (on another direct queue, the sky's queue waiting for it)
@@ -972,6 +989,13 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                 r.queue->Wait(fence2.Get(), fence2Value);
             } else {
                 r.queue->ExecuteCommandLists(1, w);
+            }
+            if (ao.reuseWriter && nTheirs) {  // (the same list reset and recorded again with the move, not yet run)
+                alloc3->Reset();
+                l->Reset(alloc3.Get(), nullptr);
+                l->ResourceBarrier(nTheirs, theirs);
+                l->Close();
+                again = l;
             }
             l = r.list.Get();
             r.allocator->Reset();
@@ -1004,8 +1028,13 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         const bool swapOrder = sky2 && ao.flip && frame % 2;
         draw(swapOrder ? 1 : 0);
         if (sky2) draw(swapOrder ? 0 : 1);
-        for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
-        l->ResourceBarrier(nb, b);
+        if (again) {  // (reuseWriter: the sky's list puts back only its own; a list after the writers' second the rest)
+            for (UINT i = 0; i < nMine; ++i) std::swap(mine[i].Transition.StateBefore, mine[i].Transition.StateAfter);
+            if (nMine) l->ResourceBarrier(nMine, mine);
+        } else {
+            for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+            l->ResourceBarrier(nb, b);
+        }
         l->Close();
         if (frame == ao.inFlightAt) {  // (recorded; the right eye's maps released before it runs, or it never runs)
             for (UINT map = 0; map < kMaps; ++map)
@@ -1015,6 +1044,18 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         }
         ID3D12CommandList* ls[] = {l};
         r.queue->ExecuteCommandLists(1, ls);
+        if (again) {  // (the writers' second recording after the sky's, then the maps moved back)
+            ID3D12CommandList* a2[] = {again};
+            r.queue->ExecuteCommandLists(1, a2);
+            alloc4->Reset();
+            list4->Reset(alloc4.Get(), nullptr);
+            for (UINT i = 0; i < nTheirs; ++i)
+                std::swap(theirs[i].Transition.StateBefore, theirs[i].Transition.StateAfter);
+            list4->ResourceBarrier(nTheirs, theirs);
+            list4->Close();
+            ID3D12CommandList* a4[] = {list4.Get()};
+            r.queue->ExecuteCommandLists(1, a4);
+        }
         r.wait();
     };
     mv::Geometry g;
@@ -2066,6 +2107,25 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     control("the writers' list on another queue", half(any.pixels, 1) != half(off.pixels, 1),
                             "any order taken: the right eye differs from the game's " +
                                 std::to_string(half(any.pixels, 1) != half(off.pixels, 1)));
+                }
+                // (14) the writers' list run once, reset and recorded again with the move, submitted after the sky's:
+                // its earlier recording's booking doesn't count: no pair at the sky's submission
+                {
+                    AceOpts a = onO;
+                    a.otherList = a.transOnWriter = a.reuseWriter = true;
+                    (void)errors("before the reused writers' list");
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    const int errs = errors("the reused writers' list");
+                    const bool game = !run.pixels.empty() && half(run.pixels, 1) == half(off.pixels, 1);
+                    gate("a list submitted, reset and recorded again", game && !errs,
+                         "the right eye the game's " + std::to_string(game) + ", debug layer errors " +
+                             std::to_string(errs) + "; " + log_last("sky own map: no pair at a submission"));
+                    mv::sky_eye_old_for_tests(33554432);
+                    (void)sky_ace_run(r, uneven, left, right, a);
+                    const int errs2 = errors("the reused writers' list, control");
+                    mv::sky_eye_old_for_tests(0);
+                    control("a list submitted, reset and recorded again", errs2 > 0,
+                            "any recording taken: debug layer errors " + std::to_string(errs2));
                 }
                 // (8) a bindless range from register 3: no pair, the game's sky
                 {

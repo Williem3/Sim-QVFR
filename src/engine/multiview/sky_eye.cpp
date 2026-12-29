@@ -120,6 +120,7 @@ struct Watch {
     std::atomic<uint8_t> tType{0xFF}, wType{0xFF}, kinds{0};
     std::atomic<uint32_t> tBefore{kStateUnknown};
     std::atomic<uint64_t> tFrame{0}, wFrame{0};
+    std::atomic<uint64_t> tGen{0};  // (its last transition's list's recording: a list reset is another recording)
 };
 Watch watch[kWatch];
 std::atomic<uint32_t> watchNext{0};
@@ -131,7 +132,7 @@ void watch_add(ID3D12Resource* r) {
     w.r.store(nullptr, std::memory_order_relaxed);
     w.state.store(kStateUnknown, std::memory_order_relaxed);
     w.tList.store(nullptr), w.wList.store(nullptr), w.tType.store(0xFF), w.wType.store(0xFF), w.kinds.store(0);
-    w.tBefore.store(kStateUnknown), w.tFrame.store(0), w.wFrame.store(0);
+    w.tBefore.store(kStateUnknown), w.tFrame.store(0), w.wFrame.store(0), w.tGen.store(0);
     w.r.store(r, std::memory_order_release);
     watchOn.store(true, std::memory_order_relaxed);
 }
@@ -222,7 +223,8 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // next rows, 65536 its state checked only when paired, 131072 the pairs used though one sample has none, 262144 the
 // makers of let-go pairs not kept; 524288 a slot copied while pairs were let go left as written; 1048576 the heap scan
 // before the state check; 2097152 aliasing barriers not followed; 4194304 the right version's list the left's only;
-// 8388608 any submission order taken)
+// 8388608 any submission order taken; 33554432 any recording of the list taken; 67108864 placed pairs again after
+// two aliasing drops)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
@@ -809,6 +811,7 @@ std::unordered_set<const void*> followedSet;
 std::unordered_set<const void*> placedSet;  // (followLock: made as placed, so they can be aliased)
 std::atomic<uint64_t> aliasingSeen{0}, aliasingPlaced{0};
 std::atomic<bool> aliasSaid{false};  // (the aliasing line once per episode: again after a new pair)
+std::atomic<uint32_t> placedDrops{0};  // (aliasing drops of placed pairs: from two on, none paired again)
 bool is_placed(const void* r) {
     AcquireSRWLockShared(&followLock);
     const bool yes = placedSet.count(r) != 0;
@@ -840,6 +843,11 @@ void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
             if (!drop) continue;
             aliasingPlaced.fetch_add(1, std::memory_order_relaxed);
             drop_pairs(hit, "named by an aliasing barrier", false, !aliasSaid.exchange(true));
+            // (the second such drop: placed textures never paired again this session, so the sky can't flicker)
+            if (placedDrops.fetch_add(1, std::memory_order_relaxed) + 1 == 2 && !old_way(67108864))
+                log_line(
+                    "d3d12 multiview: sky own map: placed textures no longer paired this session: the right eye "
+                    "keeps the game's sky: its map shares memory with other textures");
             break;
         }
     if (!watchOn.load(std::memory_order_relaxed)) return;
@@ -854,6 +862,7 @@ void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
                 w.tList.store(l, std::memory_order_relaxed);
                 w.tType.store(l ? static_cast<uint8_t>(l->GetType()) : 0xFF, std::memory_order_relaxed);
                 w.tFrame.store(frames.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                w.tGen.store(l ? state_of(l).recordGen : 0, std::memory_order_relaxed);
                 w.kinds.fetch_or(1, std::memory_order_relaxed);
             }
     }
@@ -1279,13 +1288,13 @@ namespace {
 // list's slot gets no pair before it runs, and the next read lets the pair go.
 struct OrderWait {
     List *sky = nullptr, *trans = nullptr;
-    uint64_t frame = 0;
+    uint64_t frame = 0, transGen = 0;  // (transGen: the recording of `trans` that made it readable)
     uint32_t slot = 0;
 };
 struct Submitted {
     const void* list = nullptr;
     ID3D12CommandQueue* queue = nullptr;
-    uint64_t seq = 0, frame = 0;
+    uint64_t seq = 0, frame = 0, gen = 0;  // (gen: the recording submitted)
 };
 std::mutex orderLock;
 OrderWait orderWait[16];
@@ -1293,13 +1302,16 @@ std::atomic<int> orderWaitN{0};
 Submitted submitted[64];
 uint64_t submitSeq = 0;
 std::atomic<bool> orderRefused{false};
-bool order_pending(List* sky, List* trans, uint64_t f, uint32_t slot) {
+bool order_pending(List* sky, List* trans, uint64_t transGen, uint64_t f, uint32_t slot) {
     std::lock_guard<std::mutex> lock(orderLock);
     const int n = orderWaitN.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i)
-        if (orderWait[i].sky == sky && orderWait[i].trans == trans && orderWait[i].frame == f) return true;
+        if (orderWait[i].sky == sky && orderWait[i].trans == trans && orderWait[i].frame == f &&
+            orderWait[i].transGen == transGen)
+            return true;
     if (n >= 16) return false;
-    orderWait[n] = OrderWait{sky, trans, f, slot == UINT32_MAX ? frameSlot.load(std::memory_order_acquire) : slot};
+    orderWait[n] =
+        OrderWait{sky, trans, f, transGen, slot == UINT32_MAX ? frameSlot.load(std::memory_order_acquire) : slot};
     orderWaitN.store(n + 1, std::memory_order_relaxed);
     return true;
 }
@@ -1341,7 +1353,7 @@ void own_draw_check(List* l, const ListState& s) {
                 why = "the right eye's version made readable on a list whose order against the sky's draw isn't known";
         } else if (!tl || wr->tType.load(std::memory_order_relaxed) != D3D12_COMMAND_LIST_TYPE_DIRECT || tf != f) {
             why = "the right eye's version not made readable on a direct list in this frame count";
-        } else if (!order_pending(l, tl, f, list_slot(s))) {
+        } else if (!order_pending(l, tl, wr->tGen.load(std::memory_order_relaxed), f, list_slot(s))) {
             why = "too many sky lists waiting for their order to be checked";
         }
     }
@@ -1367,7 +1379,10 @@ void sky_submit_booked(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* 
     if (!orderWaitN.load(std::memory_order_relaxed) && !pairs_name(nullptr)) return;  // (no pair in force: nothing)
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     std::lock_guard<std::mutex> lock(orderLock);  // (forwarded now: a sky list checked later finds these earlier)
-    for (UINT i = 0; i < n; ++i) submitted[submitSeq % 64] = Submitted{cmds[i], q, submitSeq, f}, ++submitSeq;
+    for (UINT i = 0; i < n; ++i) {
+        const uint64_t gen = state_of(reinterpret_cast<List*>(cmds[i])).recordGen;
+        submitted[submitSeq % 64] = Submitted{cmds[i], q, submitSeq, f, gen}, ++submitSeq;
+    }
 }
 void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (!orderWaitN.load(std::memory_order_relaxed) && !pairs_name(nullptr)) return;  // (no pair in force: nothing)
@@ -1390,10 +1405,15 @@ void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds
                     ++k;
                     continue;
                 }
+                // (that very recording of it: a list reset and recorded again is another; 33554432 any recording)
+                const bool anyGen = old_way(33554432);
                 bool before = false;
-                for (UINT j = 0; j < i && !before; ++j) before = cmds[j] == static_cast<const void*>(o.trans);
+                for (UINT j = 0; j < i && !before; ++j)
+                    before = cmds[j] == static_cast<const void*>(o.trans) &&
+                             (anyGen || state_of(o.trans).recordGen == o.transGen);
                 for (const Submitted& s : submitted)
-                    before = before || (s.list == o.trans && s.queue == q && s.frame >= o.frame);
+                    before = before || (s.list == o.trans && s.queue == q && s.frame >= o.frame &&
+                                        (anyGen || s.gen == o.transGen));
                 before = before || old_way(8388608);  // (the tests' control: any order taken)
                 if (!direct || !before) {
                     refuse.push_back(o.slot);
@@ -2580,6 +2600,9 @@ std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* 
             if (const char* lost = old_way(65536) ? nullptr : order_unknown(sl, t, tw.r, f)) return lost;
             // (followed since made, never a call into a texture here: it may be gone by this read)
             if (!is_followed(t) || !is_followed(tw.r)) return "a texture's release not followed (made before the key)";
+            if (placedDrops.load(std::memory_order_relaxed) >= 2 && !old_way(67108864) &&
+                (is_placed(t) || is_placed(tw.r)))
+                return "placed textures no longer paired this session (their memory aliased twice)";
             Cap::OwnPair np;
             np.left = index, np.right = right, np.lt = t, np.rt = tw.r, np.range = a, np.frame = f;
             int at = cap.ownN < 4 ? cap.ownN++ : 0;
