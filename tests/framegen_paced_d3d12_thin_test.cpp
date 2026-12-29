@@ -297,7 +297,7 @@ EyeData two_cars_eye() {  // a nearCar car over a farther one, each its own moti
 // A particle (a white spot, no depth or vectors of its own) over a background panning 12 eye px a frame, marked in the
 // mod's mask (flag 0x01): held where frame N drew it. The switch off: it pans with the background.
 void reactive_scene() {
-    const float pan = 12;  // eye px a frame, the background
+    const float pan = 48;  // eye px a frame, the background (half a step: 24, past the spot's 20)
     ViewData v = make_view(
         kViewW, kViewH, kTan, kTan, kNoJitter, [=](float, float, float) { return Vec2{-pan / kScale, 0}; },
         [](float, float) { return 30.0f; });
@@ -350,7 +350,7 @@ void reactive_scene() {
 // world half a pan back: at the border where it panned in from, and behind the car's trailing edge, frame N has none
 // of it and the frame before has. Each pixel is checked against the world's own stripe.
 struct World {
-    float pan = 20;        // eye px a frame
+    float pan = 14;        // eye px a frame (half a step 7: not a whole stripe period of 10)
     bool car = false;      // a car at x 120-180, standing in the picture
     bool darkBar = false;  // its underside: a dark bar under it (y 150-154), standing too
 };
@@ -384,17 +384,27 @@ EyeData world_eye(const World& w, float shift, int64_t time) {
 }
 void before_scene(const char* name, const World& w) {
     // frame N shows the world `pan` px on; the frame before at 0; moved back half a step: pan / 2
-    const EyeData before = world_eye(w, 0, 1000), now = world_eye(w, w.pan, 2000);
+    static int64_t at = 10000;  // (each scene its own frames: the warp keeps its maps by frame time)
+    at += 10000;
+    const EyeData before = world_eye(w, 0, at), now = world_eye(w, w.pan, at + 1000);
+    std::string where;                        // (the last draw's pixels off their stripe: their box)
     const auto wrong = [&](const Drawn& d) {  // the world's pixels off their stripe (cars aside, a pixel off the edges)
-        int bad = 0;
+        int bad = 0, x0 = 1 << 20, x1 = -1, y0 = 1 << 20, y1 = -1;
         for (uint32_t y = 2; y < kEyeH - 2; ++y)
             for (uint32_t x = 1; x < kEyeW - 1; ++x) {
                 const float px = x + 0.5f, py = y + 0.5f;
                 if (w.car && px >= 118 && px < 182 && py >= 58 && py < 156) continue;
                 const float want = stripe_at(px + w.pan / 2);
                 if (std::fmod(px + w.pan / 2, 5.0f) < 1 || std::fmod(px + w.pan / 2, 5.0f) > 4) continue;  // (edges)
-                bad += std::fabs(d.px[y * kEyeW + x].r - want) > 0.1f;
+                if (std::fabs(d.px[y * kEyeW + x].r - want) > 0.1f) {
+                    ++bad;
+                    x0 = std::min<int>(x0, x), x1 = std::max<int>(x1, x), y0 = std::min<int>(y0, y),
+                    y1 = std::max<int>(y1, y);
+                }
             }
+        where = bad ? " in x " + std::to_string(x0) + "-" + std::to_string(x1) + " y " + std::to_string(y0) + "-" +
+                          std::to_string(y1)
+                    : "";
         return bad;
     };
     Extra x;
@@ -404,11 +414,14 @@ void before_scene(const char* name, const World& w) {
     w12::set_from_before(false);
     const Drawn off = draw12(now, -0.5f, 2, x);
     w12::set_from_before(true);
-    const int badOn = wrong(on), badOff = wrong(off), errors = debug_errors();
-    char what[300];
+    const int badOn = wrong(on);
+    const std::string whereOn = where;
+    const int badOff = wrong(off), errors = debug_errors();
+    char what[400];
     std::snprintf(what, sizeof(what),
-                  "%s gate before_%s: pixels off the world's stripe %d (off %d) debug_errors=%d -> %s", kThinName, name,
-                  badOn, badOff, errors, on.ok && badOn * 2 <= badOff && errors == 0 ? "PASS" : "CHECK");
+                  "%s gate before_%s: pixels off the world's stripe %d%s (off %d%s) debug_errors=%d -> %s", kThinName,
+                  name, badOn, whereOn.c_str(), badOff, where.c_str(), errors,
+                  on.ok && badOn * 2 <= badOff && errors == 0 ? "PASS" : "CHECK");
     check(on.ok && badOn * 2 <= badOff && errors == 0, what);
     std::snprintf(what, sizeof(what), "%s gate before_%s control: the switch off: off the stripe %d -> %s", kThinName,
                   name, badOff, badOff > 0 ? "FAIL as it must" : "CHECK (nothing wrong without it)");
@@ -419,7 +432,7 @@ void before_scene(const char* name, const World& w) {
 // (the card's comes from ACE's run).
 void keep_cost() {
     World w;
-    const EyeData before = world_eye(w, 0, 1000), now = world_eye(w, w.pan, 2000);
+    const EyeData before = world_eye(w, 0, 900000), now = world_eye(w, w.pan, 901000);
     Extra x;
     x.before = &before;
     thinWarp.keep_before(false);

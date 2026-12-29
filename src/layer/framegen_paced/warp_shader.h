@@ -703,6 +703,14 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 fq = push(q);
     if (length(fq) < kStill) return read(q);
     float2 p = q - fq;
+#ifdef SQVFR_PACED_D3D12
+    // Picture Perfect: content from outside frame N's picture (its first step leaves the eye) was inside the frame
+    // before's, a whole vector on.
+    [branch] if (has_before() && (any(p < 0) || any(p > size.xy))) {
+        float2 b = p + fq / -pushInfo.x;
+        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+    }
+#endif
     float2 fp = push(p);
     float off = length(p + fp - q);
     [branch] if (off > 0.2) {
@@ -726,11 +734,6 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
     blend = max(blend, max(mismatch(q, fq), mismatch(p, fp)));
 #ifdef SQVFR_PACED_D3D12
     blend = max(blend, max(rq, flags_at(p)));  // (the reactive mask here or where the pixel came from: frame N's own)
-    // Picture Perfect: content from outside frame N's picture was inside the frame before's, a whole vector on.
-    [branch] if (has_before() && (any(p < 0) || any(p > size.xy))) {
-        float2 b = p + fp / -pushInfo.x;
-        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
-    }
 #endif
     float4 c = blend < 1 ? read_sharp(p) : read(q);
     if (blend > 0 && blend < 1) c = lerp(c, read(q), blend);

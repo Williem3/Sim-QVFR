@@ -941,13 +941,22 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
     if (!castable(s.colour->GetDesc().Format, format)) return false;
     int now, before;
     p.find_tones(eye, s, now, before);
-    if (now >= 0) return true;  // (stage 3: the flow's work for frame N goes here)
+    // (Picture Perfect: this frame's eye kept too, once, whether or not its tone was made before)
+    const bool keep = p.keepBefore && s.time && p.keepMap[eye][0].time != s.time && p.keepMap[eye][1].time != s.time;
+    if (now >= 0 && !keep) return true;  // (stage 3: the flow's work for frame N goes here)
     if (!p.begin(list)) return false;
     if (s.colourState != kShaderRead) p.barriers.push_back(transition(s.colour, s.colourState, kShaderRead));
-    bool made = p.tone_of(eye, s, format, before, now);
+    bool made = now >= 0 || p.tone_of(eye, s, format, before, now);
+    if (made && keep && now >= 0 &&
+        p.toneMap[eye][now].time == s.time) {  // (the tone was there: its constants not set)
+        const D3D12_RESOURCE_DESC cd = s.colour->GetDesc();
+        const WarpCb k = warp_constants(s, nullptr, false, false, w11::kFraction, w11::head_of(s.pose, s.before),
+                                        p.sharp, (uint32_t)cd.Width, cd.Height);
+        made = p.constants(&k, sizeof(k), p.warpVa);
+    }
     // Picture Perfect: this frame's eye kept for the next frame's uncovered pixels (in a map not holding the frame
     // before's, which this frame's own draw reads).
-    if (made && p.keepBefore) {
+    if (made && keep) {
         Map& k = p.keepMap[eye][p.keepMap[eye][0].time == s.beforeTime && s.beforeTime ? 1 : 0];
         ID3D12PipelineState* pso = p.keep_pso(format);
         k.time = 0;
