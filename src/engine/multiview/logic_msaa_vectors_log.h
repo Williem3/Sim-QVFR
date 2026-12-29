@@ -45,4 +45,22 @@ struct MvlReasons {
     }
 };
 
+// [experiment] ace_msaa_depth_fill_own_list's decisions (mask_producers.cpp; tests/msaa_vectors_log_test.cpp).
+// D3D12_RESOURCE_STATES' values, so this header needs no D3D12 (mask_producers.cpp checks them).
+inline constexpr uint32_t kMvlStateUav = 0x8, kMvlStateCopyDest = 0x400, kMvlStateGenericRead = 0xac3;
+// A dispatch is the depth room's writer: it read the multisampled depth and wrote a one-sample R32F room with mips.
+inline bool mvl_depth_writer(bool readsMsDepth, uint32_t samples, uint32_t mips, bool r32) {
+    return readsMsDepth && samples == 1 && mips > 1 && r32;
+}
+// The room's slice 1 takes our copy from this state: a copy destination or read states; in its writer's list also the
+// UAV state its write left it in (our barrier waits for that write).
+inline bool mvl_room_takes_fill(uint32_t state, bool inWriter) {
+    return state == kMvlStateCopyDest || !(state & ~kMvlStateGenericRead) || (inWriter && state == kMvlStateUav);
+}
+// A producer reads slice 1 as filled when its writer filled that very room this frame.
+inline bool mvl_filled_by_writer(bool on, const void* room, const void* writerRoom, uint64_t writerFrame,
+                                 uint64_t frame) {
+    return on && room && room == writerRoom && writerFrame == frame;
+}
+
 }  // namespace simqvfr::mv12

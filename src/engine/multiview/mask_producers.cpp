@@ -1,4 +1,5 @@
 // The compute passes mv12_aa_trace names, and a mask producer's pass (its depth under MSAA, begin and end).
+#include "engine/multiview/logic_msaa_vectors_log.h"
 #include "engine/multiview/mask_producers.h"
 #include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/core.h"
@@ -512,8 +513,10 @@ bool mask_depth_fill(List* l, ListState& s, ID3D12Resource* r, const Room& info,
     if (const char* e = exact(toStore.resource, toSub, toSt)) return why = e, false;
     if (!(msSt & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) && !msaa_read_state(msSt))
         return why = "the multisampled depth's slice 1 is in a write state", false;
-    if (toSt != D3D12_RESOURCE_STATE_COPY_DEST && (toSt & ~D3D12_RESOURCE_STATE_GENERIC_READ) &&
-        !(inWriter && toSt == D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+    static_assert(kMvlStateUav == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+                  kMvlStateCopyDest == D3D12_RESOURCE_STATE_COPY_DEST &&
+                  kMvlStateGenericRead == D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!mvl_room_takes_fill(static_cast<uint32_t>(toSt), inWriter))
         return why = "the room's slice 1 is in a write state", false;
     ComPtr<ID3D12Resource> ours;
     {
@@ -610,11 +613,12 @@ void depth_fill_own_list(List* l, ListState& s) {
     ID3D12Resource* room = nullptr;  // (the one-sample R32F depth room with mips it wrote: ACE's depth for its passes)
     for (uint32_t i = 0; i < s.liveWroteN && !room; ++i) {
         ID3D12Resource* w = static_cast<ID3D12Resource*>(const_cast<void*>(s.liveWrote[i]));
-        if (w && room_of(w, &info) && info.samples == 1 && info.mips > 1 &&
-            (info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS))
+        if (w && room_of(w, &info) &&
+            mvl_depth_writer(readsDepth, info.samples, info.mips,
+                             info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS))
             room = w;
     }
-    if (!readsDepth || !room) return;
+    if (!room) return;
     std::shared_ptr<HeapRec> heap;  // (a table heap of this list's with a tail of ours for the fill's two views)
     for (int i = 0; i < 64 && !heap; ++i) {
         UINT base = 0;
@@ -674,9 +678,11 @@ bool mask_producer_room(List* l, ListState& s, ID3D12Resource* r, uint32_t bindi
         read = ProducerRead::kSlice1, verdict = "the fill off (the tests' control): its stale slice 1 read";
     const char* fillWhy = nullptr;
     // (filled this frame in its writer's list: read as it is now; ace_msaa_depth_fill_own_list)
-    const bool byWriter = read == ProducerRead::kFillFromMsDepth && depthFillOwnList.load(std::memory_order_relaxed) &&
-                          ownListRoom.load(std::memory_order_relaxed) == r &&
-                          ownListFrame.load(std::memory_order_relaxed) == frames.load(std::memory_order_relaxed);
+    const bool byWriter =
+        read == ProducerRead::kFillFromMsDepth &&
+        mvl_filled_by_writer(depthFillOwnList.load(std::memory_order_relaxed), r,
+                             ownListRoom.load(std::memory_order_relaxed), ownListFrame.load(std::memory_order_relaxed),
+                             frames.load(std::memory_order_relaxed));
     const bool filled = read == ProducerRead::kFillFromMsDepth &&
                         (byWriter || mask_depth_fill(l, s, r, info, msDepth, dr, heap, fillWhy));
     if (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled))
