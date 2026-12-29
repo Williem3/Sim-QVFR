@@ -31,6 +31,7 @@ constexpr int kGiveUpRefreshes = 30;  // a runtime image not ready in so many re
 enum class NotMoved { TooLate, NotReady, EyesNotDrawn, PastLimit };
 constexpr int64_t kStallLogNs = 250'000'000;  // a refresh this late after the one before: the presenter stalled
 constexpr int kStallLogs = 5;
+constexpr int64_t kMakerLogNs = 5'000'000'000;  // the warp maker this long without an answer: said once
 std::atomic<unsigned> notMovedLogged{0};
 void log_not_moved(NotMoved why, const char* text) {
     if (!(notMovedLogged.fetch_or(1u << (int)why) & (1u << (int)why)))
@@ -429,19 +430,34 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     // The warp is made on a thread of its own the first time a picture is wanted; until it is, frames as drawn.
     if (s.warpBuilt.load() != 2) {
         int none = 0;
-        if (s.warpBuilt.compare_exchange_strong(none, 1)) {
-            if (s.warpBuilder.joinable()) s.warpBuilder.join();
-            s.warpBuilder = std::thread([&s] {
+        const SessionPtr held = own(s.h);  // (the maker holds the session while it runs)
+        if (held.get() == &s && s.warpBuilt.compare_exchange_strong(none, 1)) {
+            s.makerStartNs = clock_ns();
+            s.makerLogged = false;
+            std::thread([held] {
+                Session& session = *held;
                 SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12) warp maker");
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // never ahead of the game's
                 const mv12::OwnScope own;
                 const int64_t from = clock_ns();
-                const bool ok = s.picture.warp.ready(s.device.Get());
-                s.warpBuilt = ok ? 2 : 3;
+                int hangMs = 0;
+                bool fail = false;
+                {
+                    std::lock_guard lock(g.m);
+                    hangMs = g.faults.makerHangMs;
+                    fail = std::exchange(g.faults.makerFailsOnce, false);
+                }
+                if (hangMs) Sleep((DWORD)hangMs);  // (the planted defects: a hanging driver, a failed try)
+                const bool ok = !fail && session.picture.warp.ready(session.device.Get());
+                session.warpBuilt = ok ? 2 : 3;
                 logf("framegen paced d3d12: picture: the warp %s on a thread of its own in %.0f ms (frames shown as "
                      "drawn meanwhile)",
                      ok ? "made" : "could not be made", ms_of(clock_ns() - from));
-            });
+            }).detach();
+        } else if (s.warpBuilt.load() == 1 && !s.makerLogged && clock_ns() - s.makerStartNs > kMakerLogNs) {
+            s.makerLogged = true;
+            logf("framegen paced d3d12: picture: warp maker still running after %.0f s (frames shown as drawn)",
+                 ms_of(clock_ns() - s.makerStartNs) / 1000);
         }
         {
             std::lock_guard lock(g.m);
@@ -611,6 +627,9 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         logf("framegen paced d3d12: picture: the warp's textures let go (%.1f MB): the picture is turned off",
              (double)bytes / 1e6);
     }
+    int failed = 3;  // a maker that failed is tried again once the picture was turned off and on
+    if (!picture_settings().warps && !faults.noMakerRetry && s.warpBuilt.compare_exchange_strong(failed, 0))
+        log_line("framegen paced d3d12: picture: the warp is made again when the picture is turned on again");
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -697,7 +716,7 @@ uint64_t warp_bytes_for_tests() {
     return s ? s->picture.warp.stats().bytes : 0;
 }
 
-void bury(Session& s, const Api& api, bool all) {
+void bury(Session& s, const Api& api, bool all, bool atEnd) {
     std::vector<ChainPtr> chains;
     std::vector<XrSpace> spaces;
     {
@@ -717,7 +736,14 @@ void bury(Session& s, const Api& api, bool all) {
     }
     // A chain's runtime images may still be in our last copy out of its stand-ins.
     for (const ChainPtr& c : chains) {
-        for (const Chain::Image& i : c->images) s.ours.wait(i.read, kStopMs);
+        bool done = true;
+        for (const Chain::Image& i : c->images) done &= s.ours.wait(i.read, atEnd ? end_left(s, kStopMs) : kStopMs);
+        if (!done && atEnd) {  // still copied into: kept with the session
+            std::lock_guard lock(g.m);
+            s.goneChains.push_back(c);
+            s.endKeep = true;
+            continue;
+        }
         api.destroySwapchain(c->h);
     }
     for (const XrSpace h : spaces) api.destroySpace(h);
@@ -785,8 +811,8 @@ void stop(const SessionPtr& s, const char* where) {
         s->changed.notify_all();
     }
     if (!s->thread.joinable()) return;
-    const bool ended =
-        WaitForSingleObject((HANDLE)s->thread.native_handle(), forever ? INFINITE : (DWORD)kStopMs) == WAIT_OBJECT_0;
+    const bool ended = WaitForSingleObject((HANDLE)s->thread.native_handle(),
+                                           forever ? INFINITE : end_left(*s, (DWORD)kStopMs)) == WAIT_OBJECT_0;
     if (ended)
         s->thread.join();
     else

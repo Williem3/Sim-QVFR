@@ -99,6 +99,11 @@ struct Faults {
     bool releaseEarly = false;      // the picture's objects let go at the session's end before the game's queue is past them
     bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
     bool moveAnyLate = false;       // a frame however far past its due slot still moved on
+    bool oldEndWaits = false;       // every wait at the session's end with its own limit, one after the other
+    int makerHangMs = 0;            // the warp maker held so long (a driver hanging in its shader or pipeline creation)
+    bool makerFailsOnce = false;    // the warp maker's first try fails
+    bool noMakerRetry = false;      // a maker that failed never tried again
+    bool makerWaitForever = false;  // the session's end waits for the warp maker without a limit
 };
 void set_faults(const Faults& f);
 

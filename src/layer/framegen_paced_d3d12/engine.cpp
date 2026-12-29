@@ -31,6 +31,7 @@ constexpr int kMismatchLogs = 5;
 constexpr double kMemoryShare = 0.85;  // of the card's budget: the stand-ins only below it
 constexpr DWORD kGameCopiesMs = 2000;  // the session's end: the game's queue done with our copies of the inputs
 constexpr int64_t kUnseenGraceNs = 250'000'000;  // after the runtime asks for pictures again: the game's first frames
+constexpr int64_t kEndLimitNs = 5'000'000'000;   // the session's end, all its waits together
 
 std::mutex settingsMutex;
 Settings now;
@@ -380,14 +381,26 @@ void session_ending(XrSession session) {
     framesPerGameFrame = 1;
 }
 
+DWORD end_left(Session& s, DWORD oldMs) {
+    {
+        std::lock_guard lock(g.m);
+        if (g.faults.oldEndWaits) return oldMs;
+    }
+    const int64_t now = clock_ns();
+    if (!s.endUntilNs) s.endUntilNs = now + kEndLimitNs;
+    return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs - now) / 1'000'000));
+}
+
 void session_gone() {
     const SessionPtr s = own();
     if (!s) return;
+    const int64_t endFrom = clock_ns();
     stop(s, "the end of the session");
     const bool alone = !abandoned;
+    bool idle = true;
     if (alone) {
-        s->ours.close();
-        bury(*s, g.api, true);
+        idle = s->ours.close_within(end_left(*s, 2000));
+        bury(*s, g.api, true, true);
     }
     std::deque<FramePtr> gone;  // let go after g.m (their pictures' leases: mv12's lock)
     {
@@ -413,16 +426,34 @@ void session_gone() {
         std::lock_guard lock(g.m);
         early = g.faults.releaseEarly;
     }
-    if (alone && s->warpBuilder.joinable()) s->warpBuilder.join();  // (its warp is ours to let go below)
+    // The warp maker (it holds the session while it runs), within what is left.
+    bool maker = s->warpBuilt.load() != 1;
+    bool forever = false;
+    {
+        std::lock_guard lock(g.m);
+        forever = g.faults.makerWaitForever;
+    }
+    while (forever && !maker) {  // (the planted defect: the join without a limit it replaces)
+        Sleep(10);
+        maker = s->warpBuilt.load() != 1;
+    }
+    for (const int64_t until = clock_ns() + (int64_t)end_left(*s, 3000) * 1'000'000; !maker && clock_ns() < until;) {
+        Sleep(10);
+        maker = s->warpBuilt.load() != 1;
+    }
     if (alone) {
         // The planted defect is counted where it would free the objects, then waits all the same: freeing objects the
         // GPU still uses would take the test's device with it.
         if (early && s->gameFence.done() < s->gameFence.last()) ++releasedBusy;
-        if (!s->gameFence.wait(s->gameFence.last(), kGameCopiesMs))
-            log_line(
-                "framegen paced d3d12: the game's queue did not finish our copies of the picture's inputs in 2 s: "
-                "they are kept, not freed");
-        else if (s->pictureBroken)
+        const bool copied = s->gameFence.wait(s->gameFence.last(), end_left(*s, (DWORD)kGameCopiesMs));
+        if (!copied || !idle || !maker || s->endKeep) {
+            s->endKeep = true;
+            logf(
+                "framegen paced d3d12: the session's end: still in use after %.0f ms (our queue idle %d, the game's "
+                "queue past our copies %d, the warp maker done %d, swapchains kept %d): its objects are kept with it, "
+                "not freed",
+                ms_of(clock_ns() - endFrom), (int)idle, (int)copied, (int)maker, (int)!s->goneChains.empty());
+        } else if (s->pictureBroken)
             log_line("framegen paced d3d12: picture: its objects are kept at the session's end (its lock may be held)");
         else if (!protect("picture release", [&] {
                      if (s->gameFence.done() < s->gameFence.last()) ++releasedBusy;
@@ -430,6 +461,9 @@ void session_gone() {
                  }))
             picture_broke(*s, "the session's end");
     }
+    if (s->endKeep) new SessionPtr(s);  // left with what still uses it
+    logf("framegen paced d3d12: the session's end took %.0f ms (its waits together at most %.0f ms from the first)",
+         ms_of(clock_ns() - endFrom), ms_of(kEndLimitNs));
 }
 
 uint64_t released_while_busy_for_tests() {

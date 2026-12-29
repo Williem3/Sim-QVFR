@@ -221,10 +221,16 @@ struct Session {
     // again in the session, and every frame is shown as drawn.
     std::shared_ptr<std::atomic<bool>> pictureBrokenShared = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool>& pictureBroken = *pictureBrokenShared;
-    // The warp is made (its shaders compiled once a process, seconds) on a thread of its own, never the presenter's:
-    // 0 not yet, 1 being made, 2 ready, 3 failed. The presenter leaves the warp alone until 2.
-    std::thread warpBuilder;
+    // The warp is made (its shaders compiled once a process, seconds) on a thread of its own, never the presenter's,
+    // which holds the session while it runs: 0 not yet, 1 being made, 2 ready, 3 failed. The presenter leaves the warp
+    // alone until 2. Never joined: the session's end waits for it within its limit, else keeps the picture with it.
     std::atomic<int> warpBuilt{0};
+    int64_t makerStartNs = 0;  // the presenter's
+    bool makerLogged = false;
+    // The session's end: all its waits share one limit from the first of them (end_left); what is still in use then is
+    // kept with the session, never freed.
+    int64_t endUntilNs = 0;
+    bool endKeep = false;
     uint64_t lastWarpValue = 0;  // the presenter's: our queue's value of the last list that used the warp
     bool warpHeld = false;       // ... and the warp's textures are made
 
@@ -237,7 +243,6 @@ struct Session {
     DWORD waitThread = 0, beginThread = 0, imageThread = 0;  // the game's, for the log
 
     ~Session() {
-        if (warpBuilder.joinable()) warpBuilder.join();
         if (done) CloseHandle(done);
         if (timer) CloseHandle(timer);
     }
@@ -318,7 +323,11 @@ bool protect(const char* where, F&& f) {
 
 void present(SessionPtr held);
 void stop(const SessionPtr& s, const char* where);
-void bury(Session& s, const Api& api, bool all);
+// `atEnd`: the session's end, within its shared limit; a chain our queue still copies into is kept, not destroyed.
+void bury(Session& s, const Api& api, bool all, bool atEnd = false);
+// What is left of the session's end's shared limit (kEndLimitMs from the first wait), at most `oldMs` (the wait's own
+// limit before it); the planted defect oldEndWaits gives each its own again.
+DWORD end_left(Session& s, DWORD oldMs);
 SessionPtr own(XrSession session);
 SessionPtr own();
 // The log's window, once a second (engine.cpp). Under g.m.

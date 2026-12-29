@@ -20,7 +20,8 @@ class OurQueue {
     ~OurQueue() { close(); }
     // DIRECT, high priority, on the game's device. False, with the reason.
     bool open(ID3D12Device* device, const char*& why);
-    void close();  // waits for our work (2 s at most)
+    void close();                   // waits for our work (2 s at most)
+    bool close_within(DWORD ms);    // ... at most `ms`; false: our queue still has work
     ID3D12CommandQueue* get() const { return queue_.Get(); }
     ID3D12Fence* fence() const { return fence_.Get(); }
 
