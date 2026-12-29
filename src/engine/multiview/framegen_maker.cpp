@@ -11,7 +11,7 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-FgMaker fgMakers[2];
+FgMaker fgMakers[4];
 
 FgMaker::State FgMaker::want(SizeKey key, const FgRingFormats& f, uint64_t frame,
                              const std::function<bool(ID3D12Resource*)>& leased, FgRingSet& in) {

@@ -365,11 +365,19 @@ void fg_early() {
 
 std::atomic<bool> framegenTakesLive{false};
 
-// Live rings (framegen_maker.h): true when the ring of w x h (these formats) is in place for this copy; false: no copy
-// this frame (refused and counted: its frame shown twice), the new size made on a thread of its own meanwhile.
-bool fg_live_ring(int eye, FgView& v, uint32_t w, uint32_t h, DXGI_FORMAT motion, D3D12_RESOURCE_FLAGS motionFlags,
+// A copy refused: an eye's by fg_refuse, a focus view's in the focus copies' counters. (under fg.lock)
+void fg_refuse_view(int view, const char* why) {
+    if (view < 2) return fg_refuse(view, false, why);
+    ++fg.refusedOther, ++fg.secRefusedOther;
+    fg.lastRefusal = why;
+}
+
+// Live rings (framegen_maker.h): true when view `view`'s ring (0-1 the eyes, 2-3 the focus views) of w x h, these
+// formats, is in place for this copy; false: no copy this frame (refused and counted: its frame shown twice), the new
+// size made on a thread of its own meanwhile.
+bool fg_live_ring(int view, FgView& v, uint32_t w, uint32_t h, DXGI_FORMAT motion, D3D12_RESOURCE_FLAGS motionFlags,
                   DXGI_FORMAT depth, DXGI_FORMAT reactive) {
-    FgMaker& m = fgMakers[eye];
+    FgMaker& m = fgMakers[view];
     const FgRingFormats f{motion, depth, reactive, motionFlags};
     const SizeKey key = fg_ring_key(w, h, f);
     const uint64_t frame = frames.load(std::memory_order_relaxed);
@@ -399,21 +407,21 @@ bool fg_live_ring(int eye, FgView& v, uint32_t w, uint32_t h, DXGI_FORMAT motion
         m.let_go(std::move(old), frame + kGraveFrames);
         if (say(kSayFramegen, 40))
             logf(
-                "d3d12 multiview: framegen: eye %d's ring of %ux%u made on a thread of its own, in place (%d size(s) "
+                "d3d12 multiview: framegen: view %d's ring of %ux%u made on a thread of its own, in place (%d size(s) "
                 "alive)",
-                eye, m.current().w, m.current().h, m.alive());
+                view, m.current().w, m.current().h, m.alive());
     }
     if ((st == FgMaker::State::Swap || st == FgMaker::State::Ready) && m.current() == key) return true;
     if (st == FgMaker::State::Failed) {
         if (!std::exchange(m.failSaid, true))
             logf(
-                "d3d12 multiview: framegen: eye %d's ring of %ux%u couldn't be made (video memory short, or D3D12 "
+                "d3d12 multiview: framegen: view %d's ring of %ux%u couldn't be made (video memory short, or D3D12 "
                 "refused): its frames are shown twice until another size is asked (never a lower density)",
-                eye, w, h);
-        fg_refuse(eye, false, "its ring of this size couldn't be made (the line above)");
+                view, w, h);
+        fg_refuse_view(view, "its ring of this size couldn't be made (the line above)");
         return false;
     }
-    fg_refuse(eye, false, "its ring of the new size is being made on a thread of its own (frames shown twice)");
+    fg_refuse_view(view, "its ring of the new size is being made on a thread of its own (frames shown twice)");
     return false;
 }
 
@@ -837,6 +845,11 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
             return;
         }
     FgView& v = fg.views[2 + eye];
+    // Live rings (live eyes taken): a focus size's ring made on a thread of its own, as the eyes'.
+    const bool takesLive = framegenTakesLive.load(std::memory_order_relaxed);
+    if (takesLive && !fg_live_ring(2 + eye, v, n.w, n.h, n.vectors->GetDesc().Format, D3D12_RESOURCE_FLAG_NONE,
+                                   n.depth->GetDesc().Format, DXGI_FORMAT_UNKNOWN))
+        return;
     const int at = fg_entry_for_copy(v);
     if (at < 0) {
         ++fg.refusedOther, ++fg.secRefusedOther;
@@ -847,7 +860,9 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     e.tag.made = false;  // (its textures may be made again below)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT df = n.depth->GetDesc().Format, vf = n.vectors->GetDesc().Format;
-    if (!fg_texture(e.motion, n.w, n.h, vf, rest) || !fg_texture(e.depth, n.w, n.h, df, rest)) {
+    if (takesLive) {
+        // (the ring of this size is in place: fg_live_ring above)
+    } else if (!fg_texture(e.motion, n.w, n.h, vf, rest) || !fg_texture(e.depth, n.w, n.h, df, rest)) {
         ++fg.refusedOther, ++fg.secRefusedOther;
         fg.lastRefusal = "a focus ring texture of ours not made";
         if (say(kSayFramegen, 12))
@@ -867,6 +882,11 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     if (e.reactive) {
         vram_unmade(kVramFramegen, alloc_bytes(device.Get(), e.reactive->GetDesc()));
         bury(std::move(e.reactive));
+    }
+    {
+        FgMaker& m = fgMakers[2 + eye];
+        e.sizeChanged = takesLive && fg_size_switched(m.lastW, m.lastH, n.w, n.h);
+        m.lastW = n.w, m.lastH = n.h;
     }
     e.w = n.w, e.h = n.h;
     e.tag.made = true;

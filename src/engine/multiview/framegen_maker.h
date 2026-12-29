@@ -73,8 +73,9 @@ class FgMaker {
     uint64_t letGoUntil_ = 0;
 };
 
-// The core's two eye makers (framegen_maker.cpp); fg_session and the shedding stop them.
-extern FgMaker fgMakers[2];
+// The core's makers, one a view (the eyes 0-1, the focus views 2-3; framegen_maker.cpp); fg_session and the shedding
+// stop them.
+extern FgMaker fgMakers[4];
 // fg_texture (framegen.cpp): a ring texture of ours, booked with the memory guard.
 bool fg_texture(ComPtr<ID3D12Resource>& t, uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES state,
                 D3D12_RESOURCE_FLAGS flags);
