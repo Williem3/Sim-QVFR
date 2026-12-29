@@ -34,8 +34,10 @@ bool live_image_region(const void* image, LiveImageRegion& out);  // (this frame
 void live_mirror_list_made(const void* list);
 // The game's submissions: the lists that recorded our pass go to one queue only (two: the pass off for the session).
 void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
-// A session's device: our pass's objects of another device let go.
+// A session's device: our pass's objects of another device retired, the texture pair made again for the new session.
 void live_mirror_reset_for(ID3D12Device* d);
+// Each frame (frame(), with the engine's grave): the retired objects whose frames passed let go.
+void live_mirror_frame();
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

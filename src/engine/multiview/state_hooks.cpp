@@ -174,7 +174,8 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     bool liveSkip = false;
     if (!ownCalls && dst && src && dst->pResource && src->pResource && opts.liveEyes) {
         live_copy_move(state_of(l), dst, liveX, liveY, src, liveBox, liveMoved, liveSkip);
-        live_image_copied(l, state_of(l), dst, src);  // (a copy into a swapchain image: the region it carries)
+        if (opts.liveMirror && liveMirrorFix.load(std::memory_order_relaxed))
+            live_image_copied(l, state_of(l), dst, src);  // (a copy into a swapchain image: the region it carries)
     }
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && dst && dst->pResource && mask_writers_on())

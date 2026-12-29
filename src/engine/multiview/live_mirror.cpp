@@ -65,12 +65,15 @@ struct MirrorPass {
 } mirror;
 std::atomic<uint32_t> retiredN{0};  // (mirror.retired's size: looked at without the lock)
 
-// The retired objects whose frames have passed let go (mirror.lock held).
-void retired_prune() {
+// The retired objects whose frames have passed, taken out (mirror.lock held) into `out`: the caller lets them go once
+// the lock is released (the last one may take its whole device with it).
+void retired_take(std::vector<ComPtr<ID3D12DeviceChild>>& out) {
     if (mirror.retired.empty()) return;
     const uint64_t now = frames.load(std::memory_order_relaxed);
     auto& v = mirror.retired;
-    v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& e) { return now >= e.first; }), v.end());
+    for (auto& e : v)
+        if (now >= e.first) out.push_back(std::move(e.second));
+    v.erase(std::remove_if(v.begin(), v.end(), [](const auto& e) { return !e.second; }), v.end());
     retiredN.store(static_cast<uint32_t>(v.size()), std::memory_order_relaxed);
 }
 void reset_queues(const char* why);  // (below)
@@ -290,6 +293,7 @@ void live_image_written(List* l, ListState& s, ID3D12Resource* image) {
 }
 void live_image_copied(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst,
                        const D3D12_TEXTURE_COPY_LOCATION* src) {
+    if (!opts.liveMirror || !liveMirrorFix.load(std::memory_order_relaxed)) return;  // (as the draws' records)
     if (dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !chain_image(src->pResource) &&
         chain_image(dst->pResource))
         live_image_written(l, s, dst->pResource);
@@ -312,10 +316,6 @@ void live_mirror_list_made(const void* list) {
 }
 void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
     if (!opts.liveMirror) return;
-    if (retiredN.load(std::memory_order_relaxed)) {  // (another device's objects let go once their frames passed)
-        std::lock_guard<std::mutex> guard(mirror.lock);
-        retired_prune();
-    }
     std::lock_guard<std::mutex> guard(queueLock);
     if (passLists.empty()) return;
     for (UINT i = 0; i < n; ++i) {
@@ -331,10 +331,27 @@ void live_mirror_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* con
 void live_mirror_reset_for(ID3D12Device* d) {
     {
         std::lock_guard<std::mutex> guard(mirror.lock);
-        if (mirror.device && mirror.device.Get() != d) mirror_drop(false);
-        retired_prune();
+        if (mirror.device && mirror.device.Get() != d) {
+            mirror_drop(false);
+        } else {  // (the same device, maybe another queue while the old lists still run: the textures made again)
+            bury(std::move(mirror.in));
+            bury(std::move(mirror.out));
+            mirror.in.Reset(), mirror.out.Reset();
+            mirror.w = 0, mirror.h = 0, mirror.family = DXGI_FORMAT_UNKNOWN;
+        }
     }
     reset_queues("a new session");
+}
+// Each frame, where the engine empties its own grave: another device's objects let go once their frames passed,
+// outside our lock and outside the game's submissions.
+void live_mirror_frame() {
+    if (!retiredN.load(std::memory_order_relaxed)) return;
+    std::vector<ComPtr<ID3D12DeviceChild>> gone;
+    {
+        std::lock_guard<std::mutex> guard(mirror.lock);
+        retired_take(gone);
+    }
+    gone.clear();
 }
 
 bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
@@ -378,7 +395,6 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
     ComPtr<ID3D12Device> d;
     if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return false;
     std::lock_guard<std::mutex> guard(mirror.lock);
-    retired_prune();
     if (FAILED(d->GetDeviceRemovedReason())) {
         mirror_drop(true);
         return say_left("the device was removed", dst, x, y, src, box);
@@ -503,8 +519,8 @@ bool live_mirror_device_for_tests(ID3D12Device* d) {
     return impl::pass_ready(d);
 }
 uint32_t live_mirror_retired_for_tests() {
+    impl::live_mirror_frame();  // (as the frame does)
     std::lock_guard<std::mutex> guard(impl::mirror.lock);
-    impl::retired_prune();
     return static_cast<uint32_t>(impl::mirror.retired.size());
 }
 int runtime_call_depth() {

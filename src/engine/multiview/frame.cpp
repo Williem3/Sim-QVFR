@@ -390,6 +390,7 @@ void frame(const Geometry& given) {
             std::remove_if(debug.grave.begin(), debug.grave.end(), [&](const auto& e) { return e.first <= n; }),
             debug.grave.end());
     }
+    live_mirror_frame();  // (the mirror pass's retired objects, the same way)
     std::string why;
     if (!geometry_usable(g, 1.0, 0.0, &why) || !g.focusW || !g.focusH) {
         if (say(kSayGeometry, 4))
