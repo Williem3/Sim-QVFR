@@ -1,0 +1,236 @@
+// The D3D12 paced frame generator's generated pictures, the presenter's part: how far a frame is moved in a refresh,
+// the eyes' own move, and the warp recorded into the runtime's images on our queue. See picture.h. The D3D11 presenter's
+// draw_slot, show_moved and draw_eyes (layer/framegen_paced/presenter.cpp), on a list of our queue.
+//
+// Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+#include <algorithm>
+#include <cmath>
+#include <iterator>
+
+#include "engine/d3d12_multiview.h"
+#include "engine/multiview/framegen_lease.h"
+#include "layer/framegen_paced/pace.h"
+#include "layer/framegen_paced_d3d12/dump.h"
+#include "layer/framegen_paced_d3d12/picture.h"
+#include "layer/framegen_paced_d3d12/state.h"
+#include "log.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12 {
+
+namespace {
+
+constexpr int kDrawFailLimit = 3;  // generated frames in a row that could not be drawn
+constexpr float kDriftM = 0.1f;    // the eye moves on by less in a few refreshes; more is another space
+
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+    return b;
+}
+
+// The stand-in's slices whole into the runtime's image (another layer shows a part of it too).
+void copy_whole(ID3D12GraphicsCommandList* list, const Chain& c, ID3D12Resource* from, ID3D12Resource* real,
+                uint32_t realMips) {
+    const D3D12_RESOURCE_BARRIER to[2] = {
+        transition(from, c.rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(real, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)};
+    list->ResourceBarrier(2, to);
+    for (uint32_t slice = 0; slice < c.slices; ++slice) {
+        D3D12_TEXTURE_COPY_LOCATION dst{real, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            src{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.SubresourceIndex = slice * realMips;
+        src.SubresourceIndex = slice;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    const D3D12_RESOURCE_BARRIER back[2] = {
+        transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, c.rest),
+        transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    list->ResourceBarrier(2, back);
+}
+
+// An eye that could not be warped: its region as the game drew it.
+void copy_eye(ID3D12GraphicsCommandList* list, const Chain& c, ID3D12Resource* from, ID3D12Resource* real,
+              uint32_t realMips, const warp12::EyeSource& eye) {
+    const D3D12_RESOURCE_BARRIER to[2] = {
+        transition(from, c.rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(real, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)};
+    list->ResourceBarrier(2, to);
+    D3D12_TEXTURE_COPY_LOCATION dst{real, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+        src{from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    dst.SubresourceIndex = eye.slice * realMips;
+    src.SubresourceIndex = eye.slice;
+    const D3D12_BOX box{eye.x, eye.y, 0, eye.x + eye.w, eye.y + eye.h, 1};
+    list->CopyTextureRegion(&dst, eye.x, eye.y, 0, &src, &box);
+    const D3D12_RESOURCE_BARRIER back[2] = {
+        transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, c.rest),
+        transition(real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    list->ResourceBarrier(2, back);
+}
+
+}  // namespace
+
+SessionPicture::SessionPicture() = default;
+SessionPicture::~SessionPicture() = default;
+
+float picture_fraction(const SessionPicture& sp, const FramePicture& p, int64_t slot, int64_t due, int64_t before,
+                       int64_t periodNs, int64_t stepNs, bool& draw) {
+    draw = false;
+    const int64_t past = slot - due;
+    if (!p.moves || sp.broken || past == 0) return 0;
+    // Past its slot: moved on. Before it (Picture Perfect): moved back, to between the frame before and this one.
+    float fraction = framegen_paced::move_on(std::abs(past), due - before, periodNs, stepNs);
+    if (past < 0) fraction = -fraction;
+    draw = fraction > p.moved || past < 0;
+    return fraction;
+}
+
+bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12Device* device, FramePicture& p,
+                     const std::vector<PictureUse>& uses) {
+    const mv12::OwnScope own;  // our objects and our list: not the game's
+    if (!sp.warp.ready(device)) return false;
+    const PictureSettings settings = picture_settings();
+    sp.warp.use_sharp(settings.sharp);
+    for (int e = 0; e < 2; ++e)
+        if (p.eyeUse[e] >= 0) sp.warp.prepare(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
+    if (p.dump && !sp.dump) {
+        sp.dump = std::make_unique<Dump>();
+        sp.dump->record(device, list, p, settings.dumpFrame);
+    }
+    return true;
+}
+
+int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePicture& p,
+                 const std::vector<PictureUse>& uses, int use, ID3D12Resource* real, uint32_t realMips,
+                 float fraction) {
+    const mv12::OwnScope own;
+    const Chain& c = *uses[use].chain;
+    ID3D12Resource* from = c.images[uses[use].image].res.Get();
+    const int eyes = (p.eyeUse[0] == use) + (p.eyeUse[1] == use);
+    if (use < (int)p.useViews.size() && p.useViews[use] > eyes) copy_whole(list, c, from, real, realMips);
+    int drawn = 0;
+    for (int e = 0; e < 2; ++e) {
+        if (p.eyeUse[e] != use) continue;
+        if (sp.warp.draw(list, e, p.eye[e], real, c.format, fraction)) {
+            ++drawn;
+            continue;
+        }
+        copy_eye(list, c, from, real, realMips, p.eye[e]);
+    }
+    return drawn;
+}
+
+void locate_eyes(SessionPicture& sp, PFN_xrLocateViews locate, XrSession session, XrSpace space, int64_t slot,
+                 XrTime time) {
+    SessionPicture::Eyes& to = sp.eyes[slot % std::size(sp.eyes)];
+    to = {};
+    if (!locate || space == XR_NULL_HANDLE) return;
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = time;
+    li.space = space;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    XrView v[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    if (XR_SUCCEEDED(locate(session, &li, &state, 2, &n, v)) && n == 2 &&
+        (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT))
+        to = {slot, space, {v[0].pose.position, v[1].pose.position}};
+}
+
+// How far the eyes moved from the frame's own slot to this one. What the game predicted for its slot may be off; that
+// stays as it is, so it does not come and go with every other frame.
+float drift_eyes(SessionPicture& sp, FramePicture& p, int64_t due, int64_t slot) {
+    XrVector3f drift[2] = {};
+    const SessionPicture::Eyes &now = sp.eyes[slot % std::size(sp.eyes)], &then = sp.eyes[due % std::size(sp.eyes)];
+    if (picture_settings().head && now.slot && now.slot == slot && then.slot == due && now.space == then.space)
+        for (int e = 0; e < 2; ++e) {
+            const XrVector3f d{now.at[e].x - then.at[e].x, now.at[e].y - then.at[e].y, now.at[e].z - then.at[e].z};
+            if (d.x * d.x + d.y * d.y + d.z * d.z < kDriftM * kDriftM) drift[e] = d;
+        }
+    for (int e = 0; e < 2; ++e) {
+        float m[9];
+        framegen_paced::warp::pose_matrix(p.eye[e].pose, m);
+        for (int k = 0; k < 3; ++k)
+            p.eye[e].drift[k] = m[k] * drift[e].x + m[3 + k] * drift[e].y + m[6 + k] * drift[e].z;
+        p.drawnDrift[e] = drift[e];
+    }
+    return std::hypot(drift[0].x, drift[0].y, drift[0].z);
+}
+
+void place_eyes(FramePicture& p, Kept& kept, bool moved) {
+    if (p.layer < 0 || p.layer >= (int)kept.layers.size() || kept.layers[p.layer].views.size() < 2) return;
+    for (int e = 0; e < 2; ++e) {
+        const XrVector3f d = moved ? p.drawnDrift[e] : XrVector3f{};
+        kept.layers[p.layer].views[e].pose.position = {p.place[e].x + d.x, p.place[e].y + d.y, p.place[e].z + d.z};
+    }
+}
+
+void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, uint64_t value, int moved, int failed,
+                       float fraction) {
+    sp.warp.submitted(ours, value);
+    if (value) p.read = value;
+    if (moved && !failed) p.moved = fraction;
+    if (sp.dump) {
+        sp.dump->submitted(value);
+        sp.dump->write_when_done(ours ? ours->GetCompletedValue() : 0);  // (once: a diagnostic's file writes)
+    }
+    std::lock_guard lock(sp.m);
+    sp.counts.drawn += (uint64_t)moved;
+    sp.counts.failed += (uint64_t)failed;
+    if (!moved && !failed) return;
+    if (!failed) {
+        sp.drawFailsRow = 0;
+        ++sp.counts.generated;
+        sp.counts.back += p.moved < 0;
+        return;
+    }
+    if (++sp.drawFailsRow >= kDrawFailLimit && !sp.broken) {
+        sp.broken = true;
+        logf(
+            "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn; each frame shown twice "
+            "until the game restarts",
+            sp.drawFailsRow);
+    }
+}
+
+void picture_gpu(SessionPicture& sp, double gpuMs) {
+    std::lock_guard lock(sp.m);
+    sp.counts.warpGpuMs += gpuMs;
+    ++sp.counts.warpSubmissions;
+}
+
+void log_picture(SessionPicture& sp, double seconds) {
+    const mv12::FgLeaseCounts lease = mv12::framegen_lease_counts();
+    std::lock_guard lock(sp.m);
+    const PictureCounts n = sp.counts, b = std::exchange(sp.logged, sp.counts);
+    const uint64_t noneFree = lease.noneFree - std::exchange(sp.noneFreeLogged, lease.noneFree);
+    if (n.frames == b.frames && n.drawn == b.drawn) return;
+    const warp12::Stats w = sp.warp.stats();
+    using U = unsigned long long;
+    const uint64_t subs = n.warpSubmissions - b.warpSubmissions;
+    logf(
+        "framegen paced d3d12: picture, %.1f s: game frames %llu, inputs complete %llu (leased %llu, copied %llu, "
+        "copies not made %llu), ring entries none free %llu; generated %llu (%llu moved back), eyes drawn %llu, not "
+        "drawn %llu; warp %.2f ms GPU a submission (%llu); %s; %.1f MB",
+        seconds, (U)(n.frames - b.frames), (U)(n.ready - b.ready), (U)(n.leased - b.leased), (U)(n.copied - b.copied),
+        (U)(n.copyFailed - b.copyFailed), (U)noneFree, (U)(n.generated - b.generated), (U)(n.back - b.back),
+        (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0,
+        (U)subs, sp.ready ? "armed" : input_text(sp.missing), (double)w.bytes / 1e6);
+}
+
+void release_picture(SessionPicture& sp) {
+    {
+        const mv12::OwnScope own;
+        sp.warp.release();
+    }
+    mv12::framegen_leases_end();
+    std::lock_guard lock(sp.m);
+    for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
+    for (SessionPicture::GameList& l : sp.gameLists) l = {};
+    sp.gameList.Reset();
+    sp.dump.reset();
+}
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12

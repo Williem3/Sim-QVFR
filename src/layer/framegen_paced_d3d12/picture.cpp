@@ -1,0 +1,448 @@
+// The D3D12 paced frame generator's picture inputs, taken at the game's xrEndFrame: see picture.h. The D3D11 engine's
+// take_picture (layer/framegen_paced/picture.cpp) with D3D12 inputs: the core's rings leased, a mod's own textures
+// copied on the game's queue without a wait.
+//
+// Ported from Sim-QVFR (layer/framegen.cpp) and AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
+// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+// Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
+#include "layer/framegen_paced_d3d12/picture.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <utility>
+
+#include "engine/d3d12_multiview.h"
+#include "engine/multiview/framegen_lease.h"
+#include "layer/framegen_paced_d3d12/dump.h"
+#include "layer/framegen_paced_d3d12/state.h"
+#include "layer/framegen_warp.h"
+#include "layer/layer.h"
+#include "layer/state.h"
+#include "log.h"
+
+namespace simqvfr::layer::framegen_paced_d3d12 {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr float kRecentreM = 0.5f;  // a head that moved this far in a frame: the tracking space changed
+constexpr int kReadyFrames = 3;     // frames in a row with their inputs before the warp is armed
+constexpr int kMissingFrames = 30;  // ... without, before it is not
+
+std::mutex settingsMutex;
+PictureSettings current;
+
+// The record the layer's composition keeps of the output chain's image this frame submitted (views4.cpp
+// framegen_record): read here without the core engine's D3D12 backend, which doesn't run beside this one.
+bool composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
+    std::lock_guard guard(quad.mutex);
+    if (chain == XR_NULL_HANDLE || chain != quad.outChain || quad.fgSubmittedFrame != endFrames ||
+        quad.fgSubmitted >= quad.fgEyes.size())
+        return false;
+    const Quad::FgEyes& r = quad.fgEyes[quad.fgSubmitted];
+    std::memcpy(eyes.outerTan, r.outerTan, sizeof(eyes.outerTan));
+    std::memcpy(eyes.focusTan, r.focusTan, sizeof(eyes.focusTan));
+    std::memcpy(eyes.rotation, r.rotation, sizeof(eyes.rotation));
+    eyes.feather = r.feather;
+    eyes.focus = r.focus;
+    return true;
+}
+
+// The layer with the composed eyes, -1 without.
+int composed_layer(const Kept& kept, ComposedEyes& eyes) {
+    for (int i = 0; i < (int)kept.layers.size(); ++i) {
+        const auto& v = kept.layers[i].views;
+        if (v.size() == 2 && v[0].subImage.swapchain == v[1].subImage.swapchain &&
+            composed_eyes(v[0].subImage.swapchain, eyes))
+            return i;
+    }
+    return -1;
+}
+
+// The eye's image in the frame's swapchains: its index in `uses`, -1 where the warp can't draw it.
+int eye_use(SessionPicture& sp, const XrSwapchainSubImage& image, const std::vector<PictureUse>& uses) {
+    const XrRect2Di& r = image.imageRect;
+    for (size_t i = 0; i < uses.size(); ++i) {
+        const Chain& c = *uses[i].chain;
+        if (c.h != image.swapchain || !c.shared || uses[i].image < 0 || uses[i].image >= (int)c.images.size()) continue;
+        const bool fits = r.offset.x >= 0 && r.offset.y >= 0 && r.extent.width > 0 && r.extent.height > 0 &&
+                          (uint32_t)(r.offset.x + r.extent.width) <= c.width &&
+                          (uint32_t)(r.offset.y + r.extent.height) <= c.height && image.imageArrayIndex < c.slices;
+        if (fits) return (int)i;
+    }
+    if (!std::exchange(sp.misfitLogged, true))
+        logf(
+            "framegen paced d3d12: picture: the composed eye (%d x %d from (%d, %d), slice %u) does not fit its "
+            "swapchain: no generated frames",
+            r.extent.width, r.extent.height, r.offset.x, r.offset.y, image.imageArrayIndex);
+    return -1;
+}
+
+EyeRecord record_of(const XrCompositionLayerProjectionView& v, XrSpace space, const ComposedEyes& eyes, int e,
+                    XrTime time) {
+    EyeRecord now;
+    now.time = time;
+    now.space = space;
+    const XrQuaternionf& q = v.pose.orientation;
+    const XrVector3f& p = v.pose.position;
+    now.pose = {{q.x, q.y, q.z, q.w}, {p.x, p.y, p.z}};
+    now.focus = eyes.focus;
+    std::memcpy(now.outerTan, eyes.outerTan[e], sizeof(now.outerTan));
+    if (eyes.focus) {
+        std::memcpy(now.focusTan, eyes.focusTan[e], sizeof(now.focusTan));
+        std::memcpy(now.focusTurn, eyes.rotation[e], sizeof(now.focusTurn));
+    }
+    return now;
+}
+
+// A mod's own texture copied on the game's queue (picture.h): what and where.
+struct CopyJob {
+    ID3D12Resource* from = nullptr;
+    D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_COMMON;
+    int view = 0, which = 0;  // which: 0 vectors, 1 depth
+    uint32_t w = 0, h = 0;
+};
+struct Plan {
+    CopyJob jobs[8];
+    int count = 0;
+    warp12::ViewSource* targets[4] = {};
+};
+
+// One input of a view: a ring entry of the core's leased and read in place, else planned for a copy.
+bool input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int which, ID3D12Resource* from, int state,
+              uint32_t w, uint32_t h, ID3D12Resource*& to, D3D12_RESOURCE_STATES& toState) {
+    if (!from) return false;
+    if (mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld)) {
+        out.leased.push_back(from);
+        to = from;
+        toState = (D3D12_RESOURCE_STATES)state;
+        return true;
+    }
+    const D3D12_RESOURCE_DESC d = from->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.Width < w || d.Height < h ||
+        (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || plan.count >= (int)std::size(plan.jobs))
+        return false;
+    plan.jobs[plan.count++] = {from, (D3D12_RESOURCE_STATES)state, view, which, w, h};
+    to = nullptr;  // filled once the copy is planned into a slot
+    return true;
+}
+
+// A view's vectors and depth for the warp.
+bool view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours, int view,
+             const games::FramegenView& from, warp12::ViewSource& to) {
+    const bool inputs = input_of(out, plan, ours, view, 0, from.motion12, from.motionState, from.width, from.height,
+                                 to.motion, to.motionState) &&
+                        input_of(out, plan, ours, view, 1, from.depth12, from.depthState, from.width, from.height,
+                                 to.depth, to.depthState);
+    if (!inputs) {
+        if (!std::exchange(sp.formatLogged, true))
+            logf(
+                "framegen paced d3d12: picture: view %d's vectors or depth (%u x %u) are neither the core's rings nor "
+                "a texture the engine can copy (a depth-stencil, samples, too small): no generated frames from them",
+                view, from.width, from.height);
+        return false;
+    }
+    plan.targets[view] = &to;
+    to.w = from.width;
+    to.h = from.height;
+    to.unit[0] = from.viewWidth ? (float)from.width / (float)from.viewWidth : 1.0f;
+    to.unit[1] = from.viewHeight ? (float)from.height / (float)from.viewHeight : 1.0f;
+    for (int i = 0; i < 2; ++i) {
+        to.depthTerms[i] = (float)from.depthTerms[i];
+        to.jitter[i] = from.jitter[i];
+    }
+    to.headInVectors = !from.headRemoved;
+    return true;
+}
+
+// One eye of the game's frame: the composed image, the views' vectors, this frame's pose and the one before's.
+Input take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const ComposedEyes& eyes,
+               const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours, FramePicture& out, Plan& plan) {
+    const XrCompositionLayerProjectionView& v = layer.views[e];
+    const int use = eye_use(sp, v.subImage, uses);
+    if (use < 0) return Input::NoImage;
+    const EyeRecord now = record_of(v, layer.space, eyes, e, time);
+    const EyeRecord before = std::exchange(sp.record[e], now);
+
+    games::FramegenView outer, focus;
+    if (!game || !game->framegen_view(e, outer) || !outer.fresh || !outer.width || !outer.height)
+        return Input::NoVectors;
+    if (!before.time || before.time != sp.lastTime || before.space != now.space) return Input::Skip;
+    const float d[3] = {now.pose.p[0] - before.pose.p[0], now.pose.p[1] - before.pose.p[1],
+                        now.pose.p[2] - before.pose.p[2]};
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > kRecentreM * kRecentreM) return Input::Skip;
+
+    warp12::EyeSource& to = out.eye[e];
+    const XrRect2Di& r = v.subImage.imageRect;
+    const Chain& chain = *uses[use].chain;
+    out.eyeUse[e] = use;
+    to.colour = chain.images[uses[use].image].res.Get();
+    to.colourState = chain.rest;
+    to.x = (uint32_t)r.offset.x;
+    to.y = (uint32_t)r.offset.y;
+    to.slice = v.subImage.imageArrayIndex;
+    to.w = (uint32_t)r.extent.width;
+    to.h = (uint32_t)r.extent.height;
+    to.tan[0] = std::tan(v.fov.angleLeft);
+    to.tan[1] = std::tan(v.fov.angleRight);
+    to.tan[2] = std::tan(v.fov.angleUp);
+    to.tan[3] = std::tan(v.fov.angleDown);
+    to.pose = now.pose;
+    to.before = before.pose;
+    to.time = now.time;
+    to.beforeTime = before.time;
+    std::memcpy(to.outer.tan, now.outerTan, sizeof(to.outer.tan));
+    std::memcpy(to.outer.prevTan, before.outerTan, sizeof(to.outer.prevTan));
+    if (!view_of(sp, out, plan, ours, e, outer, to.outer)) return Input::Skip;
+    to.hasFocus = now.focus && before.focus && game->framegen_view(2 + e, focus) && focus.fresh && focus.width &&
+                  focus.height && view_of(sp, out, plan, ours, 2 + e, focus, to.focus);
+    std::memcpy(to.focus.tan, now.focusTan, sizeof(to.focus.tan));
+    std::memcpy(to.focus.prevTan, before.focusTan, sizeof(to.focus.prevTan));
+    std::memcpy(to.focus.turn, now.focusTurn, sizeof(to.focus.turn));
+    std::memcpy(to.focus.prevTurn, before.focusTurn, sizeof(to.focus.prevTurn));
+    to.feather = eyes.feather;
+    return Input::Ready;
+}
+
+bool make_copy(ID3D12Device* device, const D3D12_RESOURCE_DESC& like, uint32_t w, uint32_t h,
+               ComPtr<ID3D12Resource>& to) {
+    if (to) {
+        const D3D12_RESOURCE_DESC d = to->GetDesc();
+        if (d.Width == w && d.Height == h && d.Format == like.Format) return true;
+        to.Reset();  // (a free slot: our queue no longer reads it)
+    }
+    D3D12_RESOURCE_DESC d = like;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.Alignment = 0;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, warp12::kShaderRead, nullptr,
+                                                     IID_PPV_ARGS(&to)));
+}
+
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+    return b;
+}
+
+// The planned copies into a free slot, on the game's queue: barriers and copies only, never a wait. False: none made.
+bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, uint64_t gameDone,
+                  ID3D12Fence* ours, const Plan& plan, FramePicture& out) {
+    const uint64_t read = ours ? ours->GetCompletedValue() : 0;
+    std::shared_ptr<CopySlot> slot;
+    for (std::shared_ptr<CopySlot>& s : sp.slots) {
+        if (!s) s = std::make_shared<CopySlot>();
+        if (s->frames.load() == 0 && s->read.load() <= read) {
+            slot = s;
+            break;
+        }
+    }
+    int list = -1;
+    for (int i = 0; i < kCopySlots && list < 0; ++i)
+        if (sp.gameLists[i].value <= gameDone && i != sp.sentList) list = i;
+    if (!slot || list < 0 || !device || !gameQueue) return false;
+    SessionPicture::GameList& gl = sp.gameLists[list];
+    if (!gl.allocator &&
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
+        return false;
+    if (FAILED(gl.allocator->Reset())) return false;
+    if (!sp.gameList) {
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gl.allocator.Get(), nullptr,
+                                             IID_PPV_ARGS(&sp.gameList))))
+            return false;
+    } else if (FAILED(sp.gameList->Reset(gl.allocator.Get(), nullptr))) {
+        return false;
+    }
+    std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    ID3D12Resource* targets[8] = {};
+    for (int i = 0; i < plan.count; ++i) {
+        const CopyJob& j = plan.jobs[i];
+        ComPtr<ID3D12Resource>& t = j.which ? slot->views[j.view].depth : slot->views[j.view].motion;
+        if (!make_copy(device, j.from->GetDesc(), j.w, j.h, t)) {
+            sp.gameList->Close();
+            return false;
+        }
+        targets[i] = t.Get();
+        to.push_back(transition(t.Get(), warp12::kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST));
+        back.push_back(transition(t.Get(), D3D12_RESOURCE_STATE_COPY_DEST, warp12::kShaderRead));
+        const bool moved = std::any_of(to.begin(), to.end(), [&](const D3D12_RESOURCE_BARRIER& b) {
+            return b.Transition.pResource == j.from;  // (one texture for both eyes: moved once)
+        });
+        if (!(j.rest & D3D12_RESOURCE_STATE_COPY_SOURCE) && !moved) {
+            to.push_back(transition(j.from, j.rest, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            back.push_back(transition(j.from, D3D12_RESOURCE_STATE_COPY_SOURCE, j.rest));
+        }
+    }
+    sp.gameList->ResourceBarrier((UINT)to.size(), to.data());
+    for (int i = 0; i < plan.count; ++i) {
+        const CopyJob& j = plan.jobs[i];
+        D3D12_TEXTURE_COPY_LOCATION dst{targets[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            src{j.from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{0, 0, 0, j.w, j.h, 1};
+        sp.gameList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    sp.gameList->ResourceBarrier((UINT)back.size(), back.data());
+    if (FAILED(sp.gameList->Close())) return false;
+    ID3D12CommandList* lists[1] = {sp.gameList.Get()};
+    gameQueue->ExecuteCommandLists(1, lists);
+    gl.value = UINT64_MAX;  // until picture_signalled names it
+    sp.sentList = list;
+    for (int i = 0; i < plan.count; ++i) {
+        const CopyJob& j = plan.jobs[i];
+        warp12::ViewSource& v = *plan.targets[j.view];
+        (j.which ? v.depth : v.motion) = targets[i];
+        (j.which ? v.depthState : v.motionState) = warp12::kShaderRead;
+    }
+    slot->frames.fetch_add(1);
+    out.slot = std::move(slot);
+    return true;
+}
+
+}  // namespace
+
+const char* input_text(Input i) {
+    switch (i) {
+        case Input::Ready:
+            return "inputs complete";
+        case Input::Skip:
+            return "a frame without the frame before (the first, a jump, a copy not made)";
+        case Input::NoImage:
+            return "no composed eyes (a menu, loading, or QVFR not composed by the layer)";
+        case Input::NoVectors:
+            return "composed eyes without the mod's motion vectors";
+    }
+    return "?";
+}
+
+PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
+    PictureSettings s;
+    wchar_t picture[16] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"copy", picture, 16, ini);
+    s.warps = _wcsicmp(picture, L"paced") == 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
+    s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
+    s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
+    return s;
+}
+
+void set_picture_settings(const PictureSettings& to) {
+    std::lock_guard lock(settingsMutex);
+    if (to.warps != current.warps || to.interpolate != current.interpolate || to.dumpFrame != current.dumpFrame)
+        logf(
+            "framegen paced d3d12: picture: %s%s%s",
+            !to.warps ? "copies (framegen_paced_picture is not paced, or framegen_mode=copy): each frame twice"
+            : to.interpolate
+                ? "warped, picture perfect (framegen_mode=interpolate): the generated frame between the game's last two"
+                : "warped, lowest latency (framegen_mode=extrapolate): the generated frame moved on from the game's "
+                  "last",
+            to.dumpFrame ? "; framegen_paced_dump: the inputs of game frame " : "",
+            to.dumpFrame ? std::to_string(to.dumpFrame).append(" with complete inputs written once").c_str() : "");
+    current = to;
+}
+
+PictureSettings picture_settings() {
+    std::lock_guard lock(settingsMutex);
+    return current;
+}
+
+FramePicture::~FramePicture() {
+    const uint64_t value = read.load();
+    for (ID3D12Resource* r : leased) mv12::framegen_lease(r, ours.Get(), value);
+    if (slot) {
+        uint64_t was = slot->read.load();
+        while (was < value && !slot->read.compare_exchange_weak(was, value)) {
+        }
+        slot->frames.fetch_sub(1);
+    }
+}
+
+Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, uint64_t gameDone,
+                   ID3D12Fence* ours, const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed,
+                   FramePicture& out) {
+    ComposedEyes eyes;
+    const int layer = game ? composed_layer(kept, eyes) : -1;  // (quad.mutex before sp.m)
+    std::lock_guard lock(sp.m);
+    ++sp.counts.frames;
+    out.ours = ours;
+    Input input = Input::NoImage;
+    Plan plan;
+    if (layer >= 0) {
+        out.layer = layer;
+        const XrCompositionLayerProjection& l = kept.layers[layer].projection;
+        out.useViews.assign(uses.size(), 0);
+        kept.each_chain([&](XrSwapchain h) {
+            for (size_t i = 0; i < uses.size(); ++i) out.useViews[i] += uses[i].chain->h == h;
+        });
+        const Input eye[2] = {take_eye(sp, 0, l, eyes, uses, time, ours, out, plan),
+                              take_eye(sp, 1, l, eyes, uses, time, ours, out, plan)};
+        input = std::max(eye[0], eye[1]);
+        for (int e = 0; e < 2; ++e) out.place[e] = l.views[e].pose.position;
+    }
+    if (input == Input::Ready && plan.count) {
+        const mv12::OwnScope own;  // our list on the game's queue: not the game's work
+        if (copy_planned(sp, device, gameQueue, gameDone, ours, plan, out)) {
+            ++sp.counts.copied;
+        } else {
+            ++sp.counts.copyFailed;
+            input = Input::Skip;
+            if (!std::exchange(sp.copyLogged, true))
+                log_line(
+                    "framegen paced d3d12: picture: a copy of the mod's own vectors and depth not made (no free slot "
+                    "or "
+                    "list: our queue still reads them): the frame is shown without a generated one");
+        }
+    } else if (input == Input::Ready) {
+        ++sp.counts.leased;
+    }
+    sp.lastTime = time;
+    if (input == Input::Ready) {
+        out.moves = armed;
+        out.dump = sp.withInputs++ + 1 == picture_settings().dumpFrame;
+        ++sp.counts.ready;
+        sp.missingRow = 0;
+        if (++sp.readyRow >= kReadyFrames) sp.ready = true;
+        if (!std::exchange(sp.firstLogged, true))
+            logf(
+                "framegen paced d3d12: picture: first frame with its inputs: eyes %ux%u, vectors %ux%u (%s), focus "
+                "views %s",
+                out.eye[0].w, out.eye[0].h, out.eye[0].outer.w, out.eye[0].outer.h,
+                plan.count ? "copies of the mod's own textures" : "the core's rings, leased",
+                out.eye[0].hasFocus ? "with their own vectors" : "by the eyes' vectors");
+        return input;
+    }
+    if (input == Input::Skip) return input;
+    sp.readyRow = 0;
+    sp.missing = input;
+    if (++sp.missingRow >= kMissingFrames) sp.ready = false;
+    return input;
+}
+
+void picture_signalled(SessionPicture& sp, uint64_t gameValue) {
+    std::lock_guard lock(sp.m);
+    if (sp.sentList >= 0) sp.gameLists[sp.sentList].value = gameValue;
+    sp.sentList = -1;
+}
+
+void forget_picture(SessionPicture& sp) {
+    std::lock_guard lock(sp.m);
+    sp.ready = false;
+    sp.readyRow = sp.missingRow = 0;
+    sp.missing = Input::NoImage;
+    for (EyeRecord& r : sp.record) r = EyeRecord{};
+}
+
+bool picture_ready(SessionPicture& sp, Input& missing) {
+    std::lock_guard lock(sp.m);
+    missing = sp.missing;
+    return sp.ready;
+}
+
+}  // namespace simqvfr::layer::framegen_paced_d3d12
