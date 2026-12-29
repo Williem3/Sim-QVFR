@@ -992,8 +992,11 @@ int64_t refresh_changed(Session& s, int64_t time, int64_t period) {
 
 void refresh_unconfirmed(int64_t to, int64_t paced, double rateHz) {
     if (std::exchange(g.unconfirmedLogged, true)) return;
-    char rate[64] = "the runtime doesn't say its display's rate (XR_FB_display_refresh_rate not enabled by the game)";
-    if (rateHz > 0) std::snprintf(rate, sizeof(rate), "the runtime says %.1f Hz", rateHz);
+    char said[48] = "";
+    if (rateHz > 0) std::snprintf(said, sizeof(said), "the runtime says %.1f Hz", rateHz);
+    const char* rate = rateHz > 0 ? said
+                                  : "the runtime doesn't say its display's rate (XR_FB_display_refresh_rate not "
+                                    "enabled by the game)";
     logf(
         "framegen paced d3d12: the runtime's period %.2f ms for %.1f s, %.0f times the pace's %.2f ms, and %s: taken "
         "for frames shown every other refresh (a late presenter, motion smoothing), the pace kept (once a session)",
