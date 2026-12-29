@@ -1,5 +1,6 @@
 // A frame: live eyes asked, the focus jitter and texture detail, and frame().
 #include "engine/multiview/frame.h"
+#include "engine/multiview/framegen_live.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -13,6 +14,8 @@
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/shadow_dump.h"
+#include "engine/multiview/dispatch_probe.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -72,7 +75,8 @@ void live_ask(const Geometry& g) {
             static_cast<unsigned long long>(liveStickyShader.load(std::memory_order_relaxed)));
     }
     const bool asked = settle.takenX < kLiveEyeFullShare || settle.takenY < kLiveEyeFullShare;
-    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH, framegen_on(), opts.focusTextures);
+    LiveHold hold = live_hold(true, true, g.eyeW, g.eyeH,
+                              framegen_holds_live(framegen_on(), framegen_takes_live_eyes()), opts.focusTextures);
     hold = live_msaa_hold(hold, liveAtlasMsaa.load(std::memory_order_relaxed),
                           liveSlice1MsaaOn.load(std::memory_order_relaxed));
     if (hold == LiveHold::kNone && liveModHold.load(std::memory_order_relaxed)) hold = LiveHold::kMod;
@@ -401,6 +405,8 @@ void frame(const Geometry& given) {
     }
     live_mirror_frame();  // (the mirror pass's retired objects, the same way)
     lg_frame();           // (live gpu time: the lists whose frames passed read, a line a second)
+    dprobe_frame();       // (dispatch probes, a mod's diagnostic: a round once a second, shots handed back)
+    live_specks_frame();  // ([experiment] ace_multiview_live_specks_log: its readbacks' lines)
     std::string why;
     if (!geometry_usable(g, 1.0, 0.0, &why) || !g.focusW || !g.focusH) {
         if (say(kSayGeometry, 4))
@@ -626,9 +632,10 @@ void frame(const Geometry& given) {
             "%llu root "
             "signature refused, %llu pipeline never seen made, %llu twin pending, %llu twin refused; pipelines: %llu "
             "library "
-            "loads found, %llu not, %llu made; twins queued %zu",
+            "loads found, %llu not, %llu made; twins queued %zu; compute pipelines loaded from the library %llu in all",
             u(c[kNoTwinNotStereoVs]), u(c[kNoTwinRootRefused]), u(c[kNoTwinNeverSeen]), u(c[kNoTwinPending]),
-            u(c[kNoTwinRefused]), u(c[kLibraryHits]), u(c[kLibraryMisses]), u(c[kPipelinesMade]), queue_length());
+            u(c[kNoTwinRefused]), u(c[kLibraryHits]), u(c[kLibraryMisses]), u(c[kPipelinesMade]), queue_length(),
+            u(libraryComputeLoads.load(std::memory_order_relaxed)));
         {  // instance doubling: what was doubled, what was left as the game made it and why
             static uint64_t lastLeft[4] = {}, lastEi[kEiLefts] = {}, lastBytes = 0, lastBlock = 0, lastMixed = 0,
                             lastWaits = 0, lastWaitTicks = 0, lastBarriers = 0;

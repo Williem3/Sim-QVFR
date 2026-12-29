@@ -856,7 +856,7 @@ void d3d12_multiview_append() {
         const int32_t idle = t->focus_size_next ? t->focus_size_next(idleOut) : -1;
         const bool idleZero = !idleOut[0] && !idleOut[1] && !idleOut[2] && !idleOut[3];
         const bool appended = offsetof(SqvfrD3D12MultiView, focus_size_next) + sizeof(t->focus_size_next) ==
-                              sizeof(SqvfrD3D12MultiView);
+                              offsetof(SqvfrD3D12MultiView, set_dispatch_probes);  // (the next append follows it)
         const int32_t nullOut = t->focus_size_next ? t->focus_size_next(nullptr) : -1;
         const bool ok = olderAnswer == -1 && olderZero && idle == 0 && idleZero && nullOut == 0 && appended;
         std::printf(
@@ -868,6 +868,62 @@ void d3d12_multiview_append() {
         std::printf("mod_api gate focus-size-next control: this core's table reaches=%d -> %s\n", wholeReaches ? 1 : 0,
                     wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_size_next");
+    }
+    {  // Dispatch probes (appended 2026-12-29): set_dispatch_probes after focus_size_next, the table's new end. A core's
+        // table cut before it (every core up to focus_size_next) doesn't reach it: the mod sets no probe, nothing is
+        // read. A probe as an older mod's build would size it (cut before uavAfter) reads its missing fields as none.
+        // Off (count 0) answers 0; a probe without a shader is refused.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, set_dispatch_probes));
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::set_dispatch_probes);
+        const bool appended = offsetof(SqvfrD3D12MultiView, set_dispatch_probes) + sizeof(t->set_dispatch_probes) ==
+                              offsetof(SqvfrD3D12MultiView, framegen_live_eyes);  // (the next append follows it)
+        const auto fn = [](void*, const SqvfrDispatchProbeShot*, uint32_t) {};
+        SqvfrDispatchProbe probes[2] = {};
+        probes[0].size = static_cast<uint32_t>(offsetof(SqvfrDispatchProbe, uavAfter));  // (an older probe)
+        probes[0].shader = 0x1234, probes[0].cbvRows = 2, probes[0].uavBefore = 1;
+        probes[1] = probes[0];
+        probes[1].shader = 0;  // (refused: no shader)
+        const int32_t taken = t->set_dispatch_probes ? t->set_dispatch_probes(probes, 2, fn, nullptr) : -1;
+        const int32_t off = t->set_dispatch_probes ? t->set_dispatch_probes(nullptr, 0, nullptr, nullptr) : -1;
+        const bool ok = !olderReaches && appended && taken == 1 && off == 0 && SQVFR_LIVE_OP_MIP_FINER == 12 &&
+                        SQVFR_LIVE_OP_FINER == 16 && SQVFR_LIVE_OP_WHOLE_GROUPS == 11;
+        std::printf(
+            "mod_api gate dispatch-probes: older core reaches=%d; appended=%d; an older probe and a bad one taken=%d; "
+            "off=%d; the finer ops appended after WHOLE_GROUPS (12-16) -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, taken, off, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: set_dispatch_probes appended after focus_size_next; an older core doesn't reach it");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::set_dispatch_probes);
+        std::printf("mod_api gate dispatch-probes control: this core's table reaches=%d -> %s\n", wholeReaches ? 1 : 0,
+                    wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches set_dispatch_probes");
+    }
+    {  // Frame generation takes live eyes (appended 2026-12-29): framegen_live_eyes after set_dispatch_probes, the
+        // table's new end. A core's table cut before it (every core up to set_dispatch_probes) doesn't reach it: a mod
+        // then holds the eyes for frame generation as before. This core answers 0 until the paced D3D12 engine sets
+        // it, 1 while it does.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, framegen_live_eyes));
+        const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::framegen_live_eyes);
+        const bool appended = offsetof(SqvfrD3D12MultiView, framegen_live_eyes) + sizeof(t->framegen_live_eyes) ==
+                              sizeof(SqvfrD3D12MultiView);
+        const int32_t idle = t->framegen_live_eyes ? t->framegen_live_eyes() : -1;
+        simqvfr::mv12::set_framegen_takes_live_eyes(true);
+        const int32_t taken = t->framegen_live_eyes ? t->framegen_live_eyes() : -1;
+        simqvfr::mv12::set_framegen_takes_live_eyes(false);
+        const int32_t after = t->framegen_live_eyes ? t->framegen_live_eyes() : -1;
+        const bool ok = !olderReaches && appended && idle == 0 && taken == 1 && after == 0;
+        std::printf(
+            "mod_api gate framegen-live-eyes: older core reaches=%d (the mod holds as before); appended=%d; idle=%d, "
+            "the paced engine's session=%d, after=%d -> %s\n",
+            olderReaches ? 1 : 0, appended ? 1 : 0, idle, taken, after, ok ? "PASS" : "CHECK");
+        check(ok,
+              "d3d12_multiview: framegen_live_eyes appended after set_dispatch_probes; an older core doesn't reach it");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::framegen_live_eyes);
+        std::printf("mod_api gate framegen-live-eyes control: this core's table reaches=%d -> %s\n",
+                    wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches framegen_live_eyes");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

@@ -44,8 +44,16 @@ bool fixed_output_upscale_eyes(const char* why) {
     ID3D12Resource* app = quad.appImages[quad.appAcquired];
     const D3D12_RESOURCE_DESC ad = app->GetDesc();
     const uint32_t eyeW = quad.outDensity.eyeW ? quad.outDensity.eyeW : quad.nativeW;
-    const FixedUpscale u = fixed_output_upscale(static_cast<uint32_t>(ad.Width), ad.Height, quad.fixedGameRect, eyeW,
-                                                quad.nativeW, quad.nativeH);
+    // (live periphery: the eyes as this image was drawn, packed at the live width, not ACE's launch-size rects)
+    XrRect2Di rects[2] = {quad.fixedGameRect[0], quad.fixedGameRect[1]};
+    if (quad.v4Tag.below())
+        for (uint32_t v = 0; v < 2; ++v) {
+            int32_t r[4];
+            live_tag_rect(quad.v4Tag, v, r);
+            rects[v] = {{r[0], r[1]}, {r[2], r[3]}};
+        }
+    const FixedUpscale u =
+        fixed_output_upscale(static_cast<uint32_t>(ad.Width), ad.Height, rects, eyeW, quad.nativeW, quad.nativeH);
     uint32_t index = 0;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     // Bounded, as replay_compose's: timed out, our chain's last image goes out again (fixed_output_submit).
@@ -98,7 +106,8 @@ bool fixed_output_submit(const XrCompositionLayerProjection* proj,
     if (quad.v4Upscaled) {
         quad.v4Upscaled = false;
         static bool otherRectSaid = false;
-        const bool same = std::memcmp(aceRects, quad.fixedDrawn, sizeof(aceRects)) == 0;
+        // (live periphery: the upscale drew the image's tag rects on purpose, not ACE's launch-size ones)
+        const bool same = quad.v4Tag.below() || std::memcmp(aceRects, quad.fixedDrawn, sizeof(aceRects)) == 0;
         if (!same && !otherRectSaid) {
             otherRectSaid = true;
             logf(

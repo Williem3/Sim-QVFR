@@ -75,6 +75,7 @@ struct ScreenUvShape {
     int offsetRow = -1;                     // its xy the offset, zw the size
     int compareRow = -1, compareComp = -1;  // (-1: none)
     int samples = 0;                        // samples whose coordinates come from it
+    std::vector<EyeUvSource> sources;       // each such sample's texture (its register, or its index's row)
 };
 ScreenUvShape screen_uv_shape(const std::string& psIr);
 

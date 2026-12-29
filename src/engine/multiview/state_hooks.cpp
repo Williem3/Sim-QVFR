@@ -177,6 +177,7 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         live_copy_move(state_of(l), dst, liveX, liveY, src, liveBox, liveMoved, liveSkip);
         if (opts.liveMirror && liveMirrorFix.load(std::memory_order_relaxed))
             live_image_copied(l, state_of(l), dst, src);  // (a copy into a swapchain image: the region it carries)
+        live_image_copied_tag(l, state_of(l), dst);       // (by a launch-size list: the image's live tag cleared)
     }
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
     if (!ownCalls && dst && dst->pResource && mask_writers_on())
@@ -337,6 +338,7 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     if (ownCalls || passing) return resolveOriginal(l, dst, dstSub, src, srcSub, format);
     resolve_census(l, dst, dstSub, src, srcSub, format, false, nullptr, 0, 0);  // (its key on: named, counted)
     grp_flush(l, kGrpResolve);
+    if (opts.liveEyes) live_image_written_tag(dst, kTagResolve, "a resolve into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
     if (mask_writers_on()) mask_writer_seen(l, state_of(l), dst, "a resolve (ResolveSubresource)", nullptr, false);
     {

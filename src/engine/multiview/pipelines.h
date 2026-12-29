@@ -10,6 +10,21 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
+// Pipelines by address: a generation each, one more each time a pipeline is made there (pipeline_made_at). Work
+// queued for the packing worker carries its pipeline's generation; the worker's results are written only while it
+// is still current (WorkGuard, held across the check and the write), never onto a pipeline made since at the address.
+uint64_t pipe_gen(const void* pso);
+extern std::atomic<uint64_t> libraryComputeLoads;
+void work_begin(const void* pso, uint64_t gen);  // (the packing worker, around one work's checks)
+void work_end();
+struct WorkGuard {
+    explicit WorkGuard(const void* pso);
+    ~WorkGuard();
+    WorkGuard(const WorkGuard&) = delete;
+    WorkGuard& operator=(const WorkGuard&) = delete;
+    bool ok = true;  // (false: the work's pipeline was let go, another made at its address: write nothing)
+};
+
 extern SRWLOCK threadsLock;
 extern std::unordered_map<ID3D12PipelineState*, std::array<uint32_t, 3>> computeThreads;
 // focus_aa's camera motion: a game's motion-vector packing pass (dxil::camera_motion_encoding), found by structure in
@@ -28,6 +43,7 @@ struct PackingWork {
     bool masks = false;            // (focus screen masks: a compute producer recognised, logged)
     bool msaa = false;             // (a compute shader reading a multisampled texture: an MSAA resolve by structure?)
     uint64_t cullSeq = 0;          // (focus culling: its pending reflection, read here unless a dispatch read it first)
+    uint64_t gen = 0;              // (its pipeline's generation when queued: pipe_gen)
     bool sky = false;              // (the sky eye fix: a writer of a grid of view rays, by structure)
     // (the sky eye fix: a stereo pipeline whose twin was published, read for a sky at its eye's screen UV: `pso` then
     // a graphics pipeline, cs empty)

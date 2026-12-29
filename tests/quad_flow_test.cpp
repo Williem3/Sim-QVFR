@@ -8,11 +8,14 @@
 #include "../src/games/adapter.h"
 #include "../src/games/ace/game.h"
 #include "../src/quad/frame_records.h"
+#include "engine/d3d12_multiview.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -27,17 +30,58 @@ using Microsoft::WRL::ComPtr;
 // was, before ACE's QVFR became the API path): the fake frames below push their records, the composition takes them.
 simqvfr::FrameRecords<simqvfr::Views4Frame> records{0, 3};  // none in flight, a backlog of 3 at most
 void views4_push_frame(const simqvfr::Views4Frame& frame) { records.push(frame); }
+// ACE's focus images on the API path (replay_compose): `have` an image (green, both eyes side by side) with `serial`,
+// the frame's shares `fx` x `fy` (eye_region).
+struct FakeFocusImages final : simqvfr::FocusImages {
+    ID3D12Resource* image = nullptr;
+    bool have = false;
+    uint64_t serial = 1;
+    float fx = 1, fy = 1;
+    void early(const simqvfr::FocusImagesStart&) override {}
+    bool start(const simqvfr::FocusImagesStart&) override { return true; }
+    void frame_end() override {}
+    void set_gaze(const float (&)[2][2]) override {}
+    void set_size(double, double, double) override {}
+    void set_box(double, double) override {}
+    void set_eye_scale(double) override {}
+    void set_stock(bool) override {}
+    void set_eye_texture_match(double, double) override {}
+    bool focus_image(simqvfr::FocusImage& out) override {
+        if (!have || !image) return false;
+        out = {};
+        out.image = image;
+        out.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        out.box = out.boxY = 0.2;
+        out.serial = serial;
+        return true;
+    }
+    bool eye_region(float& x, float& y) override {
+        x = fx, y = fy;
+        return fx < 1 || fy < 1;
+    }
+    void eye_allow(bool) override {}
+    void gpu_scope(bool) override {}
+    bool census(unsigned) override { return false; }
+    void set_live_diag(unsigned) override {}
+    void set_dlss_presets(int, int) override {}
+    bool dlss_state(simqvfr::FocusDlssState&) override { return false; }
+};
+FakeFocusImages fakeFocus;
+bool fakeFocusOn = false;
 class FakeViews4Game final : public simqvfr::games::GameAdapter {
 public:
-    const simqvfr::games::GameInfo* info() const override { return &ace::kGame; }
-    bool qvfr_start(const simqvfr::games::QvfrStart&) override { return true; }
-    void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
-    bool qvfr_take_frame(simqvfr::Views4Frame& frame) override { return records.take(frame); }
-    bool qvfr_latest_frame(simqvfr::Views4Frame& frame) override { return records.latest(frame); }
-    void qvfr_set_live_layout(const simqvfr::Views4Layout&) override {}
-    void qvfr_set_live(double, double, double, bool) override {}
-    bool qvfr_dlss_held() override { return false; }
-    void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override { render[0] = render[1] = output[0] = output[1] = 0; }
+  simqvfr::FocusImages* focus_images() override { return fakeFocusOn ? &fakeFocus : nullptr; }
+  const simqvfr::games::GameInfo* info() const override { return &ace::kGame; }
+  bool qvfr_start(const simqvfr::games::QvfrStart&) override { return true; }
+  void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
+  bool qvfr_take_frame(simqvfr::Views4Frame& frame) override { return records.take(frame); }
+  bool qvfr_latest_frame(simqvfr::Views4Frame& frame) override { return records.latest(frame); }
+  void qvfr_set_live_layout(const simqvfr::Views4Layout&) override {}
+  void qvfr_set_live(double, double, double, bool) override {}
+  bool qvfr_dlss_held() override { return false; }
+  void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
+      render[0] = render[1] = output[0] = output[1] = 0;
+  }
     void qvfr_note_views(const XrView*, uint32_t) override {}
     void qvfr_frame_end() override {}
 };
@@ -192,7 +236,9 @@ XrResult XRAPI_CALL fakeAcquire(XrSwapchain h, const XrSwapchainImageAcquireInfo
     return XR_SUCCESS;
 }
 
+XrSwapchain timeoutChain = XR_NULL_HANDLE;  // (a chain whose image waits time out: an output wait that times out)
 XrResult XRAPI_CALL fakeWaitImage(XrSwapchain h, const XrSwapchainImageWaitInfo*) {
+    if (h && h == timeoutChain) return XR_TIMEOUT_EXPIRED;
     return chain_of(h) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
 }
 
@@ -518,6 +564,395 @@ std::vector<uint8_t> read_back(ID3D12Resource* image, UINT& pitch) {
     buffer->Unmap(0, nullptr);
     pitch = fp.Footprint.RowPitch;
     return data;
+}
+
+// Fake ACE on the API path (replay_compose): its two eyes drawn packed at `liveW` x `liveH` (eye e at e x liveW; 0: the
+// launch size, each eye its half), red and blue over magenta; submitted with its launch-size rects and a depth info
+// chained, as ACE does. `release` false: an xrEndFrame without a new release of its image.
+XrCompositionLayerDepthInfoKHR aceDepth[2] = {{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+                                              {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
+XrResult game_api_frame(XrSwapchain chain, uint32_t eyeW, uint32_t eyeH, uint32_t liveW, uint32_t liveH,
+                        bool release = true, const std::function<void(ID3D12Resource*)>& afterAcquire = {}) {
+    using namespace simqvfr;
+    using namespace simqvfr::layer;
+    XrFrameState state{XR_TYPE_FRAME_STATE};
+    layerWaitFrame(nullptr, nullptr, &state);
+    layerBeginFrame(nullptr, nullptr);
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t count = 0;
+    XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+    locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    XrViewState viewState{XR_TYPE_VIEW_STATE};
+    layerLocateViews(nullptr, &locate, &viewState, 2, &count, views);
+    if (release) {
+        uint32_t index = 0;
+        layerAcquireSwapchainImage(chain, nullptr, &index);
+        if (afterAcquire) afterAcquire(chain_of(chain)->images[index].Get());  // (the core's final pass, as it tags)
+        const float magenta[4] = {1, 0, 1, 1}, colors[2][4] = {{1, 0, 0, 1}, {0, 0, 1, 1}};
+        D3D12_RENDER_TARGET_VIEW_DESC v = {};
+        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        gpu.device->CreateRenderTargetView(chain_of(chain)->images[index].Get(), &v, rtv);
+        gpu.list->ClearRenderTargetView(rtv, magenta, 0, nullptr);
+        const LONG w = static_cast<LONG>(liveW ? liveW : eyeW), h = static_cast<LONG>(liveH ? liveH : eyeH);
+        for (int e = 0; e < 2; ++e) {
+            const D3D12_RECT rect{e * w, 0, e * w + w, h};
+            gpu.list->ClearRenderTargetView(rtv, colors[e], 1, &rect);
+        }
+        gpu.flush();
+        layerReleaseSwapchainImage(chain, nullptr);
+    }
+    XrCompositionLayerProjectionView pv[2];
+    for (int e = 0; e < 2; ++e) {
+        pv[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        pv[e].next = &aceDepth[e];
+        pv[e].pose = views[e].pose;
+        pv[e].fov = views[e].fov;
+        pv[e].subImage = {
+            chain, {{static_cast<int32_t>(e * eyeW), 0}, {static_cast<int32_t>(eyeW), static_cast<int32_t>(eyeH)}}, 0};
+    }
+    XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    layer.viewCount = 2;
+    layer.views = pv;
+    const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer)};
+    XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+    end.displayTime = state.predictedDisplayTime;
+    end.layerCount = 1;
+    end.layers = layers;
+    return layerEndFrame(nullptr, &end);
+}
+
+std::string read_log(const std::wstring& path) {
+    std::string logged;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        char buffer[4096];
+        for (size_t n; (n = fread(buffer, 1, sizeof(buffer), f)) > 0;) logged.append(buffer, n);
+        fclose(f);
+    }
+    return logged;
+}
+size_t log_hits(const std::wstring& path, const char* text) {
+    const std::string logged = read_log(path);
+    size_t n = 0;
+    for (size_t at = logged.find(text); at != std::string::npos; at = logged.find(text, at + 1)) ++n;
+    return n;
+}
+
+// The API path's frames not composed while ACE's eyes are drawn below their launch size (quad/live_tag.h): sent at the
+// image's live tag (eye e at e x the live width, no depth info), or with no focus image the eyes composed alone; with
+// no tag (live eyes off) everything as before.
+void replay_uncomposed_checks(const std::function<void(bool, const char*)>& check, const std::wstring& logPath) {
+    using namespace simqvfr;
+    using namespace simqvfr::layer;
+    {  // the earlier chains' adoption undone, as xrDestroySwapchain does
+        std::lock_guard guard(quad.mutex);
+        quad.compositor.shutdown();
+        quad.appChain = quad.outChain = XR_NULL_HANDLE;
+        quad.appImages.clear();
+        quad.outImages.clear();
+        quad.outDensity = {};
+        quad.composed = quad.fallbacks = 0;
+        quad.v4Composed = quad.v4FovValid = false;
+        quad.v4Tag = {};
+    }
+    experiment.views4 = experiment.views4Compose = experiment.gaze = false;
+    experiment.replayCompose = true;
+    experiment.focusLayer = 0;
+    experiment.fixedOutput = false;
+    experiment.feather = 0.0;
+    experiment.border = false;
+    fakeFocusOn = true;
+    // ACE's eye chain at the size it is offered on this path (the adoption matches its shape).
+    XrViewConfigurationView offered[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+    uint32_t viewCount = 0;
+    layerEnumerateViewConfigurationViews(nullptr, 0, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &viewCount, offered);
+    const uint32_t eyeW = offered[0].recommendedImageRectWidth, eyeH = offered[0].recommendedImageRectHeight;
+    std::printf("     uncomposed: ACE offered %ux%u per eye\n", eyeW, eyeH);
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    ci.format = kFormat;
+    ci.sampleCount = ci.faceCount = ci.arraySize = ci.mipCount = 1;
+    ci.width = 2 * eyeW;
+    ci.height = eyeH;
+    XrSwapchain ace = XR_NULL_HANDLE;
+    layerCreateSwapchain(nullptr, &ci, &ace);
+    XrSwapchainImageD3D12KHR images[3] = {};
+    for (auto& i : images) i.type = XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR;
+    uint32_t count = 0;
+    layerEnumerateSwapchainImages(ace, 3, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images));
+    // The focus image: green, both eyes side by side.
+    ComPtr<ID3D12Resource> focusTex;
+    {
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = 64;
+        d.Height = 32;
+        d.DepthOrArraySize = d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        d.SampleDesc.Count = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                            nullptr, IID_PPV_ARGS(&focusTex));
+        D3D12_RENDER_TARGET_VIEW_DESC v = {};
+        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        gpu.device->CreateRenderTargetView(focusTex.Get(), &v, rtv);
+        const float green[4] = {0, 1, 0, 1};
+        gpu.list->ClearRenderTargetView(rtv, green, 0, nullptr);
+        gpu.flush();
+    }
+    fakeFocus.image = focusTex.Get();
+    const bool adopted = quad.appChain == ace && quad.outChain != XR_NULL_HANDLE && focusTex && eyeW > 64 && eyeH > 64;
+    check(adopted, "uncomposed: ACE's API-path chain adopted, our output chain made");
+    if (!adopted) {
+        fakeFocusOn = false;
+        experiment.replayCompose = false;
+        return;
+    }
+    const LiveTag none{}, at60{48, 48, eyeW, eyeH, true}, at67{64, 64, eyeW, eyeH, true}, whole{0, 0, eyeW, eyeH, true};
+    const auto rect_is = [](int v, int32_t x, int32_t w, int32_t h) {
+        const XrRect2Di& r = rt.submittedViews[v].subImage.imageRect;
+        return r.offset.x == x && r.offset.y == 0 && r.extent.width == w && r.extent.height == h;
+    };
+    const auto ace_as_given = [&](bool depth) {  // ACE's layer: its chain, its launch-size rects
+        return rt.submittedChain == ace && rect_is(0, 0, eyeW, eyeH) && rect_is(1, eyeW, eyeW, eyeH) &&
+               (rt.submittedViews[0].next == (depth ? &aceDepth[0] : nullptr));
+    };
+    const auto ace_at_tag = [&](uint32_t w, uint32_t h) {
+        return rt.submittedChain == ace && rect_is(0, 0, w, h) && rect_is(1, w, w, h) &&
+               rt.submittedViews[0].next == nullptr && rt.submittedViews[1].next == nullptr;
+    };
+    // The output's pixel at (uu, vv) of eye e's composed extent.
+    const auto out_px = [&](int e, double uu, double vv, uint8_t (&rgb)[3]) {
+        FakeChain& oc = output_chain(quad.outChain, "uncomposed pixels");
+        UINT pitch = 0;
+        const auto px = read_back(oc.images[rt.submittedImage].Get(), pitch);
+        const uint32_t outEyeW = quad.outDensity.eyeW ? quad.outDensity.eyeW : kNativeW;
+        const UINT x = static_cast<UINT>(e * outEyeW + uu * quad.v4Extent[e].width),
+                   y = static_cast<UINT>(vv * quad.v4Extent[e].height);
+        std::memcpy(rgb, &px[y * pitch + x * 4], 3);
+    };
+    const auto is = [](const uint8_t (&c)[3], uint8_t r, uint8_t g, uint8_t b) {
+        return c[0] == r && c[1] == g && c[2] == b;
+    };
+    uint64_t serial = 100;
+
+    // Live eyes off (no tag): no focus image, ACE's layer exactly as it gave it.
+    views4_live_tag_for_tests(true, none);
+    fakeFocus.have = false;
+    fakeFocus.fx = fakeFocus.fy = 1;
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool offAsGiven = ace_as_given(true);
+    std::printf("quad flow gate uncomposed live-off: ACE's layer as given %d -> %s\n", offAsGiven ? 1 : 0,
+                offAsGiven ? "PASS" : "CHECK");
+    check(offAsGiven, "uncomposed: live eyes off, ACE's layer as it gave it (its rects, its depth info)");
+
+    // No focus image at 60 %: the eyes composed alone, each read by the tag (eye 0 all red, eye 1 all blue).
+    views4_live_tag_for_tests(true, at60);
+    fakeFocus.fx = 0.5f, fakeFocus.fy = 0.6f;
+    const size_t aloneLines = log_hits(logPath, "replay compose: eyes alone (no focus image this frame)");
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    uint8_t c0[3] = {}, c0r[3] = {}, c1[3] = {}, c1l[3] = {};
+    const bool aloneOut = rt.submittedChain == quad.outChain;
+    if (aloneOut) {
+        out_px(0, 0.5, 0.5, c0), out_px(0, 0.97, 0.5, c0r), out_px(1, 0.5, 0.5, c1), out_px(1, 0.03, 0.5, c1l);
+    }
+    const XrRect2Di aloneRect = rt.submittedViews[0].subImage.imageRect;
+    const bool aloneOk = aloneOut && is(c0, 255, 0, 0) && is(c0r, 255, 0, 0) && is(c1, 0, 0, 255) &&
+                         is(c1l, 0, 0, 255) &&
+                         log_hits(logPath, "replay compose: eyes alone (no focus image this frame)") > aloneLines;
+    std::printf(
+        "quad flow gate uncomposed no-focus-60: our output %d, eye 0 %u,%u,%u right %u,%u,%u, eye 1 %u,%u,%u "
+        "left %u,%u,%u -> %s\n",
+        aloneOut ? 1 : 0, c0[0], c0[1], c0[2], c0r[0], c0r[1], c0r[2], c1[0], c1[1], c1[2], c1l[0], c1l[1], c1l[2],
+        aloneOk ? "PASS" : "CHECK");
+    check(aloneOk, "uncomposed: no focus image at 60 %: the eyes composed alone, each its own region");
+    views4_live_tag_for_tests(true, none);
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool bugShows = ace_as_given(true);  // (both eyes small in the left one: the fault without the tag)
+    std::printf(
+        "quad flow gate uncomposed no-focus-60 control: no tag, ACE's launch rects over a packed image %d -> "
+        "%s\n",
+        bugShows ? 1 : 0, bugShows ? "FAIL as it must" : "CHECK");
+
+    // Faded and back: a held image fades out (the eyes alone), a new one composes again and ends the run in one line.
+    views4_live_tag_for_tests(true, at60);
+    fakeFocus.have = true;
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool firstComposed = rt.submittedChain == quad.outChain && !quad.v4EyesAlone;
+    const XrRect2Di composedRect = rt.submittedViews[0].subImage.imageRect;
+    const XrFovf composedFov = rt.submittedViews[0].fov;
+    for (int i = 0; i < 8; ++i) game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool fadedAlone = rt.submittedChain == quad.outChain && quad.v4EyesAlone;
+    const XrFovf aloneFov = rt.submittedViews[0].fov;
+    const size_t runLines = log_hits(logPath, "(the focus faded out): ACE's eyes at 48x48, composed alone");
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool back = rt.submittedChain == quad.outChain && !quad.v4EyesAlone;
+    const bool runLine = log_hits(logPath, "(the focus faded out): ACE's eyes at 48x48, composed alone") > runLines;
+    const bool fadeOk = firstComposed && fadedAlone && back && runLine;
+    std::printf("quad flow gate uncomposed faded: composed %d, faded out alone %d, back %d, run line %d -> %s\n",
+                firstComposed ? 1 : 0, fadedAlone ? 1 : 0, back ? 1 : 0, runLine ? 1 : 0, fadeOk ? "PASS" : "CHECK");
+    check(fadeOk, "uncomposed: faded out, the eyes alone; a new image composes again, the run said once");
+    // Crop padding: the eyes alone go out as composed frames do (the same rect, the same FOV over it).
+    const bool padOk = std::memcmp(&aloneRect, &composedRect, sizeof(aloneRect)) == 0 &&
+                       std::memcmp(&aloneFov, &composedFov, sizeof(aloneFov)) == 0;
+    std::printf(
+        "quad flow gate uncomposed padding: eyes alone rect %d,%d %dx%d, composed %d,%d %dx%d, same FOV %d -> "
+        "%s\n",
+        aloneRect.offset.x, aloneRect.offset.y, aloneRect.extent.width, aloneRect.extent.height, composedRect.offset.x,
+        composedRect.offset.y, composedRect.extent.width, composedRect.extent.height,
+        std::memcmp(&aloneFov, &composedFov, sizeof(aloneFov)) == 0 ? 1 : 0, padOk ? "PASS" : "CHECK");
+    check(padOk, "uncomposed: the eyes alone keep the composed frames' rect and FOV (the crop's padding)");
+
+    // Output wait timed out: ACE's layer at the tag (eye e at e x 48, no depth info), with a focus image and without.
+    timeoutChain = quad.outChain;
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool timedComposed = ace_at_tag(48, 48);
+    fakeFocus.have = false;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    const bool timedAlone = ace_at_tag(48, 48);
+    timeoutChain = XR_NULL_HANDLE;
+    // End without release: the tag kept from the last release.
+    game_api_frame(ace, eyeW, eyeH, 48, 48, false);
+    const bool noRelease = ace_at_tag(48, 48);
+    fakeFocus.have = true;
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);  // (composed: the runs end, their lines said)
+    const bool timedLine =
+        log_hits(logPath, "frame(s) without focus views (output wait timed out): ACE's eyes at 48x48") > 0;
+    const bool endLine =
+        log_hits(logPath, "frame(s) without focus views (an xrEndFrame without a new release): ACE's eyes at 48x48") >
+        0;
+    const bool waitOk = timedComposed && timedAlone && noRelease && timedLine && endLine;
+    std::printf(
+        "quad flow gate uncomposed wait-and-end: timed out composed %d, alone %d, end without release %d, "
+        "lines %d %d -> %s\n",
+        timedComposed ? 1 : 0, timedAlone ? 1 : 0, noRelease ? 1 : 0, timedLine ? 1 : 0, endLine ? 1 : 0,
+        waitOk ? "PASS" : "CHECK");
+    check(waitOk, "uncomposed: an output wait timed out or an end without release: ACE's layer at the live tag");
+
+    // A loading image drawn whole while live is asked: tagged at the launch size, ACE's layer as given.
+    views4_live_tag_for_tests(true, whole);
+    fakeFocus.have = false;
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool loadingOk = ace_as_given(true);
+    std::printf("quad flow gate uncomposed loading: drawn whole, ACE's layer as given %d -> %s\n", loadingOk ? 1 : 0,
+                loadingOk ? "PASS" : "CHECK");
+    check(loadingOk, "uncomposed: a loading image drawn whole while live is asked goes out whole");
+
+    // The share changed while an old focus image is held: the eyes read by the image's tag (64), not the frame's
+    // shares (48): eye 1's left edge blue. Control: without the tag, eye 0's red there.
+    fakeFocus.have = true;
+    fakeFocus.fx = 0.5f, fakeFocus.fy = 0.6f;
+    views4_live_tag_for_tests(true, at67);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 64, 64);
+    uint8_t heldEdge[3] = {}, untagged[3] = {};
+    const bool heldOut = rt.submittedChain == quad.outChain;
+    if (heldOut) out_px(1, 0.03, 0.5, heldEdge);
+    views4_live_tag_for_tests(true, none);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 64, 64);
+    if (rt.submittedChain == quad.outChain) out_px(1, 0.03, 0.5, untagged);
+    const bool heldOk = heldOut && is(heldEdge, 0, 0, 255);
+    std::printf("quad flow gate uncomposed share-changed: eye 1 left edge %u,%u,%u -> %s\n", heldEdge[0], heldEdge[1],
+                heldEdge[2], heldOk ? "PASS" : "CHECK");
+    check(heldOk, "uncomposed: a held focus image with a changed share: the eyes read by the image's tag");
+    std::printf("quad flow gate uncomposed share-changed control: the frame's shares, eye 1 left edge %u,%u,%u -> %s\n",
+                untagged[0], untagged[1], untagged[2], is(untagged, 255, 0, 0) ? "FAIL as it must" : "CHECK");
+
+    // Live off identical: a tag at the frame's own shares composes the same bytes as no tag.
+    views4_live_tag_for_tests(true, at60);
+    fakeFocus.fx = at60.fx(), fakeFocus.fy = at60.fy();
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    UINT pitchA = 0, pitchB = 0;
+    std::vector<uint8_t> tagged, plain;
+    if (rt.submittedChain == quad.outChain)
+        tagged = read_back(output_chain(quad.outChain, "uncomposed same").images[rt.submittedImage].Get(), pitchA);
+    views4_live_tag_for_tests(true, none);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 48);
+    if (rt.submittedChain == quad.outChain)
+        plain = read_back(output_chain(quad.outChain, "uncomposed same").images[rt.submittedImage].Get(), pitchB);
+    const bool sameOk = !tagged.empty() && tagged == plain;
+    std::printf("quad flow gate uncomposed same-shares: %zu bytes, identical %d -> %s\n", tagged.size(), sameOk ? 1 : 0,
+                sameOk ? "PASS" : "CHECK");
+    check(sameOk, "uncomposed: the tag at the frame's own shares composes the same bytes as before");
+
+    // A launch-size tag with the frame's shares below 1 on a composed frame: the frame's shares, as before (the same
+    // bytes as no tag at all).
+    fakeFocus.fx = 0.6f, fakeFocus.fy = 0.6f;
+    views4_live_tag_for_tests(true, whole);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 43);
+    std::vector<uint8_t> launchTagged, untaggedBytes;
+    if (rt.submittedChain == quad.outChain)
+        launchTagged = read_back(output_chain(quad.outChain, "launch tag").images[rt.submittedImage].Get(), pitchA);
+    views4_live_tag_for_tests(true, none);
+    fakeFocus.serial = ++serial;
+    game_api_frame(ace, eyeW, eyeH, 48, 43);
+    if (rt.submittedChain == quad.outChain)
+        untaggedBytes = read_back(output_chain(quad.outChain, "launch tag").images[rt.submittedImage].Get(), pitchB);
+    const bool launchOk = !launchTagged.empty() && launchTagged == untaggedBytes;
+    std::printf("quad flow gate uncomposed launch-tag: shares 0.6 x 0.6, the same bytes as no tag %d -> %s\n",
+                launchOk ? 1 : 0, launchOk ? "PASS" : "CHECK");
+    check(launchOk, "uncomposed: a launch-size tag never overrides the frame's shares on a composed frame");
+
+    // The core's own tag (mv12::image_live_tag) through the layer's acquire: set by "its final pass" after ACE's
+    // acquire, no focus image: the eyes alone. Set before the acquire (an earlier frame's) and the image drawn whole:
+    // not trusted, ACE's layer as given. Control: the core's rules off: the old tag trusted over the whole image.
+    views4_live_tag_for_tests(false, none);
+    fakeFocus.have = false;
+    const auto tagNow = [&](ID3D12Resource* img) { mv12::image_live_tag_set_for_tests(img, 48, 48, eyeW, eyeH); };
+    game_api_frame(ace, eyeW, eyeH, 48, 48, true, tagNow);
+    const bool coreAlone = rt.submittedChain == quad.outChain && quad.v4EyesAlone;
+    for (auto& img : chain_of(ace)->images) mv12::image_live_tag_set_for_tests(img.Get(), 48, 48, eyeW, eyeH);
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool coreOld = ace_as_given(true);
+    std::printf(
+        "quad flow gate uncomposed core-tag: after the acquire, eyes alone %d; an earlier frame's over a "
+        "whole image, ACE's layer as given %d -> %s\n",
+        coreAlone ? 1 : 0, coreOld ? 1 : 0, coreAlone && coreOld ? "PASS" : "CHECK");
+    check(coreAlone && coreOld, "uncomposed: the core's tag trusted only from this frame's final pass");
+    // The log says whether the fix is at work: a trusted tag used once, releases without one counted by why.
+    const bool atWork =
+        log_hits(logPath, "replay compose: live tag: a trusted tag used (48x48") == 1 &&
+        log_hits(logPath, "without a trusted live tag at release") > 0 &&
+        log_hits(logPath, "set before this acquire 1,") + log_hits(logPath, "set before this acquire 1 ") > 0;
+    std::printf("quad flow gate uncomposed at-work lines: %d -> %s\n", atWork ? 1 : 0, atWork ? "PASS" : "CHECK");
+    check(atWork, "uncomposed: the log says the fix is at work, and why a release had no trusted tag");
+    mv12::live_tag_rules_for_tests(true);
+    for (auto& img : chain_of(ace)->images) mv12::image_live_tag_set_for_tests(img.Get(), 48, 48, eyeW, eyeH);
+    game_api_frame(ace, eyeW, eyeH, 0, 0);
+    const bool oldCropped = rt.submittedChain == quad.outChain && quad.v4EyesAlone;
+    mv12::live_tag_rules_for_tests(false);
+    std::printf(
+        "quad flow gate uncomposed core-tag control: rules off, a whole image cropped to the old tag %d -> %s\n",
+        oldCropped ? 1 : 0, oldCropped ? "FAIL as it must" : "CHECK");
+    for (auto& img : chain_of(ace)->images) mv12::image_tag_acquired(img.Get());
+    check(rt.violations == 0, "uncomposed: runtime rules held");
+
+    views4_live_tag_for_tests(false, none);
+    fakeFocusOn = false;
+    fakeFocus.image = nullptr;
+    experiment.replayCompose = false;
+    {
+        std::lock_guard guard(quad.mutex);
+        quad.compositor.shutdown();
+        quad.appChain = quad.outChain = XR_NULL_HANDLE;
+        quad.appImages.clear();
+        quad.outImages.clear();
+        quad.outDensity = {};
+        quad.v4Composed = quad.v4FovValid = false;
+        quad.v4Tag = {};
+    }
 }
 
 }  // namespace
@@ -1229,6 +1664,7 @@ int SIM_QVFR_TEST_MAIN() {
                   !gazeThread.thread.joinable(),
               "gaze thread: without ACE syncing actions, looked up inline as before (no thread started)");
     }
+    replay_uncomposed_checks(check, logPath);
     {
         // The submission's trace (layer/submit_trace.cpp), under everything else: the compensator below is named, a
         // frame's shape is logged once with each layer's space (the game's LOCAL, our VIEW), a new shape again.

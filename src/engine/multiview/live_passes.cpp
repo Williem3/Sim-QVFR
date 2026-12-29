@@ -27,6 +27,128 @@ std::atomic<uint64_t> liveCutDispatches{0}, liveRectClears{0};
 SRWLOCK liveWriterLock = SRWLOCK_INIT;
 std::unordered_map<const ListState*, LiveWriter> liveLastDispatch;
 std::unordered_map<ID3D12Resource*, LiveWriter> liveWrittenBy;
+// (kLiveMipFiner) the view SRV t<reg> space<space> of the bound compute tables names; false: not found.
+bool live_finer_view(const ListState& s, uint32_t space, uint32_t reg, ViewRec& out) {
+    const std::shared_ptr<const RootShape> shape = s.computeRoot ? shape_of(s.computeRoot) : nullptr;
+    const UINT step = viewStep.load(std::memory_order_relaxed);
+    for (size_t i = 0; shape && step && i < shape->params.size() && i < 64; ++i) {
+        uint32_t at = 0;
+        const TableShape& t = shape->params[i];
+        if (t.table && s.computeTables[i] && srv_descriptor(t, space, reg, at) &&
+            census_descriptor(s.computeTables[i] + UINT64{at} * step, out))
+            return out.resource && out.kind == 1;
+    }
+    return false;
+}
+std::atomic<uint64_t> liveFinerDispatches{0};
+// The metering pass's last k (0 included) and the region it was for (a pass with FINER ops on another list takes it
+// there).
+std::mutex liveFinerLastLock;
+uint64_t liveFinerLastPack = 0, liveFinerLastShader = 0;
+uint32_t liveFinerLastK = 0;
+void live_finer_note(uint64_t shader, const LiveEyes& le, uint32_t k) {
+    std::lock_guard<std::mutex> g(liveFinerLastLock);
+    liveFinerLastPack = live_pack(le), liveFinerLastShader = shader, liveFinerLastK = k;
+}
+// A pass with FINER ops while the list has no k of its own (its metering pass recorded on another list, or not this
+// frame): the metering pass's last k at the same region, else 0 (each said once a shader, region and answer).
+uint32_t live_finer_other_list(const LivePlan& plan, const LiveEyes& le) {
+    uint64_t lastPack = 0, lastShader = 0;
+    uint32_t lastK = 0;
+    {
+        std::lock_guard<std::mutex> g(liveFinerLastLock);
+        lastPack = liveFinerLastPack, lastShader = liveFinerLastShader, lastK = liveFinerLastK;
+    }
+    bool same = false;
+    const uint32_t k = live_finer_fallback(live_pack(le), lastPack, lastK, same);
+    if (!lastK) return 0;  // (no metering pass used a finer mip: as before, nothing to say)
+    static std::mutex saidLock;
+    static std::unordered_set<uint64_t> saidOther;
+    const uint64_t key = (plan.shader * 0x9E3779B97F4A7C15ull) ^ live_pack(le) ^ (uint64_t{k} << 60);
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> g(saidLock);
+        first = saidOther.size() < 64 && saidOther.insert(key).second;
+    }
+    if (first && same)
+        logf(
+            "d3d12 multiview: live eyes: finer mip: cs %016llx: its FINER ops on a list with no metering pass: k %u "
+            "of cs %016llx at the same region %ux%u",
+            static_cast<unsigned long long>(plan.shader), k, static_cast<unsigned long long>(lastShader), le.w, le.h);
+    else if (first)
+        logf(
+            "d3d12 multiview: live eyes: finer mip: cs %016llx: its FINER ops at k 0 on a list with no metering pass, "
+            "region %ux%u, while cs %016llx last metered k %u at another region: its values as SCALE's (a count that "
+            "doesn't match its histogram)",
+            static_cast<unsigned long long>(plan.shader), le.w, le.h, static_cast<unsigned long long>(lastShader),
+            lastK);
+    return k;
+}
+// A metering pass (its plan has a MIP_FINER rule) while live: the list's k (live_finer_k) set for the FINER ops of its
+// constants and the ones after it, and its groups over the region at the finer level. False: k 0 (the cut as before).
+// One line a shader, region and answer (64 at most).
+bool live_finer_dispatch(ListState& s, const LivePlan& plan, const LiveEyes& le, UINT& x, UINT& y) {
+    s.liveFinerK = 0;
+    s.liveFinerRan = true;
+    const LiveFactors f = live_factors(le.launchW, le.launchH, le.w, le.h);
+    const uint32_t want = live_finer_want(f.fx, f.fy);
+    uint32_t n[3] = {}, level = 0, k = 0, gx = x, gy = y, first = 0, mips = 0;
+    ViewRec v{};
+    const char* why = nullptr;
+    if (!want) {
+        why = "the region is within a mip step of the launch size";
+    } else if (!threads_of(s.gamePso, n) || !n[0] || !n[1]) {
+        why = "its threads aren't known";
+    } else if (!live_finer_view(s, plan.finerSpace, plan.finerSrv, v)) {
+        why = "the SRV its level is read from isn't recorded in its tables";
+    } else if (!v.hasDesc || v.srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) {
+        why = "that SRV isn't a 2D texture view with its desc recorded";
+    } else {
+        first = v.srv.Texture2D.MostDetailedMip;
+        const uint32_t all = v.mips ? v.mips : 1;
+        mips = v.srv.Texture2D.MipLevels == UINT(-1) ? (all > first ? all - first : 0) : v.srv.Texture2D.MipLevels;
+        if (!live_finer_level(x, y, n[0], n[1], v.w, v.h, all, level))
+            why = "its grid covers no level of that texture";
+        else if (!(k = live_finer_k(want, level, first, mips)))
+            why = "the view holds no finer level";
+        else if (!live_finer_groups(n[0], n[1], v.w, v.h, le.launchW, le.launchH, le.w, le.h, level, k, gx, gy))
+            why = "the texture isn't one or two launch eyes";
+    }
+    if (why) k = 0;
+    static std::atomic<uint32_t> finerSaid{0};
+    if (finerSaid.load(std::memory_order_relaxed) < 64) {
+        static std::mutex saidLock;
+        static std::unordered_set<uint64_t> saidKeys;
+        const uint64_t key = (plan.shader * 0x9E3779B97F4A7C15ull) ^ live_pack(le) ^ (uint64_t{k} << 60) ^
+                             reinterpret_cast<uint64_t>(why);
+        bool first1 = false;
+        {
+            std::lock_guard<std::mutex> guard(saidLock);
+            first1 = saidKeys.size() < 64 && saidKeys.insert(key).second;
+            finerSaid.store(static_cast<uint32_t>(saidKeys.size()), std::memory_order_relaxed);
+        }
+        if (first1 && why)
+            logf(
+                "d3d12 multiview: live eyes: finer mip: cs %016llx: region %ux%u of %ux%u, k 0 (%s): its level and "
+                "groups as the region's cut gives them",
+                static_cast<unsigned long long>(plan.shader), le.w, le.h, le.launchW, le.launchH, why);
+        else if (first1)
+            logf(
+                "d3d12 multiview: live eyes: finer mip: cs %016llx: region %ux%u of %ux%u (share %.3f x %.3f), its "
+                "grid at level %u of a %ux%u texture (view mips %u-%u), k %u: read at level %u, groups %ux%u -> "
+                "%ux%u",
+                static_cast<unsigned long long>(plan.shader), le.w, le.h, le.launchW, le.launchH, f.fx, f.fy, level,
+                v.w, v.h, first, first + mips - 1, k, level - k, x, y, gx, gy);
+    }
+    live_finer_note(plan.shader, le, k);  // (k 0 too: another list's FINER ops then take 0 at this region)
+    if (!k) return false;
+    s.liveFinerK = k;
+    liveFinerDispatches.fetch_add(1, std::memory_order_relaxed);
+    if (gx != x || gy != y) liveCutDispatches.fetch_add(1, std::memory_order_relaxed);
+    x = gx;
+    y = gy;
+    return true;
+}
 void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
     LiveEyes le;
     if (!opts.liveEyes || ownCalls || !liveRulesGen.load(std::memory_order_relaxed) || !live_list(s, le)) return;
@@ -40,6 +162,7 @@ void live_dispatch_groups(ListState& s, UINT& x, UINT& y) {
         ReleaseSRWLockExclusive(&liveWriterLock);
     }
     if (!plan || !plan->known || plan->hold || plan->wholeGroups) return;
+    if (plan->finer && live_finer_dispatch(s, *plan, le, x, y)) return;
     uint32_t n[3] = {};
     if (!threads_of(s.gamePso, n)) n[0] = n[1] = 0;  // (not known: by the share)
     uint32_t howX = 0, howY = 0;

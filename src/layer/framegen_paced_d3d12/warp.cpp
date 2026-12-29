@@ -10,13 +10,17 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 #include "layer/framegen_paced/flow.h"
+#include "engine/multiview/framegen_live.h"
 #include "layer/framegen_paced/warp_shader.h"
 #include "log.h"
 
@@ -353,6 +357,21 @@ struct Warp::Impl {
         uint64_t value;
     };
     std::deque<Retired> retired;
+    // Maps of a new size made on the warp maker's thread (set_sizes_by_worker): a pair a slot (the outer view's push
+    // and land maps, the focus view's, the reduced focus inputs).
+    struct SizeSlot {
+        mv12::SizePlan plan;
+        mv12::SizeKey making;  // (with formats, uav, made, due, done, ok: under sizesLock)
+        DXGI_FORMAT formats[2] = {};
+        bool uav[2] = {};
+        Map made[2];
+        bool due = false, done = false, ok = false;
+        std::vector<ID3D12Resource*> old;  // (identity) the pair let go: read no more once it left `retired`
+        bool failSaid = false;
+        uint64_t retryAtMs = 0, retryMs = 5000;  // a pair that couldn't be made: asked again then (doubling)
+    } slots[3];
+    mutable std::mutex sizesLock;
+    bool byWorker = false;
     ComPtr<ID3D12Fence> fence;
     bool sharp = true;
     Faults faults;
@@ -372,6 +391,8 @@ struct Warp::Impl {
     ComPtr<ID3D12PipelineState> graphics_pso(Entry ps, std::initializer_list<DXGI_FORMAT> targets);
     ID3D12PipelineState* warp_pso(DXGI_FORMAT format);
     bool make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav);
+    // Both maps of slot `slot` at w x h: true when in place; false: being made (or not to be made) on the warp maker's.
+    bool sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa, bool ua, DXGI_FORMAT fb, bool ub);
     void to(Map& m, D3D12_RESOURCE_STATES state);
     void flush();
     bool constants(const void* data, UINT bytes, D3D12_GPU_VIRTUAL_ADDRESS& va);
@@ -488,10 +509,8 @@ ID3D12PipelineState* Warp::Impl::warp_pso(DXGI_FORMAT format) {
     return pso.Get();
 }
 
-bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
-    if (m.tex && m.w == w && m.h == h) return true;
-    counts.bytes -= m.bytes;
-    if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still use it
+// A map of ours, w x h, on `dev`: any thread.
+static bool create_map(ID3D12Device* dev, Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
     m = Map{};
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -504,7 +523,8 @@ bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) 
     const D3D12_RESOURCE_STATES state =
         uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&m.tex)))) {
+    if (!dev ||
+        FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&m.tex)))) {
         m = Map{};
         return false;
     }
@@ -513,8 +533,88 @@ bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) 
     m.h = h;
     m.state = state;
     m.bytes = dev->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+    return true;
+}
+
+bool Warp::Impl::make_map(Map& m, UINT w, UINT h, DXGI_FORMAT format, bool uav) {
+    if (m.tex && m.w == w && m.h == h) return true;
+    counts.bytes -= m.bytes;
+    if (m.tex) retired.push_back({std::move(m.tex), kPending});  // a list sent before may still use it
+    if (!create_map(dev.Get(), m, w, h, format, uav)) return false;
     counts.bytes += m.bytes;
     return true;
+}
+
+bool Warp::Impl::sized(int slot, Map& a, Map& b, UINT w, UINT h, DXGI_FORMAT fa, bool ua, DXGI_FORMAT fb, bool ub) {
+    if (!byWorker) return make_map(a, w, h, fa, ua) && make_map(b, w, h, fb, ub);
+    SizeSlot& sl = slots[slot];
+    sl.plan.rule = !faults.sizeRuleOff;
+    const mv12::SizeKey key{w, h, (uint32_t)fa | (uint32_t)fb << 8 | (ua ? 1u << 16 : 0u) | (ub ? 1u << 17 : 0u)};
+    {
+        std::lock_guard lock(sizesLock);
+        if (sl.done) {  // a pair made: in place, the one before let go behind the lists that may read it
+            sl.done = false;
+            if (sl.ok) {
+                for (Map* m : {&a, &b})
+                    if (m->tex) {
+                        sl.old.push_back(m->tex.Get());
+                        counts.bytes -= m->bytes;
+                        retired.push_back({std::move(m->tex), kPending});
+                    }
+                a = std::move(sl.made[0]);
+                b = std::move(sl.made[1]);
+                counts.bytes += a.bytes + b.bytes;
+                sl.made[0] = sl.made[1] = Map{};
+            }
+            if (sl.ok) {
+                sl.retryMs = 5000;
+            } else {
+                sl.retryAtMs = GetTickCount64() + sl.retryMs;
+                sl.retryMs = std::min<uint64_t>(sl.retryMs * 2, 80000);
+            }
+            if (sl.plan.made(sl.making, sl.ok)) {
+                sl.making = sl.plan.to_make();
+                sl.formats[0] = fa, sl.formats[1] = fb, sl.uav[0] = ua, sl.uav[1] = ub;
+                sl.due = true;
+            }
+        }
+    }
+    if (sl.plan.failed() && sl.retryAtMs && GetTickCount64() >= sl.retryAtMs) {  // (a failed size asked again)
+        sl.plan.forget_failed();
+        sl.failSaid = false;
+        sl.retryAtMs = 0;
+    }
+    if (sl.plan.letting_go()) {
+        bool read = false;
+        for (const Retired& r : retired)
+            for (const ID3D12Resource* o : sl.old) read = read || r.tex.Get() == o;
+        if (!read) {
+            sl.plan.freed();
+            sl.old.clear();
+        }
+    }
+    switch (sl.plan.ask(key)) {
+        case mv12::SizePlan::Ask::Use:
+            return a.tex && b.tex;
+        case mv12::SizePlan::Ask::Start: {
+            std::lock_guard lock(sizesLock);
+            sl.making = sl.plan.to_make();
+            sl.formats[0] = fa, sl.formats[1] = fb, sl.uav[0] = ua, sl.uav[1] = ub;
+            sl.due = true;
+            return false;
+        }
+        case mv12::SizePlan::Ask::Making:
+            return false;
+        case mv12::SizePlan::Ask::Failed:
+            if (!std::exchange(sl.failSaid, true))
+                logf(
+                    "framegen paced d3d12: the warp's maps of %u x %u couldn't be made (video memory short): its "
+                    "frames "
+                    "are shown twice until another size is asked (never a lower density)",
+                    w, h);
+            return false;
+    }
+    return false;
 }
 
 void Warp::Impl::to(Map& m, D3D12_RESOURCE_STATES state) {
@@ -790,9 +890,11 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     ViewSource focus = s.focus;
     const ViewSource* views[2] = {&s.outer, &focus};
     uint32_t rw = 0, rh = 0;
-    const bool reduced = count == 2 && reduced_size(s, s.focus, p.reducedMotion.w, p.reducedMotion.h, rw, rh) &&
-                         p.make_map(p.reducedMotion, rw, rh, DXGI_FORMAT_R16G16_FLOAT, false) &&
-                         p.make_map(p.reducedDepth, rw, rh, DXGI_FORMAT_R32_FLOAT, false);
+    const bool reduce = count == 2 && reduced_size(s, s.focus, p.reducedMotion.w, p.reducedMotion.h, rw, rh);
+    const bool reduced = reduce && p.sized(2, p.reducedMotion, p.reducedDepth, rw, rh, DXGI_FORMAT_R16G16_FLOAT, false,
+                                           DXGI_FORMAT_R32_FLOAT, false);
+    if (reduce && !reduced && p.byWorker)
+        return p.fail("the warp's maps of the new size are being made on a thread of its own", Failure::Passing);
     if (reduced) {
         focus.jitter[0] *= (float)p.reducedMotion.w / (float)focus.w;
         focus.jitter[1] *= (float)p.reducedMotion.h / (float)focus.h;
@@ -806,9 +908,12 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     }
     bool made = true;
     for (int v = 0; v < count && made; ++v)
-        made = p.make_map(p.pushMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false) &&
-               p.make_map(p.landMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R32_UINT, true);
-    if (!made) return p.fail("no texture for the push", Failure::Passing);
+        made = p.sized(v, p.pushMap[v], p.landMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false,
+                       DXGI_FORMAT_R32_UINT, true);
+    if (!made)
+        return p.fail(p.byWorker ? "the warp's maps of the new size are being made on a thread of its own"
+                                 : "no texture for the push",
+                      Failure::Passing);
 
     const Head head = w11::head_of(s.pose, s.before);
     if (reduced) {
@@ -933,7 +1038,51 @@ bool Warp::ready_for(ID3D12GraphicsCommandList* list) {
     return SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && ready(device.Get());
 }
 
+void Warp::set_sizes_by_worker(bool on) {
+    impl_->byWorker = on;
+}
+
+bool Warp::sizes_wanted() const {
+    std::lock_guard lock(impl_->sizesLock);
+    for (const Impl::SizeSlot& sl : impl_->slots)
+        if (sl.due && !sl.done) return true;
+    return false;
+}
+
+void Warp::make_sizes() {
+    const std::lock_guard whole(sizesMutex_);  // (first: then this object's state, which release() won't swap meanwhile)
+    Impl& p = *impl_;
+    for (Impl::SizeSlot& sl : p.slots) {
+        mv12::SizeKey key;
+        DXGI_FORMAT f[2];
+        bool uav[2];
+        {
+            std::lock_guard lock(p.sizesLock);
+            if (!sl.due || sl.done) continue;
+            key = sl.making;
+            f[0] = sl.formats[0], f[1] = sl.formats[1], uav[0] = sl.uav[0], uav[1] = sl.uav[1];
+        }
+        Map made[2];
+        const bool ok = create_map(p.dev.Get(), made[0], key.w, key.h, f[0], uav[0]) &&
+                        create_map(p.dev.Get(), made[1], key.w, key.h, f[1], uav[1]);
+        std::lock_guard lock(p.sizesLock);
+        sl.made[0] = ok ? std::move(made[0]) : Map{};
+        sl.made[1] = ok ? std::move(made[1]) : Map{};
+        sl.ok = ok;
+        sl.due = false;
+        sl.done = true;
+    }
+}
+
+int Warp::sizes_alive_for_tests() const {
+    int n = 0;
+    for (const Impl::SizeSlot& sl : impl_->slots) n = std::max(n, sl.plan.alive());
+    return n;
+}
+
 void Warp::release() {
+    const std::lock_guard whole(sizesMutex_);  // (a make in progress finishes first, a few textures)
+    const bool byWorker = impl_->byWorker;
     const bool sharp = impl_->sharp;
     const Faults faults = impl_->faults;
     Stats counts = impl_->counts;
@@ -942,6 +1091,7 @@ void Warp::release() {
     impl_->sharp = sharp;
     impl_->faults = faults;
     impl_->counts = counts;
+    impl_->byWorker = byWorker;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12::warp12

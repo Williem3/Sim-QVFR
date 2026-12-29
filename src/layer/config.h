@@ -11,6 +11,10 @@ namespace simqvfr::layer {
 // config.cpp
 games::GameFeatures game_features();
 LiveSettings read_live(const wchar_t* ini);
+// [experiment] ace_multiview_live_patch_ahead's default: on for ACE (id "ace"), off for every other game.
+inline bool live_patch_ahead_default(const char* gameId) {
+    return gameId && gameId[0] == 'a' && gameId[1] == 'c' && gameId[2] == 'e' && gameId[3] == 0;
+}
 std::wstring restart_keys(const wchar_t* ini, bool views4);
 Views4Sizes views4_sizes(const wchar_t* ini, double focusFraction, double focusFractionY);
 // The scripted size sweep's focus density (percent; 0: the ini's), taken by views4_sizes in place of focus_density.

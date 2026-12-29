@@ -18,6 +18,7 @@ void fg_focus_note(int eye, ID3D12Resource* vectors, ID3D12Resource* depth, uint
 void fg_focus_place(int eye, const float (&origin)[2], const float (&shift)[2]);
 void fg_check_submitted(const void* list, ID3D12Fence* fence, uint64_t value);  // (the vector check's fence)
 void fg_session(ID3D12Device* d);  // (a session's start: the eyes' scale pass made for its device)
+void fg_makers_stop();             // (the ring makers' threads joined: before the session's device changes)
 void fg_focus_after(List* l, int eye, uint64_t frame);
 void fg_focus_shift(int eye, uint64_t frame, const float (&shift)[2]);
 void fg_image(uint64_t gameFrame);

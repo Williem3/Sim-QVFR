@@ -13,10 +13,14 @@
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/frame.h"
+#include "engine/multiview/framegen_live.h"
+#include "engine/multiview/framegen_maker.h"
+#include "engine/multiview/live_eyes.h"
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace simqvfr::mv12 {
@@ -37,6 +41,7 @@ bool fg_shed_check() {
     const bool over = vramOver.load(std::memory_order_relaxed);
     if (over && !fg.shedding) {
         uint64_t bytes = 0;
+        for (FgMaker& m : fgMakers) m.stop();  // (live rings: every size forgotten with the rings)
         for (FgView& v : fg.views)
             for (FgEntry& e : v.ring) {
                 e.tag.made = false;
@@ -232,8 +237,14 @@ const char* fg_scale_refusal(const ListState& s, DXGI_FORMAT srvFormat) {
 
 // A session's start on `d` (start.cpp session): the scale pass's objects (and the vector check's read-back buffer)
 // belong to a device: made again for a new one, its failure said once.
+void fg_makers_stop() {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    for (FgMaker& m : fgMakers) m.stop();
+}
+
 void fg_session(ID3D12Device* d) {
     std::lock_guard<std::mutex> lock(fg.lock);
+    for (FgMaker& m : fgMakers) m.stop();  // (a new session: its eye sizes made again)
     FgScalePass& p = fg.scalePass;
     if (p.device != d || !p.ready) {
         p.root.Reset(), p.pso.Reset(), p.heap.Reset();
@@ -357,6 +368,68 @@ void fg_early() {
             "its focus box's centre read back beside its focus view's (a diagnostic)");
 }
 
+std::atomic<bool> framegenTakesLive{false};
+
+// A copy refused: an eye's by fg_refuse, a focus view's in the focus copies' counters. (under fg.lock)
+void fg_refuse_view(int view, const char* why) {
+    if (view < 2) return fg_refuse(view, false, why);
+    ++fg.refusedOther, ++fg.secRefusedOther;
+    fg.lastRefusal = why;
+}
+
+// Live rings (framegen_maker.h): true when view `view`'s ring (0-1 the eyes, 2-3 the focus views) of w x h, these
+// formats, is in place for this copy; false: no copy this frame (refused and counted: its frame shown twice), the new
+// size made on a thread of its own meanwhile.
+bool fg_live_ring(int view, FgView& v, uint32_t w, uint32_t h, DXGI_FORMAT motion, D3D12_RESOURCE_FLAGS motionFlags,
+                  DXGI_FORMAT depth, DXGI_FORMAT reactive) {
+    FgMaker& m = fgMakers[view];
+    const FgRingFormats f{motion, depth, reactive, motionFlags};
+    const SizeKey key = fg_ring_key(w, h, f);
+    const uint64_t frame = frames.load(std::memory_order_relaxed);
+    const auto leased = [](ID3D12Resource* r) {
+        for (const FgLease& l : fgLeases)
+            if (l.resource.Get() == r && !l.done()) return true;
+        return false;
+    };
+    FgRingSet in;
+    const FgMaker::State st = m.want(key, f, frame, leased, in);
+    if (st == FgMaker::State::Swap) {
+        std::vector<ID3D12Resource*> old;
+        for (int i = 0; i < kFgRing; ++i) {
+            FgEntry& e = v.ring[i];
+            e.tag.made = false;  // (nothing handed from it until copied again)
+            ComPtr<ID3D12Resource>* have[3] = {&e.motion, &e.depth, &e.reactive};
+            ComPtr<ID3D12Resource>* made[3] = {&in.motion[i], &in.depth[i], &in.reactive[i]};
+            for (int k = 0; k < 3; ++k) {
+                if (*have[k]) {
+                    old.push_back(have[k]->Get());
+                    vram_unmade(kVramFramegen, alloc_bytes(device.Get(), (*have[k])->GetDesc()));
+                    bury(std::move(*have[k]));  // (a lease or a list may still read it)
+                }
+                *have[k] = std::move(*made[k]);
+            }
+        }
+        m.let_go(std::move(old), frame + kGraveFrames);
+        if (say(kSayFramegen, 40))
+            logf(
+                "d3d12 multiview: framegen: view %d's ring of %ux%u made on a thread of its own, in place (%d size(s) "
+                "alive)",
+                view, m.current().w, m.current().h, m.alive());
+    }
+    if ((st == FgMaker::State::Swap || st == FgMaker::State::Ready) && m.current() == key) return true;
+    if (st == FgMaker::State::Failed) {
+        if (!std::exchange(m.failSaid, true))
+            logf(
+                "d3d12 multiview: framegen: view %d's ring of %ux%u couldn't be made (video memory short, or D3D12 "
+                "refused): its frames are shown twice until another size is asked (never a lower density)",
+                view, w, h);
+        fg_refuse_view(view, "its ring of this size couldn't be made (the line above)");
+        return false;
+    }
+    fg_refuse_view(view, "its ring of the new size is being made on a thread of its own (frames shown twice)");
+    return false;
+}
+
 void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     if (!opts.framegen || !l || in.eye < 0 || in.eye > 1) return;
     if (ownCalls) {
@@ -377,7 +450,20 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     if (!geometry_now(g) || !g.eyeW || !g.eyeH) return fg_refuse(eye, false, "no eye size yet");
     // The upscaler's input region (its render size: smaller than the eye in an upscaling mode), else the eye's.
     const bool sized = in.sizeGiven && in.inputSize[0] && in.inputSize[1];
-    const uint32_t w = sized ? in.inputSize[0] : g.eyeW, h = sized ? in.inputSize[1] : g.eyeH;
+    const uint32_t launchCopyW = sized ? in.inputSize[0] : g.eyeW, launchCopyH = sized ? in.inputSize[1] : g.eyeH;
+    // Live eyes taken by the engine (set_framegen_takes_live_eyes): the region this list was drawn with, by its share
+    // (the mod hands the game's own launch values; framegen_live.h).
+    const bool takesLive = framegenTakesLive.load(std::memory_order_relaxed);
+    LiveEyes listLive;
+    if (takesLive && opts.liveEyes) {
+        live_list(s, listLive);
+        if (s.liveLatched) listLive = s.live;
+    }
+    const uint32_t noBase[3][2] = {};
+    const float noScale[2] = {1, 1};
+    const FgLiveCopy lc = fg_live_copy(launchCopyW, launchCopyH, noBase, noScale, listLive.launchW, listLive.launchH,
+                                       listLive.w, listLive.h, takesLive);
+    const uint32_t w = lc.w, h = lc.h;
     ID3D12Resource* src[3] = {in.depth, in.motion, in.reactive};
     static const char* kName[3] = {"depth", "vectors", "reactive mask"};
     D3D12_RESOURCE_STATES st[3] = {};
@@ -389,8 +475,8 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
         ID3D12Resource* r = src[i];
         if (!r) continue;
         const D3D12_RESOURCE_DESC d = real_desc(r);
-        base[i][0] = in.basesGiven ? in.inputBase[i][0] : fg_default_base_x(eye, d.Width, w);
-        base[i][1] = in.basesGiven ? in.inputBase[i][1] : 0;
+        base[i][0] = lc.at_x(in.basesGiven ? in.inputBase[i][0] : fg_default_base_x(eye, d.Width, launchCopyW));
+        base[i][1] = lc.at_y(in.basesGiven ? in.inputBase[i][1] : 0);
         const bool ds = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         const focus_ngx::FramegenCopyWay way = focus_ngx::framegen_copy_way(ds, d.SampleDesc.Count, d.Format);
         const char* why = "";
@@ -431,7 +517,11 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     // The game's own FSR (its told vector scale: UV vectors with the render size) made render px by the scale pass;
     // every other arm the plain copy, as before.
     const bool gameFsr = (in.flags & kFocusAaGameFsr) != 0;
-    const FgEyeScale sc = fg_eye_scale(gameFsr, in.motionScale);
+    FgEyeScale sc = fg_eye_scale(gameFsr, in.motionScale);
+    if (sc.convert && lc.live) {  // (uv over the region: its size, as the live periphery tells the game's upscaler)
+        sc.scale[0] = static_cast<float>(sc.scale[0] * lc.fx);
+        sc.scale[1] = static_cast<float>(sc.scale[1] * lc.fy);
+    }
     if (sc.convert) {
         if (const char* no = fg_scale_refusal(s, ours[1])) {
             ++fg.scalePass.refused;
@@ -442,17 +532,30 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
         }
     }
     FgView& v = fg.views[eye];
+    // Live rings: this size's textures made on a thread of their own; until they're there, no copy (shown twice).
+    if (takesLive && !fg_live_ring(eye, v, w, h, sc.convert ? DXGI_FORMAT_R16G16_FLOAT : ours[1],
+                                   sc.convert ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,
+                                   ours[0], src[2] ? ours[2] : DXGI_FORMAT_UNKNOWN))
+        return;
     const int at = fg_entry_for_copy(v);
     if (at < 0) return fg_refuse(eye, false, "every ring entry is leased by the frame generator (none free)");
     FgEntry& e = v.ring[at];
     e.tag.made = false;  // (its textures may be made again below: nothing handed from it until recorded)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const bool motionMade = sc.convert ? fg_texture(e.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest,
-                                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                                       : fg_texture(e.motion, w, h, ours[1], rest);
-    if (!fg_texture(e.depth, w, h, ours[0], rest) || !motionMade ||
-        (src[2] && !fg_texture(e.reactive, w, h, ours[2], rest)))
-        return fg_refuse(eye, false, "a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
+    if (takesLive) {
+        if (src[2] && !e.reactive) {
+            src[2] = nullptr;  // (the ring of this size was made without a mask: none handed until it is again)
+            reactiveWhy = "the ring of this size was made without one";
+        }
+    } else {
+        const bool motionMade = sc.convert ? fg_texture(e.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest,
+                                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                                           : fg_texture(e.motion, w, h, ours[1], rest);
+        if (!fg_texture(e.depth, w, h, ours[0], rest) || !motionMade ||
+            (src[2] && !fg_texture(e.reactive, w, h, ours[2], rest)))
+            return fg_refuse(eye, false,
+                             "a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
+    }
     const D3D12_RESOURCE_DESC dd = real_desc(src[0]);
     if (staged && !fg_texture(fg.stage, static_cast<uint32_t>(dd.Width), dd.Height, fg_stage_format(dd.Format),
                               D3D12_RESOURCE_STATE_COPY_DEST))
@@ -491,9 +594,20 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
             "list's heaps, compute arguments, pipeline and graphics tables put back after",
             eye, sc.scale[0], sc.scale[1], w, h, base[1][0], base[1][1], static_cast<int>(ours[1]));
     }
-    if (!src[2] && e.reactive) {  // (no mask this frame: the entry hands none)
+    if (!src[2] && e.reactive && !takesLive) {  // (no mask this frame: the entry hands none)
         vram_unmade(kVramFramegen, alloc_bytes(device.Get(), e.reactive->GetDesc()));
         bury(std::move(e.reactive));
+    }
+    e.maskHanded = src[2] != nullptr || !takesLive;  // (live rings keep the texture of their size)
+    {
+        FgMaker& m = fgMakers[eye];
+        e.sizeChanged = takesLive && fg_size_switched(m.lastW, m.lastH, w, h);
+        if (e.sizeChanged && say(kSayFramegen, 40))
+            logf(
+                "d3d12 multiview: framegen: eye %d's inputs now %ux%u (were %ux%u): this frame is shown twice, not "
+                "moved (a frame drawn at one size after one at another)",
+                eye, w, h, m.lastW, m.lastH);
+        m.lastW = w, m.lastH = h;
     }
     e.w = w, e.h = h;
     e.tag.made = true;
@@ -736,6 +850,11 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
             return;
         }
     FgView& v = fg.views[2 + eye];
+    // Live rings (live eyes taken): a focus size's ring made on a thread of its own, as the eyes'.
+    const bool takesLive = framegenTakesLive.load(std::memory_order_relaxed);
+    if (takesLive && !fg_live_ring(2 + eye, v, n.w, n.h, n.vectors->GetDesc().Format, D3D12_RESOURCE_FLAG_NONE,
+                                   n.depth->GetDesc().Format, DXGI_FORMAT_UNKNOWN))
+        return;
     const int at = fg_entry_for_copy(v);
     if (at < 0) {
         ++fg.refusedOther, ++fg.secRefusedOther;
@@ -746,7 +865,9 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     e.tag.made = false;  // (its textures may be made again below)
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const DXGI_FORMAT df = n.depth->GetDesc().Format, vf = n.vectors->GetDesc().Format;
-    if (!fg_texture(e.motion, n.w, n.h, vf, rest) || !fg_texture(e.depth, n.w, n.h, df, rest)) {
+    if (takesLive) {
+        // (the ring of this size is in place: fg_live_ring above)
+    } else if (!fg_texture(e.motion, n.w, n.h, vf, rest) || !fg_texture(e.depth, n.w, n.h, df, rest)) {
         ++fg.refusedOther, ++fg.secRefusedOther;
         fg.lastRefusal = "a focus ring texture of ours not made";
         if (say(kSayFramegen, 12))
@@ -766,6 +887,11 @@ void fg_focus_after(List* l, int eye, uint64_t frame) {
     if (e.reactive) {
         vram_unmade(kVramFramegen, alloc_bytes(device.Get(), e.reactive->GetDesc()));
         bury(std::move(e.reactive));
+    }
+    {
+        FgMaker& m = fgMakers[2 + eye];
+        e.sizeChanged = takesLive && fg_size_switched(m.lastW, m.lastH, n.w, n.h);
+        m.lastW = n.w, m.lastH = n.h;
     }
     e.w = n.w, e.h = n.h;
     e.tag.made = true;
@@ -880,6 +1006,22 @@ bool framegen_on() {
     return opts.framegen && is_active();
 }
 
+void set_framegen_takes_live_eyes(bool on) {
+    if (framegenTakesLive.exchange(on) == on) return;
+    {
+        std::lock_guard<std::mutex> lock(fg.lock);
+        for (FgMaker& m : fgMakers) m.stop();  // (the rings' sizes start over either way)
+    }
+    logf("d3d12 multiview: live eyes: frame generation %s",
+         on ? "takes live sizes (the paced D3D12 engine: each eye's inputs copied from its list's region, new sizes "
+              "made "
+              "on a thread of their own)"
+            : "holds the eyes at the launch size again (its inputs at the launch size, as before)");
+}
+bool framegen_takes_live_eyes() {
+    return framegenTakesLive.load(std::memory_order_relaxed);
+}
+
 bool framegen_view(int view, FramegenView& out) {
     out = FramegenView{};
     if (!opts.framegen || view < 0 || view > 3) return false;
@@ -914,7 +1056,8 @@ bool framegen_view(int view, FramegenView& out) {
     }
     out.motion = e.motion.Get();
     out.depth = termsKnown ? e.depth.Get() : nullptr;  // (no terms: no depth, never an assumed near plane)
-    out.reactive = e.reactive.Get();
+    out.reactive = e.maskHanded ? e.reactive.Get() : nullptr;
+    out.sizeChanged = e.sizeChanged;
     out.width = e.w, out.height = e.h;
     out.depthTerms[0] = termsKnown ? terms[0] : 0.0;
     out.depthTerms[1] = termsKnown ? terms[1] : 0.0;

@@ -1,9 +1,10 @@
-// [experiment] ace_multiview_live_patch_ahead (0 by default, live): a live constant patch whose source is in an upload
-// heap (its values can't change between the game's list's start and its call: the CPU wrote them before the
-// submission) recorded in a list of ours run right before the game's list, all its patches under one barrier pair,
-// in place of a barrier pair and a dispatch between the game's draws (each drains the card: live_gpu_cost_test).
-// Everything else stays in place. A recording started with the key off stays in place whole; one started with it on
-// takes our list at its first patch moved (or stays in place when none can be had). The key off costs the counting.
+// [experiment] ace_multiview_live_patch_ahead (live; on by default for ACE, set by the layer; off here until it is set,
+// and for other games): a live constant patch whose source is in an upload heap (its values can't change between the
+// game's list's start and its call: the CPU wrote them before the submission) recorded in a list of ours run right
+// before the game's list, all its patches under one barrier pair, in place of a barrier pair and a dispatch between the
+// game's draws (each drains the card: live_gpu_cost_test). Everything else stays in place. A recording started with the
+// key off stays in place whole; one started with it on takes our list at its first patch moved (or stays in place when
+// none can be had). The key off costs the counting.
 #include "engine/multiview/live_ahead.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/list_hooks.h"
