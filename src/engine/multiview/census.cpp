@@ -2,6 +2,7 @@
 // that feed it.
 #include "engine/multiview/census.h"
 #include "engine/multiview/dispatch_probe.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/tile_wipe.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
@@ -390,6 +391,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         census_samples_say(s, groups);     // (its reads and writes with their sample counts, once a shader)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
+    live_resolve_after(l, s);  // (live eyes: the game's MSAA resolve's output cleared outside the region)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
     if (!s.writesKnown) unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (it may write a room unseen)
     hand_back_after(l, s);

@@ -1,5 +1,6 @@
 // The display tail's textures of ours, and the setup of the post and probe pipelines.
 #include "engine/multiview/display_tail.h"
+#include "engine/d3d12_multiview_live_veil.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -258,24 +259,7 @@ void note_path(ID3D12PipelineState* pso) {
         static_cast<unsigned long long>(h.first), static_cast<unsigned long long>(h.second), was);
 }
 
-constexpr char kVeilResample[] = R"(
-Texture2D<float4> src : register(t0);
-RWTexture2D<float4> dst : register(u0);
-SamplerState lin : register(s0);
-cbuffer C : register(b0) { float4 atlas; float4 e0; float4 e1; float4 inv; float4 size; };
-[numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
-    if (p.x >= (uint)size.x || p.y >= (uint)size.y) return;
-    // (size.zw: the area a target UV spans when not the atlas: a focus texture, the focus views over all of it)
-    float2 t = size.z > 0 ? size.zw : atlas.xy;
-    float2 u = (p + 0.5) / size.xy, uv = u, a = u * t;
-    if (a.y < atlas.w && a.x < 2 * atlas.z) {  // a focus view: the eye's pixel it shows (remap_rows' pixel map)
-        bool r = a.x >= atlas.z;
-        float4 e = r ? e1 : e0;
-        float2 k = r ? inv.zw : inv.xy;
-        uv = (e.yz + (a - float2(e.x, 0)) * k) / atlas.xy;
-    }
-    dst[p] = src.SampleLevel(lin, uv, 0);
-})";
+// (the veil resample: kVeilResample, d3d12_multiview_live_veil.h)
 
 // The slice probe's compare: each row's words of three copies (slice 0 before and after our dispatch, slice 1 after),
 // the differing words counted (R: before != after, slice 0 != slice 1).

@@ -1,5 +1,6 @@
 // The game's pipelines as they are made: compute pipelines noted, the pipeline hooks, a draw's twin looked up.
 #include "engine/multiview/pipelines.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/leave_out.h"
@@ -155,6 +156,7 @@ void msaa_pipe_set(const void* pso, std::shared_ptr<const MsaaPipe> p) {
     const WorkGuard current(pso);
     if (!current.ok) return;
     AcquireSRWLockExclusive(&msaaPipeLock);
+    if (p && p->shape.found) liveResolveKnown.store(true, std::memory_order_relaxed);  // (live_specks: its gate)
     if (p)
         msaaPipes[pso] = std::move(p);
     else

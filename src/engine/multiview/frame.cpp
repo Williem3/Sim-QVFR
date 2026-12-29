@@ -14,6 +14,7 @@
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/shadow_dump.h"
 #include "engine/multiview/dispatch_probe.h"
+#include "engine/multiview/live_specks.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
@@ -403,6 +404,7 @@ void frame(const Geometry& given) {
     live_mirror_frame();  // (the mirror pass's retired objects, the same way)
     lg_frame();           // (live gpu time: the lists whose frames passed read, a line a second)
     dprobe_frame();       // (dispatch probes, a mod's diagnostic: a round once a second, shots handed back)
+    live_specks_frame();  // ([experiment] ace_multiview_live_specks_log: its readbacks' lines)
     std::string why;
     if (!geometry_usable(g, 1.0, 0.0, &why) || !g.focusW || !g.focusH) {
         if (say(kSayGeometry, 4))
