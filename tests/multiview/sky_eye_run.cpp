@@ -556,7 +556,13 @@ struct AceOpts {
     int inFlightAt = -1;      // this frame recorded, the right eye's maps released, then (control) not run
     bool inFlightRun = true;  // (inFlightAt) the recorded frame run after the release
     UINT lower = 0;           // the sky's bindless range's first register
-    bool oneRightView = false;  // (twoMaps) the right eye's second map has no view in the sky's range
+    bool oneRightView = false;
+    bool transOnWriter = false;  // (otherList) the maps made readable at the end of the writers' list, not the sky's
+    bool otherQueue = false;     // (otherList) the writers' list on another direct queue, a fence before the sky's
+    int raceAt = -1;             // this frame the pairs let go between its rows and their copies (the tests' hook)
+    bool copyCpu = false;        // the right maps' views copied from a CPU heap made with no stamps
+    int aliasAt =
+        -1;  // this frame an aliasing barrier naming no resource (any) on the sky's list  // (twoMaps) the right eye's second map has no view in the sky's range
 };
 struct AceRun {
     float rows[2][8] = {};  // the twins' rows at the end
@@ -565,6 +571,7 @@ struct AceRun {
     uint64_t scans = 0;         // the own map's heap scans in the run
     int frames = 0;             // frames drawn
     bool rowsAfterRelease = false;  // (inFlightAt) a slot's rows still held a pair after the release
+    bool rowsAfterRace = false;     // (raceAt) a slot's rows held a pair after that frame
     bool found = false;
     int missDropped = 0;          // (missAt) frames in the 30 after it whose right eye's row was the game's read
     bool remappedBefore = false;  // (missAt) the right eye remapped the frame before it
@@ -724,7 +731,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     const float verts[kVerts * 3] = {-3, -3, 1, 3, -3, 1, -3, 3, 1, 3, -3, 1, 3, 3, 1, -3, 3, 1};
     std::memcpy(m + 2 * kPassBytes + kAceDispatches * kGridBytes, verts, sizeof(verts));
     // Descriptors: each set and dispatch's four UAVs (its table), then each one's two 2D maps as SRVs (the sky's).
-    ComPtr<ID3D12DescriptorHeap> heap, rtvs;
+    ComPtr<ID3D12DescriptorHeap> heap, rtvs, cpuHeap;
     // (the upscales: per set and eye a 182x146 map; its table (the grid's map as SRV, its own as UAV) after the
     // sky's views, then its own SRV for the sky, after those)
     // (per map and per set and eye a table; then the sky's views of them in three blocks, a settings switch moving to
@@ -839,11 +846,38 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
             up_views(0, true);
         }
     }
+    if (ao.copyCpu && kUp) {  // (the right maps' sky views copied in from a CPU heap made with no stamps)
+        mv::view_ages_for_tests(0);
+        const D3D12_DESCRIPTOR_HEAP_DESC cd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kUp * kMaps};
+        r.device->CreateDescriptorHeap(&cd, IID_PPV_ARGS(&cpuHeap));
+        mv::view_ages_for_tests(1);
+        const D3D12_CPU_DESCRIPTOR_HANDLE c0 = cpuHeap->GetCPUDescriptorHandleForHeapStart();
+        for (UINT map = 0; map < kMaps; ++map)
+            for (UINT u = 1; u < kUp; u += 2) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.Format = up_format(map);
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sv.Texture2D.MipLevels = 1;
+                const D3D12_CPU_DESCRIPTOR_HANDLE at{c0.ptr + (map * kUp + u) * inc};
+                r.device->CreateShaderResourceView(upMaps[map * kUp + u].Get(), &sv, at);
+                r.device->CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE{cpu0.ptr + up_srv(0, map, u) * inc}, at,
+                                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+    }
     const D3D12_GPU_DESCRIPTOR_HANDLE srvs{gpu0.ptr + kOut * 4 * inc};
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
     ComPtr<ID3D12CommandAllocator> alloc2;
     ComPtr<ID3D12GraphicsCommandList> list2;
+    ComPtr<ID3D12CommandQueue> queue2;
+    ComPtr<ID3D12Fence> fence2;
+    uint64_t fence2Value = 0;
+    if (ao.otherQueue) {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        r.device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue2));
+        r.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence2));
+    }
     if (ao.otherList) {
         r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2));
         r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr, IID_PPV_ARGS(&list2));
@@ -901,15 +935,6 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                     l->ResourceBarrier(1, &t);
                 }
         }
-        if (ao.otherList) {  // (the writers' list submitted first; the sky's list its own)
-            l->Close();
-            ID3D12CommandList* w[] = {l};
-            r.queue->ExecuteCommandLists(1, w);
-            l = r.list.Get();
-            r.allocator->Reset();
-            l->Reset(r.allocator.Get(), nullptr);
-            l->SetDescriptorHeaps(1, hs);
-        }
         D3D12_RESOURCE_BARRIER b[4] = {};
         // (the upscaled maps: the read ones, and the other eye's beside them where readable at the sky too)
         UINT nb = 0;
@@ -929,7 +954,36 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                 b[i].Transition = {flat[i < 2 ? k : k2][i & 1].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
         }
-        l->ResourceBarrier(nb, b);
+        // (transOnWriter: the other eye's maps made readable on the writers' list, the read ones on the sky's)
+        D3D12_RESOURCE_BARRIER mine[4], theirs[4];
+        UINT nMine = 0, nTheirs = 0;
+        for (UINT i = 0; i < nb; ++i)
+            (ao.transOnWriter && kUp && b[i].Transition.pResource != upMaps[0 * kUp + upRead].Get() &&
+                     (kMaps < 2 || b[i].Transition.pResource != upMaps[1 * kUp + upRead].Get())
+                 ? theirs[nTheirs++]
+                 : mine[nMine++]) = b[i];
+        if (ao.otherList) {  // (the writers' list submitted first; the sky's list its own)
+            if (nTheirs) l->ResourceBarrier(nTheirs, theirs);
+            l->Close();
+            ID3D12CommandList* w[] = {l};
+            if (ao.otherQueue) {  // (on another direct queue, the sky's queue waiting for it)
+                queue2->ExecuteCommandLists(1, w);
+                queue2->Signal(fence2.Get(), ++fence2Value);
+                r.queue->Wait(fence2.Get(), fence2Value);
+            } else {
+                r.queue->ExecuteCommandLists(1, w);
+            }
+            l = r.list.Get();
+            r.allocator->Reset();
+            l->Reset(r.allocator.Get(), nullptr);
+            l->SetDescriptorHeaps(1, hs);
+        }
+        if (nMine) l->ResourceBarrier(nMine, mine);
+        if (frame == ao.aliasAt && kUp) {  // (an aliasing barrier naming none: any placed resource's memory another's;
+            D3D12_RESOURCE_BARRIER al{};   // one naming a committed texture is an error of the layer's)
+            al.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            l->ResourceBarrier(1, &al);
+        }
         l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const D3D12_VERTEX_BUFFER_VIEW vbv{cb->GetGPUVirtualAddress() + 2 * kPassBytes + kAceDispatches * kGridBytes,
@@ -1011,7 +1065,9 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         if (f == ao.releaseRightAt && kUp)  // (the right eye's maps released, their slots left as they were)
             for (UINT map = 0; map < kMaps; ++map)
                 for (UINT u = 1; u < kUp; u += 2) upMaps[map * kUp + u].Reset();
+        if (f == ao.raceAt) mv::sky_rows_hook_for_tests(1);  // (the pairs let go between this frame's rows and copies)
         mv::frame_from(g, 2.0, 0);
+        if (f == ao.raceAt) out.rowsAfterRace = mv::sky_own_rows_hold_pairs_for_tests();
         record(f);
         ++out.frames;
         if (ao.missAt >= 0 && f >= ao.missAt && f < ao.missAt + 30) {
@@ -1790,11 +1846,11 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 {
                     AceOpts a = onO;
                     a.plant = 1;
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
-                    const bool own = !on.pixels.empty() && half(on.pixels, 1) == half(ref.pixels, 1) && on.pairs > 0;
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    const bool own = !run.pixels.empty() && half(run.pixels, 1) == half(ref.pixels, 1) && run.pairs > 0;
                     gate("a stale view made otherwise at a lower index", own,
                          "the right eye as its own map's " + std::to_string(own) + ", pairs " +
-                             std::to_string(on.pairs) + ", index " + std::to_string(paired_index()));
+                             std::to_string(run.pairs) + ", index " + std::to_string(paired_index()));
                     mv::sky_eye_old_for_tests(16384);
                     const AceRun old = sky_ace_run(r, uneven, left, right, a);
                     mv::sky_eye_old_for_tests(0);
@@ -1806,10 +1862,10 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 {
                     AceOpts a = onO;
                     a.plant = 2;
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     const int at = paired_index();
-                    gate("a stale view that looks the same, written before the map was made", on.pairs > 0 && at >= 6,
-                         "pairs " + std::to_string(on.pairs) + ", the right index " + std::to_string(at) +
+                    gate("a stale view that looks the same, written before the map was made", run.pairs > 0 && at >= 6,
+                         "pairs " + std::to_string(run.pairs) + ", the right index " + std::to_string(at) +
                              " (the stale ones below 6)");
                     std::printf("     log: %s\n", log_last("sky own map: paired: ").c_str());
                     mv::sky_eye_old_for_tests(16384);
@@ -1824,13 +1880,13 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     AceOpts a = onO;
                     a.releaseRightAt = 150;
                     const int gone0 = log_count("sky own map: let go at once: ");
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     const int errs = errors("the right maps released");
                     const int gone = log_count("sky own map: let go at once: ") - gone0;
-                    const bool game = !on.pixels.empty() && half(on.pixels, 1) == half(off.pixels, 1);
+                    const bool game = !run.pixels.empty() && half(run.pixels, 1) == half(off.pixels, 1);
                     gate("the right map released, its slot not written again",
-                         gone > 0 && on.pairs == 0 && !errs && game,
-                         "let go at once " + std::to_string(gone) + ", pairs " + std::to_string(on.pairs) +
+                         gone > 0 && run.pairs == 0 && !errs && game,
+                         "let go at once " + std::to_string(gone) + ", pairs " + std::to_string(run.pairs) +
                              ", the right eye the game's " + std::to_string(game) + ", debug layer errors " +
                              std::to_string(errs));
                     mv::sky_eye_old_for_tests(32768);
@@ -1846,11 +1902,11 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 {
                     AceOpts a = onO;
                     a.rightUavAt = 150;
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     const int errs = errors("the right map to UNORDERED_ACCESS");
-                    const bool game = !on.pixels.empty() && half(on.pixels, 1) == half(off.pixels, 1);
-                    gate("the right map to UNORDERED_ACCESS after pairing", on.pairs == 0 && !errs && game,
-                         "pairs " + std::to_string(on.pairs) + ", the right eye the game's " + std::to_string(game) +
+                    const bool game = !run.pixels.empty() && half(run.pixels, 1) == half(off.pixels, 1);
+                    gate("the right map to UNORDERED_ACCESS after pairing", run.pairs == 0 && !errs && game,
+                         "pairs " + std::to_string(run.pairs) + ", the right eye the game's " + std::to_string(game) +
                              ", debug layer errors " + std::to_string(errs) + "; " +
                              log_last("sky own map: no pair at a sky draw"));
                     mv::sky_eye_old_for_tests(65536);
@@ -1869,19 +1925,19 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     const AceRun ref2 = sky_ace_run(r, uneven, left, right, r2);
                     a2.switches = 5;
                     const int p0 = log_count("sky own map: paired: ");
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a2);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a2);
                     const int errs = errors("five live switches");
                     const int paired = log_count("sky own map: paired: ") - p0;
-                    const bool own = !on.pixels.empty() && half(on.pixels, 1) == half(ref2.pixels, 1);
-                    gate("five live switches, two maps an eye", own && on.pairs >= 2 && paired >= 12 && !errs,
+                    const bool own = !run.pixels.empty() && half(run.pixels, 1) == half(ref2.pixels, 1);
+                    gate("five live switches, two maps an eye", own && run.pairs >= 2 && paired >= 12 && !errs,
                          "pair lines " + std::to_string(paired) +
-                             " (2 a switch and 2 at the start), pairs at the end " + std::to_string(on.pairs) +
+                             " (2 a switch and 2 at the start), pairs at the end " + std::to_string(run.pairs) +
                              ", the right eye as its own maps' " + std::to_string(own) + ", debug layer errors " +
                              std::to_string(errs));
-                    std::printf("     heap scans %llu in %d frames\n", static_cast<unsigned long long>(on.scans),
-                                on.frames);
-                    gate("heap scans", on.scans <= static_cast<uint64_t>(on.frames / 20 + 40),
-                         std::to_string(on.scans) + " in " + std::to_string(on.frames) + " frames");
+                    std::printf("     heap scans %llu in %d frames\n", static_cast<unsigned long long>(run.scans),
+                                run.frames);
+                    gate("heap scans", run.scans <= static_cast<uint64_t>(run.frames / 20 + 40),
+                         std::to_string(run.scans) + " in " + std::to_string(run.frames) + " frames");
                     a2.switches = 2, a2.lateViews = 40;
                     const int ref0 = log_count("has no view to pair");
                     const AceRun late = sky_ace_run(r, uneven, left, right, a2);
@@ -1896,8 +1952,8 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     AceOpts a2 = onO, o2 = base;
                     a2.twoMaps = o2.twoMaps = true, a2.sets = o2.sets = 1, a2.oneRightView = true;
                     const AceRun game = sky_ace_run(r, uneven, left, right, o2);
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a2);
-                    const bool none = !on.pixels.empty() && half(on.pixels, 1) == half(game.pixels, 1);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a2);
+                    const bool none = !run.pixels.empty() && half(run.pixels, 1) == half(game.pixels, 1);
                     gate("pairs for every sample or none", none,
                          "the right eye the game's " + std::to_string(none) + "; " +
                              log_last("sky own map: a read not paired: "));
@@ -1911,10 +1967,10 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 {
                     AceOpts a = onO;
                     a.inFlightAt = 150;
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     const int errs = errors("released with a frame in flight");
-                    gate("released with a recorded frame not yet run", !on.rowsAfterRelease && !errs,
-                         "a slot still pairs " + std::to_string(on.rowsAfterRelease) + ", debug layer errors " +
+                    gate("released with a recorded frame not yet run", !run.rowsAfterRelease && !errs,
+                         "a slot still pairs " + std::to_string(run.rowsAfterRelease) + ", debug layer errors " +
                              std::to_string(errs));
                     a.inFlightRun = false;  // (the control's frame never runs)
                     mv::sky_eye_old_for_tests(32768 | 65536);
@@ -1924,17 +1980,103 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     control("released with a recorded frame not yet run", old.rowsAfterRelease,
                             "a slot still pairs " + std::to_string(old.rowsAfterRelease));
                 }
+                // (9) the pairs let go between a frame's rows and their copies: that slot no pair after the copies
+                {
+                    AceOpts a = onO;
+                    a.raceAt = 200;
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    gate("let go between the rows and their copies", !run.rowsAfterRace,
+                         "a slot holds a pair after that frame " + std::to_string(run.rowsAfterRace));
+                    mv::sky_eye_old_for_tests(524288);
+                    const AceRun old = sky_ace_run(r, uneven, left, right, a);
+                    mv::sky_eye_old_for_tests(0);
+                    control("let go between the rows and their copies", old.rowsAfterRace,
+                            "the copies left as written: a slot holds a pair " + std::to_string(old.rowsAfterRace));
+                }
+                // (10) the right maps' views copied in from a CPU heap with no stamps: no pair (their age not known)
+                {
+                    AceOpts a = onO;
+                    a.copyCpu = true;
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    gate("a copy from a heap with no stamps", run.pairs == 0,
+                         "pairs " + std::to_string(run.pairs) + "; " + log_last("sky own map: a read not paired: "));
+                    mv::view_ages_copy_fresh_for_tests(true);
+                    const AceRun old = sky_ace_run(r, uneven, left, right, a);
+                    mv::view_ages_copy_fresh_for_tests(false);
+                    control("a copy from a heap with no stamps", old.pairs > 0,
+                            "stamped fresh when copied: pairs " + std::to_string(old.pairs));
+                }
+                // (11) an aliasing barrier naming no resource (any placed one): the pairs let go at once
+                {
+                    AceOpts a = onO;
+                    a.aliasAt = 200;
+                    const int n0 = log_count("named by an aliasing barrier");
+                    (void)sky_ace_run(r, uneven, left, right, a);
+                    const int said = log_count("named by an aliasing barrier") - n0;
+                    gate("an aliasing barrier naming any resource", said > 0, "let go at once " + std::to_string(said));
+                    mv::sky_eye_old_for_tests(2097152);
+                    const int n1 = log_count("named by an aliasing barrier");
+                    (void)sky_ace_run(r, uneven, left, right, a);
+                    mv::sky_eye_old_for_tests(0);
+                    control(
+                        "an aliasing barrier naming any resource", log_count("named by an aliasing barrier") == n1,
+                        "not followed: let go said " + std::to_string(log_count("named by an aliasing barrier") - n1));
+                }
+                // (12) refused for its state (the right map never readable): no heap scan
+                {
+                    AceOpts a = onO;
+                    a.rightReadable = false;
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    gate("no heap scan while refused for its state", run.scans == 0,
+                         std::to_string(run.scans) + " scan(s) in " + std::to_string(run.frames) + " frames");
+                    mv::sky_eye_old_for_tests(1048576);
+                    const AceRun old = sky_ace_run(r, uneven, left, right, a);
+                    mv::sky_eye_old_for_tests(0);
+                    control("no heap scan while refused for its state", old.scans > 0,
+                            "the scan first: " + std::to_string(old.scans) + " scan(s)");
+                }
+                // (13) the maps made readable on the writers' list, submitted before the sky's on the same queue: paired;
+                // on another queue: no pair
+                {
+                    AceOpts a = onO;
+                    a.otherList = a.transOnWriter = true;
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
+                    const int errs = errors("two lists in order");
+                    const bool own = !run.pixels.empty() && half(run.pixels, 1) == half(ref.pixels, 1) && run.pairs > 0;
+                    gate("two lists in order on one queue", own && !errs,
+                         "the right eye as its own map's " + std::to_string(own) + ", pairs " +
+                             std::to_string(run.pairs) + ", debug layer errors " + std::to_string(errs));
+                    mv::sky_eye_old_for_tests(4194304);
+                    const AceRun old = sky_ace_run(r, uneven, left, right, a);
+                    mv::sky_eye_old_for_tests(0);
+                    control("two lists in order on one queue", old.pairs == 0,
+                            "the same list as the left's only: pairs " + std::to_string(old.pairs));
+                    a.otherQueue = true;
+                    const AceRun q2 = sky_ace_run(r, uneven, left, right, a);
+                    const int errs2 = errors("two lists on two queues");
+                    const bool game = !q2.pixels.empty() && half(q2.pixels, 1) == half(off.pixels, 1);
+                    gate("the writers' list on another queue", game && !errs2,
+                         "the right eye the game's " + std::to_string(game) + ", debug layer errors " +
+                             std::to_string(errs2) + "; " + log_last("sky own map: no pair at a submission"));
+                    mv::sky_eye_old_for_tests(8388608);
+                    const AceRun any = sky_ace_run(r, uneven, left, right, a);
+                    mv::sky_eye_old_for_tests(0);
+                    (void)errors("two queues, control");
+                    control("the writers' list on another queue", half(any.pixels, 1) != half(off.pixels, 1),
+                            "any order taken: the right eye differs from the game's " +
+                                std::to_string(half(any.pixels, 1) != half(off.pixels, 1)));
+                }
                 // (8) a bindless range from register 3: no pair, the game's sky
                 {
                     AceOpts a = base;
                     a.lower = 3;
                     const AceRun game = sky_ace_run(r, uneven, left, right, a);
                     a.own = true;
-                    const AceRun on = sky_ace_run(r, uneven, left, right, a);
+                    const AceRun run = sky_ace_run(r, uneven, left, right, a);
                     gate("a bindless range from register 3",
-                         on.pairs == 0 && !on.pixels.empty() && on.pixels == game.pixels,
-                         "pairs " + std::to_string(on.pairs) + ", the picture as with the key off " +
-                             std::to_string(on.pixels == game.pixels));
+                         run.pairs == 0 && !run.pixels.empty() && run.pixels == game.pixels,
+                         "pairs " + std::to_string(run.pairs) + ", the picture as with the key off " +
+                             std::to_string(run.pixels == game.pixels));
                 }
             }
             mv::sky_own_launch_for_tests(0);

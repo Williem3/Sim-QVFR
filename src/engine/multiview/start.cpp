@@ -170,9 +170,9 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // for it at launch: every other session's twins and files as they were)
     if (sky_eye_rule_asked())
         std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " sky1");
-    // (skyown1: the sky's own map per eye, rows 11 and 13; only a session that asked for it at launch)
+    // (skyown2: the sky's own map per eye, rows 11 and 13, a half-written pair none; only a session that asked)
     if (sky_own_rule_asked())
-        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " skyown1");
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " skyown2");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }

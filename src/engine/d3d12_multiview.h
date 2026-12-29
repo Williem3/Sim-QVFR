@@ -1024,6 +1024,11 @@ int sky_own_pairs_for_tests(bool clear = false);
 void sky_made_now_for_tests(const void* r);
 uint64_t sky_own_scans_for_tests();
 bool sky_own_rows_hold_pairs_for_tests();
+// (the tests) the pairs let go between the next `frames` frames' rows and their copies; heaps made from now with
+// (1) or without (0) slot stamps; a copy from a heap with none stamped fresh (the control) or not known
+void sky_rows_hook_for_tests(int frames);
+void view_ages_for_tests(int on);
+void view_ages_copy_fresh_for_tests(bool fresh);
 void sky_eye_rows_for_tests(float (&h)[2][8]);
 void sky_eye_reset_for_tests();
 // (the tests) the measuring on, and a pipeline read as a sky (its shaders read on the packing worker, after its twin)

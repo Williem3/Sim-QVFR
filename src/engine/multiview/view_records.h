@@ -72,6 +72,7 @@ extern std::atomic<UINT> viewStep;
 // written and each resource made (view_age_tick).
 extern std::atomic<bool> viewAges;
 extern std::atomic<uint32_t> viewAgeNow;
+extern std::atomic<bool> viewAgesCopyFresh;
 inline uint32_t view_age_tick() {
     return viewAgeNow.fetch_add(1, std::memory_order_relaxed) + 1;
 }

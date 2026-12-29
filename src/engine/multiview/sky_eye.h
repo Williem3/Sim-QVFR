@@ -30,6 +30,14 @@ void sky_texture_made(const void* resource);
 void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags);
 // (a resource released, its liveness followed) a pair naming it let go at once, the rows of every frame slot too
 void sky_texture_gone(const void* resource);
+// (frame.cpp) one more each time pairs are let go at once; the slot just copied gets no pair if it moved meanwhile
+// (its rows were made before); and the tests' hook between the rows and their copies
+uint32_t sky_rows_gen();
+void sky_rows_unpaired(uint32_t slot);
+void sky_rows_test_hook();
+// (ExecuteCommandLists, while a sky draw carries pairs) the order of the lists that made the right versions readable:
+// earlier on the same direct queue or in the same call, else the sky list's frame slot gets no pair before it runs
+void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
 // (every list's barriers) the transitions of the chain's textures the own map follows; nothing while none is watched.
 void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b);
 // (the state log: an enhanced barrier naming a watched texture)

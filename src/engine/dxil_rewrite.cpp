@@ -3669,15 +3669,19 @@ void sky_own_map(Module& m, const EyeUvSamples& sites, Builder& b, const Rows& r
         auto& before = edit.before[at];
         for (int p = 0; p < 4; ++p) {
             const std::string eq = b.tmp("skq"), hit = b.tmp("skh"), pick = b.tmp("skp");
+            const std::string set = b.tmp("skn"), both = b.tmp("skb");
             before.push_back("  " + eq + " = icmp eq i32 " + index + ", " + left[p]);
-            before.push_back("  " + hit + " = and i1 " + eq + ", " + own);
+            // (a pair half written over by "none" is no pair: never the index 0xffffffff)
+            before.push_back("  " + set + " = icmp ne i32 " + right[p] + ", -1");
+            before.push_back("  " + both + " = and i1 " + eq + ", " + set);
+            before.push_back("  " + hit + " = and i1 " + both + ", " + own);
             before.push_back("  " + pick + " = select i1 " + hit + ", i32 " + right[p] + ", i32 " + v);
             v = pick;
         }
         std::string made = text;
         if (!replace_call_args(made, {{3, v}, {4, "true"}})) {
             skipped = "a handle's index can't be replaced";
-            before.resize(before.size() - 12);
+            before.resize(before.size() - 20);
             continue;
         }
         edit.replace[at] = made;

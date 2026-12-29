@@ -508,7 +508,9 @@ void frame(const Geometry& given) {
     // (15.xy the screen reads' share: every focus row, 0 in the eyes' own)
     // (rows 10-13 the sky eye fix's remaps: the left eye's, the right eye's; a per-eye buffer its own eye's in both)
     float skyRows[2][8];
+    const uint32_t skyGen = sky_rows_gen();  // (a pair let go while these rows are copied: no pair in the slot after)
     sky_eye_rows(skyRows);
+    sky_rows_test_hook();
     sky_eye_slot(next, skyRows);  // (this slot's draws split their eyes by the twin only where these rows remap)
     static_assert(
         dxil::kMaskValueRow * 4 + dxil::kMaskSlots <= dxil::kSkyRow * 4 && dxil::kSkyRow + 4 == dxil::kTileLiveRow,
@@ -560,6 +562,7 @@ void frame(const Geometry& given) {
         live_row(maskX, maskY);  // (the game's mask reads in its focus view)
         std::memcpy(constantsMapped + (next * kViewsPerFrame + 2 + e) * kCbvBytes, rows, sizeof(rows));
     }
+    if (sky_rows_gen() != skyGen) sky_rows_unpaired(next);
     // (focus textures: the set and the slot made for it published as one: a list reset takes both, new_list)
     const bool compPublish = opts.focusTextures || compActive;
     std::shared_ptr<const CompSet> compOld;  // (let go after the lock: its textures' destructors take other locks)

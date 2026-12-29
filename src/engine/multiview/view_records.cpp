@@ -53,6 +53,7 @@ std::atomic<bool> recording{false};  // the census or a stage is on: views and c
 std::atomic<UINT> viewStep{0};       // a CBV/SRV/UAV descriptor's size on the game's device
 std::atomic<bool> viewAges{false};   // (the sky own map asked at launch: each slot's view age kept)
 std::atomic<uint32_t> viewAgeNow{0};
+std::atomic<bool> viewAgesCopyFresh{false};
 // What the always-on recording costs on the game's threads (logged each second): views recorded (the intern), and
 // barriers noted in a list's state map (F1b), with their QPC ticks.
 std::atomic<uint64_t> recViews{0}, recViewTicks{0}, recBarriers{0}, recBarrierTicks{0};
@@ -95,18 +96,12 @@ void forget_live(ID3D12Resource* r) {
     forget_records(r, "released");
     sky_texture_gone(r);  // (the sky's own map: a pair naming it let go at once)
 }
-// (the sky's own map) a texture's release followed from now on, the post stage on or not: false if it can't be
+// (the sky's own map) a texture's release followed from now on, apart from `live` (F1b's): the post stage's
+// sentinel where it has one, else a sentinel of the same kind not in `live`; its release ends in forget_live either
+// way. false: it can't be followed.
 bool keep_live(ID3D12Resource* r) {
     if (!r) return false;
-    if (is_live(r)) return true;
-    AcquireSRWLockExclusive(&liveLock);
-    live.insert(r);
-    ReleaseSRWLockExclusive(&liveLock);
-    if (attach_sentinel(r, kKindLive, 0)) return true;
-    AcquireSRWLockExclusive(&liveLock);
-    live.erase(r);
-    ReleaseSRWLockExclusive(&liveLock);
-    return false;
+    return is_live(r) || attach_sentinel(r, kKindLive, 0);
 }
 // A resource the game made (F1b: a view of it may be made again while it lives).
 void note_live(void* object) {
@@ -198,8 +193,12 @@ void census_copy(SIZE_T dst, SIZE_T src, UINT n, UINT step) {
         for (UINT i = 0; i < run; ++i) {
             const uint32_t id = s ? s->ids[si + i].load(std::memory_order_relaxed) : 0;
             d->ids[di + i].store(id, std::memory_order_relaxed);
-            if (d->age)  // (a copy's view is as old as its source's: a CPU heap's slot written before)
-                d->age[di + i].store(s && s->age ? s->age[si + i].load(std::memory_order_relaxed) : view_age_tick(),
+            // (a copy's view is as old as its source's; from a heap with no stamps, or not followed: not known, 0;
+            // viewAgesCopyFresh (the tests' control) a fresh one, as before)
+            if (d->age)
+                d->age[di + i].store(s && s->age ? s->age[si + i].load(std::memory_order_relaxed)
+                                     : viewAgesCopyFresh.load(std::memory_order_relaxed) ? view_age_tick()
+                                                                                         : 0u,
                                      std::memory_order_relaxed);
             if (d->visible) {
                 SIZE_T from = 0;

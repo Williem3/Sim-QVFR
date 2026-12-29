@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -219,7 +220,9 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // no read came between; 8192 the walk closed once every sky pipeline is tied, the own map asked or not; the own map's
 // guards: 16384 the first view record of a texture taken (no stamps), 32768 a pair kept through a release until the
 // next rows, 65536 its state checked only when paired, 131072 the pairs used though one sample has none, 262144 the
-// makers of let-go pairs not kept)
+// makers of let-go pairs not kept; 524288 a slot copied while pairs were let go left as written; 1048576 the heap scan
+// before the state check; 2097152 aliasing barriers not followed; 4194304 the right version's list the left's only;
+// 8388608 any submission order taken)
 std::atomic<int> oldWays{0};
 std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
@@ -794,7 +797,22 @@ void sky_rule_twin(const void* pso) {
     ReleaseSRWLockExclusive(&skyLock);
 }
 
+namespace {
+bool pairs_name(const void* resource);
+void drop_pairs(const void* resource, const char* why);
+}  // namespace
 void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    // (an aliasing barrier naming a paired texture, or none (any): its memory another's from there, the pair goes)
+    if (pairs_name(nullptr) && !old_way(2097152))
+        for (UINT i = 0; i < n; ++i)
+            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                const void* x[2] = {b[i].Aliasing.pResourceBefore, b[i].Aliasing.pResourceAfter};
+                for (const void* r : x)
+                    if (!x[0] || !x[1] ? pairs_name(nullptr) : pairs_name(r)) {
+                        drop_pairs(r && x[0] && x[1] ? r : nullptr, "named by an aliasing barrier");
+                        break;
+                    }
+            }
     if (!watchOn.load(std::memory_order_relaxed)) return;
     for (UINT i = 0; i < n; ++i) {
         if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
@@ -860,15 +878,24 @@ void rows_unpaired(int only = -1) {
 }
 }  // namespace
 
-void sky_texture_gone(const void* resource) {
-    bool named = false;
-    for (const auto& x : pairTex) named = named || (resource && x.load(std::memory_order_relaxed) == resource);
-    if (!named || old_way(32768)) return;
+namespace {
+// (the own map) the textures whose release is followed for it (its own set, apart from F1b's `live`)
+SRWLOCK followLock = SRWLOCK_INIT;
+std::unordered_set<const void*> followedSet;
+bool is_followed(const void* r) {
+    AcquireSRWLockShared(&followLock);
+    const bool yes = followedSet.count(r) != 0;
+    ReleaseSRWLockShared(&followLock);
+    return yes;
+}
+std::atomic<uint32_t> rowsGen{0};
+// Pairs naming `resource` (null: all) let go at once: every frame slot's rows no pair, the line `why`.
+void drop_pairs(const void* resource, const char* why) {
     std::string gone;
     {
         std::lock_guard<std::mutex> lock(cap.lock);
         for (int i = 0; i < cap.ownN;)
-            if (cap.own[i].lt == resource || cap.own[i].rt == resource) {
+            if (!resource || cap.own[i].lt == resource || cap.own[i].rt == resource) {
                 gone += (gone.empty() ? "" : ", ") + std::to_string(cap.own[i].left);
                 cap.own[i] = cap.own[--cap.ownN];
                 ownMakers[i].store(ownMakers[cap.ownN].load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -880,11 +907,48 @@ void sky_texture_gone(const void* resource) {
         rows_unpaired();  // (every slot: the frames recorded and not yet run read the game's index)
         pair_tex_mirror(false);
         ownInRows.store(false, std::memory_order_relaxed);
+        rowsGen.fetch_add(1, std::memory_order_relaxed);  // (a frame copying its rows now: its slot after, frame.cpp)
     }
     logf(
-        "d3d12 multiview: sky own map: let go at once: texture %p released or made again: index %s's pair; every frame "
-        "slot's rows the game's index from now",
-        resource, gone.empty() ? "no" : gone.c_str());
+        "d3d12 multiview: sky own map: let go at once: texture %p %s: index %s's pair; every frame slot's rows the "
+        "game's index from now",
+        resource, why, gone.empty() ? "no" : gone.c_str());
+}
+bool pairs_name(const void* resource) {
+    for (const auto& x : pairTex)
+        if (const void* p = x.load(std::memory_order_relaxed); p && (!resource || p == resource)) return true;
+    return false;
+}
+}  // namespace
+
+void sky_texture_gone(const void* resource) {
+    if (madeAny.load(std::memory_order_relaxed)) {  // (its stamp and its following end with it: the cap never fills)
+        AcquireSRWLockExclusive(&madeLock);
+        madeAge.erase(resource);
+        ReleaseSRWLockExclusive(&madeLock);
+        AcquireSRWLockExclusive(&followLock);
+        followedSet.erase(resource);
+        ReleaseSRWLockExclusive(&followLock);
+    }
+    if (!resource || !pairs_name(resource) || old_way(32768)) return;
+    drop_pairs(resource, "released or made again");
+}
+uint32_t sky_rows_gen() {
+    return rowsGen.load(std::memory_order_relaxed);
+}
+void sky_rows_unpaired(uint32_t slot) {  // (frame.cpp: its rows copied with pairs let go meanwhile)
+    if (old_way(524288)) return;         // (the tests' control: the dead pair left in the slot)
+    std::lock_guard<std::mutex> lock(cap.lock);
+    const bool was = ownInRows.exchange(true);  // (rows_unpaired writes only while the rows hold pairs)
+    rows_unpaired(static_cast<int>(slot));
+    ownInRows.store(was, std::memory_order_relaxed);
+    log_line("d3d12 multiview: sky own map: a pair let go while the frame's rows were copied: that slot no pair");
+}
+std::atomic<int> rowsHookDrop{0};  // (the tests: pairs let go between the rows and their copies, this many frames)
+void sky_rows_test_hook() {
+    if (rowsHookDrop.load(std::memory_order_relaxed) <= 0) return;
+    rowsHookDrop.fetch_sub(1, std::memory_order_relaxed);
+    if (pairs_name(nullptr)) drop_pairs(nullptr, "let go by the tests between the rows and their copies");
 }
 
 void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags) {
@@ -895,7 +959,11 @@ void sky_note_created(const void* resource, D3D12_RESOURCE_FLAGS flags) {
     madeAny.store(true, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&madeLock);
     // (its release followed from its making, while it surely lives: a pair is only ever of followed textures)
-    if (room) keep_live(static_cast<ID3D12Resource*>(const_cast<void*>(resource)));
+    if (room && keep_live(static_cast<ID3D12Resource*>(const_cast<void*>(resource)))) {
+        AcquireSRWLockExclusive(&followLock);
+        followedSet.insert(resource);
+        ReleaseSRWLockExclusive(&followLock);
+    }
 }
 
 void sky_texture_made(const void* resource) {
@@ -1170,6 +1238,35 @@ namespace {
 // now and readable in a known order (as order_unknown, from the watch as recorded now): the game keeps a texture it
 // uses in a frame alive until that frame ran, so ours read it no longer than the game's own use. Else this draw's
 // slot gets no pair at once (the list isn't submitted yet), said once per reason; the next read lets the pair go.
+// The lists that made a pair's right version readable on another direct list: at the sky list's submission that one
+// must have gone earlier on the same queue (or earlier in the same call), in this frame count or later; else the sky
+// list's slot gets no pair before it runs, and the next read lets the pair go.
+struct OrderWait {
+    List *sky = nullptr, *trans = nullptr;
+    uint64_t frame = 0;
+    uint32_t slot = 0;
+};
+struct Submitted {
+    const void* list = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    uint64_t seq = 0, frame = 0;
+};
+std::mutex orderLock;
+OrderWait orderWait[16];
+std::atomic<int> orderWaitN{0};
+Submitted submitted[64];
+uint64_t submitSeq = 0;
+std::atomic<bool> orderRefused{false};
+bool order_pending(List* sky, List* trans, uint64_t f, uint32_t slot) {
+    std::lock_guard<std::mutex> lock(orderLock);
+    const int n = orderWaitN.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i)
+        if (orderWait[i].sky == sky && orderWait[i].trans == trans && orderWait[i].frame == f) return true;
+    if (n >= 16) return false;
+    orderWait[n] = OrderWait{sky, trans, f, slot == UINT32_MAX ? frameSlot.load(std::memory_order_acquire) : slot};
+    orderWaitN.store(n + 1, std::memory_order_relaxed);
+    return true;
+}
 void own_draw_check(List* l, const ListState& s) {
     if (old_way(65536)) return;
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
@@ -1201,9 +1298,16 @@ void own_draw_check(List* l, const ListState& s) {
             why = "the right eye's version not readable at the sky's draw";
         else if (wr->kinds.load(std::memory_order_relaxed) & 2)
             why = "an enhanced barrier named the right eye's version";
-        else if (!(tl && tl == l && tf == f) && !(wl && tl && tl == wl->tList.load(std::memory_order_relaxed) &&
-                                                  tf == wl->tFrame.load(std::memory_order_relaxed)))
-            why = "the right eye's version made readable on a list whose order against the sky's draw isn't known";
+        else if (tl && tl == l && tf == f) {
+        } else if (old_way(4194304)) {  // (the control: the same list as the left's only, as before)
+            if (!(wl && tl && tl == wl->tList.load(std::memory_order_relaxed) &&
+                  tf == wl->tFrame.load(std::memory_order_relaxed)))
+                why = "the right eye's version made readable on a list whose order against the sky's draw isn't known";
+        } else if (!tl || wr->tType.load(std::memory_order_relaxed) != D3D12_COMMAND_LIST_TYPE_DIRECT || tf != f) {
+            why = "the right eye's version not made readable on a direct list in this frame count";
+        } else if (!order_pending(l, tl, f, list_slot(s))) {
+            why = "too many sky lists waiting for their order to be checked";
+        }
     }
     if (!why) return;
     const uint32_t slot = list_slot(s);
@@ -1221,6 +1325,60 @@ void own_draw_check(List* l, const ListState& s) {
     logf("d3d12 multiview: sky own map: no pair at a sky draw (list %p): %s: its frame slot's rows the game's index",
          static_cast<void*>(l), why);
 }
+}  // namespace
+
+void sky_submitted(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds) {
+    if (!orderWaitN.load(std::memory_order_relaxed) && !pairs_name(nullptr)) return;  // (no pair in force: nothing)
+    const bool direct = q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
+    std::vector<uint32_t> refuse;
+    const char* why = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(orderLock);
+        for (UINT i = 0; i < n; ++i) {
+            const void* L = cmds[i];
+            for (int k = 0; k < orderWaitN.load(std::memory_order_relaxed);) {
+                OrderWait& o = orderWait[k];
+                if (o.frame + 8 < f) {  // (a list recorded and never submitted: forgotten)
+                    orderWait[k] = orderWait[orderWaitN.load(std::memory_order_relaxed) - 1];
+                    orderWaitN.fetch_sub(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (o.sky != L) {
+                    ++k;
+                    continue;
+                }
+                bool before = false;
+                for (UINT j = 0; j < i && !before; ++j) before = cmds[j] == static_cast<const void*>(o.trans);
+                for (const Submitted& s : submitted)
+                    before = before || (s.list == o.trans && s.queue == q && s.frame >= o.frame);
+                before = before || old_way(8388608);  // (the tests' control: any order taken)
+                if (!direct || !before) {
+                    refuse.push_back(o.slot);
+                    why = !direct ? "the sky's list submitted on a compute or copy queue"
+                                  : "the list that made the right eye's version readable not submitted before the "
+                                    "sky's on its queue";
+                }
+                const int last = orderWaitN.load(std::memory_order_relaxed) - 1;
+                orderWait[k] = orderWait[last];
+                orderWaitN.store(last, std::memory_order_relaxed);
+            }
+            submitted[submitSeq % 64] = Submitted{L, q, submitSeq, f};
+            ++submitSeq;
+        }
+    }
+    if (refuse.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        for (const uint32_t slot : refuse) rows_unpaired(static_cast<int>(slot));
+    }
+    orderRefused.store(true, std::memory_order_relaxed);
+    static std::atomic<int> submitSaid{0};
+    if (submitSaid.fetch_add(1) < 4)
+        logf("d3d12 multiview: sky own map: no pair at a submission: %s: its frame slot's rows the game's index", why);
+}
+
+namespace {
 // A pipeline carrying the rule drawn without its measuring: it blocks the remap a while; said once per reason.
 void unmeasured(const void* pso, const char* why) {
     AcquireSRWLockShared(&skyLock);
@@ -2278,8 +2436,13 @@ const char* order_unknown(const Slot& sl, ID3D12Resource* t, ID3D12Resource* rt,
     if (sl.watchAt[kr].kinds & 2) return "an enhanced barrier named the right eye's version";
     const Slot::WatchAt& r = sl.watchAt[kr];
     if (r.tList && r.tList == sl.skyList && r.tFrame == f) return nullptr;
-    if (kl >= 0 && r.tList && r.tList == sl.watchAt[kl].tList && r.tFrame == sl.watchAt[kl].tFrame) return nullptr;
-    return "the right eye's version made readable on a list whose order against the sky's draw isn't known";
+    if (old_way(4194304)) {  // (the tests' control: the same list as the left's only, as before)
+        if (kl >= 0 && r.tList && r.tList == sl.watchAt[kl].tList && r.tFrame == sl.watchAt[kl].tFrame) return nullptr;
+        return "the right eye's version made readable on a list whose order against the sky's draw isn't known";
+    }
+    // (another direct list of this frame count: its order against the sky's list checked at their submission)
+    if (r.tList && r.tType == D3D12_COMMAND_LIST_TYPE_DIRECT && r.tFrame == f) return nullptr;
+    return "the right eye's version not made readable on a direct list in this frame count";
 }
 // (the own map, cap's lock held) a read's sky textures paired with the right eye's versions, every sample or the
 // read counts as not paired: each sample's texture the left eye's version (made from the left eye's grid dispatch
@@ -2308,6 +2471,8 @@ std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* 
                 Cap::OwnPair& o = cap.own[i];
                 if (o.left != index || o.lt != t) continue;
                 const char* lost = old_way(65536) ? nullptr : order_unknown(sl, t, o.rt, f);
+                if (!lost && orderRefused.exchange(false))
+                    lost = "the right eye's version made readable on a list submitted later or on another queue";
                 if (!lost) return o.frame = f, std::string();
                 char g[300];
                 std::snprintf(g, sizeof(g), "d3d12 multiview: sky own map: let go: index %u's pair (index %u): %s",
@@ -2353,6 +2518,9 @@ std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* 
             if (!old_way(16384) && (!lstamp || !lmade || lstamp <= lmade))
                 return "the read view's slot " + std::to_string(index) + " not written since its texture was made (" +
                        view_text(lv, lstamp) + ", texture made at stamp " + std::to_string(lmade) + ")";
+            // (its state first: a pair refused for it asks for no heap scan; 1048576 the scan first, as before)
+            if (!old_way(1048576) && !old_way(65536))
+                if (const char* lost = order_unknown(sl, t, tw.r, f)) return lost;
             ScanAsk ask;
             ask.r = tw.r, ask.table = a.table, ask.lower = a.rangeLower, ask.nearTo = index;
             ScanDone sd;
@@ -2371,7 +2539,7 @@ std::string own_learn(const Slot& sl, const uint8_t* p, uint64_t f, const Slot* 
                        ": " + view_text(rv, rstamp) + ", texture made at stamp " + std::to_string(rmade) + ")";
             if (const char* lost = old_way(65536) ? nullptr : order_unknown(sl, t, tw.r, f)) return lost;
             // (followed since made, never a call into a texture here: it may be gone by this read)
-            if (!is_live(t) || !is_live(tw.r)) return "a texture's release not followed (made before the key)";
+            if (!is_followed(t) || !is_followed(tw.r)) return "a texture's release not followed (made before the key)";
             Cap::OwnPair np;
             np.left = index, np.right = right, np.lt = t, np.rt = tw.r, np.range = a, np.frame = f;
             int at = cap.ownN < 4 ? cap.ownN++ : 0;
@@ -2411,7 +2579,7 @@ std::string own_check() {
         DescRecord lv, rv;
         const char* why = nullptr;
         // (liveness where resources are followed; else a released one shows as its view or its chain entry gone)
-        if (!is_live(o.lt) || !is_live(o.rt))  // (both followed since paired: keep_live)
+        if (!is_followed(o.lt) || !is_followed(o.rt))  // (both followed since made: released, gone from the set)
             why = "a texture released";
         else if (!hop_entry(o.lt, le, lh) || !hop_entry(o.rt, re, rh))
             why = "a texture no longer made from the grid's maps";
@@ -3337,6 +3505,15 @@ void sky_made_now_for_tests(const void* r) {
 }
 uint64_t sky_own_scans_for_tests() {
     return impl::ownScans.load(std::memory_order_relaxed);
+}
+void sky_rows_hook_for_tests(int n) {
+    impl::rowsHookDrop.store(n, std::memory_order_relaxed);
+}
+void view_ages_for_tests(int on) {
+    impl::viewAges.store(on != 0, std::memory_order_relaxed);
+}
+void view_ages_copy_fresh_for_tests(bool fresh) {
+    impl::viewAgesCopyFresh.store(fresh, std::memory_order_relaxed);
 }
 bool sky_own_rows_hold_pairs_for_tests() {
     if (!impl::constantsMapped) return false;
