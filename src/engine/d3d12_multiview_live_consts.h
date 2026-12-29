@@ -369,11 +369,13 @@ inline void live_apply(const std::vector<LiveOp>& ops, uint32_t* words, uint32_t
 // once (at most one group past its edge); then as few groups as cover the region's part of that texture. A grid that
 // matches none (or threads not known: 0): each axis's groups times the region's share, rounded up. z as it is; one
 // group never becomes none.
-// `how` (optional): the texture the grid matched, n eyes x 1/k (n << 8 | k), or 0: none (cut by the share).
+// `how` (optional): the texture the grid matched, n eyes x 1/k (n << 8 | k); 0: none (cut by the share); UINT32_MAX:
+// the axis not cut (one group, or the region at the launch size).
 inline uint32_t live_groups(uint32_t groups, uint32_t threads, uint32_t launchEye, uint32_t liveEye, bool xAxis,
                             uint32_t* how = nullptr) {
-    if (how) *how = 0;
+    if (how) *how = UINT32_MAX;
     if (groups <= 1 || !launchEye || !liveEye || liveEye >= launchEye) return groups;
+    if (how) *how = 0;
     if (threads) {
         const uint64_t cover = uint64_t{groups} * threads;
         for (uint32_t n = xAxis ? 2 : 1; n >= 1; --n)
