@@ -11,6 +11,7 @@
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/census.h"
+#include "engine/multiview/focus_aa_jitter.h"
 #include "engine/d3d12_multiview_live_mirror.h"
 
 namespace simqvfr::mv12 {
@@ -21,6 +22,7 @@ std::string live_name_copy(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT 
 
 std::atomic<bool> liveMirrorFix{true};
 std::atomic<bool> liveMirrorKeepState{false};  // (the tests' control: our compute state left bound)
+std::atomic<bool> liveMirrorOwnHeap{true};     // (the tests' control off: no heap of our own, as before)
 std::atomic<uint64_t> liveMirrorDraws{0};
 
 namespace {
@@ -59,6 +61,11 @@ struct MirrorPass {
     uint32_t h = 0;
     DXGI_FORMAT family = DXGI_FORMAT_UNKNOWN;
     std::unordered_map<int, bool> viewable;  // (by view format: typed load and store on this device)
+    // Our own shader-visible heap, for a list without the game's tailed heap set (a copy-only list: its heaps known
+    // empty, or another heap of the game's): our two views in it, the list's heaps set back after the pass.
+    ComPtr<ID3D12DescriptorHeap> ownHeap;
+    std::shared_ptr<HeapRec> ownRec;
+    bool ownTried = false;
     // Another device's pipeline and root signature, kept for the frames in flight (kGraveFrames, as the engine's own
     // grave): lists recorded before may still use them; then let go, and the old device with them.
     std::vector<std::pair<uint64_t, ComPtr<ID3D12DeviceChild>>> retired;
@@ -90,9 +97,11 @@ void mirror_drop(bool removed) {
         const uint64_t due = frames.load(std::memory_order_relaxed) + kGraveFrames;
         if (mirror.root) mirror.retired.emplace_back(due, mirror.root);
         if (mirror.pso) mirror.retired.emplace_back(due, mirror.pso);
+        if (mirror.ownHeap) mirror.retired.emplace_back(due, mirror.ownHeap);
     }
     retiredN.store(static_cast<uint32_t>(mirror.retired.size()), std::memory_order_relaxed);
     mirror.root.Reset(), mirror.pso.Reset();
+    mirror.ownHeap.Reset(), mirror.ownRec.reset(), mirror.ownTried = false;
     mirror.viewable.clear();
     mirror.tried = mirror.ready = false;
     mirror.w = 0, mirror.h = 0, mirror.family = DXGI_FORMAT_UNKNOWN;
@@ -200,6 +209,45 @@ bool textures_ready(ID3D12Device* d, uint64_t w, uint32_t h, DXGI_FORMAT family)
     }
     mirror.w = w, mirror.h = h, mirror.family = family;
     return true;
+}
+
+// Our own heap on `d` (mirror.lock held): 64 descriptors, two a pass, taken as a ring (stamped at the submission).
+std::shared_ptr<HeapRec> own_heap(ID3D12Device* d) {
+    if (mirror.ownTried) return mirror.ownRec;
+    mirror.ownTried = true;
+    Own own;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 64,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&mirror.ownHeap)))) return nullptr;
+    auto rec = std::make_shared<HeapRec>();
+    rec->heap = mirror.ownHeap.Get();
+    rec->cpu = mirror.ownHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    rec->gpu = mirror.ownHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+    rec->step = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    rec->visible = true;
+    rec->ring.reset(64);
+    mirror.ownRec = rec;
+    return rec;
+}
+// The list's heaps as followed, for the lines: "none", or each one's descriptors and whether it has our tail.
+std::string heaps_named(const ListState& s) {
+    if (!s.heapN) return "none";
+    std::string out;
+    AcquireSRWLockShared(&descRecordLock);
+    for (UINT i = 0; i < s.heapN; ++i) {
+        const HeapRec* known = nullptr;
+        for (const auto& h : recHeaps)
+            if (h->heap == s.heaps[i]) known = h.get();
+        char one[96];
+        std::snprintf(one, sizeof(one), "%s%p (%s)", i ? ", " : "", static_cast<void*>(s.heaps[i]),
+                      !known            ? "not recorded"
+                      : !known->visible ? "not shader-visible"
+                      : known->tail     ? "with our tail"
+                                        : "shader-visible, no tail of ours");
+        out += one;
+    }
+    ReleaseSRWLockShared(&descRecordLock);
+    return out;
 }
 
 // The shader-visible heap this list has set with a tail of ours (our two descriptors go there: the game's heaps stay
@@ -410,10 +458,24 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
                         src, box);
     if (!pass_ready(d.Get()))
         return say_left("our pass couldn't be made (its shader or pipeline)", dst, x, y, src, box);
-    const std::shared_ptr<HeapRec> heap = tailed_heap(s);
-    if (!heap)
-        return say_left("no shader-visible heap with a tail of ours set on this list (our two views go there)", dst, x,
-                        y, src, box);
+    std::shared_ptr<HeapRec> heap = tailed_heap(s);
+    // (without the game's tailed heap: our own, set on the list for the pass, the list's heaps set back after; only
+    // where the list's heaps are followed, so "none" is known)
+    const bool ownHeap = !heap;
+    if (ownHeap) {
+        if (!liveMirrorOwnHeap.load(std::memory_order_relaxed))
+            return say_left("no shader-visible heap with a tail of ours set on this list (our two views go there)", dst,
+                            x, y, src, box);
+        if (!aaStateHooked)
+            return say_left(
+                "no heap with a tail of ours on this list and its heaps aren't followed (the state hooks "
+                "aren't in): ours can't be set and theirs put back",
+                dst, x, y, src, box);
+        heap = own_heap(d.Get());
+        if (!heap)
+            return say_left("no heap with a tail of ours on this list and our own heap couldn't be made", dst, x, y,
+                            src, box);
+    }
     if (!textures_ready(d.Get(), sd.Width, sd.Height, fs.family))
         return say_left("our two textures weren't made (the memory guard, or refused)", dst, x, y, src, box);
     // (both eyes of the region, from the top left)
@@ -452,6 +514,10 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
         uavOriginal(d.Get(), mirror.out.Get(), nullptr, &uv, c1);
         copyRegionOriginal(l, &inAt, 0, 0, 0, src, &region);
         barrierOriginal(l, 2, to);
+        if (ownHeap) {
+            ID3D12DescriptorHeap* ours[] = {mirror.ownHeap.Get()};
+            l->SetDescriptorHeaps(1, ours);
+        }
         psoOriginal(l, mirror.pso.Get());
         computeRootSigOriginal(l, mirror.root.Get());
         computeConstsOriginal(l, 0, 8, k, 0);
@@ -464,7 +530,15 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
         barrierOriginal(l, 2, back);
         copyRegionOriginal(l, dst, 0, 0, 0, &outAt, nullptr);
         if (!liveMirrorKeepState.load(std::memory_order_relaxed)) {
-            restore_compute(l, s);  // (the game's pipeline and compute bindings back)
+            if (ownHeap) {  // (the list's heaps back, or none, then its tables: D3D12 drops them with a heap change)
+                if (!s.heapN) {  // (none set before: none after; the array can't be null even for none)
+                    ID3D12DescriptorHeap* none[1] = {};
+                    l->SetDescriptorHeaps(0, none);
+                }
+                restore_after_ours(l, s);
+            } else {
+                restore_compute(l, s);  // (the game's pipeline and compute bindings back)
+            }
             s.boundTwin = nullptr;
         }
     }
@@ -473,8 +547,13 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
         if (passLists.size() > 256) passLists.clear();
         passLists.insert(l);
     }
-    static std::atomic<uint64_t> drewSaid{0};  // (once a region)
-    if (const uint64_t key = live_pack(le); drewSaid.exchange(key) != key)
+    static std::atomic<uint64_t> drewSaid{0};  // (once a region and heap way)
+    if (const uint64_t key = live_pack(le) ^ (ownHeap ? 1ull << 63 : 0); drewSaid.exchange(key) != key) {
+        if (ownHeap)
+            logf(
+                "d3d12 multiview: live mirror fix: our own shader-visible heap set for the pass on list %p: its heaps "
+                "were %s; set back after (or none), its tables with them",
+                static_cast<void*>(l), heaps_named(s).c_str());
         logf(
             "d3d12 multiview: live mirror fix: drew: the game's copy of the swapchain image %p (%llux%u fmt %d) into "
             "%p (%llux%u fmt %d, flags 0x%x) replaced by our pass: the region %ux%u an eye (launch %ux%u, as the image "
@@ -485,6 +564,7 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
             static_cast<int>(sd.Format), static_cast<void*>(dst->pResource), static_cast<unsigned long long>(dd.Width),
             dd.Height, static_cast<int>(dd.Format), static_cast<unsigned>(dd.Flags), le.w, le.h, le.launchW, le.launchH,
             static_cast<unsigned long long>(rec.frame), static_cast<int>(fs.view));
+    }
     liveMirrorDraws.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -493,6 +573,9 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
 
 void set_live_mirror_fix(bool on) {
     impl::liveMirrorFix.store(on, std::memory_order_relaxed);
+}
+void live_mirror_own_heap_for_tests(bool on) {
+    impl::liveMirrorOwnHeap.store(on, std::memory_order_relaxed);
 }
 void live_mirror_keep_state_for_tests(bool on) {
     impl::liveMirrorKeepState.store(on, std::memory_order_relaxed);

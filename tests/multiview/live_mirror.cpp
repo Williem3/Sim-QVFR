@@ -344,6 +344,7 @@ float4 main() : SV_Target { return c; })";
         const D3D12_TEXTURE_COPY_LOCATION* into = nullptr;
         const D3D12_BOX* box = nullptr;
         bool heaps = true, marker = true, drawAfter = false;
+        ID3D12DescriptorHeap* heap = nullptr;  // (with `heaps`: the game's heap set, the big tailed one by default)
         uint32_t k = 77;
         ID3D12Resource* from = nullptr;
         ID3D12GraphicsCommandList* list = nullptr;
@@ -383,12 +384,12 @@ float4 main() : SV_Target { return c; })";
             l->ResourceBarrier(1, &b);
         }
         if (c.heaps) {
-            ID3D12DescriptorHeap* hs[] = {big.Get()};
+            ID3D12DescriptorHeap* hs[] = {c.heap ? c.heap : big.Get()};
             l->SetDescriptorHeaps(1, hs);
             l->SetComputeRootSignature(gameRoot.Get());
             l->SetPipelineState(gamePso.Get());
             l->SetComputeRoot32BitConstant(0, c.k, 0);
-            l->SetComputeRootDescriptorTable(1, big->GetGPUDescriptorHandleForHeapStart());
+            l->SetComputeRootDescriptorTable(1, hs[0]->GetGPUDescriptorHandleForHeapStart());
         }
         if (c.drawAfter) {
             l->OMSetRenderTargets(1, &drawnRtv, FALSE, nullptr);
@@ -822,11 +823,76 @@ float4 main() : SV_Target { return c; })";
                 return n == 0;
             });
     }
-    Rec noHeap = plain;
-    noHeap.heaps = false;
-    leftAlone(
-        "no heap with our tail", "a copy left as it is: no shader-visible heap with a tail of ours",
-        [&] { record(noHeap); }, targetRaw);
+    // ACE's copy to its desktop window: on a list with none of the game's heaps set (a copy-only list), and on one
+    // with another shader-visible heap of the game's (no tail of ours) whose table the game's dispatch after it uses.
+    // Our own heap for the pass, the list's heaps (or none) and tables set back. Controls: without our own heap (as
+    // before: the copy left as it is, ACE's line), and our heap left set (the game's dispatch after reads ours).
+    {
+        ComPtr<ID3D12DescriptorHeap> otherGame;
+        const D3D12_DESCRIPTOR_HEAP_DESC sd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
+                                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        r.device->CreateDescriptorHeap(&sd, IID_PPV_ARGS(&otherGame));
+        if (otherGame && u)
+            r.device->CreateUnorderedAccessView(u.Get(), nullptr, nullptr,
+                                                otherGame->GetCPUDescriptorHandleForHeapStart());
+        Rec noHeap = plain;
+        noHeap.heaps = false;
+        Rec otherHeap = plain;
+        otherHeap.heap = otherGame.Get();
+        otherHeap.k = 63;
+        const char* kOwn = "live mirror fix: our own shader-visible heap set for the pass";
+        auto way = [&](const Rec& c, int& refWrongOut, uint64_t& drawnOut) {
+            const uint64_t d0 = mv::live_mirror_draws();
+            const bool liveNow = frames(0.5, 0.75, 32, 48, [&] { record(c); });
+            drawnOut = mv::live_mirror_draws() - d0;
+            refWrongOut = mirror_reference_wrong(readBack(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST), src2, 32, 48);
+            return liveNow;
+        };
+        const int own0 = log_count(kOwn);
+        int noRef = -1, otherRef = -1;
+        uint64_t noDrawn = 0, otherDrawn = 0;
+        const bool noLive = way(noHeap, noRef, noDrawn);
+        const bool otherLive = way(otherHeap, otherRef, otherDrawn);
+        const int otherState = uWrong(63);
+        const int ownErrors = errors("live mirror own heap");
+        const int ownLines = log_count(kOwn) - own0;
+        const bool ownOk = otherGame && noLive && otherLive && noDrawn >= 6 && otherDrawn >= 6 && noRef == 0 &&
+                           otherRef == 0 && otherState == 0 && ownErrors == 0 && ownLines >= 1;
+        std::printf(
+            "d3d12 multiview gate live-mirror own heap: no heap on the list drawn=%llu texels off=%d; another heap of "
+            "the game's drawn=%llu texels off=%d, the game's dispatch after it wrong=%d; own-heap lines %d, debug "
+            "errors %d -> %s\n",
+            static_cast<unsigned long long>(noDrawn), noRef, static_cast<unsigned long long>(otherDrawn), otherRef,
+            otherState, ownLines, ownErrors, ownOk ? "PASS" : "CHECK");
+        check(ownOk, "live mirror: a list without our tailed heap: drawn with our own, the list's heaps set back");
+        // Control 1: no heap of our own (the code before): ACE's line, the copy left as it is.
+        mv::live_mirror_own_heap_for_tests(false);
+        const int left0 = log_count("a copy left as it is: no shader-visible heap with a tail of ours");
+        uint64_t beforeDrawn = 0;
+        int beforeRef = -1;
+        way(noHeap, beforeRef, beforeDrawn);
+        mv::live_mirror_own_heap_for_tests(true);
+        const bool aceLine = log_count("a copy left as it is: no shader-visible heap with a tail of ours") > left0;
+        std::printf(
+            "d3d12 multiview gate live-mirror own heap control: without it, drawn=%llu, ACE's line said=%d -> %s\n",
+            static_cast<unsigned long long>(beforeDrawn), aceLine ? 1 : 0,
+            beforeDrawn == 0 && aceLine ? "FAIL as it must" : "CHECK");
+        check(beforeDrawn == 0 && aceLine, "live mirror: the control: no heap of our own, the copy left as it is");
+        // Control 2: our heap and state left set: the game's dispatch after it reads our heap, not its own.
+        mv::live_mirror_keep_state_for_tests(true);
+        mv::frame_from(g, 3.0, 0);
+        Rec kept2 = otherHeap;
+        kept2.k = 92;
+        record(kept2);
+        mv::live_mirror_keep_state_for_tests(false);
+        errors("live mirror own heap control (expected)");
+        const int kept2Wrong = uWrong(92);
+        std::printf(
+            "d3d12 multiview gate live-mirror own heap control: our heap left set, the game's dispatch wrong=%d -> "
+            "%s\n",
+            kept2Wrong, kept2Wrong > 0 ? "FAIL as it must" : "CHECK");
+        check(kept2Wrong > 0, "live mirror: the control: without the heaps set back the game's dispatch goes wrong");
+    }
     // (a format our pass doesn't view: UINT; that image written by the game's copy into it, its region recorded there)
     ComPtr<ID3D12Resource> uimage =
         mirror_tex(r, DXGI_FORMAT_R8G8B8A8_UINT, W, H, notRoom, D3D12_RESOURCE_STATE_COPY_DEST);
