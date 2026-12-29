@@ -66,6 +66,15 @@ float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArray
             float2 uv : TEXCOORD0) : SV_Target {
     return map.Sample(s, uv) + float4(dir * 0, 0);
 })";
+// The sky by an index (as ACE's, its maps by a renderPassData row): the map at maps[idx.y], row 89.
+constexpr char kSkyBindlessPs[] = R"(
+cbuffer Pass : register(b1) { float4 pad[89]; uint4 idx; };
+Texture2D<float4> maps[] : register(t0, space1);
+SamplerState s : register(s0);
+float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArrayIndex, float3 dir : TEXCOORD2,
+            float2 uv : TEXCOORD0) : SV_Target {
+    return maps[NonUniformResourceIndex(idx.y)].Sample(s, uv) + float4(dir * 0, 0);
+})";
 constexpr UINT kGridW = 40, kGridH = 32;
 
 // The Pass rows of both eyes' projections (as kSkyVs reads them).
@@ -104,6 +113,9 @@ struct SkyOpts {
     bool paraboloid = false;    // a second dispatch of the grid's shader drawing its other map (its switch row 1)
     bool gap = false;           // the grid not dispatched for 10 frames half way (its rows read missing a while)
     bool otherTexture = false;  // the sky samples another texture than the grid's map at the eye's UV
+    bool bindless = false;      // the sky samples its map by an index from its pass row 89 (a bindless table)
+    bool mixed = false;         // a second sky pipeline drawn too, sampling another texture at the eye's UV
+    bool untilRemap = false;    // up to 20 s more until the right eye's row is a remap (a loaded machine's frames)
     // live eyes at 50% with a rule on the grid's constants: 1 patched in place, 2 ahead (patch ahead on); 3 in place,
     // the rule on a value the grid reads (origin.x: the picture changes)
     int live = 0;
@@ -117,7 +129,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     const auto cs =
         dxil::compile_hlsl(so.bufferMap ? kGridBufferCs : kGridCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
     const auto vs = dxil::compile_hlsl(kSkyVs, {L"-T", L"vs_6_0", L"-E", L"main"}, &err);
-    const auto ps = dxil::compile_hlsl(kSkyPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
+    const auto ps = dxil::compile_hlsl(so.bindless ? kSkyBindlessPs : kSkyPs, {L"-T", L"ps_6_0", L"-E", L"main"}, &err);
     if (cs.empty() || vs.empty() || ps.empty()) {
         std::printf("     sky: compile failed: %s\n", err.c_str());
         return out;
@@ -143,7 +155,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     // The grid's root: its constants a root CBV (b1), its map a UAV table (u1). The sky's: its pass a root CBV (b1),
     // the map an SRV table (t0), a static sampler.
     const D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 0},
-        srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+        srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, so.bindless ? UINT_MAX : 1, 0, so.bindless ? 1u : 0u, 0};
     D3D12_ROOT_PARAMETER gp[2] = {}, sp[2] = {};
     gp[0].ParameterType = sp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     gp[0].Descriptor = sp[0].Descriptor = {1, 0};
@@ -162,7 +174,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     ComPtr<ID3D12RootSignature> gRoot, sRoot;
     r.device->CreateRootSignature(0, gBlob.data(), gBlob.size(), IID_PPV_ARGS(&gRoot));
     r.device->CreateRootSignature(0, sBlob.data(), sBlob.size(), IID_PPV_ARGS(&sRoot));
-    ComPtr<ID3D12PipelineState> grid, sky;
+    ComPtr<ID3D12PipelineState> grid, sky, sky2;
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = gRoot.Get();
@@ -188,12 +200,20 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
         d.SampleDesc.Count = 1;
         const uint64_t twins0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused);
         r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&sky));
+        if (so.mixed) r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&sky2));  // (a pipeline of its own)
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == twins0 &&
                std::chrono::steady_clock::now() < by)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));  // (the compute worker's reading of the grid's shader)
+    if (mv::sky_eye_measuring_for_tests()) {  // (the sky's shaders read on the packing worker: busy under a full run)
+        const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while ((!mv::sky_eye_known_for_tests(sky.Get()) || (sky2 && !mv::sky_eye_known_for_tests(sky2.Get())) ||
+                !mv::sky_eye_grid_known_for_tests(grid.Get())) &&
+               std::chrono::steady_clock::now() < by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                            0,
@@ -280,7 +300,7 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
         const D3D12_DESCRIPTOR_HEAP_DESC ch{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
         r.device->CreateDescriptorHeap(&ch, IID_PPV_ARGS(&cpuHeap));
     }
-    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     r.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
     const D3D12_DESCRIPTOR_HEAP_DESC rd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
@@ -299,13 +319,17 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
     ComPtr<ID3D12Resource> other;  // (otherTexture: a screen-size texture of its own, not the grid's)
-    if (so.otherTexture) {
+    if (so.otherTexture || so.mixed) {
         D3D12_RESOURCE_DESC od = map->GetDesc();
         od.Flags = D3D12_RESOURCE_FLAG_NONE;
         r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                           nullptr, IID_PPV_ARGS(&other));
     }
     r.device->CreateShaderResourceView(so.otherTexture ? other.Get() : map.Get(), &sv, at);
+    if (so.mixed) {
+        at.ptr += inc;
+        r.device->CreateShaderResourceView(other.Get(), &sv, at);  // (the second sky's: heap slot 2)
+    }
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
     const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = heap->GetGPUDescriptorHandleForHeapStart();
@@ -359,6 +383,11 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
         l->RSSetViewports(2, v);
         l->RSSetScissorRects(2, sc);
         l->DrawInstanced(kVerts, 2, 0, 0);
+        if (so.mixed) {
+            l->SetPipelineState(sky2.Get());
+            l->SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{gpu1.ptr + inc});
+            l->DrawInstanced(kVerts, 2, 0, 0);
+        }
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         l->ResourceBarrier(1, &b);
         l->Close();
@@ -376,12 +405,25 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     int frame = 0;
     auto frames_for = [&](double seconds) {  // (the no-grid line after 60 frames read without a grid)
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
-        for (int f = 0; f < 20000 && (f < 80 || std::chrono::steady_clock::now() < until); ++f, ++frame) {
+        const auto most = until + std::chrono::seconds(so.untilRemap || so.gap ? 20 : 0);
+        int gapAt =
+            -1;  // (gap: the first frame from 150 on with the right eye's row a remap; the grid missing from it)
+        auto remapped = [] {
+            float h[2][8];
+            mv::sky_eye_rows_for_tests(h);
+            return h[1][0] != 0.0f;
+        };
+        for (int f = 0;
+             f < 200000 && (f < 80 || std::chrono::steady_clock::now() < until ||
+                            (so.untilRemap && std::chrono::steady_clock::now() < most && !remapped()) ||
+                            (so.gap && std::chrono::steady_clock::now() < most && (gapAt < 0 || f < gapAt + 50)));
+             ++f, ++frame) {
             if (so.jitter) fill(gridNow.w ? gridEye : nullptr, frame);
-            skipGrid = so.gap && f >= 150 && f < 160;
+            if (so.gap && gapAt < 0 && f >= 150 && remapped()) gapAt = f;
+            skipGrid = gapAt >= 0 && f < gapAt + 10;
             mv::frame_from(g, 2.0, 0);
             record();
-            if (so.gap && f >= 150 && f < 200) {  // (the slot due now was drawn without the grid from f 153 on)
+            if (gapAt >= 0 && f < gapAt + 50) {  // (the slots due from gapAt + 3 on were drawn without the grid)
                 float h[2][8];
                 mv::sky_eye_rows_for_tests(h);
                 out.heldWrong = std::max(out.heldWrong, 0) + (h[1][0] != 0.0f && h[0][0] == 0.0f ? 0 : 1);
@@ -548,8 +590,39 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
             "%s\n",
             refused, oh[0][0], oh[1][0], refused ? "PASS" : "CHECK");
         check(refused, "sky eye fix: a sample not on the grid's map leaves the sky alone");
+        // The sky by an index (its map's descriptor found from its pass row): tied, the right eye remapped.
+        {
+            SkyOpts bo;
+            bo.bindless = true;
+            bo.untilRemap = true;
+            const char* kTied = "tied: its samples at the eye's UV read the grid's map";
+            const int tied0 = log_count(kTied);
+            (void)sky_run(r, uneven, &left, kGridW, bo);
+            float bh[2][8];
+            mv::sky_eye_rows_for_tests(bh);
+            const bool tiedOk = log_count(kTied) > tied0 && bh[1][0] != 0.0f && bh[0][0] == 0.0f;
+            std::printf("d3d12 multiview gate sky eye fix bindless: tied said %d, rows %g %g -> %s\n",
+                        log_count(kTied) - tied0, bh[0][0], bh[1][0], tiedOk ? "PASS" : "CHECK");
+            check(tiedOk, "sky eye fix: a sky sampling its map by an index is tied and remapped");
+        }
+        // Two sky pipelines, one sampling another texture: that one untied, every row the game's read.
+        {
+            SkyOpts mo;
+            mo.mixed = true;
+            const char* kUntied = "untied: the game's own sky for it";
+            const int untied0 = log_count(kUntied);
+            (void)sky_run(r, uneven, &left, kGridW, mo);
+            float mh[2][8];
+            mv::sky_eye_rows_for_tests(mh);
+            const bool mixedOk = log_count(kUntied) > untied0 && mh[0][0] == 0.0f && mh[1][0] == 0.0f;
+            std::printf("d3d12 multiview gate sky eye fix mixed: untied said %d, rows %g %g -> %s\n",
+                        log_count(kUntied) - untied0, mh[0][0], mh[1][0], mixedOk ? "PASS" : "CHECK");
+            check(mixedOk, "sky eye fix: a second sky pipeline off the grid's map keeps every view the game's");
+        }
         // Rows let go on another device's session.
-        (void)sky_run(r, uneven, &left, kGridW);
+        SkyOpts until;
+        until.untilRemap = true;
+        (void)sky_run(r, uneven, &left, kGridW, until);
         float before[2][8], after[2][8];
         mv::sky_eye_rows_for_tests(before);
         mv::sky_eye_reset_for_tests();

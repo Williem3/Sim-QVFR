@@ -955,6 +955,10 @@ void set_sky_eye_fix(bool on);
 void sky_eye_fix_launch_for_tests(int on);
 void sky_eye_rows_for_tests(float (&h)[2][8]);
 void sky_eye_reset_for_tests();
+// (the tests) the measuring on, and a pipeline read as a sky (its shaders read on the packing worker, after its twin)
+bool sky_eye_measuring_for_tests();
+bool sky_eye_known_for_tests(const void* pso);
+bool sky_eye_grid_known_for_tests(const void* pso);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.
