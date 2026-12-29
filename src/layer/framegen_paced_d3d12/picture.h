@@ -8,7 +8,7 @@
 // framegen_lease.h) are leased and read where they are; a mod's own textures are copied on the game's queue at its
 // xrEndFrame (a copy, no wait) into slots of ours that our queue no longer reads.
 //
-// Keys: [experiment] framegen_paced_picture=paced (the warp; copy: each frame twice, as stage 1a), framegen_mode
+// Keys: [experiment] framegen_paced_picture=paced (the default: the warp; copy: each frame twice), framegen_mode
 // (copy, extrapolate, interpolate: Picture Perfect, live), framegen_paced_dump=N (the N-th game frame with complete
 // inputs written to the log folder once; 0 off, the default).
 //
