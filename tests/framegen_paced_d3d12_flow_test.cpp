@@ -94,11 +94,18 @@ bool open12(IDXGIAdapter* adapter) {
     return true;
 }
 
+// A wait that timed out leaves its event registered: a later one resets it and checks the value, not the wake-up.
 bool wait12(uint64_t value, DWORD ms) {
-    if (fence12->GetCompletedValue() >= value) return true;
-    fence12->SetEventOnCompletion(value, fenceEvent);
-    WaitForSingleObject(fenceEvent, ms);
-    return fence12->GetCompletedValue() >= value;
+    const ULONGLONG until = GetTickCount64() + ms;
+    while (fence12->GetCompletedValue() < value) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= until) return false;
+        ResetEvent(fenceEvent);
+        fence12->SetEventOnCompletion(value, fenceEvent);
+        if (fence12->GetCompletedValue() >= value) break;
+        WaitForSingleObject(fenceEvent, (DWORD)(until - now));
+    }
+    return true;
 }
 
 // Records with `f`, sends on our queue, waits up to `ms`: false if it isn't done by then (`value` what it was sent with).
@@ -789,7 +796,7 @@ Sizes sizes_run(bool ruleOff) {
     const ComPtr<ID3D12Resource> big =
                                      tex12(128, 96, kColour, bytes_of(image(128, 96, 0)), 16,
                                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                                 small =
+                                 narrow =
                                      tex12(96, 64, kColour, bytes_of(image(96, 64, 0)), 16,
                                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
     Sizes r;
@@ -807,7 +814,7 @@ Sizes sizes_run(bool ruleOff) {
         for (int n = 0; n < 6; ++n) {
             const int64_t t = 1000 * (n + 1), before = n ? 1000 * n : 0;
             const w12::EyeSource s0 = eye_of(big.Get(), 128, 96, t, before, p, p),
-                                 s1 = eye_of(small.Get(), 96, 64, t, before, p, p);
+                                 s1 = eye_of(narrow.Get(), 96, 64, t, before, p, p);
             uint64_t v = 0;
             r.queue &= submit(
                 [&](ID3D12GraphicsCommandList* l) {
@@ -1031,6 +1038,7 @@ void rules() {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out at once: a crash still shows where it was
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory4> factory;

@@ -64,13 +64,13 @@ std::unique_ptr<Library> nvidia_library() {
 
 #else
 
-static_assert(NV_OF_SUCCESS == kOk && NV_OF_ERR_OF_NOT_AVAILABLE == kNotAvailable &&
-                  NV_OF_ERR_UNSUPPORTED_DEVICE == kUnsupportedDevice &&
-                  NV_OF_ERR_DEVICE_DOES_NOT_EXIST == kDeviceGone && NV_OF_ERR_INVALID_PTR == kInvalidPtr &&
-                  NV_OF_ERR_INVALID_PARAM == kInvalidParam && NV_OF_ERR_INVALID_CALL == kInvalidCall &&
-                  NV_OF_ERR_INVALID_VERSION == kInvalidVersion && NV_OF_ERR_OUT_OF_MEMORY == kOutOfMemory &&
-                  NV_OF_ERR_NOT_INITIALIZED == kNotInitialized &&
-                  NV_OF_ERR_UNSUPPORTED_FEATURE == kUnsupportedFeature && NV_OF_ERR_GENERIC == kGeneric,
+static_assert((int)NV_OF_SUCCESS == kOk && (int)NV_OF_ERR_OF_NOT_AVAILABLE == kNotAvailable &&
+                  (int)NV_OF_ERR_UNSUPPORTED_DEVICE == kUnsupportedDevice &&
+                  (int)NV_OF_ERR_DEVICE_DOES_NOT_EXIST == kDeviceGone && (int)NV_OF_ERR_INVALID_PTR == kInvalidPtr &&
+                  (int)NV_OF_ERR_INVALID_PARAM == kInvalidParam && (int)NV_OF_ERR_INVALID_CALL == kInvalidCall &&
+                  (int)NV_OF_ERR_INVALID_VERSION == kInvalidVersion && (int)NV_OF_ERR_OUT_OF_MEMORY == kOutOfMemory &&
+                  (int)NV_OF_ERR_NOT_INITIALIZED == kNotInitialized &&
+                  (int)NV_OF_ERR_UNSUPPORTED_FEATURE == kUnsupportedFeature && (int)NV_OF_ERR_GENERIC == kGeneric,
               "flow_library.h's statuses are NV_OF_STATUS's numbers");
 
 namespace {
