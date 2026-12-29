@@ -39,6 +39,7 @@ std::atomic<uint64_t> gameTotal{0};
 std::atomic<int64_t> refreshNs{0};
 std::atomic<int> mismatchLogs{0};
 std::atomic<unsigned> inputLogged{0};  // a bit for each picture::Input that was logged
+std::atomic<uint64_t> releasedBusy{0};  // the picture's objects let go with the game's queue not past our copies
 
 double now_ms() {
     return ms_of(clock_ns());
@@ -405,16 +406,31 @@ void session_gone() {
     if (!s->pictureBroken) mv12::framegen_leases_end();
     // The picture's objects (an abandoned presenter may still use them: they stay). The game's queue may still have our
     // copies of the inputs: their allocators go once it is past them.
+    bool early = false;
+    {
+        std::lock_guard lock(g.m);
+        early = g.faults.releaseEarly;
+    }
     if (alone) {
+        // The planted defect is counted where it would free the objects, then waits all the same: freeing objects the
+        // GPU still uses would take the test's device with it.
+        if (early && s->gameFence.done() < s->gameFence.last()) ++releasedBusy;
         if (!s->gameFence.wait(s->gameFence.last(), kGameCopiesMs))
             log_line(
                 "framegen paced d3d12: the game's queue did not finish our copies of the picture's inputs in 2 s: "
                 "they are kept, not freed");
         else if (s->pictureBroken)
             log_line("framegen paced d3d12: picture: its objects are kept at the session's end (its lock may be held)");
-        else if (!protect("picture release", [&] { release_picture(s->picture); }))
+        else if (!protect("picture release", [&] {
+                     if (s->gameFence.done() < s->gameFence.last()) ++releasedBusy;
+                     release_picture(s->picture);
+                 }))
             picture_broke(*s, "the session's end");
     }
+}
+
+uint64_t released_while_busy_for_tests() {
+    return releasedBusy;
 }
 
 bool picture_lock_held_for_tests() {
@@ -539,7 +555,13 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     }
     // The picture's inputs, with no lock of the engine's held (picture.h's order). Its copies of a mod's own textures go
     // on the game's queue before the Signal below, which marks them done.
-    const bool wanted = picture_settings().warps && memory && settings().on && !s->pictureBroken;
+    bool ignoreBroken = false;
+    {
+        std::lock_guard lock(g.m);
+        ignoreBroken = g.faults.ignoreBroken;
+    }
+    const bool wanted =
+        picture_settings().warps && memory && settings().on && (!s->pictureBroken || ignoreBroken);
     Input input = Input::Ready;
     bool taken = false, tried = false;
     if (std::exchange(s->pictureWanted, wanted) && !wanted) {  // turned off live, or memory short

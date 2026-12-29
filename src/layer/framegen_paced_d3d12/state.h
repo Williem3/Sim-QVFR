@@ -244,9 +244,9 @@ struct Session {
         return (current && f(*current)) ||
                std::any_of(pending.begin(), pending.end(), [&](const FramePtr& p) { return f(*p); });
     }
-    bool on_show(XrSwapchain h) const {
+    bool on_show(XrSwapchain chain) const {
         bool found = false;
-        onShow.each_chain([&](XrSwapchain c) { found |= c == h; });
+        onShow.each_chain([&](XrSwapchain c) { found |= c == chain; });
         return found;
     }
     bool uses(const Chain* c, int image) const {

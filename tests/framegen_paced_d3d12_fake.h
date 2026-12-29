@@ -148,6 +148,7 @@ struct FakeXr12 {
         int red = -1, redRight = -1;  // each eye's first texel, -1 not read
         int64_t at = 0;               // steady_clock, ns: when it was handed over
         float poseX = -1;             // the projection layer's left eye's position x (the tests write the frame's red)
+        std::vector<uint8_t> row;     // readRowW: the left eye's row readRowY, red, from its rect's left
     };
 
     FakeXr12(int64_t period, Blocks blocks) : frames(period, blocks) {}
@@ -168,6 +169,7 @@ struct FakeXr12 {
     uint64_t nextHandle = 0x2000;
     int chainErrors = 0, sessions = 0, refused = 0;
     bool readBack = true;
+    UINT readRowW = 0, readRowY = 0;  // a row of the left eye read back too (at most 1024 texels)
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
     int ends = 0;
@@ -216,7 +218,7 @@ struct FakeXr12 {
         hp.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 256;
+        rd.Width = 4096;
         rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -260,6 +262,9 @@ struct FakeXr12 {
             for (int e = 0; e < 2; ++e)
                 if (ID3D12Resource* t = image_of(p->views[e].subImage.swapchain))
                     (e ? f.redRight : f.red) = read_red(t, (UINT)p->views[e].subImage.imageRect.offset.x);
+            if (readRowW && p->viewCount)
+                if (ID3D12Resource* t = image_of(p->views[0].subImage.swapchain))
+                    f.row = read_row(t, (UINT)p->views[0].subImage.imageRect.offset.x, readRowY, readRowW);
         }
         shown.push_back(f);
         if (stallEvery && ++ends % stallEvery == 0) stall_ours();
@@ -399,6 +404,43 @@ struct FakeXr12 {
         const int red = static_cast<const uint8_t*>(p)[0];
         readback->Unmap(0, nullptr);
         return red;
+    }
+    // A row's red channel, as read_red reads a texel.
+    std::vector<uint8_t> read_row(ID3D12Resource* t, UINT x, UINT y, UINT w) {
+        std::vector<uint8_t> out;
+        if (!w || w > 1024) return out;
+        binding->Signal(fence.Get(), ++fenceValue);
+        own->Wait(fence.Get(), fenceValue);
+        alloc->Reset();
+        list->Reset(alloc.Get(), nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        src.pResource = t;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = readback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, w, 1, 1, (w * 4 + 255) / 256 * 256};
+        const D3D12_BOX box{x, y, 0, x + w, y + 1, 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        list->Close();
+        ID3D12CommandList* lists[] = {list.Get()};
+        own->ExecuteCommandLists(1, lists);
+        own->Signal(fence.Get(), ++fenceValue);
+        if (!wait_value(fence.Get(), fenceValue)) return out;
+        void* p = nullptr;
+        const D3D12_RANGE range{0, (SIZE_T)w * 4};
+        if (FAILED(readback->Map(0, &range, &p))) return out;
+        for (UINT i = 0; i < w; ++i) out.push_back(static_cast<const uint8_t*>(p)[4 * i]);
+        readback->Unmap(0, nullptr);
+        return out;
     }
     // Our queue held up for a while, as a long pass of the game would: copies on it are late.
     void stall_ours() {

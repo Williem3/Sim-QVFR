@@ -92,6 +92,11 @@ struct Faults {
     bool imageWaitForever = false;  // the game's xrWaitSwapchainImage with no limit waits as long as a frame uses it
     bool throwInPicture = false;    // an exception raised inside the picture's lock at xrEndFrame (once)
     bool posesOfNewFrame = false;   // every refresh sends the newest frame's layers, whatever its images hold
+    bool fractionTwice = false;     // a picture moved on by twice its share of the step
+    bool keepWarpWhenOff = false;   // the warp's textures kept when the picture is turned off live
+    bool moveWhenShort = false;     // frames moved on after memory went short
+    bool releaseEarly = false;      // the picture's objects let go at the session's end before the game's queue is past them
+    bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
 };
 void set_faults(const Faults& f);
 
@@ -136,6 +141,7 @@ void hold_pictures_for_tests(bool on);  // the presenter keeps its frame, takes 
 bool picture_lock_held_for_tests();     // the session's picture lock is held now (by nobody who will let it go)
 bool picture_broken_for_tests();
 uint64_t warp_bytes_for_tests();        // the warp's textures now
+uint64_t released_while_busy_for_tests();  // the picture let go at a session's end before the game's queue passed it
 // A made-up card for the tests' memory checks: its budget and what else uses it, MB (0: the real card).
 void set_memory_for_tests(double budgetMb, double usedMb);
 Faults faults();

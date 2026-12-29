@@ -404,21 +404,27 @@ bool shown_already(const Frame& f) {
 bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t period, XrTime time, int64_t begunNs,
                Move& m) {
     FramePicture* p = f.picture.get();
-    bool memory = true, own = true;  // own: the stand-ins still hold this frame's content (the game writes it under g.m)
+    bool memory = true, ownContent = true;  // the stand-ins still hold this frame's content (written under g.m)
     {
         std::lock_guard lock(g.m);
         memory = g.memory;
-        own = std::all_of(f.uses.begin(), f.uses.end(),
+        ownContent = std::all_of(f.uses.begin(), f.uses.end(),
                           [](const Frame::Use& u) { return u.chain->images[u.image].content == u.content; });
     }
     // Memory short: no frame is moved on (its stand-in may be the game's again once copied).
-    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken || !memory)
+    Faults faults;
+    {
+        std::lock_guard lock(g.m);
+        faults = g.faults;
+    }
+    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken ||
+        (!memory && !faults.moveWhenShort))
         return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
     m.p = p;
     // The tone reads the eyes' stand-ins: only while they hold this frame's content.
-    m.prepare = !f.prepared && own;
+    m.prepare = !f.prepared && ownContent;
     m.asDrawn = true;
     const int64_t past = slot - f.at.due;
     if (!past) return true;  // its own slot: as drawn, with the game's poses
@@ -452,7 +458,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     }
     if (past < 0) locate_eyes(s.picture, api.locateViews, s.h, space, f.at.due, time - past * period);  // ahead
     drift_eyes(s.picture, *p, f.at.due, slot);
-    m.fraction = fraction;
+    m.fraction = faults.fractionTwice ? std::clamp(2 * fraction, -1.0f, 1.0f) : fraction;
     m.asDrawn = false;
     return true;
 }
@@ -532,7 +538,8 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         copied = fine && copied;
     }
     // The picture turned off live: the warp's textures go once our queue is past its last list.
-    if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue) {
+    if (s.warpHeld && !s.pictureBroken && !picture_settings().warps && s.ours.done() >= s.lastWarpValue &&
+        !faults.keepWarpWhenOff) {
         const uint64_t bytes = s.picture.warp.stats().bytes;
         {
             const mv12::OwnScope own;

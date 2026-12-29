@@ -1336,8 +1336,11 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 # (tests/framegen_paced_d3d12_test.cpp), and the whole on a WARP device with the debug layer against a fake D3D12 runtime
 # in real time, each check with its planted defect (tests/framegen_paced_d3d12_presenter_test.cpp). Its warp against the
 # D3D11 one, scene for scene with the same inputs on WARP devices, the D3D12 debug layer on, each comparison with its
-# planted defect (tests/framegen_paced_d3d12_warp_test.cpp).
-foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test)
+# planted defect (tests/framegen_paced_d3d12_warp_test.cpp). The generated pictures through the whole hook-up, from a
+# made-up mod's vectors to the pictures read back, each check with its planted defect
+# (tests/framegen_paced_d3d12_hookup_test.cpp).
+foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
+        framegen_paced_d3d12_hookup_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2546,7 +2549,7 @@ endforeach()
 # - framegen_paced_presenter_test plays a 50 Hz game and headset in real time and counts the refreshes that repeat a frame.
 # All passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
-  PROPERTIES RUN_SERIAL TRUE)
+  framegen_paced_d3d12_hookup_test PROPERTIES RUN_SERIAL TRUE)
 # The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
@@ -2555,7 +2558,7 @@ set(SIM_QVFR_GPU_TESTS
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
   framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
-  framegen_paced_d3d12_warp_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
+  framegen_paced_d3d12_warp_test framegen_paced_d3d12_hookup_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
   object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
   mirror_share_test scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test
