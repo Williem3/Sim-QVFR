@@ -422,6 +422,8 @@ void STDMETHODCALLTYPE omHook(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE
     state_of(l).chainTarget = opts.liveEyes && opts.liveMirror && liveMirrorFix.load(std::memory_order_relaxed)
                                   ? live_chain_target(n, rts)
                                   : nullptr;
+    state_of(l).tagTarget =
+        opts.liveEyes && liveArmed.load(std::memory_order_relaxed) ? live_chain_target(n, rts) : nullptr;
     if (opts.liveEyes) {
         live_bound(l, n, rts, single, ds);
         live_mixed_targets(state_of(l), n, rts, single);

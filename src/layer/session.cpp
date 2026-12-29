@@ -653,6 +653,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.outImages.clear();
         quad.fgEyes.clear();
         quad.fgLast = quad.fgSubmitted = UINT32_MAX;
+        quad.v4Tag = {};  // (the chain's images gone: no tag kept across chains)
+        quad.v4EyesAlone = false;
         quad.outPending = {};
         quad.outDensity = {};
         quad.device = nullptr;
@@ -1123,6 +1125,8 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.outImages.clear();
             quad.fgEyes.clear();
             quad.fgLast = quad.fgSubmitted = UINT32_MAX;
+            quad.v4Tag = {};  // (the chain's images gone: no tag kept across chains)
+            quad.v4EyesAlone = false;
             quad.outPending = {};
             quad.outDensity = {};
             quad.appAcquired = 0;

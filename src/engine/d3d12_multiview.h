@@ -930,6 +930,7 @@ void live_buffer_note_for_tests(uint64_t va, uint64_t bytes, int heapType);
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);
 void live_mirror_own_heap_for_tests(bool on);  // (off: no heap of our own for a list without our tail, as before)
+void live_scaled_pass_for_tests();             // (an eye pass scaled into the region: the final pass's tag live)
 uint64_t live_mirror_work_for_tests();         // (work past the key's check: none with the key 0)
 void live_mirror_any_hook_gen_for_tests(bool on);  // (the control: heaps taken as known though the hooks moved)
 bool state_hooks_for_tests(bool on);  // (the state hooks put in or taken out: lists begun before don't follow theirs)
@@ -948,6 +949,9 @@ void runtime_call(bool enter);
 // The region a swapchain image was last written with (the game's draw or copy into it, this frame or the last): the
 // launch eye size and the region's (w, h 0: the launch size). False: no such write seen.
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h);
+// The live size a swapchain image's final pass was drawn at (the layer's uncomposed frames): w, h 0 the launch size
+// (drawn whole, or no eye pass scaled for it). False: never tagged (live eyes not asked, or no final pass into it).
+bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH);
 // [experiment] ace_multiview_sky_eye_log (at launch, 0 by default): 1 measures the sky's shared ray grid against both
 // eyes (sky_eye.cpp: the shaders read for it, a copy of the rows once a frame, "d3d12 multiview: sky eye: ..." lines);
 // 0 none of it. "d3d12 multiview: sky eye: measuring on|off" when set. The tests: the copies recorded so far.

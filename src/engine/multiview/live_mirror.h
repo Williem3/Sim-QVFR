@@ -29,6 +29,12 @@ struct LiveImageRegion {
     bool latched = true;  // (false: written by a list whose region isn't known: le not taken for the launch size)
 };
 bool live_image_region(const void* image, LiveImageRegion& out);  // (this frame or the last only)
+// The live size each swapchain image's final pass was drawn at (the layer's uncomposed frames: image_live_tag), apart
+// from the mirror fix: the final pass's list's own region, set before its post work, only when the frame's eye passes
+// were scaled (else the launch size); a write into the image by a list at the launch size sets it back.
+void live_final_tag(ListState& s);
+void live_image_whole(List* l, ListState& s, ID3D12Resource* image);
+void live_image_copied_tag(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst);
 
 // A list made inside a call into the runtime (runtime_call): never taken for the game's.
 void live_mirror_list_made(const void* list);

@@ -292,6 +292,26 @@ std::atomic<bool> unlatchedForTests{false};  // (the tests: the writing list's r
 SRWLOCK imageLock = SRWLOCK_INIT;
 std::unordered_map<const void*, LiveImageRegion> imageRegions;
 
+// Each swapchain image's live tag (live_final_tag): its region (0, 0 the launch size) and the frame it was set in.
+SRWLOCK tagLock = SRWLOCK_INIT;
+std::unordered_map<const void*, LiveImageRegion> imageTags;
+void tag_set(const void* image, const LiveEyes& le, const char* why) {
+    LiveImageRegion r;
+    r.le = le, r.frame = frames.load(std::memory_order_relaxed);
+    bool changed = false;
+    AcquireSRWLockExclusive(&tagLock);
+    if (imageTags.size() > 64) imageTags.clear();
+    LiveImageRegion& at = imageTags[image];
+    changed = at.le.w != le.w || at.le.h != le.h;
+    at = r;
+    ReleaseSRWLockExclusive(&tagLock);
+    static std::atomic<int> tagSaid{0};
+    if (changed && tagSaid.fetch_add(1, std::memory_order_relaxed) < 32)
+        logf("d3d12 multiview: live eyes: the swapchain image %p tagged %s (%ux%u an eye of %ux%u): %s",
+             const_cast<void*>(image), le.on() ? "at the live size" : "at the launch size", le.on() ? le.w : le.launchW,
+             le.on() ? le.h : le.launchH, le.launchW, le.launchH, why);
+}
+
 bool chain_image(const void* r) {
     AcquireSRWLockShared(&chainLock);
     const bool chain = chainOf.count(static_cast<ID3D12Resource*>(const_cast<void*>(r))) != 0;
@@ -350,6 +370,44 @@ void live_image_copied(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION*
         chain_image(dst->pResource))
         live_image_written(l, s, dst->pResource);
 }
+void live_final_tag(ListState& s) {
+    if (!opts.liveEyes || ownCalls || !s.finalTarget.resource || !liveArmed.load(std::memory_order_relaxed) ||
+        !chain_image(s.finalTarget.resource))
+        return;
+    LiveEyes le;
+    const bool liveNow = live_list(s, le) && le.on();
+    // (the eye passes scaled since the last final pass: this frame's eyes drawn into the region)
+    static std::atomic<uint64_t> scaledAtFinal{0};
+    const uint64_t scaled = liveScaledPasses.load(std::memory_order_relaxed);
+    const bool ran = scaledAtFinal.exchange(scaled, std::memory_order_relaxed) != scaled;
+    LiveEyes launch = le;
+    launch.w = launch.h = 0;
+    tag_set(s.finalTarget.resource, liveNow && ran ? le : launch,
+            liveNow && ran ? "its final pass by a live list, its eyes scaled"
+            : liveNow      ? "its final pass by a live list, no eye pass scaled since the last"
+                           : "its final pass at the launch size");
+}
+void live_image_whole(List* l, ListState& s, ID3D12Resource* image) {
+    if (!opts.liveEyes || ownCalls || !image || runtimeCalls || runtime_list(l)) return;
+    LiveEyes le;
+    if (live_list(s, le) && le.on()) return;  // (a live list's write: the final pass's tag stands)
+    LiveImageRegion r;
+    AcquireSRWLockShared(&tagLock);
+    const auto it = imageTags.find(image);
+    const bool liveNow = it != imageTags.end() && it->second.le.on();
+    if (liveNow) r = it->second;
+    ReleaseSRWLockShared(&tagLock);
+    if (!liveNow) return;  // (nothing to set back)
+    LiveEyes launch = r.le;
+    launch.w = launch.h = 0;
+    tag_set(image, launch, "written by a list at the launch size");
+}
+void live_image_copied_tag(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* dst) {
+    if (!opts.liveEyes || !dst || !dst->pResource || !liveArmed.load(std::memory_order_relaxed) ||
+        !chain_image(dst->pResource))
+        return;
+    live_image_whole(l, s, dst->pResource);
+}
 bool live_image_region(const void* image, LiveImageRegion& out) {
     AcquireSRWLockShared(&imageLock);
     const auto it = imageRegions.find(image);
@@ -395,6 +453,9 @@ void live_mirror_reset_for(ID3D12Device* d) {
         }
     }
     reset_queues("a new session");
+    AcquireSRWLockExclusive(&tagLock);
+    imageTags.clear();  // (a new session's images: tagged again by their own final passes)
+    ReleaseSRWLockExclusive(&tagLock);
 }
 // Each frame, where the engine empties its own grave: another device's objects let go once their frames passed,
 // outside our lock and outside the game's submissions.
@@ -589,6 +650,9 @@ bool live_mirror_copy(List* l, ListState& s, const D3D12_TEXTURE_COPY_LOCATION* 
 void set_live_mirror_fix(bool on) {
     impl::liveMirrorFix.store(on, std::memory_order_relaxed);
 }
+void live_scaled_pass_for_tests() {
+    impl::liveScaledPasses.fetch_add(1, std::memory_order_relaxed);
+}
 uint64_t live_mirror_work_for_tests() {
     return impl::liveMirrorWork.load(std::memory_order_relaxed);
 }
@@ -632,6 +696,19 @@ int runtime_call_depth() {
 }
 void runtime_call(bool enter) {
     impl::runtimeCalls += enter ? 1 : (impl::runtimeCalls > 0 ? -1 : 0);
+}
+bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH) {
+    w = h = launchW = launchH = 0;
+    if (!image) return false;
+    impl::LiveImageRegion r;
+    AcquireSRWLockShared(&impl::tagLock);
+    const auto it = impl::imageTags.find(image);
+    const bool found = it != impl::imageTags.end();
+    if (found) r = it->second;
+    ReleaseSRWLockShared(&impl::tagLock);
+    if (!found) return false;
+    w = r.le.w, h = r.le.h, launchW = r.le.launchW, launchH = r.le.launchH;
+    return true;
 }
 bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& launchH, uint32_t& w, uint32_t& h) {
     impl::LiveImageRegion r;

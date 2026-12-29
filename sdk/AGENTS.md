@@ -586,7 +586,13 @@ pass and switches them in. What each side does:
   room per region at the pass's first draw (each room in its own pixels, half and quarter resolution ones too; again
   after frames at the launch size), and leaves the focus views at the launch size's constants (their image is
   the same at any region). Hand the compositor `drawn_eye_region`'s answer (the region the frame of the image
-  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. What only the mod can
+  `debug_image` last answered was drawn with) from your `eye_region`, never the newest setting. The core also tags
+  each swapchain image with the size its final pass was drawn at (no mod work): a frame the layer can't compose (no
+  focus image, faded out, an output wait timed out, an `xrEndFrame` without a new release) goes out at that size, eye e
+  at e x the live width (or, with no focus image, the eyes composed alone), and composed frames read the eyes by that
+  tag rather than by a held focus image's shares. Lines: `d3d12 multiview: live eyes: the swapchain image <p> tagged
+  at the live size|at the launch size (...)`, `views4 uncomposed: run N: M frame(s) without focus views (<reason>)
+  ...`, `replay compose: eyes alone (<reason>) ...`. What only the mod can
   resize stays the mod's: the game's own constants, its compute dispatch sizes, its copies (but one: the mirror copy
   below, if you opt in) and its upscaler call; until it does, pass `hold` 1 (log your reason) and the launch size stays. The core holds it itself with frame generation on. With the focus fitting slice 1, a live region keeps the focus views there when every stereo draw is split (focus
   culling's split: the eyes by the game's pipeline with the live constants, the focus views by the flag twin; appended

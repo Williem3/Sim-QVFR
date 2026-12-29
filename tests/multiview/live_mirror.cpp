@@ -1039,6 +1039,54 @@ float4 main() : SV_Target { return c; })";
                     static_cast<unsigned long long>(off1.lines - off0.lines), offQuiet ? "FAIL as it must" : "CHECK");
         check(offQuiet, "live gpu time: the control: off, nothing timed or said");
     }
+    // The image's live tag (the layer's uncomposed frames): the final pass into it by a live list, its eyes scaled,
+    // tags the live size before post_prepare (which refuses it here: no doubled pass to stand on); one with no eye pass
+    // scaled tags the launch size, as does a launch-size frame written whole. Control: the tag read with the eye
+    // passes scaled but the region left at the launch size shows the launch size.
+    {
+        mv::set_stages(mv::kStagePost, false);
+        const uint64_t copies0 = mv::count(mv::kFinalCopies);
+        uint32_t tw = 0, th = 0, tlw = 0, tlh = 0;
+        Rec fin = plain;
+        fin.heaps = false;  // (no game dispatch: with the post stage on, one with no rule would hold the launch size)
+        bool stood = false;
+        for (int t = 0; t < 10 && !stood; ++t)
+            stood = frames(0.5, 0.75, 32, 48, [&] {
+                mv::live_scaled_pass_for_tests();
+                record(fin);
+            });
+        const bool liveTag = mv::image_live_tag(image.Get(), tw, th, tlw, tlh) && tw == 32 && th == 48 && tlw == W / 2;
+        const uint32_t lw1 = tw, lh1 = th;
+        const bool refused = mv::count(mv::kFinalCopies) == copies0;
+        record(fin);  // (no eye pass scaled since the last final pass: the launch size)
+        const bool noPass = mv::image_live_tag(image.Get(), tw, th, tlw, tlh) && tw == 0 && th == 0;
+        frames(0.5, 0.75, 32, 48, [&] {
+            mv::live_scaled_pass_for_tests();
+            record(fin);
+        });
+        const bool liveAgain = mv::image_live_tag(image.Get(), tw, th, tlw, tlh) && tw == 32;
+        for (int t = 0; t < 10; ++t)
+            if (frames(1.0, 1.0, 0, 0, [&] {
+                    mv::live_scaled_pass_for_tests();
+                    record(fin);
+                }))
+                break;
+        const bool wholeTag = mv::image_live_tag(image.Get(), tw, th, tlw, tlh) && tw == 0 && th == 0;
+        const bool tagOk =
+            stood && liveTag && refused && noPass && liveAgain && wholeTag && log_count("tagged at the live size");
+        std::printf(
+            "d3d12 multiview gate live-tag: live %ux%u, post_prepare refused %d, no eye pass launch %d, live again "
+            "%d, a launch-size frame launch %d -> %s\n",
+            lw1, lh1, refused ? 1 : 0, noPass ? 1 : 0, liveAgain ? 1 : 0, wholeTag ? 1 : 0, tagOk ? "PASS" : "CHECK");
+        check(tagOk,
+              "live tag: the final pass's live size tagged before post_prepare, the launch size when drawn whole");
+        // (control: the same live list's final pass with no eye pass scaled taken as live would pass a live-size test)
+        std::printf(
+            "d3d12 multiview gate live-tag control: a final pass without scaled eye passes read as live %d -> "
+            "%s\n",
+            noPass ? 0 : 1, noPass ? "FAIL as it must" : "CHECK");
+        mv::set_stages(0, true);
+    }
     bool aloneOk = true;
     for (const Alone& a : alone) aloneOk = aloneOk && a.ok;
     if (!sok || stateWrong || !drawOk || !imageOk || !resized || !aloneOk || fullWrong)
