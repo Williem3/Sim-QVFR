@@ -133,9 +133,9 @@ inline bool closed_state(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES& out
 }
 bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RESOURCE_STATES& out, const char*& why);
 // A room's state on queue `q` as its book has it (what the lists submitted there left: book_refusal's rules), for a
-// list of ours run there next; `writeSeq`, `setSeq`: the last submission that wrote it, that moved it (0: none seen).
+// list of ours run there next; `lastWrite`, `setSeq`: the last submission that wrote it, that moved it (0: none seen).
 bool queue_book_state(ID3D12Resource* r, UINT sub, const void* q, D3D12_RESOURCE_STATES& out, const char*& why,
-                      uint64_t& writeSeq, uint64_t& setSeq);
+                      uint64_t& lastWrite, uint64_t& setSeq);
 HRESULT STDMETHODCALLTYPE closeHook(List* l);
 
 // The game's submissions: lists that hold heap-tail slots or slice probes of ours get our fence's next value on that

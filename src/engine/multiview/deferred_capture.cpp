@@ -526,7 +526,7 @@ bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RES
 // A room's state on `q` from that queue's book (framegen_msaa_vectors' list, run there after the game's submitted
 // lists): ClosedState's `submitted` is never set by a submission, so a closed list's state can't say it ran first.
 bool queue_book_state(ID3D12Resource* r, UINT sub, const void* q, D3D12_RESOURCE_STATES& out, const char*& why,
-                      uint64_t& writeSeq, uint64_t& setSeq) {
+                      uint64_t& lastWrite, uint64_t& setSeq) {
     const bool simultaneous = (real_desc(r).Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     uint32_t v = 0;
     bool found = false, other = false;
@@ -534,7 +534,7 @@ bool queue_book_state(ID3D12Resource* r, UINT sub, const void* q, D3D12_RESOURCE
     if (const auto b = queueBooks.find(q); b != queueBooks.end()) found = b->second.get(r, sub, v);
     if (const auto it = roomLastQueue.find(r); it != roomLastQueue.end()) other = it->second != q;
     const auto w = roomWriteSeq.find(r);
-    writeSeq = std::max(w == roomWriteSeq.end() ? 0 : w->second, roomWritesLostSeq);
+    lastWrite = std::max(w == roomWriteSeq.end() ? 0 : w->second, roomWritesLostSeq);
     const auto m = roomStateSeq.find(r);
     setSeq = m == roomStateSeq.end() ? 0 : m->second;
     ReleaseSRWLockShared(&closedLock);

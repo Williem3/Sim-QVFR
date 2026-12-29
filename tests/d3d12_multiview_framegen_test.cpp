@@ -648,6 +648,7 @@ mv::MsaaVectorsTestCounts seamed_frame(Game& g, Seam& s, int f, int mode) {
     frame(g, f);
     mv::msaa_vectors_seam_for_tests(nullptr, nullptr);
     if (s.late.joinable()) s.late.join();
+    g.wait();  // (list 2 ran before its allocator is reset)
     g.move_room(2, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     g.wait();
     return mv::msaa_vectors_counts_for_tests();
@@ -668,6 +669,9 @@ void preflight() {
     mv::set_msaa_vectors(true, 150, 1000, 300, 20);
     Game g;
     if (!make(g)) return check(false, "msaa vectors preflight: WARP, the session, the game's resolve and textures");
+    // (the provider asks for focus_aa's trigger, which ACE's mod gives; this path needs neither: it stays off here, so
+    // the game's submissions are ordered by framegen_msaa_vectors alone)
+    mv::set_framegen_for_tests(true);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!mv::msaa_vectors_resolve_known_for_tests(g.pso.Get()) && std::chrono::steady_clock::now() < until)
         Sleep(20);

@@ -513,8 +513,8 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         mvvRearm.store(true);  // (the book followed afresh once frame generation is on)
         if (!mvvFramegenOffSaid.exchange(true))
             log_line(
-                "d3d12 multiview: framegen msaa vectors: frame generation is off (the mod didn't ask for its inputs): "
-                "nothing recorded or made");
+                "d3d12 multiview: framegen msaa vectors: frame generation's inputs provider is off (its own 'framegen: "
+                "inputs provider' line says why): nothing recorded or made");
         return;
     }
     if (!mvv_on() || !is_active() || !device || !queue) return;
