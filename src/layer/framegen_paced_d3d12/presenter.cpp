@@ -25,6 +25,7 @@ constexpr int kStopMs = 3000;       // ... the presenter as a whole
 constexpr int kErrorLogs = 10;
 constexpr double kDrawShare = 0.6;  // of a refresh after xrBeginFrame returned: no warp is started past it
 constexpr double kPictureLogMs = 1000;
+constexpr int kGiveUpRefreshes = 30;  // a runtime image not ready in so many refreshes in a row: only looked at then
 
 // Why a picture was not moved on, each logged the first time in the process.
 enum class NotMoved { TooLate, NotReady, EyesNotDrawn };
@@ -139,10 +140,20 @@ void copy_one(ID3D12GraphicsCommandList* list, const Chain& c, ID3D12Resource* s
     list->ResourceBarrier(2, back);
 }
 
+// A layer of the frame shows swapchain `h`.
+bool layer_shows(const Kept::Layer& l, XrSwapchain h) {
+    if (l.header.type == XR_TYPE_COMPOSITION_LAYER_QUAD && l.quad.subImage.swapchain == h) return true;
+    if (l.header.type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && l.cylinder.subImage.swapchain == h) return true;
+    if (l.header.type == XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR && l.equirect.subImage.swapchain == h) return true;
+    return std::any_of(l.views.begin(), l.views.end(), [&](const auto& v) { return v.subImage.swapchain == h; });
+}
+
 // The stand-ins that changed since the runtime's images last got them, into those images on our queue, all of the
 // frame's at once: an image whose wait times out stays acquired (OpenXR: wait for it again, never acquire twice), the
 // others wait with it, and nothing is copied that refresh, so the runtime keeps showing the frame before whole, never one
-// eye's new picture beside the other's old one. With `m.fraction` the eyes' swapchain is drawn moved on instead
+// eye's new picture beside the other's old one. A runtime image not ready in kGiveUpRefreshes refreshes in a row is only
+// looked at from then on (no wait), and the frame's layers that don't show it are copied without it: those that do keep
+// the picture before whole. All waits of a refresh share half a refresh. With `m.fraction` the eyes' swapchain is drawn moved on instead
 // (record_moved); one whose warp fails is copied whole as drawn in the same list. False: not copied this refresh.
 bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs,
                   Move& m) {
@@ -153,6 +164,9 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         cpuNs = 0;
         return false;
     }
+    const int64_t waitUntil = from + std::max<int64_t>(1'000'000, periodNs / 2);
+    std::vector<XrSwapchain> notReady;
+    bool allGivenUp = true;  // every image not ready is one given up on
     for (int i = 0; i < (int)f.uses.size(); ++i) {
         const Frame::Use& u = f.uses[i];
         Chain& c = *u.chain;
@@ -175,6 +189,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             uint32_t index = 0;
             if (XR_FAILED(api.acquire(c.h, &ai, &index)) || index >= c.real.size()) {
                 ready = false;
+                allGivenUp = false;
                 continue;
             }
             std::lock_guard lock(g.m);  // the game's side reads it (stand_ins)
@@ -183,18 +198,49 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         }
         if (!c.heldWaited) {
             XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            wi.timeout = std::max<int64_t>(1'000'000, periodNs / 2);  // half a refresh; tried again in the next one
+            // What is left of half a refresh; one given up on is only looked at. Tried again in the next refresh.
+            wi.timeout = c.givenUp && !faults.neverGiveUp ? 0 : std::max<int64_t>(0, waitUntil - clock_ns());
+            if (faults.neverGiveUp) wi.timeout = std::max<int64_t>(1'000'000, periodNs / 2);
             const XrResult w = api.waitImage(c.h, &wi);
             c.heldWaited = w == XR_SUCCESS;
+            if (c.heldWaited && std::exchange(c.givenUp, false))
+                logf("framegen paced d3d12: swapchain %p's runtime image is ready again: its layers are shown new again",
+                     (void*)c.h);
+            if (c.heldWaited) c.notReadyRow = 0;
+            if (!c.heldWaited && ++c.notReadyRow >= kGiveUpRefreshes && !c.givenUp && !faults.neverGiveUp) {
+                c.givenUp = true;
+                logf(
+                    "framegen paced d3d12: swapchain %p's runtime image was not ready in %d refreshes in a row: no "
+                    "longer waited for; the layers that show it keep the picture before, the others are shown new",
+                    (void*)c.h, c.notReadyRow);
+            }
             if (!c.heldWaited && faults.releaseOnTimeout) {  // the planted defect: dropped while still acquired
                 std::lock_guard lock(g.m);
                 c.heldIndex = -1;
             }
         }
-        if (c.heldWaited)
+        if (c.heldWaited) {
             copies.push_back({u, (uint32_t)c.heldIndex, i});
-        else
+        } else {
             ready = false;
+            notReady.push_back(c.h);
+            allGivenUp &= c.givenUp;
+        }
+    }
+    // Only images given up on not ready: the copies that a layer showing one of them needs wait (theirs stay acquired
+    // and waited for the next refresh); the rest go on.
+    if (!ready && allGivenUp && !notReady.empty() && !faults.releaseOnTimeout) {
+        std::vector<XrSwapchain> held = notReady;
+        for (const Kept::Layer& l : f.kept.layers)
+            if (std::any_of(notReady.begin(), notReady.end(), [&](XrSwapchain h) { return layer_shows(l, h); }))
+                for (const Frame::Use& u : f.uses)
+                    if (layer_shows(l, u.chain->h)) held.push_back(u.chain->h);
+        std::erase_if(copies, [&](const Copy& k) {
+            return std::find(held.begin(), held.end(), k.use.chain->h) != held.end();
+        });
+        ready = true;
+        std::lock_guard lock(g.m);
+        ++g.stats.heldBack;
     }
     if (!ready && !faults.releaseOnTimeout) {
         static std::atomic<int> logs{0};

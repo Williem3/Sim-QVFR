@@ -172,6 +172,8 @@ struct FakeXr12 {
     int ends = 0;
     XrSwapchain timeoutChain = XR_NULL_HANDLE;  // every `timeoutEvery`-th wait on its image times out
     int timeoutEvery = 0, timeoutWaits = 0, timeouts = 0;
+    int timeoutAfter = 0;          // ... once so many waits on it went through
+    int64_t timeoutAskedNs = 0;    // the timeouts the waits that timed out asked for, summed (none is slept)
     std::vector<XrSwapchain> destroyed;
     std::vector<Chain> graveyard;
     std::vector<std::thread> stallers;
@@ -326,13 +328,14 @@ struct FakeXr12 {
         c->waited = false;
         return XR_SUCCESS;
     }
-    XrResult wait_image(XrSwapchain h) {
+    XrResult wait_image(XrSwapchain h, XrDuration timeout = 0) {
         std::lock_guard lock(m);
         Chain* c = of(h);
         if (!c) return XR_ERROR_HANDLE_INVALID;
         if (c->acquired < 0 || c->waited) ++chainErrors;
-        if (h == timeoutChain && timeoutEvery && ++timeoutWaits % timeoutEvery == 0) {
+        if (h == timeoutChain && timeoutEvery && ++timeoutWaits > timeoutAfter && timeoutWaits % timeoutEvery == 0) {
             ++timeouts;
+            timeoutAskedNs += timeout > 0 ? timeout : 0;
             return XR_TIMEOUT_EXPIRED;  // the image stays acquired, not waited
         }
         c->waited = true;
@@ -433,8 +436,8 @@ XrResult XRAPI_CALL fake_images(XrSwapchain h, uint32_t n, uint32_t* c, XrSwapch
 XrResult XRAPI_CALL fake_acquire(XrSwapchain h, const XrSwapchainImageAcquireInfo*, uint32_t* i) {
     return fakeXr->acquire(h, i);
 }
-XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInfo*) {
-    return fakeXr->wait_image(h);
+XrResult XRAPI_CALL fake_wait_image(XrSwapchain h, const XrSwapchainImageWaitInfo* info) {
+    return fakeXr->wait_image(h, info ? info->timeout : 0);
 }
 XrResult XRAPI_CALL fake_release(XrSwapchain h, const XrSwapchainImageReleaseInfo*) {
     return fakeXr->release(h);

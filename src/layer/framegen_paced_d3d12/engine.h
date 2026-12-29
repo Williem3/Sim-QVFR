@@ -88,6 +88,7 @@ struct Faults {
     bool holdCopied = false;        // memory short: a stand-in held while its frame is shown, though already copied
     bool copyRedrawn = false;       // a stand-in copied whenever its content changed, though the game draws in it again
     bool keepOnEmpty = false;       // every frame without layers keeps the picture before, on purpose or not
+    bool neverGiveUp = false;       // a runtime image that is never ready waited for half a refresh in every refresh
 };
 void set_faults(const Faults& f);
 

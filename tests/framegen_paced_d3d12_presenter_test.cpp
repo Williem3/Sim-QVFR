@@ -153,6 +153,7 @@ struct Plan {
     int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
     int emptyFrom = 0, emptyFrames = 0;  // the game ends so many frames from this one with no layers (a blank screen)
     int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
+    int timeoutAfter = 0;             // ... once so many went through
     UINT chainW = kW, chainH = kH;    // the eyes' swapchain
     double budgetMb = 0, usedMb = 0;  // a made-up card (set_memory_for_tests), 0: the real one
     bool checkEarly = false;          // each picture compared with the game's xrEndFrame of the frame it shows
@@ -165,6 +166,7 @@ struct Seen {
     int errors = 0, violations = 0, chainErrors = 0, debugErrors = 0;
     int refreshes = 0, pictures = 0, blank = 0, back = 0, twice = 0, frames = 0, mixed = 0, pictureAfterOff = 0;
     int readBeforeDone = 0, inFrame = 0, mismatches = 0, timeouts = 0;
+    int64_t timeoutAskedNs = 0;
     int64_t imageWaitMaxNs = 0, endSessionNs = 0, beginMaxNs = 0;
     int standIns = 0, doubled = 0;  // the eyes' swapchain's images as the game got them; frames each shown twice
     // checkEarly: when the game called xrEndFrame for each red (steady_clock ns); pictures handed over before it
@@ -322,6 +324,7 @@ class Game {
             std::lock_guard lock(fakeXr->m);
             fakeXr->timeoutChain = chains_.back().h;
             fakeXr->timeoutEvery = plan_.timeoutEvery;
+            fakeXr->timeoutAfter = plan_.timeoutAfter;
         }
         return true;
     }
@@ -506,6 +509,7 @@ Seen play(const Plan& p) {
     seen.gameSignals = counting->signals;
     seen.mismatches = in_log("a frame's record does not match") - mismatchBefore;
     seen.timeouts = fakeXr->timeouts;
+    seen.timeoutAskedNs = fakeXr->timeoutAskedNs;
     judge(seen);
     return seen;
 }
@@ -653,6 +657,27 @@ void eyes_whole() {
     control("eyes_whole", c.mixed > 0 || c.chainErrors > 0,
             "the timed-out one dropped, the other eye copied alone: eyes mixed " + n(c.mixed) + ", swapchain errors " +
                 n(c.chainErrors));
+}
+
+// The right eye's runtime image never ready again after a while: waited for in 30 refreshes, then only looked at; the
+// eyes stay whole (the picture before), never an error.
+void image_never_ready() {
+    Plan p;
+    p.frames = 120;
+    p.twoChains = true;
+    p.timeoutEvery = 1;
+    p.timeoutAfter = 20;
+    const Seen s = play(p);
+    const int64_t bound = 40 * kPeriod / 2;  // 30 refreshes of half a refresh, and some
+    gate("image_never_ready",
+         s.timeouts > 60 && s.timeoutAskedNs <= bound && !s.mixed && !s.chainErrors && !s.errors && s.pictures > 0 &&
+             in_log("no longer waited for") > 0,
+         "the right eye's image not ready after 20 waits: timed out " + n(s.timeouts) + " times, asked for " +
+             n(s.timeoutAskedNs / 1'000'000) + " ms in all (bound " + n(bound / 1'000'000) + "); " + summary(s));
+    p.faults.neverGiveUp = true;
+    const Seen c = play(p);
+    control("image_never_ready", c.timeoutAskedNs > bound,
+            "waited for half a refresh in every refresh: asked for " + n(c.timeoutAskedNs / 1'000'000) + " ms");
 }
 
 void acquire_early() {
@@ -919,6 +944,7 @@ int SIM_QVFR_TEST_MAIN() {
     barriers();
     alternating();
     eyes_whole();
+    image_never_ready();
     acquire_early();
     unreleased_layer();
     headset_off();
