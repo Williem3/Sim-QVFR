@@ -393,10 +393,11 @@ DWORD end_left(Session& s, DWORD oldMs) {
     return (DWORD)std::min<int64_t>(oldMs, std::max<int64_t>(0, (s.endUntilNs - at) / 1'000'000));
 }
 
-void session_gone() {
+bool session_gone() {
     const SessionPtr s = own();
-    if (!s) return;
-    const int64_t endFrom = clock_ns();
+    if (!s) return false;
+    // The end's time from its first wait (xrEndSession's stop), else from here.
+    const int64_t endFrom = s->endUntilNs ? s->endUntilNs - kEndLimitNs : clock_ns();
     mv12::set_framegen_takes_live_eyes(false);  // (also stops the core's ring makers)
     stop(s, "the end of the session");
     const bool alone = !abandoned;
@@ -468,6 +469,15 @@ void session_gone() {
     if (s->endKeep) new SessionPtr(s);  // left with what still uses it
     logf("framegen paced d3d12: the session's end took %.0f ms (its waits together at most %.0f ms from the first)",
          ms_of(clock_ns() - endFrom), ms_of(kEndLimitNs));
+    return alone && s->endKeep && (!idle || !s->goneChains.empty());
+}
+
+bool our_queue_for_tests(uint64_t& done, uint64_t& sent) {
+    const SessionPtr s = own();
+    if (!s) return false;
+    done = s->ours.done();
+    sent = s->ours.sent();
+    return true;
 }
 
 uint64_t released_while_busy_for_tests() {

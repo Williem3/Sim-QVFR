@@ -792,9 +792,19 @@ void bury(Session& s, const Api& api, bool all, bool atEnd) {
     }
     // A chain's runtime images may still be in our last copy out of its stand-ins.
     for (const ChainPtr& c : chains) {
+        if (c->keptAtEnd && atEnd) {  // (kept already: neither waited for again nor destroyed)
+            std::lock_guard lock(g.m);
+            s.goneChains.push_back(c);
+            continue;
+        }
         bool done = true;
         for (const Chain::Image& i : c->images) done &= s.ours.wait(i.read, atEnd ? end_left(s, kStopMs) : kStopMs);
-        if (!done && atEnd) {  // still copied into: kept with the session
+        if (!done && atEnd) {  // still copied into: kept with the session, the runtime's chain too
+            c->keptAtEnd = true;
+            logf(
+                "framegen paced d3d12: the session's end: swapchain %p kept, not destroyed (our queue still copies into "
+                "its images), %.0f ms before the end's limit",
+                (void*)c->h, ms_of(std::max<int64_t>(0, s.endUntilNs - clock_ns())));
             std::lock_guard lock(g.m);
             s.goneChains.push_back(c);
             s.endKeep = true;

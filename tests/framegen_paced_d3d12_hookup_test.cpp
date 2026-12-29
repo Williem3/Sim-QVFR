@@ -285,7 +285,7 @@ struct Run {
     int extraChains = 0;   // more swapchains, each a quad layer of every frame
     int liveAt = 0;        // the eyes from 512 to 448 texels inside the same swapchain (live eyes), the mod's vectors too
     bool countMarks = false;  // the runtime counts the presenter's calls with and without its mark
-    int stuckAt = 0;       // our queue held for 20 s from this frame (a GPU that hangs, not removed)
+    int stuckAt = 0;       // our queue held for 60 s from this frame (a GPU that hangs, not removed)
     fg::Faults faults;
 };
 struct Seen {
@@ -553,9 +553,13 @@ Seen play(const Run& r) {
             seen.shortNs = steady_ns();
         }
         if (r.stuckAt && k == r.stuckAt) {
-            fakeXr->stallMs = 20000;
+            fakeXr->stallMs = 60000;
             fakeXr->stall_ours();
             seen.stalls = fakeXr->stallValue;
+            uint64_t done = 0, sent = 0;
+            fg::our_queue_for_tests(done, sent);
+            std::printf("  our queue at the hold (frame %d): done %llu, sent %llu\n", k, (unsigned long long)done,
+                        (unsigned long long)sent);
             seen.stuckNs = steady_ns();
         }
         if (r.liveAt && k == r.liveAt) {
@@ -575,11 +579,23 @@ Seen play(const Run& r) {
             seen.crashNs = steady_ns();
         }
         const int64_t at = steady_ns();
+        if (r.stuckAt && k > r.stuckAt) {
+            uint64_t done = 0, sent = 0;
+            fg::our_queue_for_tests(done, sent);
+            std::printf("  frame %d: our queue done %llu, sent %llu\n", k, (unsigned long long)done,
+                        (unsigned long long)sent);
+        }
         if (!player.frame(k, seen)) {
             ++seen.errors;
             break;
         }
         if (seen.crashNs) seen.frameMaxAfterCrashNs = std::max(seen.frameMaxAfterCrashNs, steady_ns() - at);
+    }
+    if (r.stuckAt) {  // our queue as the session's end will find it
+        uint64_t done = 0, sent = 0;
+        fg::our_queue_for_tests(done, sent);
+        std::printf("  our queue before the end: done %llu, sent %llu\n", (unsigned long long)done,
+                    (unsigned long long)sent);
     }
     seen.broken = fg::picture_broken_for_tests();
     seen.lockHeld = fg::picture_lock_held_for_tests();
@@ -843,13 +859,14 @@ void maker_retry() {
     control("maker_retry", ka.moved == 0, "never tried again: moved on " + n(ka.moved));
 }
 
-// Our queue held 20 s (a GPU that hangs, not removed) with six swapchains: the session's end within its one limit,
-// what our queue still uses kept with the session.
+// Our queue held 60 s from the game's last frame (a GPU that hangs, not removed) with six swapchains, our last lists
+// behind the hold: the session's end (xrEndSession, the six swapchains destroyed, xrDestroySession) within its one
+// limit, what our queue still uses kept with the session.
 void end_deadline() {
     Run r;
     r.frames = 30;
     r.extraChains = 5;
-    r.stuckAt = 25;
+    r.stuckAt = 29;  // (the last frame: the game's frames after a hold wait for their stand-ins and outlast it)
     const Seen s = play(r);
     for (size_t at = 0, end; (end = s.log.find('\n', at)) != std::string::npos; at = end + 1) {  // the engine's account
         const std::string line = s.log.substr(at, end - at);
@@ -858,8 +875,9 @@ void end_deadline() {
     }
     std::printf("  our queue held: %llu Waits put on it by the fake runtime\n", (unsigned long long)s.stalls);
     gate("end_deadline",
-         !s.errors && s.endMs < 6500 && count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0,
-         "our queue held 20 s, six swapchains: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
+         !s.errors && s.endMs < 6500 && count_of(s.log, "our queue idle 0") > 0 && count_of(s.log, "kept with it") > 0 &&
+             count_of(s.log, "the runtime's session kept, not destroyed") > 0,
+         "our queue held 60 s, six swapchains: the session ended in " + n(s.endMs) + " ms; " + engine_line(s));
     Run c = r;
     c.faults.oldEndWaits = true;
     const Seen k = play(c);
@@ -904,6 +922,10 @@ void live_sizes() {
 
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
+    char only[64] = {};  // SQVFR_HOOKUP_ONLY=<scene>: that scene alone (and the warm-up)
+    if (GetEnvironmentVariableA("SQVFR_HOOKUP_ONLY", only, sizeof(only)) && std::strcmp(only, scene) != 0 &&
+        std::strcmp(scene, "warm_up") != 0)
+        return;
     std::atomic<bool> done{false};
     std::thread t([&] {
         run();
