@@ -184,7 +184,7 @@ Remains remains(const Band& b, const Drawn& d, float fraction) {
     return r;
 }
 
-void scene(const char* name, const Band& b) {
+void run_scene(const char* name, const Band& b) {
     for (const float fraction : {0.5f, -0.5f}) {
         const char* mode = fraction > 0 ? "extrapolate" : "interpolate";
         const EyeData e = band_eye(b);
@@ -247,14 +247,14 @@ int SIM_QVFR_TEST_MAIN() {
     check(thinWarp.ready(d12.Get()), "the D3D12 warp's shaders and pipeline made (with its D3D12 block)");
     printf(" a thin post, its soft edge, a car's underside: moved on and back, the switch on and off\n");
     Band post;
-    scene("thin_post", post);
+    run_scene("thin_post", post);
     Band soft;
     soft.width = 4, soft.halo = 3;
-    scene("soft_edge", soft);
+    run_scene("soft_edge", soft);
     Band under;
     under.vertical = false, under.at = 120, under.width = 4, under.halo = 1, under.drive = 20, under.metres = 6;
     under.colour = {0.02f, 0.02f, 0.02f, 1}, under.back = {0.45f, 0.45f, 0.45f, 1};
-    scene("underside", under);
+    run_scene("underside", under);
     time_on_off();
     w12::set_thin(true);
     thinWarp.submitted(f12.Get(), run12([](ID3D12GraphicsCommandList*) {}));
