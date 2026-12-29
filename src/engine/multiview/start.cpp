@@ -487,7 +487,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
     }
     const dxil::DxcStatus& dxc = dxil::dxc_load();
     if (!dxc.compiler) {
-        t.why = "no dxcompiler.dll (" + dxc.error + ")";
+        t.why = dxc.error;
         return t;
     }
     dxil::Options o;

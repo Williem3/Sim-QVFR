@@ -101,6 +101,10 @@ struct PreflightInput {
     // one the player chose; found, its version.
     bool ownDlss = false, ownDlssIncluded = true, ownDlssFound = false;
     std::wstring ownDlssPath, ownDlssVersion;
+    // ACE's four views ([experiment] ace_multiview on, a QVFR launch): the shader compiler's files beside Sim-QVFR
+    // (engine/dxc_files.h), each its dxc::FileState as an int (4: there and an x64 DLL); -1: not looked at.
+    std::wstring dxcompilerPath, dxilPath;
+    int dxcompilerState = -1, dxilState = -1;
     // The game's own Sim-QVFR mod (mods\<id>\mod.json) when it is older than this Sim-QVFR runs
     // (version_compare.h first_party_mod_floor): its name, its version and the oldest one this Sim-QVFR runs. Empty: fine.
     std::wstring modTooOldName, modTooOldVersion, modFloor;
