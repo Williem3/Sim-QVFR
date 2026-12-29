@@ -41,7 +41,8 @@ bool live_finer_view(const ListState& s, uint32_t space, uint32_t reg, ViewRec& 
     return false;
 }
 std::atomic<uint64_t> liveFinerDispatches{0};
-// The metering pass's last k > 0 and the region it was for (a pass with FINER ops on another list takes it there).
+// The metering pass's last k (0 included) and the region it was for (a pass with FINER ops on another list takes it
+// there).
 std::mutex liveFinerLastLock;
 uint64_t liveFinerLastPack = 0, liveFinerLastShader = 0;
 uint32_t liveFinerLastK = 0;
@@ -139,9 +140,9 @@ bool live_finer_dispatch(ListState& s, const LivePlan& plan, const LiveEyes& le,
                 static_cast<unsigned long long>(plan.shader), le.w, le.h, le.launchW, le.launchH, f.fx, f.fy, level,
                 v.w, v.h, first, first + mips - 1, k, level - k, x, y, gx, gy);
     }
+    live_finer_note(plan.shader, le, k);  // (k 0 too: another list's FINER ops then take 0 at this region)
     if (!k) return false;
     s.liveFinerK = k;
-    live_finer_note(plan.shader, le, k);
     liveFinerDispatches.fetch_add(1, std::memory_order_relaxed);
     if (gx != x || gy != y) liveCutDispatches.fetch_add(1, std::memory_order_relaxed);
     x = gx;

@@ -164,6 +164,21 @@ void live_exposure_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     lv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     h.ptr += step;
     r.device->CreateUnorderedAccessView(lum.Get(), nullptr, &lv, h);
+    // A second table (slots 4-7): the colour viewed from mip 2 (the grid's level), so the meter can't go finer: k 0.
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv2 = sv;
+        sv2.Texture2D.MostDetailedMip = 2;
+        h.ptr += step;
+        r.device->CreateShaderResourceView(colour.Get(), &sv2, h);
+        uv.Buffer.NumElements = kCov / 4;
+        h.ptr += step;
+        r.device->CreateUnorderedAccessView(cov.Get(), nullptr, &uv, h);
+        uv.Buffer.NumElements = kMeta / 4;
+        h.ptr += step;
+        r.device->CreateUnorderedAccessView(meta.Get(), nullptr, &uv, h);
+        h.ptr += step;
+        r.device->CreateUnorderedAccessView(lum.Get(), nullptr, &lv, h);
+    }
     // One dispatch as the game's: its buffers reset (copies), the pass, then the game's own barriers to copy them out
     // (their before states as the game left them: UNORDERED_ACCESS).
     std::vector<uint32_t> got(kCov / 4 + kMeta / 4);
@@ -305,13 +320,16 @@ void live_exposure_gate(Run& r, const mv::Geometry& g, const std::function<int(c
     r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2));
     r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr, IID_PPV_ARGS(&list2));
     list2->Close();
+    bool coarseView = false;  // (the histogram's table: the second, its colour from mip 2)
     auto record_hist = [&](ID3D12GraphicsCommandList* l) {
         ID3D12DescriptorHeap* heaps[] = {heap.Get()};
         l->SetDescriptorHeaps(1, heaps);
         l->SetPipelineState(pso.Get());
         l->SetComputeRootSignature(root.Get());
         l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress());
-        l->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+        D3D12_GPU_DESCRIPTOR_HANDLE t = heap->GetGPUDescriptorHandleForHeapStart();
+        if (coarseView) t.ptr += 4 * step;
+        l->SetComputeRootDescriptorTable(1, t);
         l->Dispatch(8, 4, 1);
     };
     auto record_avg = [&](ID3D12GraphicsCommandList* l) {
@@ -362,6 +380,30 @@ void live_exposure_gate(Run& r, const mv::Geometry& g, const std::function<int(c
         "(512: the region's texels at k 2), the other list's k named=%d, debug errors=%d -> %s\n",
         oneList, twoLists, otherSaid ? 1 : 0, pairErrs, pairOk ? "PASS" : "CHECK");
     check(pairOk, "live exposure: histogram and histogramAverage agree on k on one list and on two");
+    // The meter falls to k 0 at the same region (its view from mip 2 holds no finer level): the average on the other
+    // list takes 0 with it, 512 x 0.0625 = 32, the count of the histogram's own 8 x 4 texels. Control: right before,
+    // the average alone still reads the k 2 the meter last noted (512): without the meter's k 0 noted, the other list
+    // would keep that one.
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t stale = both(2);
+    coarseView = true;
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t zeroPair = both(1);
+    coarseView = false;
+    mv::frame_from(g, 3.0, 0);
+    const uint32_t backTo = both(1);  // (k 2 noted again for the control below)
+    const bool zeroOk = zeroPair == 32 && backTo == 512 && errors("live exposure k 0 pair") == 0;
+    allOk = allOk && zeroOk;
+    std::printf(
+        "d3d12 multiview gate live-exposure pair k 0: the meter at k 0 on one list (a view from its level), the "
+        "average on another: %u (32: the meter's own count); k 2 again after: %u -> %s\n",
+        zeroPair, backTo, zeroOk ? "PASS" : "CHECK");
+    check(zeroOk, "live exposure: the meter's k 0 reaches the other list's average");
+    std::printf(
+        "d3d12 multiview gate live-exposure pair k 0 control: the average alone before the meter's k 0, %u (the old "
+        "k 2 kept) -> %s\n",
+        stale, stale == 512 ? "FAIL as it must" : "CHECK");
+    check(stale == 512, "live exposure: the control: until the meter is judged again the other list keeps its k");
     mv::set_eye_region(0.5, 0.5);
     mv::frame_from(g, 3.0, 0);
     both(2);  // (the first frame of a share)
