@@ -32,6 +32,7 @@
 #include "engine/multiview/frame_checks.h"
 #include "engine/multiview/focus_frame.h"
 #include "engine/multiview/msaa_diag.h"
+#include "engine/multiview/live_gpu_time.h"
 #include "engine/d3d12_multiview_msaa_diag.h"
 
 namespace simqvfr::mv12 {
@@ -391,6 +392,7 @@ void frame(const Geometry& given) {
             debug.grave.end());
     }
     live_mirror_frame();  // (the mirror pass's retired objects, the same way)
+    lg_frame();           // (live gpu time: the lists whose frames passed read, a line a second)
     std::string why;
     if (!geometry_usable(g, 1.0, 0.0, &why) || !g.focusW || !g.focusH) {
         if (say(kSayGeometry, 4))

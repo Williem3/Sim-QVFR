@@ -27,6 +27,7 @@
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
 #include "../engine/d3d12_multiview.h"
+#include "../engine/d3d12_multiview_live_gpu_time.h"
 #include "../engine/texture_widen.h"
 #include "../engine/upscale_service.h"
 #include "../engine/vectors_service.h"
@@ -1017,6 +1018,10 @@ bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, d
 int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
     if (!start) return 0;
     const mv12::Options o = mv12_start_options(start);
+    {  // ([experiment] ace_multiview_live_gpu_time, a diagnostic off unless 1: the live eyes' GPU time, a line a second)
+        const wchar_t* ini = host_ini_path();
+        mv12::set_live_gpu_time(*ini && GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_gpu_time", 0, ini) != 0);
+    }
     // Stage 1 (post) on every GPU by default since 2.0.6, not NVIDIA's only: with it off, a player elsewhere got the
     // four views' cost and the eye's blurry image in the focus area. Still guarded by the slice probe (a slice-0 write
     // turns it off for the session). A player falls back to the classic replay with ace_multiview=0 (the launcher's

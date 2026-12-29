@@ -8,6 +8,7 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/focus_frame.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -410,6 +411,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         c[8 + 2 * i] = p.ops[i].packed();
         c[9 + 2 * i] = p.ops[i].packedSource();
     }
+    const uint32_t timed = lg_begin(l);  // (live gpu time: the patch, from the end of the work before it)
     {
         Own own;
         D3D12_RESOURCE_BARRIER b{};
@@ -428,6 +430,7 @@ D3D12_GPU_VIRTUAL_ADDRESS live_copy(List* l, ListState& s, bool compute, D3D12_G
         l->ResourceBarrier(1, &b);
         k.state = 2;
     }
+    lg_patch_end(l, timed);
     restore_compute(l, s);  // (the game's pipeline and compute arguments back)
     if (!compute && s.boundTwin) psoOriginal(l, s.boundTwin);
     if (k.plans.empty() || k.plans.back() != k.plan) k.plans.push_back(k.plan);

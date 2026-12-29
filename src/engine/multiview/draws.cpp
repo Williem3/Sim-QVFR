@@ -18,6 +18,7 @@
 #include "engine/multiview/mask_scaled.h"
 #include "engine/multiview/leave_out.h"
 #include "engine/multiview/live_mirror.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -446,6 +447,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (focus textures: the rooms' targets back for this draw)
+    if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);  // (live gpu time: from here)
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (s.chainTarget && !ownCalls && opts.liveMirror) live_image_written(l, s, s.chainTarget);  // (the region it is drawn with)
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -463,7 +465,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     if (twin && s.doubling && !eyesOnly) {  // one draw, four views: 2 x id + focus
         if (s.comp) {
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
-            const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
+            const auto eyes = [&] { live_call(l, s, false, again), lg_call_done(l); };  // (live eyes: their constants)
             if (const uint8_t keep = group_keep(s); keep == kKeeps) {
                 GroupDraw d;
                 d.kind = 0;
@@ -477,7 +479,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
         if (s.split || s.flagsSplit) {  // (focus culling's split, or a widened flags pass's: the eyes by the game's
                                         // pipeline, the focus views by its flag twin)
             const auto again = [&] { drawOriginal(l, v, i, sv, si); };
-            split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
+            split_draw(l, s, [&] { live_call(l, s, false, again), lg_call_done(l); }, again);
             (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -495,6 +497,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     game_pipeline(l, s);
     s.lastDraw = {false, v, i, sv, si, 0};
     live_call(l, s, false, [&] { drawOriginal(l, v, i, sv, si); });  // (live eyes: an eye's pass, its constants)
+    lg_call_done(l);  // (live gpu time: the patch before it, to its end)
     const UINT none[3] = {};
     const PostOutcome o = post_after(l, s, false, v, i, none, [&](const PostPlan&) { drawOriginal(l, v, i, sv, si); });
     const uint32_t drawn = s.passFocusDraws;
@@ -509,6 +512,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     HookClock clock(kHookLists);
     ListState& s = state_of(l);
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
+    if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (s.chainTarget && !ownCalls && opts.liveMirror) live_image_written(l, s, s.chainTarget);  // (the region it is drawn with)
     ID3D12PipelineState* twin = before_draw(l, s, i);
@@ -523,7 +527,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     if (twin && s.doubling && !eyesOnly) {                                                         // (P5: as drawHook)
         if (s.comp) {
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
-            const auto eyes = [&] { live_call(l, s, false, again); };  // (live eyes: their constants)
+            const auto eyes = [&] { live_call(l, s, false, again), lg_call_done(l); };  // (live eyes: their constants)
             if (const uint8_t keep = group_keep(s); keep == kKeeps) {
                 GroupDraw d;
                 d.kind = 1;
@@ -537,7 +541,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
         }
         if (s.split || s.flagsSplit) {  // (as drawHook)
             const auto again = [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); };
-            split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
+            split_draw(l, s, [&] { live_call(l, s, false, again), lg_call_done(l); }, again);
             (s.split ? splitDraws : flagsSplitDraws).fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -555,6 +559,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     game_pipeline(l, s);
     s.lastDraw = {true, c, i, si, sinst, bv};
     live_call(l, s, false, [&] { drawIndexedOriginal(l, c, i, si, bv, sinst); });  // (as drawHook)
+    lg_call_done(l);
     const UINT none[3] = {};
     const PostOutcome o =
         post_after(l, s, false, c, i, none, [&](const PostPlan&) { drawIndexedOriginal(l, c, i, si, bv, sinst); });
@@ -580,6 +585,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     } after{s, {}, false};
     after.on = !ownCalls && signature_layout(sig, after.lay) && after.lay.setN;
     if (s.compBound && !ownCalls) comp_restore(l, s);  // (as drawHook)
+    if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);
     if (s.plainTargetsN && !ownCalls) note_plain_targets(s);
     if (!ownCalls) cull_indirect(s);  // (focus culling: an indirect dispatch on its buffers)
     ID3D12PipelineState* twin = before_draw(l, s, UINT32_MAX, true);
@@ -658,7 +664,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
                 // (a widened flags pass: as the split below, no culled commands)
                 ei_cut(s, kEiCutOtherEi);
                 const auto again = [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); };
-                split_draw(l, s, [&] { live_call(l, s, false, again); }, again);
+                split_draw(l, s, [&] { live_call(l, s, false, again), lg_call_done(l); }, again);
                 flagsSplitDraws.fetch_add(1, std::memory_order_relaxed);
                 unknownWrites.fetch_add(1, std::memory_order_relaxed);
                 return;
@@ -728,6 +734,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
         if (lay.setN) live_signature_sets(s, dispatch, lay);
         if (dispatch) live_indirect_dispatch(s);
         live_call(l, s, dispatch, [&] { indirectOriginal(l, sig, max, args, argOffset, count, countOffset); });
+        lg_call_done(l);
     }
     note_draw(s, false);
     unknownWrites.fetch_add(1, std::memory_order_relaxed);  // (its commands' UAV writes aren't enumerated)

@@ -786,8 +786,13 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
         gpu_frame_timer_mark(GpuMark::kRendered);  // baseline with gpu_frame_timing: the game's own frame
     if (experiment.replayCompose) {
         std::lock_guard guard(quad.mutex);
-        if (swapchain == quad.appChain)
+        if (swapchain == quad.appChain) {
+            // (gpu_frame_timing: ACE's frame ends here on the API path, its composition after; neither branch below
+            // nor the baseline's chain marks it there)
+            gpu_frame_timer_mark(GpuMark::kRendered);
             replay_compose();  // reads ACE's image on its queue before the runtime gets it back
+            gpu_frame_timer_mark(GpuMark::kComposed);
+        }
     }
     if (experiment.views4Compose) {
         std::lock_guard guard(quad.mutex);

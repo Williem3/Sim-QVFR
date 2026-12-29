@@ -14,6 +14,7 @@
 #include "engine/multiview/live_passes.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/mask_scaled.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -359,11 +360,17 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         }
     }
     ListState& s = state_of(l);
+    if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);  // (live gpu time: from here)
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
         UINT lx = x, ly = y;  // (live eyes: an eye's dispatch cut to the region, with its constants)
         live_dispatch_groups(s, lx, ly);
+        // (live gpu time: an eye dispatch cut to the region, or run by its twin, with the patches before it)
+        const uint64_t twins0 = liveTwinDispatches.load(std::memory_order_relaxed);
+        const uint32_t timed = lx != x || ly != y ? lg_begin(l) : 0;
         live_call(l, s, true, [&] { dispatchOriginal(l, lx, ly, z); });
+        lg_end(l, timed, liveTwinDispatches.load(std::memory_order_relaxed) != twins0 ? kLgTwinDispatch : kLgCutDispatch);
+        lg_call_done(l);
         if (lx != x || ly != y) live_tile_wipe(l, s, x, y, lx, ly);  // ([experiment] ace_multiview_live_tile_wipe)
     }
     const UINT groups[3] = {x, y, z};

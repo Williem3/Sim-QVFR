@@ -4,6 +4,7 @@
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/focus_textures.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -110,11 +111,15 @@ void live_clear(List* l, ListState& s) {
     for (UINT i = 0; i < s.liveRtN; ++i) {
         View v;
         if (!view_of(s.liveRt[i], v) || v.depth || v.mip || !due(v.resource, n)) continue;
+        const uint32_t timed = lg_begin(l);  // (live gpu time)
         clearRtvOriginal(l, s.liveRt[i], zero, n, out);
+        lg_end(l, timed, kLgTargetClear);
         liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
     }
     if (View v; s.liveDsSet && view_of(s.liveDs, v) && v.depth && !v.readOnlyDepth && !v.mip && due(v.resource, n)) {
+        const uint32_t timed = lg_begin(l);
         clearDsvOriginal(l, s.liveDs, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, n, out);
+        lg_end(l, timed, kLgTargetClear);
         liveOutsideClears.fetch_add(1, std::memory_order_relaxed);
     }
 }

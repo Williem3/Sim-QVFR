@@ -497,7 +497,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
             quad.queue = d3d12->queue;
             // views4: up to ACE's eye-image release (and the composition); baseline (measure, no four views): up to
             // the release of the swapchain the game submits (measuredEyeChain), its own frame.
-            if ((experiment.views4 || experiment.measure) && experiment.gpuFrameTiming)
+            if ((experiment.views4 || experiment.measure || experiment.replayCompose) && experiment.gpuFrameTiming)
                 gpu_frame_timer_start(d3d12->device, d3d12->queue);
             if (experiment.views4 || experiment.measure) {  // the whole GPU's and ACE's threads' load (the overlay, the log)
                 const LUID adapter = d3d12->device->GetAdapterLuid();

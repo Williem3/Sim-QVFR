@@ -8,6 +8,7 @@
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/live_consts.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -798,6 +799,7 @@ void live_uav_clear(List* l, ListState& s) {
         const D3D12_RESOURCE_DESC rd = real_desc(s.liveUav[i]);
         ComPtr<ID3D12Device> d;
         if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
+        const uint32_t timed = lg_begin(l);  // (live gpu time)
         Own own;
         D3D12_RESOURCE_BARRIER b[2] = {};
         b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -824,6 +826,7 @@ void live_uav_clear(List* l, ListState& s) {
         }
         std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter);
         barrierOriginal(l, 1, &b[1]);
+        lg_end(l, timed, kLgUavClear);
         liveUavClears.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -854,6 +857,7 @@ void live_eye_tex_clear(List* l, ListState& s) {
     if (!live_zero_ready(l)) return live_hold_at(s, LiveHold::kPass, "our buffer of zeros couldn't be made");
     ComPtr<ID3D12Device> d;
     if (FAILED(l->GetDevice(IID_PPV_ARGS(&d)))) return;
+    const uint32_t timed = lg_begin(l);  // (live gpu time)
     Own own;
     for (uint32_t i = 0; i < n; ++i) {
         const D3D12_RECT& r = out[i];
@@ -871,6 +875,7 @@ void live_eye_tex_clear(List* l, ListState& s) {
             copyRegionOriginal(l, &dst, static_cast<UINT>(r.left), static_cast<UINT>(r.top) + y, 0, &src, nullptr);
         }
     }
+    lg_end(l, timed, kLgEyeTexClear);
     const uint64_t kept[2] = {le.w | static_cast<uint64_t>(le.h) << 32, liveClearEpoch.load(std::memory_order_relaxed)};
     tex->SetPrivateData(kLiveEyeTexGuid, sizeof(kept), kept);
     liveEyeClears.fetch_add(1, std::memory_order_relaxed);

@@ -21,6 +21,7 @@
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
 #include "engine/multiview/instance_doubling.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -534,6 +535,7 @@ HRESULT STDMETHODCALLTYPE closeHook(List* l) {
         s.eiBatch.open = false;
         arg_ring_close(l, s);
         prof_list_close(l, s);
+        lg_list_close(l);  // (live gpu time: the list's whole pair and its queries resolved)
     }
     return closeOriginal(l);
 }

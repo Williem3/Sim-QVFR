@@ -12,6 +12,7 @@
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
+#include "engine/multiview/live_gpu_time.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -205,7 +206,12 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
     // (live eyes: the game's mirror copy of a submitted image replaced by our stretch of the region)
     const bool mirrored = !liveSkip && !ownCalls && opts.liveEyes && dst && src && dst->pResource && src->pResource &&
                           live_mirror_copy(l, state_of(l), dst, x, y, z, src, box);
+    // (live gpu time: a copy moved into the region)
+    const bool moved = !liveSkip && !mirrored && (liveX != x || liveY != y || liveBox != box);
+    if (moved && liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, state_of(l).recordGen);
+    const uint32_t movedTimed = moved ? lg_begin(l) : 0;
     if (!liveSkip && !mirrored) copyRegionOriginal(l, dst, liveX, liveY, z, src, liveBox);
+    lg_end(l, movedTimed, kLgMovedCopy);
     if (!ownCalls && opts.liveEyes) {
         ListState& ls = state_of(l);
         if (ls.liveEyeTex) live_eye_tex_clear(l, ls);

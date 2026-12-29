@@ -6,6 +6,7 @@
 #include "multiview/warp_shared_logic.h"
 #include "multiview/dlss_root_logic.h"
 #include "engine/d3d12_multiview_live_mirror.h"
+#include "engine/d3d12_multiview_live_gpu_time.h"
 
 namespace mv12test {
 
@@ -673,7 +674,8 @@ float4 main() : SV_Target { return c; })";
             const ULONG refsAfter = refs(otherDevice.Get());
             const bool released = madeThere && heldNow > 0 && heldAfter == 0 && refsAfter == 1;
             std::printf(
-                "d3d12 multiview gate live-mirror device change: made on the otherDevice=%d, retired then %u, after the "
+                "d3d12 multiview gate live-mirror device change: made on the otherDevice=%d, retired then %u, after "
+                "the "
                 "frames %u, its refs %lu -> %lu -> %s\n",
                 madeThere ? 1 : 0, heldNow, heldAfter, refsNow, refsAfter, released ? "PASS" : "CHECK");
             check(released, "live mirror: another device's objects let go after the frames in flight, the device too");
@@ -888,6 +890,34 @@ float4 main() : SV_Target { return c; })";
         "d3d12 multiview gate live-mirror left alone control: the whole copy, every condition met, drawn=%llu -> %s\n",
         static_cast<unsigned long long>(drawn75), drawn75 > 0 ? "FAIL as it must" : "CHECK");
     check(drawn75 > 0, "live mirror: the control: the whole copy with every condition met is drawn");
+    // [experiment] ace_multiview_live_gpu_time: off, nothing timed; on, the game's direct lists read four frames after
+    // their submission and a line a second. (The pairs around patches are the live constants gates'; none here.)
+    {
+        const mv::LiveGpuTimeCounts off0 = mv::live_gpu_time_counts();
+        for (int i = 0; i < 8; ++i) mv::frame_from(g, 3.0, 0), record(plain);
+        const mv::LiveGpuTimeCounts off1 = mv::live_gpu_time_counts();
+        const bool offQuiet = off1.listsRead == off0.listsRead && off1.lines == off0.lines && off1.full == off0.full;
+        mv::set_live_gpu_time(true);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (mv::live_gpu_time_counts().lines == off1.lines && std::chrono::steady_clock::now() < until) {
+            mv::frame_from(g, 3.0, 0), record(plain);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        for (int i = 0; i < 6; ++i) mv::frame_from(g, 3.0, 0);  // (the last lists' frames passed)
+        mv::set_live_gpu_time(false);
+        const mv::LiveGpuTimeCounts on1 = mv::live_gpu_time_counts();
+        const bool timed = on1.listsRead > off1.listsRead && on1.lines > off1.lines &&
+                           !log_last_here("live gpu time last second:").empty();
+        std::printf("d3d12 multiview gate live-gpu-time: on: lists read %llu, lines %llu, not ready %llu -> %s\n",
+                    static_cast<unsigned long long>(on1.listsRead - off1.listsRead),
+                    static_cast<unsigned long long>(on1.lines - off1.lines),
+                    static_cast<unsigned long long>(on1.notReady - off1.notReady), timed ? "PASS" : "CHECK");
+        check(timed, "live gpu time: the key on times the game's direct lists, a line a second");
+        std::printf("d3d12 multiview gate live-gpu-time control: off, lists read %llu, lines %llu -> %s\n",
+                    static_cast<unsigned long long>(off1.listsRead - off0.listsRead),
+                    static_cast<unsigned long long>(off1.lines - off0.lines), offQuiet ? "FAIL as it must" : "CHECK");
+        check(offQuiet, "live gpu time: the control: off, nothing timed or said");
+    }
     bool aloneOk = true;
     for (const Alone& a : alone) aloneOk = aloneOk && a.ok;
     if (!sok || stateWrong || !drawOk || !imageOk || !resized || !aloneOk || fullWrong)
