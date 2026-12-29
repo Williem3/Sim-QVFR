@@ -778,6 +778,8 @@ void release_waits() {
     simqvfr::layer::game = &mod;
     double waitedMs = 0;
     int keptLines = 0;
+    // (the session ends before this one, the faulted ones' included, kept nothing: their unsent values aren't awaited)
+    const int keptBefore = count_in_log("copies not done in 2000 ms at the session's end");
     for (const bool letGo : {true, false}) {
         fg::SessionPicture sp;
         Output o;
@@ -799,15 +801,15 @@ void release_waits() {
             waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
         later.join();
         if (!letGo) {
-            keptLines = count_in_log("copies not done in 2000 ms at the session's end");
+            keptLines = count_in_log("copies not done in 2000 ms at the session's end") - keptBefore;
             hold->Signal(1);
         }
         idle();
     }
     const int errors = debug_errors();
-    gate("release_waits", waitedMs >= 250 && waitedMs < 1900 && keptLines == 1 && errors == 0,
+    gate("release_waits", waitedMs >= 250 && waitedMs < 1900 && keptLines == 1 && keptBefore == 0 && errors == 0,
          "waited_ms=" + std::to_string((int)waitedMs) + " kept_past_the_limit=" + std::to_string(keptLines) +
-             " debug_errors=" + std::to_string(errors),
+             " kept_by_earlier_session_ends=" + std::to_string(keptBefore) + " debug_errors=" + std::to_string(errors),
          "the copies' objects let go under a copy still queued");
     simqvfr::layer::game = nullptr;
 }
