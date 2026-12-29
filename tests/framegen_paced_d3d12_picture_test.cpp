@@ -11,6 +11,9 @@
 //   comes back once our fence passed its last read (FramePicture's end), and the copies' lists come back by themselves;
 // - an eye whose swapchain has no stand-in shown and one not inside its swapchain: two reasons, two lines; a mod's
 //   typeless vectors and depth copied in their family's readable format;
+// - a mod whose framegen_view faults: the caller's guard catches it and no lock of ours stays held (control: the mod
+//   called under the picture's lock, as before); a size change every frame while copies run: the old textures kept
+//   until done (debug layer; control: let go at once, as before);
 // - framegen_paced_dump: a list never sent writes nothing; a sent one is written by the dump's own thread;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
@@ -25,7 +28,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../src/games/ace/game.h"
@@ -316,7 +321,8 @@ void draw_failures() {
 class FakeMod final : public simqvfr::games::GameAdapter {
   public:
     ComPtr<ID3D12Resource> motion[2], depth[2];
-    bool fresh = true, withDepth = true;
+    bool fresh = true, withDepth = true, faults = false;
+    uint32_t w = 32, h = 24;  // the region it hands (its textures at least as large)
     const simqvfr::games::GameInfo* info() const override { return &ace::kGame; }
     bool qvfr_start(const simqvfr::games::QvfrStart&) override { return true; }
     void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
@@ -332,12 +338,13 @@ class FakeMod final : public simqvfr::games::GameAdapter {
     void qvfr_frame_end() override {}
     bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
         if (view < 0 || view > 1) return false;  // (no focus views of its own)
+        if (faults) *static_cast<volatile int*>(nullptr) = 0;  // an access violation inside the mod
         out = {};
         out.motion12 = motion[view].Get();
         out.depth12 = withDepth ? depth[view].Get() : nullptr;
         out.motionState = out.depthState = (int)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        out.width = out.viewWidth = 32;
-        out.height = out.viewHeight = 24;
+        out.width = out.viewWidth = w;
+        out.height = out.viewHeight = h;
         out.depthTerms[1] = 0.015;
         out.fresh = fresh;
         return true;
@@ -591,6 +598,129 @@ void eyes_and_formats() {
     simqvfr::layer::game = nullptr;
 }
 
+// ---------------------------------------------------------------- a faulting mod, sizes that change
+
+// `f` under a structured guard, as the engine's protect() runs it: false when it faulted.
+template <class F>
+bool guarded(F&& f) {
+    __try {
+        f();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// Whether another thread can take `m` now.
+bool free_for_others(std::mutex& m) {
+    bool free = false;
+    std::thread t([&] {
+        if (m.try_lock()) {
+            free = true;
+            m.unlock();
+        }
+    });
+    t.join();
+    return free;
+}
+
+void mod_fault() {
+    printf(" a mod whose framegen_view faults\n");
+    simqvfr::layer::game = &mod;
+    bool caught = false, free = false, later = false;
+    {
+        fg::SessionPicture sp;
+        Output o;
+        fg::FramePicture p;
+        mod.faults = true;
+        caught = !guarded([&] { take(sp, o, 0, 1000, p); });
+        mod.faults = false;
+        free = free_for_others(sp.m);
+        if (free) {  // (else the calls below would hang for good: the defect itself)
+            fg::Input missing;
+            fg::Why why;
+            fg::picture_ready(sp, missing, why);
+            fg::picture_submitted(sp, p, fence.Get(), 0, 0, 0, 0.0f, 1);
+            fg::FramePicture q;
+            later = take(sp, o, 1, 2000, q) == fg::Why::FirstFrame;
+            idle();
+            fg::release_picture(sp);
+        }
+    }
+    gate("mod_fault", caught && free && later,
+         "caught=" + n(caught) + " picture_lock_free=" + n(free) + " next_frame_taken=" + n(later),
+         "a lock of ours left held by a fault in the mod: the presenter and the game would block for good");
+    bool heldBefore = false;
+    {
+        fg::SessionPicture sp;
+        Output o;
+        fg::FramePicture p;
+        fg::picture_gather_under_lock_for_tests(true);
+        mod.faults = true;
+        guarded([&] { take(sp, o, 0, 1000, p); });
+        mod.faults = false;
+        fg::picture_gather_under_lock_for_tests(false);
+        heldBefore = !free_for_others(sp.m);
+        if (heldBefore) sp.m.unlock();  // (this thread holds it: let go for the test's own end)
+    }
+    control("mod_fault", heldBefore, "the mod called under the picture's lock: left held=" + n(heldBefore));
+    simqvfr::layer::game = nullptr;
+}
+
+// Sizes that change every frame while the game queue's copies run: the slots' textures made again each time.
+struct Resized {
+    int copied = 0, errors = 0;
+    uint64_t retired = 0;
+};
+Resized resize_each_frame(bool retire) {
+    fg::picture_retire_for_tests(retire);
+    simqvfr::layer::game = &mod;
+    for (int e = 0; e < 2; ++e) {
+        mod.motion[e] = texture(1024, 768, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mod.depth[e] = texture(1024, 768, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    Resized r;
+    {
+        fg::SessionPicture sp;
+        Output o;
+        for (int i = 0; i < 40; ++i) {
+            mod.w = i % 2 ? 1024 : 992;  // (no wait between the frames: their copies in flight)
+            mod.h = i % 2 ? 768 : 744;
+            fg::FramePicture p;
+            r.copied += take(sp, o, i & 1, 1000 + 1000 * i, p) == fg::Why::Complete;
+        }
+        idle();
+        r.retired = sp.counts.retired;
+        fg::release_picture(sp);
+    }
+    r.errors = debug_errors();
+    mod.w = 32, mod.h = 24;
+    for (int e = 0; e < 2; ++e) {
+        mod.motion[e] = texture(32, 24, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mod.depth[e] = texture(32, 24, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    fg::picture_retire_for_tests(true);
+    simqvfr::layer::game = nullptr;
+    return r;
+}
+
+void sizes_in_flight() {
+    printf(" sizes that change every frame while copies run\n");
+    const Resized kept = resize_each_frame(true);
+    gate("copy_resize", kept.errors == 0 && kept.copied > 0 && kept.retired > 0,
+         "frames=40 copied=" + std::to_string(kept.copied) + " textures_made_again=" + n(kept.retired) +
+             " debug_errors=" + std::to_string(kept.errors),
+         "a texture let go while the game queue's copy into it or our queue's read could still run");
+    const Resized dropped = resize_each_frame(false);
+    control("copy_resize", dropped.errors > 0,
+            "the old texture let go at once: copied=" + std::to_string(dropped.copied) +
+                " debug_errors=" + std::to_string(dropped.errors) +
+                (dropped.errors ? "" : " (WARP finished every copy before the next frame: the defect not seen here)"));
+}
+
 // ---------------------------------------------------------------- the dump
 
 uint64_t file_bytes(const std::wstring& path) {
@@ -661,5 +791,7 @@ int SIM_QVFR_TEST_MAIN() {
     dump();
     copies();
     eyes_and_formats();
+    mod_fault();
+    sizes_in_flight();
     return test_result();
 }
