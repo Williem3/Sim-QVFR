@@ -417,14 +417,17 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
                    Reserved& r) {
     SessionPicture::GameList& gl = sp.gameLists[r.list];
     if (!gameQueue) return false;
-    if (!gl.allocator &&
-        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
-        return false;
+    if (!gl.allocator) {
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
+            return false;
+        gl.allocator->SetName((L"Sim-QVFR paced frame generation: copy allocator " + std::to_wstring(r.list)).c_str());
+    }
     if (FAILED(gl.allocator->Reset())) return false;
     if (!sp.gameList) {
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gl.allocator.Get(), nullptr,
                                              IID_PPV_ARGS(&sp.gameList))))
             return false;
+        sp.gameList->SetName(L"Sim-QVFR paced frame generation: copy list (the game's queue)");
     } else if (FAILED(sp.gameList->Reset(gl.allocator.Get(), nullptr))) {
         return false;
     }

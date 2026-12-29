@@ -146,7 +146,7 @@ int debug_errors() {
         auto* m = reinterpret_cast<D3D12_MESSAGE*>(b.data());
         if (SUCCEEDED(q->GetMessage(i, m, &size)) &&
             (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)) {
-            if (errors < 3) std::printf("  debug layer: %s\n", m->pDescription);
+            if (errors < 12) std::printf("  debug layer: %s\n", m->pDescription);
             ++errors;
         }
     }
@@ -375,8 +375,12 @@ class Game {
         if (XR_FAILED(runtime.CreateSession(XR_NULL_HANDLE, &ci, &session_)) || !fg::owns(session_)) return false;
         const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         if (XR_FAILED(runtime.BeginSession(session_, &bi))) return false;
-        for (auto& a : allocs_) device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+        for (int i = 0; i < 3; ++i) {
+            device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocs_[i]));
+            allocs_[i]->SetName((L"the test game's allocator " + std::to_wstring(i)).c_str());
+        }
         device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs_[0].Get(), nullptr, IID_PPV_ARGS(&list_));
+        list_->SetName(L"the test game's list");
         list_->Close();
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
@@ -728,6 +732,14 @@ Seen play(const Run& r) {
         seen.shown = fakeXr->shown;
     }
     seen.log = log_since(from);
+    // A removed device makes every later scene a dead one's: the run stops here, with the reason.
+    if (const HRESULT removed = device->GetDeviceRemovedReason(); FAILED(removed)) {
+        std::printf("framegen_paced_d3d12_hookup gate device: removed in this run (0x%08lX), the debug layer's lines "
+                    "above -> CHECK\n",
+                    (unsigned long)removed);
+        std::fflush(stdout);
+        ExitProcess(1);
+    }
     return seen;
 }
 
