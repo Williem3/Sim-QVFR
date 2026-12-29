@@ -41,16 +41,22 @@ inline bool mvv_orders_submits() {
     if (mvvNoOrderForTests.load(std::memory_order_relaxed)) return false;
     return (msaaVectorsOn.load() && opts.framegen) || mvvSubmitting.load() > 0;
 }
-// Every dispatch just recorded (census.cpp): a known write of the depth room after this frame's resolve.
-void mvv_dispatch_after(const ListState& s);
+// Every dispatch just recorded (census.cpp): a known write of the depth room after this frame's resolve, or one whose
+// writes aren't all known (each shader named once with its groups and its place against the resolve).
+void mvv_dispatch_after(List* l, const ListState& s, const UINT (&groups)[3]);
 // A dispatch just recorded that is a recognised MSAA resolve: its rows copied.
 void mvv_resolve(List* l, ListState& s);
 // A copy, clear, resolve or render-target binding that writes (or may write) `r` (the hooks): the depth room written
 // after this frame's resolve refuses the frame.
-void mvv_wrote_body(const void* r);
-inline void mvv_wrote(const void* r) {
-    if (mvv_on() && r) mvv_wrote_body(r);
+void mvv_wrote_body(const void* r, List* l, const char* what);
+inline void mvv_wrote(const void* r, List* l, const char* what) {
+    if (mvv_on() && r) mvv_wrote_body(r, l, what);
 }
+// A list submitted on `q` that the core doesn't follow cleared that queue's book (deferred_capture.cpp): counted,
+// the first ones named. (under closedLock)
+void mvv_book_cleared(const void* q, const void* list);
+// An old device's objects let go once their fence passed, also while the key is off (no lock held).
+void mvv_sweep_old();
 // An aliasing barrier (barrierHook): one naming the depth room (or any, with no resource) after the resolve.
 void mvv_aliasing(const D3D12_RESOURCE_BARRIER& b);
 

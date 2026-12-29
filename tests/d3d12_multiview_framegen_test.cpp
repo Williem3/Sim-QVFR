@@ -713,7 +713,42 @@ void preflight() {
         static_cast<unsigned long long>(c.proven), slotsChecked, worst,
         static_cast<unsigned long long>(c.jitter[mv::kMvvJitterNone]), setupErrors, frameErrors,
         made ? "PASS" : "CHECK");
+    std::printf("msaa vectors preflight: not made by reason: %s\n", c.notMadeReasons.c_str());
     check(made, "msaa vectors preflight: frames made from the book, handed, right at list slots 0, 1 and 2");
+    // Steady: after the first hand, every frame made and handed. Control: a frame without its resolve isn't made.
+    {
+        constexpr int kSteady = 20;
+        const mv::MsaaVectorsTestCounts s0 = mv::msaa_vectors_counts_for_tests();
+        for (int i = 0; i < kSteady; ++i) frame(g, f++);
+        const mv::MsaaVectorsTestCounts s1 = mv::msaa_vectors_counts_for_tests();
+        const bool steady = s1.made - s0.made == kSteady && s1.handed - s0.handed == kSteady &&
+                            s1.notMade == s0.notMade && !g.errors("steady");
+        std::printf("msaa vectors gate preflight steady: %d frames: made +%llu, handed +%llu, not made +%llu -> %s\n",
+                    kSteady, static_cast<unsigned long long>(s1.made - s0.made),
+                    static_cast<unsigned long long>(s1.handed - s0.handed),
+                    static_cast<unsigned long long>(s1.notMade - s0.notMade), steady ? "PASS" : "CHECK");
+        // (the game's resolve list recorded and never submitted: no rows of this frame)
+        mv::MsaaVectorsEye eyes[2];
+        for (int e = 0; e < 2; ++e) {
+            const fw::Pose p = camera(f);
+            std::memcpy(eyes[e].q, p.q, sizeof(p.q));
+            std::memcpy(eyes[e].p, p.p, sizeof(p.p));
+            std::memcpy(eyes[e].tan, kTan, sizeof(kTan));
+        }
+        mv::msaa_vectors_frame(eyes);
+        g.wait();
+        mv::Geometry geo2;
+        geo2.box = 0.5;
+        mv::frame_from(geo2, 1.0, 0);
+        ++f;
+        const mv::MsaaVectorsTestCounts s2 = mv::msaa_vectors_counts_for_tests();
+        const bool refused = s2.made == s1.made && s2.notMade == s1.notMade + 1;
+        std::printf("msaa vectors gate preflight steady control: a frame without its resolve: made +%llu (%s) -> %s\n",
+                    static_cast<unsigned long long>(s2.made - s1.made), s2.lastNotMade ? s2.lastNotMade : "none",
+                    refused ? "FAIL as it must" : "CHECK");
+        check(steady && refused, "msaa vectors preflight: steady, every frame made and handed");
+        for (int i = 0; i < 6; ++i) frame(g, f++);  // (a proof streak again)
+    }
     // The state from the queue's book; the closed-list path (ClosedState never marked submitted) refuses it.
     const char* book = mv::msaa_vectors_book_why_for_tests(g.room.Get(), g.q.Get());
     const char* other = mv::msaa_vectors_book_why_for_tests(g.room.Get(), g.other.Get());

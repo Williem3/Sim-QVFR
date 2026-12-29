@@ -480,6 +480,7 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
     for (UINT i = 0; i < n; ++i) {
         listQueue[cmds[i]] = q;
         if (!st[i]) {  // (a list whose barriers we didn't follow may have moved any room: the book starts over)
+            if (mvv_on()) mvv_book_cleared(q, cmds[i]);
             book.s.clear();
             continue;
         }

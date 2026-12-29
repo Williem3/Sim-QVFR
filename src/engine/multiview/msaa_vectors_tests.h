@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct ID3D12Resource;
 
@@ -15,6 +16,7 @@ struct MsaaVectorsTestCounts {
     uint32_t lastList = 0;               // our list slot the last frame made used
     const char* lastNotMade = nullptr;   // the last reason a frame wasn't made
     size_t graveyard = 0;                // an old device's objects still held for their fence
+    std::string notMadeReasons;          // since the key went on: count and reason, as the per-second line
 };
 MsaaVectorsTestCounts msaa_vectors_counts_for_tests();
 // The game's resolve pipeline recognised by the worker (its rows are recorded at its dispatch).

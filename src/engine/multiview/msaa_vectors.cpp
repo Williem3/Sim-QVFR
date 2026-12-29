@@ -102,7 +102,7 @@ struct Mvv {
     MvvGate gate;
     uint64_t proven = 0, unknown = 0, captures = 0, made = 0, handed = 0, held = 0, notMade = 0;
     float worst = 0;
-    MvlReasons unknownWhy, notMadeWhy, heldWhy;
+    MvlReasons unknownWhy, notMadeWhy, heldWhy, secNotMadeWhy;
     uint64_t jitter[5] = {}, secJitter[5] = {};
     uint32_t jitterSaid = 0;  // (each verdict's first line once)
     const char* lastNotMade = nullptr;
@@ -113,6 +113,7 @@ struct Mvv {
     uint64_t secSeen[7] = {};
 };
 Mvv mvv;
+std::atomic<size_t> mvvGraveyardN{0};  // (mvv.graveyard's size, read without the lock)
 
 // A new session's device: everything of the old one let go (its lists ran on its own queue), the proofs afresh.
 // (under mvv.lock)
@@ -128,6 +129,7 @@ void mvv_reset_for(ID3D12Device* d) {
                 "its objects held until they are",
                 static_cast<unsigned long long>(completed), static_cast<unsigned long long>(mvv.fenceValue));
             mvv.graveyard.push_back({mvv.fence, mvv.fenceValue, std::move(held)});
+            mvvGraveyardN.store(mvv.graveyard.size(), std::memory_order_relaxed);
         }
     }
     mvv.rowsRoot.Reset(), mvv.vecRoot.Reset(), mvv.rowsPso.Reset(), mvv.vecPso.Reset();
@@ -153,7 +155,8 @@ void mvv_reset_for(ID3D12Device* d) {
 }
 
 // (under mvv.lock; at xrEndFrame only, never at the game's recording)
-bool mvv_setup() {
+// (under mvv.lock)
+void sweep_graveyard() {
     for (auto it = mvv.graveyard.begin(); it != mvv.graveyard.end();)  // (an old device's, once its lists ran)
         if (mvv_old_releasable(it->fence->GetCompletedValue(), it->last)) {
             log_line("d3d12 multiview: framegen msaa vectors: the old device's lists finished: its objects let go");
@@ -161,6 +164,11 @@ bool mvv_setup() {
         } else {
             ++it;
         }
+    mvvGraveyardN.store(mvv.graveyard.size(), std::memory_order_relaxed);
+}
+
+bool mvv_setup() {
+    sweep_graveyard();
     if (device.Get() != mvv.device) mvv_reset_for(device.Get());
     if (mvv.ready) return true;
     if (mvv.tried || !device) return false;
@@ -343,21 +351,25 @@ void second() {
     if (!mvv.secondAt) mvv.secondAt = ms;
     if (ms - mvv.secondAt < 1000) return;
     mvv.secondAt = ms;
-    std::string unknown, notMade, held;
+    std::string unknown, notMade, held, notMadeNow;
     reasons_text(unknown, mvv.unknownWhy);
     reasons_text(notMade, mvv.notMadeWhy);
     reasons_text(held, mvv.heldWhy);
+    reasons_text(notMadeNow, mvv.secNotMadeWhy);
     const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     logf(
         "d3d12 multiview: framegen msaa vectors: last second: proofs read back %llu proven, %llu NOT (each such frame "
         "shown as drawn); frames made %llu, handed %llu, held back %llu, not made %llu; resolves recorded %llu; worst "
         "term %.3g; since on: not proven by reason: %s; held back by reason: %s; not made by reason: %s; dispatches "
         "after a resolve with writes not all known: %llu; the jitter by the matrices (eyes): taken out %llu, none "
-        "carried %llu, not the drawn (kept) %llu, unread %llu",
+        "carried %llu, not the drawn (kept) %llu, unread %llu; not made this second by reason: %s; queue books cleared "
+        "by lists not followed: %llu",
         u(mvv.secSeen[0]), u(mvv.secSeen[1]), u(mvv.secSeen[2]), u(mvv.secSeen[3]), u(mvv.secSeen[4]),
         u(mvv.secSeen[5]), u(mvv.secSeen[6]), mvv.worst, unknown.c_str(), held.c_str(), notMade.c_str(),
         u(mvvUnknownWrites.load()), u(mvv.secJitter[kMvvJitterTaken]), u(mvv.secJitter[kMvvJitterNone]),
-        u(mvv.secJitter[kMvvJitterDiffers]), u(mvv.secJitter[kMvvJitterUnread]));
+        u(mvv.secJitter[kMvvJitterDiffers]), u(mvv.secJitter[kMvvJitterUnread]), notMadeNow.c_str(),
+        u(mvvBookClears.exchange(0, std::memory_order_relaxed)));
+    mvv.secNotMadeWhy = MvlReasons{};
     std::fill(std::begin(mvv.secSeen), std::end(mvv.secSeen), 0);
     std::fill(std::begin(mvv.secJitter), std::end(mvv.secJitter), 0);
     mvv.worst = 0;
@@ -367,30 +379,81 @@ void second() {
 void not_made(const char* why) {
     ++mvv.notMade, ++mvv.secSeen[5];
     mvv.lastNotMade = why;
+    mvv.secNotMadeWhy.add(why);
     if (mvv.notMadeWhy.add(why))
         logf("d3d12 multiview: framegen msaa vectors: a frame NOT made: %s (counted in the per-second line)", why);
 }
 
 }  // namespace
 
-void mvv_dispatch_after(const ListState& s) {
+namespace {
+// The passes that refused frames (a write of the depth room after the resolve, or a dispatch whose writes aren't all
+// known), each named once by its shader and what it did; the queue books cleared by lists the core doesn't follow.
+std::mutex mvvSaidLock;
+SeenOnce<uint64_t, 64> mvvWriterSaid;  // (mvvSaidLock)
+std::atomic<uint64_t> mvvBookClears{0};
+std::atomic<int> mvvBookClearsSaid{0};
+std::atomic<const void*> mvvResolveList{nullptr};  // the list this frame's resolve was recorded in
+void writer_said(uint64_t key, const char* what, uint64_t vs, uint64_t ps, List* l, const UINT* groups) {
+    {
+        std::lock_guard<std::mutex> lock(mvvSaidLock);
+        if (!mvvWriterSaid.first(key)) return;
+    }
+    char size[48] = "";
+    if (groups) std::snprintf(size, sizeof(size), ", %ux%ux%u groups", groups[0], groups[1], groups[2]);
+    logf(
+        "d3d12 multiview: framegen msaa vectors: frames refused by %s (shader %016llx %016llx%s), %s: named once "
+        "(the not-made line counts them)",
+        what, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), size,
+        l == mvvResolveList.load(std::memory_order_relaxed)
+            ? "in the resolve's own list after it"
+            : "in another list recorded after the resolve (its place on the GPU against it not known)");
+}
+}  // namespace
+
+void mvv_dispatch_after(List* l, const ListState& s, const UINT (&groups)[3]) {
     if (ownCalls) return;
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
     if (mvvResolved.load(std::memory_order_relaxed) != stamp) return;  // (before this frame's resolve: its chain)
     ID3D12Resource* room = mvvRoom.load(std::memory_order_relaxed);
+    const uint64_t cs = cs_hash(s.gamePso);
     if (!s.writesKnown) {  // (it may have written the room unseen: refused like a known write)
         mvvUnknownWrites.fetch_add(1, std::memory_order_relaxed);
         mvvMaybe.store(stamp, std::memory_order_relaxed);
+        writer_said(cs ^ 0x1, "a dispatch whose writes aren't all known", cs, 0, l, groups);
     }
     for (uint32_t i = 0; i < s.liveWroteN; ++i)
-        if (room && s.liveWrote[i] == room) mvvDirty.store(stamp, std::memory_order_relaxed);
+        if (room && s.liveWrote[i] == room) {
+            mvvDirty.store(stamp, std::memory_order_relaxed);
+            writer_said(cs ^ 0x2, "a dispatch writing the depth room", cs, 0, l, groups);
+        }
 }
 
-void mvv_wrote_body(const void* r) {
+void mvv_wrote_body(const void* r, List* l, const char* what) {
     if (ownCalls) return;
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
-    if (mvvResolved.load(std::memory_order_relaxed) == stamp && r == mvvRoom.load(std::memory_order_relaxed))
+    if (mvvResolved.load(std::memory_order_relaxed) == stamp && r == mvvRoom.load(std::memory_order_relaxed)) {
         mvvDirty.store(stamp, std::memory_order_relaxed);
+        const std::pair<uint64_t, uint64_t> h = l ? pso_hashes(state_of(l).gamePso) : std::pair<uint64_t, uint64_t>{};
+        writer_said(h.first ^ (h.second * 31) ^ reinterpret_cast<uintptr_t>(what), what, h.first, h.second, l,
+                    nullptr);
+    }
+}
+
+void mvv_sweep_old() {
+    if (!mvvGraveyardN.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(mvv.lock);
+    sweep_graveyard();
+}
+
+void mvv_book_cleared(const void* q, const void* list) {
+    mvvBookClears.fetch_add(1, std::memory_order_relaxed);
+    if (mvvBookClearsSaid.fetch_add(1, std::memory_order_relaxed) < 8)
+        logf(
+            "d3d12 multiview: framegen msaa vectors: queue %p's book cleared: list %p submitted there isn't one the core "
+            "follows (its barriers unknown): every room's state on that queue unknown until a followed barrier sets it "
+            "(first 8 named; the per-second line counts them)",
+            q, list);
 }
 
 // Why the depth room may no longer be this frame's (null: it is). (no lock)
@@ -451,7 +514,26 @@ void mvv_resolve(List* l, ListState& s) {
             (info.format == DXGI_FORMAT_R32_FLOAT || info.format == DXGI_FORMAT_R32_TYPELESS))
             room = rd;
     }
-    if (!room) return refuse("it reads no one-sample R32F depth room with mips");
+    if (!room) {  // (what it reads, named once: where else the depth could come from)
+        std::string reads;
+        for (uint32_t i = 0; i < s.liveReadN; ++i) {
+            ID3D12Resource* rd = static_cast<ID3D12Resource*>(const_cast<void*>(s.liveRead[i]));
+            Room info{};
+            const bool isRoom = rd && room_of(rd, &info);
+            const D3D12_RESOURCE_DESC d = rd ? real_desc(rd) : D3D12_RESOURCE_DESC{};
+            char one[160];
+            std::snprintf(one, sizeof(one), "%s%p %llux%u fmt %d %u sample(s) %u mip(s)%s", reads.empty() ? "" : "; ",
+                          static_cast<void*>(rd), static_cast<unsigned long long>(d.Width), d.Height,
+                          static_cast<int>(d.Format), d.SampleDesc.Count, d.MipLevels, isRoom ? " (a room)" : "");
+            reads += one;
+        }
+        if (mvv.said.first(0x7eadULL))
+            logf(
+                "d3d12 multiview: framegen msaa vectors: the resolve (cs %016llx) NOT recorded: it reads no one-sample "
+                "R32F depth room with mips; it reads %s",
+                static_cast<unsigned long long>(pipe->hash), reads.empty() ? "nothing recorded" : reads.c_str());
+        return;
+    }
     Geometry g;
     if (!geometry_now(g) || !g.eyeW) return refuse("no eye size yet");
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
@@ -479,6 +561,7 @@ void mvv_resolve(List* l, ListState& s) {
     b.Transition = {mvv.rows.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
     barrierOriginal(l, 1, &b);
     restore_compute(l, s);  // (the game's pipeline, root and arguments as they were)
+    mvvResolveList.store(l, std::memory_order_relaxed);
     mvvResolved.store(stamp, std::memory_order_relaxed);
     ++mvv.captures, ++mvv.secSeen[6];
 }
@@ -511,13 +594,14 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     using namespace impl;
     if (msaaVectorsOn.load(std::memory_order_relaxed) && !opts.framegen) {
         mvvRearm.store(true);  // (the book followed afresh once frame generation is on)
+        mvv_sweep_old();
         if (!mvvFramegenOffSaid.exchange(true))
             log_line(
                 "d3d12 multiview: framegen msaa vectors: frame generation's inputs provider is off (its own 'framegen: "
                 "inputs provider' line says why): nothing recorded or made");
         return;
     }
-    if (!mvv_on() || !is_active() || !device || !queue) return;
+    if (!mvv_on() || !is_active() || !device || !queue) return mvv_sweep_old();  // (the key off: old objects still go)
     const uint32_t now = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
     std::unique_lock<std::mutex> lock(mvv.lock);
     const uint32_t wasStamp = mvv.wasStamp;
@@ -805,6 +889,7 @@ MsaaVectorsTestCounts msaa_vectors_counts_for_tests() {
     c.lastList = mvv.lastList;
     c.lastNotMade = mvv.lastNotMade;
     c.graveyard = mvv.graveyard.size();
+    reasons_text(c.notMadeReasons, mvv.notMadeWhy);
     return c;
 }
 bool msaa_vectors_resolve_known_for_tests(const void* pso) {

@@ -786,7 +786,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (opts.liveEyes) live_written(state_of(l), dst, 0, UINT64_MAX);  // (a buffer: our copies of it made again)
     if (opts.liveEyes) live_image_written_tag(dst, kTagWholeCopy, "a whole copy into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
-    mvv_wrote(dst);  // ([experiment] framegen_msaa_vectors)
+    mvv_wrote(dst, l, "a whole copy into it");  // ([experiment] framegen_msaa_vectors)
     if (ghostProbeOn.load(std::memory_order_relaxed))
         ghost_clear_seen(l, state_of(l), dst, kClearCopyResource, 0, nullptr);
     Room ra, rb;

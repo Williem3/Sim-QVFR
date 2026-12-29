@@ -394,7 +394,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         census_samples_say(s, groups);     // (its reads and writes with their sample counts, once a shader)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     if (mvl_on()) mvl_resolve(l, s);       // ([experiment] ace_msaa_vectors_log: at a recognised resolve)
-    if (mvv_on()) mvv_dispatch_after(s), mvv_resolve(l, s);  // ([experiment] framegen_msaa_vectors)
+    if (mvv_on()) mvv_dispatch_after(l, s, groups), mvv_resolve(l, s);  // ([experiment] framegen_msaa_vectors)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (depthFillOwnList.load(std::memory_order_relaxed)) depth_fill_own_list(l, s);  // (MSAA: the fill in its writer)
     live_resolve_after(l, s);  // (live eyes: the game's MSAA resolve's output cleared outside the region)
