@@ -571,7 +571,7 @@ RWTexture2D<float> u[] : register(u0, space0);
 // (PS -> COPY_SOURCE, a copy out, back) on another at the same time, both submitted late in one call; then the
 // layer's end of frame (the poses), the GPU waited for, the next frame's geometry.
 enum class Submit { kLate, kAfterEnd, kTwice };
-void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate, int eyes = 2) {
+void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate, int eyeCount = 2) {
     const D4 now = view_projection(camera(f)), was = view_projection(camera(f - 1)), inv = inverse(now);
     for (int e = 0; e < 2; ++e) {
         float r[16][4] = {};
@@ -599,7 +599,7 @@ void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate, int
         g.barrier(0, D3D12_RESOURCE_STATE_COPY_DEST, kRest);
         g.l[0]->SetComputeRootSignature(g.root.Get());
         g.l[0]->SetPipelineState(g.pso.Get());
-        for (int e = 0; e < eyes; ++e) {
+        for (int e = 0; e < eyeCount; ++e) {
             const UINT64 at = static_cast<UINT64>((f % 2) * 2 + e) * 256;
             g.l[0]->SetComputeRootConstantBufferView(0, g.cb->GetGPUVirtualAddress() + at);
             g.l[0]->SetComputeRootDescriptorTable(1, g.heap->GetGPUDescriptorHandleForHeapStart());
@@ -816,21 +816,21 @@ void preflight() {
     // A game pass with an unbounded UAV range overwriting the depth after the resolve, in its list: our copy was taken
     // before it, the vectors stay right. Control: our list reading the depth room itself gets the overwritten depth.
     {
-        double off = 0;
+        double worstOff = 0;
         uint64_t handed = mv::msaa_vectors_counts_for_tests().handed;
         int checked = 0;
         for (int i = 0; i < 6; ++i) {
             frame(g, f, true);
             const mv::MsaaVectorsTestCounts c1 = mv::msaa_vectors_counts_for_tests();
-            if (c1.handed > handed) off = std::max(off, vectors_off(g, f)), ++checked, handed = c1.handed;
+            if (c1.handed > handed) worstOff = std::max(worstOff, vectors_off(g, f)), ++checked, handed = c1.handed;
             ++f;
         }
         const int we = g.errors("overwritten after the resolve");
-        const bool right = checked >= 3 && off < 0.01 && !we;
+        const bool right = checked >= 3 && worstOff < 0.01 && !we;
         std::printf(
             "msaa vectors gate overwritten after the resolve: %d handed frames checked, worst vector error %.4f px, "
             "debug layer errors %d -> %s\n",
-            checked, off, we, right ? "PASS" : "CHECK");
+            checked, worstOff, we, right ? "PASS" : "CHECK");
         mv::msaa_vectors_read_room_for_tests(true);
         double roomOff = 0;
         for (int i = 0; i < 4; ++i) {
@@ -900,20 +900,20 @@ void preflight() {
         frame(g, f++);
         const mv::MsaaVectorsTestCounts r1 = mv::msaa_vectors_counts_for_tests();
         uint64_t handed = r1.handed;
-        double off = 0;
+        double worstOff = 0;
         int checked = 0;
         for (int i = 0; i < 8; ++i) {
             frame(g, f);
             const mv::MsaaVectorsTestCounts c1 = mv::msaa_vectors_counts_for_tests();
-            if (c1.handed > handed) off = std::max(off, vectors_off(g, f)), ++checked, handed = c1.handed;
+            if (c1.handed > handed) worstOff = std::max(worstOff, vectors_off(g, f)), ++checked, handed = c1.handed;
             ++f;
         }
         const int re = g.errors("the room made again");
-        const bool again = checked >= 3 && off < 0.01 && !re;
+        const bool again = checked >= 3 && worstOff < 0.01 && !re;
         std::printf(
             "msaa vectors gate room made again: same address=%d, %d handed frames checked after it, worst vector error "
             "%.4f px, debug layer errors %d -> %s\n",
-            sameAddress ? 1 : 0, checked, off, re, again ? "PASS" : "CHECK");
+            sameAddress ? 1 : 0, checked, worstOff, re, again ? "PASS" : "CHECK");
         std::printf("msaa vectors gate room made again control: the first frame after it: made +%llu (%s) -> %s\n",
                     static_cast<unsigned long long>(r1.made - r0.made), r1.lastNotMade ? r1.lastNotMade : "none",
                     r1.made == r0.made ? "FAIL as it must" : "CHECK");
