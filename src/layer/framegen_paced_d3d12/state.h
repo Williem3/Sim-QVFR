@@ -25,7 +25,10 @@
 #include <vector>
 
 #include "layer/framegen_paced/clocks.h"
+#pragma warning(push)
+#pragma warning(disable : 4459)  // (its locals named like the layer's globals, which some of our files see first)
 #include "layer/framegen_paced/automatic.h"
+#pragma warning(pop)
 #include "layer/framegen_paced/early_wait.h"
 #include "layer/framegen_paced/pace.h"
 #include "layer/framegen_paced_d3d12/queue.h"
