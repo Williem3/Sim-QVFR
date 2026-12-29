@@ -155,6 +155,7 @@ struct Stats {
     uint64_t endErrors = 0, discarded = 0, copyFailed = 0;
     uint64_t wentBack = 0;  // a frame's stand-in drawn again before it was copied (never copied then)
     uint64_t heldBack = 0;  // refreshes whose copies left out the layers of a runtime image given up on
+    uint64_t handedOut = 0;  // stand-ins handed to the game past the wait's limit, still in a frame
     uint64_t gameWaits = 0;  // GPU waits put on the game's queue: always 0 in play
     // The pictures (framegen_paced_picture=paced): refreshes moved on (back: Picture Perfect's), and why the picture
     // before stayed or the frame was shown as drawn.

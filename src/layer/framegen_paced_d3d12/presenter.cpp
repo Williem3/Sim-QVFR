@@ -58,7 +58,10 @@ void wait_until(Session& s, int64_t ns, HANDLE event) {
 
 // The slot's frame: the newest finished one that is due, waited for until `limitNs` if a due one isn't finished yet.
 // True: another one than in the slot before.
+std::atomic<bool> holdForTests{false};
+
 bool pick(Session& s, int64_t slot, int64_t limitNs) {
+    if (holdForTests) return false;
     std::vector<FramePtr> gone;  // let go after g.m: a frame's picture lets its leases go under mv12's lock
     bool first = true;
     for (;;) {
@@ -521,6 +524,10 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
 }
 
 }  // namespace
+
+void hold_pictures_for_tests(bool on) {
+    holdForTests = on;
+}
 
 void bury(Session& s, const Api& api, bool all) {
     std::vector<ChainPtr> chains;

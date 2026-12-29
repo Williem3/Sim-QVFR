@@ -152,6 +152,7 @@ struct Plan {
     int restartAt = 0;                // at this frame the session is ended and begun again
     int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
     int emptyFrom = 0, emptyFrames = 0;  // the game ends so many frames from this one with no layers (a blank screen)
+    int holdAt = 0, holdMs = 0;          // at this frame the presenter takes no new frame for so long (alive)
     int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
     int timeoutAfter = 0;             // ... once so many went through
     UINT chainW = kW, chainH = kH;    // the eyes' swapchain
@@ -436,6 +437,13 @@ Seen play(const Plan& p) {
     if (!p.alternating) {
         for (int i = 0; i < p.frames; ++i) {
             if (p.restartAt && i == p.restartAt) player.restart();
+            if (p.holdAt && i == p.holdAt) {
+                fg::hold_pictures_for_tests(true);
+                std::thread([ms = p.holdMs] {
+                    Sleep((DWORD)ms);
+                    fg::hold_pictures_for_tests(false);
+                }).detach();
+            }
             if (p.offFrames && i == p.offFrom) {
                 const int64_t at = fakeXr->frames.slot_now();
                 fakeXr->frames.offFrom = at;
@@ -678,6 +686,25 @@ void image_never_ready() {
     const Seen c = play(p);
     control("image_never_ready", c.timeoutAskedNs > bound,
             "waited for half a refresh in every refresh: asked for " + n(c.timeoutAskedNs / 1'000'000) + " ms");
+}
+
+// The presenter alive but taking no new frame for 6 s (as if stuck in the runtime): the game's xrWaitSwapchainImage
+// with no limit returns within about a second (the stand-in handed out), never an error.
+void image_wait_limit() {
+    Plan p;
+    p.frames = 14;
+    p.holdAt = 6;
+    p.holdMs = 6000;
+    const Seen s = play(p);
+    gate("image_wait_limit",
+         !s.errors && s.imageWaitMaxNs >= 900'000'000 && s.imageWaitMaxNs < 1'500'000'000 &&
+             in_log("handed out (XR_SUCCESS)") > 0,
+         "no new frame taken for 6 s: the game's longest image wait (no limit) " + n(s.imageWaitMaxNs / 1'000'000) +
+             " ms; " + summary(s));
+    p.faults.imageWaitForever = true;
+    const Seen c = play(p);
+    control("image_wait_limit", c.imageWaitMaxNs >= 2'500'000'000,
+            "waited as long as a frame used it: the longest image wait " + n(c.imageWaitMaxNs / 1'000'000) + " ms");
 }
 
 void acquire_early() {
@@ -945,6 +972,7 @@ int SIM_QVFR_TEST_MAIN() {
     alternating();
     eyes_whole();
     image_never_ready();
+    image_wait_limit();
     acquire_early();
     unreleased_layer();
     headset_off();

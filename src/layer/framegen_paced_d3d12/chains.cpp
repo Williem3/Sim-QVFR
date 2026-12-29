@@ -20,6 +20,7 @@ namespace {
 constexpr DWORD kReadWaitMs = 100;        // xrWaitSwapchainImage for our copy out of a stand-in, logged past it
 constexpr DWORD kReadWaitLimitMs = 2000;  // ... at most
 constexpr int kOldHoldMs = 2000;          // the planted defect's hold inside xrWaitSwapchainImage (as on D3D11)
+constexpr int64_t kInFrameLimitNs = 1'000'000'000;  // the game's wait for a stand-in a frame uses, at most
 constexpr double kMemoryShare = 0.85;
 
 bool depth_format(int64_t format) {
@@ -269,12 +270,28 @@ bool wait_image(XrSwapchain chain, XrDuration timeout, XrResult& result) {
             logf(
                 "framegen paced d3d12: a stand-in was asked for before one was free: xrWaitSwapchainImage waits until "
                 "the presenter has moved on");
-        const int64_t until = timeout == XR_INFINITE_DURATION || timeout < 0 ? INT64_MAX : from + timeout;
+        // No limit, or a longer one, ends at kInFrameLimitNs (the game may hold the layer's locks here, and a presenter
+        // stuck in the runtime never moves on): the stand-in is handed out then, and no frame copies it again.
+        const bool limited = timeout != XR_INFINITE_DURATION && timeout >= 0 && timeout <= kInFrameLimitNs;
+        const int64_t until = limited                   ? from + timeout
+                              : g.faults.imageWaitForever ? INT64_MAX
+                                                          : from + kInFrameLimitNs;
         while (in_frame()) {
-            if (clock_ns() >= until) {
+            if (clock_ns() >= until && limited) {
                 result = XR_TIMEOUT_EXPIRED;
                 g.stats.imageWait.add(clock_ns() - from);
                 return true;
+            }
+            if (clock_ns() >= until) {
+                ++c->images[image].content;  // (Frame::Use::content no longer matches: never copied from it again)
+                ++g.stats.handedOut;
+                static std::atomic<int> handed{0};
+                if (handed++ < 5)
+                    logf(
+                        "framegen paced d3d12: xrWaitSwapchainImage with no limit (or over %lld ms) waited %lld ms for a "
+                        "stand-in a frame uses: handed out (XR_SUCCESS); that frame is no longer copied from it",
+                        (long long)(kInFrameLimitNs / 1'000'000), (long long)((clock_ns() - from) / 1'000'000));
+                break;
             }
             s->changed.wait_for(lock, std::chrono::milliseconds(1));
         }

@@ -89,6 +89,7 @@ struct Faults {
     bool copyRedrawn = false;       // a stand-in copied whenever its content changed, though the game draws in it again
     bool keepOnEmpty = false;       // every frame without layers keeps the picture before, on purpose or not
     bool neverGiveUp = false;       // a runtime image that is never ready waited for half a refresh in every refresh
+    bool imageWaitForever = false;  // the game's xrWaitSwapchainImage with no limit waits as long as a frame uses it
 };
 void set_faults(const Faults& f);
 
@@ -129,6 +130,7 @@ double refresh_ms();
 bool stand_in_read_done(XrSwapchain chain, uint32_t index);
 bool stand_in_in_frame(XrSwapchain chain, uint32_t index);
 void forget_abandoned_for_tests();
+void hold_pictures_for_tests(bool on);  // the presenter keeps its frame, takes no new one (alive, as if stuck)
 // A made-up card for the tests' memory checks: its budget and what else uses it, MB (0: the real card).
 void set_memory_for_tests(double budgetMb, double usedMb);
 Faults faults();
