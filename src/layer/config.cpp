@@ -173,6 +173,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.fgSoftBlend = framegen_soft_blend_ini(ini);
     l.fgDisocclusionBg = framegen_disocclusion_bg_ini(ini);
     l.fgMode = framegen_mode_ini(ini);
+    l.fgPacedThin = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_thin", 1, ini) != 0;
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);

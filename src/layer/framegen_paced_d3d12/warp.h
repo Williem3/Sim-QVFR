@@ -72,8 +72,14 @@ struct EyeSource {
 struct WarpCb {
     float outTan[4], outerTan[4], focusTan[4], size[4], focus[4], jit[4], thr[4], pushInfo[4], hist[4];
     float hrot[3][4], drift[4], look[4], area[4], focusTurn[3][4];
+    float thin[4];  // (D3D12 only: warp_shader.h's SQVFR_PACED_D3D12 block) x 1: framegen_paced_d3d12_thin on
 };
-static_assert(sizeof(WarpCb) == 18 * 16);
+static_assert(sizeof(WarpCb) == 19 * 16);
+// [experiment] framegen_paced_d3d12_thin (live, 1 by default; the D3D12 engine's only, the D3D11 warp's shader
+// unchanged): a thin surface's remains where it stood and its soft edge left behind (warp_shader.h F1, F2). Any
+// thread.
+void set_thin(bool on);
+bool thin_on();
 struct PushCb {
     float scale[4], viewTan[4], prevTan[4], viewSize[4], hm[3][4], unit[4], turn[3][4];
 };

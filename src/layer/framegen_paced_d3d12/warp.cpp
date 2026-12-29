@@ -56,9 +56,11 @@ Bytecode compile_all() {
                           {"flow_cs", "cs_5_0"}};
     Bytecode code;
     const auto from = std::chrono::steady_clock::now();
+    // (the D3D12 engine's own block of the shared shader; the D3D11 warp compiles it without, as before)
+    const D3D_SHADER_MACRO defines[] = {{"SQVFR_PACED_D3D12", "1"}, {nullptr, nullptr}};
     for (int e = 0; e < kEntries; ++e) {
         ComPtr<ID3DBlob> errors;
-        if (FAILED(D3DCompile(w11::kShader, sizeof(w11::kShader) - 1, "framegen-paced", nullptr, nullptr,
+        if (FAILED(D3DCompile(w11::kShader, sizeof(w11::kShader) - 1, "framegen-paced", defines, nullptr,
                               kNames[e].entry, kNames[e].profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.blobs[e],
                               &errors))) {
             logf("framegen paced d3d12: the warp's shader %s didn't compile: %s", kNames[e].entry,
@@ -67,7 +69,7 @@ Bytecode compile_all() {
         }
     }
     code.made = true;
-    logf("framegen paced d3d12: the warp's shaders compiled in %.0f ms (the D3D11 warp's, unchanged)",
+    logf("framegen paced d3d12: the warp's shaders compiled in %.0f ms (the D3D11 warp's, with its D3D12 block)",
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
     return code;
 }
@@ -291,7 +293,22 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
     k.area[1] = (float)s.y;
     k.area[2] = colourW ? 1.0f / (float)colourW : 0.0f;
     k.area[3] = colourH ? 1.0f / (float)colourH : 0.0f;
+    k.thin[0] = thin_on() ? 1.0f : 0.0f;
     return k;
+}
+
+namespace {
+std::atomic<bool> thinOn{true};
+}
+void set_thin(bool on) {
+    if (thinOn.exchange(on) != on)
+        logf("framegen paced d3d12: the warp's thin surfaces fix %s (framegen_paced_d3d12_thin=%d)",
+             on ? "on: no remains where a thin surface stood, its soft edge not left behind"
+                : "off: the D3D11 warp's picture (for comparison)",
+             on ? 1 : 0);
+}
+bool thin_on() {
+    return thinOn.load(std::memory_order_relaxed);
 }
 
 PushCb push_constants(const EyeSource& s, const ViewSource& v, const Head& head, bool drift) {

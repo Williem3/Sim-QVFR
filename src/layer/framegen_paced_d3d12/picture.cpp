@@ -551,10 +551,12 @@ PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
     s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
     s.flow = flow12::flow_setting_of(ini);
+    s.thin = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_thin", 1, ini) != 0;
     return s;
 }
 
 void set_picture_settings(const PictureSettings& to) {
+    warp12::set_thin(to.thin);  // (says so on a change)
     std::lock_guard lock(settingsMutex);
     if (to.warps != current.warps || to.interpolate != current.interpolate || to.dumpFrame != current.dumpFrame)
         logf(

@@ -1382,7 +1382,7 @@ target_compile_definitions(framegen_paced_test PRIVATE SIM_QVFR_SHIPPED_INI="${C
 # the multi-view service with its real hooks on (tests/framegen_paced_d3d12_rooms_test.cpp).
 foreach(_paced12 framegen_paced_d3d12_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_warp_test
         framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test framegen_paced_d3d12_sizes_test
-        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test)
+        framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_paced_d3d12_thin_test)
   sim_qvfr_test(${_paced12} tests/${_paced12}.cpp)
   target_include_directories(${_paced12} PRIVATE src ${THIRD_PARTY}/openxr/include)
   target_compile_definitions(${_paced12} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2623,7 +2623,7 @@ set(SIM_QVFR_GPU_TESTS
   acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test dxil_rewrite_test d3d12_multiview_test d3d12_multiview_exit_test d3d12_multiview_gpu_profile_test focus_outline_test framegen_interp_test framegen_test
-  framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test
+  framegen_paced_warp_test framegen_paced_presenter_test framegen_paced_d3d12_presenter_test framegen_paced_d3d12_thin_test
   framegen_paced_d3d12_warp_test framegen_paced_d3d12_picture_test framegen_paced_d3d12_hookup_test
   framegen_paced_d3d12_sizes_test framegen_paced_d3d12_flow_test framegen_paced_d3d12_rooms_test framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test screen_changes_test screen_marks_module_test lmu_dash_digits_test lmu_dash_probe_test
   lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test

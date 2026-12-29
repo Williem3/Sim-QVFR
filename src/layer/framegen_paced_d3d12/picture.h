@@ -45,6 +45,7 @@ struct PictureSettings {
     bool sharp = true, head = true;  // the sharp reads, the eyes' own move: on in play
     uint64_t dumpFrame = 0;          // framegen_paced_dump
     bool flow = false;               // framegen_flow: NVIDIA's optical flow where the card has it (flow.h)
+    bool thin = true;                // framegen_paced_d3d12_thin (warp.h set_thin; live)
 };
 // The start's keys (framegen_paced_picture, framegen_paced_dump) and the live mode (FramegenMode as an int).
 PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode);

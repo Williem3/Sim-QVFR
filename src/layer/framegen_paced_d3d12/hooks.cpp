@@ -231,6 +231,7 @@ void live(const LiveSettings& settings) {
     PictureSettings p = pictureStart;
     p.warps = pictureStart.warps && settings.fgMode != static_cast<int>(FramegenMode::Copy);
     p.interpolate = p.warps && settings.fgMode == static_cast<int>(FramegenMode::Interpolate);
+    p.thin = settings.fgPacedThin;
     set_picture_settings(p);
 }
 
