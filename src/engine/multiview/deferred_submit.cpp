@@ -9,6 +9,7 @@
 #include "engine/multiview/pipelines.h"
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/list_hooks.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/multiview/state_hooks.h"
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/barriers_debug.h"
@@ -613,6 +614,7 @@ void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32
                     enhancedNamed.insert(groups[g].pTextureBarriers[i].pResource);
         ReleaseSRWLockExclusive(&createdLock);
     }
+    if (!ownCalls && groups) sky_note_enhanced(n, groups);  // (the sky state log: an enhanced barrier on its maps)
     if (!ownCalls && groups && cull_on())  // (focus culling: a culling buffer's enhanced barrier isn't mirrored)
         for (UINT32 g = 0; g < n; ++g)
             if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER)

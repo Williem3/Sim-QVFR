@@ -5,6 +5,7 @@
 #include "multiview/sky_eye_run.h"
 
 #include <array>
+#include <fstream>
 #include "multiview/sky_eye_logic.h"
 #include "multiview/logic_pure.h"
 #include "multiview/dlss_root_logic.h"
@@ -543,6 +544,7 @@ struct AceOpts {
     int remakeAt = -1;  // (upscale) from this frame the upscaled maps made again (their views in the same slots)
     bool own = false;   // the own map's key on live for the run
     int ownOffAt = -1, ownOnAt = -1;  // (own) the key off live from this frame, on again from that one
+    bool otherList = false;           // the grids and upscales on a list of their own, submitted before the sky's
 };
 struct AceRun {
     float rows[2][8] = {};  // the twins' rows at the end
@@ -787,6 +789,13 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     const D3D12_GPU_DESCRIPTOR_HANDLE srvs{gpu0.ptr + kOut * 4 * inc};
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
+    ComPtr<ID3D12CommandAllocator> alloc2;
+    ComPtr<ID3D12GraphicsCommandList> list2;
+    if (ao.otherList) {
+        r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc2));
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc2.Get(), nullptr, IID_PPV_ARGS(&list2));
+        list2->Close();
+    }
     auto record = [&](int frame) {
         const UINT set = static_cast<UINT>(frame) % kAceSets;
         const UINT reads = ao.alternate       ? static_cast<UINT>(frame) % 2
@@ -803,9 +812,9 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         const UINT k2 = ao.second >= 0 ? readSet * kAceDispatches + static_cast<UINT>(ao.second) : k;
         const uint32_t idx2[2] = {k2 * 2, k2 * 2 + 1};
         std::memcpy(m + kPassBytes + 89 * 16, idx2, sizeof(idx2));
-        ID3D12GraphicsCommandList* l = r.list.Get();
-        r.allocator->Reset();
-        l->Reset(r.allocator.Get(), nullptr);
+        ID3D12GraphicsCommandList* l = ao.otherList ? list2.Get() : r.list.Get();
+        (ao.otherList ? alloc2 : r.allocator)->Reset();
+        l->Reset((ao.otherList ? alloc2 : r.allocator).Get(), nullptr);
         ID3D12DescriptorHeap* hs[] = {heap.Get()};
         l->SetDescriptorHeaps(1, hs);
         l->SetPipelineState(grid.Get());
@@ -833,6 +842,15 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                 std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
                 l->ResourceBarrier(1, &t);
             }
+        }
+        if (ao.otherList) {  // (the writers' list submitted first; the sky's list its own)
+            l->Close();
+            ID3D12CommandList* w[] = {l};
+            r.queue->ExecuteCommandLists(1, w);
+            l = r.list.Get();
+            r.allocator->Reset();
+            l->Reset(r.allocator.Get(), nullptr);
+            l->SetDescriptorHeaps(1, hs);
         }
         D3D12_RESOURCE_BARRIER b[4] = {};
         // (the upscaled maps: the read one, and the other eye's beside it where it is readable at the sky too)
@@ -1606,6 +1624,57 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                     "before, pairs %d -> %s\n",
                     closed.pairs, closed.pairs == 0 ? "FAIL as it must" : "CHECK (the control paired)");
                 check(closed.pairs == 0, "sky own map: with the walk closed the right versions are lost");
+            }
+            // The state log in ACE's shape: the right eye's version written on a list of its own and left in
+            // UNORDERED_ACCESS; its lines read back. Control: readable on the sky's list, the answers differ.
+            {
+                auto run_lines = [&](const AceOpts& a) {
+                    auto text = [] {
+                        std::ifstream f(simqvfr::log_file(), std::ios::binary);
+                        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    };
+                    const size_t from = text().size();
+                    (void)sky_ace_run(r, uneven, left, right, a);
+                    const std::string all = text();
+                    std::vector<std::string> got;
+                    for (size_t at = std::min(from, all.size()); at < all.size();) {
+                        const size_t nl = all.find('\n', at);
+                        const std::string s = all.substr(at, (nl == std::string::npos ? all.size() : nl) - at);
+                        if (s.find("sky state: ") != std::string::npos || s.find("own map in force") != std::string::npos)
+                            got.push_back(s);
+                        at = nl == std::string::npos ? all.size() : nl + 1;
+                    }
+                    return got;
+                };
+                auto has = [](const std::vector<std::string>& v, const char* a, const char* b = nullptr) {
+                    for (const std::string& s : v)
+                        if (s.find(a) != std::string::npos && (!b || s.find(b) != std::string::npos)) return true;
+                    return false;
+                };
+                AceOpts ace = onO;
+                ace.rightReadable = false, ace.otherList = true;
+                AceOpts readable = onO;
+                const auto la = run_lines(ace), lb = run_lines(readable);
+                auto ace_shape = [&](const std::vector<std::string>& v) {
+                    return has(v, "the other eye's version's state not known at the sky's draw", "no transition recorded") &&
+                           has(v, "the other eye's version's state", "last written by a dispatch on another list") &&
+                           has(v, "both eyes read index", "the left eye's") &&
+                           has(v, "other eye's version: texture", "the right eye's") && has(v, "the sky's draw: on list") &&
+                           has(v, "own map in force for the right eye: no: ", "never seen in a read state");
+                };
+                const bool okA = ace_shape(la);
+                std::printf("d3d12 multiview gate sky state log, ACE's shape: lines %zu, the answers as ACE's -> %s\n",
+                            la.size(), okA ? "PASS" : "CHECK");
+                for (const std::string& s : la) std::printf("     log: %s\n", s.c_str());
+                check(okA, "sky state log: the right version's state, lists and route said in ACE's shape");
+                const bool okB = has(lb, "the other eye's version's state 0x80 at the sky's draw", "on the sky's list") &&
+                                 has(lb, "own map in force for the right eye: yes");
+                std::printf(
+                    "d3d12 multiview gate sky state log control: readable on the sky's list, ACE's answers %d, "
+                    "its own %d -> %s\n",
+                    ace_shape(lb), okB, !ace_shape(lb) && okB ? "FAIL as it must" : "CHECK");
+                for (const std::string& s : lb) std::printf("     log: %s\n", s.c_str());
+                check(!ace_shape(lb) && okB, "sky state log: another case's answers differ");
             }
             mv::sky_own_launch_for_tests(0);
         }

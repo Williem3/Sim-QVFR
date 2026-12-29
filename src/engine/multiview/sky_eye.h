@@ -26,7 +26,15 @@ void sky_rule_twin(const void* pso);
 // (a resource made at an address: a texture of the grid's map there before is that no more)
 void sky_texture_made(const void* resource);
 // (every list's barriers) the transitions of the chain's textures the own map follows; nothing while none is watched.
-void sky_note_barriers(UINT n, const D3D12_RESOURCE_BARRIER* b);
+void sky_note_barriers(List* l, UINT n, const D3D12_RESOURCE_BARRIER* b);
+// (the state log: an enhanced barrier naming a watched texture)
+void sky_note_enhanced(UINT32 n, const D3D12_BARRIER_GROUP* groups);
+// (the state log, draws.cpp) how the sky's first pipeline's stereo draw went on list `l`: kSkyRoute*, a kept one's
+// GroupKeep, whether its eyes are drawn by the twin; and the flush that replays a grouped one's focus views.
+enum SkyRoute : uint8_t { kSkyRouteGame, kSkyRouteDoubled, kSkyRouteSplit, kSkyRouteGroup, kSkyRouteKept, kSkyRoutes };
+extern std::atomic<List*> skyRouteFor, skyFlushFor;
+void sky_eye_route(List* l, uint8_t route, uint8_t keep, bool byTwin);
+void sky_eye_flushed(List* l, uint8_t why);
 // (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
 // it: the rows each eye projects with.
 // (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)
@@ -40,7 +48,7 @@ void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);
 void sky_eye_draw(List* l, ListState& s);
 // After any dispatch while the grid's maps are followed: one that reads one makes its outputs the grid's too (the
 // game's upscaling of the map the sky samples). And (the log's haze) a scene pipeline's view rows at its draw.
-void sky_any_dispatch(ListState& s, UINT x, UINT y);
+void sky_any_dispatch(List* l, ListState& s, UINT x, UINT y);
 void sky_fog_draw(List* l, ListState& s);
 // The rows a frame slot holds (frame()): whether a remap is in force there, read by that slot's draws.
 void sky_eye_slot(uint32_t slot, const float (&h)[2][8]);

@@ -146,6 +146,17 @@ uint8_t group_keep(const ListState& s) {
     if (s.splitTwinUav != 0) return kKeepUav;  // (eyes and focus views would write it in another order)
     return kKeeps;
 }
+// (the sky state log) how the sky's stereo draw on this list is drawn, as the hooks below decide it
+void sky_route_note(List* l, ListState& s, ID3D12PipelineState* twin, bool eyesOnly) {
+    uint8_t route = kSkyRouteGame, keep = kKeeps;
+    if (twin && s.doubling && !eyesOnly) {
+        if (s.comp)
+            keep = group_keep(s), route = keep == kKeeps ? kSkyRouteGroup : kSkyRouteKept;
+        else
+            route = s.split || s.flagsSplit ? kSkyRouteSplit : kSkyRouteDoubled;
+    }
+    sky_eye_route(l, route, keep, route == kSkyRouteDoubled || (route != kSkyRouteGame && eyes_by_twin(s)));
+}
 // A stereo draw kept per draw: counted, the group drawn first (it is drawn now, after the group's draws).
 void group_kept(List* l, ListState& s, uint8_t keep) {
     grpKept[keep < kKeeps ? keep : kKeepOff].fetch_add(1, std::memory_order_relaxed);
@@ -211,6 +222,7 @@ void group_flush(List* l, ListState& s, uint8_t why) {
     if (!g.draws) return;
     const uint32_t test = grpTest.load(std::memory_order_relaxed);
     if (why < kGrpWhys && why != kGrpClose && why != kGrpFull && (test >> why & 1)) return;  // (the tests' control)
+    if (skyFlushFor.load(std::memory_order_relaxed) == l) sky_eye_flushed(l, why);  // (the sky state log)
     const int64_t t0 = ticks();
     Own own;  // (our calls through the hooks pass through, followed by none of them)
     if (comp_bind(l, s)) {
@@ -476,6 +488,7 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT v, UINT i, UINT sv, UINT si) {
     const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);
+    if (skyRouteFor.load(std::memory_order_relaxed) == l) sky_route_note(l, s, twin, eyesOnly);
     // (focus groups: any other draw is drawn after the group's)
     if (s.grp.draws && !(twin && s.doubling && s.comp && !eyesOnly)) group_flush(l, s, kGrpDraw);
     // (the GPU profile's P5: stereo direct draws for the eyes only, as P2 draws them)
@@ -542,6 +555,7 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT c, UINT i, UINT si, INT bv,
     const bool eyesOnly = prof::phase_draws_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);
+    if (skyRouteFor.load(std::memory_order_relaxed) == l) sky_route_note(l, s, twin, eyesOnly);
     if (s.grp.draws && !(twin && s.doubling && s.comp && !eyesOnly)) group_flush(l, s, kGrpDraw);  // (as drawHook)
     if (twin && s.doubling && !eyesOnly) {                                                         // (P5: as drawHook)
         if (s.comp) {
@@ -616,6 +630,7 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
     const bool eyesOnly = prof::phase_ei_eyes_only(s.profPhase) || (out && !splitOut);
     const LeaveSplit leaveSplit(splitOut);
     flags_tally(s, twin, eyesOnly);
+    if (skyRouteFor.load(std::memory_order_relaxed) == l) sky_route_note(l, s, twin, eyesOnly);
     // Under a twin: the commands run from our copy of their arguments, each InstanceCount doubled on the GPU (the
     // count buffer as the game wrote it; a signature's own root arguments set per command as before, ours a parameter
     // no signature names). One that can't be copied is a blocker (counted, the reason logged).
