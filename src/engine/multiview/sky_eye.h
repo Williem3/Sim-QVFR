@@ -12,7 +12,7 @@ namespace simqvfr::mv12 {
 namespace impl {
 
 // The pipelines found by structure (dxil_sky.h), each a count so the hooks skip it all while there are none.
-extern std::atomic<uint32_t> skyGridsN, skyDrawsN, skyFogsN, skyDerivedN;
+extern std::atomic<uint32_t> skyGridsN, skyDrawsN, skyFogsN, skyDerivedN, skyRuledN;
 // [experiment] ace_multiview_sky_eye_log: off, no shader is read for it (the counts stay 0: no hook work).
 bool sky_eye_log_on();
 // (the packing worker) a compute pipeline's shader read: a ray grid's writer, by its constants' rows.
@@ -21,6 +21,10 @@ void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& 
 void sky_grid_forget(const void* pso);
 // (a graphics pipeline made: one made at a released one's address is no sky or haze pipeline until read again)
 void sky_pipeline_made(const void* pso);
+// (a twin carrying the sky rule published for the game's pipeline: drawn unmeasured, it keeps every view the game's)
+void sky_rule_twin(const void* pso);
+// (a resource made at an address: a texture of the grid's map there before is that no more)
+void sky_texture_made(const void* resource);
 // (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
 // it: the rows each eye projects with.
 // (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)

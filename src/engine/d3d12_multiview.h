@@ -487,7 +487,7 @@ struct FramegenView {
     float jitter[2] = {};
     bool fresh = false;
     int32_t reactiveBits = 0;
-    int why = 0;  // FgWhy (d3d12_multiview_framegen_logic.h)
+    int why = 0;            // FgWhy (d3d12_multiview_framegen_logic.h)
     float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
 };
 bool framegen_view(int view, FramegenView& out);
@@ -555,7 +555,7 @@ void vram_test(uint64_t usage, uint64_t budget);
 void set_vram_guard(uint32_t percent);
 void vram_restore_ms(double ms);  // (the tests: the guard's restore after that long under its lower mark; 0: 10 s)
 void vram_guard_reset();          // (the tests: the guard as at the start, nothing shed, no shed history)
-uint64_t vram_refused();  // things of ours the guard left out so far
+uint64_t vram_refused();          // things of ours the guard left out so far
 // (the tests) ace_multiview_vram_guard_rooms: true, the guard leaves rooms and the focus views' textures out as before
 void set_vram_guard_rooms(bool asBefore);
 uint64_t vram_past();  // the focus views' own made past the guard so far
@@ -766,7 +766,7 @@ struct CensusCost {
 CensusCost census_cost();                                 // the current sample frame's
 void twin_queue(uint64_t& cachedHits, uint64_t& misses);  // twins queued with their shaders in the disk cache, or not
 void coverage_gate(double share, uint32_t inARow);        // the gate's bar (the tests; default 99.5% for 30 frames)
-bool active();   // a session started and the service hasn't failed safe: twins and focus passes allowed
+bool active();  // a session started and the service hasn't failed safe: twins and focus passes allowed
 // All or none (instance doubling): the clean frames before doubling turns on (30 by default; the tests), whether the
 // lists reset from now on double, and what kept it off.
 void doubling_frames(uint32_t n);
@@ -795,10 +795,10 @@ struct FocusCullTest {
     uint32_t constants = 0;
     float margin = 0;  // 0: the option's
     bool sampleEach = false;
-    bool noFocusDraw = false;  // (a split draw's focus call left out)
-    uint32_t idleFrames = 0;   // frames a setup may go unused before it's let go (0: 300)
-    uint64_t mostBytes = 0;    // ours in all at most (0: 1 GB)
-    bool skipCulling = false;  // (control) the cullings not made again: their finalizes not whole
+    bool noFocusDraw = false;   // (a split draw's focus call left out)
+    uint32_t idleFrames = 0;    // frames a setup may go unused before it's let go (0: 300)
+    uint64_t mostBytes = 0;     // ours in all at most (0: 1 GB)
+    bool skipCulling = false;   // (control) the cullings not made again: their finalizes not whole
     bool recordedOnly = false;  // (control) ours read once a whole finalize is recorded, not yet submitted
     bool allUavs = false;  // (control) every UAV of another pipeline taken as a possible buffer write (no reflection)
     bool deferReflection = false;     // compute pipelines made from now on: their reflection left pending (no worker)
@@ -807,7 +807,7 @@ struct FocusCullTest {
     bool noGeometryFallback = false;  // (control) a dual culling with no focus geometry skipped (not whole)
     uint32_t traceIn = 0;             // the trace (ace_multiview_focus_cull_trace) armed for that many frames on
     bool noGeometry = false;          // the focus geometry taken as not known yet (a session's first frames)
-    bool masksBlock = false;  // (control) a split draw with no mask slot of ours to read a blocker, no focus views
+    bool masksBlock = false;   // (control) a split draw with no mask slot of ours to read a blocker, no focus views
     uint32_t guardPoison = 0;  // written into our first culled command's instanceCount before the guard checks it
     bool noGuard = false;      // (control) the guard on our culled commands checks nothing (no bound)
 };
@@ -945,6 +945,11 @@ bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& laun
 // 0 none of it. "d3d12 multiview: sky eye: measuring on|off" when set. The tests: the copies recorded so far.
 void set_sky_eye_log(bool on);
 uint64_t sky_eye_copies_for_tests();
+// (the tests) a verdict case on made-up pipelines and textures; `control` the old rule. 0: A untied with a slot unread,
+// released, B made at its address, A's slot read late, B on the grid's map (B's verdict); 1: a tied pipeline's map
+// remade (its verdict; `held` the reads the rows were held); 2: one read that can't tell (its verdict); 3: another
+// pipeline carrying the rule unmeasured (judge: 0 blocked, 1 remap). Verdicts: 0 none, 1 tied, 2 untied.
+int sky_eye_verdict_case_for_tests(int which, bool control, int* held = nullptr);
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
 // (rows 10-13) where the measured grid is understood (one eye's, or the centre's), every sample at the eye's UV reads a
 // texture made from the grid's map, and the eye's read is off by 0.75 map texel or more; it also turns the measuring

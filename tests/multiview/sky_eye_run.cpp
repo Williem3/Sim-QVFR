@@ -619,6 +619,60 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                         log_count(kUntied) - untied0, mh[0][0], mh[1][0], mixedOk ? "PASS" : "CHECK");
             check(mixedOk, "sky eye fix: a second sky pipeline off the grid's map keeps every view the game's");
         }
+        // A released pipeline's slot read back after another was made at its address: never the new one's verdict.
+        {
+            const int b = mv::sky_eye_verdict_case_for_tests(0, false),
+                      stale = mv::sky_eye_verdict_case_for_tests(0, true);
+            std::printf("d3d12 multiview gate sky eye fix reused address: B's verdict %d (1 tied) -> %s\n", b,
+                        b == 1 ? "PASS" : "CHECK (A's late slot decided B)");
+            check(b == 1, "sky eye fix: a pipeline made at a released one's address is judged by its own draws");
+            std::printf(
+                "d3d12 multiview gate sky eye fix reused address control: slots judged by address alone, B's "
+                "verdict %d -> %s\n",
+                stale, stale == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(stale == 2, "sky eye fix: the control takes A's late slot for B");
+        }
+        // A tied pipeline's map remade (a level load, a resolution or upscaler change): tied again, the rows held.
+        {
+            int held = 0, heldOld = 0;
+            const int now = mv::sky_eye_verdict_case_for_tests(1, false, &held);
+            const int old = mv::sky_eye_verdict_case_for_tests(1, true, &heldOld);
+            std::printf(
+                "d3d12 multiview gate sky eye fix maps remade: verdict %d (1 tied), rows held %d read(s) -> %s\n", now,
+                held, now == 1 && held > 0 ? "PASS" : "CHECK");
+            check(now == 1 && held > 0, "sky eye fix: a tied pipeline whose map is remade ends tied again");
+            std::printf(
+                "d3d12 multiview gate sky eye fix maps remade control: one read off the map unties for good, "
+                "verdict %d -> %s\n",
+                old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old == 2, "sky eye fix: the control unties for good");
+        }
+        // One read that can't tell (a descriptor not followed) is no verdict.
+        {
+            const int now = mv::sky_eye_verdict_case_for_tests(2, false),
+                      old = mv::sky_eye_verdict_case_for_tests(2, true);
+            std::printf("d3d12 multiview gate sky eye fix one miss: verdict %d (1 tied) -> %s\n", now,
+                        now == 1 ? "PASS" : "CHECK");
+            check(now == 1, "sky eye fix: one read that can't tell doesn't untie");
+            std::printf(
+                "d3d12 multiview gate sky eye fix one miss control: the miss taken as off the map, verdict %d "
+                "-> %s\n",
+                old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old == 2, "sky eye fix: the control unties on a miss");
+        }
+        // A pipeline carrying the rule but never measured keeps every view the game's.
+        {
+            const int now = mv::sky_eye_verdict_case_for_tests(3, false),
+                      old = mv::sky_eye_verdict_case_for_tests(3, true);
+            std::printf("d3d12 multiview gate sky eye fix unmeasured: remap %d (0 blocked) -> %s\n", now,
+                        now == 0 ? "PASS" : "CHECK");
+            check(now == 0, "sky eye fix: a pipeline carrying the rule unmeasured blocks the remap");
+            std::printf(
+                "d3d12 multiview gate sky eye fix unmeasured control: unmeasured pipelines not counted, remap "
+                "%d -> %s\n",
+                old, old == 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old == 1, "sky eye fix: the control remaps past it");
+        }
         // Rows let go on another device's session.
         SkyOpts until;
         until.untilRemap = true;
