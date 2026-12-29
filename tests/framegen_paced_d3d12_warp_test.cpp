@@ -413,7 +413,8 @@ void lease() {
           "two leased: the free one, wherever the ring stands");
     check(simqvfr::mv12::fg_free_entry(all, 3, 2) == -1, "all leased: none (nothing copied, counted)");
     ComPtr<ID3D12Resource> mine = buffer12(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-    check(!simqvfr::mv12::framegen_lease(mine.Get(), f12.Get(), simqvfr::mv12::kFgLeaseHeld),
+    check(simqvfr::mv12::framegen_lease(mine.Get(), f12.Get(), simqvfr::mv12::kFgLeaseHeld) ==
+              simqvfr::mv12::FgLeaseResult::NotRing,
           "a texture that isn't a ring entry: not leased (the engine copies it itself)");
 }
 

@@ -110,13 +110,19 @@ struct Plan {
     CopyJob jobs[8];
     int count = 0;
     warp12::ViewSource* targets[4] = {};
+    bool rewritten = false;  // a ring entry held the next frame by the time it was leased
 };
 
 // One input of a view: a ring entry of the core's leased and read in place, else planned for a copy.
 bool input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int which, ID3D12Resource* from, int state,
               uint32_t w, uint32_t h, ID3D12Resource*& to, D3D12_RESOURCE_STATES& toState) {
     if (!from) return false;
-    if (mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld)) {
+    const mv12::FgLeaseResult lease = mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld);
+    if (lease == mv12::FgLeaseResult::Rewritten) {
+        plan.rewritten = true;
+        return false;
+    }
+    if (lease == mv12::FgLeaseResult::Leased) {
         out.leased.push_back(from);
         to = from;
         toState = (D3D12_RESOURCE_STATES)state;
@@ -139,7 +145,7 @@ bool view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* our
                         input_of(out, plan, ours, view, 1, from.depth12, from.depthState, from.width, from.height,
                                  to.depth, to.depthState);
     if (!inputs) {
-        if (!std::exchange(sp.formatLogged, true))
+        if (!plan.rewritten && !std::exchange(sp.formatLogged, true))
             logf(
                 "framegen paced d3d12: picture: view %d's vectors or depth (%u x %u) are neither the core's rings nor "
                 "a texture the engine can copy (a depth-stencil, samples, too small): no generated frames from them",

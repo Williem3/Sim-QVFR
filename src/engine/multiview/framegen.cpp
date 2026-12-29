@@ -90,6 +90,10 @@ struct FgLease {
 };
 std::vector<FgLease> fgLeases;
 FgLeaseCounts fgLeaseCounts;
+// The copy (its tag.seq) each entry held when framegen_view last handed it: a lease taken after the entry was written
+// again would pair one frame's poses with the next frame's vectors.
+uint64_t fgHandedSeq[4][kFgRing] = {};
+bool fgLeaseSeqCheck = true;  // (the tests' control turns it off)
 
 bool fg_entry_busy(const FgEntry& e) {
     for (const FgLease& l : fgLeases) {
@@ -921,6 +925,7 @@ bool framegen_view(int view, FramegenView& out) {
     out.frameTimeMs = focusView ? 0.0f : e.frameMs;
     out.fresh = why == kFgFresh;
     out.why = why;
+    fgHandedSeq[view][index] = e.tag.seq;
     if (out.fresh) v.handedSeq = e.tag.seq;
     ++fg.handed[view], ++fg.secHanded[focusView ? 1 : 0];
     if (out.fresh) ++fg.freshN[view], ++fg.secFresh[focusView ? 1 : 0];
@@ -1017,19 +1022,26 @@ void framegen_session_for_tests(ID3D12Device* d) {
     fg_session(d);
 }
 
-bool framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value) {
-    if (!resource) return false;
+FgLeaseResult framegen_lease(ID3D12Resource* resource, ID3D12Fence* fence, uint64_t value) {
+    if (!resource) return FgLeaseResult::NotRing;
     std::lock_guard<std::mutex> lock(fg.lock);
-    bool ring = false;
-    for (const FgView& v : fg.views)
-        for (const FgEntry& e : v.ring)
-            ring |=
-                resource == e.motion.Get() || resource == e.depth.Get() || (e.reactive && resource == e.reactive.Get());
+    int view = -1, entry = -1;
+    for (int i = 0; i < 4 && view < 0; ++i)
+        for (int k = 0; k < kFgRing; ++k) {
+            const FgEntry& e = fg.views[i].ring[k];
+            if (resource == e.motion.Get() || resource == e.depth.Get() || (e.reactive && resource == e.reactive.Get()))
+                view = i, entry = k;
+        }
     std::erase_if(fgLeases, [&](const FgLease& l) { return l.resource.Get() == resource || l.done(); });
-    if (!ring) return false;
+    if (view < 0) return FgLeaseResult::NotRing;
+    const FgEntry& e = fg.views[view].ring[entry];
+    if (value == kFgLeaseHeld && fgLeaseSeqCheck && (!e.tag.made || fgHandedSeq[view][entry] != e.tag.seq)) {
+        ++fgLeaseCounts.rewritten;
+        return FgLeaseResult::Rewritten;
+    }
     ++fgLeaseCounts.leases;
     if (fence && value) fgLeases.push_back({resource, fence, value});
-    return true;
+    return FgLeaseResult::Leased;
 }
 
 void framegen_leases_end() {
@@ -1040,6 +1052,51 @@ void framegen_leases_end() {
 FgLeaseCounts framegen_lease_counts() {
     std::lock_guard<std::mutex> lock(fg.lock);
     return fgLeaseCounts;
+}
+
+void framegen_ring_for_tests(int view, ID3D12Device* device, int next) {
+    if (view < 0 || view > 3) return;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgView& v = fg.views[view];
+    v = FgView{};
+    std::memset(fgHandedSeq[view], 0, sizeof(fgHandedSeq[view]));
+    if (!device) return;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = d.Height = 8;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    for (int i = 0; i < kFgRing; ++i) {
+        FgEntry& e = v.ring[i];
+        d.Format = DXGI_FORMAT_R16G16_FLOAT;
+        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        nullptr, IID_PPV_ARGS(&e.motion));
+        d.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        nullptr, IID_PPV_ARGS(&e.depth));
+        e.w = e.h = 8;
+        e.tag.made = true;
+        e.tag.seq = ++v.seq;
+    }
+    v.next = next % kFgRing;
+}
+
+int framegen_copy_for_tests(int view) {
+    if (view < 0 || view > 3) return -1;
+    std::lock_guard<std::mutex> lock(fg.lock);
+    FgView& v = fg.views[view];
+    const int at = fg_entry_for_copy(v);
+    if (at < 0) return -1;
+    v.ring[at].tag.seq = ++v.seq;
+    v.ring[at].tag.made = true;
+    v.next = (at + 1) % kFgRing;
+    return at;
+}
+
+void set_lease_check_for_tests(bool on) {
+    std::lock_guard<std::mutex> lock(fg.lock);
+    fgLeaseSeqCheck = on;
 }
 
 uint64_t framegen_image_frame() {
