@@ -428,6 +428,8 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     ID3D12CommandList* lists[1] = {sp.gameList.Get()};
     gameQueue->ExecuteCommandLists(1, lists);
     gameQueue->Signal(sp.copyFence.Get(), r.value);
+    for (uint64_t was = sp.copySent.load(); was < r.value && !sp.copySent.compare_exchange_weak(was, r.value);) {
+    }
     return true;
 }
 

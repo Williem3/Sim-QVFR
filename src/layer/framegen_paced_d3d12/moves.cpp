@@ -299,14 +299,16 @@ void release_picture(SessionPicture& sp) {
     }
     mv12::framegen_leases_end();
     std::lock_guard lock(sp.m);
-    // The copies on the game's queue done first, by their own fence (not by the engine's wait for the game's fence).
-    bool done = !sp.copyFence || sp.copyFence->GetCompletedValue() >= sp.copyValue;
+    // The copies on the game's queue done first, by their own fence (not by the engine's wait for the game's fence):
+    // the last one signalled, never a reserved value no Signal followed (a fault, a refused list): that one never comes.
+    const uint64_t sent = sp.copySent.load();
+    bool done = !sp.copyFence || sp.copyFence->GetCompletedValue() >= sent;
     if (!done) {
         const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (event && SUCCEEDED(sp.copyFence->SetEventOnCompletion(sp.copyValue, event)))
+        if (event && SUCCEEDED(sp.copyFence->SetEventOnCompletion(sent, event)))
             WaitForSingleObject(event, kCopyWaitMs);
         if (event) CloseHandle(event);
-        done = sp.copyFence->GetCompletedValue() >= sp.copyValue;
+        done = sp.copyFence->GetCompletedValue() >= sent;
     }
     if (!done) {
         const uint64_t reached = sp.copyFence->GetCompletedValue();
@@ -321,7 +323,7 @@ void release_picture(SessionPicture& sp) {
             "framegen paced d3d12: picture: the game queue's copies not done in %lu ms at the session's end (fence "
             "%llu "
             "of %llu): their textures, lists and fence kept for the process",
-            (unsigned long)kCopyWaitMs, (unsigned long long)reached, (unsigned long long)sp.copyValue);
+            (unsigned long)kCopyWaitMs, (unsigned long long)reached, (unsigned long long)sent);
     }
     for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
     for (SessionPicture::GameList& l : sp.gameLists) l = {};
@@ -329,6 +331,7 @@ void release_picture(SessionPicture& sp) {
     sp.retired.clear();  // (our queue and the game's are idle at the session's end)
     sp.copyFence.Reset();
     sp.copyValue = 0;
+    sp.copySent = 0;
     sp.dump.reset();
 }
 

@@ -135,7 +135,8 @@ struct SessionPicture {
     GameList gameLists[kCopySlots];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> gameList;
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
-    uint64_t copyValue = 0;
+    uint64_t copyValue = 0;  // the last reserved (a reservation lost to a fault or refused is never signalled)
+    std::atomic<uint64_t> copySent{0};  // the last signalled on the game's queue: what the session's end waits for
     // A slot's textures made again on a size change: kept until the game queue's last copy into them and our queue's
     // last read of them have passed.
     struct Retired {
