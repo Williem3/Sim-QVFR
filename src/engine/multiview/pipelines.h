@@ -28,7 +28,15 @@ struct PackingWork {
     bool masks = false;            // (focus screen masks: a compute producer recognised, logged)
     bool msaa = false;             // (a compute shader reading a multisampled texture: an MSAA resolve by structure?)
     uint64_t cullSeq = 0;          // (focus culling: its pending reflection, read here unless a dispatch read it first)
+    bool sky = false;              // (the sky eye fix: a writer of a grid of view rays, by structure)
+    // (the sky eye fix: a stereo pipeline whose twin was published, read for a sky at its eye's screen UV: `pso` then
+    // a graphics pipeline, cs empty)
+    std::shared_ptr<Twin> twin;
+    std::shared_ptr<const std::vector<uint8_t>> vs, ps;
 };
+// (the twin worker, after a stereo twin is published: its shaders read on the packing worker for a sky)
+void sky_draw_queue(ID3D12PipelineState* pso, std::shared_ptr<Twin> twin, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>& ps);
 void cull_check(const void* pso, uint64_t hash, const std::function<const std::string&()>& ir);  // (focus culling)
 bool cull_claim(const void* pso, uint64_t seq);
 uint64_t cull_pend(const void* pso, const std::shared_ptr<const std::vector<uint8_t>>& cs);

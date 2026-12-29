@@ -384,6 +384,8 @@ struct LiveSettings {
     bool mvLivePatchAhead = false;  // [experiment] ace_multiview_live_patch_ahead (live, 0: off)
     bool mvFocusHoldSize = true;    // [experiment] ace_multiview_focus_hold_size (live; once a mod reads the next size)
     bool mvLiveMirrorFix = true;  // [experiment] ace_multiview_live_mirror_fix (live, 1: on; mv12::set_live_mirror_fix)
+    bool mvSkyEyeLog = false;   // [experiment] ace_multiview_sky_eye_log (at launch, 0: off; mv12::set_sky_eye_log)
+    bool mvSkyEyeFix = false;   // [experiment] ace_multiview_sky_eye_fix (live, 0: off; mv12::set_sky_eye_fix)
     bool mvLiveTileFix = true;  // [experiment] ace_multiview_live_tile_fix (live, 1: on; mv12::set_live_tile_fix)
     bool mvLiveTileWipe = false;  // [experiment] ace_multiview_live_tile_wipe (live, 0: off; mv12::set_live_tile_wipe)
     // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,

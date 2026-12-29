@@ -1,0 +1,53 @@
+// What other files use from sky_eye.cpp: the sky's shared ray grid measured against both eyes' projections.
+#pragma once
+
+#include "engine/multiview/common.h"
+#include "engine/multiview/core.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace simqvfr::mv12 {
+namespace impl {
+
+// The pipelines found by structure (dxil_sky.h), each a count so the hooks skip it all while there are none.
+extern std::atomic<uint32_t> skyGridsN, skyDrawsN, skyFogsN, skyDerivedN;
+// [experiment] ace_multiview_sky_eye_log: off, no shader is read for it (the counts stay 0: no hook work).
+bool sky_eye_log_on();
+// (the packing worker) a compute pipeline's shader read: a ray grid's writer, by its constants' rows.
+void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
+                    const std::function<const std::string&()>& ir);
+void sky_grid_forget(const void* pso);
+// (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
+// it: the rows each eye projects with.
+// (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)
+void sky_draw_check(ID3D12PipelineState* pso, const std::shared_ptr<Twin>& twin, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>& ps);
+// A session's device (start, and its end with null): our objects of another device let go.
+void sky_eye_reset_for(ID3D12Device* d);
+// After a dispatch of a ray grid's writer, and before a stereo draw of a sky pipeline: their rows copied out (once a
+// frame each) by a dispatch of ours, read kSkyLag frames later.
+void sky_grid_dispatch(List* l, ListState& s, UINT x, UINT y);
+void sky_eye_draw(List* l, ListState& s);
+// After any dispatch while the grid's maps are followed: one that reads one makes its outputs the grid's too (the
+// game's upscaling of the map the sky samples). And (the log's haze) a scene pipeline's view rows at its draw.
+void sky_any_dispatch(ListState& s);
+void sky_fog_draw(List* l, ListState& s);
+// The rows a frame slot holds (frame()): whether a remap is in force there, read by that slot's draws.
+void sky_eye_slot(uint32_t slot, const float (&h)[2][8]);
+bool sky_eye_slot_remap(uint32_t slot);
+// Each frame: the slots due read, the grid measured against both eyes, the verdict logged once and on a change.
+void sky_eye_frame();
+// [experiment] ace_multiview_sky_eye_fix (0 by default; live, its rule in the twins only when on at launch): the twins'
+// sky reads at each eye's remap (an eye whose read is off by kSkyFitTexels or more).
+bool sky_eye_fix_on();
+// ... asked at launch (the measuring and the twins' rule follow it), and a remap now in force for either eye.
+bool sky_eye_rule_asked();
+bool sky_eye_remapping();
+// Each eye's remap rows (logic_sky_eye.h SkyRemap::h; [0] 0: the game's read) as frame() writes them in rows 10-13,
+// and the line for a change of the key.
+void sky_eye_rows(float (&h)[2][8]);
+
+}  // namespace impl
+}  // namespace simqvfr::mv12

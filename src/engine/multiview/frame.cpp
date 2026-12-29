@@ -34,6 +34,7 @@
 #include "engine/multiview/msaa_diag.h"
 #include "engine/multiview/live_gpu_time.h"
 #include "engine/multiview/live_ahead.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/d3d12_multiview_msaa_diag.h"
 
 namespace simqvfr::mv12 {
@@ -302,6 +303,7 @@ constexpr uint64_t kTileSummaryFrames = 600;  // (the screen-tile summary line l
 void frame(const Geometry& given) {
     Geometry g = given;  // (focus textures: the size drawn in them, comp_frame)
     if (opts.focusAa) proj_read(g);
+    sky_eye_frame();                     // (the sky's grid against both eyes: its line once and on a change)
     if (aa_auto()) release_held(false);  // (the captures of our deferred lists that finished)
     const uint64_t n = frames.fetch_add(1) + 1;
     leave_out_frame(n);  // ([experiment] ace_multiview_leave_out: the set asked taken, its confirmation line)
@@ -498,7 +500,17 @@ void frame(const Geometry& given) {
     static_assert(dxil::kTileLiveRow + 1 == dxil::kProducerLiveRow, "row 14 the tiles', row 15.zw the masks'");
     // (row 14 the screen tiles' sizes, 15.zw the masks' or a producer's share; mask_bits writes over both)
     // (15.xy the screen reads' share: every focus row, 0 in the eyes' own)
-    const auto live_row = [&rows, &tileRow, readX, readY](float x, float y, bool focusRow = true) {
+    // (rows 10-13 the sky eye fix's remaps: the left eye's, the right eye's; a per-eye buffer its own eye's in both)
+    float skyRows[2][8];
+    sky_eye_rows(skyRows);
+    sky_eye_slot(next, skyRows);  // (this slot's draws split their eyes by the twin only where these rows remap)
+    static_assert(
+        dxil::kMaskValueRow * 4 + dxil::kMaskSlots <= dxil::kSkyRow * 4 && dxil::kSkyRow + 4 == dxil::kTileLiveRow,
+        "rows 10-13 hold no slot's value");
+    int skyEye = -1;  // (-1: both eyes; 0 or 1: a per-eye buffer's)
+    const auto live_row = [&rows, &tileRow, &skyRows, &skyEye, readX, readY](float x, float y, bool focusRow = true) {
+        for (int e = 0; e < 2; ++e)
+            std::memcpy(&rows[(dxil::kSkyRow + 2 * e) * 4], skyRows[skyEye < 0 ? e : skyEye], sizeof(skyRows[0]));
         std::memcpy(&rows[dxil::kTileLiveRow * 4], tileRow, sizeof(tileRow));
         rows[dxil::kReadLiveRow * 4 + 0] = focusRow ? readX : 0.0f;
         rows[dxil::kReadLiveRow * 4 + 1] = focusRow ? readY : 0.0f;
@@ -522,6 +534,7 @@ void frame(const Geometry& given) {
         std::memcpy(constantsMapped + (next * kViewsPerFrame + focus) * kCbvBytes, rows, sizeof(rows));
     }
     for (int e = 0; e < 2; ++e) {
+        skyEye = e;
         per_eye_rows(g, e, rows);  // (4, 5: as these, no slot resolved: the eye masks)
         shift_per_eye_rows(g, e, rows);
         if (focusMip != 0.0f) focus_mip_rows(rows, focusMip);

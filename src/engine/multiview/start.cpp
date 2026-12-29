@@ -21,6 +21,8 @@
 #include "engine/multiview/deferred_capture.h"
 #include "engine/multiview/deferred_submit.h"
 #include "engine/multiview/live_mirror.h"
+#include "engine/dxil_sky.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 
@@ -164,6 +166,10 @@ std::string twin_cache_key(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_B
     // (reads3: clamped from below too, the coarser mip's texel, the indexes named in the sidecar; the share in row
     // 15.xy, ace_multiview_live_read_fix's own)
     if (tiles_asked()) std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " reads3");
+    // (sky1: the sky eye fix's samples at the eye's screen UV remapped per eye, rows 10-13; only in a session that asked
+    // for it at launch: every other session's twins and files as they were)
+    if (sky_eye_rule_asked())
+        std::snprintf(options + std::strlen(options), sizeof(options) - std::strlen(options), " sky1");
     const D3D12_SHADER_BYTECODE o{options, std::strlen(options)};
     return hash_name(vs) + "-" + hash_name(ps) + "-v" + std::to_string(version) + "-" + hash_name(o).substr(0, 8);
 }
@@ -391,6 +397,44 @@ void tile_counts(uint64_t& shaders, uint64_t& lookups, uint64_t& shadersLeft, ui
     lookupsLeft = tileLookupsLeft.load(std::memory_order_relaxed);
 }
 
+// The sky eye fix: a twin's remapped samples, why none, and why the rule was refused, beside its shaders.
+std::string sky_text(const TwinShaders& t) {
+    return "sky " + std::to_string(t.skySamples) + "\nwhy " + t.skyWhy + "\nrefused " + t.skyRefused + "\n";
+}
+bool sky_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
+    std::istringstream in(std::string(bytes.begin(), bytes.end()));
+    std::string word;
+    if (!(in >> word >> t.skySamples) || word != "sky" || t.skySamples < 0) return false;
+    for (std::string* text : {&t.skyWhy, &t.skyRefused}) {
+        if (!(in >> word) || word != (text == &t.skyWhy ? "why" : "refused")) return false;
+        std::getline(in, *text);
+        if (!text->empty() && (*text)[0] == ' ') text->erase(0, 1);
+    }
+    return true;
+}
+// One line a pixel shader and twin kind: what the sky rule did in its twin (or why not), when it met a sky.
+std::mutex skySaidLock;
+std::set<std::pair<uint64_t, bool>> skySaid;
+void note_sky(const TwinShaders& t, const D3D12_SHADER_BYTECODE& ps, bool focusFlag) {
+    if ((!t.skySamples && t.skyRefused.empty()) || !ps.pShaderBytecode) return;
+    const uint64_t h = live_hash(ps.pShaderBytecode, ps.BytecodeLength);
+    {
+        std::lock_guard<std::mutex> lock(skySaidLock);
+        if (skySaid.size() > 64 || !skySaid.insert({h, focusFlag}).second) return;
+    }
+    if (t.skySamples)
+        logf(
+            "d3d12 multiview: sky eye fix: ps %016llx: %d sample(s) at its eye's screen UV remapped per eye in its %s "
+            "twin (%s)",
+            static_cast<unsigned long long>(h), t.skySamples, focusFlag ? "focus-flag" : "doubled",
+            t.fromCache ? "from the disk cache" : "rewritten");
+    else
+        logf(
+            "d3d12 multiview: sky eye fix: ps %016llx: its %s twin made without the sky rule (refused: %s): the "
+            "game's sky reads in all four views",
+            static_cast<unsigned long long>(h), focusFlag ? "focus-flag" : "doubled", t.skyRefused.c_str());
+}
+
 // Texture detail per view: whether a cached twin's pixel shader carries the bias ("biased <samples>", or "without
 // <why>"), beside its shaders.
 bool bias_parse(const std::vector<uint8_t>& bytes, TwinShaders& t) {
@@ -415,10 +459,11 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         twin_cache_key(vs, ps, space, reg, kTwinRewriteVersion, perEye, screenMasks, focusFlag, mipBias);
     const std::filesystem::path dir(cacheDir);
     if (!cacheDir.empty()) {
-        std::vector<uint8_t> v, p, mk, bk, tk, rk;
+        std::vector<uint8_t> v, p, mk, bk, tk, rk, sk;
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
             (!tiles_asked() || (read_file(dir / (key + ".tiles.txt"), tk) && tiles_parse(tk, t))) &&
             (!tiles_asked() || (read_file(dir / (key + ".reads.txt"), rk) && reads_parse(rk, t))) &&
+            (!sky_eye_rule_asked() || (read_file(dir / (key + ".sky.txt"), sk) && sky_parse(sk, t))) &&
             dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
             (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t))) &&
             (!mipBias || (read_file(dir / (key + ".bias.txt"), bk) && bias_parse(bk, t)))) {
@@ -427,6 +472,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
             t.fromCache = true;
             note_tiles(t, ps);
             note_reads(t, ps);
+            note_sky(t, ps, focusFlag);
             return t;
         }
         t = TwinShaders{};  // (a sidecar half read: a rewrite)
@@ -470,27 +516,44 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         po.mipBias = mipBias;
         po.screenTiles = tiles_asked();
         po.screenReads = tiles_asked();
-        // The twin's rules, newest first, dropped until one rewrite takes: the screen-read rule, the tile rule, both,
-        // then each again with the bias off (a shader that had a twin before these rules always gets one).
+        // The sky eye fix: the linked vertex shader's output that is its eye's screen UV (dxil_sky.h), if any. A per-eye
+        // twin draws the focus views only (its eyes the game's pipeline): never there, all four views or none.
+        if (!perEye && sky_eye_rule_asked()) {
+            const std::string vsIr =
+                dxil::disassemble(static_cast<const uint8_t*>(vs.pShaderBytecode), vs.BytecodeLength);
+            const dxil::EyeUvShape uv = vsIr.empty() ? dxil::EyeUvShape{} : dxil::eye_uv_shape(vsIr);
+            po.skyEye = uv.found;
+            po.skyUvName = uv.name, po.skyUvRow = uv.row, po.skyUvCol = uv.col, po.skyUvX = uv.compX,
+            po.skyUvY = uv.compY;
+            if (!uv.found) t.skyWhy = "no eye screen UV output: " + uv.why;
+        } else {
+            t.skyWhy = perEye ? "a per-eye twin (its eyes the game's pipeline)" : "not asked";
+        }
+        // The twin's rules, newest first, dropped until one rewrite takes: the sky rule, the screen-read rule, the tile
+        // rule, both, then each again with the bias off (a shader that had a twin before these rules always gets one).
         // What was dropped keeps the error of the last try that had it.
         const dxil::Options all = po;
         dxil::Result p;
-        std::string readsErr, tilesErr, biasErr;
+        std::string readsErr, tilesErr, biasErr, skyErr;
         for (int bias = all.mipBias ? 1 : 0; bias >= 0; --bias) {
-            for (int drop = 0; drop < 4; ++drop) {
+            for (int drop = 0; drop < 8; ++drop) {
                 dxil::Options a = all;
                 a.mipBias = bias != 0;
-                a.screenReads = all.screenReads && !(drop & 1);
-                a.screenTiles = all.screenTiles && !(drop & 2);
-                if ((drop & 1) && !all.screenReads) continue;  // (a rule not asked: nothing to drop)
-                if ((drop & 2) && !all.screenTiles) continue;
+                a.skyEye = all.skyEye && !(drop & 1);
+                a.screenReads = all.screenReads && !(drop & 2);
+                a.screenTiles = all.screenTiles && !(drop & 4);
+                if ((drop & 1) && !all.skyEye) continue;  // (a rule not asked: nothing to drop)
+                if ((drop & 2) && !all.screenReads) continue;
+                if ((drop & 4) && !all.screenTiles) continue;
                 p = dxil::rewrite(static_cast<const uint8_t*>(ps.pShaderBytecode), ps.BytecodeLength, a);
                 po = a;
                 if (const uint32_t f = twinRuleFaults.load(std::memory_order_relaxed);
                     f && p.error.empty() &&
-                    ((f & 1 && a.screenReads) || (f & 2 && a.screenTiles) || (f & 4 && a.mipBias) || (f & 8)))
+                    ((f & 1 && a.screenReads) || (f & 2 && a.screenTiles) || (f & 4 && a.mipBias) || (f & 8) ||
+                     (f & 16 && a.skyEye && p.skySamples)))
                     p.error = "a fault the tests asked for";
                 if (p.error.empty()) break;
+                if (a.skyEye) skyErr = p.error;
                 if (a.screenReads) readsErr = p.error;
                 if (a.screenTiles) tilesErr = p.error;
                 if (a.mipBias) biasErr = p.error;
@@ -498,6 +561,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
             if (p.error.empty()) break;
         }
         if (p.error.empty()) {
+            if (all.skyEye && !po.skyEye) t.skyRefused = skyErr;
             if (all.screenReads && !po.screenReads) t.readsRefused = readsErr;
             if (all.screenTiles && !po.screenTiles) t.tileRefused = tilesErr;
             if (all.mipBias && !po.mipBias) t.biasWhy = biasErr;
@@ -527,12 +591,15 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         t.readsNotAtPos = p.readsNotAtPos;
         t.readsWhy = p.readsWhy;
         t.readsAt = p.readsAt;
+        t.skySamples = p.skySamples;
+        if (po.skyEye && !p.skyWhy.empty()) t.skyWhy = p.skyWhy;
     } else if (mipBias) {
         t.biasWhy = "no pixel shader";
     }
     t.biased = mipBias && t.biasWhy.empty();
     note_tiles(t, ps);
     note_reads(t, ps);
+    note_sky(t, ps, focusFlag);
     if (!cacheDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -540,9 +607,11 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         const std::string mk = screenMasks ? masks_text(t) : std::string();
         const std::string bk =
             t.biased ? "biased " + std::to_string(t.biasedSamples) + "\n" : "without " + t.biasWhy + "\n";
-        const std::string tk = tiles_text(t), rk = reads_text(t);
+        const std::string tk = tiles_text(t), rk = reads_text(t), sk = sky_text(t);
         if ((tiles_asked() && !write_file(dir / (key + ".tiles.txt"), std::vector<uint8_t>(tk.begin(), tk.end()))) ||
             (tiles_asked() && !write_file(dir / (key + ".reads.txt"), std::vector<uint8_t>(rk.begin(), rk.end()))) ||
+            (sky_eye_rule_asked() &&
+             !write_file(dir / (key + ".sky.txt"), std::vector<uint8_t>(sk.begin(), sk.end()))) ||
             (screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
             (mipBias && !write_file(dir / (key + ".bias.txt"), std::vector<uint8_t>(bk.begin(), bk.end()))) ||
             !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))
@@ -881,6 +950,7 @@ bool session(ID3D12Device* d, ID3D12CommandQueue* q) {
         aa_reset_for(d);
     }
     if (opts.screenMasks) masks_reset_for(d);
+    if (sky_eye_log_on()) sky_eye_reset_for(d);  // (the sky's measuring: its objects are a device's)
     if (!hooked.load() || !d) return false;
     live_mirror_reset_for(d);  // (the mirror pass's objects are a device's)
     focus_hold_session();      // (the mod's reading of the size to come is a session's)

@@ -9,6 +9,7 @@
 #include "multiview/ghost_mask_cache.h"
 #include "multiview/service.h"
 #include "multiview/leave_out_logic.h"
+#include "multiview/sky_eye_logic.h"
 #include "crash_print.h"
 
 int sim_qvfr_test_failures = 0;  // (test_util.h, SIM_QVFR_TEST_SHARED_COUNT: the one count of all the files)
@@ -93,6 +94,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     placement_checks();
     root_checks();
     leave_out_logic_checks();
+    sky_eye_logic_checks();
     if (!dxil::dxc_load().compiler) {
         std::puts("note no dxcompiler.dll (SIM_QVFR_DXC_DIR or the Windows SDK): the service run skipped");
         return test_result();

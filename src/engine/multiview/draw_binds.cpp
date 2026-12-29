@@ -16,6 +16,7 @@
 #include "engine/multiview/census.h"
 #include "engine/multiview/state_hooks.h"
 #include "engine/multiview/live_mirror.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -613,6 +614,8 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
     if (ghostProbeOn.load(std::memory_order_relaxed) || s.flagsPass) ghost_draw(l, s);
     if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
     if (s.stereo && aa_auto()) proj_capture(l, s);
+    if (s.stereo && skyDrawsN.load(std::memory_order_relaxed)) sky_eye_draw(l, s);  // (the sky's eye rows copied)
+    if (s.stereo && skyFogsN.load(std::memory_order_relaxed)) sky_fog_draw(l, s);   // (the log's haze rows copied)
     if (!s.stereo) {
         if (s.roomTargets) {
             bump(kPerEyeDraws);
@@ -686,6 +689,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
         ReleaseSRWLockShared(&twinLock);
         s.splitTwin = t ? t->flagPso.load(std::memory_order_acquire) : nullptr;
         s.splitTwinUav = s.splitTwin ? t->writesUav : -1;  // (written before flagPso was published)
+        s.splitTwinSky = s.splitTwin && t->flagSky > 0;
         if (flagsOnly) {
             s.flagsSplit = s.splitTwin != nullptr;
             s.flagsTwinRecord = t != nullptr;

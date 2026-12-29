@@ -6,6 +6,8 @@
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/leave_out.h"
+#include "engine/multiview/pipelines.h"
+#include "engine/multiview/sky_eye.h"
 #include "engine/twin_boost.h"
 #include "games/game_notice.h"
 #include "lang.h"
@@ -316,6 +318,7 @@ void make_flag_twin(Job& job) {
     AcquireSRWLockExclusive(&twinLock);
     if (const auto it = twins.find(job.game); it != twins.end() && it->second == job.twin) {
         job.twin->writesUav = vsUav == 1 || psUav == 1 ? 1 : vsUav == 0 && psUav == 0 ? 0 : -1;
+        job.twin->flagSky = f.skySamples;  // (split draws: their eyes by this twin too, sky eye fix)
         job.twin->flagPso.store(pso, std::memory_order_release);
         published = true;
     }
@@ -436,6 +439,8 @@ void make_twin_now(Job& job) {
     }
     bump(job.perEye ? kPerEyeTwins : kTwinsMade);
     if (s.fromCache && !job.perEye) bump(kTwinsFromCache);
+    // (the sky's measuring: its shaders read on the packing worker, never here: this may be the game's thread)
+    if (!job.perEye && sky_eye_log_on()) sky_draw_queue(job.game, job.twin, job.vs, job.ps);
     if (say(job.perEye ? kSayPerEyeTwin : kSayTwin, 24))
         logf("d3d12 multiview: pipeline %p: %s %p ready (%s; pixel shader %s; %u per-instance step rate(s) doubled)",
              static_cast<void*>(job.game), job.perEye ? "per-eye twin" : "twin", static_cast<void*>(pso),

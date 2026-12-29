@@ -6,6 +6,7 @@
 #include "engine/multiview/rooms.h"
 #include "engine/multiview/view_records.h"
 #include "engine/multiview/twins.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -199,6 +200,8 @@ void msaa_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code
     msaa_pipe_set(pso, p);
 }
 void packing_check(const PackingWork& w) {
+    if (w.twin)
+        return sky_draw_check(static_cast<ID3D12PipelineState*>(const_cast<void*>(w.pso)), w.twin, *w.vs, *w.ps);
     uint64_t h = 14695981039346656037ull;
     for (uint8_t b : *w.cs) h = (h ^ b) * 1099511628211ull;
     std::string disassembly;
@@ -210,6 +213,7 @@ void packing_check(const PackingWork& w) {
     if (w.cull && cull_claim(w.pso, w.cullSeq)) cull_check(w.pso, h, ir_of);
     if (w.masks) mask_compute_check(w.pso, h, *w.cs, ir_of);
     if (w.msaa) msaa_check(w.pso, h, *w.cs, ir_of);
+    if (w.sky) sky_grid_check(w.pso, h, *w.cs, ir_of);
     if (!w.aa) return;
     std::shared_ptr<const PackingPass> found;
     bool cached = false;
@@ -245,8 +249,18 @@ void packing_check(const PackingWork& w) {
     }
     packingChecked.fetch_add(1);
 }
+void packing_push(PackingWork&& work);  // (below)
+void sky_draw_queue(ID3D12PipelineState* pso, std::shared_ptr<Twin> twin, const std::vector<uint8_t>& vs,
+                    const std::vector<uint8_t>& ps) {
+    if (vs.empty() || ps.empty()) return;
+    PackingWork w{pso, nullptr, false};
+    w.twin = std::move(twin);
+    w.vs = std::make_shared<const std::vector<uint8_t>>(vs);
+    w.ps = std::make_shared<const std::vector<uint8_t>>(ps);
+    packing_push(std::move(w));
+}
 void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bool cull, bool masks = false,
-                   bool msaa = false) {
+                   bool msaa = false, bool sky = false) {
     if (!cs.pShaderBytecode || !cs.BytecodeLength) return;
     {
         AcquireSRWLockExclusive(&packingLock);  // (a pipeline made again at an old address: not the old one)
@@ -260,9 +274,13 @@ void packing_queue(const void* pso, const D3D12_SHADER_BYTECODE& cs, bool aa, bo
     // the dispatch)
     const uint64_t seq = cull ? cull_pend(pso, bytes) : 0;
     const bool deferred = cull && cull_deferred();
-    if (deferred && !aa && !masks && !msaa) return;
+    if (deferred && !aa && !masks && !msaa && !sky) return;
+    PackingWork w{pso, std::move(bytes), aa, cull && !deferred, masks, msaa, seq, sky};
+    packing_push(std::move(w));
+}
+void packing_push(PackingWork&& work) {
     std::lock_guard<std::mutex> lock(packingQueueLock);
-    packingQueue.push_back({pso, std::move(bytes), aa, cull && !deferred, masks, msaa, seq});
+    packingQueue.push_back(std::move(work));
     if (!packingWorker) {
         packingWorker = true;
         std::thread([] {
@@ -312,8 +330,12 @@ void note_compute(void* object, const D3D12_SHADER_BYTECODE& cs) {
                 "Texture2DMS is found there)");
     }
     if (object && !ownCalls) msaa_pipe_set(object, nullptr);
-    if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks || msaa))
-        packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks, msaa);
+    // (the sky eye fix: every compute shader read for a grid of view rays; one made again at an old address isn't it)
+    // (only with ace_multiview_sky_eye_log=1: else nothing read for it, the queue as before)
+    if (object && !ownCalls) sky_grid_forget(object);
+    const bool sky = sky_eye_log_on();
+    if (object && !ownCalls && (aa_auto() || cullOn || opts.screenMasks || msaa || sky))
+        packing_queue(object, cs, aa_auto(), cullOn, opts.screenMasks, msaa, sky);
     if (!object || ownCalls || !(opts.stages & kStagePost)) return;
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     {  // (the logs name a compute pipeline by its CS, however it was made: a stream's or a library's too)
