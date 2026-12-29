@@ -1,5 +1,4 @@
 // The state hooks patched in on demand, the table, copy, resolve and descriptor heap hooks, and the census readouts.
-#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/state_hooks.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
@@ -181,7 +180,6 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
         live_image_copied_tag(l, state_of(l), dst);       // (by a launch-size list: the image's live tag cleared)
     }
     if (!ownCalls && dst && dst->pResource && aa_auto()) note_any_write(state_of(l), dst->pResource);
-    if (dst) mvv_wrote(dst->pResource, l, "a region copy into it");  // ([experiment] framegen_msaa_vectors)
     if (!ownCalls && dst && dst->pResource && mask_writers_on())
         mask_writer_seen(l, state_of(l), dst->pResource, "a copy (CopyTextureRegion)", nullptr, false);
     if (!ownCalls && opts.census && dst && src && dst->pResource && src->pResource) {
@@ -342,7 +340,6 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     grp_flush(l, kGrpResolve);
     if (opts.liveEyes) live_image_written_tag(dst, kTagResolve, "a resolve into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
-    mvv_wrote(dst, l, "a resolve into it");  // ([experiment] framegen_msaa_vectors)
     if (mask_writers_on()) mask_writer_seen(l, state_of(l), dst, "a resolve (ResolveSubresource)", nullptr, false);
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)

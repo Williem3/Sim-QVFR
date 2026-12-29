@@ -29,6 +29,25 @@ RWByteAddressBuffer o : register(u0);
     if (i < n) o.Store4(at + 16 + i * 16, asuint(g[i]));
 })";
 
+// At the game's resolve, on its list after the rows pass: the eye's part of the depth room (slice 0, mip 0) into our
+// copy, the eye by the resolve's own viewport row (its offset; the eye's size from b1). b1: row | component << 8, w, h.
+inline constexpr char kMvvCopyCs[] = R"(
+cbuffer G : register(b0) { float4 g[32]; };
+cbuffer K : register(b1) { uint rowComp; uint w; uint h; uint pad_; };
+Texture2DArray<float> depthIn : register(t0);
+RWTexture2D<float> copyOut : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= w || id.y >= h) return;
+    const float4 vp = g[rowComp & 255];
+    const uint comp = (rowComp >> 8) & 3;
+    const float2 offset = comp == 0 ? vp.xy : (comp == 1 ? vp.yz : vp.zw);
+    const int2 p = int2(offset) + int2(id.xy);
+    uint cw, ch;
+    copyOut.GetDimensions(cw, ch);
+    if (p.x < 0 || p.y < 0 || p.x >= (int)cw || p.y >= (int)ch) return;
+    copyOut[p] = depthIn.Load(int4(p, 0, 0));
+})";
+
 // At the frame's end, on our list: an eye's vectors (render px towards the frame before) and depth into the frame
 // generator's ring, and the proof's verdict (u2 at eye x 32: 1 proven, else the reasons' bits; the worst term; the
 // stamps found; then the jitter's verdict, logic_msaa_vectors.h kMvvJitter*, and the change the matrices carry, px).

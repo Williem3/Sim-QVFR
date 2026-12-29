@@ -3240,8 +3240,10 @@ Found offline (2026-12-29) in the core's `[experiment] framegen_msaa_vectors`; n
   may run after ours)` on every frame.
 - **Cause:** in the core: the state of the depth texture came from the list that closed last, whose "submitted" mark
   no submission ever set, so every frame was refused.
-- **Fix:** in the core: the state comes from the queue's book (what the game's submitted lists left there), looked at
-  again under the queue's submission lock right before our list goes.
+- **Fix:** in the core: no state of the game's texture is needed at the frame's end at all. Right after the game's
+  resolve, in its own list (where the resolve has just read the depth), the core copies the depth into a texture of
+  its own; the frame's vectors read that copy, made only when the list holding it was submitted once, before ours.
+  Later writes of the game's depth (a pass with an unbounded UAV range, say) can't reach the vectors.
 
 ## 12. When working on this as an agent
 

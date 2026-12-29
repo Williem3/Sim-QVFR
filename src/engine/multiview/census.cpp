@@ -394,7 +394,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         census_samples_say(s, groups);     // (its reads and writes with their sample counts, once a shader)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
     if (mvl_on()) mvl_resolve(l, s);       // ([experiment] ace_msaa_vectors_log: at a recognised resolve)
-    if (mvv_on()) mvv_dispatch_after(l, s, groups), mvv_resolve(l, s);  // ([experiment] framegen_msaa_vectors)
+    if (mvv_on()) mvv_resolve(l, s);  // ([experiment] framegen_msaa_vectors: our rows and depth copy after it)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     if (depthFillOwnList.load(std::memory_order_relaxed)) depth_fill_own_list(l, s);  // (MSAA: the fill in its writer)
     live_resolve_after(l, s);  // (live eyes: the game's MSAA resolve's output cleared outside the region)
@@ -508,7 +508,6 @@ void STDMETHODCALLTYPE clearUavFloatHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g,
     if (!ownCalls && r) {
         const AaStateClock clock;
         note_any_write(state_of(l), r);
-        mvv_wrote(r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewFloat)");
         if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
         if (flags_uav_clear(l, r, kClearUavFloat, n, rects, [&] { clearUavFloatOriginal(l, g, c, r, v, 0, nullptr); }))
@@ -522,7 +521,6 @@ void STDMETHODCALLTYPE clearUavUintHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g, 
     if (!ownCalls && r) {
         const AaStateClock clock;
         note_any_write(state_of(l), r);
-        mvv_wrote(r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewUint)");
         if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
         if (flags_uav_clear(l, r, kClearUavUint, n, rects, [&] { clearUavUintOriginal(l, g, c, r, v, 0, nullptr); }))

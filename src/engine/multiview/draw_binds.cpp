@@ -1,6 +1,5 @@
 // A draw's setup: viewports, scissors, render targets and clears as the game sets them, and the focus pass before a
 // draw.
-#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/draw_binds.h"
 #include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/core.h"
@@ -349,8 +348,6 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         s.roomRts = static_cast<uint8_t>(room - (depthRoom ? 1 : 0));
         if (mvl_on())  // ([experiment] ace_msaa_vectors_log: a fmt 35 room's writers named)
             for (uint32_t i = 0; i < s.targetRoomsN; ++i) mvl_room_bound(s, s.targetRooms[i], 0);
-        for (uint32_t i = 0; mvv_on() && i < s.targetRoomsN; ++i)
-            mvv_wrote(s.targetRooms[i], l, "bound as a render target or depth");  // (a target: written)
         s.roomDepth = depthRoom;
         s.otherRts = static_cast<uint8_t>(other);
     }
@@ -473,7 +470,6 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         flags_rect_clear(l, h, c, n, r);
     if (!ownCalls && aa_auto())
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
-    if (mvv_on()) mvv_wrote(aa_target_of(h), l, "a render target clear");  // ([experiment] framegen_msaa_vectors)
     if (!ownCalls && mask_writers_on())
         mask_writer_seen(l, state_of(l), mask_writer_view(h), "a render target clear", nullptr, false);
     View v;
@@ -513,7 +509,6 @@ void STDMETHODCALLTYPE clearDsvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, D3D1
         flags_dsv_clear(l, h, f, depth, stencil, n, r);
     if (!ownCalls && aa_auto())
         if (ID3D12Resource* t = aa_target_of(h)) note_any_write(state_of(l), t);
-    if (mvv_on()) mvv_wrote(aa_target_of(h), l, "a depth clear");  // ([experiment] framegen_msaa_vectors)
     View v;
     if (!ownCalls && is_active() && view_of(h, v) && v.depth) {
         if (!slice1_kept(state_of(l))) {  // (the GPU profile's P2 or the ghost bisect: slice 1 not kept)

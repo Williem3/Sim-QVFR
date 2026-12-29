@@ -230,18 +230,22 @@ void vector_check_checks() {
 // ---------------------------------------------------------------- [experiment] framegen_msaa_vectors on WARP
 // The core's own path through its hooks (engine/multiview/msaa_vectors.cpp; recon: framegen/ace-msaa-vectors): a game
 // MSAA resolve (the structure dxil::msaa_resolve_shape takes) recognised by the worker, recorded each frame on one
-// thread while another thread's list moves the depth room by barriers, both submitted late in one call, then the
-// layer's xrEndFrame call. Gates: frames made from the queue's book and handed, their vectors right at each of our
-// three list slots (the product's own root signature and heap at slots 1 and 2), no debug layer error; frame
-// generation off makes nothing; a game list that moves the room while ours is recorded refuses the frame, and one
-// submitted once our check is done waits for ours. Controls: the closed-list path refuses the same room; frame
-// generation back on records again; the last check off, and the submissions not ordered, give a wrong barrier.
+// thread (the depth filled before it) while another thread's list moves the depth room by barriers, both submitted late
+// in one call, then the layer's xrEndFrame call. Gates: frames made and handed, their vectors right at each of our
+// three list slots (the product's own root signature and heap at slots 1 and 2), no debug layer error; steady; frame
+// generation off makes nothing; a game dispatch with an unbounded UAV range overwriting the depth after the resolve
+// leaves the vectors right (our copy); the resolve's list not submitted by the frame's end, or submitted twice: no
+// frame. Controls: a frame without its resolve isn't made; frame generation back on records again; our list reading
+// the depth room itself gives wrong vectors.
 namespace pf {
 
 using Microsoft::WRL::ComPtr;
 namespace fw = simqvfr::layer::framegen_paced::warp;
 
 constexpr uint32_t kEye = 64, kAtlas = 2 * kEye;
+// The depth room rests where ACE leaves it: readable by every shader (a resolve reads it without a barrier).
+constexpr D3D12_RESOURCE_STATES kRest = static_cast<D3D12_RESOURCE_STATES>(
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 constexpr float kNear = 0.1f;
 const float kTan[4] = {-1.0f, 0.9f, 0.85f, -1.0f};
 
@@ -351,11 +355,12 @@ struct Game {
     ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
     ComPtr<ID3D12InfoQueue> iq;
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso;
+    ComPtr<ID3D12RootSignature> root, wipeRoot;
+    ComPtr<ID3D12PipelineState> pso, wipePso;
     ComPtr<ID3D12Resource> scene, room, history, output, scratch, cb, up;
     ComPtr<ID3D12DescriptorHeap> heap;
     uint8_t* cbMapped = nullptr;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depthFp{};
     ComPtr<ID3D12CommandAllocator> al[4];
     ComPtr<ID3D12GraphicsCommandList> l[4];  // 0 the resolve's, 1 the barrier thread's, 2 a list of the main thread's
     void wait() {
@@ -387,14 +392,6 @@ struct Game {
         D3D12_RESOURCE_BARRIER x{};
         x.Transition = {room.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
         l[i]->ResourceBarrier(1, &x);
-    }
-    // A game list of its own that only moves the depth room (`from` -> `to`), submitted at once.
-    void move_room(int i, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-        reset(i);
-        barrier(i, from, to);
-        l[i]->Close();
-        ID3D12CommandList* lists[] = {l[i].Get()};
-        q->ExecuteCommandLists(1, lists);
     }
 };
 
@@ -450,7 +447,7 @@ bool make(Game& g) {
     const D3D12_RESOURCE_FLAGS rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (!tex(DXGI_FORMAT_R16G16B16A16_FLOAT, kAtlas, 1, 4, rt, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
              g.scene) ||
-        !tex(DXGI_FORMAT_R32_FLOAT, kAtlas, 2, 1, rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g.room) ||
+        !tex(DXGI_FORMAT_R32_FLOAT, kAtlas, 2, 1, rt | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kRest, g.room) ||
         !tex(DXGI_FORMAT_R16G16B16A16_FLOAT, kAtlas, 1, 1, D3D12_RESOURCE_FLAG_NONE,
              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.history) ||
         !tex(DXGI_FORMAT_R16G16B16A16_FLOAT, kAtlas, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -465,7 +462,7 @@ bool make(Game& g) {
     };
     if (!buffer(4096, g.cb) || !buffer(65536, g.up)) return false;
     g.cb->Map(0, nullptr, reinterpret_cast<void**>(&g.cbMapped));
-    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4,
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     g.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap));
     const UINT step = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -488,6 +485,34 @@ bool make(Game& g) {
     uv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     g.dev->CreateUnorderedAccessView(g.output.Get(), nullptr, &uv, c);
+    c.ptr += step;  // (slot 4: the depth room's mip 0 as a UAV, for the game's pass with an unbounded UAV range)
+    uv.Format = DXGI_FORMAT_R32_FLOAT;
+    g.dev->CreateUnorderedAccessView(g.room.Get(), nullptr, &uv, c);
+    {  // a game pass after the resolve writing the depth through an unbounded UAV range (its writes not all known)
+        constexpr char kWipeCs[] = R"(
+cbuffer K : register(b0) { uint idx; };
+RWTexture2D<float> u[] : register(u0, space0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { u[idx][id.xy] = 0.001; })";
+        D3D12_DESCRIPTOR_RANGE r{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UINT_MAX, 0, 0, 0};
+        D3D12_ROOT_PARAMETER p[2] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[0].Constants = {0, 0, 1};
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[1].DescriptorTable = {1, &r};
+        const D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> blob, er;
+        std::string e2;
+        const std::vector<uint8_t> cs =
+            simqvfr::dxil::compile_hlsl(kWipeCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &e2);
+        if (cs.empty() || FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &er)) ||
+            FAILED(g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                              IID_PPV_ARGS(&g.wipeRoot))))
+            return std::printf("     the wipe pass didn't compile: %s\n", e2.c_str()), false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = g.wipeRoot.Get();
+        pd.CS = {cs.data(), cs.size()};
+        if (FAILED(g.dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.wipePso)))) return false;
+    }
     // The depth room's mip 0: near / metres (both eyes side by side).
     const D3D12_RESOURCE_DESC rd = g.room->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
@@ -500,14 +525,15 @@ bool make(Game& g) {
             std::memcpy(m + y * fp.Footprint.RowPitch + x * 4, &d, 4);
         }
     g.up->Unmap(0, nullptr);
+    g.depthFp = fp;
     g.reset(2);
-    g.barrier(2, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    g.barrier(2, kRest, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst{g.room.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, src{};
     src.pResource = g.up.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint = fp;
     g.l[2]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    g.barrier(2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    g.barrier(2, D3D12_RESOURCE_STATE_COPY_DEST, kRest);
     g.l[2]->Close();
     ID3D12CommandList* lists[] = {g.l[2].Get()};
     g.q->ExecuteCommandLists(1, lists);
@@ -518,7 +544,8 @@ bool make(Game& g) {
 // One frame f as the game makes it: the resolve recorded on one thread, a list moving the depth room by barriers
 // (PS -> COPY_SOURCE, a copy out, back) on another at the same time, both submitted late in one call; then the
 // layer's end of frame (the poses), the GPU waited for, the next frame's geometry.
-void frame(Game& g, int f) {
+enum class Submit { kLate, kAfterEnd, kTwice };
+void frame(Game& g, int f, bool wipe = false, Submit submit = Submit::kLate) {
     const D4 now = view_projection(camera(f)), was = view_projection(camera(f - 1)), inv = inverse(now);
     for (int e = 0; e < 2; ++e) {
         float r[16][4] = {};
@@ -536,32 +563,56 @@ void frame(Game& g, int f) {
         g.reset(0);
         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
         g.l[0]->SetDescriptorHeaps(1, heaps);
+        // (the game's depth for this frame first, then its resolve reading it as it rests)
+        g.barrier(0, kRest, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dst{g.room.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, src{};
+        src.pResource = g.up.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = g.depthFp;
+        g.l[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        g.barrier(0, D3D12_RESOURCE_STATE_COPY_DEST, kRest);
         g.l[0]->SetComputeRootSignature(g.root.Get());
         g.l[0]->SetPipelineState(g.pso.Get());
-        g.barrier(0, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         for (int e = 0; e < 2; ++e) {
             const UINT64 at = static_cast<UINT64>((f % 2) * 2 + e) * 256;
             g.l[0]->SetComputeRootConstantBufferView(0, g.cb->GetGPUVirtualAddress() + at);
             g.l[0]->SetComputeRootDescriptorTable(1, g.heap->GetGPUDescriptorHandleForHeapStart());
             g.l[0]->Dispatch(kEye / 8, kEye / 8, 1);
         }
-        g.barrier(0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (wipe) {  // (after the resolve: the depth overwritten through the unbounded range, far away)
+            g.barrier(0, kRest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            g.l[0]->SetComputeRootSignature(g.wipeRoot.Get());
+            g.l[0]->SetPipelineState(g.wipePso.Get());
+            g.l[0]->SetComputeRoot32BitConstant(0, 0, 0);
+            D3D12_GPU_DESCRIPTOR_HANDLE h = g.heap->GetGPUDescriptorHandleForHeapStart();
+            h.ptr += 4ull * g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.l[0]->SetComputeRootDescriptorTable(1, h);
+            g.l[0]->Dispatch(kAtlas / 8, kEye / 8, 1);
+            g.barrier(0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRest);
+        }
         g.l[0]->Close();
     });
     std::thread mover([&] {
         g.reset(1);
-        g.barrier(1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.barrier(1, kRest, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION dst{g.scratch.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
             src{g.room.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         const D3D12_BOX box{0, 0, 0, kEye, kEye, 1};
         g.l[1]->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-        g.barrier(1, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        g.barrier(1, D3D12_RESOURCE_STATE_COPY_SOURCE, kRest);
         g.l[1]->Close();
     });
     resolve.join();
     mover.join();
     ID3D12CommandList* lists[] = {g.l[0].Get(), g.l[1].Get()};
-    g.q->ExecuteCommandLists(2, lists);
+    if (submit == Submit::kAfterEnd)
+        g.q->ExecuteCommandLists(1, lists + 1);
+    else
+        g.q->ExecuteCommandLists(2, lists);
+    if (submit == Submit::kTwice) {  // (the resolve's list once more, after the first call ran)
+        g.wait();
+        g.q->ExecuteCommandLists(1, lists);
+    }
     mv::MsaaVectorsEye eyes[2];
     for (int e = 0; e < 2; ++e) {
         const fw::Pose p = camera(f);
@@ -570,6 +621,7 @@ void frame(Game& g, int f) {
         std::memcpy(eyes[e].tan, kTan, sizeof(kTan));
     }
     mv::msaa_vectors_frame(eyes);
+    if (submit == Submit::kAfterEnd) g.q->ExecuteCommandLists(1, lists);
     g.wait();
     mv::Geometry geo;
     geo.box = 0.5;
@@ -619,39 +671,6 @@ double vectors_off(Game& g, int f) {
         }
     back->Unmap(0, nullptr);
     return worst;
-}
-
-struct Seam {
-    Game* g = nullptr;
-    int mode = 0;  // 1: a game list moves the room before our lock (where 0); 2: one is submitted after our check
-    std::thread late;
-    std::atomic<bool> lateDone{false};
-    bool doneDuringHold = false;
-};
-void seam(int where, void* ctx) {
-    Seam& s = *static_cast<Seam*>(ctx);
-    if (s.mode == 1 && where == 0) s.g->move_room(2, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (s.mode == 2 && where == 1) {
-        s.late = std::thread([&s] {
-            s.g->move_room(2, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            s.lateDone.store(true);
-        });
-        Sleep(200);  // (ordered, it waits for ours: not done in this time)
-        s.doneDuringHold = s.lateDone.load();
-    }
-}
-// Frame f with the seam in `mode`; the room put back to PS after; the counts' change and the reason.
-mv::MsaaVectorsTestCounts seamed_frame(Game& g, Seam& s, int f, int mode) {
-    s.mode = mode, s.lateDone.store(false), s.doneDuringHold = false;
-    mv::msaa_vectors_seam_for_tests(seam, &s);
-    frame(g, f);
-    mv::msaa_vectors_seam_for_tests(nullptr, nullptr);
-    if (s.late.joinable()) s.late.join();
-    g.wait();  // (list 2 ran before its allocator is reset)
-    g.move_room(2, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    g.wait();
-    return mv::msaa_vectors_counts_for_tests();
 }
 
 void preflight() {
@@ -714,7 +733,7 @@ void preflight() {
         static_cast<unsigned long long>(c.jitter[mv::kMvvJitterNone]), setupErrors, frameErrors,
         made ? "PASS" : "CHECK");
     std::printf("msaa vectors preflight: not made by reason: %s\n", c.notMadeReasons.c_str());
-    check(made, "msaa vectors preflight: frames made from the book, handed, right at list slots 0, 1 and 2");
+    check(made, "msaa vectors preflight: frames made, handed, right at list slots 0, 1 and 2");
     // Steady: after the first hand, every frame made and handed. Control: a frame without its resolve isn't made.
     {
         constexpr int kSteady = 20;
@@ -749,17 +768,6 @@ void preflight() {
         check(steady && refused, "msaa vectors preflight: steady, every frame made and handed");
         for (int i = 0; i < 6; ++i) frame(g, f++);  // (a proof streak again)
     }
-    // The state from the queue's book; the closed-list path (ClosedState never marked submitted) refuses it.
-    const char* book = mv::msaa_vectors_book_why_for_tests(g.room.Get(), g.q.Get());
-    const char* other = mv::msaa_vectors_book_why_for_tests(g.room.Get(), g.other.Get());
-    const char* closed = mv::msaa_vectors_closed_why_for_tests(g.room.Get(), g.l[0].Get());
-    std::printf("msaa vectors gate book: the depth room's state on our queue: %s -> %s\n", book ? book : "taken",
-                !book ? "PASS" : "CHECK");
-    std::printf(
-        "msaa vectors gate book control: on a queue nothing was submitted to: %s; the closed-list path for the "
-        "resolve's list: %s -> %s\n",
-        other ? other : "taken", closed ? closed : "taken", other && closed ? "FAIL as it must" : "CHECK");
-    check(!book && other && closed, "msaa vectors: the book takes the room's state, the closed-list path doesn't");
     // Frame generation off: nothing recorded or made. Control: back on, the resolve's rows are recorded again.
     mv::set_framegen_for_tests(false);
     const mv::MsaaVectorsTestCounts before = mv::msaa_vectors_counts_for_tests();
@@ -777,57 +785,68 @@ void preflight() {
                 static_cast<unsigned long long>(on.captures - off.captures),
                 on.captures > off.captures ? "FAIL as it must" : "CHECK");
     check(quiet && on.captures > off.captures, "msaa vectors: frame generation off makes nothing");
-    for (int i = 0; i < 6; ++i) frame(g, f++);  // (the book trusted again, a proof streak)
+    for (int i = 0; i < 6; ++i) frame(g, f++);  // (a proof streak again)
     g.errors("framegen off");
-    // The race: a game list moves the room after ours is recorded, before our lock: refused, no wrong barrier. One
-    // submitted on another thread after our check: it waits for ours (not done while we hold), ours is right.
-    Seam s;
-    s.g = &g;
-    const mv::MsaaVectorsTestCounts r0 = mv::msaa_vectors_counts_for_tests();
-    const mv::MsaaVectorsTestCounts r1 = seamed_frame(g, s, f++, 1);
-    const int e1 = g.errors("moved before our lock");
-    const bool refused = r1.made == r0.made && r1.notMade > r0.notMade && r1.lastNotMade &&
-                         std::strstr(r1.lastNotMade, "moved the depth room") && !e1;
-    std::printf("msaa vectors gate race before the lock: made +%llu, not made +%llu (%s), debug layer errors %d -> %s\n",
-                static_cast<unsigned long long>(r1.made - r0.made),
-                static_cast<unsigned long long>(r1.notMade - r0.notMade), r1.lastNotMade ? r1.lastNotMade : "none",
-                e1, refused ? "PASS" : "CHECK");
-    check(refused, "msaa vectors: a game list moving the room while ours is recorded refuses the frame");
-    for (int i = 0; i < 2; ++i) frame(g, f++);
-    const mv::MsaaVectorsTestCounts r2 = mv::msaa_vectors_counts_for_tests();
-    const mv::MsaaVectorsTestCounts r3 = seamed_frame(g, s, f++, 2);
-    const int e2 = g.errors("submitted after our check");
-    const bool waited = r3.made == r2.made + 1 && !s.doneDuringHold && !e2;
-    std::printf(
-        "msaa vectors gate race after the check: made +%llu, the game's submission done while ours held its lock=%d, "
-        "debug layer errors %d -> %s\n",
-        static_cast<unsigned long long>(r3.made - r2.made), s.doneDuringHold ? 1 : 0, e2, waited ? "PASS" : "CHECK");
-    check(waited, "msaa vectors: a game submission after our check waits for ours");
-    // Controls (last: they leave the debug layer's view of the room wrong).
-    for (int i = 0; i < 2; ++i) frame(g, f++);
-    mv::msaa_vectors_no_order_for_tests(true);
-    seamed_frame(g, s, f++, 2);
-    mv::msaa_vectors_no_order_for_tests(false);
-    const bool notWaited = s.doneDuringHold;
-    const int ce2 = g.errors("control: not ordered");
-    std::printf(
-        "msaa vectors gate race after the check control: not ordered, the game's submission done while ours held=%d, "
-        "debug layer errors %d -> %s\n",
-        notWaited ? 1 : 0, ce2, notWaited && ce2 > 0 ? "FAIL as it must" : "CHECK");
-    for (int i = 0; i < 2; ++i) frame(g, f++);
-    g.errors("between the controls");
-    mv::msaa_vectors_late_check_off_for_tests(true);
-    const mv::MsaaVectorsTestCounts k0 = mv::msaa_vectors_counts_for_tests();
-    const mv::MsaaVectorsTestCounts k1 = seamed_frame(g, s, f++, 1);
-    mv::msaa_vectors_late_check_off_for_tests(false);
-    const int ce1 = g.errors("control: no last check");
-    std::printf(
-        "msaa vectors gate race before the lock control: the last check off: made +%llu, debug layer errors %d -> "
-        "%s\n",
-        static_cast<unsigned long long>(k1.made - k0.made), ce1,
-        k1.made > k0.made && ce1 > 0 ? "FAIL as it must" : "CHECK");
-    check(notWaited && ce2 > 0 && k1.made > k0.made && ce1 > 0,
-          "msaa vectors: without the order or the last check, a wrong barrier (the controls)");
+    // A game pass with an unbounded UAV range overwriting the depth after the resolve, in its list: our copy was taken
+    // before it, the vectors stay right. Control: our list reading the depth room itself gets the overwritten depth.
+    {
+        double off = 0;
+        uint64_t handed = mv::msaa_vectors_counts_for_tests().handed;
+        int checked = 0;
+        for (int i = 0; i < 6; ++i) {
+            frame(g, f, true);
+            const mv::MsaaVectorsTestCounts c1 = mv::msaa_vectors_counts_for_tests();
+            if (c1.handed > handed) off = std::max(off, vectors_off(g, f)), ++checked, handed = c1.handed;
+            ++f;
+        }
+        const int we = g.errors("overwritten after the resolve");
+        const bool right = checked >= 3 && off < 0.01 && !we;
+        std::printf(
+            "msaa vectors gate overwritten after the resolve: %d handed frames checked, worst vector error %.4f px, "
+            "debug layer errors %d -> %s\n",
+            checked, off, we, right ? "PASS" : "CHECK");
+        mv::msaa_vectors_read_room_for_tests(true);
+        double roomOff = 0;
+        for (int i = 0; i < 4; ++i) {
+            frame(g, f, true);
+            const mv::MsaaVectorsTestCounts c1 = mv::msaa_vectors_counts_for_tests();
+            if (c1.handed > handed) roomOff = std::max(roomOff, vectors_off(g, f)), handed = c1.handed;
+            ++f;
+        }
+        mv::msaa_vectors_read_room_for_tests(false);
+        std::printf(
+            "msaa vectors gate overwritten after the resolve control: our list reading the depth room itself: worst "
+            "vector error %.3f px -> %s\n",
+            roomOff, roomOff > 0.5 ? "FAIL as it must" : "CHECK");
+        check(right && roomOff > 0.5, "msaa vectors: a write of the depth after the resolve can't reach the vectors");
+        for (int i = 0; i < 2; ++i) frame(g, f++);
+    }
+    // The resolve's list submitted after the frame's end, or twice before it: no frame (stale or doubled depth).
+    {
+        const mv::MsaaVectorsTestCounts a0 = mv::msaa_vectors_counts_for_tests();
+        frame(g, f++, false, Submit::kAfterEnd);
+        const mv::MsaaVectorsTestCounts a1 = mv::msaa_vectors_counts_for_tests();
+        frame(g, f++, false, Submit::kTwice);
+        const mv::MsaaVectorsTestCounts a2 = mv::msaa_vectors_counts_for_tests();
+        for (int i = 0; i < 2; ++i) frame(g, f++);
+        const mv::MsaaVectorsTestCounts a3 = mv::msaa_vectors_counts_for_tests();
+        const int se = g.errors("submissions");
+        const bool late = a1.made == a0.made && a1.lastNotMade && std::strstr(a1.lastNotMade, "not submitted by");
+        const bool twice = a2.made == a1.made && a2.lastNotMade && std::strstr(a2.lastNotMade, "more than once");
+        std::printf(
+            "msaa vectors gate submissions: after the frame's end: made +%llu (%s); twice: made +%llu (%s); debug "
+            "layer errors %d -> %s\n",
+            static_cast<unsigned long long>(a1.made - a0.made), a1.lastNotMade ? a1.lastNotMade : "none",
+            static_cast<unsigned long long>(a2.made - a1.made), a2.lastNotMade ? a2.lastNotMade : "none", se,
+            late && twice && !se ? "PASS" : "CHECK");
+        std::printf("msaa vectors gate submissions control: submitted once, in time: 2 frames made +%llu -> %s\n",
+                    static_cast<unsigned long long>(a3.made - a2.made),
+                    a3.made - a2.made == 2 ? "FAIL as it must" : "CHECK");
+        check(late && twice && !se && a3.made - a2.made == 2,
+              "msaa vectors: the resolve's list submitted late or twice makes no frame");
+    }
+    const mv::MsaaVectorsTestCounts last = mv::msaa_vectors_counts_for_tests();
+    std::printf("msaa vectors preflight: not made by reason, since on: %s\n", last.notMadeReasons.c_str());
     g.wait();
 }
 

@@ -358,7 +358,6 @@ void final_from_copy(List* l, ID3D12Resource* dst, ID3D12Resource* src, D3D12_RE
 // itself starts it in the state an earlier one left: focus_source's carried state).
 SRWLOCK closedLock = SRWLOCK_INIT;
 std::atomic<uint64_t> aaSubmitSeq{0};
-uint64_t roomWritesLostSeq = 0;  // the last submission with a list whose room writes overflowed (closedLock)
 thread_local const StateBook* submitBook = nullptr;
 thread_local const void* submitQueue = nullptr;  // (aa_deferred: the queue our list goes on)
 thread_local const std::unordered_map<const void*, const void*>* submitLastQueue = nullptr;
@@ -397,7 +396,6 @@ void forget_book_entry(const void* r) {
     for (auto& [q, book] : queueBooks) book.forget(r);
     roomLastQueue.erase(r);
     roomWriteSeq.erase(r);
-    roomStateSeq.erase(r);
     ReleaseSRWLockExclusive(&closedLock);
 }
 void forget_closed(ID3D12Resource* r) {
@@ -406,7 +404,6 @@ void forget_closed(ID3D12Resource* r) {
     for (auto& [q, book] : queueBooks) book.forget(r);
     roomLastQueue.erase(r);
     roomWriteSeq.erase(r);
-    roomStateSeq.erase(r);
     ReleaseSRWLockExclusive(&closedLock);
     aa_forget_jobs(r);  // (work queued with it: dropped, never run on a freed room)
     forget_stage(r);
@@ -480,7 +477,6 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
     for (UINT i = 0; i < n; ++i) {
         listQueue[cmds[i]] = q;
         if (!st[i]) {  // (a list whose barriers we didn't follow may have moved any room: the book starts over)
-            if (mvv_on()) mvv_book_cleared(q, cmds[i]);
             book.s.clear();
             continue;
         }
@@ -488,9 +484,8 @@ void note_submitted_body(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const
         for (const auto& open : st[i]->splitOpen) book.forget(open.first);  // (a split barrier left open: unknown)
         const void* prev = nullptr;
         for (const auto& e : st[i]->states)
-            if (e.first.first != prev) roomLastQueue[prev = e.first.first] = q, roomStateSeq[prev] = seqs[i];
+            if (e.first.first != prev) roomLastQueue[prev = e.first.first] = q;
         for (ID3D12Resource* w : st[i]->roomWrites) roomWriteSeq[w] = seqs[i];
-        if (st[i]->roomWritesFull) roomWritesLostSeq = seqs[i];  // (its later writes not kept: any room may be one)
     }
     ReleaseSRWLockExclusive(&closedLock);
 }
@@ -499,7 +494,6 @@ void comp_forget_book(const void* t) {
     for (auto& [q, book] : queueBooks) book.forget(t);
     roomLastQueue.erase(t);
     roomWriteSeq.erase(t);
-    roomStateSeq.erase(t);
     ReleaseSRWLockExclusive(&closedLock);
 }
 // As closed_state, and whether that state is exact for `ours` (the list we record into): `why` null when it is
@@ -522,26 +516,6 @@ bool closed_state_exact(ID3D12Resource* r, UINT sub, const void* ours, D3D12_RES
     ReleaseSRWLockShared(&closedLock);
     why = c ? carried_state_refusal(rec, ourQueue) : "no closed list left it a state";
     return c != nullptr;
-}
-
-// A room's state on `q` from that queue's book (framegen_msaa_vectors' list, run there after the game's submitted
-// lists): ClosedState's `submitted` is never set by a submission, so a closed list's state can't say it ran first.
-bool queue_book_state(ID3D12Resource* r, UINT sub, const void* q, D3D12_RESOURCE_STATES& out, const char*& why,
-                      uint64_t& lastWrite, uint64_t& setSeq) {
-    const bool simultaneous = (real_desc(r).Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
-    uint32_t v = 0;
-    bool found = false, other = false;
-    AcquireSRWLockShared(&closedLock);
-    if (const auto b = queueBooks.find(q); b != queueBooks.end()) found = b->second.get(r, sub, v);
-    if (const auto it = roomLastQueue.find(r); it != roomLastQueue.end()) other = it->second != q;
-    const auto w = roomWriteSeq.find(r);
-    lastWrite = std::max(w == roomWriteSeq.end() ? 0 : w->second, roomWritesLostSeq);
-    const auto m = roomStateSeq.find(r);
-    setSeq = m == roomStateSeq.end() ? 0 : m->second;
-    ReleaseSRWLockShared(&closedLock);
-    why = book_refusal((opts.stages & kStagePost) != 0, found, v, simultaneous, other);
-    out = static_cast<D3D12_RESOURCE_STATES>(v);
-    return why == nullptr;
 }
 
 HRESULT STDMETHODCALLTYPE closeHook(List* l) {

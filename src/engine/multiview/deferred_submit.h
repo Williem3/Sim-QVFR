@@ -9,7 +9,6 @@ namespace impl {
 
 extern std::mutex submitLocksLock;
 extern std::unordered_map<const void*, std::unique_ptr<std::recursive_mutex>> submitLocks;
-std::recursive_mutex& submit_lock(const void* q);  // (a queue's: executeHook's ordered steps; never freed)
 void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* cmds);
 void STDMETHODCALLTYPE enhancedBarrierHook(ID3D12GraphicsCommandList7* l, UINT32 n, const D3D12_BARRIER_GROUP* groups);
 void STDMETHODCALLTYPE renderPassHook(ID3D12GraphicsCommandList4* l, UINT n,

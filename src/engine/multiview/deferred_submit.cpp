@@ -22,6 +22,7 @@
 #include "engine/multiview/post_prepare.h"
 #include "engine/multiview/final_pass.h"
 #include "engine/multiview/deferred_capture.h"
+#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/deferred_camera.h"
 #include "engine/multiview/live_mirror.h"
 #include "engine/multiview/live_gpu_time.h"
@@ -547,20 +548,10 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
         return executeOriginal(q, n, cmds);
     }
     std::vector<std::shared_ptr<const CompSet>> letGo;  // (focus textures: released as the hook returns, last)
-    // (focus_aa's triggers, framegen_msaa_vectors: the book's update, the game's call, our deferred list and our fence
-    // one step per queue, so two threads submitting on one queue never leave the book ahead of what ran; a
-    // submission that isn't ordered is counted in flight before the switches are read: msaa_vectors.h)
-    mvvUnordered.fetch_add(1);
-    const bool order = aa_auto() || mvv_orders_submits();
-    if (order) mvvUnordered.fetch_sub(1);  // (before the wait: one waiting for ours isn't in flight)
-    struct Unordered {
-        bool held;
-        ~Unordered() {
-            if (held) mvvUnordered.fetch_sub(1);
-        }
-    } unordered{!order};
+    // (focus_aa's triggers: the book's update, the game's call, our deferred list and our fence one step per queue,
+    // so two threads submitting on one queue never leave the book ahead of what ran)
     std::unique_lock<std::recursive_mutex> ordered;
-    if (order) ordered = std::unique_lock<std::recursive_mutex>(submit_lock(q));
+    if (aa_auto()) ordered = std::unique_lock<std::recursive_mutex>(submit_lock(q));
     note_submitted(q, n, cmds);  // (the states those lists' barriers leave: the queue's book, for our deferred list)
     live_mirror_submitted(q, n, cmds);  // (our mirror pass's textures: one queue only)
     lg_submitted(n, cmds);              // (live gpu time: their pairs read four frames on)
@@ -570,6 +561,7 @@ void STDMETHODCALLTYPE executeHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandL
     const auto run = [&] {
         // ([experiment] ace_multiview_live_patch_ahead: our list of patches before each list that recorded them)
         if (!live_ahead_submit(q, n, cmds)) executeOriginal(q, n, cmds);
+        if (mvv_on()) mvv_submitted(q, n, cmds);  // ([experiment] framegen_msaa_vectors: once the call returned)
         aa_deferred(q, n, cmds);
     };
     if (focusCullMode.load(std::memory_order_relaxed) == 1) cull_submitted(n, cmds);  // (stage 3's order check)
