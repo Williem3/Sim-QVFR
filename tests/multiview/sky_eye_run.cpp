@@ -6,6 +6,7 @@
 #include "multiview/sky_eye_logic.h"
 #include "multiview/logic_pure.h"
 #include "multiview/dlss_root_logic.h"
+#include "engine/d3d12_multiview_live_consts.h"
 
 namespace mv12test {
 
@@ -88,6 +89,7 @@ struct SkyRun {
     bool found = false;
     int lines = 0, linesAfter = 0;  // grid lines said over the run, and after the switch (`gridAfter`)
     std::vector<float> pixels;      // the eyes' target, slice 0, as drawn last
+    uint64_t ahead = 0, inPlace = 0;  // (`live`) the grid's patches gone ahead, in place
     int mapWrong = -1;              // (`second`) texels of the map the game's second dispatch didn't write right
     int heldWrong = -1;             // (`gap`) frames during and after the gap whose right-eye row wasn't a remap
 };
@@ -102,6 +104,9 @@ struct SkyOpts {
     bool paraboloid = false;    // a second dispatch of the grid's shader drawing its other map (its switch row 1)
     bool gap = false;           // the grid not dispatched for 10 frames half way (its rows read missing a while)
     bool otherTexture = false;  // the sky samples another texture than the grid's map at the eye's UV
+    // live eyes at 50% with a rule on the grid's constants: 1 patched in place, 2 ahead (patch ahead on); 3 in place,
+    // the rule on a value the grid reads (origin.x: the picture changes)
+    int live = 0;
 };
 // Frames of one setup: the grid made for `gridEye` (or none dispatched), the eyes `eyes`; at least 80 frames and
 // 2 s (the line says itself at most once a second; WARP draws a frame in a few ms), and as long again after a switch.
@@ -116,6 +121,24 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     if (cs.empty() || vs.empty() || ps.empty()) {
         std::printf("     sky: compile failed: %s\n", err.c_str());
         return out;
+    }
+    if (so.live) {  // (before the buffers: the grid's constants seen made, an upload heap's)
+        mv::live_eyes_for_tests(true);
+        mv::LiveRule rule;
+        rule.stage = mv::kLiveStageCs;
+        rule.shader = mv::live_hash(cs.data(), cs.size());
+        rule.reg = 1, rule.rows = 4, rule.row = 0;
+        rule.components = so.live == 3 ? 1 : 8;  // (p0: a padding the grid doesn't read; every row copied)
+        rule.op = mv::kLiveInvX;
+        mv::LiveRule known;  // (the sky's draw reviewed: nothing to change, so its pass keeps the region)
+        known.rows = 1, known.op = mv::kLiveKeep;
+        known.stage = mv::kLiveStageVs, known.shader = mv::live_hash(vs.data(), vs.size());
+        mv::LiveRule knownPs = known;
+        knownPs.stage = mv::kLiveStagePs, knownPs.shader = mv::live_hash(ps.data(), ps.size());
+        mv::set_live_constants({rule, known, knownPs});
+        mv::live_eyes_settle(1);
+        mv::set_eye_region(0.5, 0.5);
+        mv::set_live_patch_ahead(so.live == 2);
     }
     // The grid's root: its constants a root CBV (b1), its map a UAV table (u1). The sky's: its pass a root CBV (b1),
     // the map an SRV table (t0), a static sampler.
@@ -374,8 +397,18 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     }
     out.linesAfter = log_count(kGrid) - switched;
     out.lines = log_count(kGrid) - grid0;
-    mv::set_focus_textures(false);
     out.pixels = read_slice(r, colour.Get(), 0);
+    if (so.live) {
+        uint64_t ours = 0, upload = 0;
+        mv::live_ahead_counts(out.ahead, out.inPlace, ours, upload);
+        mv::set_live_patch_ahead(false);
+        mv::set_live_constants({});
+        mv::set_eye_region(1, 1);
+        mv::frame_from(g, 2.0, 0);
+        mv::live_eyes_settle(30);
+        mv::live_eyes_for_tests(false);
+    }
+    mv::set_focus_textures(false);
     if (so.second) {  // (every texel the game's own second dispatch wrote, as its arguments say)
         UINT w = 0, h = 0;
         const std::vector<uint8_t> bytes = read_sub0(r, map.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 16, w, h);
@@ -463,6 +496,44 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
         std::printf("d3d12 multiview gate sky eye fix held: frames through a missing grid without the rows %d -> %s\n",
                     gap.heldWrong, gap.heldWrong == 0 ? "PASS" : "CHECK");
         check(gap.heldWrong == 0, "sky eye fix: the rows held while the grid is missing a few frames");
+        // The sky eye fix and patch ahead in the same frames: the grid's constants patched for live eyes, ahead
+        // (an upload heap's) or in place: the same picture both ways, the patches gone ahead with the key on. A first
+        // run in place warms up (the first live run's last frame differs from the later runs', the same either way).
+        {
+            const int liveLines0 = log_count("d3d12 multiview: live eyes:");
+            SkyOpts inPlace, ahead;
+            inPlace.live = 1, ahead.live = 2;
+            sky_run(r, uneven, &left, kGridW, inPlace);
+            uint64_t a0 = 0, i0 = 0, p0 = 0, u0 = 0;
+            mv::live_ahead_counts(a0, i0, p0, u0);
+            const SkyRun place = sky_run(r, uneven, &left, kGridW, inPlace);
+            const uint64_t placeAhead = place.ahead - a0, placeIn = place.inPlace - i0;
+            const SkyRun went = sky_run(r, uneven, &left, kGridW, ahead);
+            const uint64_t wentAhead = went.ahead - place.ahead;
+            int differ = place.pixels.empty() || place.pixels.size() != went.pixels.size() ? -1 : 0;
+            for (size_t k = 0; differ >= 0 && k < place.pixels.size(); ++k) differ += place.pixels[k] != went.pixels[k];
+            const int errs = errors("sky eye fix with patch ahead");
+            const bool aheadOk = differ == 0 && placeAhead == 0 && placeIn >= 20 && wentAhead >= 20 && errs == 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix with patch ahead: floats that differ %d of %zu; key off: ahead %llu, "
+                "in place %llu; key on: ahead %llu; debug errors %d -> %s\n",
+                differ, place.pixels.size(), static_cast<unsigned long long>(placeAhead),
+                static_cast<unsigned long long>(placeIn), static_cast<unsigned long long>(wentAhead), errs,
+                aheadOk ? "PASS" : "CHECK");
+            check(aheadOk, "sky eye fix with patch ahead: the picture as with the patches in place");
+            if (placeIn < 20 || wentAhead < 20) log_print("d3d12 multiview: live eyes:", liveLines0);
+            // Control: a rule on a value the grid reads: the bytes differ (the comparison sees a wrong grid).
+            SkyOpts read;
+            read.live = 3;
+            const SkyRun moved = sky_run(r, uneven, &left, kGridW, read);
+            const bool differs = !moved.pixels.empty() && moved.pixels.size() == went.pixels.size() &&
+                                 std::memcmp(moved.pixels.data(), went.pixels.data(), went.pixels.size() * 4) != 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix with patch ahead control: a patch the grid reads, the bytes differ "
+                "%d -> %s\n",
+                differs ? 1 : 0, differs ? "FAIL as it must" : "CHECK");
+            check(differs, "sky eye fix with patch ahead: the control: a patch the grid reads changes the picture");
+        }
         // A sample at the eye's UV reading a texture that isn't the grid's map: the sky left as it is, said.
         SkyOpts otherOpts;
         otherOpts.otherTexture = true;
