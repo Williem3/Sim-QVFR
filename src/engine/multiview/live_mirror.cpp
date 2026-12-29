@@ -550,7 +550,7 @@ bool live_image_region(const void* image, LiveImageRegion& out) {
 
 void live_mirror_list_made(const void* list) {
     std::lock_guard<std::mutex> guard(runtimeListsLock);
-    if (runtimeCalls)
+    if (runtimeCalls || ownCalls)  // (inside a call into the runtime, or in our own scope: never the game's)
         runtimeLists.insert(list);
     else
         runtimeLists.erase(list);  // (an address the game's list took again)

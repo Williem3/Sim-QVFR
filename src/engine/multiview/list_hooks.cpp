@@ -255,6 +255,11 @@ HRESULT STDMETHODCALLTYPE createListHook(ID3D12Device* d, UINT mask, D3D12_COMMA
             live_mirror_list_made(l.Get());  // (made inside a call into the runtime: never the game's)
             prof_list_open(l.Get());  // (made open: timed from here)
         }
+    } else if (SUCCEEDED(hr) && out && *out) {
+        // Made in our own scope (a thread of ours, the paced presenter's runtime calls among it): never the game's, also
+        // when another thread records it later (a runtime's own).
+        ComPtr<List> l;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) live_mirror_list_made(l.Get());
     }
     return hr;
 }
@@ -269,6 +274,9 @@ HRESULT STDMETHODCALLTYPE createList1Hook(ID3D12Device4* d, UINT mask, D3D12_COM
             new_list(l.Get(), nullptr);
             live_mirror_list_made(l.Get());
         }
+    } else if (SUCCEEDED(hr) && out && *out) {  // (in our own scope: as above)
+        ComPtr<List> l;
+        if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&l)))) live_mirror_list_made(l.Get());
     }
     return hr;
 }

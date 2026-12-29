@@ -782,7 +782,24 @@ float4 main() : SV_Target { return c; })";
             "a copy left as it is: on a list made inside a call into the OpenXR runtime",
             [&] { record(onRuntimeList); }, targetRaw);
     }
-    // (no fresh write here: the two gates above wrote the image only inside the runtime's call or on its list)
+    // A runtime's list made on a thread of ours in our own scope (the paced D3D12 presenter calls the runtime inside
+    // mv12::OwnScope), recorded later outside it, as a runtime's own thread would.
+    ComPtr<ID3D12CommandAllocator> ownAlloc;
+    ComPtr<ID3D12GraphicsCommandList> ownList;
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ownAlloc));
+    if (ownAlloc) {
+        const mv::OwnScope own;
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr, IID_PPV_ARGS(&ownList));
+    }
+    if (ownList) {
+        ownList->Close();
+        Rec onOwnList = plain;
+        onOwnList.list = ownList.Get();
+        onOwnList.alloc = ownAlloc.Get();
+        // (its reason is the runtime list's, said once an image by the gate above: no new line)
+        leftAlone("a list made in our own scope", nullptr, [&] { record(onOwnList); }, targetRaw);
+    }
+    // (no fresh write here: the gates above wrote the image only inside the runtime's call or on its lists)
     leftAlone(
         "no write into the image seen", "a copy left as it is: no write of the game's into the image seen",
         [&] { record(copyOnly); }, targetRaw);
