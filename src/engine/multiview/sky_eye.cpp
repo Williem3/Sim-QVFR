@@ -15,6 +15,7 @@
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/logic_sky_eye.h"
 #include "engine/multiview/view_records.h"
+#include "engine/multiview/pipelines.h"
 #include "engine/dxil_rewrite.h"
 #include "engine/dxil_sky.h"
 
@@ -684,6 +685,8 @@ void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& 
         seen[hash] = p;
     }
     if (!p) return;
+    const WorkGuard current(pso);  // (still the pipeline the work was queued for)
+    if (!current.ok) return;
     AcquireSRWLockExclusive(&skyLock);
     grids[pso] = p;
     skyGridsN.store(static_cast<uint32_t>(grids.size()), std::memory_order_relaxed);
@@ -693,6 +696,8 @@ void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& 
 // (the log's haze: a scene pipeline's screen lookups by the view's own pixel)
 void fog_check(ID3D12PipelineState* pso, const std::string& psIr) {
     dxil::ScreenUvShape f = dxil::screen_uv_shape(psIr);
+    const WorkGuard current(pso);
+    if (!current.ok) return;
     AcquireSRWLockExclusive(&skyLock);
     fogs.erase(pso);
     if (f.found && f.samples) {
@@ -755,6 +760,8 @@ void sky_draw_check(ID3D12PipelineState* pso, const std::shared_ptr<Twin>& twin,
             reads.otherUses, u.cbSpace, u.cbReg, u.view[0][0], u.view[0][1], u.view[0][2], u.view[0][3], u.proj[0][0],
             u.proj[0][1], u.proj[0][2], u.view[1][0], u.view[1][1], u.view[1][2], u.view[1][3], u.proj[1][0],
             u.proj[1][1], u.proj[1][2], u.eyeOrder.c_str());
+    const WorkGuard stillCurrent(pso);
+    if (!stillCurrent.ok) return;
     AcquireSRWLockExclusive(&skyLock);
     draws[pso] = std::move(d);
     skyDrawsN.store(static_cast<uint32_t>(draws.size()), std::memory_order_relaxed);

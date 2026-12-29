@@ -1362,6 +1362,35 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
     }
     if (partC) {
         mv::set_sky_eye_log(true);
+        // The packing worker late: a grid writer's work queued for pipeline A, then B made at A's address before the
+        // worker reads it: neither A's MSAA record nor its grid written for B. Control (the claim off): both written.
+        {
+            static const char atA = 0, atB = 0;  // (addresses of our own: no pipeline of the game's)
+            std::string err;
+            const auto cs = dxil::compile_hlsl(kGridCs, {L"-T", L"cs_6_0", L"-E", L"main"}, &err);
+            auto late = [&](const void* at) {
+                mv::pipeline_made_for_tests(at);  // (A made, its work queued at this generation)
+                const uint64_t gen = mv::pipeline_gen_for_tests(at);
+                mv::pipeline_made_for_tests(at);  // (A released, B made at its address)
+                mv::packing_check_for_tests(at, cs, true, true, gen);
+                return std::pair<bool, bool>{mv::msaa_pipe_known_for_tests(at), mv::sky_eye_grid_known_for_tests(at)};
+            };
+            const auto now = late(&atA);
+            mv::packing_claim_off_for_tests(true);
+            const auto old = late(&atB);
+            mv::packing_claim_off_for_tests(false);
+            const bool lateOk = !cs.empty() && !now.first && !now.second;
+            std::printf(
+                "d3d12 multiview gate packing worker late: the released pipeline's MSAA record written %d, "
+                "its grid %d -> %s\n",
+                now.first, now.second, lateOk ? "PASS" : "CHECK");
+            check(lateOk, "pipelines: the worker's results never land on a pipeline made since at the address");
+            std::printf(
+                "d3d12 multiview gate packing worker late control: the claim off, MSAA record %d, grid %d -> "
+                "%s\n",
+                old.first, old.second, old.first && old.second ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old.first && old.second, "pipelines: the control writes the released one's results");
+        }
         // The centre's grid (both eyes' span), and symmetric eyes (the grid fits both).
         {
             const SkyRun c = sky_run(r, uneven, &centre, 2 * kGridW);

@@ -626,9 +626,10 @@ void frame(const Geometry& given) {
             "%llu root "
             "signature refused, %llu pipeline never seen made, %llu twin pending, %llu twin refused; pipelines: %llu "
             "library "
-            "loads found, %llu not, %llu made; twins queued %zu",
+            "loads found, %llu not, %llu made; twins queued %zu; compute pipelines loaded from the library %llu in all",
             u(c[kNoTwinNotStereoVs]), u(c[kNoTwinRootRefused]), u(c[kNoTwinNeverSeen]), u(c[kNoTwinPending]),
-            u(c[kNoTwinRefused]), u(c[kLibraryHits]), u(c[kLibraryMisses]), u(c[kPipelinesMade]), queue_length());
+            u(c[kNoTwinRefused]), u(c[kLibraryHits]), u(c[kLibraryMisses]), u(c[kPipelinesMade]), queue_length(),
+            u(libraryComputeLoads.load(std::memory_order_relaxed)));
         {  // instance doubling: what was doubled, what was left as the game made it and why
             static uint64_t lastLeft[4] = {}, lastEi[kEiLefts] = {}, lastBytes = 0, lastBlock = 0, lastMixed = 0,
                             lastWaits = 0, lastWaitTicks = 0, lastBarriers = 0;

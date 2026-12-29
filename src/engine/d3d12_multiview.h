@@ -1021,6 +1021,18 @@ void compute_made_for_tests(void* pso, const D3D12_SHADER_BYTECODE& cs);
 // earlier one's entry at its address, as before
 std::pair<uint64_t, uint64_t> pipeline_hashes_for_tests(const void* pso);
 void pipeline_forget_off_for_tests(bool off);
+// (the tests) a pipeline made at `pso` (its generation one more); its generation; the packing worker's checks of a
+// compute shader queued at generation `gen`, run now (as the worker, late); the control: written whatever was made
+// since; whether an MSAA resolve record is kept at `pso`
+void pipeline_made_for_tests(const void* pso);
+uint64_t pipeline_gen_for_tests(const void* pso);
+void packing_check_for_tests(const void* pso, const std::vector<uint8_t>& cs, bool msaa, bool sky, uint64_t gen);
+void packing_claim_off_for_tests(bool off);
+// (the tests) the control: a compute stream loaded from a pipeline library isn't noted (as before); a compute
+// pipeline's thread group size as x*10000 + y*100 + z (0: not known)
+void library_compute_off_for_tests(bool off);
+uint32_t compute_threads_for_tests(const void* pso);
+bool msaa_pipe_known_for_tests(const void* pso);
 // The tests: every stereo pass and its target taken as a widened flags pass's (their atlas is too small for a quarter
 // pair: a stereo pair is 64 px an eye at least); a widened flags target's rect clears cleared whole (true, the
 // default) or left as the game made them (the control).
