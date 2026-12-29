@@ -508,6 +508,7 @@ void STDMETHODCALLTYPE clearUavFloatHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g,
     if (!ownCalls && r) {
         const AaStateClock clock;
         note_any_write(state_of(l), r);
+        mvv_wrote(r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewFloat)");
         if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
         if (flags_uav_clear(l, r, kClearUavFloat, n, rects, [&] { clearUavFloatOriginal(l, g, c, r, v, 0, nullptr); }))
@@ -521,6 +522,7 @@ void STDMETHODCALLTYPE clearUavUintHook(List* l, D3D12_GPU_DESCRIPTOR_HANDLE g, 
     if (!ownCalls && r) {
         const AaStateClock clock;
         note_any_write(state_of(l), r);
+        mvv_wrote(r);
         cull_clear(state_of(l), r, "a UAV clear (ClearUnorderedAccessViewUint)");
         if (mask_writers_on()) mask_writer_seen(l, state_of(l), r, "a UAV clear", nullptr, false);
         if (flags_uav_clear(l, r, kClearUavUint, n, rects, [&] { clearUavUintOriginal(l, g, c, r, v, 0, nullptr); }))

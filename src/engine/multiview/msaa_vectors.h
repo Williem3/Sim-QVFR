@@ -28,6 +28,12 @@ inline bool mvv_on() {
 void mvv_dispatch_after(const ListState& s);
 // A dispatch just recorded that is a recognised MSAA resolve: its rows copied.
 void mvv_resolve(List* l, ListState& s);
+// A copy, clear, resolve or render-target binding that writes (or may write) `r` (the hooks): the depth room written
+// after this frame's resolve refuses the frame.
+void mvv_wrote_body(const void* r);
+inline void mvv_wrote(const void* r) {
+    if (mvv_on() && r) mvv_wrote_body(r);
+}
 // An aliasing barrier (barrierHook): one naming the depth room (or any, with no resource) after the resolve.
 void mvv_aliasing(const D3D12_RESOURCE_BARRIER& b);
 

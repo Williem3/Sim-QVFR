@@ -1,4 +1,5 @@
 // The draw hooks: a stereo draw made again for the focus views (split, grouped or instanced), and CopyResource.
+#include "engine/multiview/msaa_vectors.h"
 #include "engine/multiview/draws.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
@@ -785,6 +786,7 @@ void STDMETHODCALLTYPE copyResourceHook(List* l, ID3D12Resource* dst, ID3D12Reso
     if (opts.liveEyes) live_written(state_of(l), dst, 0, UINT64_MAX);  // (a buffer: our copies of it made again)
     if (opts.liveEyes) live_image_written_tag(dst, kTagWholeCopy, "a whole copy into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
+    mvv_wrote(dst);  // ([experiment] framegen_msaa_vectors)
     if (ghostProbeOn.load(std::memory_order_relaxed))
         ghost_clear_seen(l, state_of(l), dst, kClearCopyResource, 0, nullptr);
     Room ra, rb;

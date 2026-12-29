@@ -40,7 +40,8 @@ constexpr float kMvvJitterPx = 2;   // the jitter terms' allowance, eye px
 constexpr uint32_t kMvvProofBytes = 32;
 
 std::atomic<ID3D12Resource*> mvvRoom{nullptr};  // the depth room the resolve reads (one sample, R32F, mips)
-std::atomic<uint32_t> mvvResolved{0}, mvvDirty{0}, mvvAliased{0};  // stamps: resolve seen, room written / aliased after
+// stamps: resolve seen; the room written (known), maybe written (a dispatch's writes not all known) or aliased after it
+std::atomic<uint32_t> mvvResolved{0}, mvvDirty{0}, mvvMaybe{0}, mvvAliased{0};
 std::atomic<uint64_t> mvvUnknownWrites{0};  // dispatches after the resolve whose writes weren't all known
 std::atomic<uint32_t> mvvCockpitCm{150}, mvvLimitPpm{1000};
 
@@ -314,9 +315,38 @@ void mvv_dispatch_after(const ListState& s) {
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
     if (mvvResolved.load(std::memory_order_relaxed) != stamp) return;  // (before this frame's resolve: its chain)
     ID3D12Resource* room = mvvRoom.load(std::memory_order_relaxed);
-    if (!s.writesKnown) mvvUnknownWrites.fetch_add(1, std::memory_order_relaxed);
+    if (!s.writesKnown) {  // (it may have written the room unseen: refused like a known write)
+        mvvUnknownWrites.fetch_add(1, std::memory_order_relaxed);
+        mvvMaybe.store(stamp, std::memory_order_relaxed);
+    }
     for (uint32_t i = 0; i < s.liveWroteN; ++i)
         if (room && s.liveWrote[i] == room) mvvDirty.store(stamp, std::memory_order_relaxed);
+}
+
+void mvv_wrote_body(const void* r) {
+    if (ownCalls) return;
+    const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
+    if (mvvResolved.load(std::memory_order_relaxed) == stamp && r == mvvRoom.load(std::memory_order_relaxed))
+        mvvDirty.store(stamp, std::memory_order_relaxed);
+}
+
+// The depth room's last submitted write (deferred_capture's sequence; 0: none seen).
+uint64_t room_write_seq(const void* room) {
+    AcquireSRWLockShared(&closedLock);
+    const auto it = roomWriteSeq.find(room);
+    const uint64_t v = it == roomWriteSeq.end() ? 0 : it->second;
+    ReleaseSRWLockShared(&closedLock);
+    return v;
+}
+// Why the depth room may no longer be this frame's (null: it is). (no lock)
+const char* room_stale(uint32_t now) {
+    if (mvvDirty.load(std::memory_order_relaxed) == now)
+        return "the depth room written again after the resolve (a copy, clear, target or dispatch; the next frame's?)";
+    if (mvvMaybe.load(std::memory_order_relaxed) == now)
+        return "a dispatch after the resolve whose writes weren't all known (it may have written the depth room)";
+    if (mvvAliased.load(std::memory_order_relaxed) == now)
+        return "an aliasing barrier named the depth room after the resolve";
+    return nullptr;
 }
 
 void mvv_aliasing(const D3D12_RESOURCE_BARRIER& b) {
@@ -441,10 +471,8 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     if (mvvResolved.load(std::memory_order_relaxed) != now) return not_made("no resolve of this frame recorded");
     if (wasStamp != now - 1) return not_made("the poses of the frame before not kept (a frame without this path)");
     if (!room) return not_made("no depth room known");
-    if (mvvDirty.load(std::memory_order_relaxed) == now)
-        return not_made("the depth room written again after the resolve (the next frame's lists recorded first?)");
-    if (mvvAliased.load(std::memory_order_relaxed) == now)
-        return not_made("an aliasing barrier named the depth room after the resolve");
+    if (const char* stale = room_stale(now)) return not_made(stale);
+    const uint64_t seqBefore = room_write_seq(room);
     if (!closed_state_on_queue(room, 0, queue.Get(), st, stateWhy) || stateWhy)
         return not_made(stateWhy ? stateWhy : "no closed list left the depth room a state");
     if (!geometry_now(g) || !g.eyeW || !g.eyeH) return not_made("no eye size yet");
@@ -579,6 +607,12 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             en.frameMs = 0;
         }
     }
+    // (looked at again right before the submission: a write recorded or submitted while ours was recorded refuses it;
+    // the list is left closed, never run, and made again next frame)
+    const char* lateStale = room_stale(now);
+    if (!lateStale && room_write_seq(room) != seqBefore)
+        lateStale = "a list writing the depth room was submitted while ours was recorded";
+    if (lateStale) return not_made(lateStale);
     const uint64_t value = ++mvv.fenceValue;
     L.value = value;
     mvv.proofs[proofAt] = {value, now, true};
