@@ -9,6 +9,7 @@
 #include "dev_build.h"
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
+#include "engine/d3d12_multiview.h"
 #include "engine/d3d12_multiview_specks.h"
 #include "engine/dlss_settings.h"
 #include "engine/d3d12_vectors.h"
