@@ -227,6 +227,12 @@ struct Flow::Impl {
     std::unique_ptr<Library> library;
     bool librarySet = false, loaded = false;
     bool wanted = false, off = false, hung = false, sizesLogged = false;
+    // Made on the warp maker's thread (set_made_by_worker): what record() asked for, and whether it is being made (the
+    // presenter's calls leave everything alone meanwhile).
+    bool byWorker = false;
+    std::atomic<bool> due{false}, working{false};
+    ComPtr<ID3D12Device> dueDevice;
+    UINT dueW = 0, dueH = 0;
     UINT eyeW[2] = {}, eyeH[2] = {};  // each eye's tone size, last asked (kept when the session is made anew)
     Faults faults;
     ComPtr<ID3D12Device> dev;
@@ -712,7 +718,8 @@ bool Flow::record(ID3D12GraphicsCommandList* list, int eye, const warp12::EyeSou
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
     if (p.dev && p.dev.Get() != device.Get()) release();  // a new device: everything anew
     Impl& q = *impl_;
-    if (!q.ready(device.Get())) return false;
+    if (q.working.load(std::memory_order_acquire)) return false;  // (being made on the warp maker's thread)
+    if (!q.byWorker && !q.ready(device.Get())) return false;
     q.poll();
     if (q.off) return false;
     using Run = Impl::Eye::Run;
@@ -740,8 +747,21 @@ bool Flow::record(ID3D12GraphicsCommandList* list, int eye, const warp12::EyeSou
                 eye, w, h, other, q.sessionW, q.sessionH, eye);
         return ++q.counts.otherSize, false;
     }
-    if (!q.open(w, h)) return q.off ? false : (++q.counts.busy, false);
-    if (!q.make_eye(e, w, h)) return false;
+    if (q.byWorker) {  // the pipeline, the session and this size's textures: the warp maker's to make
+        const auto made = [w, h](const Map& m) { return m.tex && m.w == w && m.h == h; };
+        if (!q.flowPso || !q.session || q.sessionW != w || q.sessionH != h || !made(e.tone[0]) || !made(e.tone[1]) ||
+            !made(e.turned) || !e.vectors.tex || !e.map.tex) {
+            if (!q.due.load()) {
+                q.dueDevice = device;
+                q.dueW = w, q.dueH = h;
+                q.due.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+    } else {
+        if (!q.open(w, h)) return q.off ? false : (++q.counts.busy, false);
+        if (!q.make_eye(e, w, h)) return false;
+    }
     int now = -1, before = -1;
     for (int k = 0; k < 2; ++k) {
         if (s.beforeTime > 0 && e.tone[k].time == s.beforeTime) before = k;
@@ -786,6 +806,7 @@ bool Flow::record(ID3D12GraphicsCommandList* list, int eye, const warp12::EyeSou
 
 void Flow::sent(ID3D12Fence* ours, uint64_t value) {
     Impl& p = *impl_;
+    if (p.working.load(std::memory_order_acquire)) return;  // (nothing of ours in that list: record() made none)
     if (ours) p.ours = ours;
     p.tableRing.submitted(value);
     p.constantRing.submitted(value);
@@ -826,6 +847,7 @@ void Flow::sent(ID3D12Fence* ours, uint64_t value) {
 
 bool Flow::gate(ID3D12CommandQueue* queue, int eye, int64_t time) {
     Impl& p = *impl_;
+    if (p.working.load(std::memory_order_acquire)) return false;
     if (!queue || eye < 0 || eye > 1 || !p.flowFence || !p.wanted) return false;  // switched off live: no Wait
     p.poll();
     if (p.off) return false;
@@ -852,6 +874,7 @@ bool Flow::gate(ID3D12CommandQueue* queue, int eye, int64_t time) {
 
 const FlowInput* Flow::record_map(ID3D12GraphicsCommandList* list, int eye, const warp12::EyeSource& s) {
     Impl& p = *impl_;
+    if (p.working.load(std::memory_order_acquire)) return nullptr;
     if (!list || eye < 0 || eye > 1 || !p.wanted || !p.flowPso) return nullptr;
     Impl::Eye& e = p.eyes[eye];
     if (e.time != s.time || !e.waited || e.input < 0 || !e.vectors.tex) return nullptr;
@@ -882,6 +905,7 @@ const FlowInput* Flow::record_map(ID3D12GraphicsCommandList* list, int eye, cons
 
 void Flow::close_list(ID3D12GraphicsCommandList* list) {
     Impl& p = *impl_;
+    if (p.working.load(std::memory_order_acquire)) return;
     if (!list || p.touched.empty()) return;
     p.list = list;
     std::vector<Map*> touched;
@@ -941,7 +965,37 @@ ID3D12Fence* Flow::fence_for_tests() const {
     return impl_->flowFence.Get();
 }
 
+void Flow::set_made_by_worker(bool on) {
+    impl_->byWorker = on;
+}
+
+bool Flow::wants_making() const {
+    const Impl& p = *impl_;
+    return p.byWorker && p.wanted && !p.off && p.due.load(std::memory_order_acquire) &&
+           !p.working.load(std::memory_order_acquire);
+}
+
+void Flow::make_on_worker() {
+    const std::lock_guard whole(workMutex_);  // (first: release() won't let this object's state go meanwhile)
+    Impl& p = *impl_;
+    if (!p.due.load(std::memory_order_acquire) || p.off) return;
+    p.working.store(true, std::memory_order_release);
+    const int64_t from = clock_ns();
+    const UINT w = p.dueW, h = p.dueH;
+    bool made = p.ready(p.dueDevice.Get()) && p.open(w, h);
+    for (Impl::Eye& e : p.eyes) made = made && p.make_eye(e, w, h);
+    p.dueDevice.Reset();
+    p.due.store(false, std::memory_order_release);
+    p.working.store(false, std::memory_order_release);
+    if (made && onLogs < kOnLogs)
+        logf(
+            "framegen paced d3d12: optical flow: its pipeline, session and textures of %u x %u made on a thread of its "
+            "own in %.0f ms (pictures without the flow meanwhile)",
+            w, h, (double)(clock_ns() - from) / 1e6);
+}
+
 void Flow::release() {
+    const std::lock_guard whole(workMutex_);  // (a make in progress finishes first)
     Impl& p = *impl_;
     const bool removed = p.removed();
     // A run out: waited for a little; one called late is looked at once more (it may have finished since).
@@ -980,13 +1034,14 @@ void Flow::release() {
                 if (m->handle) library->unregister_texture(m->handle), m->handle = nullptr;
         library->destroy(p.session);
     }
-    const bool wanted = p.wanted, stuck = going;
+    const bool wanted = p.wanted, stuck = going, byWorker = p.byWorker;
     const Faults faults = p.faults;
     Counts counts = p.counts;
     counts.bytes = 0;
     impl_ = std::make_unique<Impl>();
     Impl& n = *impl_;
     n.wanted = wanted;
+    n.byWorker = byWorker;
     n.faults = faults;
     n.counts = n.logged = counts;
     if (!stuck) {  // a hung unit stays off (and unitHung for the process): a new session would use the same unit

@@ -26,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "layer/framegen_paced/warp.h"
@@ -976,6 +977,58 @@ void unsent_tone() {
     check(control, what);
 }
 
+// ---------------------------------------------------------------- made on the warp maker's thread
+
+// set_made_by_worker: the first frames ask (no flow, nothing made in record()); once make_on_worker ran on a thread of
+// its own, the next frames run. `worker` false: the control, made in record() at once.
+struct Worker {
+    bool askedFirst = false, wanted = false, ranAfter = false;
+};
+Worker worker_run(bool worker) {
+    constexpr UINT w = 128, h = 96;
+    const ComPtr<ID3D12Resource> c = tex12(w, h, kColour, bytes_of(image(w, h, 0)), 16,
+                                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Worker r;
+    f12::Flow f;
+    f.set_library(std::make_unique<Fake>(Fail::None, made_up(f12::cells(w / 2), f12::cells(h / 2))));
+    f.set_wanted(true);
+    f.set_made_by_worker(worker);
+    const w11::Pose p = look(0, 0);
+    bool asked = false;
+    take(f, 0, eye_of(c.Get(), w, h, 1000, 0, p, p), asked);
+    take(f, 0, eye_of(c.Get(), w, h, 2000, 1000, p, p), asked);
+    r.askedFirst = asked;
+    r.wanted = f.wants_making();
+    if (r.wanted) {
+        std::thread maker([&f] { f.make_on_worker(); });
+        maker.join();
+    }
+    take(f, 0, eye_of(c.Get(), w, h, 3000, 0, p, p), asked);
+    take(f, 0, eye_of(c.Get(), w, h, 4000, 3000, p, p), asked);
+    r.ranAfter = asked;
+    uint64_t v = 0;
+    submit([](ID3D12GraphicsCommandList*) {}, v);
+    f.sent(fence12.Get(), v);
+    f.release();
+    return r;
+}
+
+void worker() {
+    std::printf(" made on the warp maker's thread\n");
+    const Worker r = worker_run(true);
+    const bool ok = !r.askedFirst && r.wanted && r.ranAfter;
+    char what[256];
+    std::snprintf(what, sizeof(what), "%s gate worker: asked_before=%d wants_making=%d runs_after=%d -> %s", kName,
+                  r.askedFirst, r.wanted, r.ranAfter,
+                  ok ? "PASS" : "CHECK (the flow made in the refresh, or never made)");
+    check(ok, what);
+    const Worker c = worker_run(false);
+    const bool fails = !(!c.askedFirst && c.wanted);
+    std::snprintf(what, sizeof(what), "%s gate worker control: made in record() asked_before=%d wants_making=%d -> %s",
+                  kName, c.askedFirst, c.wanted, fails ? "FAIL as it must" : "PASS (CHECK: the control went unseen)");
+    check(fails, what);
+}
+
 // ---------------------------------------------------------------- a unit that never signals
 
 struct Late {
@@ -1176,6 +1229,7 @@ int SIM_QVFR_TEST_MAIN() {
     eye_sizes();
     backlog();
     unsent_tone();
+    worker();
     // NVIDIA's unit next, before the fake that hangs.
     card_moved();
     if (!open12(adapter.Get())) check(false, "the WARP device again");

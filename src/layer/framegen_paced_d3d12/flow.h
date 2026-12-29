@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "layer/framegen_paced/flow.h"
 #include "layer/framegen_paced_d3d12/flow_library.h"
@@ -131,7 +132,16 @@ class Flow {
     // the textures it was given are left as they are (never freed), so a hung unit writes into nothing that is gone.
     void release();
 
+    // The pipeline (its shaders compiled: up to seconds the first time), the unit's session and its textures'
+    // registration (bounded CPU waits) made on a thread of their own, the engine's warp maker: on, record() asks for
+    // them (wants_making) and no flow runs until they're there (pictures without it meanwhile); make_on_worker() on
+    // that thread makes them. Off (the default): made in record(), as before.
+    void set_made_by_worker(bool on);
+    bool wants_making() const;  // any thread
+    void make_on_worker();      // the warp maker's thread
+
   private:
+    std::mutex workMutex_;  // held by make_on_worker for its whole make and by release() before it lets go
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
