@@ -350,7 +350,8 @@ struct FakeXr12 {
     ID3D12Resource* image_of(XrSwapchain h) {
         Chain* c = of(h);
         if (!c) return nullptr;
-        if (c->acquired >= 0 || c->last < 0) {
+        // The compositor shows the swapchain's last released image, also while another one of it is acquired.
+        if (c->last < 0) {
             ++chainErrors;
             return nullptr;
         }

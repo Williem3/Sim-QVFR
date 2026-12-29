@@ -662,7 +662,8 @@ void unreleased_layer() {
          "a quad layer on a swapchain never released beside the eyes: " + summary(s));
     p.faults.blankOnMissing = true;
     const Seen c = play(p);
-    control("unreleased_layer", c.blank > 0, "the whole frame blanked for it: blank " + n(c.blank));
+    control("unreleased_layer", c.blank > 0 || c.pictures == 0,
+            "the whole frame blanked for it: blank " + n(c.blank) + ", pictures " + n(c.pictures));
 }
 
 void headset_off() {

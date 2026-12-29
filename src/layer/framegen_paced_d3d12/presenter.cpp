@@ -63,6 +63,13 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
             continue;
         }
         if (take < 0) return false;
+        // A frame without layers (the game drew none: the runtime had asked for no picture) never replaces a picture:
+        // back on the head, the last one stays until the game's next frame is due, never a black refresh between.
+        if (!s.pending[take]->kept.info.layerCount && s.current && s.current->kept.info.layerCount) {
+            s.pending.erase(s.pending.begin(), s.pending.begin() + take + 1);
+            s.changed.notify_all();
+            return false;
+        }
         s.current = s.pending[take];
         s.pending.erase(s.pending.begin(), s.pending.begin() + take + 1);
         const Frame& f = *s.current;
