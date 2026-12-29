@@ -224,6 +224,59 @@ void eye_checks() {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "--dis-scan") == 0) {  // (local only: a folder of a game's disassemblies)
+        auto text = [](const std::filesystem::path& path) {
+            std::ifstream f(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        std::vector<std::pair<std::string, dxil::EyeUvShape>> vsShapes;
+        std::vector<std::pair<std::string, std::string>> pss;
+        int vsN = 0, csN = 0, grids = 0;
+        for (const auto& e : std::filesystem::directory_iterator(argv[2])) {
+            const std::string t = text(e.path()), name = e.path().stem().string().substr(0, 8);
+            if (t.find("; Vertex Shader") != std::string::npos) {
+                ++vsN;
+                const dxil::EyeUvShape u = dxil::eye_uv_shape(t);
+                if (u.found) vsShapes.push_back({name, u});
+            } else if (t.find("; Pixel Shader") != std::string::npos) {
+                pss.push_back({name, t});
+            } else if (t.find("@dx.op.threadId.i32") != std::string::npos) {
+                ++csN;
+                const dxil::RayGridShape g = dxil::ray_grid_shape(t);
+                if (g.found)
+                    std::printf("grid writer cs %s: rows %d/%d/%d, switch %d row %d.%d rays when zero %d\n",
+                                name.c_str(), g.originRow, g.dxRow, g.dyRow, g.switched, g.switchRow, g.switchComp,
+                                g.rayWhenZero),
+                        ++grids;
+            }
+        }
+        std::printf("vertex shaders %d, with the eye's screen UV %zu; pixel shaders %zu; compute %d, grid writers %d\n",
+                    vsN, vsShapes.size(), pss.size(), csN, grids);
+        for (const auto& [n, u] : vsShapes)
+            std::printf(
+                "  vs %s: %s at %d.%d comps %d %d, b%u, left view %d proj %d %d %d, right view %d proj %d %d %d\n",
+                n.c_str(), u.name.c_str(), u.row, u.col, u.compX, u.compY, u.cbReg, u.view[0][0], u.proj[0][0],
+                u.proj[0][1], u.proj[0][2], u.view[1][0], u.proj[1][0], u.proj[1][1], u.proj[1][2]);
+        if (vsShapes.empty()) return 0;
+        int matched = 0;
+        for (const auto& [n, t] : pss) {
+            const dxil::EyeUvSamples at = dxil::eye_uv_reads(t, vsShapes[0].second);
+            if (at.lines.empty()) continue;
+            ++matched;
+            std::string src;
+            for (const dxil::EyeUvSource& o : dxil::eye_uv_sources(t, vsShapes[0].second)) {
+                char one[96];
+                std::snprintf(one, sizeof(one), " [%s%s t%u space%u%s b%u row %d.%d]", o.known ? "" : "untraced ",
+                              o.bindless ? "bindless" : "table", o.srvReg, o.srvSpace, o.bindless ? " index" : "",
+                              o.cbReg, o.row, o.comp);
+                src += one;
+            }
+            std::printf("  ps %s: %zu sample(s) at the eye's UV, %d other use(s):%s\n", n.c_str(), at.lines.size(),
+                        at.otherUses, src.c_str());
+        }
+        std::printf("pixel shaders sampling at the eye's UV (the first shape's register): %d\n", matched);
+        return 0;
+    }
     if (argc > 4 && std::strcmp(argv[1], "--dis") == 0) {
         auto text = [](const char* path) {
             std::ifstream f(path, std::ios::binary);

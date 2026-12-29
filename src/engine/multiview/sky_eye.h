@@ -19,6 +19,8 @@ bool sky_eye_log_on();
 void sky_grid_check(const void* pso, uint64_t hash, const std::vector<uint8_t>& code,
                     const std::function<const std::string&()>& ir);
 void sky_grid_forget(const void* pso);
+// (a graphics pipeline made: one made at a released one's address is no sky or haze pipeline until read again)
+void sky_pipeline_made(const void* pso);
 // (the twin worker) a stereo pipeline whose vertex shader writes its eye's screen UV and whose pixel shader samples at
 // it: the rows each eye projects with.
 // (the packing worker, after its twin was published; the twin's record tells it is still that pipeline's)

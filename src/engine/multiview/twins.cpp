@@ -610,6 +610,7 @@ void note_pipeline(ID3D12Device* device, void* object, const void* stream, size_
     auto* pso = static_cast<ID3D12PipelineState*>(object);
     erase_twin(pso, 0);
     erase_per_eye(pso, 0);
+    sky_pipeline_made(pso);
     leave_out_note(pso, stream, size);  // ([experiment] ace_multiview_leave_out: its shaders and outputs)
     if (opts.focusTextures) comp_ps_forget(pso);  // (a pipeline made again at this address: its guard read again)
     Job job;
