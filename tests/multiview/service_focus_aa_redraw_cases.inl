@@ -588,7 +588,8 @@
                     {  // Live eyes taken (the paced D3D12 engine, framegen_live.h): the first copy at a ring size not
                         // made yet is refused while it is made on a thread of its own (its frame shown twice), a later
                         // one copied into it. Control: the old path (not taken) copies at once, making it inline.
-                        const D3D12_RESOURCE_STATES cd = D3D12_RESOURCE_STATE_COPY_DEST,
+                        // (the inputs rest in COPY_SOURCE here, where the gates above leave them and armOn puts them)
+                        const D3D12_RESOURCE_STATES cd = D3D12_RESOURCE_STATE_COPY_SOURCE,
                                                     nr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                         mv::set_framegen_takes_live_eyes(true);
                         const uint64_t l0 = mv::framegen_counts().eyeCopies;

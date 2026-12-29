@@ -34,11 +34,11 @@ void copies() {
     const uint32_t base[3][2] = {{2000, 0}, {2000, 0}, {2000, 0}};  // (the right eye of a double-wide target)
     const float uv[2] = {2000, 1600}, px[2] = {1, 1};
     // DLAA, pixels: the region 1000 x 800 of a 2000 x 1600 launch eye.
-    const auto dlaa = fg_live_copy(2000, 1600, base, px, 2000, 1600, 1000, 800, true);
+    const auto dlaa = fg_live_copy(2000, 1600, base, px, false, 2000, 1600, 1000, 800, true);
     // FSR, uv: the told scale by the share too.
-    const auto fsr = fg_live_copy(2000, 1600, base, uv, 2000, 1600, 1000, 800, true);
-    const auto launch = fg_live_copy(2000, 1600, base, px, 2000, 1600, 0, 0, true);
-    const auto core = fg_live_copy(2000, 1600, base, px, 2000, 1600, 1000, 800, false);
+    const auto fsr = fg_live_copy(2000, 1600, base, uv, true, 2000, 1600, 1000, 800, true);
+    const auto launch = fg_live_copy(2000, 1600, base, px, false, 2000, 1600, 0, 0, true);
+    const auto core = fg_live_copy(2000, 1600, base, px, false, 2000, 1600, 1000, 800, false);
     const bool ok = dlaa.live && dlaa.w == 1000 && dlaa.h == 800 && dlaa.base[1][0] == 1000 && dlaa.scale[0] == 1 &&
                     fsr.scale[0] == 1000 && fsr.scale[1] == 800 && !launch.live && launch.w == 2000 && !core.live &&
                     core.w == 2000 && core.base[1][0] == 2000;
@@ -49,7 +49,7 @@ void copies() {
         core.h, ok ? "PASS" : "CHECK");
     check(ok, "the copy's size, bases and uv scale by the region's share, only with live eyes taken");
     // Control: the region not taken (the mod's launch values used as they are): the copy reaches past the region.
-    const auto wrong = fg_live_copy(2000, 1600, base, px, 2000, 1600, 0, 0, true);
+    const auto wrong = fg_live_copy(2000, 1600, base, px, false, 2000, 1600, 0, 0, true);
     const bool fails = !(wrong.w == 1000 && wrong.base[1][0] == 1000);
     std::printf("%s gate copies control: fault=region_not_taken %ux%u base %u -> %s\n", kName, wrong.w, wrong.h,
                 wrong.base[1][0], fails ? "FAIL as it must" : "CHECK");

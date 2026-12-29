@@ -463,8 +463,8 @@ void fg_eye_copies(List* l, ListState& s, const FocusAaInputs& in) {
     }
     const uint32_t noBase[3][2] = {};
     const float noScale[2] = {1, 1};
-    const FgLiveCopy lc = fg_live_copy(launchCopyW, launchCopyH, noBase, noScale, listLive.launchW, listLive.launchH,
-                                       listLive.w, listLive.h, takesLive);
+    const FgLiveCopy lc = fg_live_copy(launchCopyW, launchCopyH, noBase, noScale, false, listLive.launchW,
+                                       listLive.launchH, listLive.w, listLive.h, takesLive);
     const uint32_t w = lc.w, h = lc.h;
     ID3D12Resource* src[3] = {in.depth, in.motion, in.reactive};
     static const char* kName[3] = {"depth", "vectors", "reactive mask"};

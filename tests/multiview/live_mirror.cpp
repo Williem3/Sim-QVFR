@@ -788,15 +788,17 @@ float4 main() : SV_Target { return c; })";
     ComPtr<ID3D12CommandAllocator> ownAlloc;
     ComPtr<ID3D12GraphicsCommandList> ownList;
     r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ownAlloc));
+    ComPtr<ID3D12CommandAllocator> scopeAlloc;  // (its own: an allocator takes one open list at a time)
     ComPtr<ID3D12GraphicsCommandList> scopeList;
-    if (ownAlloc) {
+    r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&scopeAlloc));
+    if (ownAlloc && scopeAlloc) {
         const mv::OwnScope own;
         {
             const mv::PresenterRuntimeCall call;
             r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr,
                                         IID_PPV_ARGS(&ownList));
         }
-        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ownAlloc.Get(), nullptr,
+        r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, scopeAlloc.Get(), nullptr,
                                     IID_PPV_ARGS(&scopeList));
     }
     if (scopeList) {
