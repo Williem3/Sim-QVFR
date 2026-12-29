@@ -61,6 +61,7 @@ void wait_until(Session& s, int64_t ns, HANDLE event) {
 // The slot's frame: the newest finished one that is due, waited for until `limitNs` if a due one isn't finished yet.
 // True: another one than in the slot before.
 std::atomic<bool> holdForTests{false};
+std::atomic<int> stallForTestsMs{0};
 
 bool pick(Session& s, int64_t slot, int64_t limitNs) {
     if (holdForTests) return false;
@@ -420,7 +421,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
         std::lock_guard lock(g.m);
         faults = g.faults;
     }
-    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || s.pictureBroken ||
+    if (!p || !p->moves || !picture_settings().warps || p->layer < 0 || (s.pictureBroken && !faults.ignoreBroken) ||
         (!memory && !faults.moveWhenShort))
         return true;  // as drawn, what changed
     const XrSpace space = f.kept.layers[p->layer].projection.space;
@@ -575,6 +576,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     const int64_t pickFrom = clock_ns();
     const bool taken = pick(s, slot, s.delay.pick_limit(begunNs, period, kPickShare));
     const int64_t picked = clock_ns() - pickFrom;
+    if (const int ms = stallForTestsMs.exchange(0)) Sleep((DWORD)ms);  // (the tests: as a long compile here once was)
     FramePtr f;
     {
         std::lock_guard lock(g.m);
@@ -684,6 +686,10 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
 
 void hold_pictures_for_tests(bool on) {
     holdForTests = on;
+}
+
+void stall_presenter_for_tests(int ms) {
+    stallForTestsMs = ms;
 }
 
 uint64_t warp_bytes_for_tests() {

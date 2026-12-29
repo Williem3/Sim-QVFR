@@ -107,7 +107,8 @@ bool take_uses(Session& s, Frame& f) {
     });
     if (!missing.empty()) {
         if (g.faults.blankOnMissing) {  // the planted defect: the whole frame blank
-            f.kept.info.layerCount = 0;
+            f.kept.layers.clear();
+            f.kept.relink();
             return false;
         }
         f.kept.drop_layers(

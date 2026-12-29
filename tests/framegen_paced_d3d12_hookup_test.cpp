@@ -18,7 +18,9 @@
 // | the eyes' size changed live: still moved on, no error         | the composition record left on the old chain    |
 // | memory short in the middle: nothing moved on from then on     | moveWhenShort                                   |
 // | the session's end with copies on a held-up game queue: clean  | releaseEarly: freed before the game's queue     |
-// | an access violation in the mod's view call: 100 frames go on  | ignoreBroken: the next xrEndFrame blocks        |
+// | a frame 5 or more slots late (a presenter stall): as drawn    | moveAnyLate: moved by what its vectors said     |
+// | an access violation in the mod's view call: 100 frames go on, | ignoreBroken: pictures made again after it      |
+// | pictures off for the session                                  |                                                 |
 //
 // The mod's own textures are copied (not the core's rings), so no lease is made here: the lease count is
 // tests/framegen_paced_d3d12_warp_test.cpp's and the core's (engine/multiview).
@@ -275,7 +277,7 @@ struct Run {
     int shortAt = 0;  // memory short from this frame (a new swapchain finds no room)
     int crashAt = 0;  // the mod's view call faults at this frame
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
-    int stallAt = 0;       // the runtime's xrWaitFrame holds the presenter 1 s from this frame
+    int stallAt = 0;       // the presenter held 1 s inside a refresh at this frame (as the warp's compile once did)
     fg::Faults faults;
 };
 struct Seen {
@@ -504,13 +506,8 @@ Seen play(const Run& r) {
             player.small_chain();
             seen.shortNs = steady_ns();
         }
-        if (r.stallAt && k == r.stallAt) {  // the presenter held in the runtime for a second, the game with it
-            fakeXr->frames.hang = true;
-            FakeXr12* x = fakeXr;
-            std::thread([x] {
-                Sleep(1000);
-                x->frames.release();
-            }).detach();
+        if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
+            fg::stall_presenter_for_tests(1000);
             seen.stallNs = steady_ns();
         }
         if (r.crashAt && k == r.crashAt) {
@@ -723,7 +720,7 @@ void end_with_copies_pending() {
             "let go without waiting for the game's queue: before it passed " + n((int64_t)cBusy));
 }
 
-// The presenter held a second in the runtime: the frame shown after it, far past its due slot, as drawn (not moved on
+// The presenter held a second inside a refresh: the frame shown after it, far past its due slot, as drawn (not moved on
 // by what its vectors said a second ago); the stall in the log.
 void late_frame() {
     Run r;
@@ -770,7 +767,7 @@ void warm_up() {
     }
 }
 
-// Last: its control leaves a game thread blocked for good on the picture's lock.
+// After any exception in the picture, pictures are off for the session and the game goes on.
 void fault_in_the_mod() {
     Run r;
     r.frames = 140;
@@ -783,35 +780,12 @@ void fault_in_the_mod() {
          "an access violation in the mod's view call at frame 30: frames " + n(s.frames) + " of " + n(r.frames) +
              ", the longest after it " + n(s.frameMaxAfterCrashNs / 1'000'000) + " ms, the picture's lock left held " +
              n(s.lockHeld) + ", after it " + after.text());
-    // The control: the lock taken again. The game's next xrEndFrame blocks; after 3 s it is left there.
-    fakeXr = new FakeXr12(kPeriod, Blocks::InWait);
-    fakeXr->readRowW = kEyeW;
-    fakeXr->readRowY = kH / 2;
-    fg::Faults f;
-    f.ignoreBroken = true;
-    fg::set_faults(f);
-    fg::PictureSettings ps;
-    ps.warps = true;
-    fg::set_picture_settings(ps);
+    // The control: the picture taken again after the fault, as if nothing had happened.
     Run c = r;
-    auto* player = new Game(c);  // left behind with its thread
-    if (!player->start()) {
-        control("fault_in_the_mod", false, "the control's session did not start");
-        return;
-    }
-    std::atomic<int> done{0};
-    std::thread([player, &done] {
-        Seen seen;
-        for (int k = 0; k < 40; ++k) {
-            if (k == 20) mod->crashOnce = true;
-            if (!player->frame(k, seen)) break;
-            ++done;
-        }
-    }).detach();
-    Sleep(40 * 2 * (DWORD)(kPeriod / 1'000'000) + 3000);
-    const int made = done;
-    control("fault_in_the_mod", made < 40,
-            "the picture's lock taken again after the fault: frames made " + n(made) + " of 40 (blocked)");
+    c.faults.ignoreBroken = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.crashNs + 4 * kPeriod, 0, 0);
+    control("fault_in_the_mod", ka.moved > 0, "the picture taken again after the fault: moved on after it " + n(ka.moved));
 }
 
 }  // namespace
