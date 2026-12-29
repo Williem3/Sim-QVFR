@@ -20,6 +20,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace simqvfr::mv12 {

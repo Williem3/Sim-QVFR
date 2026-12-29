@@ -3,7 +3,9 @@
 
 #include <windows.h>
 
+#include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/core.h"
+#include "engine/multiview/resource_guard.h"
 #include "log.h"
 
 namespace simqvfr::mv12 {
