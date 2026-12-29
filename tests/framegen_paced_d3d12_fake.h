@@ -442,6 +442,7 @@ struct FakeXr12 {
         readback->Unmap(0, nullptr);
         return out;
     }
+  public:
     // Our queue held up for a while, as a long pass of the game would: copies on it are late.
     void stall_ours() {
         binding->Wait(stall.Get(), ++stallValue);
