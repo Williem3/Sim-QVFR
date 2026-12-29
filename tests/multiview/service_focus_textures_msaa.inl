@@ -419,8 +419,8 @@
             }
             r.wait();
             old = MsRooms{};  // (the old generation let go, the queue idle)
-            ComPtr<ID3D12Resource> t = mv::focus_texture_of(m.colour.Get());
-            const UINT got = t ? t->GetDesc().SampleDesc.Count : 0;
+            ComPtr<ID3D12Resource> stepTex = mv::focus_texture_of(m.colour.Get());
+            const UINT got = stepTex ? stepTex->GetDesc().SampleDesc.Count : 0;
             const int stepErrors = errors("focus textures under MSAA: a live change with frames in flight");
             steps += " " + std::to_string(n) + "x:set " + std::to_string(got) + " errors " + std::to_string(stepErrors);
             chainOk = chainOk && got == n && stepErrors == 0;

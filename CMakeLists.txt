@@ -2544,6 +2544,9 @@ set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 # Assetto Corsa's player features: 15 sessions, eight of them past the verdict's 600 scene frames (about two minutes
 # alone).
 set_tests_properties(ac_player_warp_test PROPERTIES TIMEOUT 900)
+# The D3D12 four views' WARP service: every gate of the core's multi-view path in one process (past five minutes
+# alone with the sky and MSAA gates)
+set_tests_properties(d3d12_multiview_test PROPERTIES TIMEOUT 900)
 add_test(NAME mod_api_shim_test COMMAND mod_api_shim_test)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)
