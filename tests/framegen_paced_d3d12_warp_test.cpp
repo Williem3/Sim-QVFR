@@ -331,9 +331,10 @@ void resources() {
     e.view = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     scene.push_back(both(warp, 0, e, 0.5f));
     const uint64_t bytes = warp.stats().bytes;
-    scene.push_back(
-        both(warp, 0, make_eye(128, 96, kTan, places(128, 96), make_view(64, 48, kTan, kTan, kNoJitter, nothing, ten)),
-             0.5f));
+    // (D3D12 books small textures by 64 KB: a size past that, unlike the D3D11 test's 128 x 96)
+    scene.push_back(both(
+        warp, 0, make_eye(512, 384, kTan, places(512, 384), make_view(256, 192, kTan, kTan, kNoJitter, nothing, ten)),
+        0.5f));
     check(warp.stats().bytes > bytes, "another size: more memory");
     scene.push_back(both(warp, 0, e, 0.5f));
     scene.push_back(both(warp, 0, e, 0.5f));
