@@ -941,6 +941,15 @@ void rules() {
     check(f12::seen_of(4, 5, 0, 99'000'000) == Seen::Waiting, "not reached within 100 ms: waiting");
     check(f12::seen_of(4, 5, 0, 101'000'000) == Seen::Late, "not reached after 100 ms: late");
     check(f12::seen_of(4, 5, 0, 101'000'000, false) == Seen::Waiting, "without the check: waits for ever");
+    std::printf(" [experiment] framegen_flow\n");
+    const std::wstring ini = temp_path(L"sim-qvfr-flow-test.ini");
+    DeleteFileW(ini.c_str());
+    check(!f12::flow_setting_of(ini.c_str()), "no key: off (the default)");
+    WritePrivateProfileStringW(L"experiment", L"framegen_flow", L"1", ini.c_str());
+    check(f12::flow_setting_of(ini.c_str()), "framegen_flow=1: wanted");
+    WritePrivateProfileStringW(L"experiment", L"framegen_flow", L"0", ini.c_str());
+    check(!f12::flow_setting_of(ini.c_str()), "framegen_flow=0: off");
+    DeleteFileW(ini.c_str());
 }
 
 }  // namespace
