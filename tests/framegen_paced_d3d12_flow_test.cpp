@@ -825,6 +825,8 @@ Late late_run(bool noLateCheck) {
 
 void late_off() {
     std::printf(" a unit that never signals\n");
+    // The control first: the real hang below keeps the unit off for the rest of the process (flow.cpp unitHung).
+    const Late c = late_run(true);
     const Late r = late_run(false);
     const bool ok = r.queue && !r.held && !r.gatedEarly && !r.offEarly && !r.gatedLate && r.off && r.late == 1 &&
                     r.offLines == 1 && r.line.find("100 ms") != std::string::npos;
@@ -837,7 +839,6 @@ void late_off() {
         ok ? "PASS" : "CHECK (a hung unit held our queue up, or the flow stayed on)");
     check(ok, what);
     if (!r.line.empty()) std::printf("     %s\n", r.line.c_str());
-    const Late c = late_run(true);
     std::snprintf(what, sizeof(what), "%s gate late_off control: fault=no_late_check queue_held=%d -> %s", kName,
                   c.held, c.held ? "FAIL as it must" : "PASS (CHECK: the planted defect went unseen)");
     check(c.held, what);

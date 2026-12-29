@@ -194,6 +194,7 @@ std::vector<Abandoned>& abandoned() {
 
 int onLogs = 0;
 std::atomic<int> settingLogged{-1};  // the value flow_setting_of last logged
+std::atomic<bool> unitHung{false};   // a run never finished: the unit is not asked again in this process
 
 }  // namespace
 
@@ -395,6 +396,10 @@ bool Flow::Impl::open(UINT w, UINT h) {
     for (const Eye& e : eyes)
         if (e.run == Eye::Run::Recorded || e.run == Eye::Run::Sent) return false;
     close_session();
+    if (unitHung) {
+        turn_off("an earlier session's run never finished (not asked again until the game restarts)", kLate);
+        return false;
+    }
     if (!librarySet) {
         library = nvidia_library();
         librarySet = true;
@@ -630,6 +635,7 @@ void Flow::Impl::poll() {
             }
             case Seen::Late:
                 hung = true;  // stays Sent: release() leaves what it was given alone
+                unitHung = true;
                 turn_off("its result (not there 100 ms after the run went)", kLate);
                 break;
             case Seen::Waiting:
@@ -907,7 +913,7 @@ void Flow::release() {
     n.wanted = wanted;
     n.faults = faults;
     n.counts = n.logged = counts;
-    if (!stuck) {  // a hung unit stays off for the process: a new session would use the same unit
+    if (!stuck) {  // a hung unit stays off (and unitHung for the process): a new session would use the same unit
         n.library = std::move(library);
         n.librarySet = librarySet;
         n.loaded = loaded;
