@@ -14,6 +14,7 @@
 #include <dxgi1_4.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -192,13 +193,15 @@ std::vector<Abandoned>& abandoned() {
 }
 
 int onLogs = 0;
+std::atomic<int> settingLogged{-1};  // the value flow_setting_of last logged
 
 }  // namespace
 
 bool flow_setting_of(const wchar_t* ini) {
     const bool on = GetPrivateProfileIntW(L"experiment", L"framegen_flow", 0, ini) != 0;
-    logf("framegen paced d3d12: optical flow %s ([experiment] framegen_flow=%d%s)", on ? "wanted" : "not wanted",
-         on ? 1 : 0, on ? "; on where the graphics card has the unit" : ", the default");
+    if (settingLogged.exchange(on ? 1 : 0) != (on ? 1 : 0))  // once, and again when it changes
+        logf("framegen paced d3d12: optical flow %s ([experiment] framegen_flow=%d%s)", on ? "wanted" : "not wanted",
+             on ? 1 : 0, on ? "; on where the graphics card has the unit" : ", the default");
     return on;
 }
 
