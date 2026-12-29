@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <string>
 
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
@@ -232,16 +233,21 @@ void log_picture(SessionPicture& sp, double seconds) {
     if (n.frames == b.frames && n.drawn == b.drawn) return;
     const warp12::Stats w = sp.warp.stats();
     using U = unsigned long long;
+    std::string whys;  // the frames whose inputs weren't complete, by their reason
+    for (int i = 1; i < (int)Why::kCount; ++i)
+        if (const uint64_t k = n.whys[i] - b.whys[i])
+            whys += (whys.empty() ? "" : ", ") + std::to_string(k) + " " + why_text((Why)i);
     const uint64_t subs = n.warpSubmissions - b.warpSubmissions;
     logf(
         "framegen paced d3d12: picture, %.1f s: game frames %llu, inputs complete %llu (leased %llu, copied %llu, "
         "copies not made %llu), ring entries none free %llu; generated %llu (%llu moved back), eyes drawn %llu, not "
-        "drawn %llu, backed off %llu; warp %.2f ms GPU a submission (%llu); %s; %.1f MB",
+        "drawn %llu, backed off %llu; warp %.2f ms GPU a submission (%llu); %s (last frame: %s); not complete: %s; "
+        "%.1f MB",
         seconds, (U)(n.frames - b.frames), (U)(n.ready - b.ready), (U)(n.leased - b.leased), (U)(n.copied - b.copied),
         (U)(n.copyFailed - b.copyFailed), (U)noneFree, (U)(n.generated - b.generated), (U)(n.back - b.back),
         (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), (U)(n.backoffs - b.backoffs),
         subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0, (U)subs, sp.ready ? "armed" : input_text(sp.missing),
-        (double)w.bytes / 1e6);
+        why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)w.bytes / 1e6);
 }
 
 void release_picture(SessionPicture& sp) {

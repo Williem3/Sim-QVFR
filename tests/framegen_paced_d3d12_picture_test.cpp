@@ -5,6 +5,8 @@
 //   check off);
 // - generated frames that could not be drawn: a passing cause (inputs missing, a ring in use) pauses the warp and it
 //   is tried again; a fault (a format the warp can't use) ends it for the session;
+// - take_picture with a mod of no game in particular handing vectors and depth of its own: each frame's reason (the
+//   first, depth not handed yet, vectors of another frame, complete) and the second's line that counts them;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
@@ -14,15 +16,20 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "../src/games/ace/game.h"
+#include "../src/games/adapter.h"
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_paced_d3d12/state.h"
+#include "layer/layer.h"
+#include "layer/state.h"
 #include "log.h"
 #include "test_util.h"
 
@@ -73,6 +80,12 @@ uint64_t send() {
     queue->Signal(fence.Get(), ++fenceValue);
     while (fence->GetCompletedValue() < fenceValue) Sleep(1);
     return fenceValue;
+}
+
+// Everything sent to the queue so far done.
+void idle() {
+    queue->Signal(fence.Get(), ++fenceValue);
+    while (fence->GetCompletedValue() < fenceValue) Sleep(1);
 }
 
 ComPtr<ID3D12Resource> texture(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags,
@@ -276,6 +289,149 @@ void draw_failures() {
     }
 }
 
+// ---------------------------------------------------------------- take_picture
+
+// A mod of no game in particular: the eyes' vectors and depth in textures of its own (not the core's rings).
+class FakeMod final : public simqvfr::games::GameAdapter {
+  public:
+    ComPtr<ID3D12Resource> motion[2], depth[2];
+    bool fresh = true, withDepth = true;
+    const simqvfr::games::GameInfo* info() const override { return &ace::kGame; }
+    bool qvfr_start(const simqvfr::games::QvfrStart&) override { return true; }
+    void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
+    bool qvfr_take_frame(simqvfr::Views4Frame&) override { return false; }
+    bool qvfr_latest_frame(simqvfr::Views4Frame&) override { return false; }
+    void qvfr_set_live_layout(const simqvfr::Views4Layout&) override {}
+    void qvfr_set_live(double, double, double, bool) override {}
+    bool qvfr_dlss_held() override { return false; }
+    void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
+        render[0] = render[1] = output[0] = output[1] = 0;
+    }
+    void qvfr_note_views(const XrView*, uint32_t) override {}
+    void qvfr_frame_end() override {}
+    bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
+        if (view < 0 || view > 1) return false;  // (no focus views of its own)
+        out = {};
+        out.motion12 = motion[view].Get();
+        out.depth12 = withDepth ? depth[view].Get() : nullptr;
+        out.motionState = out.depthState = (int)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        out.width = out.viewWidth = 32;
+        out.height = out.viewHeight = 24;
+        out.depthTerms[1] = 0.015;
+        out.fresh = fresh;
+        return true;
+    }
+};
+FakeMod mod;
+
+// The layer's output chain (two stand-ins, the eyes side by side) and a frame of it as the composition submitted it.
+struct Output {
+    fg::Chain chain;
+    XrSpace space = reinterpret_cast<XrSpace>(0x5);
+    Output() {
+        chain.h = reinterpret_cast<XrSwapchain>(0x1234);
+        chain.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        chain.width = 128, chain.height = 48;
+        chain.images.resize(fg::kImages);
+        for (fg::Chain::Image& i : chain.images)
+            i.res = texture(128, 48, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    // Frame `time` in stand-in `image`: its layers into `kept`, the composition's record of its eyes as views4 keeps it.
+    std::vector<fg::PictureUse> frame(int image, XrTime time, fg::Kept& kept) {
+        XrCompositionLayerProjectionView v[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        for (int e = 0; e < 2; ++e) {
+            v[e].pose.orientation.w = 1;
+            v[e].pose.position = {e ? 0.032f : -0.032f, 1.2f, 0};
+            v[e].fov = {-0.8f, 0.8f, 0.7f, -0.7f};
+            v[e].subImage = {chain.h, {{e * 64, 0}, {64, 48}}, 0};
+        }
+        XrCompositionLayerProjection p{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        p.space = space;
+        p.viewCount = 2;
+        p.views = v;
+        const XrCompositionLayerBaseHeader* layers[1] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&p)};
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        info.displayTime = time;
+        info.layerCount = 1;
+        info.layers = layers;
+        kept.copy(info);
+        simqvfr::layer::Quad& q = simqvfr::layer::quad;
+        q.outChain = chain.h;
+        q.fgEyes.resize(1);
+        for (int e = 0; e < 2; ++e) {
+            const float tan[4] = {std::tan(-0.8f), std::tan(0.8f), std::tan(0.7f), std::tan(-0.7f)};
+            std::memcpy(q.fgEyes[0].outerTan[e], tan, sizeof(tan));
+        }
+        q.fgEyes[0].focus = false;
+        q.fgSubmitted = 0;
+        q.fgSubmittedFrame = simqvfr::layer::endFrames;
+        return {{&chain, image}};
+    }
+};
+
+fg::Why take(fg::SessionPicture& sp, Output& o, int image, XrTime time, fg::FramePicture& p) {
+    fg::Kept kept;
+    const std::vector<fg::PictureUse> uses = o.frame(image, time, kept);
+    fg::take_picture(sp, device.Get(), queue.Get(), fence->GetCompletedValue(), fence.Get(), kept, uses, time, true, p);
+    fg::Input missing;
+    fg::Why why;
+    fg::picture_ready(sp, missing, why);
+    return why;
+}
+
+void reasons() {
+    printf(" take_picture: each frame's reason\n");
+    for (int e = 0; e < 2; ++e) {
+        mod.motion[e] = texture(32, 24, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mod.depth[e] = texture(32, 24, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    simqvfr::layer::game = &mod;
+    fg::SessionPicture sp;
+    Output o;
+    const int neither = count_in_log("are neither the core's rings nor");
+    fg::Why why[4];
+    {
+        fg::FramePicture p;
+        why[0] = take(sp, o, 0, 1000, p);
+    }
+    mod.withDepth = false;
+    {
+        fg::FramePicture p;
+        why[1] = take(sp, o, 1, 2000, p);
+    }
+    mod.withDepth = true;
+    mod.fresh = false;
+    {
+        fg::FramePicture p;
+        why[2] = take(sp, o, 0, 3000, p);
+    }
+    mod.fresh = true;
+    {
+        fg::FramePicture p;
+        why[3] = take(sp, o, 1, 4000, p);
+    }
+    fg::log_picture(sp, 1.0);
+    const bool counted = count_in_log(
+                             "not complete: 1 the mod's vectors of another frame, or handed already, 1 vectors "
+                             "without depth (its terms not known yet), 1 no frame with inputs just before it") == 1;
+    const bool lastSaid = count_in_log("(last frame: inputs complete)") >= 1;
+    gate("reasons",
+         why[0] == fg::Why::FirstFrame && why[1] == fg::Why::DepthUnknown && why[2] == fg::Why::NotFresh &&
+             why[3] == fg::Why::Complete && counted && lastSaid &&
+             count_in_log("are neither the core's rings nor") == neither,
+         std::string("first=") + fg::why_text(why[0]) + " no_depth=" + fg::why_text(why[1]) +
+             " not_fresh=" + fg::why_text(why[2]) + " then=" + fg::why_text(why[3]) + " counted=" + n(counted) +
+             " last_said=" + n(lastSaid),
+         "a frame given another reason than its own, the line not counting them, or missing depth called uncopyable");
+    idle();  // (the copies' list on the queue done before it goes)
+    fg::release_picture(sp);
+    simqvfr::layer::game = nullptr;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -300,5 +456,6 @@ int SIM_QVFR_TEST_MAIN() {
     logStart = read_text(simqvfr::log_file()).size();
     lease_ring();
     draw_failures();
+    reasons();
     return test_result();
 }

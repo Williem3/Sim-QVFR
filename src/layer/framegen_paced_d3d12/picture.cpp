@@ -64,7 +64,8 @@ int composed_layer(const Kept& kept, ComposedEyes& eyes) {
 }
 
 // The eye's image in the frame's swapchains: its index in `uses`, -1 where the warp can't draw it.
-int eye_use(SessionPicture& sp, const XrSwapchainSubImage& image, const std::vector<PictureUse>& uses) {
+int eye_use(SessionPicture& sp, const XrSwapchainSubImage& image, const std::vector<PictureUse>& uses, Why& why) {
+    why = Why::EyeMisfit;
     const XrRect2Di& r = image.imageRect;
     for (size_t i = 0; i < uses.size(); ++i) {
         const Chain& c = *uses[i].chain;
@@ -110,47 +111,45 @@ struct Plan {
     CopyJob jobs[8];
     int count = 0;
     warp12::ViewSource* targets[4] = {};
-    bool rewritten = false;  // a ring entry held the next frame by the time it was leased
 };
 
 // One input of a view: a ring entry of the core's leased and read in place, else planned for a copy.
-bool input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int which, ID3D12Resource* from, int state,
-              uint32_t w, uint32_t h, ID3D12Resource*& to, D3D12_RESOURCE_STATES& toState) {
-    if (!from) return false;
+Why input_of(FramePicture& out, Plan& plan, ID3D12Fence* ours, int view, int which, ID3D12Resource* from, int state,
+             uint32_t w, uint32_t h, ID3D12Resource*& to, D3D12_RESOURCE_STATES& toState) {
     const mv12::FgLeaseResult lease = mv12::framegen_lease(from, ours, mv12::kFgLeaseHeld);
-    if (lease == mv12::FgLeaseResult::Rewritten) {
-        plan.rewritten = true;
-        return false;
-    }
+    if (lease == mv12::FgLeaseResult::Rewritten) return Why::Rewritten;
     if (lease == mv12::FgLeaseResult::Leased) {
         out.leased.push_back(from);
         to = from;
         toState = (D3D12_RESOURCE_STATES)state;
-        return true;
+        return Why::Complete;
     }
     const D3D12_RESOURCE_DESC d = from->GetDesc();
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.Width < w || d.Height < h ||
         (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || plan.count >= (int)std::size(plan.jobs))
-        return false;
+        return Why::NotCopyable;
     plan.jobs[plan.count++] = {from, (D3D12_RESOURCE_STATES)state, view, which, w, h};
     to = nullptr;  // filled once the copy is planned into a slot
-    return true;
+    return Why::Complete;
 }
 
 // A view's vectors and depth for the warp.
-bool view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours, int view,
-             const games::FramegenView& from, warp12::ViewSource& to) {
-    const bool inputs = input_of(out, plan, ours, view, 0, from.motion12, from.motionState, from.width, from.height,
-                                 to.motion, to.motionState) &&
-                        input_of(out, plan, ours, view, 1, from.depth12, from.depthState, from.width, from.height,
-                                 to.depth, to.depthState);
-    if (!inputs) {
-        if (!plan.rewritten && !std::exchange(sp.formatLogged, true))
+Why view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours, int view,
+            const games::FramegenView& from, warp12::ViewSource& to) {
+    if (!from.motion12) return Why::NoVectors;
+    if (!from.depth12) return Why::DepthUnknown;  // (the core hands none while its depth terms aren't known)
+    Why why = input_of(out, plan, ours, view, 0, from.motion12, from.motionState, from.width, from.height, to.motion,
+                       to.motionState);
+    if (why == Why::Complete)
+        why = input_of(out, plan, ours, view, 1, from.depth12, from.depthState, from.width, from.height, to.depth,
+                       to.depthState);
+    if (why != Why::Complete) {
+        if (why == Why::NotCopyable && !std::exchange(sp.formatLogged, true))
             logf(
                 "framegen paced d3d12: picture: view %d's vectors or depth (%u x %u) are neither the core's rings nor "
                 "a texture the engine can copy (a depth-stencil, samples, too small): no generated frames from them",
                 view, from.width, from.height);
-        return false;
+        return why;
     }
     plan.targets[view] = &to;
     to.w = from.width;
@@ -162,25 +161,26 @@ bool view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* our
         to.jitter[i] = from.jitter[i];
     }
     to.headInVectors = !from.headRemoved;
-    return true;
+    return Why::Complete;
 }
 
 // One eye of the game's frame: the composed image, the views' vectors, this frame's pose and the one before's.
-Input take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const ComposedEyes& eyes,
-               const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours, FramePicture& out, Plan& plan) {
+Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const ComposedEyes& eyes,
+             const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours, FramePicture& out, Plan& plan) {
     const XrCompositionLayerProjectionView& v = layer.views[e];
-    const int use = eye_use(sp, v.subImage, uses);
-    if (use < 0) return Input::NoImage;
+    Why why = Why::Complete;
+    const int use = eye_use(sp, v.subImage, uses, why);
+    if (use < 0) return why;
     const EyeRecord now = record_of(v, layer.space, eyes, e, time);
     const EyeRecord before = std::exchange(sp.record[e], now);
 
     games::FramegenView outer, focus;
-    if (!game || !game->framegen_view(e, outer) || !outer.fresh || !outer.width || !outer.height)
-        return Input::NoVectors;
-    if (!before.time || before.time != sp.lastTime || before.space != now.space) return Input::Skip;
+    if (!game || !game->framegen_view(e, outer) || !outer.width || !outer.height) return Why::NoVectors;
+    if (!outer.fresh) return Why::NotFresh;
+    if (!before.time || before.time != sp.lastTime || before.space != now.space) return Why::FirstFrame;
     const float d[3] = {now.pose.p[0] - before.pose.p[0], now.pose.p[1] - before.pose.p[1],
                         now.pose.p[2] - before.pose.p[2]};
-    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > kRecentreM * kRecentreM) return Input::Skip;
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > kRecentreM * kRecentreM) return Why::Jump;
 
     warp12::EyeSource& to = out.eye[e];
     const XrRect2Di& r = v.subImage.imageRect;
@@ -203,15 +203,15 @@ Input take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& la
     to.beforeTime = before.time;
     std::memcpy(to.outer.tan, now.outerTan, sizeof(to.outer.tan));
     std::memcpy(to.outer.prevTan, before.outerTan, sizeof(to.outer.prevTan));
-    if (!view_of(sp, out, plan, ours, e, outer, to.outer)) return Input::Skip;
+    if ((why = view_of(sp, out, plan, ours, e, outer, to.outer)) != Why::Complete) return why;
     to.hasFocus = now.focus && before.focus && game->framegen_view(2 + e, focus) && focus.fresh && focus.width &&
-                  focus.height && view_of(sp, out, plan, ours, 2 + e, focus, to.focus);
+                  focus.height && view_of(sp, out, plan, ours, 2 + e, focus, to.focus) == Why::Complete;
     std::memcpy(to.focus.tan, now.focusTan, sizeof(to.focus.tan));
     std::memcpy(to.focus.prevTan, before.focusTan, sizeof(to.focus.prevTan));
     std::memcpy(to.focus.turn, now.focusTurn, sizeof(to.focus.turn));
     std::memcpy(to.focus.prevTurn, before.focusTurn, sizeof(to.focus.prevTurn));
     to.feather = eyes.feather;
-    return Input::Ready;
+    return Why::Complete;
 }
 
 bool make_copy(ID3D12Device* device, const D3D12_RESOURCE_DESC& like, uint32_t w, uint32_t h,
@@ -315,6 +315,52 @@ bool copy_planned(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* 
 
 }  // namespace
 
+const char* why_text(Why w) {
+    switch (w) {
+        case Why::Complete:
+            return "inputs complete";
+        case Why::NoComposedEyes:
+            return "no composed eyes (a menu, loading, or QVFR not composed by the layer)";
+        case Why::EyeMisfit:
+            return "the composed eye is not inside its swapchain";
+        case Why::NoVectors:
+            return "the mod handed no vectors";
+        case Why::NotFresh:
+            return "the mod's vectors of another frame, or handed already";
+        case Why::DepthUnknown:
+            return "vectors without depth (its terms not known yet)";
+        case Why::FirstFrame:
+            return "no frame with inputs just before it";
+        case Why::Jump:
+            return "the tracking space changed (a jump)";
+        case Why::Rewritten:
+            return "a ring entry held the next frame when leased";
+        case Why::NotCopyable:
+            return "the mod's vectors or depth can't be copied";
+        case Why::CopyNotMade:
+            return "no free copy slot or list";
+        case Why::kCount:
+            break;
+    }
+    return "?";
+}
+
+Input input_of_why(Why w) {
+    switch (w) {
+        case Why::Complete:
+            return Input::Ready;
+        case Why::NoComposedEyes:
+        case Why::EyeMisfit:
+            return Input::NoImage;
+        case Why::NoVectors:
+        case Why::NotFresh:
+        case Why::DepthUnknown:
+            return Input::NoVectors;
+        default:
+            return Input::Skip;
+    }
+}
+
 const char* input_text(Input i) {
     switch (i) {
         case Input::Ready:
@@ -378,7 +424,7 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     std::lock_guard lock(sp.m);
     ++sp.counts.frames;
     out.ours = ours;
-    Input input = Input::NoImage;
+    Why why = Why::NoComposedEyes;
     Plan plan;
     if (layer >= 0) {
         out.layer = layer;
@@ -387,28 +433,31 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
         kept.each_chain([&](XrSwapchain h) {
             for (size_t i = 0; i < uses.size(); ++i) out.useViews[i] += uses[i].chain->h == h;
         });
-        const Input eye[2] = {take_eye(sp, 0, l, eyes, uses, time, ours, out, plan),
-                              take_eye(sp, 1, l, eyes, uses, time, ours, out, plan)};
-        input = std::max(eye[0], eye[1]);
+        const Why eye[2] = {take_eye(sp, 0, l, eyes, uses, time, ours, out, plan),
+                            take_eye(sp, 1, l, eyes, uses, time, ours, out, plan)};
+        why = input_of_why(eye[1]) > input_of_why(eye[0]) ? eye[1] : eye[0];
         for (int e = 0; e < 2; ++e) out.place[e] = l.views[e].pose.position;
     }
-    if (input == Input::Ready && plan.count) {
+    if (why == Why::Complete && plan.count) {
         const mv12::OwnScope own;  // our list on the game's queue: not the game's work
         if (copy_planned(sp, device, gameQueue, gameDone, ours, plan, out)) {
             ++sp.counts.copied;
         } else {
             ++sp.counts.copyFailed;
-            input = Input::Skip;
+            why = Why::CopyNotMade;
             if (!std::exchange(sp.copyLogged, true))
                 log_line(
                     "framegen paced d3d12: picture: a copy of the mod's own vectors and depth not made (no free slot "
                     "or "
                     "list: our queue still reads them): the frame is shown without a generated one");
         }
-    } else if (input == Input::Ready) {
+    } else if (why == Why::Complete) {
         ++sp.counts.leased;
     }
     sp.lastTime = time;
+    sp.why = why;
+    ++sp.counts.whys[(int)why];
+    const Input input = input_of_why(why);
     if (input == Input::Ready) {
         out.moves = armed;
         out.dump = sp.withInputs++ + 1 == picture_settings().dumpFrame;
@@ -445,9 +494,10 @@ void forget_picture(SessionPicture& sp) {
     for (EyeRecord& r : sp.record) r = EyeRecord{};
 }
 
-bool picture_ready(SessionPicture& sp, Input& missing) {
+bool picture_ready(SessionPicture& sp, Input& missing, Why& why) {
     std::lock_guard lock(sp.m);
     missing = sp.missing;
+    why = sp.why;
     return sp.ready;
 }
 

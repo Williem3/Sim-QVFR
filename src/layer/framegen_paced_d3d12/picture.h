@@ -51,6 +51,23 @@ PictureSettings picture_settings();
 
 enum class Input { Ready, Skip, NoImage, NoVectors };  // Skip: this frame only (the first one, a jump)
 const char* input_text(Input i);                       // for the log
+// Why a frame's inputs were not complete, each frame its own (the second's line counts them).
+enum class Why {
+    Complete,
+    NoComposedEyes,  // a menu, loading, or QVFR not composed by the layer
+    EyeMisfit,       // the composed eye is not inside its swapchain
+    NoVectors,       // the mod handed no vectors for the view
+    NotFresh,        // the mod's vectors are of another frame, or were handed already
+    DepthUnknown,    // vectors without depth: its terms not known yet
+    FirstFrame,      // no frame of the game with inputs just before it
+    Jump,            // the eye moved over 0.5 m in a frame: the tracking space changed
+    Rewritten,       // a ring entry held the next frame by the time it was leased
+    NotCopyable,     // a mod's own vectors or depth the engine can't copy (a depth-stencil, samples, too small)
+    CopyNotMade,     // no free copy slot or list (our queue still reads them)
+    kCount
+};
+const char* why_text(Why w);
+Input input_of_why(Why w);
 
 // An eye of the game's last frame, for the next one's head motion and the views' tangents before.
 struct EyeRecord {
@@ -77,6 +94,7 @@ struct PictureCounts {
     uint64_t frames = 0, ready = 0, leased = 0, copied = 0, copyFailed = 0;  // game frames; their inputs
     uint64_t drawn = 0, failed = 0, generated = 0, back = 0;                 // eyes; pictures (moved back)
     uint64_t backoffs = 0;  // times the warp paused for a passing cause
+    uint64_t whys[(int)Why::kCount] = {};                                    // game frames by why (Complete among them)
     double warpGpuMs = 0;                                                    // of the submissions that warped
     uint64_t warpSubmissions = 0;
 };
@@ -94,6 +112,7 @@ struct SessionPicture {
     XrTime lastTime = 0;  // the game's last frame's
     int readyRow = 0, missingRow = 0;
     Input missing = Input::NoImage;
+    Why why = Why::NoComposedEyes;  // the last frame's
     bool ready = false, misfitLogged = false, formatLogged = false, copyLogged = false, firstLogged = false;
     uint64_t withInputs = 0;  // game frames with complete inputs (framegen_paced_dump counts them)
     std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
@@ -165,7 +184,7 @@ void picture_signalled(SessionPicture& sp, uint64_t gameValue);
 // The history and the inputs forgotten (frame generation off, a session's end, a change of the tracking space).
 void forget_picture(SessionPicture& sp);
 // "Ready": a few frames in a row had their inputs (the warp is worth arming); else why not.
-bool picture_ready(SessionPicture& sp, Input& missing);
+bool picture_ready(SessionPicture& sp, Input& missing, Why& why);  // (and the last frame's why)
 
 // ---- the presenter (moves.cpp)
 
