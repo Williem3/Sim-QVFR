@@ -1,12 +1,16 @@
 // The D3D12 paced frame generator's presenter: the thread that begins, fills and ends the runtime's frames, one in every
 // refresh, with a helper of its own in xrWaitFrame (Pimax blocks there, SteamVR in xrBeginFrame: both stay on our
 // threads). It shows the newest finished frame of the game that is due; with none new, the one shown before stays, so
-// once a picture was shown every refresh has one. Copies into the runtime's images go on our queue only.
+// once a picture was shown every refresh has one. Copies into the runtime's images go on our queue only. With
+// framegen_paced_picture=paced a frame's eyes are moved on by the refreshes past its own (picture.h, moves.cpp); a
+// picture that can't be made keeps the one before, or shows the new frame as the game drew it.
 //
 // Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#include <cmath>
 #include <iterator>
 
+#include "engine/d3d12_multiview.h"
 #include "layer/framegen_paced_d3d12/state.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -18,6 +22,16 @@ constexpr double kPickShare = 0.4;  // of a refresh: how long a due frame that i
 constexpr int kWaitBackMs = 2000;   // at the session's end: the runtime's xrWaitFrame (a refresh or two)
 constexpr int kStopMs = 3000;       // ... the presenter as a whole
 constexpr int kErrorLogs = 10;
+constexpr double kDrawShare = 0.6;  // of a refresh after xrBeginFrame returned: no warp is started past it
+constexpr double kPictureLogMs = 1000;
+
+// Why a picture was not moved on, each logged the first time in the process.
+enum class NotMoved { TooLate, NotReady, EyesNotDrawn };
+std::atomic<unsigned> notMovedLogged{0};
+void log_not_moved(NotMoved why, const char* text) {
+    if (!(notMovedLogged.fetch_or(1u << (int)why) & (1u << (int)why)))
+        logf("framegen paced d3d12: picture: %s (the first time; the second's 'pictures:' line counts them)", text);
+}
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, UINT sub, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
     D3D12_RESOURCE_BARRIER b{};
@@ -84,19 +98,55 @@ bool pick(Session& s, int64_t slot, int64_t limitNs) {
 struct Copy {
     Frame::Use use;
     uint32_t index = 0;
+    int i = 0;  // into the frame's uses
 };
+
+// A frame's eyes moved on in this refresh (`p` null: every image as drawn), and what came of it.
+struct Move {
+    FramePicture* p = nullptr;
+    float fraction = 0;
+    bool prepare = false;       // its tone first (prepare_picture)
+    int moved = 0, failed = 0;  // eyes
+    bool prepared = false;
+    bool asDrawn = false;  // its eyes as the game drew them, its poses the game's
+    bool eye(int i) const { return p && fraction != 0 && (p->eyeUse[0] == i || p->eyeUse[1] == i); }
+};
+
+// The stand-in into the runtime's image as drawn, on its own (after a warp that failed).
+void copy_one(ID3D12GraphicsCommandList* list, const Chain& c, ID3D12Resource* stand, ID3D12Resource* real) {
+    const D3D12_RESOURCE_BARRIER to[2] = {
+        transition(stand, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, c.rest, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(real, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   D3D12_RESOURCE_STATE_COPY_DEST)};
+    list->ResourceBarrier(2, to);
+    for (uint32_t slice = 0; slice < c.slices; ++slice) {
+        D3D12_TEXTURE_COPY_LOCATION dst{real, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+            src{stand, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.SubresourceIndex = slice * c.realMips;
+        src.SubresourceIndex = slice;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    const D3D12_RESOURCE_BARRIER back[2] = {
+        transition(stand, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, c.rest),
+        transition(real, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    list->ResourceBarrier(2, back);
+}
 
 // The stand-ins that changed since the runtime's images last got them, into those images on our queue, all of the
 // frame's at once: an image whose wait times out stays acquired (OpenXR: wait for it again, never acquire twice), the
 // others wait with it, and nothing is copied that refresh, so the runtime keeps showing the frame before whole, never one
-// eye's new picture beside the other's old one. False: not copied this refresh.
-bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs) {
+// eye's new picture beside the other's old one. With `m.fraction` the eyes' swapchain is drawn moved on instead
+// (record_moved); one whose warp fails is copied whole as drawn in the same list. False: not copied this refresh.
+bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, int64_t periodNs, int64_t& cpuNs,
+                  Move& m) {
     const int64_t from = clock_ns();
     std::vector<Copy> copies;
     bool ready = true;
-    for (const Frame::Use& u : f.uses) {
+    for (int i = 0; i < (int)f.uses.size(); ++i) {
+        const Frame::Use& u = f.uses[i];
         Chain& c = *u.chain;
-        if (c.filled && c.shown == c.images[u.image].content && c.heldIndex < 0) continue;
+        if (!m.eye(i) && c.filled && c.shown == c.images[u.image].content && !c.moved && c.heldIndex < 0) continue;
         if (c.heldIndex < 0) {
             const XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             uint32_t index = 0;
@@ -119,7 +169,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             }
         }
         if (c.heldWaited)
-            copies.push_back({u, (uint32_t)c.heldIndex});
+            copies.push_back({u, (uint32_t)c.heldIndex, i});
         else
             ready = false;
     }
@@ -132,14 +182,17 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
         cpuNs = clock_ns() - from;
         return false;
     }
-    if (copies.empty()) {
+    if (copies.empty() && !m.prepare) {
         cpuNs = clock_ns() - from;
         return ready;
     }
     uint64_t value = 0;
+    std::vector<bool> moved(copies.size());
     if (ID3D12GraphicsCommandList* list = s.ours.begin()) {
+        if (m.prepare) m.prepared = prepare_picture(s.picture, list, s.device.Get(), *m.p, f.pictureUses);
         std::vector<D3D12_RESOURCE_BARRIER> to, back;
         for (const Copy& k : copies) {
+            if (m.eye(k.i)) continue;
             const Chain& c = *k.use.chain;
             ID3D12Resource* stand = c.images[k.use.image].res.Get();
             ID3D12Resource* real = c.real[k.index];
@@ -153,9 +206,10 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                 back.push_back(transition(real, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
                                           D3D12_RESOURCE_STATE_RENDER_TARGET));
         }
-        list->ResourceBarrier((UINT)to.size(), to.data());
+        if (!to.empty()) list->ResourceBarrier((UINT)to.size(), to.data());
         for (const Copy& k : copies) {
             const Chain& c = *k.use.chain;
+            if (m.eye(k.i)) continue;
             for (uint32_t slice = 0; slice < c.slices; ++slice) {
                 D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
                 dst.pResource = c.real[k.index];
@@ -167,7 +221,25 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                 list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             }
         }
-        list->ResourceBarrier((UINT)back.size(), back.data());
+        if (!back.empty()) list->ResourceBarrier((UINT)back.size(), back.data());
+        // The eyes' swapchain moved on; with an eye not drawn, the whole of it as drawn over it (never one eye moved
+        // beside the other as drawn), so the frame's poses stay the game's.
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const Copy& k = copies[i];
+            if (!m.eye(k.i)) continue;
+            const Chain& c = *k.use.chain;
+            const int eyes = (m.p->eyeUse[0] == k.i) + (m.p->eyeUse[1] == k.i);
+            const int drawn =
+                record_moved(s.picture, list, *m.p, f.pictureUses, k.i, c.real[k.index], c.realMips, m.fraction);
+            moved[i] = drawn == eyes;
+            m.moved += drawn;
+            m.failed += eyes - drawn;
+            if (!moved[i]) copy_one(list, c, c.images[k.use.image].res.Get(), c.real[k.index]);
+        }
+        if (m.failed) {
+            m.moved = 0;
+            std::fill(moved.begin(), moved.end(), false);
+        }
         value = s.ours.submit();
     }
     // Released after the copy is submitted: OpenXR wants the work on the binding's queue (ours) by then.
@@ -188,11 +260,96 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
             c.images[copies[i].use.image].read = value;
             c.filled = true;
             c.shown = c.images[copies[i].use.image].content;
+            c.moved = moved[i];
         }
+        if (m.prepared && value)  // the tone read the eyes' stand-ins too
+            for (int e = 0; e < 2; ++e)
+                if (m.p->eyeUse[e] >= 0) {
+                    const Frame::Use& u = f.uses[m.p->eyeUse[e]];
+                    u.chain->images[u.image].read = std::max(u.chain->images[u.image].read, value);
+                }
+    }
+    if (m.p) {
+        picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction);
+        if (m.moved && value) s.warped.push_back(value);
     }
     s.changed.notify_all();  // a stand-in may be free again (memory short)
     cpuNs = clock_ns() - from;
     return ok && ready;
+}
+
+// Every use of the frame is in the runtime's images as its stand-in has it (moved on or not).
+bool shown_already(const Frame& f) {
+    return std::all_of(f.uses.begin(), f.uses.end(), [](const Frame::Use& u) {
+        return u.chain->filled && u.chain->shown == u.chain->images[u.image].content && u.chain->heldIndex < 0;
+    });
+}
+
+// What the slot shows of frame `f` (moved on by the slots past its own, or as drawn) into `m`. False: nothing to copy,
+// the picture given before stays.
+bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t period, XrTime time, int64_t begunNs,
+               Move& m) {
+    FramePicture* p = f.picture.get();
+    if (!p || !p->moves || !picture_settings().warps || p->layer < 0) return true;  // as drawn, what changed
+    const XrSpace space = f.kept.layers[p->layer].projection.space;
+    locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
+    m.p = p;
+    m.prepare = !f.prepared;
+    m.asDrawn = true;
+    const int64_t past = slot - f.at.due;
+    if (!past) return true;  // its own slot: as drawn, with the game's poses
+    bool draw = false;
+    const float fraction = picture_fraction(s.picture, *p, slot, f.at.due, f.at.before, period, f.stepNs, draw);
+    if (!draw) {  // moved as far as it goes: the picture before stays
+        m.prepare = false;
+        return !shown_already(f);
+    }
+    const bool late = clock_ns() > begunNs + (int64_t)(kDrawShare * (double)period);
+    bool ready = false;
+    if (!late) {
+        const mv12::OwnScope own;
+        ready = s.picture.warp.ready(s.device.Get());
+    }
+    if (late || !ready) {
+        {
+            std::lock_guard lock(g.m);
+            ++(late ? g.stats.tooLate : g.stats.warpNotReady);
+        }
+        if (late)
+            log_not_moved(NotMoved::TooLate,
+                          "too late in the refresh for a warp: the picture before stays (a new frame: as drawn)");
+        else
+            log_not_moved(NotMoved::NotReady,
+                          "the warp is not ready (its shaders or pipeline): the picture before stays (a new frame: as "
+                          "drawn)");
+        m.prepare = false;
+        return !shown_already(f);
+    }
+    if (past < 0) locate_eyes(s.picture, api.locateViews, s.h, space, f.at.due, time - past * period);  // ahead
+    drift_eyes(s.picture, *p, f.at.due, slot);
+    m.fraction = fraction;
+    m.asDrawn = false;
+    return true;
+}
+
+// After the slot's copies (`copied`: all made): the poses that go with what the runtime's images now hold, the counts.
+void after_slot(Frame& f, const Move& m, bool copied) {
+    if (!m.p) return;
+    if (m.prepared) f.prepared = true;
+    if (!copied) return;  // the images as they were: their poses too
+    const bool moved = !m.asDrawn && m.moved && !m.failed;
+    if (!moved) m.p->moved = 0;
+    place_eyes(*m.p, f.kept, moved);
+    if (m.asDrawn) return;
+    std::lock_guard lock(g.m);
+    if (moved) {
+        ++g.stats.moved;
+        g.stats.movedBack += m.fraction < 0;
+    } else if (m.failed) {
+        ++g.stats.eyesNotDrawn;
+        log_not_moved(NotMoved::EyesNotDrawn,
+                      "an eye could not be warped: the frame shown as the game drew it, its poses the game's");
+    }
 }
 
 // One refresh: the frame begun for `state`, up to its xrEndFrame.
@@ -226,8 +383,14 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     }
     int64_t copyCpu = 0;
     bool copied = true;
-    if (f && render)
-        copied = protect("copy", [&] { copied = copy_changed(s, api, *f, faults, period, copyCpu); }) && copied;
+    if (f && render) {
+        Move m;
+        copied = protect("copy", [&] {
+            if (plan_slot(s, api, *f, slot, period, state.predictedDisplayTime, begunNs, m))
+                copied = copy_changed(s, api, *f, faults, period, copyCpu, m);
+            after_slot(*f, m, copied);
+        }) && copied;
+    }
 
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -241,12 +404,33 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     if (XR_FAILED(r) && s.endLogs++ < kErrorLogs) logf("framegen paced d3d12: the runtime refused a frame: %d", (int)r);
     bury(s, api, false);
 
-    int64_t at = 0, delay = 0, gpu = 0;
+    struct Took {
+        int64_t at = 0, delay = 0, gpu = 0;
+    };
+    std::vector<Took> took;
+    std::vector<double> warpMs;
+    Took t;
+    uint64_t value = 0;
+    while (s.ours.take(t.at, t.delay, t.gpu, value)) {
+        took.push_back(t);
+        while (!s.warped.empty() && s.warped.front() < value) s.warped.pop_front();
+        if (!s.warped.empty() && s.warped.front() == value) {
+            s.warped.pop_front();
+            warpMs.push_back(ms_of(t.gpu));
+        }
+    }
+    // The picture's GPU time and its second's line, under no engine lock (picture.h's order).
+    for (const double ms : warpMs) picture_gpu(s.picture, ms);
+    if (s.pictureLogNs == 0) s.pictureLogNs = endedNs;
+    if (ms_of(endedNs - s.pictureLogNs) >= kPictureLogMs) {
+        log_picture(s.picture, ms_of(endedNs - s.pictureLogNs) / 1000.0);
+        s.pictureLogNs = endedNs;
+    }
     std::lock_guard lock(g.m);
-    while (s.ours.take(at, delay, gpu)) {
-        s.delay.add(at, delay);
-        g.stats.queueDelay.add(delay);
-        g.stats.copyGpu.add(gpu);
+    for (const Took& t : took) {
+        s.delay.add(t.at, t.delay);
+        g.stats.queueDelay.add(t.delay);
+        g.stats.copyGpu.add(t.gpu);
     }
     if (XR_FAILED(r)) {
         s.refused = r;
@@ -296,6 +480,7 @@ void present(SessionPtr held) {
     Session& s = *held;
     SetThreadDescription(GetCurrentThread(), L"Sim-QVFR paced frame generation (D3D12)");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    const mv12::OwnScope own;  // our lists, objects and runtime calls on this thread: never taken for the game's
     Api api;
     Faults faults;
     {

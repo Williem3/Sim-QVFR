@@ -508,13 +508,14 @@ void menu_open(int64_t now) {
         }
         // Sim-QVFR's own frame generation (layer/framegen.h; GameFeatures::frameGen: LMU, ACE, Assetto Corsa): its section
         // on the Perf. Enhancers page while a launch with it on runs, and the refresh to show the kick-in as fps.
-        const bool paced12 = framegen_paced_d3d12::has_session();     // (each frame twice: no Picture Perfect yet)
+        const bool paced12 = framegen_paced_d3d12::has_session();  // (Picture Perfect with its generated pictures)
         const bool paced = framegen_paced::has_session() || paced12;  // (experiment.framegen is off for its session)
         menu.model.launch.ownFg =
             (experiment.framegen || paced) && game && game->info() && game->info()->features.frameGen;
         // (the paced engine has a Picture Perfect of its own: framegen_paced/engine.h)
         menu.model.launch.ownFgInterp =
-            menu.model.launch.ownFg && ((paced && !paced12) || (!paced && framegen_supports_interpolate()));
+            menu.model.launch.ownFg && ((paced && !paced12) || (paced12 && framegen_paced_d3d12::moves_pictures()) ||
+                                        (!paced && framegen_supports_interpolate()));
         menu.model.launch.refreshHz = paced12 ? framegen_paced_d3d12::refresh_hz()
                                       : paced ? framegen_paced::refresh_hz()
                                               : framegen_refresh_hz();

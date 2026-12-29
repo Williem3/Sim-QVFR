@@ -32,6 +32,7 @@ class OurQueue {
     bool wait(uint64_t value, DWORD ms);  // on the CPU, any thread
     // A finished submission's times: when it was sent off (clock_ns), how late it started, how long it ran. False: none.
     bool take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs);
+    bool take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs, uint64_t& value);  // ... and its fence value
 
   private:
     static constexpr int kRing = 3;
@@ -65,6 +66,8 @@ class GameFence {
     uint64_t signal(ID3D12CommandQueue* game);  // the value that marks the frame drawn, 0 on an error
     uint64_t done() const { return fence_ ? fence_->GetCompletedValue() : UINT64_MAX; }
     bool event(uint64_t value, HANDLE event);  // set once that value is done
+    uint64_t last() const { return value_; }   // the value of the last Signal
+    bool wait(uint64_t value, DWORD ms);       // on the CPU (the session's end: the game's last copies)
 
   private:
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;

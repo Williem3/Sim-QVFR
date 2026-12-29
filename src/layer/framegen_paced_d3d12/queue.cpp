@@ -130,10 +130,16 @@ bool OurQueue::wait(uint64_t value, DWORD ms) {
 }
 
 bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs) {
+    uint64_t value = 0;
+    return take(atNs, delayNs, gpuNs, value);
+}
+
+bool OurQueue::take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs, uint64_t& value) {
     if (sent_.empty() || fence_->GetCompletedValue() < sent_.front().value) return false;
     if (framegen_paced::clock_ns() - calAtNs_ > kCalibrateNs) calibrate();
     const Sent s = sent_.front();
     sent_.pop_front();
+    value = s.value;
     const uint64_t from = stamps_[s.slot * 2], to = stamps_[s.slot * 2 + 1];
     if (!from || to < from) return false;
     atNs = s.atNs;
@@ -153,6 +159,15 @@ uint64_t GameFence::signal(ID3D12CommandQueue* game) {
 
 bool GameFence::event(uint64_t value, HANDLE event) {
     return fence_ && event && SUCCEEDED(fence_->SetEventOnCompletion(value, event));
+}
+
+bool GameFence::wait(uint64_t value, DWORD ms) {
+    if (!fence_ || fence_->GetCompletedValue() >= value) return true;
+    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!e) return false;
+    const bool done = SUCCEEDED(fence_->SetEventOnCompletion(value, e)) && WaitForSingleObject(e, ms) == WAIT_OBJECT_0;
+    CloseHandle(e);
+    return done;
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

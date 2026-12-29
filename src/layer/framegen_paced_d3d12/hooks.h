@@ -22,6 +22,7 @@ bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter*
 void live(const LiveSettings& settings);
 // For the overlay, the menu, turbo: the engine has the session; its overlay line; the headset's refresh (0: not known).
 bool has_session();
+bool moves_pictures();  // framegen_paced_picture=paced: generated pictures (Picture Perfect offered), not copies
 bool osd(double& realFps, double& totalFps, double& refreshMs);
 double refresh_hz();
 

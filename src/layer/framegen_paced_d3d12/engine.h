@@ -42,6 +42,7 @@ struct Api {
     PFN_xrDestroySwapchain destroySwapchain = nullptr;
     PFN_xrDestroySpace destroySpace = nullptr;
     PFN_xrEnumerateViewConfigurationViews viewConfigurationViews = nullptr;  // the memory check's sizes
+    PFN_xrLocateViews locateViews = nullptr;  // the eyes' own move in a generated picture (null: not moved)
 
     bool complete() const {
         return wait && begin && end && images && acquire && waitImage && release && createSession && createSwapchain &&

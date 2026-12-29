@@ -9,6 +9,8 @@
 #include <cwchar>
 
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/picture.h"
+#include "layer/framegen_warp.h"
 #include "log.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -19,6 +21,7 @@ Dispatch real;  // the runtime's (the layers below)
 PFN_xrDestroyInstance realDestroyInstance = nullptr;
 bool wrapped = false;
 std::atomic<bool> sessionOurs{false};
+PictureSettings pictureStart;  // the launch's framegen_paced_picture (warps: paced) and framegen_paced_dump
 
 // Why layer/framegen.h runs the session, null: this engine may.
 const char* refused_before_start(const XrSessionCreateInfo* info) {
@@ -162,14 +165,18 @@ bool selected(const wchar_t* ini, const games::GameAdapter* adapter) {
     }
     wchar_t picture[16] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_paced_picture", L"copy", picture, 16, ini);
-    logf("experiment: framegen engine d3d12 paced, its picture: copy%s",
-         _wcsicmp(picture, L"copy") == 0 ? "" : " (framegen_paced_picture core and paced come with the next stages)");
+    const bool warps = _wcsicmp(picture, L"paced") == 0;
+    logf("experiment: framegen engine d3d12 paced, its picture: %s",
+         warps                                ? "paced (the warp of the game's vectors; optical flow comes later)"
+         : _wcsicmp(picture, L"copy") == 0 ? "copy (each frame twice)"
+                                            : "copy (framegen_paced_picture core comes with a later stage; copy, paced)");
     return true;
 }
 
 bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter* adapter,
                       const LiveSettings& settings) {
     if (!selected(ini, adapter)) return false;
+    pictureStart = picture_settings_of(ini, static_cast<int>(FramegenMode::Extrapolate));
     wrap_dispatch(d, settings);
     return true;
 }
@@ -180,7 +187,7 @@ void wrap_dispatch(Dispatch& d, const LiveSettings& settings) {
     live(settings);
     set_api({d.WaitFrame, d.BeginFrame, d.EndFrame, d.EnumerateSwapchainImages, d.AcquireSwapchainImage,
              d.WaitSwapchainImage, d.ReleaseSwapchainImage, d.CreateSession, d.CreateSwapchain, d.DestroySwapchain,
-             d.DestroySpace, d.EnumerateViewConfigurationViews});
+             d.DestroySpace, d.EnumerateViewConfigurationViews, d.LocateViews});
     d.GetInstanceProcAddr = get_instance_proc_addr_hook;
     d.CreateSession = create_session_hook;
     d.DestroySession = destroy_session_hook;
@@ -203,6 +210,15 @@ void live(const LiveSettings& settings) {
     Settings s;
     s.on = settings.fgOn;
     set_settings(s);
+    // The picture: the launch's choice, the mode live (framegen_mode=copy: each frame twice even when paced).
+    PictureSettings p = pictureStart;
+    p.warps = pictureStart.warps && settings.fgMode != static_cast<int>(FramegenMode::Copy);
+    p.interpolate = p.warps && settings.fgMode == static_cast<int>(FramegenMode::Interpolate);
+    set_picture_settings(p);
+}
+
+bool moves_pictures() {
+    return wrapped && pictureStart.warps;
 }
 
 bool has_session() {

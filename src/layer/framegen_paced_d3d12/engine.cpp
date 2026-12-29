@@ -28,6 +28,7 @@ constexpr double kLogMs = 1000;             // the log's window: one line a seco
 constexpr int64_t kHoldNs = 2'000'000'000;  // xrBeginFrame for a free stand-in at most; then the game goes on
 constexpr int kMismatchLogs = 5;
 constexpr double kMemoryShare = 0.85;  // of the card's budget: the stand-ins only below it
+constexpr DWORD kGameCopiesMs = 2000;  // the session's end: the game's queue done with our copies of the inputs
 
 std::mutex settingsMutex;
 Settings now;
@@ -35,6 +36,7 @@ std::atomic<int> framesPerGameFrame{1};
 std::atomic<uint64_t> gameTotal{0};
 std::atomic<int64_t> refreshNs{0};
 std::atomic<int> mismatchLogs{0};
+std::atomic<unsigned> inputLogged{0};  // a bit for each picture::Input that was logged
 
 double now_ms() {
     return ms_of(clock_ns());
@@ -254,6 +256,12 @@ void log_window(bool always) {
         s.pickWait.average(), ms_of(s.pickWait.max), s.copyCpu.average(), ms_of(s.copyCpu.max), s.copyGpu.average(),
         ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
         s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.gameWaits);
+    if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs)
+        logf(
+            "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
+            "drawn: too late in the refresh %llu, the warp not ready %llu, eyes not drawn %llu, frames without their "
+            "inputs %llu",
+            (U)s.moved, (U)s.movedBack, (U)s.tooLate, (U)s.warpNotReady, (U)s.eyesNotDrawn, (U)s.noInputs);
     if (g.s)
         logf("framegen paced d3d12: threads: waits on %lu, begins and ends on %lu, images on %lu; lead %d slots",
              g.s->waitThread, g.s->beginThread, g.s->imageThread, g.s->pace.lead());
@@ -365,18 +373,30 @@ void session_gone() {
         s->ours.close();
         bury(*s, g.api, true);
     }
-    std::lock_guard lock(g.m);
-    log_window(true);
-    g.s = nullptr;
-    if (alone) {
-        s->pending.clear();
-        s->current = nullptr;
-        s->chains.clear();
-        g.released = s;
+    {
+        std::lock_guard lock(g.m);
+        log_window(true);
+        g.s = nullptr;
+        if (alone) {
+            s->pending.clear();
+            s->current = nullptr;
+            s->chains.clear();
+            g.released = s;
+        }
+        g.armed = false;
+        g.realTime = 0;
+        framesPerGameFrame = 1;
     }
-    g.armed = false;
-    g.realTime = 0;
-    framesPerGameFrame = 1;
+    // The picture's objects (an abandoned presenter may still use them: they stay). The game's queue may still have our
+    // copies of the inputs: their allocators go once it is past them.
+    if (alone) {
+        if (!s->gameFence.wait(s->gameFence.last(), kGameCopiesMs))
+            log_line(
+                "framegen paced d3d12: the game's queue did not finish our copies of the picture's inputs in 2 s: "
+                "they are kept, not freed");
+        else
+            protect("picture release", [&] { release_picture(s->picture); });
+    }
 }
 
 void session_released() {
@@ -400,8 +420,11 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     if (XR_FAILED(s->error)) return s->error;
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
     Session::Started f;
-    f.at = s->pace.start(every);
+    // Picture Perfect: each frame due a slot later, the slot before it showing it moved back half a step.
+    f.at = s->pace.start(every, g.armed && picture_settings().interpolate);
     f.shouldRender = s->shouldRender;
+    f.startNs = clock_ns();
+    f.beforeNs = std::exchange(s->lastStartNs, f.startNs);
     if (g.faults.sharedRecord) {
         s->in = f;  // the planted defect: a wait ahead of the game's xrEndFrame overwrites its frame's record
     } else {
@@ -452,12 +475,17 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     if (s->lost) return XR_ERROR_SESSION_LOST;
     const FramePtr f = std::make_shared<Frame>();
     bool whole = f->kept.copy(*info);
+    bool armed = false, render = false, memory = true;
     {
         std::lock_guard lock(g.m);
         if (XR_FAILED(s->error)) return s->error;
         const Session::Started in = s->in;
         s->inOpen = false;
         f->at = in.at;
+        f->stepNs = in.beforeNs > 0 ? in.startNs - in.beforeNs : 0;
+        armed = g.armed;
+        render = in.shouldRender;
+        memory = g.memory;
         if (info->displayTime != in.at.time) {
             ++g.stats.mismatched;
             if (mismatchLogs++ < kMismatchLogs)
@@ -473,12 +501,34 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
                 "framegen paced d3d12: a frame has a layer that is left out (another type, or a swapchain never "
                 "released); its other layers are shown");
     }
-    // The game's queue gets this Signal and nothing else.
+    // The picture's inputs, with no lock of the engine's held (picture.h's order). Its copies of a mod's own textures go
+    // on the game's queue before the Signal below, which marks them done.
+    const bool wanted = picture_settings().warps && memory;
+    Input input = Input::Ready;
+    bool taken = false, tried = false;
+    if (std::exchange(s->pictureWanted, wanted) && !wanted) forget_picture(s->picture);
+    if (wanted && render && f->kept.info.layerCount) {
+        tried = true;
+        for (const Frame::Use& u : f->uses) f->pictureUses.push_back({u.chain.get(), u.image});
+        const auto p = std::make_shared<FramePicture>();
+        taken = protect("picture inputs", [&] {
+            input = take_picture(s->picture, s->device.Get(), s->gameQueue.Get(), s->gameFence.done(), s->ours.fence(),
+                                 f->kept, f->pictureUses, f->at.time, armed, *p);
+        });
+        if (!taken) input = Input::NoImage;
+        if (input == Input::Ready) f->picture = p;  // else its leases go now, with nothing read
+        if (input != Input::Ready && !(inputLogged.fetch_or(1u << (int)input) & (1u << (int)input)))
+            logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
+                 input_text(input));
+    }
+    // The game's queue gets this Signal (and the copies above) and nothing else.
     f->done = s->gameFence.signal(s->gameQueue.Get());
+    if (tried) picture_signalled(s->picture, f->done ? f->done : UINT64_MAX);  // (no Signal: the copies' list kept)
     ++gameTotal;
     std::lock_guard lock(g.m);
     g.realTime = f->at.time;
     ++g.stats.game;
+    g.stats.noInputs += tried && input != Input::Ready;
     s->pending.push_back(f);
     if (s->pending.size() > kPendingMax) {
         s->pending.pop_front();

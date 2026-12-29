@@ -1,6 +1,6 @@
 // The D3D12 paced frame generator's state, shared by its files: engine.cpp (the session, the game's frame calls, the
 // conditions, the log), chains.cpp (the stand-ins), presenter.cpp (the thread that sends the runtime its frames),
-// queue.cpp (our queue and the game queue's fence).
+// queue.cpp (our queue and the game queue's fence), picture.h (what a generated frame is made from).
 //
 // Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0, except the copy of the layers
 // (Kept), which is Sim-QVFR's own (layer/framegen.cpp) and not part of the port.
@@ -8,6 +8,7 @@
 #pragma once
 
 #include "layer/framegen_paced_d3d12/engine.h"
+#include "layer/framegen_paced_d3d12/picture.h"
 
 #include <windows.h>
 
@@ -62,6 +63,7 @@ struct Chain {
     uint32_t realMips = 1;
     uint64_t shown = 0;   // the content in the last image given to the runtime
     bool filled = false;  // one was given
+    bool moved = false;   // ... a picture moved on from `shown`, not the stand-in as drawn
     int heldIndex = -1;   // a runtime image acquired and not released yet (its wait timed out, or another's did)
     bool heldWaited = false;
 };
@@ -132,6 +134,11 @@ struct Frame {
     Kept kept;
     std::vector<Use> uses;
     int64_t ready = 0;  // the slot it was found finished in before it was due, 0: not before
+    int64_t stepNs = 0;  // the game's time between the start of the frame before and this one's (0: not known)
+    // The generated pictures' inputs (picture.h), null: shown as drawn. `pictureUses`: `uses` as the picture names them.
+    std::vector<PictureUse> pictureUses;
+    FramePicturePtr picture;
+    bool prepared = false;  // its tone recorded (prepare_picture): the presenter's
 };
 using FramePtr = std::shared_ptr<Frame>;
 
@@ -141,6 +148,9 @@ struct Stats {
     uint64_t game = 0, late = 0, unseen = 0, mismatched = 0;
     uint64_t endErrors = 0, discarded = 0, copyFailed = 0;
     uint64_t gameWaits = 0;  // GPU waits put on the game's queue: always 0 in play
+    // The pictures (framegen_paced_picture=paced): refreshes moved on (back: Picture Perfect's), and why the picture
+    // before stayed or the frame was shown as drawn.
+    uint64_t moved = 0, movedBack = 0, tooLate = 0, warpNotReady = 0, eyesNotDrawn = 0, noInputs = 0;
     Span copyCpu, copyGpu, queueDelay, end, begin, interval, held, imageWait, pickWait;
 };
 
@@ -171,6 +181,7 @@ struct Session {
     struct Started {  // a frame the game was let into
         Pace::Frame at;
         bool shouldRender = false;
+        int64_t startNs = 0, beforeNs = 0;  // when it and the one before were let in
     };
     std::deque<Started> waited;  // not begun yet
     Started in;                  // begun, not ended yet
@@ -178,10 +189,17 @@ struct Session {
     uint64_t memoryBytes = 0;   // the stand-ins booked
     uint64_t plannedBytes = 0;  // what the start planned for them (memory.h)
     QueueDelay delay;           // the presenter's
+    int64_t lastStartNs = 0;    // under g.m
+    // The generated pictures' (picture.h; its own lock, taken before g.m, never under it). `pictureWanted`: the
+    // render thread's, inputs taken at the last xrEndFrame.
+    SessionPicture picture;
+    bool pictureWanted = false;
 
     // The presenter's thread.
     bool stuck = false;
     int endLogs = 0;
+    std::deque<uint64_t> warped;  // our queue's values of the submissions that warped, for their GPU time
+    int64_t pictureLogNs = 0;
     DWORD waitThread = 0, beginThread = 0, imageThread = 0;  // the game's, for the log
 
     ~Session() {
