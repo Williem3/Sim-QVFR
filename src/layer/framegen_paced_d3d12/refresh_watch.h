@@ -4,9 +4,13 @@
 // refresh as two slots: the game runs at the full refresh and 2x is lost (tests/framegen_paced_d3d12_test.cpp
 // refresh_change measures which changes do). Seen from outside: the reported period stays off the pace's for
 // kLastingNs of refreshes that really came at it, then a fresh Pace starts with its slots counted on, so the frames in
-// flight keep their order. Plain arithmetic.
+// flight keep their order. A whole multiple of the pace's period (2x, 3x) is also what a runtime reports while it shows
+// us every other refresh for a while (SteamVR's motion smoothing, a late presenter): that one restarts only when the
+// runtime itself says its display runs at the new rate (XR_FB_display_refresh_rate). Plain arithmetic.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 
@@ -46,14 +50,34 @@ class RefreshWatch {
     int64_t candidate_ = 0, seenNs_ = 0;
 };
 
+// `to` is 2, 3, ... times `paced`, within RefreshWatch::kOff.
+inline bool whole_multiple(int64_t to, int64_t paced) {
+    if (to <= 0 || paced <= 0) return false;
+    const double n = std::round((double)to / (double)paced);
+    return n >= 2 && std::fabs((double)to - n * (double)paced) <= RefreshWatch::kOff * (double)to;
+}
+// What a lasting period `to` does to a pace at `paced`. `rateHz`: the runtime's own display rate now
+// (xrGetDisplayRefreshRateFB), 0 not known. A ratio that isn't whole (1.5, 1.6, 1.67) restarts: a runtime that shows
+// us fewer refreshes still steps by whole refreshes, which RefreshWatch doesn't count at such a period.
+enum class RefreshChange { Restart, Unconfirmed };
+inline RefreshChange judge_refresh(int64_t to, int64_t paced, double rateHz) {
+    if (!whole_multiple(to, paced)) return RefreshChange::Restart;
+    const bool confirmed = rateHz > 0 && std::fabs(1e9 / rateHz - (double)to) <= RefreshWatch::kOff * (double)to;
+    return confirmed ? RefreshChange::Restart : RefreshChange::Unconfirmed;
+}
+
 // A fresh pace at the refresh for display time `time` with `period`, its slots counted on from `pace`'s. Returns the
 // shift to add to every slot index the frames in flight hold. `lastDue` (in `pace`'s slots, 0 none) is the last due slot
 // handed to the game: the next frame is due after it. `every` the game's slots a frame now.
 inline int64_t restart_pace(framegen_paced::Pace& pace, int64_t time, int64_t period, int64_t lastDue, int every) {
     using framegen_paced::Pace;
     const int64_t before = pace.now().index;
+    // Its slots start kHeadroom on, so a frame in flight (a few slots behind now at most) keeps an index above 0, which
+    // reads as "none" (a frame's `before`, `ready`).
+    constexpr int64_t kHeadroom = 64;
+    const int64_t back = std::min<int64_t>(kHeadroom, std::max<int64_t>(1, time / std::max<int64_t>(1, period) - 1));
     Pace fresh;
-    fresh.tick(time - period, period);
+    fresh.tick(time - back * period, period);
     const int64_t shift = fresh.tick(time, period).index - before;
     // Its first frame would be due a lead after now; one in flight may be due as late: frames started on it (and given
     // to no one) until the next is due after the last one handed out. The game then waits for `every` slots.

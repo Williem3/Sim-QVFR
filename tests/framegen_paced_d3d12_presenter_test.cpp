@@ -1057,6 +1057,40 @@ void refresh_lowered() {
             "a fresh pace that drops the frames in flight: " + na.text());
 }
 
+// The headset's refresh halved for real (50 to 25 Hz): a whole multiple of the period, as a runtime showing us every
+// other refresh would report. Without the runtime's word the pace is kept (said once); with it (XR_FB_display_refresh_rate)
+// a fresh pace, each frame twice again.
+void refresh_halved() {
+    Plan p;
+    p.frames = 160;
+    p.changeAt = 40;
+    p.changeTo = kPeriod * 2;
+    const uint64_t before = fg::refresh_restarts_for_tests();
+    const int saidBefore = in_log("taken for frames shown every other refresh");
+    const Seen s = play(p);
+    const uint64_t kept = fg::refresh_restarts_for_tests() - before;
+    const int said = in_log("taken for frames shown every other refresh") - saidBefore;
+    const AfterChange a = after_change(s, s.changeNs + fg::RefreshWatch::kLastingNs + 500'000'000);
+    gate("refresh_halved_kept", s.owned && !s.errors && !s.violations && !kept && said == 1 && !a.back && !a.blank,
+         "no word from the runtime: fresh paces " + n((int64_t)kept) + ", said " + n(said) + "; " + a.text());
+    fg::set_display_rate(fake_display_rate);
+    const Seen c = play(p);
+    fg::set_display_rate(nullptr);
+    const AfterChange ca = after_change(c, c.changeNs + fg::RefreshWatch::kLastingNs + 1'000'000'000);
+    const double share = ca.refreshes ? (double)ca.frames / ca.refreshes : 0;
+    gate("refresh_halved_confirmed",
+         c.owned && !c.errors && c.restartNs && share > 0.4 && share < 0.6 && !ca.back && !ca.blank && !ca.skipped,
+         "the runtime saying 25 Hz: the fresh pace " + n(c.restartNs ? (c.restartNs - c.changeNs) / 1'000'000 : -1) +
+             " ms after the change; " + ca.text());
+    Plan w = p;
+    w.faults.wholeRestarts = true;
+    const Seen k = play(w);
+    control("refresh_halved_kept", k.restartNs != 0,
+            "a whole multiple restarts without the runtime's word: fresh pace " + n(k.restartNs != 0));
+    control("refresh_halved_confirmed", s.restartNs == 0,
+            "the same run without its word: fresh pace " + n(s.restartNs != 0));
+}
+
 // SQVFR_PRESENTER_ONLY=<scene>[,<scene>...]: those scenes alone.
 bool wanted(const char* scene) {
     char only[256] = {};
@@ -1094,6 +1128,7 @@ int SIM_QVFR_TEST_MAIN() {
     check(runtime.WaitFrame != before.WaitFrame && runtime.CreateSession != before.CreateSession,
           "the engine is in the runtime's place");
     if (wanted("refresh_lowered")) refresh_lowered();
+    if (wanted("refresh_halved")) refresh_halved();
     if (std::getenv("SQVFR_PRESENTER_ONLY")) {
         timeEndPeriod(1);
         return test_result();

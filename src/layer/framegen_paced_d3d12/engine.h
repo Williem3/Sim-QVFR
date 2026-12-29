@@ -43,6 +43,8 @@ struct Api {
     PFN_xrDestroySpace destroySpace = nullptr;
     PFN_xrEnumerateViewConfigurationViews viewConfigurationViews = nullptr;  // the memory check's sizes
     PFN_xrLocateViews locateViews = nullptr;  // the eyes' own move in a generated picture (null: not moved)
+    // XR_FB_display_refresh_rate, only where the game enabled it: the display's rate, a change of refresh confirmed.
+    PFN_xrGetDisplayRefreshRateFB displayRate = nullptr;
 
     bool complete() const {
         return wait && begin && end && images && acquire && waitImage && release && createSession && createSwapchain &&
@@ -127,10 +129,17 @@ struct Faults {
     bool noRefreshRestart = false;  // a lasting change of the headset's refresh not seen (pace.h's period kept)
     bool naiveRestart = false;      // ... seen, a fresh pace without carrying the frames in flight over
     bool switchHoldsGame = false;   // at a live switch of framegen_mode the game's next frame held three frames' slots
+    bool wholeRestarts = false;     // a lasting whole multiple of the period restarts without the runtime's word
+    bool gpuIgnored = false;        // Automatic fed 1 ms of GPU whatever the game's GPU time
 };
 void set_faults(const Faults& f);
 
 void set_api(const Api& api);            // a new instance
+// The instance's xrGetDisplayRefreshRateFB, where the game enabled XR_FB_display_refresh_rate (null: not); before the
+// session.
+void set_display_rate(PFN_xrGetDisplayRefreshRateFB get);
+// framegen_mode=copy at launch: the mod makes no vectors this launch (engine/framegen_wanted.h), for the log's reason.
+void set_copy_at_launch(bool on);
 void set_settings(const Settings& now);  // any thread; live
 
 // The calls from above (hooks.cpp). The ones that return false go to the runtime as they are.
@@ -188,6 +197,8 @@ void set_memory_for_tests(double budgetMb, double usedMb);
 inline constexpr double kGpuFromLoad = -1, kGpuUnknown = -2;
 void set_game_gpu_for_tests(double ms);
 uint64_t refresh_restarts_for_tests();  // lasting refresh changes the engine started a fresh pace for
+// The reason now, as a frame of the game would set it (the same one again: its held line, once its second is over).
+void reason_for_tests(Block b);
 Faults faults();
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

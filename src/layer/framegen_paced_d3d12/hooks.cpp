@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cwchar>
 
+#include "engine/framegen_wanted.h"
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/picture.h"
 #include "layer/framegen_warp.h"
@@ -195,6 +196,7 @@ bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter*
                       const LiveSettings& settings) {
     if (!selected(ini, adapter)) return false;
     pictureStart = picture_settings_of(ini, static_cast<int>(FramegenMode::Extrapolate));
+    set_copy_at_launch(framegen_mode_copy(ini));  // (the mod then makes no vectors this launch)
     traceStart = GetPrivateProfileIntW(L"experiment", L"framegen_paced_trace", 0, ini) != 0;
     wrap_dispatch(d, settings);
     return true;

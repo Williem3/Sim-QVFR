@@ -321,6 +321,11 @@ struct State {
     int belowPercent = 0, headroomPercent = 0;
     int64_t lastEndNs = 0, heldNs = 0;
     bool gpuUnknownLogged = false, gpuSourceLogged = false;
+    bool unconfirmedLogged = false;  // a whole multiple of the period without the runtime's word, said (once a session)
+    // show(): the reason last logged, when, and the changes since (a reason that comes and goes: a line a second).
+    Block showLogged = Block::Off;
+    double showLoggedMs = -1e18;
+    int showChanges = 0;
 };
 extern State& g;                     // never destroyed: a thread may outlive the DLL's statics
 extern std::atomic<bool> abandoned;  // a presenter never came back from the runtime
@@ -331,6 +336,8 @@ extern std::atomic<uint64_t> refreshRestarts;
 // A lasting change of the headset's refresh seen by the presenter (refresh_watch.h): a fresh Pace, the frames in flight
 // carried over, Automatic started over. Under g.m. Returns the shift of the slots.
 int64_t refresh_changed(Session& s, int64_t time, int64_t period);
+// A lasting period that is a whole multiple of the pace's, not confirmed by the runtime: kept, said once. Under g.m.
+void refresh_unconfirmed(int64_t to, int64_t paced, double rateHz);
 
 Settings settings();
 
