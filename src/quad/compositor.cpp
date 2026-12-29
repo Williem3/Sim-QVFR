@@ -285,7 +285,7 @@ bool QuadCompositor::capture_outer(ID3D12Resource* appImage) {
 
 bool QuadCompositor::compose(ID3D12Resource* focusImage, ID3D12Resource* output, const EyeComposition (&eyes)[2],
                              D3D12_RESOURCE_STATES focusState) {
-    if (!ready_ || !outerValid_ || !focusImage || !output)
+    if (!ready_ || !outerValid_ || !output)  // (no focus image: the eyes alone, its view a null one)
         return false;
     const UINT slotIndex = slotIndex_ % kSlots;
     Slot* slot = next_slot();
@@ -304,7 +304,7 @@ bool QuadCompositor::compose(ID3D12Resource* focusImage, ID3D12Resource* output,
     ID3D12GraphicsCommandList* list = slot->list.Get();
     // (a focus image resting as ALL_SHADER_RESOURCE or PIXEL_SHADER_RESOURCE is already readable by the pixel shader; a
     // transition to the state it is in is an invalid barrier: the list's Close fails and nothing is composed)
-    const bool focusTransition = (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
+    const bool focusTransition = focusImage && (focusState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) == 0;
     D3D12_RESOURCE_BARRIER toRead = transition(focusImage, focusState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (focusTransition)
         list->ResourceBarrier(1, &toRead);
@@ -363,8 +363,18 @@ UINT QuadCompositor::bind_sources(UINT slotIndex, ID3D12Resource* focus) {
         none.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(nullptr, &none, srv_cpu(slotIndex * kSrvsPerSlot));
     }
-    srv(focus, slotIndex * kSrvsPerSlot + 1);
-    if (outer_) {  // (each change: the focus image must be decoded as the eyes are, or it looks lifted and milky)
+    if (focus) {
+        srv(focus, slotIndex * kSrvsPerSlot + 1);
+    } else {  // (the eyes alone: a null view, read as 0 under a focus weight of 0)
+        D3D12_SHADER_RESOURCE_VIEW_DESC none = {};
+        none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        none.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(nullptr, &none, srv_cpu(slotIndex * kSrvsPerSlot + 1));
+    }
+    if (outer_ &&
+        focus) {  // (each change: the focus image must be decoded as the eyes are, or it looks lifted and milky)
         const DXGI_FORMAT focusFormat = focus->GetDesc().Format, outerFormat = outer_->GetDesc().Format;
         if (focusFormat != focusSaid_ || outerFormat != outerSaid_) {
             focusSaid_ = focusFormat;

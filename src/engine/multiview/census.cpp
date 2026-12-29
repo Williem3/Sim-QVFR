@@ -1,6 +1,7 @@
 // The census: draws and passes that get no focus pass, by pipeline and by their tables; the compute and state hooks
 // that feed it.
 #include "engine/multiview/census.h"
+#include "engine/multiview/dispatch_probe.h"
 #include "engine/multiview/tile_wipe.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
@@ -362,6 +363,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     }
     ListState& s = state_of(l);
     if (liveGpuTimeOn.load(std::memory_order_relaxed)) lg_list_open(l, s.recordGen);  // (live gpu time: from here)
+    if (dprobeArmed.load(std::memory_order_relaxed)) dprobe_before(l, s);  // (a mod's dispatch probes: a round open)
     {
         Passing p;  // (a wrapping layer's own hook below ours passes it through)
         UINT lx = x, ly = y;  // (live eyes: an eye's dispatch cut to the region, with its constants)
@@ -372,6 +374,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
         live_call(l, s, true, [&] { dispatchOriginal(l, lx, ly, z); });
         lg_end(l, timed, liveTwinDispatches.load(std::memory_order_relaxed) != twins0 ? kLgTwinDispatch : kLgCutDispatch);
         lg_call_done(l);
+        dprobe_after(l, s, lx, ly, z);  // (only a dispatch dprobe_before took: else nothing)
         if (lx != x || ly != y) live_tile_wipe(l, s, x, y, lx, ly);  // ([experiment] ace_multiview_live_tile_wipe)
     }
     const UINT groups[3] = {x, y, z};

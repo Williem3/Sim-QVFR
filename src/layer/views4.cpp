@@ -28,6 +28,7 @@
 #include "quad/report_images.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "engine/d3d12_multiview.h"
 #include "layer/layer.h"
 #include "layer/frame_threads.h"
 #include "layer/mirror.h"
@@ -421,6 +422,125 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
     return true;
 }
 
+bool tagForTests = false;
+LiveTag tagTest;
+
+// The released eye image's live tag (the core's image_live_tag), kept for views4_submit until the next release.
+void replay_tag_read() {
+    quad.v4Tag = {};
+    quad.v4Why = nullptr;
+    quad.v4EyesAlone = false;
+    quad.v4ReleaseEnd = endFrames + 1;  // (this frame's xrEndFrame: endFrames counts it before views4_submit)
+    if (tagForTests) {
+        quad.v4Tag = tagTest;
+        return;
+    }
+    if (quad.appAcquired >= quad.appImages.size()) return;
+    LiveTag& t = quad.v4Tag;
+    ID3D12Resource* image = quad.appImages[quad.appAcquired];
+    t.known = mv12::image_live_tag(image, t.w, t.h, t.launchW, t.launchH);
+    // Whether the fix is at work: the first trusted live tag said; while the eyes are live, the releases without one
+    // counted by why (ACE's order of acquire and recording isn't known) and said at 1, 10, 100, then every 600th.
+    static uint64_t used = 0, missing = 0, by[mv12::kTagStates] = {};
+    if (t.below()) {
+        if (used++ == 0)
+            logf("replay compose: live tag: a trusted tag used (%ux%u of %ux%u): the fix is at work", t.w, t.h,
+                 t.launchW, t.launchH);
+        return;
+    }
+    FocusImages* images = focus_images();
+    float fx = 1, fy = 1;
+    if (!images || !images->eye_region(fx, fy)) return;  // (the eyes at their launch size: nothing to tag)
+    const int st = t.known ? mv12::kTagTrusted : mv12::image_live_tag_state(image);
+    ++by[st >= 0 && st < mv12::kTagStates ? st : mv12::kTagNone];
+    if (++missing == 1 || missing == 10 || missing == 100 || missing % 600 == 0) {
+        const auto n = [&](int k) { return static_cast<unsigned long long>(by[k]); };
+        logf(
+            "replay compose: live eyes (%.0f%% x %.0f%%) without a trusted live tag at release (%llu in all): none "
+            "%llu, set before this acquire %llu, stale %llu, written over: clear %llu, whole copy %llu, resolve %llu, "
+            "copy %llu, launch-size draw %llu, launch-size pass %llu; tagged at the launch size %llu; trusted live "
+            "tags used %llu: the fix is %s",
+            fx * 100, fy * 100, static_cast<unsigned long long>(missing), n(mv12::kTagNone), n(mv12::kTagAcquired),
+            n(mv12::kTagStale), n(mv12::kTagClear), n(mv12::kTagWholeCopy), n(mv12::kTagResolve),
+            n(mv12::kTagCopyRegion), n(mv12::kTagLaunchDraw), n(mv12::kTagLaunchFinal), n(mv12::kTagTrusted),
+            static_cast<unsigned long long>(used), used ? "at work" : "inert so far");
+    }
+}
+
+// Not composed this release: the reason for views4_submit's line; wmr fixed output's own fallback.
+void replay_uncomposed(const char* why) {
+    quad.v4Why = why;
+    fixed_output_upscale_eyes(why);
+}
+
+// No focus image to compose (none this frame, or faded out) while ACE's eyes are drawn below their launch size: the
+// eyes composed alone (no focus views: opacity 0, no outline, the box outside the view), read by the image's tag, so
+// colour correction, the helmet and the FOV crop's padding stay as on composed frames. Not with the focus layer
+// working (its periphery goes out of ACE's image: views4_submit sends the tag's rects). False: not done (`why` kept
+// for the uncomposed line).
+bool replay_eyes_alone(FocusImages* images, const char* why) {
+    if (!quad.v4Tag.below() || (experiment.focusLayer && !quad.focusFailed) || !quad.outChain) return false;
+    quad.v4Why = why;
+    ID3D12Resource* app = quad.appImages[quad.appAcquired];
+    EyeComposition eyes[2] = {};
+    const HelmetSettings& helmet = helmetSettings;
+    V4Helmet helmetFrame = views4_helmet_start(helmet);
+    const XrExtent2Di extent = views4_output_extent(quad.outDensity);
+    const float fx = quad.v4Tag.fx(), fy = quad.v4Tag.fy();
+    for (int e = 0; e < 2; ++e) {
+        EyeComposition& c = eyes[e];
+        fov_tangents(quad.v4Fov[e], c.outerTan);
+        const float outside[4] = {100, 101, 101, 100};  // (left, right, up, down: far outside any eye's view)
+        std::memcpy(c.focusTan, outside, sizeof(outside));
+        const XrQuaternionf none{0, 0, 0, 1};
+        to_matrix(none, c.rotation);
+        live_tag_outer(e, fx, fy, c.outerSource);
+        c.feather = static_cast<float>(experiment.feather);
+        c.border = 0;
+        c.cornerRadius = static_cast<float>(experiment.cornerRadius);
+        c.shape = experiment.focusShape.load();
+        c.sharpness = static_cast<float>(experiment.sharpen.load(std::memory_order_relaxed)) / 100.0f;
+        color_grade_constants(color_grade_from_bits(experiment.colorGrade.load(std::memory_order_relaxed)), c.color);
+        c.focusOpacity = 0;
+        quad.v4Extent[e] = extent;
+        views4_helmet_eye(helmet, helmetFrame, e, c, quad.v4SubmitFov[e], quad.v4Extent[e], quad.outDensity, 0);
+    }
+    views4_output_density(quad.outDensity, "replay compose");
+    uint32_t outIndex = 0;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    const XrResult waited = acquire_wait(quad.outChain, quad.outPending, kImageWaitNs, kImageWaitTries, outIndex,
+                                         "replay compose: output image wait (eyes alone)");
+    if (waited != XR_SUCCESS || outIndex >= quad.outImages.size()) {
+        if (waited == XR_SUCCESS) next.ReleaseSwapchainImage(quad.outChain, &release);
+        quad.v4Why = waited == XR_TIMEOUT_EXPIRED ? "output wait timed out (eyes alone)" : "output acquire failed";
+        quad_fail(waited == XR_TIMEOUT_EXPIRED ? "replay compose: output wait timed out"
+                                               : "replay compose: output acquire failed");
+        return true;  // (the uncomposed frame at the tag's rects)
+    }
+    images->gpu_scope(true);
+    const bool ok =
+        quad.compositor.capture_outer(app) && quad.compositor.compose(nullptr, quad.outImages[outIndex], eyes);
+    images->gpu_scope(false);
+    next.ReleaseSwapchainImage(quad.outChain, &release);
+    if (!ok) {
+        quad.v4Why = "the eyes alone composition failed";
+        quad_fail("replay compose: the eyes alone failed");
+        return true;
+    }
+    quad.v4Composed = quad.v4EyesAlone = true;
+    quad.v4AloneIndex = outIndex;
+    views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
+    static std::atomic<uint64_t> aloneFrames{0};
+    const uint64_t n = ++aloneFrames;
+    if (n == 1 || n % 600 == 0)
+        logf(
+            "replay compose: eyes alone (%s): ACE's eyes at %ux%u of %ux%u composed without focus views (opacity 0), "
+            "read by the image's tag; frame generation not given this frame (%llu such frames)",
+            why, quad.v4Tag.w, quad.v4Tag.h, quad.v4Tag.launchW, quad.v4Tag.launchH,
+            static_cast<unsigned long long>(n));
+    return true;
+}
+
 // P3, the API-level path (replay_compose): ACE renders only its two eyes (single-pass stereo); the replay probe has
 // drawn both focus views into its own image. Each eye: the outer view is ACE's eye (its half of the image, over the
 // FOV it was located with), the focus view the probe's image (its half), over the box centred on the eye's forward
@@ -428,22 +548,26 @@ bool replay_focus_layer(FocusImages* images, ID3D12Resource* focusImage, D3D12_R
 void replay_compose() {
     quad.v4Composed = quad.v4Layered = quad.v4Upscaled = false;
     quad.fixedWhy = nullptr;
-    if ((!quad.outChain && !quad.outDeferred) || quad.appAcquired >= quad.appImages.size()) return;
+    replay_tag_read();
+    if ((!quad.outChain && !quad.outDeferred) || quad.appAcquired >= quad.appImages.size()) {
+        quad.v4Why = "no output chain";
+        return;
+    }
     // Nothing composed this frame: ACE's eyes go to the headset as they are, or with wmr fixed output enlarged into our
     // chain (fixed_output_upscale_eyes; menus, loading, the frames before the first focus image).
     if (!quad.v4FovValid) {
-        fixed_output_upscale_eyes("no located views yet");
+        replay_uncomposed("no located views yet");
         return;
     }
     FocusImages* images = focus_images();
     if (!images) {
-        fixed_output_upscale_eyes("no focus images");
+        replay_uncomposed("no focus images");
         return;
     }
     images->eye_allow(false);  // until this frame is composed: the uncomposed fallback shows ACE's whole image
     FocusImage focus;
     if (!images->focus_image(focus)) {
-        fixed_output_upscale_eyes("no focus image this frame");
+        if (!replay_eyes_alone(images, "no focus image this frame")) replay_uncomposed("no focus image this frame");
         return;
     }
     // A stale focus image: the last one held a few frames, then faded out over the eyes, faded in again when a new one
@@ -502,7 +626,7 @@ void replay_compose() {
         }
     }
     if (held.step == FocusHold::Step::kGone) {
-        fixed_output_upscale_eyes("a stale focus image");
+        if (!replay_eyes_alone(images, "the focus faded out")) replay_uncomposed("the focus faded out");
         return;
     }
     ID3D12Resource* focusImage = focus.image;
@@ -529,9 +653,20 @@ void replay_compose() {
     const double drawnBoxX = drawnX, drawnBoxY = focus.drawnBox > 0 ? drawnY : focus.boxY > 0 ? focus.boxY : focus.box;
     const double box = cropped ? crop.box : focus.box, boxY = cropped ? crop.boxY : focus.boxY;
     const float (&gazeNdc)[2][2] = focus.offset;  // each eye's box centre off its forward axis, as this frame was drawn
-    // The live periphery: the share of ACE's eye image this frame was drawn into (its top left).
-    float eyeX = 1, eyeY = 1;
-    images->eye_region(eyeX, eyeY);
+    // The live periphery: the share of ACE's eye image this frame was drawn into (its top left): the released image's
+    // own tag where it has one (a held focus image's shares can be another frame's), else the frame's.
+    float regionX = 1, regionY = 1, eyeX = 1, eyeY = 1;
+    images->eye_region(regionX, regionY);
+    live_tag_shares(quad.v4Tag, regionX, regionY, eyeX, eyeY);
+    if (eyeX != regionX || eyeY != regionY) {  // (the tag and the frame's shares apart: a held image, a resize)
+        static uint64_t apart = 0;
+        if (++apart <= 5 || apart % 600 == 0)
+            logf(
+                "replay compose: the image's live tag %ux%u (%.3f x %.3f of %ux%u) and the frame's shares %.3f x %.3f "
+                "disagree (%llu composed frame(s) so far): the eyes read by the tag",
+                quad.v4Tag.w, quad.v4Tag.h, eyeX, eyeY, quad.v4Tag.launchW, quad.v4Tag.launchH, regionX, regionY,
+                static_cast<unsigned long long>(apart));
+    }
     ID3D12Resource* app = quad.appImages[quad.appAcquired];
     EyeComposition eyes[2] = {};
     const HelmetSettings& helmet = helmetSettings;
@@ -547,8 +682,7 @@ void replay_compose() {
         to_matrix(none, c.rotation);
         float half[4] = {0.5f * static_cast<float>(e), 0, 0.5f, 1};
         if (cropped) focus_crop_source(e, crop.fx, crop.fy, half);
-        const float outer[4] = {0.5f * static_cast<float>(e) * eyeX, 0, 0.5f * eyeX, eyeY};
-        std::memcpy(c.outerSource, outer, sizeof(outer));
+        live_tag_outer(e, eyeX, eyeY, c.outerSource);
         std::memcpy(c.focusSource, half, sizeof(half));
         c.feather = static_cast<float>(experiment.feather);
         c.border = experiment.border ? 0.008f : 0.0f;
@@ -592,8 +726,10 @@ void replay_compose() {
         // focus_layer without its output chain: made now only for a frame that must be composed (the helmet on, the
         // focus layer failed or off); until its own swapchain is made (a frame or two), ACE's eyes go out as drawn.
         const bool compose = quad.focusFailed || !experiment.focusLayer || eyes[0].helmet > 0 || eyes[1].helmet > 0;
-        if (!compose || !quad_output_chain())
+        if (!compose || !quad_output_chain()) {
+            quad.v4Why = compose ? "the output chain not made" : "the focus layer's chain not made yet";
             return;
+        }
     }
     views4_output_density(quad.outDensity, "replay compose");
     uint32_t outIndex = 0;
@@ -603,12 +739,14 @@ void replay_compose() {
     const XrResult waited =
         acquire_wait(quad.outChain, quad.outPending, kImageWaitNs, kImageWaitTries, outIndex, "replay compose: output image wait");
     if (waited != XR_SUCCESS) {
+        quad.v4Why = waited == XR_TIMEOUT_EXPIRED ? "output wait timed out" : "output acquire failed";
         quad_fail(waited == XR_TIMEOUT_EXPIRED ? "replay compose: output wait timed out"
                                                : "replay compose: output acquire failed");
         return;
     }
     if (outIndex >= quad.outImages.size()) {
         next.ReleaseSwapchainImage(quad.outChain, &release);
+        quad.v4Why = "output acquire failed";
         quad_fail("replay compose: output acquire failed");
         return;
     }
@@ -657,6 +795,7 @@ void replay_compose() {
     }
     next.ReleaseSwapchainImage(quad.outChain, &release);
     if (!ok) {
+        quad.v4Why = "the composition failed";
         quad_fail("replay compose failed");
         return;
     }
@@ -876,7 +1015,51 @@ void views4_focus_quads(const XrCompositionLayerProjectionView (&views)[2], XrCo
     }
 }
 
+// Live periphery: one frame's part in a run of frames without focus views (quad/live_tag.h UncomposedRun); a run's
+// line when it ends: the first 20 runs, then every 50th.
+void uncomposed_note(const UncomposedRun::Frame& f) {
+    UncomposedRun::Ended e;
+    if (!quad.v4Uncomposed.step(f, e) || (e.run > 20 && e.run % 50 != 0)) return;
+    logf(
+        "views4 uncomposed: run %llu: %llu frame(s) without focus views (%s): ACE's eyes at %ux%u, %s; eye 0 sent at "
+        "%d,%d %dx%d",
+        static_cast<unsigned long long>(e.run), static_cast<unsigned long long>(e.frames), e.at.why, e.at.w, e.at.h,
+        e.at.alone ? "composed alone into our output (read by the image's live tag)"
+                   : "ACE's layer at the image's live tag (packed at the live width, no depth info)",
+        e.at.rect[0], e.at.rect[1], e.at.rect[2], e.at.rect[3]);
+}
+
+// ACE's own layer, not composed this frame, while its image was drawn below the launch size (the image's live tag,
+// kept since its release): each eye's rect the tag's, eye e at e x the live width; no depth info (it describes ACE's
+// whole eye); pose and FOV ACE's. False: not below (ACE's layer as it is, as before).
+bool views4_uncomposed_live(std::vector<XrCompositionLayerProjectionView>& views) {
+    if (!quad.v4Tag.below() || views.size() != 2) {
+        uncomposed_note({});
+        return false;
+    }
+    UncomposedRun::Frame f;
+    f.why = quad.v4ReleaseEnd != endFrames ? "an xrEndFrame without a new release"
+            : quad.v4Why                   ? quad.v4Why
+                                           : "not composed";
+    f.w = quad.v4Tag.w, f.h = quad.v4Tag.h;
+    for (uint32_t v = 0; v < 2; ++v) {
+        int32_t r[4];
+        live_tag_rect(quad.v4Tag, v, r);
+        views[v].subImage.imageRect = {{r[0], r[1]}, {r[2], r[3]}};
+        views[v].next = nullptr;
+        if (v == 0) std::memcpy(f.rect, r, sizeof(r));
+    }
+    uncomposed_note(f);
+    return true;
+}
+
 }  // namespace
+
+void views4_live_tag_for_tests(bool on, const LiveTag& tag) {
+    std::lock_guard guard(quad.mutex);
+    tagForTests = on;
+    tagTest = tag;
+}
 
 XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     std::vector<const XrCompositionLayerBaseHeader*> layers(info->layers, info->layers + info->layerCount);
@@ -954,6 +1137,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 // rendered), the focus views a layer of their own over it, each with the eye's pose and the box's FOV.
                 quad.v4Layered = false;
                 scene.observe(SceneEvidence::Present);
+                uncomposed_note({});
                 for (uint32_t v = 0; v < 2; ++v) {
                     if (quad.layerPeripheryOwn)  // focus_layer_periphery_upscale: our enlarged copy
                         copy[v].subImage.swapchain = quad.upChain;
@@ -997,9 +1181,20 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
-                scene.observe(SceneEvidence::Present);
-                quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12/)
-                quad.fgSubmittedFrame = endFrames;
+                if (quad.v4EyesAlone) {  // (no focus image: no record for frame generation; its image still guarded)
+                    quad.fgSubmitted = quad.v4AloneIndex;
+                    UncomposedRun::Frame f;
+                    f.why = quad.v4Why ? quad.v4Why : "eyes alone", f.alone = true;
+                    f.w = quad.v4Tag.w, f.h = quad.v4Tag.h;
+                    const int32_t r[4] = {0, 0, quad.v4Extent[0].width, quad.v4Extent[0].height};
+                    std::memcpy(f.rect, r, sizeof(r));
+                    uncomposed_note(f);
+                } else {
+                    scene.observe(SceneEvidence::Present);
+                    quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12/)
+                    quad.fgSubmittedFrame = endFrames;
+                    uncomposed_note({});
+                }
                 for (uint32_t v = 0; v < 2; ++v) {
                     log_submitted_fov(v, copy[v].fov, quad.v4SubmitFov[v]);
                     // The FOV the output was composed over (ACE's rendered projection), which is what
@@ -1027,6 +1222,19 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             // ever held an image (logged).
             if (experiment.fixedOutput && experiment.replayCompose && quad.outChain &&
                 proj->views[0].subImage.swapchain == quad.appChain && fixed_output_submit(proj, copy)) {
+                projections.push_back(*proj);
+                projections.back().views = copy.data();
+                layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
+                if (quad.traceFrames > 0) {
+                    --quad.traceFrames;
+                    layer_trace(proj, copy.data(), nullptr, 0, info->displayTime, false);
+                }
+                continue;
+            }
+        }
+        if (experiment.replayCompose && proj->viewCount == 2) {
+            std::lock_guard guard(quad.mutex);
+            if (proj->views[0].subImage.swapchain == quad.appChain && views4_uncomposed_live(copy)) {
                 projections.push_back(*proj);
                 projections.back().views = copy.data();
                 layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());

@@ -13,6 +13,7 @@
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/live_mirror.h"
 #include "engine/multiview/shadow_dump.h"
 #include "engine/multiview/leave_out.h"
 
@@ -332,6 +333,7 @@ PostOutcome post_after(List* l, ListState& s, bool dispatch, uint32_t vertices, 
         (s.stereo || !s.roomTargets || !full_screen_draw(vertices, instances)))
         return PostOutcome::kNotPost;  // (a scene draw: per-eye territory; the cheap test first, every draw comes here)
     if (!(opts.stages & kStagePost)) return PostOutcome::kNotPost;
+    if (finalPass) live_final_tag(s);  // (before post_prepare: a final pass it refuses is still drawn at this size)
     if (prof::phase_no_post(s.profPhase)) {  // (the GPU profile's P2/P3: post and the final pass not made again)
         s.postWhy = "the GPU profile's phase without post (mv12_gpu_profile)";
         return plainTarget ? PostOutcome::kNotPost : PostOutcome::kKeptSingle;

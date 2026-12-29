@@ -204,11 +204,18 @@ int hand_back_as(ID3D12GraphicsCommandList* list, ID3D12Resource* gameOutput, in
 }
 
 void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t n) {
+    std::vector<const void*> gone;
     AcquireSRWLockExclusive(&chainLock);
-    for (auto it = chainOf.begin(); it != chainOf.end();) it = it->second == chain ? chainOf.erase(it) : std::next(it);
+    for (auto it = chainOf.begin(); it != chainOf.end();)
+        if (it->second == chain)
+            gone.push_back(it->first), it = chainOf.erase(it);
+        else
+            ++it;
     for (uint32_t i = 0; i < n; ++i)
         if (images[i]) chainOf[images[i]] = chain;
     ReleaseSRWLockExclusive(&chainLock);
+    for (const void* g : gone) live_tags_forget(g);  // (a chain made again, maybe at the same addresses: untagged)
+    for (uint32_t i = 0; i < n; ++i) live_tags_forget(images[i]);
     DXGI_FORMAT image, write;  // (a colour chain's: a depth chain's format is no focus image family)
     if (n && images[0] && focus_image_formats(real_desc(images[0]).Format, image, write))
         post.chainFormat.store(static_cast<int>(real_desc(images[0]).Format));
@@ -218,10 +225,16 @@ void swapchain_images(const void* chain, ID3D12Resource* const* images, uint32_t
         chain, n);
 }
 void swapchain_gone(const void* chain) {
+    std::vector<const void*> gone;
     AcquireSRWLockExclusive(&chainLock);
-    for (auto it = chainOf.begin(); it != chainOf.end();) it = it->second == chain ? chainOf.erase(it) : std::next(it);
+    for (auto it = chainOf.begin(); it != chainOf.end();)
+        if (it->second == chain)
+            gone.push_back(it->first), it = chainOf.erase(it);
+        else
+            ++it;
     submittedNow.erase(chain);
     ReleaseSRWLockExclusive(&chainLock);
+    for (const void* g : gone) live_tags_forget(g);  // (its images' tags: an address taken again starts untagged)
 }
 void submitted(const SubmittedView* subs, uint32_t n) {
     std::unordered_map<const void*, SubmittedLayout> now;

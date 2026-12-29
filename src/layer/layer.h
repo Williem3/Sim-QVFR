@@ -239,6 +239,8 @@ void log_submitted_fov(uint32_t eye, const XrFovf& submitted, const XrFovf& comp
 
 // views4.cpp
 XrResult views4_submit(XrSession session, const XrFrameEndInfo* info);
+// Tests: each release's live tag taken from `tag` rather than the core's image_live_tag (off: the core's).
+void views4_live_tag_for_tests(bool on, const LiveTag& tag);
 
 // views4_d3d11.cpp (v4d3d11_tracks_chains: state.h)
 // The game's image (eye columns: the whole target in the first eye's swapchain) to the game's adapter, with each
