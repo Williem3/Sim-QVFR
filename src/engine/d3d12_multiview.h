@@ -493,6 +493,9 @@ struct FramegenView {
     int32_t reactiveBits = 0;
     int why = 0;            // FgWhy (d3d12_multiview_framegen_logic.h)
     float frameTimeMs = 0;  // the game's FSR frame delta (2-100 ms) the eye's vectors came with, 0: none
+    // With live eyes taken (set_framegen_takes_live_eyes): its size differs from the view's copy before (its frame
+    // shown twice, not moved: framegen_live.h).
+    bool sizeChanged = false;
 };
 bool framegen_view(int view, FramegenView& out);
 struct FramegenCaps {
@@ -500,6 +503,12 @@ struct FramegenCaps {
 };
 FramegenCaps framegen_caps();
 bool framegen_on();  // the mod asked for it and the service runs
+// This session's frame generation takes a live eye size with each frame (the paced D3D12 engine runs it): frame
+// generation no longer holds the eyes at the launch size; each eye's inputs are copied from its list's region, their
+// textures of a new size made on a thread of their own (engine/multiview/framegen_live.h). Off (the default, the core
+// engine and every other): the hold and the copies as before. Logged on a change.
+void set_framegen_takes_live_eyes(bool on);
+bool framegen_takes_live_eyes();
 // (the tests) the provider on or off for the lists recorded from now on, and what it did so far.
 void set_framegen_for_tests(bool on);
 struct FramegenCounts {

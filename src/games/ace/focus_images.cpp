@@ -1450,7 +1450,10 @@ ace::LiveEyesInputs live_inputs_now(ace::LiveEyesInputs* raw = nullptr) {
     }
     at = now;
     ace::LiveEyesInputs in;
-    in.framegen = mv.framegen;
+    // (frame generation that takes a live eye size with each frame, the paced D3D12 engine's, holds nothing; a core
+    // without the entry: held, as before)
+    in.framegen = mv.framegen && !(mv.table && reaches(mv.table, &SqvfrD3D12MultiView::framegen_live_eyes) &&
+                                   mv.table->framegen_live_eyes() == 1);
     in.regionKnown = mv.liveRegion;
     const simqvfr::focus_ngx::CreateInfo ci = simqvfr::focus_ngx::create_info();
     in.dlssSeen = ace::live_running(evals, simqvfr::focus_ngx::game_evaluations(), now);

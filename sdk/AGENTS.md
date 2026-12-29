@@ -1190,6 +1190,22 @@ pass and switches them in. What each side does:
   dispatch probes: N set ...`, `... probe I (cs H) refused: <why>`, `d3d12 multiview: dispatch probe: cs H: <what> not
   read: <why> (once a shader and reason)`. A core before it has no entry: no probe. ACE's mod uses it for its exposure
   line (`[experiment] ace_live_exposure_log`, live, 0 by default: `ace live exposure: ...` a second).
+  **Frame generation takes live eyes** (`framegen_live_eyes()`, appended to ABI 1 2026-12-29): 1 when this session's
+  frame generation takes a live eye size: hand the live size with each frame. You do nothing more for it than hand your
+  eye inputs at your upscaler call as always (`focus_aa_after_upscaler`, with the game's own launch values): the core
+  reads the region of the list that call is on (`list_eye_region`) and copies the region, its bases and a uv vector
+  scale by the region's share, pixel vectors as they are; its jitter in the region's texels. So frame generation is no
+  reason of yours to hold the eyes at the launch size (`set_eye_region`'s `hold`). 0: it holds them, as before (the
+  core engine, or any frame generation but the paced D3D12 one, `framegen_engine_d3d12=paced`). It can change when a
+  session starts; read it where you decide your hold. A core before it has no entry: hold the eyes for frame generation
+  as before. What the player sees at a size change: a few frames shown twice (the inputs and the warp's maps of the new
+  size are made on threads of their own, never in your upscaler call or the presenter's refresh), and the first frame
+  at the new size is shown twice rather than moved. Lines: `d3d12 multiview: live eyes: frame generation takes live
+  sizes (the paced D3D12 engine: ...)` / `... holds the eyes at the launch size again ...`; `d3d12 multiview: framegen:
+  eye N's ring of WxH made on a thread of its own, in place (K size(s) alive)`; `... eye N's inputs now WxH (were WxH):
+  this frame is shown twice, not moved ...`; video memory short: `... eye N's ring of WxH couldn't be made ...: its
+  frames are shown twice until another size is asked (never a lower density)` and `framegen paced d3d12: the warp's
+  maps of W x H couldn't be made (video memory short) ...`. ACE's mod reads it.
   **The size to come** (`focus_size_next(out)`, appended to ABI 1 2026-12-28): the size the core will draw each focus
   view at once the change in progress settles (a size or mode it was sent, focus textures still to be made): `out[0]` x
   `out[1]` drawn, `out[2]` x `out[3]` its output. It answers 1 while such a change is pending (the size before is still

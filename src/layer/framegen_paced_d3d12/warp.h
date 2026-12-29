@@ -95,6 +95,7 @@ struct Faults {
     bool focusDropped = false;        // the focus view's vectors left out
     bool focusPrevIsNow = false;      // the frame before's focus tangents replaced by this frame's
     bool landBarrierLeftOut = false;  // the landing map read by warp_ps without the barrier after land_cs
+    bool sizeRuleOff = false;         // maps of every new size made at once (sizes pile up: framegen_live.h's rule off)
 };
 
 struct Stats {
@@ -141,6 +142,15 @@ class Warp {
     Failure last_failure() const;  // of the last draw (None: drawn)
     const char* last_reason() const;
     bool map_for_tests(MapKind kind, int index, MapView& out) const;
+    // Maps of a new view size (live eyes: the periphery's and the focus view's sizes change) made on a thread of their
+    // own, the engine's warp maker: on, a draw whose maps aren't of its size yet isn't drawn (a passing failure: shown
+    // twice) and sizes_wanted() asks for make_sizes() on that thread; one size being made at most a pair, the newest
+    // size next, the old pair let go once its lists are done (engine/multiview/framegen_live.h). Off (the default): made
+    // in the draw, as before.
+    void set_sizes_by_worker(bool on);
+    bool sizes_wanted() const;          // any thread
+    void make_sizes();                  // the warp maker's thread: what is due, made
+    int sizes_alive_for_tests() const;  // sizes of maps alive (in place, being made, let go and maybe still read)
     // Everything let go. The caller's queue has finished what it was given (the session's end waits for it).
     void release();
 
