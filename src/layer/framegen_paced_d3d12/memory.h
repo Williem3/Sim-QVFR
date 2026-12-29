@@ -26,6 +26,34 @@ inline uint64_t texture_bytes(uint64_t w, uint64_t h, uint64_t slices, uint64_t 
     return (raw + kPlacement - 1) / kPlacement * kPlacement;
 }
 
+// A swapchain format's texel (DXGI_FORMAT values; 0: not one a game's colour or depth swapchain has, 4 assumed).
+inline uint32_t bytes_per_texel(int64_t format) {
+    switch (format) {
+        case 2:   // R32G32B32A32_FLOAT
+            return 16;
+        case 9:   // R16G16B16A16_TYPELESS
+        case 10:  // R16G16B16A16_FLOAT
+        case 11:  // R16G16B16A16_UNORM
+        case 20:  // D32_FLOAT_S8X24_UINT
+            return 8;
+        case 24:  // R10G10B10A2_UNORM
+        case 26:  // R11G11B10_FLOAT
+        case 27:  // R8G8B8A8_TYPELESS
+        case 28:  // R8G8B8A8_UNORM
+        case 29:  // R8G8B8A8_UNORM_SRGB
+        case 40:  // D32_FLOAT
+        case 45:  // D24_UNORM_S8_UINT
+        case 87:  // B8G8R8A8_UNORM
+        case 90:  // B8G8R8A8_TYPELESS
+        case 91:  // B8G8R8A8_UNORM_SRGB
+            return 4;
+        case 55:  // D16_UNORM
+            return 2;
+        default:
+            return 0;
+    }
+}
+
 // A swapchain's stand-ins as planned.
 struct ChainPlan {
     std::string what;

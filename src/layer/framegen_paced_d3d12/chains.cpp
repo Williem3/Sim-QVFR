@@ -91,11 +91,13 @@ void book(Session& s, const Chain& c) {
     double usedMb = 0, budgetMb = 0;
     const bool known = card_memory(s.device.Get(), usedMb, budgetMb);
     const double off = s.plannedBytes ? 100.0 * ((double)s.memoryBytes / (double)s.plannedBytes - 1) : 0;
+    const uint32_t texel = bytes_per_texel(c.format);
     logf(
-        "framegen paced d3d12: memory: %ux%u, %zu stand-ins %.1f MB; ours %.1f MB against %.1f MB planned at the start "
-        "(%+.0f%%)%s",
-        c.width, c.height, c.images.size(), (double)c.bytes / 1e6, (double)s.memoryBytes / 1e6,
-        (double)s.plannedBytes / 1e6, off, known ? "" : "; the driver gives no budget");
+        "framegen paced d3d12: memory: %ux%u, %zu stand-ins %.1f MB (format %d, %u bytes a texel%s; the start's guess "
+        "4); ours %.1f MB against %.1f MB planned at the start (%+.0f%%)%s",
+        c.width, c.height, c.images.size(), (double)c.bytes / 1e6, (int)c.format, texel ? texel : 4,
+        texel ? "" : ", not known: 4", (double)s.memoryBytes / 1e6, (double)s.plannedBytes / 1e6, off,
+        known ? "" : "; the driver gives no budget");
 }
 
 }  // namespace
@@ -160,6 +162,11 @@ bool create_swapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
          (void*)c->h, c->width, c->height, c->slices, (int)c->format, c->real.size(), c->images.size(),
          c->shared ? "" : " for the game alone (depth: never shown)", (double)c->bytes / 1e6, (int)result);
     if (XR_FAILED(result)) {
+        if (result == XR_ERROR_RUNTIME_FAILURE)
+            logf(
+                "framegen paced d3d12: memory: not even one stand-in of %ux%u could be made: the game's xrCreateSwapchain "
+                "gets XR_ERROR_RUNTIME_FAILURE; the session runs on our queue and can't go back to the core engine",
+                c->width, c->height);
         g.api.destroySwapchain(c->h);
         *chain = XR_NULL_HANDLE;
         return true;

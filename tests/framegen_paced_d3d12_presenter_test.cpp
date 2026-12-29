@@ -847,6 +847,22 @@ void memory_sizes() {
                 " against the device's " + n((int64_t)real);
     }
     gate("memory_sizes", all, text);
+    // A half-float eye target (FP16): its real texel against the device, and the start's 4-byte guess as the control.
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = 2048;
+    d.Height = 1024;
+    d.DepthOrArraySize = d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const uint64_t real = device->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+    const auto close_to = [&](uint64_t ours) { return ours >= real * 99 / 100 && ours <= real * 101 / 100; };
+    const uint64_t texel = fg::texture_bytes(2048, 1024, 1, fg::bytes_per_texel(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    const uint64_t guess = fg::texture_bytes(2048, 1024, 1, 4);
+    gate("memory_sizes_fp16", close_to(texel),
+         "2048x1024 FP16: " + n((int64_t)texel) + " against the device's " + n((int64_t)real));
+    control("memory_sizes_fp16", !close_to(guess), "4 bytes a texel: " + n((int64_t)guess));
 }
 
 // Over the limit in the middle of a session: never an error to the game, no doubling from then on, one stand-in for
