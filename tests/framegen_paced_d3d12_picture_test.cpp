@@ -12,8 +12,9 @@
 // - an eye whose swapchain has no stand-in shown and one not inside its swapchain: two reasons, two lines; a mod's
 //   typeless vectors and depth copied in their family's readable format;
 // - a mod whose framegen_view faults: the caller's guard catches it and no lock of ours stays held (control: the mod
-//   called under the picture's lock, as before); a size change every frame while copies run: the old textures kept
-//   until done (debug layer; control: let go at once, as before);
+//   called under the picture's lock, as before); faults while copies are recorded: their slots lost, counted, and once
+//   none is left each frame shown twice without a stall; a size change every frame while the game queue is held: the
+//   old textures kept until their copies ran (control: let go at once, as before);
 // - framegen_paced_dump: a list never sent writes nothing; a sent one is written by the dump's own thread;
 //
 // Ported from AMS2 QVFR (src/proxy_smoke/framegen_warp_smoke.cpp), PolyForm Noncommercial License 1.0.0.
@@ -666,12 +667,55 @@ void mod_fault() {
     simqvfr::layer::game = nullptr;
 }
 
-// Sizes that change every frame while the game queue's copies run: the slots' textures made again each time.
+// Faults while the copies are recorded (a mod's texture): each loses its slot and list, counted; with all three lost the
+// frames go on without copies (each shown twice), said once, never a stall.
+void lost_slots() {
+    printf(" copy slots lost to faults\n");
+    simqvfr::layer::game = &mod;
+    fg::SessionPicture sp;
+    Output o;
+    XrTime time = 1000;
+    int faulted = 0;
+    {
+        fg::FramePicture first;
+        take(sp, o, 0, time, first);
+    }
+    for (int i = 0; i < 3; ++i) {
+        fg::FramePicture p;
+        fg::picture_fault_in_copy_for_tests(true);
+        time += 1000;
+        faulted += !guarded([&] { take(sp, o, i & 1, time, p); });
+        fg::picture_fault_in_copy_for_tests(false);
+    }
+    const bool free = free_for_others(sp.m);
+    fg::Why after = fg::Why::Complete;
+    if (free) {
+        fg::FramePicture p;
+        time += 1000;
+        after = take(sp, o, 0, time, p);
+        fg::log_picture(sp, 1.0);
+    }
+    const bool saidOnce =
+        count_in_log("of 3 lost to a fault while its copies were recorded (a mod's texture): none left") == 1;
+    const bool counted = count_in_log("copy slots lost to a fault 3;") >= 1;
+    gate("lost_slots",
+         faulted == 3 && free && sp.counts.lostToFault == 3 && after == fg::Why::CopyNotMade && saidOnce && counted,
+         "faults=" + std::to_string(faulted) + " lock_free=" + n(free) + " lost=" + n(sp.counts.lostToFault) +
+             " next_frame=" + fg::why_text(after) + " said_once=" + n(saidOnce) + " in_the_line=" + n(counted),
+         "a slot lost to a fault not counted, or the frames stalled once none was left");
+    idle();
+    fg::release_picture(sp);
+    simqvfr::layer::game = nullptr;
+}
+
+// Sizes that change every frame while the game queue is held behind a fence of the test's: every copy into a slot is
+// still queued when the next frame makes that slot's textures again.
 struct Resized {
     int copied = 0, errors = 0;
-    uint64_t retired = 0;
+    uint64_t retired = 0, dropped = 0;
+    size_t keptWhileHeld = 0, keptAfter = 0;
 };
-Resized resize_each_frame(bool retire) {
+Resized resize_held(bool retire) {
     fg::picture_retire_for_tests(retire);
     simqvfr::layer::game = &mod;
     for (int e = 0; e < 2; ++e) {
@@ -684,14 +728,28 @@ Resized resize_each_frame(bool retire) {
     {
         fg::SessionPicture sp;
         Output o;
-        for (int i = 0; i < 40; ++i) {
-            mod.w = i % 2 ? 1024 : 992;  // (no wait between the frames: their copies in flight)
+        ComPtr<ID3D12Fence> hold;
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold));
+        queue->Wait(hold.Get(), 1);  // (nothing on the queue runs until the test lets it)
+        XrTime time = 1000;
+        for (int i = 0; i < 12; ++i) {
+            mod.w = i % 2 ? 1024 : 992;
             mod.h = i % 2 ? 768 : 744;
             fg::FramePicture p;
-            r.copied += take(sp, o, i & 1, 1000 + 1000 * i, p) == fg::Why::Complete;
+            time += 1000;
+            r.copied += take(sp, o, i & 1, time, p) == fg::Why::Complete;
         }
+        r.keptWhileHeld = sp.retired.size();
+        hold->Signal(1);
         idle();
+        {
+            fg::FramePicture p;
+            take(sp, o, 0, time + 1000, p);  // (a reservation lets go of what is done)
+        }
+        r.keptAfter = sp.retired.size();
         r.retired = sp.counts.retired;
+        r.dropped = sp.counts.droppedInFlight;
+        idle();
         fg::release_picture(sp);
     }
     r.errors = debug_errors();
@@ -708,17 +766,19 @@ Resized resize_each_frame(bool retire) {
 }
 
 void sizes_in_flight() {
-    printf(" sizes that change every frame while copies run\n");
-    const Resized kept = resize_each_frame(true);
-    gate("copy_resize", kept.errors == 0 && kept.copied > 0 && kept.retired > 0,
-         "frames=40 copied=" + std::to_string(kept.copied) + " textures_made_again=" + n(kept.retired) +
+    printf(" sizes that change every frame while copies are queued\n");
+    const Resized kept = resize_held(true);
+    gate("copy_resize",
+         kept.copied >= 2 && kept.retired > 0 && kept.keptWhileHeld > 0 && kept.keptAfter == 0 && kept.dropped == 0 &&
+             kept.errors == 0,
+         "copied=" + std::to_string(kept.copied) + " made_again=" + n(kept.retired) +
+             " kept_while_the_queue_held=" + n(kept.keptWhileHeld) + " kept_after_it_ran=" + n(kept.keptAfter) +
              " debug_errors=" + std::to_string(kept.errors),
-         "a texture let go while the game queue's copy into it or our queue's read could still run");
-    const Resized dropped = resize_each_frame(false);
-    control("copy_resize", dropped.errors > 0,
-            "the old texture let go at once: copied=" + std::to_string(dropped.copied) +
-                " debug_errors=" + std::to_string(dropped.errors) +
-                (dropped.errors ? "" : " (WARP finished every copy before the next frame: the defect not seen here)"));
+         "a texture let go while the game queue's copy into it was still queued, or never let go");
+    const Resized dropped = resize_held(false);
+    control("copy_resize", dropped.dropped > 0,
+            "the old texture let go at once: let go while its copy was still queued=" + n(dropped.dropped) +
+                " (kept alive by the test, so nothing reads freed memory)");
 }
 
 // ---------------------------------------------------------------- the dump
@@ -792,6 +852,7 @@ int SIM_QVFR_TEST_MAIN() {
     copies();
     eyes_and_formats();
     mod_fault();
+    lost_slots();
     sizes_in_flight();
     return test_result();
 }

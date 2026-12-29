@@ -97,6 +97,8 @@ struct PictureCounts {
     uint64_t drawn = 0, failed = 0, generated = 0, back = 0;                 // eyes; pictures (moved back)
     uint64_t backoffs = 0;  // times the warp paused for a passing cause
     uint64_t retired = 0;   // copy textures made again on a size change
+    uint64_t lostToFault = 0;      // copy slots (and their lists) lost to a fault while their copies were recorded
+    uint64_t droppedInFlight = 0;  // (the tests' control: textures let go while their copy still ran)
     uint64_t whys[(int)Why::kCount] = {};                                    // game frames by why (Complete among them)
     double warpGpuMs = 0;                                                    // of the submissions that warped
     uint64_t warpSubmissions = 0;
@@ -137,6 +139,8 @@ struct SessionPicture {
         uint64_t copied = 0, read = 0;
     };
     std::vector<Retired> retired;
+    int reservedSlot = -1;  // a copy reserved and not settled yet (left so by a fault: that slot is lost)
+    bool slotLost[kCopySlots] = {};
     PictureCounts counts, logged;
     uint64_t noneFreeLogged = 0, skippedLogged = 0, rewrittenLogged = 0;  // mv12's lease counts at the last line
     // The presenter's.
@@ -196,6 +200,7 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
 // go at once on a size change, as before.
 void picture_gather_under_lock_for_tests(bool on);
 void picture_retire_for_tests(bool on);
+void picture_fault_in_copy_for_tests(bool on);  // a fault while the copies are recorded (a mod's texture)
 // The history and the inputs forgotten (frame generation off, a session's end, a change of the tracking space).
 void forget_picture(SessionPicture& sp);
 // "Ready": a few frames in a row had their inputs (the warp is worth arming); else why not.

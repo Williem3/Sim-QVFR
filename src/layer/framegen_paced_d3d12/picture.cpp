@@ -119,6 +119,9 @@ struct Gathered {
 };
 bool gatherUnderLock = false;  // (the tests' control: the old way, the mod called with sp.m held)
 bool retireForTests = true;    // (the tests' control off: a slot's old texture let go at once, as before)
+bool faultInCopyForTests = false;  // (the tests: a fault while the copies are recorded, as a mod's texture can cause)
+// The control's textures "let go at once": kept here instead, so the test never reads freed memory, and counted.
+std::vector<ComPtr<ID3D12Resource>> droppedForTests;
 
 void gather(const Kept& kept, Gathered& g) {
     g.layer = game ? composed_layer(kept, g.eyes) : -1;
@@ -253,11 +256,17 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
 // A slot's texture for a copy of `like`'s `w` x `h`; one of another size goes to `retired` (the game queue's last copy
 // into it or our queue's last read may still run).
 bool make_copy(ID3D12Device* device, const D3D12_RESOURCE_DESC& like, uint32_t w, uint32_t h,
-               ComPtr<ID3D12Resource>& to, std::vector<ComPtr<ID3D12Resource>>& retired) {
+               ComPtr<ID3D12Resource>& to, std::vector<ComPtr<ID3D12Resource>>& retired, bool oldInFlight,
+               uint64_t& droppedInFlight) {
     if (to) {
         const D3D12_RESOURCE_DESC d = to->GetDesc();
         if (d.Width == w && d.Height == h && d.Format == warp12::read_format_of(like.Format)) return true;
-        if (retireForTests) retired.push_back(std::move(to));
+        if (retireForTests) {
+            retired.push_back(std::move(to));
+        } else {
+            droppedInFlight += oldInFlight;
+            droppedForTests.push_back(std::move(to));
+        }
         to.Reset();
     }
     D3D12_RESOURCE_DESC d = like;
@@ -287,6 +296,8 @@ struct Reserved {
     int list = -1;
     uint64_t value = 0;       // the copy fence's value once this copy is done
     uint64_t slotCopied = 0;  // the slot's last copy before this one
+    bool oldInFlight = false;      // ... not done yet
+    uint64_t droppedInFlight = 0;  // (the tests' control: textures it would have let go while their copy ran)
     ID3D12Resource* targets[8] = {};
     std::vector<ComPtr<ID3D12Resource>> retired;
 };
@@ -294,16 +305,34 @@ constexpr uint64_t kInFlight = UINT64_MAX;
 
 // Under sp.m: a free slot and list for the frame's copies. False: none (our queue still reads them, or their copies
 // still run). Retired textures whose copy and read are done go here.
+// A reservation never settled: the recording between faulted (a mod's texture). Its slot and list stay held for good;
+// counted, and once none is left each frame is shown twice (no copies, so no generated frames), said once.
+void lost_to_fault(SessionPicture& sp) {
+    if (sp.reservedSlot < 0) return;
+    sp.slotLost[sp.reservedSlot] = true;  // (its list stays in flight: never free again)
+    sp.reservedSlot = -1;
+    ++sp.counts.lostToFault;
+    const int lost = (int)std::count(std::begin(sp.slotLost), std::end(sp.slotLost), true);
+    logf(
+        "framegen paced d3d12: picture: copy slot %d of %d lost to a fault while its copies were recorded (a mod's "
+        "texture)%s",
+        lost, kCopySlots,
+        lost < kCopySlots ? "" : ": none left, each frame shown twice without a generated one until the game restarts");
+}
+
 bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, Reserved& r) {
+    lost_to_fault(sp);
     if (!device) return false;
     if (!sp.copyFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&sp.copyFence))))
         return false;
     const uint64_t copied = sp.copyFence->GetCompletedValue();
     const uint64_t read = ours ? ours->GetCompletedValue() : 0;
     std::erase_if(sp.retired, [&](const SessionPicture::Retired& t) { return t.copied <= copied && t.read <= read; });
-    for (std::shared_ptr<CopySlot>& s : sp.slots) {
+    int slotIndex = -1;
+    for (int i = 0; i < kCopySlots; ++i) {
+        std::shared_ptr<CopySlot>& s = sp.slots[i];
         if (!s) s = std::make_shared<CopySlot>();
-        if (!r.slot && s->frames.load() == 0 && s->read.load() <= read) r.slot = s;
+        if (!r.slot && !sp.slotLost[i] && s->frames.load() == 0 && s->read.load() <= read) r.slot = s, slotIndex = i;
     }
     for (int i = 0; i < kCopySlots && r.list < 0; ++i)
         if (sp.gameLists[i].value <= copied) r.list = i;
@@ -313,6 +342,8 @@ bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, R
     }
     r.slot->frames.fetch_add(1);
     r.slotCopied = r.slot->copied.load();
+    r.oldInFlight = copied < r.slotCopied;
+    sp.reservedSlot = slotIndex;
     sp.gameLists[r.list].value = kInFlight;
     r.value = ++sp.copyValue;
     return true;
@@ -323,6 +354,7 @@ bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, R
 bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, const Plan& plan,
                    Reserved& r) {
     SessionPicture::GameList& gl = sp.gameLists[r.list];
+    if (faultInCopyForTests) *static_cast<volatile int*>(nullptr) = 0;
     if (!gameQueue) return false;
     if (!gl.allocator &&
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
@@ -339,7 +371,7 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     for (int i = 0; i < plan.count; ++i) {
         const CopyJob& j = plan.jobs[i];
         ComPtr<ID3D12Resource>& t = j.which ? r.slot->views[j.view].depth : r.slot->views[j.view].motion;
-        if (!make_copy(device, j.desc, j.w, j.h, t, r.retired)) {
+        if (!make_copy(device, j.desc, j.w, j.h, t, r.retired, r.oldInFlight, r.droppedInFlight)) {
             sp.gameList->Close();
             return false;
         }
@@ -370,8 +402,24 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     return true;
 }
 
+// record_copies inside mv12's own scope (our list on the game's queue: not the game's work), ended also when a fault
+// unwinds through it: the caller's __try runs no destructors (/EHsc), a __finally does.
+bool record_owned(SessionPicture* sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, const Plan* plan,
+                  Reserved* r) {
+    bool sent = false;
+    mv12::own_begin();
+    __try {
+        sent = record_copies(*sp, device, gameQueue, *plan, *r);
+    } __finally {
+        mv12::own_end();
+    }
+    return sent;
+}
+
 // Under sp.m: the reservation settled. A texture made again waits for the old one's last copy and read to pass.
 void finish_copy(SessionPicture& sp, const Plan& plan, Reserved& r, bool sent, FramePicture& out) {
+    sp.reservedSlot = -1;  // (settled: not lost)
+    sp.counts.droppedInFlight += r.droppedInFlight;
     const uint64_t read = r.slot->read.load();
     for (ComPtr<ID3D12Resource>& t : r.retired) sp.retired.push_back({std::move(t), r.slotCopied, read});
     sp.counts.retired += r.retired.size();
@@ -491,6 +539,10 @@ void picture_gather_under_lock_for_tests(bool on) {
 }
 void picture_retire_for_tests(bool on) {
     retireForTests = on;
+    if (on) droppedForTests.clear();
+}
+void picture_fault_in_copy_for_tests(bool on) {
+    faultInCopyForTests = on;
 }
 
 FramePicture::~FramePicture() {
@@ -526,15 +578,13 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
         why = input_of_why(eye[1]) > input_of_why(eye[0]) ? eye[1] : eye[0];
         for (int e = 0; e < 2; ++e) out.place[e] = l.views[e].pose.position;
     }
+    sp.lastTime = time;  // (before the copies: a fault in them leaves the history as the frames went)
     if (why == Why::Complete && plan.count) {
         Reserved r;
         bool sent = false;
         if (reserve_copy(sp, device, ours, r)) {
             lock.unlock();  // (the recording touches the mod's textures)
-            {
-                const mv12::OwnScope own;  // our list on the game's queue: not the game's work
-                sent = record_copies(sp, device, gameQueue, plan, r);
-            }
+            sent = record_owned(&sp, device, gameQueue, &plan, &r);
             lock.lock();
             finish_copy(sp, plan, r, sent, out);
         }
@@ -552,7 +602,6 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     } else if (why == Why::Complete) {
         ++sp.counts.leased;
     }
-    sp.lastTime = time;
     sp.why = why;
     ++sp.counts.whys[(int)why];
     const Input input = input_of_why(why);
