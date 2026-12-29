@@ -15,6 +15,8 @@ namespace simqvfr::mv12 {
 // `veilFrom`, `clearFrom`: where each value came from, for the line ("set in the ini", "ACE's default", ...).
 void set_live_specks(bool veilFix, int resolveClear, bool log, const char* veilFrom = nullptr,
                      const char* clearFrom = nullptr);
+// (the tests) a resource made at `resource`'s address, as the creation hooks tell it (forget_address).
+void live_resolve_made_for_tests(const void* resource);
 // (the tests) the values set last.
 void live_specks_now(bool& veilFix, int& resolveClear, bool& log);
 // (the tests) `pso` taken as the game's MSAA resolve, as the post stage's recognition would take it: its multisampled
