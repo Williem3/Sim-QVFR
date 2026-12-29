@@ -3,6 +3,8 @@
 // barriers into the game's lists. (recon: ace/multiview-msaa)
 #pragma once
 
+#include <string>
+
 #include "engine/multiview/common.h"
 #include "engine/multiview/core.h"
 
@@ -24,6 +26,8 @@ void census_samples_say(const ListState& s, const UINT (&groups)[3]);
 // producers): what the list had bound, once per reason. `scene`: the multisampled scene colour when known.
 void msaa_trace_again(List* l, const ListState& s, uint64_t shader, const char* why, ID3D12Resource* scene);
 void msaa_trace_fill(List* l, const ListState& s, ID3D12Resource* read, ID3D12Resource* msDepth, const char* why);
+// A room's slice 1 state as `l` knows it, and which list left it when `l` set none (appended to `out`).
+void slice1_state_text(std::string& out, List* l, const ListState& s, ID3D12Resource* r, const Room& info);
 
 }  // namespace impl
 }  // namespace simqvfr::mv12

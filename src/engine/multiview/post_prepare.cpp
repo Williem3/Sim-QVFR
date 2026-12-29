@@ -1,5 +1,6 @@
 // A post pass prepared, begun and ended for the focus views.
 #include "engine/multiview/post_prepare.h"
+#include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -125,6 +126,7 @@ bool post_prepare(List* l, ListState& s, bool dispatch, uint32_t vertices, uint3
             }
             Room room{};
             const bool isRoom = rec.resource && room_of(rec.resource, &room);
+            if (isRoom && mvl_on() && (rec.kind == 1 || rec.kind == 2)) mvl_room_bound(s, rec.resource, rec.kind);
             if (rec.kind == 1 && isRoom && room.samples > 1) msRead = rec.resource;
             if (rec.kind == 2 && isRoom && nRoomUav < 8 &&
                 std::find(roomUavs, roomUavs + nRoomUav, rec.resource) == roomUavs + nRoomUav) {
