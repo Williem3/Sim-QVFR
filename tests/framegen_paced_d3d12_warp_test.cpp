@@ -363,6 +363,114 @@ void resources() {
           what);
 }
 
+// ---------------------------------------------------------------- the rings under load
+
+// The descriptor and constant rings (kTables tables) while draws are in flight: one list until they are full (refused,
+// a passing cause), then a draw again once its list is done; then many lists sent without waiting, each ring slot
+// written again only once our fence passed it. The last picture of each against the D3D11 warp's.
+void rings_in_flight() {
+    printf(" the rings while draws are in flight\n");
+    const EyeData e = box_eye();
+    ComPtr<ID3D11Texture2D> t11 = tex11(e.target, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+    {
+        w11::EyeSource a;
+        a.colour = tex11(e.colour, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        a.w = e.w, a.h = e.h;
+        std::memcpy(a.tan, e.tan, sizeof(a.tan));
+        a.outer.motion = srv11(e.outer.motion);
+        a.outer.depth = srv11(e.outer.depth);
+        a.outer.w = e.outer.w, a.outer.h = e.outer.h;
+        std::memcpy(a.outer.depthTerms, e.outer.depthTerms, sizeof(a.outer.depthTerms));
+        std::memcpy(a.outer.tan, e.outer.tan, sizeof(a.outer.tan));
+        std::memcpy(a.outer.prevTan, e.outer.prevTan, sizeof(a.outer.prevTan));
+        w11::draw(c11.Get(), 0, a, t11.Get(), e.view, 0.5f);
+    }
+    const std::vector<uint8_t> want = read11(t11.Get(), 0, e.target.texelBytes);
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ComPtr<ID3D12Resource> colour = tex12(e.colour, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET),
+                           motion = tex12(e.outer.motion, D3D12_RESOURCE_FLAG_NONE, rest),
+                           depth = tex12(e.outer.depth, D3D12_RESOURCE_FLAG_NONE, rest),
+                           target = tex12(e.target, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET);
+    w12::EyeSource b = eye12_of(e);
+    b.colour = colour.Get();
+    b.outer.motion = motion.Get();
+    b.outer.depth = depth.Get();
+    w12::Warp w;
+
+    // One list: draws until a ring is full.
+    int inOneList = 0;
+    w12::Failure refused = w12::Failure::None;
+    const uint64_t value = run12([&](ID3D12GraphicsCommandList* l) {
+        for (int i = 0; i < 1000; ++i) {
+            if (!w.draw(l, 0, b, target.Get(), e.view, 0.5f)) {
+                refused = w.last_failure();
+                break;
+            }
+            ++inOneList;
+        }
+    });
+    w.submitted(f12.Get(), value);
+    const uint64_t full = w.stats().noDescriptors;
+    bool again = false;
+    w.submitted(f12.Get(),
+                run12([&](ID3D12GraphicsCommandList* l) { again = w.draw(l, 0, b, target.Get(), e.view, 0.5f); }));
+    const float first =
+        differ(want, read12(target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, e.target.texelBytes), e.view);
+    char what[400];
+    std::snprintf(
+        what, sizeof(what),
+        "%s gate ring_full: draws_in_one_list=%d refused_as=%d ring_full=%llu drawn_once_done=%d picture=%.6g "
+        "debug_errors=%d -> %s",
+        kName, inOneList, (int)refused, (unsigned long long)full, again, first, debug_errors(),
+        inOneList > 50 && refused == w12::Failure::Passing && full == 1 && again && first <= kPictureLimit
+            ? "PASS"
+            : "CHECK (a full ring not refused as a passing cause, or not free once its list was done)");
+    check(inOneList > 50 && refused == w12::Failure::Passing && full == 1 && again && first <= kPictureLimit, what);
+
+    // Lists sent one after another, none waited for (allocators reused only once done): every draw drawn.
+    constexpr int kLists = 300, kAllocators = 8;
+    ComPtr<ID3D12CommandAllocator> allocators[kAllocators];
+    uint64_t allocatorValue[kAllocators] = {};
+    ComPtr<ID3D12GraphicsCommandList> l;
+    for (auto& a : allocators) d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
+    d12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&l));
+    l->Close();
+    int drawn = 0, ahead = 0;
+    for (int i = 0; i < kLists; ++i) {
+        const int k = i % kAllocators;
+        if (f12->GetCompletedValue() < allocatorValue[k]) {
+            f12->SetEventOnCompletion(allocatorValue[k], fenceEvent);
+            WaitForSingleObject(fenceEvent, 30000);
+        }
+        ahead = std::max(ahead, (int)(fenceValue - f12->GetCompletedValue()));
+        allocators[k]->Reset();
+        l->Reset(allocators[k].Get(), nullptr);
+        drawn += w.draw(l.Get(), 0, b, target.Get(), e.view, 0.5f);
+        l->Close();
+        ID3D12CommandList* lists[1] = {l.Get()};
+        q12->ExecuteCommandLists(1, lists);
+        q12->Signal(f12.Get(), ++fenceValue);
+        allocatorValue[k] = fenceValue;
+        w.submitted(f12.Get(), fenceValue);
+    }
+    w.submitted(f12.Get(), run12([](ID3D12GraphicsCommandList*) {}));
+    const float last =
+        differ(want, read12(target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, e.target.texelBytes), e.view);
+    const int errors = debug_errors();
+    std::snprintf(
+        what, sizeof(what),
+        "%s gate rings_in_flight: lists=%d drawn=%d most_lists_ahead=%d ring_full=%llu picture=%.6g "
+        "debug_errors=%d -> %s",
+        kName, kLists, drawn, ahead, (unsigned long long)(w.stats().noDescriptors - full), last, errors,
+        drawn == kLists && last <= kPictureLimit && errors == 0
+            ? "PASS"
+            : "CHECK (a draw refused while the rings had room, or a slot written again before its list was done)");
+    check(drawn == kLists && last <= kPictureLimit && errors == 0, what);
+    w.release();
+}
+
 // ---------------------------------------------------------------- the controls
 
 void controls() {
@@ -413,7 +521,8 @@ void lease() {
           "two leased: the free one, wherever the ring stands");
     check(simqvfr::mv12::fg_free_entry(all, 3, 2) == -1, "all leased: none (nothing copied, counted)");
     ComPtr<ID3D12Resource> mine = buffer12(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
-    check(!simqvfr::mv12::framegen_lease(mine.Get(), f12.Get(), simqvfr::mv12::kFgLeaseHeld),
+    check(simqvfr::mv12::framegen_lease(mine.Get(), f12.Get(), simqvfr::mv12::kFgLeaseHeld) ==
+              simqvfr::mv12::FgLeaseResult::NotRing,
           "a texture that isn't a ring entry: not leased (the engine copies it itself)");
 }
 
@@ -462,6 +571,7 @@ int SIM_QVFR_TEST_MAIN() {
     shadow();
     printf(" the optical flow: stage 3's, left out\n");
     resources();
+    rings_in_flight();
     controls();
     lease();
     warp.submitted(f12.Get(), run12([](ID3D12GraphicsCommandList*) {}));

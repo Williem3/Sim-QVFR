@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <string>
 
 #include "engine/d3d12_multiview.h"
 #include "engine/multiview/framegen_lease.h"
@@ -21,7 +22,9 @@ namespace simqvfr::layer::framegen_paced_d3d12 {
 
 namespace {
 
-constexpr int kDrawFailLimit = 3;  // generated frames in a row that could not be drawn
+constexpr int kDrawFailLimit = 3;      // generated frames in a row that could not be drawn
+constexpr int64_t kBackoffSlots = 90;  // refreshes shown as the game drew them after a passing cause, then tried again
+constexpr int kBackoffLogs = 5;
 constexpr float kDriftM = 0.1f;    // the eye moves on by less in a few refreshes; more is another space
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -79,7 +82,7 @@ float picture_fraction(const SessionPicture& sp, const FramePicture& p, int64_t 
                        int64_t periodNs, int64_t stepNs, bool& draw) {
     draw = false;
     const int64_t past = slot - due;
-    if (!p.moves || sp.broken || past == 0) return 0;
+    if (!p.moves || sp.broken || past == 0 || slot < sp.backoffUntil) return 0;
     // Past its slot: moved on. Before it (Picture Perfect): moved back, to between the frame before and this one.
     float fraction = framegen_paced::move_on(std::abs(past), due - before, periodNs, stepNs);
     if (past < 0) fraction = -fraction;
@@ -116,6 +119,10 @@ int record_moved(SessionPicture& sp, ID3D12GraphicsCommandList* list, FramePictu
         if (sp.warp.draw(list, e, p.eye[e], real, c.format, fraction)) {
             ++drawn;
             continue;
+        }
+        if (sp.warp.last_failure() >= sp.frameFailure) {  // (a fault outweighs a passing cause)
+            sp.frameFailure = sp.warp.last_failure();
+            sp.frameFailWhy = sp.warp.last_reason();
         }
         copy_eye(list, c, from, real, realMips, p.eye[e]);
     }
@@ -168,7 +175,7 @@ void place_eyes(FramePicture& p, Kept& kept, bool moved) {
 }
 
 void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, uint64_t value, int moved, int failed,
-                       float fraction) {
+                       float fraction, int64_t slot) {
     sp.warp.submitted(ours, value);
     if (value) p.read = value;
     if (moved && !failed) p.moved = fraction;
@@ -179,20 +186,37 @@ void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, u
     std::lock_guard lock(sp.m);
     sp.counts.drawn += (uint64_t)moved;
     sp.counts.failed += (uint64_t)failed;
+    const warp12::Failure kind = std::exchange(sp.frameFailure, warp12::Failure::None);
+    const char* why = std::exchange(sp.frameFailWhy, "");
     if (!moved && !failed) return;
     if (!failed) {
-        sp.drawFailsRow = 0;
+        sp.faultsRow = sp.passingRow = 0;
         ++sp.counts.generated;
         sp.counts.back += p.moved < 0;
         return;
     }
-    if (++sp.drawFailsRow >= kDrawFailLimit && !sp.broken) {
-        sp.broken = true;
-        logf(
-            "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn; each frame shown twice "
-            "until the game restarts",
-            sp.drawFailsRow);
+    // A fault (no shaders, a format the warp can't use) stays; a passing cause (a ring in use, memory, inputs) may not.
+    if (kind == warp12::Failure::Fault) {
+        sp.passingRow = 0;
+        if (++sp.faultsRow >= kDrawFailLimit && !sp.broken) {
+            sp.broken = true;
+            logf(
+                "framegen paced d3d12: ERROR: %d generated frames in a row could not be drawn (%s); each frame shown "
+                "twice until the game restarts",
+                sp.faultsRow, why);
+        }
+        return;
     }
+    sp.faultsRow = 0;
+    if (++sp.passingRow < kDrawFailLimit) return;
+    sp.backoffUntil = slot + kBackoffSlots;
+    ++sp.counts.backoffs;
+    if (sp.backoffLogs++ < kBackoffLogs)
+        logf(
+            "framegen paced d3d12: picture: %d generated frames in a row not drawn (%s): each frame shown twice for "
+            "the next %lld refreshes, then generated frames tried again",
+            sp.passingRow, why, (long long)kBackoffSlots);
+    sp.passingRow = 0;
 }
 
 void picture_gpu(SessionPicture& sp, double gpuMs) {
@@ -205,19 +229,31 @@ void log_picture(SessionPicture& sp, double seconds) {
     const mv12::FgLeaseCounts lease = mv12::framegen_lease_counts();
     std::lock_guard lock(sp.m);
     const PictureCounts n = sp.counts, b = std::exchange(sp.logged, sp.counts);
+    // The core's rings: 3 entries a view (one shown, one pending, one being written; Picture Perfect holds two of
+    // them). Counted, not guessed, before a fourth costs memory.
     const uint64_t noneFree = lease.noneFree - std::exchange(sp.noneFreeLogged, lease.noneFree);
+    const uint64_t skipped = lease.skipped - std::exchange(sp.skippedLogged, lease.skipped);
+    const uint64_t rewritten = lease.rewritten - std::exchange(sp.rewrittenLogged, lease.rewritten);
     if (n.frames == b.frames && n.drawn == b.drawn) return;
     const warp12::Stats w = sp.warp.stats();
     using U = unsigned long long;
+    std::string whys;  // the frames whose inputs weren't complete, by their reason
+    for (int i = 1; i < (int)Why::kCount; ++i)
+        if (const uint64_t k = n.whys[i] - b.whys[i])
+            whys += (whys.empty() ? "" : ", ") + std::to_string(k) + " " + why_text((Why)i);
     const uint64_t subs = n.warpSubmissions - b.warpSubmissions;
     logf(
         "framegen paced d3d12: picture, %.1f s: game frames %llu, inputs complete %llu (leased %llu, copied %llu, "
-        "copies not made %llu), ring entries none free %llu; generated %llu (%llu moved back), eyes drawn %llu, not "
-        "drawn %llu; warp %.2f ms GPU a submission (%llu); %s; %.1f MB",
+        "copies not made %llu); ring entries (3 a view%s): none free %llu, past a leased one %llu, written again "
+        "before the lease %llu; generated %llu (%llu moved back), eyes drawn %llu, not "
+        "drawn %llu, backed off %llu; warp %.2f ms GPU a submission (%llu); %s (last frame: %s); not complete: %s; "
+        "%.1f MB",
         seconds, (U)(n.frames - b.frames), (U)(n.ready - b.ready), (U)(n.leased - b.leased), (U)(n.copied - b.copied),
-        (U)(n.copyFailed - b.copyFailed), (U)noneFree, (U)(n.generated - b.generated), (U)(n.back - b.back),
-        (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0,
-        (U)subs, sp.ready ? "armed" : input_text(sp.missing), (double)w.bytes / 1e6);
+        (U)(n.copyFailed - b.copyFailed), picture_settings().interpolate ? ", Picture Perfect holds two" : "",
+        (U)noneFree, (U)skipped, (U)rewritten, (U)(n.generated - b.generated), (U)(n.back - b.back),
+        (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), (U)(n.backoffs - b.backoffs),
+        subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0, (U)subs, sp.ready ? "armed" : input_text(sp.missing),
+        why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)w.bytes / 1e6);
 }
 
 void release_picture(SessionPicture& sp) {
@@ -230,6 +266,8 @@ void release_picture(SessionPicture& sp) {
     for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
     for (SessionPicture::GameList& l : sp.gameLists) l = {};
     sp.gameList.Reset();
+    sp.copyFence.Reset();
+    sp.copyValue = 0;
     sp.dump.reset();
 }
 

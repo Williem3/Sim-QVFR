@@ -563,7 +563,7 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     const bool wanted =
         picture_settings().warps && memory && settings().on && (!s->pictureBroken || ignoreBroken);
     Input input = Input::Ready;
-    bool taken = false, tried = false;
+    bool taken = false, tried = false;  // (tried: inputs asked for, counted when not complete)
     if (std::exchange(s->pictureWanted, wanted) && !wanted) {  // turned off live, or memory short
         if (!s->pictureBroken) {
             forget_picture(s->picture);
@@ -585,8 +585,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
                 s->picture.m.lock();
                 RaiseException(0xE0000001, 0, 0, nullptr);
             }
-            input = take_picture(s->picture, s->device.Get(), s->gameQueue.Get(), s->gameFence.done(), s->ours.fence(),
-                                 f->kept, f->pictureUses, f->at.time, armed, *p);
+            input = take_picture(s->picture, s->device.Get(), s->gameQueue.Get(), s->ours.fence(), f->kept,
+                                 f->pictureUses, f->at.time, armed, *p);
         });
         if (!taken) {
             input = Input::NoImage;
@@ -597,9 +597,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
                  input_text(input));
     }
-    // The game's queue gets this Signal (and the copies above) and nothing else.
+    // The game's queue gets this Signal (and the copies above, with their own) and nothing else.
     f->done = s->gameFence.signal(s->gameQueue.Get());
-    if (tried && !s->pictureBroken) picture_signalled(s->picture, f->done ? f->done : UINT64_MAX);  // (no Signal: the copies' list kept)
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);

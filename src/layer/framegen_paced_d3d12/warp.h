@@ -74,6 +74,10 @@ struct PushCb {
 };
 static_assert(sizeof(PushCb) == 11 * 16);
 
+// The format a shader reads a texture of `f` in (a typeless one: its family's float or unorm); UNKNOWN: none the warp
+// reads (vectors and depth formats only).
+DXGI_FORMAT read_format_of(DXGI_FORMAT f);
+
 // The D3D11 warp's set_warp, set_view and reduce constants (warp.cpp there), for both engines' tests to share.
 // `colourW` x `colourH`: the colour texture's size. `flow`: the optical flow's vectors are in (stage 3).
 WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, bool flow, float fraction,
@@ -99,6 +103,11 @@ struct Stats {
     uint64_t noDescriptors = 0;  // eyes not drawn: the descriptor or constant ring still in use by the GPU
     uint64_t bytes = 0;          // this object's textures now
 };
+
+// Why the last draw was not drawn. Passing: inputs missing this frame, a ring still in use by the GPU, a texture not
+// made (memory): worth another try later. Fault: no shaders or pipeline, a format the warp can't view or read: the same
+// next time.
+enum class Failure { None, Passing, Fault };
 
 // One of the maps an eye's draw leaves, for the tests: `view` 0 outer, 1 focus; `eye` for the tone.
 enum class MapKind { Push, Land, Tone, ReducedMotion, ReducedDepth };
@@ -129,6 +138,8 @@ class Warp {
     // The list with everything recorded since the last call was sent: done once `fence` reaches `value`.
     void submitted(ID3D12Fence* fence, uint64_t value);
     Stats stats() const;
+    Failure last_failure() const;  // of the last draw (None: drawn)
+    const char* last_reason() const;
     bool map_for_tests(MapKind kind, int index, MapView& out) const;
     // Everything let go. The caller's queue has finished what it was given (the session's end waits for it).
     void release();

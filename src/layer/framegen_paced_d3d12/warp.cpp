@@ -240,6 +240,10 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from,
 
 }  // namespace
 
+DXGI_FORMAT read_format_of(DXGI_FORMAT f) {
+    return read_format(f);
+}
+
 WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, bool flow, float fraction,
                       const Head& head, bool sharp, uint32_t colourW, uint32_t colourH) {
     const w11::Thresholds t = w11::thresholds_of(w11::kSuppression);
@@ -361,7 +365,9 @@ struct Warp::Impl {
     std::vector<D3D12_RESOURCE_BARRIER> barriers, back;
 
     uint64_t done() const { return fence ? fence->GetCompletedValue() : 0; }
-    bool fail(const char* why);
+    bool fail(const char* why, Failure kind);
+    Failure last = Failure::None;
+    const char* lastWhy = "";
     bool make_pipeline(const Bytecode& code);
     ComPtr<ID3D12PipelineState> graphics_pso(Entry ps, std::initializer_list<DXGI_FORMAT> targets);
     ID3D12PipelineState* warp_pso(DXGI_FORMAT format);
@@ -380,8 +386,10 @@ struct Warp::Impl {
     bool tone_of(int eye, const EyeSource& s, DXGI_FORMAT format, int before, int& now);
 };
 
-bool Warp::Impl::fail(const char* why) {
+bool Warp::Impl::fail(const char* why, Failure kind) {
     ++counts.failed;
+    last = kind;
+    lastWhy = why;
     if (failLogs++ < kFailLogs) logf("framegen paced d3d12: an eye not drawn: %s", why);
     return false;
 }
@@ -727,29 +735,30 @@ bool Warp::prepare(ID3D12GraphicsCommandList* list, int eye, const EyeSource& s,
 bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& source, ID3D12Resource* target,
                 DXGI_FORMAT format, float fraction) {
     if (eye < 0 || eye > 1 || !source.colour || !target || !list || !source.w || !source.h || source.colour == target)
-        return impl_->fail("no image");
+        return impl_->fail("no image", Failure::Passing);
     EyeSource s = source;
     if (impl_->faults.jitterTurned)
         for (ViewSource* v : {&s.outer, &s.focus}) v->jitter[0] = -v->jitter[0], v->jitter[1] = -v->jitter[1];
     if (impl_->faults.focusDropped) s.hasFocus = false;
     if (impl_->faults.focusPrevIsNow) std::memcpy(s.focus.prevTan, s.focus.tan, sizeof(s.focus.prevTan));
-    if (!usable(s.outer) || !valid_tan(s.tan)) return impl_->fail("no vectors or field of view");
-    if (!ready_for(list)) return impl_->fail("no shaders");
+    if (!usable(s.outer) || !valid_tan(s.tan)) return impl_->fail("no vectors or field of view", Failure::Passing);
+    if (!ready_for(list)) return impl_->fail("no shaders", Failure::Fault);
     Impl& p = *impl_;  // (after ready_for: a new device makes it anew)
     const D3D12_RESOURCE_DESC cd = s.colour->GetDesc(), td = target->GetDesc();
     if (!castable(cd.Format, format) || !castable(td.Format, format) || s.slice >= cd.DepthOrArraySize ||
         s.slice >= td.DepthOrArraySize || s.x + s.w > cd.Width || s.y + s.h > cd.Height || s.x + s.w > td.Width ||
         s.y + s.h > td.Height)
-        return p.fail("no view of the eye's image or of the target in its format");
+        return p.fail("no view of the eye's image or of the target in its format", Failure::Fault);
     const ViewSource* given[2] = {&s.outer, &s.focus};
     const int count = s.hasFocus && usable(s.focus) ? 2 : 1;
     DXGI_FORMAT motionFormat[2] = {}, depthFormat[2] = {};
     for (int v = 0; v < count; ++v) {
         motionFormat[v] = read_format(given[v]->motion->GetDesc().Format);
         depthFormat[v] = read_format(given[v]->depth->GetDesc().Format);
-        if (!motionFormat[v] || !depthFormat[v]) return p.fail("vectors or depth in a format the warp can't read");
+        if (!motionFormat[v] || !depthFormat[v])
+            return p.fail("vectors or depth in a format the warp can't read", Failure::Fault);
     }
-    if (!p.begin(list)) return ++p.counts.noDescriptors, p.fail("the constant ring is full");
+    if (!p.begin(list)) return ++p.counts.noDescriptors, p.fail("the constant ring is full", Failure::Passing);
     // The caller's textures read by the shaders, each moved once and back at the end (also when not drawn).
     p.back.clear();
     auto read = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES rest) {
@@ -775,7 +784,8 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
 
     int now, before;
     p.find_tones(eye, s, now, before);
-    if (now < 0 && !p.tone_of(eye, s, format, before, now)) return p.fail("no tone of the eye (a texture or ring)");
+    if (now < 0 && !p.tone_of(eye, s, format, before, now))
+        return p.fail("no tone of the eye (a texture or ring)", Failure::Passing);
 
     ViewSource focus = s.focus;
     const ViewSource* views[2] = {&s.outer, &focus};
@@ -798,7 +808,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     for (int v = 0; v < count && made; ++v)
         made = p.make_map(p.pushMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R16G16_FLOAT, false) &&
                p.make_map(p.landMap[v], views[v]->w, views[v]->h, DXGI_FORMAT_R32_UINT, true);
-    if (!made) return p.fail("no texture for the push");
+    if (!made) return p.fail("no texture for the push", Failure::Passing);
 
     const Head head = w11::head_of(s.pose, s.before);
     if (reduced) {
@@ -810,13 +820,14 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
                     p.reducedMotion.h, p.reduce.Get(), 1,
                     {{s.focus.motion, read_format(s.focus.motion->GetDesc().Format)},
                      {s.focus.depth, read_format(s.focus.depth->GetDesc().Format)}}))
-            return p.fail("descriptors or constants still in use by the GPU");
+            return p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
         p.to(p.reducedMotion, kShaderRead);
         p.to(p.reducedDepth, kShaderRead);
     }
     const WarpCb wk = warp_constants(s, count == 2 ? &focus : nullptr, before >= 0, false, fraction, head, p.sharp,
                                      (uint32_t)cd.Width, cd.Height);
-    if (!p.constants(&wk, sizeof(wk), p.warpVa)) return ++p.counts.noDescriptors, p.fail("the constant ring is full");
+    if (!p.constants(&wk, sizeof(wk), p.warpVa))
+        return ++p.counts.noDescriptors, p.fail("the constant ring is full", Failure::Passing);
     for (int v = 0; v < count; ++v) {
         Map &push = p.pushMap[v], &landing = p.landMap[v];
         const PushCb k =
@@ -825,11 +836,12 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
         if (!p.constants(&k, sizeof(k), p.pushVa) ||
             !p.pass({&push}, nullptr, 0, DXGI_FORMAT_UNKNOWN, views[v]->w, views[v]->h, p.push.Get(), 1,
                     {{views[v]->motion, motionFormat[v]}, {views[v]->depth, depthFormat[v]}}))
-            return ++p.counts.noDescriptors, p.fail("descriptors or constants still in use by the GPU");
+            return ++p.counts.noDescriptors,
+                   p.fail("descriptors or constants still in use by the GPU", Failure::Passing);
         p.to(push, kShaderRead);
         if (!p.clear_land(landing) || !p.compute(p.land.Get(), views[v]->w, views[v]->h, landing, 1,
                                                  {{push.tex.Get(), push.format}, {views[v]->depth, depthFormat[v]}}))
-            return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU");
+            return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
         if (p.faults.landBarrierLeftOut)
             landing.state = kShaderRead;  // the planted defect: tracked as moved, never moved
         else
@@ -838,7 +850,7 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
     const Map* tone = before >= 0 ? &p.toneMap[eye][before] : nullptr;
     ID3D12PipelineState* warp = p.warp_pso(format);
     const bool two = count == 2;
-    if (!warp) return p.fail("no pipeline for the target's format");
+    if (!warp) return p.fail("no pipeline for the target's format", Failure::Fault);
     if (!p.pass({}, target, s.slice, format, s.w, s.h, warp, 0,
                 {{s.colour, format, s.slice},
                  {p.pushMap[0].tex.Get(), DXGI_FORMAT_R16G16_FLOAT},
@@ -856,7 +868,9 @@ bool Warp::draw(ID3D12GraphicsCommandList* list, int eye, const EyeSource& sourc
                  {s.outer.depth, read_format(s.outer.depth->GetDesc().Format)},
                  two ? Read{s.focus.depth, read_format(s.focus.depth->GetDesc().Format)} : Read{}},
                 s.x, s.y))
-        return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU");
+        return ++p.counts.noDescriptors, p.fail("descriptors still in use by the GPU", Failure::Passing);
+    p.last = Failure::None;
+    p.lastWhy = "";
     ++p.counts.drawn;
     p.counts.withFocus += two;
     p.counts.checked += before >= 0;
@@ -877,6 +891,13 @@ void Warp::submitted(ID3D12Fence* fence, uint64_t value) {
 
 Stats Warp::stats() const {
     return impl_->counts;
+}
+
+Failure Warp::last_failure() const {
+    return impl_->last;
+}
+const char* Warp::last_reason() const {
+    return impl_->lastWhy;
 }
 
 bool Warp::map_for_tests(MapKind kind, int index, MapView& out) const {

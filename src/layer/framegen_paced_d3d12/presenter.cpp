@@ -120,6 +120,7 @@ struct Move {
     bool prepared = false;
     bool asDrawn = false;  // its eyes as the game drew them, its poses the game's
     int64_t lateNs = 0;    // past this (clock_ns) no warp is recorded: the images are filled as drawn
+    int64_t slot = 0;      // the refresh it is for
     bool late = false;
     bool eye(int i) const { return p && fraction != 0 && (p->eyeUse[0] == i || p->eyeUse[1] == i); }
 };
@@ -356,7 +357,7 @@ bool copy_changed(Session& s, const Api& api, Frame& f, const Faults& faults, in
                 }
     }
     if (m.p && recorded) {  // once per list, with its value (0: not sent)
-        picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction);
+        picture_submitted(s.picture, *m.p, s.ours.fence(), value, m.moved, m.failed, m.fraction, m.slot);
         if (m.moved && value) s.warped.push_back(value);
         if (value) s.lastWarpValue = value;
         s.warpHeld = true;
@@ -423,6 +424,7 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
     const XrSpace space = f.kept.layers[p->layer].projection.space;
     locate_eyes(s.picture, api.locateViews, s.h, space, slot, time);
     m.p = p;
+    m.slot = slot;
     // The tone reads the eyes' stand-ins: only while they hold this frame's content.
     m.prepare = !f.prepared && ownContent;
     m.asDrawn = true;
