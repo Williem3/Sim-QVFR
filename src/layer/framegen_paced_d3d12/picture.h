@@ -139,7 +139,9 @@ struct SessionPicture {
         uint64_t copied = 0, read = 0;
     };
     std::vector<Retired> retired;
-    int reservedSlot = -1;  // a copy reserved and not settled yet (left so by a fault: that slot is lost)
+    int reservedSlot = -1;       // a copy reserved and not settled yet (left so by a fault: that slot is lost)
+    bool recordFaulted = false;  // a fault unwound through the copies' recording (record_owned's __finally saw it)
+    int secondCallerLogs = 0;
     bool slotLost[kCopySlots] = {};
     PictureCounts counts, logged;
     uint64_t noneFreeLogged = 0, skippedLogged = 0, rewrittenLogged = 0;  // mv12's lease counts at the last line
@@ -167,6 +169,8 @@ struct FramePicture {
     FramePicture(const FramePicture&) = delete;
     FramePicture& operator=(const FramePicture&) = delete;
     ~FramePicture();
+    void give_back();  // its leases and copy slot let go, with the value of our queue's last list that read them
+    void reset();      // ... and every field as a new one's (take_picture starts with it)
 
     bool moves = false, dump = false;
     warp12::EyeSource eye[2];
@@ -201,6 +205,7 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
 void picture_gather_under_lock_for_tests(bool on);
 void picture_retire_for_tests(bool on);
 void picture_fault_in_copy_for_tests(bool on);  // a fault while the copies are recorded (a mod's texture)
+void picture_keep_list_for_tests(bool on);      // the control: the list a fault left open kept, as before
 // The history and the inputs forgotten (frame generation off, a session's end, a change of the tracking space).
 void forget_picture(SessionPicture& sp);
 // "Ready": a few frames in a row had their inputs (the warp is worth arming); else why not.

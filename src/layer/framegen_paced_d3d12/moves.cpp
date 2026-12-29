@@ -6,8 +6,10 @@
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 // Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
+#include <memory>
 #include <string>
 
 #include "engine/d3d12_multiview.h"
@@ -25,6 +27,8 @@ namespace {
 constexpr int kDrawFailLimit = 3;      // generated frames in a row that could not be drawn
 constexpr int64_t kBackoffSlots = 90;  // refreshes shown as the game drew them after a passing cause, then tried again
 constexpr int kBackoffLogs = 5;
+constexpr DWORD kCopyWaitMs =
+    2000;  // the session's end: the game queue's copies, at most (then kept, as the engine does)
 constexpr float kDriftM = 0.1f;    // the eye moves on by less in a few refreshes; more is another space
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -257,6 +261,20 @@ void log_picture(SessionPicture& sp, double seconds) {
         why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)w.bytes / 1e6);
 }
 
+// What a release that couldn't wait for the game queue's copies keeps: never freed under a copy that may still run.
+struct Abandoned {
+    std::array<std::shared_ptr<CopySlot>, kCopySlots> slots;
+    SessionPicture::GameList lists[kCopySlots];
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    std::vector<SessionPicture::Retired> retired;
+};
+std::vector<std::unique_ptr<Abandoned>>& abandoned_copies() {
+    static auto* kept = new std::vector<std::unique_ptr<Abandoned>>;  // (never destroyed: a copy may outlive the DLL's
+                                                                      // statics)
+    return *kept;
+}
+
 void release_picture(SessionPicture& sp) {
     {
         const mv12::OwnScope own;
@@ -264,6 +282,30 @@ void release_picture(SessionPicture& sp) {
     }
     mv12::framegen_leases_end();
     std::lock_guard lock(sp.m);
+    // The copies on the game's queue done first, by their own fence (not by the engine's wait for the game's fence).
+    bool done = !sp.copyFence || sp.copyFence->GetCompletedValue() >= sp.copyValue;
+    if (!done) {
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event && SUCCEEDED(sp.copyFence->SetEventOnCompletion(sp.copyValue, event)))
+            WaitForSingleObject(event, kCopyWaitMs);
+        if (event) CloseHandle(event);
+        done = sp.copyFence->GetCompletedValue() >= sp.copyValue;
+    }
+    if (!done) {
+        const uint64_t reached = sp.copyFence->GetCompletedValue();
+        auto keep = std::make_unique<Abandoned>();
+        keep->slots = sp.slots;
+        for (int i = 0; i < kCopySlots; ++i) keep->lists[i] = std::move(sp.gameLists[i]);
+        keep->list = std::move(sp.gameList);
+        keep->fence = std::move(sp.copyFence);
+        keep->retired = std::move(sp.retired);
+        abandoned_copies().push_back(std::move(keep));
+        logf(
+            "framegen paced d3d12: picture: the game queue's copies not done in %lu ms at the session's end (fence "
+            "%llu "
+            "of %llu): their textures, lists and fence kept for the process",
+            (unsigned long)kCopyWaitMs, (unsigned long long)reached, (unsigned long long)sp.copyValue);
+    }
     for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
     for (SessionPicture::GameList& l : sp.gameLists) l = {};
     sp.gameList.Reset();

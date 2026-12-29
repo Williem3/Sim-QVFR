@@ -25,6 +25,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -667,44 +668,143 @@ void mod_fault() {
     simqvfr::layer::game = nullptr;
 }
 
-// Faults while the copies are recorded (a mod's texture): each loses its slot and list, counted; with all three lost the
-// frames go on without copies (each shown twice), said once, never a stall.
+// Faults while the copies are recorded (a mod's texture): each loses its slot and list, counted, and the shared list it
+// left open is made again, so the next frame's copy is made; with all three lost the frames go on without copies (each
+// shown twice), said once, never a stall. `keepList`: the control (the open list kept, as before).
+struct Lost {
+    int faulted = 0;
+    bool free = false;
+    fg::Why afterFirst = fg::Why::Complete, afterSecond = fg::Why::Complete, last = fg::Why::Complete;
+    uint64_t lost = 0;
+};
+Lost fault_three(bool keepList) {
+    fg::picture_keep_list_for_tests(keepList);
+    simqvfr::layer::game = &mod;
+    Lost r;
+    {
+        fg::SessionPicture sp;
+        Output o;
+        XrTime time = 1000;
+        auto frame = [&](bool fault) {
+            fg::FramePicture p;
+            time += 1000;
+            if (!fault) return take(sp, o, (int)(time / 1000) & 1, time, p);
+            fg::picture_fault_in_copy_for_tests(true);
+            r.faulted += !guarded([&] { take(sp, o, (int)(time / 1000) & 1, time, p); });
+            fg::picture_fault_in_copy_for_tests(false);
+            return fg::Why::Complete;
+        };
+        frame(false);  // (no frame before it)
+        frame(true);
+        r.afterFirst = frame(false);
+        frame(true);
+        r.afterSecond = frame(false);
+        frame(true);
+        r.free = free_for_others(sp.m);
+        if (r.free) {
+            r.last = frame(false);
+            fg::log_picture(sp, 1.0);
+        }
+        r.lost = sp.counts.lostToFault;
+        idle();
+        fg::release_picture(sp);
+    }
+    fg::picture_keep_list_for_tests(false);
+    simqvfr::layer::game = nullptr;
+    return r;
+}
+
 void lost_slots() {
     printf(" copy slots lost to faults\n");
-    simqvfr::layer::game = &mod;
-    fg::SessionPicture sp;
-    Output o;
-    XrTime time = 1000;
-    int faulted = 0;
-    {
-        fg::FramePicture first;
-        take(sp, o, 0, time, first);
-    }
-    for (int i = 0; i < 3; ++i) {
-        fg::FramePicture p;
-        fg::picture_fault_in_copy_for_tests(true);
-        time += 1000;
-        faulted += !guarded([&] { take(sp, o, i & 1, time, p); });
-        fg::picture_fault_in_copy_for_tests(false);
-    }
-    const bool free = free_for_others(sp.m);
-    fg::Why after = fg::Why::Complete;
-    if (free) {
-        fg::FramePicture p;
-        time += 1000;
-        after = take(sp, o, 0, time, p);
-        fg::log_picture(sp, 1.0);
-    }
+    const Lost r = fault_three(false);
     const bool saidOnce =
         count_in_log("of 3 lost to a fault while its copies were recorded (a mod's texture): none left") == 1;
     const bool counted = count_in_log("copy slots lost to a fault 3;") >= 1;
     gate("lost_slots",
-         faulted == 3 && free && sp.counts.lostToFault == 3 && after == fg::Why::CopyNotMade && saidOnce && counted,
-         "faults=" + std::to_string(faulted) + " lock_free=" + n(free) + " lost=" + n(sp.counts.lostToFault) +
-             " next_frame=" + fg::why_text(after) + " said_once=" + n(saidOnce) + " in_the_line=" + n(counted),
-         "a slot lost to a fault not counted, or the frames stalled once none was left");
+         r.faulted == 3 && r.free && r.lost == 3 && r.afterFirst == fg::Why::Complete &&
+             r.afterSecond == fg::Why::Complete && r.last == fg::Why::CopyNotMade && saidOnce && counted,
+         "faults=" + std::to_string(r.faulted) + " lock_free=" + n(r.free) + " lost=" + n(r.lost) +
+             " after_the_first=" + fg::why_text(r.afterFirst) + " after_the_second=" + fg::why_text(r.afterSecond) +
+             " none_left=" + fg::why_text(r.last) + " said_once=" + n(saidOnce) + " in_the_line=" + n(counted),
+         "a slot lost to a fault not counted, the open list blocking every later copy, or the frames stalled");
+    const Lost c = fault_three(true);
+    const int controlErrors = debug_errors();  // (the control's Reset of an open list: drained, not the next gate's)
+    control("lost_slots", c.afterFirst != fg::Why::Complete,
+            std::string("the list a fault left open kept: after_the_first=") + fg::why_text(c.afterFirst) +
+                " debug_errors=" + std::to_string(controlErrors));
+}
+
+// Not a fault: a reservation still open (another caller between its reserve and its end) is refused and said, nothing
+// counted as lost. And a FramePicture used for a second frame gives its first slot back.
+void open_reservation_and_reuse() {
+    printf(" an open reservation, a FramePicture used twice\n");
+    simqvfr::layer::game = &mod;
+    fg::SessionPicture sp;
+    Output o;
+    fg::Why second, refused;
+    int held = 0;
+    {
+        fg::FramePicture p;
+        take(sp, o, 0, 1000, p);
+        take(sp, o, 1, 2000, p);  // (it holds a slot now)
+        second = take(sp, o, 0, 3000, p);
+        for (const std::shared_ptr<fg::CopySlot>& slot : sp.slots) held += slot ? slot->frames.load() : 0;
+    }
+    sp.reservedSlot = 0;  // (as a second caller would find it: open, no fault seen)
+    {
+        fg::FramePicture p;
+        refused = take(sp, o, 1, 4000, p);
+    }
+    sp.reservedSlot = -1;
+    const bool said = count_in_log("a copy asked for while another is being made") == 1;
+    gate("open_reservation",
+         second == fg::Why::Complete && held == 1 && refused == fg::Why::CopyNotMade && said &&
+             sp.counts.lostToFault == 0,
+         std::string("reused=") + fg::why_text(second) + " slots_held=" + std::to_string(held) +
+             " open_reservation=" + fg::why_text(refused) + " said=" + n(said) + " lost=" + n(sp.counts.lostToFault),
+         "a FramePicture's first slot dropped, or an open reservation taken for a fault");
     idle();
     fg::release_picture(sp);
+    simqvfr::layer::game = nullptr;
+}
+
+// The session's end waits for the game queue's copies by their own fence; past the limit it keeps what they use.
+void release_waits() {
+    printf(" release with copies still queued\n");
+    simqvfr::layer::game = &mod;
+    double waitedMs = 0;
+    int keptLines = 0;
+    for (const bool letGo : {true, false}) {
+        fg::SessionPicture sp;
+        Output o;
+        ComPtr<ID3D12Fence> hold;
+        device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold));
+        queue->Wait(hold.Get(), 1);
+        {
+            fg::FramePicture first, p;
+            take(sp, o, 0, 1000, first);
+            take(sp, o, 1, 2000, p);
+        }
+        std::thread later([&] {
+            if (letGo) Sleep(300);
+            if (letGo) hold->Signal(1);
+        });
+        const auto from = std::chrono::steady_clock::now();
+        fg::release_picture(sp);
+        if (letGo)
+            waitedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        later.join();
+        if (!letGo) {
+            keptLines = count_in_log("copies not done in 2000 ms at the session's end");
+            hold->Signal(1);
+        }
+        idle();
+    }
+    const int errors = debug_errors();
+    gate("release_waits", waitedMs >= 250 && waitedMs < 1900 && keptLines == 1 && errors == 0,
+         "waited_ms=" + std::to_string((int)waitedMs) + " kept_past_the_limit=" + std::to_string(keptLines) +
+             " debug_errors=" + std::to_string(errors),
+         "the copies' objects let go under a copy still queued");
     simqvfr::layer::game = nullptr;
 }
 
@@ -853,6 +953,8 @@ int SIM_QVFR_TEST_MAIN() {
     eyes_and_formats();
     mod_fault();
     lost_slots();
+    open_reservation_and_reuse();
+    release_waits();
     sizes_in_flight();
     return test_result();
 }
