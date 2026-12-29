@@ -481,7 +481,10 @@ bool plan_slot(Session& s, const Api& api, Frame& f, int64_t slot, int64_t perio
                 }
                 if (hangMs) Sleep((DWORD)hangMs);  // (the planted defects: a hanging driver, a failed try)
                 const bool ok = !fail && session.picture.warp.ready(session.device.Get());
-                if (ok) session.picture.warp.set_sizes_by_worker(true);  // (live eyes: new sizes made here too)
+                if (ok) {  // (live eyes: new sizes made here too; the flow's pipeline, session and maps as well)
+                    session.picture.warp.set_sizes_by_worker(true);
+                    session.picture.flow.set_made_by_worker(true);
+                }
                 session.warpBuilt = ok ? 2 : 3;
                 logf("framegen paced d3d12: picture: the warp %s on a thread of its own in %.0f ms (frames shown as "
                      "drawn meanwhile)",
@@ -648,7 +651,8 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
         copied = fine && copied;
     }
     // The warp's maps of a new view size (live eyes) on the warp maker's thread, never the presenter's.
-    if (s.warpBuilt.load() == 2 && !s.pictureBroken && !s.sizesMaking.load() && s.picture.warp.sizes_wanted()) {
+    if (s.warpBuilt.load() == 2 && !s.pictureBroken && !s.sizesMaking.load() &&
+        (s.picture.warp.sizes_wanted() || s.picture.flow.wants_making())) {
         const SessionPtr held = own(s.h);
         if (held.get() == &s) {
             s.sizesMaking = true;
@@ -658,6 +662,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
                 {
                     const mv12::OwnScope own;
                     held->picture.warp.make_sizes();
+                    held->picture.flow.make_on_worker();
                 }
                 held->sizesMaking = false;
             }).detach();
@@ -726,6 +731,7 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
     if (s.pictureLogNs == 0) s.pictureLogNs = endedNs;
     if (ms_of(endedNs - s.pictureLogNs) >= kPictureLogMs && !s.pictureBroken) {
         log_picture(s.picture, ms_of(endedNs - s.pictureLogNs) / 1000.0);
+        s.picture.flow.log(ms_of(endedNs - s.pictureLogNs) / 1000.0);
         s.pictureLogNs = endedNs;
     }
     std::lock_guard lock(g.m);
