@@ -3,6 +3,8 @@
 // at each eye's own screen UV, its eyes projecting with their own rows. The service must find both by structure, copy
 // the grid's and the eyes' rows out of their root constant buffers and say whose grid it is, with the edges set here.
 #include "multiview/sky_eye_run.h"
+
+#include <array>
 #include "multiview/sky_eye_logic.h"
 #include "multiview/logic_pure.h"
 #include "multiview/dlss_root_logic.h"
@@ -478,16 +480,22 @@ float4 main(float4 pos : SV_Position, nointerpolation uint vp : SV_ViewportArray
     return maps[NonUniformResourceIndex(idx.x)].Sample(s, uv) +
            maps[NonUniformResourceIndex(idx.y)].Sample(s, uv) * 0.5 + float4(dir * 0, 0);
 })";
-constexpr UINT kAceMapW = 91, kAceMapH = 73, kAceParaW = 64, kAceSets = 3, kAceDispatches = 3, kAceVol = 16;
+constexpr UINT kAceMapW = 91, kAceMapH = 73, kAceParaW = 64, kAceDispatches = 3, kAceVol = 16;
 
 struct AceOpts {
     UINT reads = 0;          // the grid whose maps the sky reads
     bool alternate = false;  // the sky reads grid 0's maps one frame, grid 1's the next
     bool stall = false;      // no sky drawn for 4 s once (a loading screen), then the sky again
+    UINT sets = 3;           // sets of outputs in flight
+    int second = -1;         // a second sky pipeline reading this grid's maps (its own pass rows)
+    bool flip = false;       // the two sky pipelines' order swapped every frame
+    int missAt = -1;         // from this frame the sky's textures not told for 10 frame counts
 };
 struct AceRun {
     float rows[2][8] = {};  // the twins' rows at the end
     bool found = false;
+    int missDropped = 0;          // (missAt) frames in the 30 after it whose right eye's row was the game's read
+    bool remappedBefore = false;  // (missAt) the right eye remapped the frame before it
 };
 // Frames of ACE's shape: grid 0 made for `grid0`, grid 1 for `grid1`, the eyes `eyes`; the sky reads grid 0's maps
 // (or alternates). At least 120 frames and 3 s.
@@ -521,7 +529,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     ComPtr<ID3D12RootSignature> gRoot, sRoot;
     r.device->CreateRootSignature(0, gBlob.data(), gBlob.size(), IID_PPV_ARGS(&gRoot));
     r.device->CreateRootSignature(0, sBlob.data(), sBlob.size(), IID_PPV_ARGS(&sRoot));
-    ComPtr<ID3D12PipelineState> grid, sky;
+    ComPtr<ID3D12PipelineState> grid, sky, sky2;
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = gRoot.Get();
@@ -547,6 +555,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         d.SampleDesc.Count = 1;
         const uint64_t twins0 = mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused);
         r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&sky));
+        if (ao.second >= 0) r.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&sky2));  // (a pipeline of its own)
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (mv::count(mv::kTwinsMade) + mv::count(mv::kTwinsRefused) == twins0 &&
                std::chrono::steady_clock::now() < by)
@@ -555,15 +564,16 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     {
         const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while ((!mv::sky_eye_known_for_tests(sky.Get()) || !mv::sky_eye_grid_known_for_tests(grid.Get())) &&
+        while ((!mv::sky_eye_known_for_tests(sky.Get()) || (sky2 && !mv::sky_eye_known_for_tests(sky2.Get())) ||
+                !mv::sky_eye_grid_known_for_tests(grid.Get())) &&
                std::chrono::steady_clock::now() < by)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     out.found = mv::sky_eye_known_for_tests(sky.Get());
     // The outputs: per set and dispatch two 3D volumes and two 2D maps (91x73 for the rays, 64x64 the paraboloid).
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
-    constexpr UINT kOut = kAceSets * kAceDispatches;
-    ComPtr<ID3D12Resource> vol[kOut][2], flat[kOut][2];
+    const UINT kAceSets = ao.sets, kOut = kAceSets * kAceDispatches;
+    std::vector<std::array<ComPtr<ID3D12Resource>, 2>> vol(kOut), flat(kOut);
     for (UINT k = 0; k < kOut; ++k) {
         const bool rays = k % kAceDispatches < 2;
         D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -594,7 +604,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     constexpr UINT kPassBytes = 128 * 16, kGridBytes = 256, kVerts = 6;
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                  0,
-                                 kPassBytes + kAceDispatches * kGridBytes + kVerts * 12,
+                                 2 * kPassBytes + kAceDispatches * kGridBytes + kVerts * 12,
                                  1,
                                  1,
                                  1,
@@ -608,10 +618,12 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     cb->Map(0, nullptr, reinterpret_cast<void**>(&m));
     std::memset(m, 0, static_cast<size_t>(bd.Width));
     float* pass = reinterpret_cast<float*>(m);
-    eye_rows(pass, sky_projection(eyes[0]), 5, 13);
-    eye_rows(pass, sky_projection(eyes[1]), 106, 110);
+    for (float* pb : {pass, pass + kPassBytes / 4}) {  // (the second sky's pass rows: the same eyes)
+        eye_rows(pb, sky_projection(eyes[0]), 5, 13);
+        eye_rows(pb, sky_projection(eyes[1]), 106, 110);
+    }
     for (UINT d = 0; d < kAceDispatches; ++d) {
-        float* g = reinterpret_cast<float*>(m + kPassBytes + d * kGridBytes);
+        float* g = reinterpret_cast<float*>(m + 2 * kPassBytes + d * kGridBytes);
         if (d < 2) {
             const mv::SkyGrid gr = sky_grid_for(d == 0 ? grid0 : grid1, kAceMapW, kAceMapH, 2.0);
             for (int c = 0; c < 3; ++c)
@@ -622,7 +634,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         }
     }
     const float verts[kVerts * 3] = {-3, -3, 1, 3, -3, 1, -3, 3, 1, 3, -3, 1, 3, 3, 1, -3, 3, 1};
-    std::memcpy(m + kPassBytes + kAceDispatches * kGridBytes, verts, sizeof(verts));
+    std::memcpy(m + 2 * kPassBytes + kAceDispatches * kGridBytes, verts, sizeof(verts));
     // Descriptors: each set and dispatch's four UAVs (its table), then each one's two 2D maps as SRVs (the sky's).
     ComPtr<ID3D12DescriptorHeap> heap, rtvs;
     const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kOut * 6,
@@ -660,6 +672,9 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         const UINT k = set * kAceDispatches + reads;
         const uint32_t idx[2] = {k * 2, k * 2 + 1};
         std::memcpy(m + 89 * 16, idx, sizeof(idx));  // (the queue is idle: the last frame waited for)
+        const UINT k2 = ao.second >= 0 ? set * kAceDispatches + static_cast<UINT>(ao.second) : k;
+        const uint32_t idx2[2] = {k2 * 2, k2 * 2 + 1};
+        std::memcpy(m + kPassBytes + 89 * 16, idx2, sizeof(idx2));
         ID3D12GraphicsCommandList* l = r.list.Get();
         r.allocator->Reset();
         l->Reset(r.allocator.Get(), nullptr);
@@ -668,7 +683,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
         l->SetPipelineState(grid.Get());
         l->SetComputeRootSignature(gRoot.Get());
         for (UINT d = 0; d < kAceDispatches; ++d) {
-            l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + kPassBytes + d * kGridBytes);
+            l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + 2 * kPassBytes + d * kGridBytes);
             l->SetComputeRootDescriptorTable(
                 1, D3D12_GPU_DESCRIPTOR_HANDLE{gpu0.ptr + (set * kAceDispatches + d) * 4 * inc});
             if (d < 2)
@@ -676,28 +691,34 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
             else
                 l->Dispatch(kAceParaW / 8, kAceParaW / 8, 1);
         }
-        D3D12_RESOURCE_BARRIER b[2] = {};
-        for (int i = 0; i < 2; ++i)
-            b[i].Transition = {flat[k][i].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_BARRIER b[4] = {};
+        const UINT nb = k2 != k ? 4 : 2;
+        for (UINT i = 0; i < nb; ++i)
+            b[i].Transition = {flat[i < 2 ? k : k2][i & 1].Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
-        l->ResourceBarrier(2, b);
+        l->ResourceBarrier(nb, b);
         l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        const D3D12_VERTEX_BUFFER_VIEW vbv{cb->GetGPUVirtualAddress() + kPassBytes + kAceDispatches * kGridBytes,
+        const D3D12_VERTEX_BUFFER_VIEW vbv{cb->GetGPUVirtualAddress() + 2 * kPassBytes + kAceDispatches * kGridBytes,
                                            kVerts * 12, 12};
         l->IASetVertexBuffers(0, 1, &vbv);
-        l->SetPipelineState(sky.Get());
         l->SetGraphicsRootSignature(sRoot.Get());
-        l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress());
         l->SetGraphicsRootDescriptorTable(1, srvs);
         const D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
                                      {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
         const D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
         l->RSSetViewports(2, v);
         l->RSSetScissorRects(2, sc);
-        l->DrawInstanced(kVerts, 2, 0, 0);
-        for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
-        l->ResourceBarrier(2, b);
+        auto draw = [&](int which) {
+            l->SetPipelineState(which ? sky2.Get() : sky.Get());
+            l->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress() + (which ? kPassBytes : 0));
+            l->DrawInstanced(kVerts, 2, 0, 0);
+        };
+        const bool swapOrder = sky2 && ao.flip && frame % 2;
+        draw(swapOrder ? 1 : 0);
+        if (sky2) draw(swapOrder ? 0 : 1);
+        for (UINT i = 0; i < nb; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        l->ResourceBarrier(nb, b);
         l->Close();
         ID3D12CommandList* ls[] = {l};
         r.queue->ExecuteCommandLists(1, ls);
@@ -707,7 +728,7 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
     g.box = 0.5;
     mv::set_focus_textures(true);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    for (int f = 0; f < 200000 && (f < 120 || std::chrono::steady_clock::now() < until); ++f) {
+    for (int f = 0; f < 200000 && (f < 120 || f < ao.missAt + 40 || std::chrono::steady_clock::now() < until); ++f) {
         if (ao.stall && f == 150) {  // (a loading screen: frames go on, no sky drawn, then the sky again)
             const auto back = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             while (std::chrono::steady_clock::now() < back) {
@@ -715,8 +736,19 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
+        if (f == ao.missAt) {
+            float h[2][8];
+            mv::sky_eye_rows_for_tests(h);
+            out.remappedBefore = h[1][0] != 0.0f;
+            mv::sky_eye_miss_for_tests(10);
+        }
         mv::frame_from(g, 2.0, 0);
         record(f);
+        if (ao.missAt >= 0 && f >= ao.missAt && f < ao.missAt + 30) {
+            float h[2][8];
+            mv::sky_eye_rows_for_tests(h);
+            out.missDropped += h[1][0] == 0.0f ? 1 : 0;
+        }
     }
     mv::set_focus_textures(false);
     cb->Unmap(0, nullptr);
@@ -897,7 +929,7 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
         }
         // The sky reading grid 0's maps one frame, grid 1's the next: never remapped with the other grid's rows.
         {
-            const char* kSwitch = "the game's own sky while it changes";
+            const char* kSwitch = "the sky's grid changes back and forth";
             AceOpts alt;
             alt.alternate = true;
             const int s0 = log_count(kSwitch);
@@ -913,6 +945,112 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
             std::printf("d3d12 multiview gate sky eye fix grid per frame control: not checked, rows %g %g -> %s\n",
                         b.rows[0][0], b.rows[1][0], remapped ? "FAIL as it must" : "CHECK (the control didn't fail)");
             check(remapped, "sky eye fix: the control remaps with whichever grid was read");
+        }
+        // The same grid by what it is (grids 0 and 1 both the left eye's), read alternately: no change, remapped.
+        {
+            AceOpts alt;
+            alt.alternate = true;
+            const AceRun a = sky_ace_run(r, uneven, left, left, alt);
+            const bool sameOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+            std::printf("d3d12 multiview gate sky eye fix same grid kind: rows %g %g -> %s\n", a.rows[0][0],
+                        a.rows[1][0], sameOk ? "PASS" : "CHECK");
+            check(sameOk, "sky eye fix: two dispatches of the same grid read in turn are no change");
+            mv::sky_eye_old_for_tests(64);
+            const AceRun b = sky_ace_run(r, uneven, left, left, alt);
+            mv::sky_eye_old_for_tests(0);
+            std::printf(
+                "d3d12 multiview gate sky eye fix same grid kind control: by the dispatch's place, rows %g %g "
+                "-> %s\n",
+                b.rows[0][0], b.rows[1][0],
+                b.rows[1][0] == 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(b.rows[1][0] == 0.0f, "sky eye fix: the control takes the other dispatch for a change");
+        }
+        // Two sky pipelines: on the same grid remapped (in either order); on different grids the game's sky, said.
+        {
+            const char* kDiffer = "the sky's pipelines read different grids' maps";
+            auto two = [&](int second, bool flip, int ways, int& said) {
+                AceOpts o;
+                o.reads = 1, o.second = second, o.flip = flip;
+                mv::sky_eye_old_for_tests(ways);
+                const int d0 = log_count(kDiffer);
+                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                mv::sky_eye_old_for_tests(0);
+                said = log_count(kDiffer) - d0;
+                return a;
+            };
+            int said = 0;
+            const AceRun oneGrid = two(1, false, 0, said);
+            const bool sameOk = oneGrid.rows[1][0] != 0.0f && said == 0;
+            std::printf("d3d12 multiview gate sky eye fix two skies same grid: rows %g %g, differ said %d -> %s\n",
+                        oneGrid.rows[0][0], oneGrid.rows[1][0], said, sameOk ? "PASS" : "CHECK");
+            check(sameOk, "sky eye fix: two sky pipelines on the same grid remapped");
+            const AceRun flipSame = two(1, true, 0, said);
+            const bool flipSameOk = flipSame.rows[1][0] != 0.0f && said == 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix two skies same grid order flipping: rows %g %g, differ said "
+                "%d -> %s\n",
+                flipSame.rows[0][0], flipSame.rows[1][0], said, flipSameOk ? "PASS" : "CHECK");
+            check(flipSameOk, "sky eye fix: two sky pipelines on one grid in either order remapped");
+            const AceRun differ = two(0, false, 0, said);
+            const bool differOk = differ.rows[0][0] == 0.0f && differ.rows[1][0] == 0.0f && said > 0;
+            std::printf("d3d12 multiview gate sky eye fix two skies different grids: rows %g %g, said %d -> %s\n",
+                        differ.rows[0][0], differ.rows[1][0], said, differOk ? "PASS" : "CHECK");
+            check(differOk, "sky eye fix: two sky pipelines on different grids keep the game's sky");
+            const AceRun flipDiffer = two(0, true, 0, said);
+            const bool flipDifferOk = flipDiffer.rows[0][0] == 0.0f && flipDiffer.rows[1][0] == 0.0f && said > 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix two skies different grids order flipping: rows %g %g, said "
+                "%d -> %s\n",
+                flipDiffer.rows[0][0], flipDiffer.rows[1][0], said, flipDifferOk ? "PASS" : "CHECK");
+            check(flipDifferOk, "sky eye fix: two sky pipelines on different grids in either order keep the game's");
+            const AceRun ctl = two(0, false, 16, said);
+            std::printf(
+                "d3d12 multiview gate sky eye fix two skies control: the first pipeline alone, rows %g %g -> "
+                "%s\n",
+                ctl.rows[0][0], ctl.rows[1][0],
+                ctl.rows[1][0] != 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(ctl.rows[1][0] != 0.0f, "sky eye fix: the control remaps the second sky with the first's grid");
+        }
+        // The sky's textures not told for 10 frame counts (its index copy not back): the last rows held.
+        {
+            AceOpts o;
+            o.reads = 1, o.missAt = 300;
+            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+            const bool heldOk = a.remappedBefore && a.missDropped == 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix textures not told: remapped before %d, frames dropped to the "
+                "game's read %d -> %s\n",
+                a.remappedBefore, a.missDropped, heldOk ? "PASS" : "CHECK");
+            check(heldOk, "sky eye fix: the rows held while the sky's textures aren't told");
+            mv::sky_eye_old_for_tests(32);
+            const AceRun b = sky_ace_run(r, uneven, centre, left, o);
+            mv::sky_eye_old_for_tests(0);
+            std::printf(
+                "d3d12 multiview gate sky eye fix textures not told control: no hold, frames dropped %d -> "
+                "%s\n",
+                b.missDropped, b.missDropped > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(b.remappedBefore && b.missDropped > 0, "sky eye fix: the control drops to the game's read");
+        }
+        // More sets in flight than the chain's 4 frame counts: still measured.
+        {
+            AceOpts o;
+            o.reads = 1, o.sets = 6;
+            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+            const bool setsOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+            std::printf("d3d12 multiview gate sky eye fix six sets in flight: rows %g %g -> %s\n", a.rows[0][0],
+                        a.rows[1][0], setsOk ? "PASS" : "CHECK");
+            check(setsOk, "sky eye fix: six sets in flight measured");
+        }
+        // A tied pipeline's map in hop 1 while the chain's walk is closed: kept fresh by its reads.
+        {
+            const int now = mv::sky_eye_verdict_case_for_tests(5, false),
+                      old = mv::sky_eye_verdict_case_for_tests(5, true);
+            std::printf("d3d12 multiview gate sky eye fix closed chain: verdict %d (1 tied) -> %s\n", now,
+                        now == 1 ? "PASS" : "CHECK");
+            check(now == 1, "sky eye fix: a closed chain keeps the textures tied pipelines read");
+            std::printf("d3d12 multiview gate sky eye fix closed chain control: not refreshed, verdict %d -> %s\n", old,
+                        old != 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old != 1, "sky eye fix: the control ages the map out");
         }
         // No sky drawn for 4 s (a loading screen), then again: no missing-stamp line; by time (as before) one.
         {

@@ -96,6 +96,7 @@ struct Dropped {
 Dropped chainDropped[64];
 uint32_t droppedNext = 0, droppedAge = 0, droppedCap = 0;  // (counts since the last grids line)
 bool capSaid = false;
+uint64_t chainNow = 0, prunedAt = 0;  // (the chain's latest frame count, and the last it was pruned in)
 struct Writer {
     uint64_t cs = 0, frame = 0;
     uint32_t groups[2] = {};
@@ -113,8 +114,11 @@ std::atomic<bool> chainOpen{true};
 // `oldVerdicts` true: one read off the map unties for good and an unmeasured pipeline blocks nothing, as before)
 std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // (the tests' controls: 1 the chain by count; 2 the first grid of rays measured, not the one the sky reads; 4 no check
-// of the sky reading another grid frame to frame; 8 the missing-stamp line by time)
+// of the sky reading another grid frame to frame; 8 the missing-stamp line by time; 16 the first sky pipeline alone
+// names the grid (an order flip starting the change check again); 32 no hold while its textures aren't told; 64 a
+// change told by the dispatch's place; 128 the textures read not kept fresh in the chain)
 std::atomic<int> oldWays{0};
+std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
 bool old_way(int bit) {
     return (oldWays.load(std::memory_order_relaxed) & bit) != 0;
 }
@@ -267,9 +271,17 @@ struct Cap {
     uint64_t readFrame = 0, copiedFrame = 0;  // (... in frame counts: a stall of the game's frames isn't a miss)
     bool noReadSaid = false;
     // The grid copy whose map the sky read last, and reads still refused after it changed (another grid each frame).
-    int lastChosen = -1, switchHold = 0;
-    bool switchSaid = false;
-    const void* chosenWriter = nullptr;  // (lastChosen's grid writer and sky: either another, nothing switched)
+    // The grid the sky read last (by its edges: what it is, not its dispatch's place), its recent changes, a change's
+    // hold (the last rows a few reads), going back and forth (the game's sky until it settles), when each was said.
+    int lastChosen = -1, changeHold = 0;
+    bool haveLast = false, alternating = false;
+    double lastEdges[4] = {};
+    std::vector<uint64_t> changeMs;
+    uint64_t changeSayMs = 0, differSayMs = 0;
+    bool differSaid = false;
+    uint32_t noTell = 0;     // (reads in a row whose first sky pipeline's textures weren't told: the last rows held)
+    uint64_t openSince = 0;  // (the frame count the chain's walk opened: backs off after a while)
+    const void* chosenWriter = nullptr;  // (lastChosen's grid writer: another, nothing changed)
     std::pair<uint64_t, uint64_t> chosenDraw{};
     std::string gridsKey;  // (the log's grids line: its key as last said, how often, when)
     int gridsSaid = 0;
@@ -302,7 +314,8 @@ void drop_objects() {
         cap.readMs = cap.copiedMs = 0;
         cap.readFrame = cap.copiedFrame = 0;
         cap.noReadSaid = false;
-        cap.lastChosen = -1, cap.switchHold = 0, cap.switchSaid = false;
+        cap.lastChosen = -1, cap.changeHold = 0, cap.haveLast = cap.alternating = cap.differSaid = false;
+        cap.changeMs.clear(), cap.changeSayMs = cap.differSayMs = 0, cap.noTell = 0, cap.openSince = 0;
         cap.gridsKey.clear(), cap.gridsSaid = 0, cap.gridsMs = 0;
     }
     skyRemapping.store(false, std::memory_order_relaxed);
@@ -512,7 +525,10 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
             hopsGen.fetch_add(1);
             chainOpen.store(true, std::memory_order_relaxed);
         }
-        if (!byCount)
+        chainNow = std::max(chainNow, f);
+        const bool prune = !byCount && f != prunedAt;  // (once a frame count)
+        if (prune) prunedAt = f;
+        if (prune)
             for (int k = 0; k < 3; ++k) {  // (seen last more than kChainAge counts ago: gone)
                 auto& v = hops[k];
                 for (size_t i = 0; i < v.size();)
@@ -561,6 +577,15 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
     }
     if (!capLine.empty()) log_line(capLine.c_str());
 }
+// Textures a tied pipeline read: seen now (a closed chain's walk doesn't see their passes, and must not lose them).
+void touch(ID3D12Resource* const* tex, int n) {
+    if (old_way(128)) return;
+    std::lock_guard<std::mutex> lock(derivedLock);
+    for (int t = 0; t < n; ++t)
+        for (auto& v : hops)
+            for (HopEntry& e : v)
+                if (tex[t] && e.r == tex[t]) e.frame = std::max(e.frame, chainNow);
+}
 // (the log's) the last compute dispatch writing each of `uavs`
 void note_writers(const std::vector<ID3D12Resource*>& uavs, uint64_t cs, UINT x, UINT y, int index, uint64_t f) {
     if (!skyLog.load(std::memory_order_relaxed)) return;
@@ -593,16 +618,23 @@ void sky_rule_twin(const void* pso) {
 void sky_texture_made(const void* resource) {
     if (!skyDerivedN.load(std::memory_order_relaxed)) return;
     auto* const r = static_cast<ID3D12Resource*>(const_cast<void*>(resource));
-    std::lock_guard<std::mutex> lock(derivedLock);
-    size_t n = 0;
-    bool gone = false;
-    for (auto& v : hops) {
-        for (size_t i = 0; i < v.size(); ++i)
-            if (v[i].r == r) v.erase(v.begin() + static_cast<ptrdiff_t>(i)), gone = true;
-        n += v.size();
+    {
+        std::lock_guard<std::mutex> lock(derivedLock);
+        size_t n = 0;
+        bool gone = false;
+        for (auto& v : hops) {
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].r == r) v.erase(v.begin() + static_cast<ptrdiff_t>(i)), gone = true;
+            n += v.size();
+        }
+        writers.erase(r);
+        if (gone) hopsGen.fetch_add(1), skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
     }
-    writers.erase(r);
-    if (gone) hopsGen.fetch_add(1), skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(cap.lock);  // (a grid copy's outputs: no longer that texture)
+    for (Slot& sl : cap.slot)
+        for (GridCopy& c : sl.copies)
+            for (int o = 0; o < c.outN; ++o)
+                if (c.out[o] == r) c.out[o] = nullptr;
 }
 
 void sky_grid_forget(const void* pso) {
@@ -1132,7 +1164,8 @@ SkyMeasure measure(const Slot& sl, Slot* gridSlot, const uint8_t* gridBytes, uin
 // its copy, its descriptor from the table its draw bound), -1 one that isn't, 0 not told this time (a descriptor not
 // followed: no verdict), -2 never told by its shape. `tex` the textures, `why` the reason.
 // (the log's) what is known of a texture a sky sample reads that isn't the grid's map: its view, the chain, its writer.
-std::string texture_story(ID3D12Resource* r, const DescRecord* rec, int row, int comp, uint32_t index, uint64_t f) {
+std::string texture_story(ID3D12Resource* r, const DescRecord* rec, int row, int comp, uint32_t index) {
+    const uint64_t f = frames.load(std::memory_order_relaxed) + 1;  // (ages from now, not from the slot read late)
     char t[420];
     int n = 0;
     if (rec)
@@ -1143,18 +1176,20 @@ std::string texture_story(ID3D12Resource* r, const DescRecord* rec, int row, int
     const Dropped* d = nullptr;
     for (const Dropped& x : chainDropped)
         if (x.r == r && (!d || x.frame > d->frame)) d = &x;
+    auto ago = [&](uint64_t at) {  // (from the frame count now)
+        return f > at ? std::to_string(f - at) + " frame count(s) ago" : std::string("in this frame count");
+    };
     if (d)
-        n += std::snprintf(t + n, sizeof(t) - n, "; it left hop %d %llu frame count(s) ago (%s)", d->hop,
-                           static_cast<unsigned long long>(f > d->frame ? f - d->frame : 0),
+        n += std::snprintf(t + n, sizeof(t) - n, "; it left hop %d %s (%s)", d->hop, ago(d->frame).c_str(),
                            d->byCap ? "the cap" : "its age");
     else
         n += std::snprintf(t + n, sizeof(t) - n, "; never in the chain");
     if (const auto it = writers.find(r); it != writers.end())
         std::snprintf(
-            t + n, sizeof(t) - n, "; last written by cs %016llx (%ux%u groups%s) %llu frame count(s) ago",
+            t + n, sizeof(t) - n, "; last written by cs %016llx (%ux%u groups%s) %s",
             static_cast<unsigned long long>(it->second.cs), it->second.groups[0], it->second.groups[1],
             it->second.index >= 0 ? (", the grid writer's dispatch " + std::to_string(it->second.index)).c_str() : "",
-            static_cast<unsigned long long>(f > it->second.frame ? f - it->second.frame : 0));
+            ago(it->second.frame).c_str());
     else
         std::snprintf(t + n, sizeof(t) - n, "; written by no compute dispatch seen");
     return t;
@@ -1163,6 +1198,8 @@ std::string texture_story(ID3D12Resource* r, const DescRecord* rec, int row, int
 int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[kSources], std::string& why,
             std::string* story = nullptr, uint64_t f = 0) {
     if (!pa.untied.empty()) return why = pa.untied, -2;
+    if (f && f >= missFrom.load(std::memory_order_relaxed) && f <= missTo.load(std::memory_order_relaxed))
+        return why = "(the tests') its index not told", 0;
     if (!pa.miss.empty()) return why = pa.miss, oldVerdicts.load(std::memory_order_relaxed) ? -1 : 0;
     const UINT step = viewStep.load(std::memory_order_relaxed);
     for (int k = 0; k < pa.sources; ++k) {
@@ -1192,7 +1229,7 @@ int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[k
                                        pa.pipe && static_cast<size_t>(k) < pa.pipe->sources.size()
                                            ? pa.pipe->sources[static_cast<size_t>(k)].row
                                            : -1,
-                                       a.comp, index, f);
+                                       a.comp, index);
             return why = t, -1;
         }
     }
@@ -1257,6 +1294,7 @@ int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std:
         Cap::Verdict& v = cap.verdicts[pa.pso];
         if (check && v.pipe != pa.pipe.get()) v = Cap::Verdict{}, v.pipe = pa.pipe.get();
         verdict_read(v, pa, now, reason, tex, f, lines, story);
+        if (now == 1 && v.state == 1) touch(tex, pa.sources);
     }
     bool any = false, open = false;
     int result = 1;
@@ -1286,7 +1324,15 @@ int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std:
             block(t);
         }
     if (!any) block("no sky pipeline judged yet");
-    chainOpen.store(!any || open, std::memory_order_relaxed);
+    // (the walk open while the chain is learnt; one left open long backs off to a few frame counts every 300)
+    bool walk = !any || open;
+    if (!walk)
+        cap.openSince = 0;
+    else if (!cap.openSince)
+        cap.openSince = f;
+    else if (f > cap.openSince + 600 && f % 300 >= 30)
+        walk = false;
+    chainOpen.store(walk, std::memory_order_relaxed);
     return result;
 }
 
@@ -1411,6 +1457,28 @@ std::string line_of(const SkyMeasure& m, const Slot& gs) {
 
 }  // namespace
 
+namespace {
+constexpr uint64_t kChangeWindowMs = 2000;
+// The grid copy `k` of `gs` as its edges in the eyes' view (degrees): what the grid is, whichever dispatch wrote it.
+bool copy_edges(const Slot& gs, const uint8_t* gp, int k, const SkyEyeProjection (&eyes)[2], double (&e)[4]) {
+    const GridCopy& c = gs.copies[k];
+    if (!c.w || !c.h) return false;
+    float r[3][4];
+    std::memcpy(r, gp + static_cast<uint32_t>(k) * kGridCopyBytes, sizeof(r));
+    SkyGrid g;
+    for (int a = 0; a < 3; ++a) g.origin[a] = r[0][a], g.dx[a] = r[1][a], g.dy[a] = r[2][a];
+    g.w = c.w, g.h = c.h;
+    const SkyEdges se = sky_edges(g, eyes);
+    for (int i = 0; i < 4; ++i) e[i] = se.grid[i];
+    return true;
+}
+bool same_edges(const double (&a)[4], const double (&b)[4]) {
+    for (int i = 0; i < 4; ++i)
+        if (std::fabs(a[i] - b[i]) > 0.5) return false;  // (degrees: a head's motion between two reads is less)
+    return true;
+}
+}  // namespace
+
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
@@ -1448,59 +1516,122 @@ void sky_eye_frame() {
                      ray_copy(cap.slot[before], cap.mapped + uint64_t(before) * kSkySlotBytes, f - 1, rays) != -1)
                 gs = &cap.slot[before], gp = cap.mapped + uint64_t(before) * kSkySlotBytes, gf = f - 1;
             if (gs) cap.noGrid = 0;
-            // (the grid whose map the sky reads: its first pipeline's textures against each copy's outputs, in this
-            // count and the one before)
-            ID3D12Resource* readTex[kSources] = {};
-            if (sl.pipeN > 0) {
-                const PipeAt& p0 = sl.pipes[0];
-                std::string unused;
-                if (!p0.copied || stamped(p + kPipeAt + p0.indexRows * 16, f))
-                    resolve(p0, p + kPipeAt, readTex, unused);
-            }
-            int want = -1;
-            if (gs) {
-                Slot* cand[2] = {sl.gridFrame == f ? &sl : nullptr,
-                                 cap.slot[before].gridFrame == f - 1 ? &cap.slot[before] : nullptr};
-                for (int c = 0; c < 2 && want == -1; ++c) {
-                    if (!cand[c]) continue;
-                    const uint8_t* cp = c ? cap.mapped + uint64_t(before) * kSkySlotBytes : p;
+            // (the grid whose map the sky reads: each sky pipeline's textures against each copy's outputs, in this
+            // count and the one before; the first pipeline's names it, every other must read the same grid)
+            Slot* cand[2] = {sl.gridFrame == f ? &sl : nullptr,
+                             cap.slot[before].gridFrame == f - 1 ? &cap.slot[before] : nullptr};
+            const uint8_t* candP[2] = {p, cap.mapped + uint64_t(before) * kSkySlotBytes};
+            const uint64_t candF[2] = {f, f - 1};
+            auto pick_for = [&](ID3D12Resource* const* tex, int& which) {
+                for (int c = 0; c < 2; ++c) {
                     uint32_t cr = 0;
-                    if (ray_copy(*cand[c], cp, c ? f - 1 : f, cr) == -1) continue;
-                    if (const int k = pick_copy(*cand[c], cp, c ? f - 1 : f, readTex); k != -1)
-                        want = k, gs = cand[c], gp = cp, gf = c ? f - 1 : f;
+                    if (!cand[c] || ray_copy(*cand[c], candP[c], candF[c], cr) == -1) continue;
+                    if (const int k = pick_copy(*cand[c], candP[c], candF[c], tex); k != -1) return which = c, k;
                 }
+                return -1;
+            };
+            ID3D12Resource* readTex[kSources] = {};
+            int want = -1, wantAt = -1;
+            bool firstTold = false, differ = false;
+            double wantEdges[4] = {};
+            bool haveWantEdges = false;
+            std::string differWhy;
+            for (int k = 0; k < sl.pipeN && (k == 0 || !old_way(16)); ++k) {
+                const PipeAt& pk = sl.pipes[k];
+                const uint8_t* rk = p + kPipeAt + static_cast<uint32_t>(k) * kPipeBytes;
+                ID3D12Resource* tex[kSources] = {};
+                std::string unused;
+                const bool back = !pk.copied || stamped(rk + pk.indexRows * 16, f);
+                const int res = back ? resolve(pk, rk, tex, unused, nullptr, f) : 0;
+                bool anyTex = false;
+                for (ID3D12Resource* t : tex) anyTex = anyTex || t;
+                if (res == 0 || res == -2 || !anyTex) continue;  // (not told by this pipeline this count)
+                int which = -1;
+                const int w = gs ? pick_for(tex, which) : -1;
+                if (k == 0) {
+                    firstTold = true, want = w, wantAt = which;
+                    std::copy(std::begin(tex), std::end(tex), std::begin(readTex));
+                    if (w >= 0) haveWantEdges = copy_edges(*cand[which], candP[which], w, eyes, wantEdges);
+                    continue;
+                }
+                bool same = w == want && which == wantAt;
+                double e2[4] = {};
+                if (!same && w >= 0 && want >= 0 && haveWantEdges)
+                    same = copy_edges(*cand[which], candP[which], w, eyes, e2) && same_edges(wantEdges, e2);
+                if (!same && !differ)
+                    differ = true,
+                    differWhy = "the sky's pipelines read different grids' maps (dispatch " + std::to_string(want) +
+                                (w >= 0 ? " and dispatch " + std::to_string(w) : " and a map of none of them") + ")";
             }
+            if (want >= 0) gs = cand[wantAt], gp = candP[wantAt], gf = candF[wantAt];
+            // (the first pipeline's textures not told this count: the last rows held a while, as for a missing grid)
+            bool tellHold = false;
+            if (firstTold)
+                cap.noTell = 0;
+            else if (gs && sl.pipeN > 0 && !old_way(32))
+                tellHold = ++cap.noTell < kNoGridFrames;
             SkyGrid grid;
             SkyMeasure m = measure(sl, gs, gp, gf, eyes, grid, want);
-            if (gs && !old_way(4) && m.chosen >= 0) {  // (another grid's map than the count before's: not followed)
-                if (cap.chosenWriter != hopsWriter.load() || cap.chosenDraw != sl.draw)
-                    cap.lastChosen = -1, cap.switchHold = 0, cap.switchSaid = false;
+            const uint64_t nowMs = GetTickCount64();
+            if (differ) {
+                m.ok[0] = m.ok[1] = false;
+                m.why[0] = m.why[1] = differWhy;
+                if (!cap.differSaid && nowMs >= cap.differSayMs + kSkySayEveryMs)
+                    cap.differSaid = true, cap.differSayMs = nowMs,
+                    switchSay = "d3d12 multiview: sky eye fix: " + differWhy + ": the game's own sky while they do";
+            } else if (firstTold) {
+                cap.differSaid = false;  // (the next episode said again)
+            }
+            bool changeHold = false;
+            if (gs && !old_way(4) && m.chosen >= 0) {  // (another grid than the count before's)
+                if (cap.chosenWriter != hopsWriter.load() || (old_way(16) && cap.chosenDraw != sl.draw))
+                    cap.haveLast = false, cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0;
                 cap.chosenWriter = hopsWriter.load(), cap.chosenDraw = sl.draw;
-                if (cap.lastChosen >= 0 && m.chosen != cap.lastChosen) {
-                    if (!cap.switchSaid) {
-                        cap.switchSaid = true;
-                        switchSay = "d3d12 multiview: sky eye fix: the sky reads dispatch " + std::to_string(m.chosen) +
-                                    "'s map, the frame count before dispatch " + std::to_string(cap.lastChosen) +
-                                    "'s: the game's own sky while it changes (rows a few frames late would be the "
-                                    "other grid's)";
+                const bool changed = cap.haveLast && (old_way(64) ? m.chosen != cap.lastChosen
+                                                                  : !same_edges(m.edges.grid, cap.lastEdges));
+                if (changed) {
+                    cap.changeMs.push_back(nowMs);
+                    while (!cap.changeMs.empty() && cap.changeMs.front() + kChangeWindowMs < nowMs)
+                        cap.changeMs.erase(cap.changeMs.begin());
+                    char t[400];
+                    if (cap.changeMs.size() >= 3 && !cap.alternating) {
+                        cap.alternating = true;
+                        std::snprintf(t, sizeof(t),
+                                      "d3d12 multiview: sky eye fix: the sky's grid changes back and forth (%zu "
+                                      "changes in 2 s, dispatch %d and %d): the game's own sky until it settles",
+                                      cap.changeMs.size(), cap.lastChosen, m.chosen);
+                        if (nowMs >= cap.changeSayMs + kSkySayEveryMs) switchSay = t, cap.changeSayMs = nowMs;
+                    } else if (!cap.alternating) {
+                        cap.changeHold = static_cast<int>(kSkyLag) + 1;
+                        std::snprintf(t, sizeof(t),
+                                      "d3d12 multiview: sky eye fix: the sky's grid changed (dispatch %d, its edges "
+                                      "%.2f %.2f %.2f %.2f; before dispatch %d, %.2f %.2f %.2f %.2f): the last rows "
+                                      "held a few frames, then its own",
+                                      m.chosen, m.edges.grid[0], m.edges.grid[1], m.edges.grid[2], m.edges.grid[3],
+                                      cap.lastChosen, cap.lastEdges[0], cap.lastEdges[1], cap.lastEdges[2],
+                                      cap.lastEdges[3]);
+                        if (nowMs >= cap.changeSayMs + kSkySayEveryMs) switchSay = t, cap.changeSayMs = nowMs;
                     }
-                    cap.switchHold = 16;
                 }
-                cap.lastChosen = m.chosen;
-                if (cap.switchHold > 0) {
-                    if (--cap.switchHold == 0) cap.switchSaid = false;  // (the next change said again)
+                if (cap.alternating && (cap.changeMs.empty() || nowMs > cap.changeMs.back() + kChangeWindowMs))
+                    cap.alternating = false;  // (settled: the next episode said again)
+                if (cap.alternating) {
                     m.ok[0] = m.ok[1] = false;
-                    m.why[0] = m.why[1] = "the sky reads another grid's map from one frame count to the next";
+                    m.why[0] = m.why[1] = "the sky's grid changes back and forth: the game's own sky until it settles";
+                } else if (cap.changeHold > 0) {
+                    --cap.changeHold, changeHold = true;
                 }
+                std::copy(std::begin(m.edges.grid), std::end(m.edges.grid), std::begin(cap.lastEdges));
+                cap.lastChosen = m.chosen, cap.haveLast = true;
             }
             if (gs && skyLog.load(std::memory_order_relaxed)) {  // (the log's grids line)
                 std::string key;
                 const std::string line = grids_line(*gs, gp, gf, eyes, want, readTex[0], key);
-                const uint64_t ms = GetTickCount64();
-                if (cap.gridsSaid < 8 || (key != cap.gridsKey && ms >= cap.gridsMs + kSkySayEveryMs))
-                    ++cap.gridsSaid, cap.gridsKey = key, cap.gridsMs = ms, gridsSay = line;
+                if (cap.gridsSaid < 8 || (key != cap.gridsKey && nowMs >= cap.gridsMs + kSkySayEveryMs))
+                    ++cap.gridsSaid, cap.gridsKey = key, cap.gridsMs = nowMs, gridsSay = line;
             }
-            const bool held = !gs && ++cap.noGrid < kNoGridFrames;  // (a frame or a few without the grid: rows kept)
+            // (a frame or a few without the grid, its textures not told, or just after a change: rows kept)
+            const bool held = (!gs && ++cap.noGrid < kNoGridFrames) || tellHold || changeHold;
             // (the verdicts start again when the grid's writer or its map's size changes)
             if (const void* w = hopsWriter.load();
                 gs && (cap.verdictWriter != w || cap.verdictW != gs->w || cap.verdictH != gs->h)) {
@@ -1641,8 +1772,10 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
     ID3D12Resource* const map2 = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5c0000));
     ID3D12Resource* const other = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5b0000));
     std::vector<HopEntry> savedHops[3];
+    uint64_t savedNow = 0, savedPruned = 0;
     {
         std::lock_guard<std::mutex> lock(derivedLock);
+        savedNow = chainNow, savedPruned = prunedAt;
         for (int h = 0; h < 3; ++h) savedHops[h] = hops[h];
         hops[0].push_back(HopEntry{map, ~0ull >> 1});  // (never too old)
         skyDerivedN.fetch_add(1);
@@ -1692,8 +1825,9 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
         read(slot_of(b, map), kConfirmReads + 1);
         result = state();
     } else {
-        oldVerdicts.store(control, std::memory_order_relaxed);
-        read(slot_of(a, map), kConfirmReads + 1);  // (tied)
+        oldVerdicts.store(control && which != 5, std::memory_order_relaxed);
+        if (which == 5) oldWays.store(control ? 128 : 0, std::memory_order_relaxed);  // (its control: no refresh)
+        read(slot_of(a, map), kConfirmReads + 1);                                     // (tied)
         if (which == 1) {  // its map remade: the old texture gone, a new one read before the chain learns it
             sky_texture_made(map);
             read(slot_of(a, map2), 2);
@@ -1702,6 +1836,19 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
             result = state();
         } else if (which == 2) {  // one read that can't tell
             read(slot_of(a, map, "a sample's texture descriptor isn't one we follow"), 1);
+            result = state();
+        } else if (which == 5) {  // the map in hop 1 (an upscaling's) with the chain's walk closed: kept while read
+            {
+                std::lock_guard<std::mutex> lock(derivedLock);
+                hops[0].clear(), hops[1].push_back(HopEntry{map2, chainNow});
+            }
+            ID3D12Resource* const junk = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5d0000));
+            read(slot_of(a, map2), kConfirmReads + 1);  // (tied)
+            const uint64_t base = chainNow;
+            for (int k = 1; k <= 20; ++k) {  // (frame counts go on, the grid's writer only: hop 1 not seen again)
+                derive({junk}, 0, nullptr, base + static_cast<uint64_t>(k));
+                read(slot_of(a, map2), 1);
+            }
             result = state();
         } else if (which == 3) {  // another pipeline carrying the rule drawn unmeasured
             sky_rule_twin(unmeasuredKey);
@@ -1720,6 +1867,7 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
     }
     readingCheck.store(true, std::memory_order_relaxed);
     oldVerdicts.store(false, std::memory_order_relaxed);
+    if (which == 5) oldWays.store(0, std::memory_order_relaxed);
     if (held) *held = holds;
     {
         std::lock_guard<std::mutex> lock(cap.lock);
@@ -1733,8 +1881,13 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
     std::lock_guard<std::mutex> lock(derivedLock);
     size_t n = 0;
     for (int h = 0; h < 3; ++h) hops[h] = savedHops[h], n += hops[h].size();
+    chainNow = savedNow, prunedAt = savedPruned;
     skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
     return result;
+}
+void sky_eye_miss_for_tests(int n) {
+    const uint64_t f = impl::frames.load(std::memory_order_relaxed) + 1;
+    impl::missFrom.store(n > 0 ? f : 0), impl::missTo.store(n > 0 ? f + static_cast<uint64_t>(n) - 1 : 0);
 }
 void sky_eye_old_for_tests(int ways) {
     impl::oldWays.store(ways, std::memory_order_relaxed);
