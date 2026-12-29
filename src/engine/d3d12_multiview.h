@@ -953,8 +953,25 @@ bool submitted_image_region(const void* image, uint32_t& launchW, uint32_t& laun
 // (drawn whole, or no eye pass scaled for it). False: no trusted tag (live eyes not asked, no final pass into it since
 // its acquire, a write over it since, or older than the last frame): the old behaviour.
 bool image_live_tag(const void* image, uint32_t& w, uint32_t& h, uint32_t& launchW, uint32_t& launchH);
+// Why an image has (or lacks) a trusted tag, for the layer's "at work" line.
+enum TagState : int {
+    kTagTrusted = 0,
+    kTagNone,         // never tagged (or forgotten: its chain gone or made again)
+    kTagAcquired,     // set before this acquire, no final pass since
+    kTagStale,        // set more than a frame ago
+    kTagClear,        // written over: a clear,
+    kTagWholeCopy,    // a whole copy,
+    kTagResolve,      // a resolve,
+    kTagCopyRegion,   // a copy (CopyTextureRegion),
+    kTagLaunchDraw,   // a draw by a list at the launch size,
+    kTagLaunchFinal,  // a full-screen pass by a list at the launch size after the live final pass
+    kTagStates
+};
+int image_live_tag_state(const void* image);
 // The game acquired this swapchain image: its tag no longer trusted until a final pass draws into it again.
 void image_tag_acquired(const void* image);
+void live_tag_old_keep_for_tests(bool on);     // (the control: a live tag kept for any list's later pass)
+void live_tag_launch_list_for_tests(bool on);  // (the writing list taken as one at the launch size)
 void live_tag_rules_for_tests(bool off);  // (the control: the acquire and same-acquire rules off)
 void image_live_tag_set_for_tests(const void* image, uint32_t w, uint32_t h, uint32_t launchW, uint32_t launchH);
 // [experiment] ace_multiview_sky_eye_log (at launch, 0 by default): 1 measures the sky's shared ray grid against both

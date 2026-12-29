@@ -1100,10 +1100,31 @@ float4 main() : SV_Target { return c; })";
         const bool loadingUntrusted = !tag();
         liveFrame();
         write(true);
-        const bool clearUntrusted = !tag();
+        const bool clearUntrusted = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagClear;
         liveFrame();
         write(false);
-        const bool copyUntrusted = !tag();
+        const bool copyUntrusted = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagCopyRegion;
+        // A full-screen pass, then a draw, by a list at the launch size after the live final pass: untrusted.
+        liveFrame();
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        const bool launchPass = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagLaunchFinal;
+        liveFrame();
+        mv::set_stages(0, true);
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        mv::set_stages(mv::kStagePost, false);
+        const bool launchDraw = !tag() && mv::image_live_tag_state(image.Get()) == mv::kTagLaunchDraw;
+        // (control: the first review's keep, for any list: the launch-size list's pass leaves the live tag)
+        liveFrame();
+        mv::live_tag_old_keep_for_tests(true);
+        mv::live_tag_launch_list_for_tests(true);
+        record(fin);
+        mv::live_tag_launch_list_for_tests(false);
+        mv::live_tag_old_keep_for_tests(false);
+        const bool oldKept = tag() && tw == 32;
         liveFrame();
         mv::swapchain_gone(&chainKey);
         mv::swapchain_images(&chainKey, &chain, 1);  // (the chain made again, its image at the same address)
@@ -1112,16 +1133,22 @@ float4 main() : SV_Target { return c; })";
             if (frames(1.0, 1.0, 0, 0, liveFrame)) break;
         const bool wholeTag = tag() && tw == 0 && th == 0;
         const bool tagOk = stood && liveTag && refused && noPass && twoKept && loadingUntrusted && clearUntrusted &&
-                           copyUntrusted && remadeUntagged && wholeTag &&
+                           copyUntrusted && launchPass && launchDraw && remadeUntagged && wholeTag &&
                            log_count("final pass tags its swapchain image at the live size") +
                                    log_count("final pass(es) tagged their swapchain image at the live size") >
                                0;
         std::printf(
             "d3d12 multiview gate live-tag: live %ux%u, post_prepare refused %d, no eye pass launch %d, two passes "
-            "kept %d, loading untrusted %d, clear %d, copy %d, chain remade %d, a launch-size frame launch %d -> %s\n",
+            "kept %d, loading untrusted %d, clear %d, copy %d, a launch-size list's pass %d and draw %d, chain remade "
+            "%d, a launch-size frame launch %d -> %s\n",
             lw1, lh1, refused ? 1 : 0, noPass ? 1 : 0, twoKept ? 1 : 0, loadingUntrusted ? 1 : 0,
-            clearUntrusted ? 1 : 0, copyUntrusted ? 1 : 0, remadeUntagged ? 1 : 0, wholeTag ? 1 : 0,
-            tagOk ? "PASS" : "CHECK");
+            clearUntrusted ? 1 : 0, copyUntrusted ? 1 : 0, launchPass ? 1 : 0, launchDraw ? 1 : 0,
+            remadeUntagged ? 1 : 0, wholeTag ? 1 : 0, tagOk ? "PASS" : "CHECK");
+        std::printf(
+            "d3d12 multiview gate live-tag launch-list control: any list's later pass keeps the tag, live "
+            "%d -> %s\n",
+            oldKept ? 1 : 0, oldKept ? "FAIL as it must" : "CHECK");
+        check(oldKept, "live tag: the control: kept for any list, a launch-size list's pass leaves the live tag");
         check(tagOk,
               "live tag: trusted from the live final pass to the next acquire, kept by a second pass, never "
               "after a loading image, a clear, a copy or the chain made again");

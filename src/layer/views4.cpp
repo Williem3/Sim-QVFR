@@ -437,7 +437,34 @@ void replay_tag_read() {
     }
     if (quad.appAcquired >= quad.appImages.size()) return;
     LiveTag& t = quad.v4Tag;
-    t.known = mv12::image_live_tag(quad.appImages[quad.appAcquired], t.w, t.h, t.launchW, t.launchH);
+    ID3D12Resource* image = quad.appImages[quad.appAcquired];
+    t.known = mv12::image_live_tag(image, t.w, t.h, t.launchW, t.launchH);
+    // Whether the fix is at work: the first trusted live tag said; while the eyes are live, the releases without one
+    // counted by why (ACE's order of acquire and recording isn't known) and said at 1, 10, 100, then every 600th.
+    static uint64_t used = 0, missing = 0, by[mv12::kTagStates] = {};
+    if (t.below()) {
+        if (used++ == 0)
+            logf("replay compose: live tag: a trusted tag used (%ux%u of %ux%u): the fix is at work", t.w, t.h,
+                 t.launchW, t.launchH);
+        return;
+    }
+    FocusImages* images = focus_images();
+    float fx = 1, fy = 1;
+    if (!images || !images->eye_region(fx, fy)) return;  // (the eyes at their launch size: nothing to tag)
+    const int st = t.known ? mv12::kTagTrusted : mv12::image_live_tag_state(image);
+    ++by[st >= 0 && st < mv12::kTagStates ? st : mv12::kTagNone];
+    if (++missing == 1 || missing == 10 || missing == 100 || missing % 600 == 0) {
+        const auto n = [&](int k) { return static_cast<unsigned long long>(by[k]); };
+        logf(
+            "replay compose: live eyes (%.0f%% x %.0f%%) without a trusted live tag at release (%llu in all): none "
+            "%llu, set before this acquire %llu, stale %llu, written over: clear %llu, whole copy %llu, resolve %llu, "
+            "copy %llu, launch-size draw %llu, launch-size pass %llu; tagged at the launch size %llu; trusted live "
+            "tags used %llu: the fix is %s",
+            fx * 100, fy * 100, static_cast<unsigned long long>(missing), n(mv12::kTagNone), n(mv12::kTagAcquired),
+            n(mv12::kTagStale), n(mv12::kTagClear), n(mv12::kTagWholeCopy), n(mv12::kTagResolve),
+            n(mv12::kTagCopyRegion), n(mv12::kTagLaunchDraw), n(mv12::kTagLaunchFinal), n(mv12::kTagTrusted),
+            static_cast<unsigned long long>(used), used ? "at work" : "inert so far");
+    }
 }
 
 // Not composed this release: the reason for views4_submit's line; wmr fixed output's own fallback.

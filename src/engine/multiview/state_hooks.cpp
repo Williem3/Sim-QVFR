@@ -338,7 +338,7 @@ void STDMETHODCALLTYPE resolveHook(List* l, ID3D12Resource* dst, UINT dstSub, ID
     if (ownCalls || passing) return resolveOriginal(l, dst, dstSub, src, srcSub, format);
     resolve_census(l, dst, dstSub, src, srcSub, format, false, nullptr, 0, 0);  // (its key on: named, counted)
     grp_flush(l, kGrpResolve);
-    if (opts.liveEyes) live_image_written_tag(dst, 3, "a resolve into it");
+    if (opts.liveEyes) live_image_written_tag(dst, kTagResolve, "a resolve into it");
     if (aa_auto()) note_any_write(state_of(l), dst);
     if (mask_writers_on()) mask_writer_seen(l, state_of(l), dst, "a resolve (ResolveSubresource)", nullptr, false);
     {

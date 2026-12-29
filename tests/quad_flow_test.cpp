@@ -921,6 +921,13 @@ void replay_uncomposed_checks(const std::function<void(bool, const char*)>& chec
         "whole image, ACE's layer as given %d -> %s\n",
         coreAlone ? 1 : 0, coreOld ? 1 : 0, coreAlone && coreOld ? "PASS" : "CHECK");
     check(coreAlone && coreOld, "uncomposed: the core's tag trusted only from this frame's final pass");
+    // The log says whether the fix is at work: a trusted tag used once, releases without one counted by why.
+    const bool atWork =
+        log_hits(logPath, "replay compose: live tag: a trusted tag used (48x48") == 1 &&
+        log_hits(logPath, "without a trusted live tag at release") > 0 &&
+        log_hits(logPath, "set before this acquire 1,") + log_hits(logPath, "set before this acquire 1 ") > 0;
+    std::printf("quad flow gate uncomposed at-work lines: %d -> %s\n", atWork ? 1 : 0, atWork ? "PASS" : "CHECK");
+    check(atWork, "uncomposed: the log says the fix is at work, and why a release had no trusted tag");
     mv12::live_tag_rules_for_tests(true);
     for (auto& img : chain_of(ace)->images) mv12::image_live_tag_set_for_tests(img.Get(), 48, 48, eyeW, eyeH);
     game_api_frame(ace, eyeW, eyeH, 0, 0);

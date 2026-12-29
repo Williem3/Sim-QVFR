@@ -456,7 +456,7 @@ void STDMETHODCALLTYPE clearRtvHook(List* l, D3D12_CPU_DESCRIPTOR_HANDLE h, cons
         clearRtvOriginal(l, h, c, n, live_clear_rects(state_of(l), h, n, r, liveRects));
     }
     if (!ownCalls && opts.liveEyes && liveArmed.load(std::memory_order_relaxed))
-        if (PlainRtv p; plain_rtv(h, p) && p.resource) live_image_written_tag(p.resource, 1, "a clear of it");
+        if (PlainRtv p; plain_rtv(h, p) && p.resource) live_image_written_tag(p.resource, kTagClear, "a clear of it");
     if (!ownCalls && (flagsRoomsN.load(std::memory_order_relaxed) || flagsTestAll.load()))
         if (View gv; view_of(h, gv) && !gv.depth) {
             ghost_clear_seen(l, state_of(l), gv.resource, kClearRtv, n, r);
