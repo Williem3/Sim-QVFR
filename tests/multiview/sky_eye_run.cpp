@@ -8,6 +8,7 @@
 #include "multiview/sky_eye_logic.h"
 #include "multiview/logic_pure.h"
 #include "multiview/dlss_root_logic.h"
+#include "multiview/service.h"
 #include "engine/d3d12_multiview_live_consts.h"
 
 namespace mv12test {
@@ -98,11 +99,11 @@ bool edges_of(const std::string& line, const char* what, double (&e)[4]) {
 struct SkyRun {
     std::string line;
     bool found = false;
-    int lines = 0, linesAfter = 0;  // grid lines said over the run, and after the switch (`gridAfter`)
-    std::vector<float> pixels;      // the eyes' target, slice 0, as drawn last
+    int lines = 0, linesAfter = 0;    // grid lines said over the run, and after the switch (`gridAfter`)
+    std::vector<float> pixels;        // the eyes' target, slice 0, as drawn last
     uint64_t ahead = 0, inPlace = 0;  // (`live`) the grid's patches gone ahead, in place
-    int mapWrong = -1;              // (`second`) texels of the map the game's second dispatch didn't write right
-    int heldWrong = -1;             // (`gap`) frames during and after the gap whose right-eye row wasn't a remap
+    int mapWrong = -1;                // (`second`) texels of the map the game's second dispatch didn't write right
+    int heldWrong = -1;               // (`gap`) frames during and after the gap whose right-eye row wasn't a remap
 };
 // A run's options: the eyes' projections jittered (an 8-frame pattern, as a temporal AA's), the grid switched to
 // `gridAfter` half way, a second dispatch of the game's (the map cleared between, no argument set again) after the
@@ -821,597 +822,626 @@ AceRun sky_ace_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec& grid0,
 }  // namespace
 
 void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
+    // (three parts: each its own process)
+    const bool partA = section("sky-a"), partB = section("sky-b"), partC = section("sky-c");
+    if (!partA && !partB && !partC) return;
     mv::set_stages(mv::kStagePost, false);
     const SkyEyeSpec left = sky_fov(55.08, 45.54, 44.55, 44.55), right = sky_fov(45.54, 55.08, 44.55, 44.55);
     const SkyEyeSpec sym = sky_fov(50.31, 50.31, 44.55, 44.55), centre = sky_fov(55.08, 55.08, 44.55, 44.55);
     const SkyEyeSpec uneven[2] = {left, right}, same[2] = {sym, sym};
-    // ace_multiview_sky_eye_log=0 (the default): no shader read for it, no copy of ours, no "sky eye:" line but the
-    // key's own; then on, as the checks below.
-    {
-        mv::set_sky_eye_log(false);
-        const int lines0 = log_count("d3d12 multiview: sky eye: ");
-        const uint64_t copies0 = mv::sky_eye_copies_for_tests();
-        const SkyRun run = sky_run(r, uneven, &left, kGridW);
-        const int lines = log_count("d3d12 multiview: sky eye: ") - lines0;
-        const uint64_t copies = mv::sky_eye_copies_for_tests() - copies0;
-        const bool ok = !run.found && run.line.empty() && lines == 0 && copies == 0;
-        std::printf("d3d12 multiview gate sky eye log off: lines %d, copies of ours %llu, sky found %d -> %s\n", lines,
-                    static_cast<unsigned long long>(copies), run.found, ok ? "PASS" : "CHECK");
-        check(ok, "sky eye: with ace_multiview_sky_eye_log=0 nothing is read, copied or said");
-        const int on0 = log_count("sky eye: measuring on (ace_multiview_sky_eye_log=1)");
-        mv::set_sky_eye_log(true);
-        const bool said = log_count("sky eye: measuring on (ace_multiview_sky_eye_log=1)") == on0 + 1;
-        std::printf("d3d12 multiview gate sky eye log off control: the key on, its line said %d -> %s\n", said,
-                    said ? "FAIL as it must" : "CHECK");
-        check(said, "sky eye: the key on says so");
-    }
-    // The grid made for the left eye: its edges the left eye's, the right eye's mirrored, the verdict the left eye's.
-    {
-        const SkyRun run = sky_run(r, uneven, &left, kGridW);
-        double gridE[4] = {}, rightE[4] = {};
-        const bool edges = edges_of(run.line, "grid ", gridE) && edges_of(run.line, "right eye ", rightE);
-        const bool ok =
-            run.found && run.line.find("grid: 1 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
-            run.line.find("it is the left eye's") != std::string::npos && edges && std::fabs(gridE[0] + 55.08) < 0.3 &&
-            std::fabs(gridE[1] - 45.54) < 0.3 && std::fabs(rightE[0] + 45.54) < 0.05 &&
-            std::fabs(rightE[1] - 55.08) < 0.05 && run.line.find("map 40x32") != std::string::npos;
-        std::printf(
-            "d3d12 multiview gate sky eye grid left: sky found %d, edges grid %.2f %.2f right eye %.2f %.2f; "
-            "line \"%s\" -> %s\n",
-            run.found, gridE[0], gridE[1], rightE[0], rightE[1], run.line.c_str(), ok ? "PASS" : "CHECK");
-        check(ok, "sky eye: the left eye's grid measured and named on WARP");
-    }
-    // The sky eye fix asked (this process's first call: as at launch): the left eye's grid gives the right eye a remap
-    // and the left eye the game's read. Then the grid's checks as with the log key alone.
-    {
-        const char* kRows = "d3d12 multiview: sky eye fix: rows: left eye the game's read, right eye remapped";
-        const int rows0 = log_count(kRows);
-        mv::set_sky_eye_fix(true);
-        const SkyRun run = sky_run(r, uneven, &left, kGridW);
-        const bool ok = log_count(kRows) == rows0 + 1;
-        std::printf("d3d12 multiview gate sky eye fix rows: \"%s\" said %d -> %s\n", kRows, log_count(kRows) - rows0,
-                    ok ? "PASS" : "CHECK");
-        check(ok, "sky eye fix: the right eye remapped, the left eye the game's read");
-        // The grid missing for 10 frames: the rows held (the right eye's remap, the left eye's read) all along.
-        SkyOpts gapped;
-        gapped.gap = true;
-        const SkyRun gap = sky_run(r, uneven, &left, kGridW, gapped);
-        std::printf("d3d12 multiview gate sky eye fix held: frames through a missing grid without the rows %d -> %s\n",
-                    gap.heldWrong, gap.heldWrong == 0 ? "PASS" : "CHECK");
-        check(gap.heldWrong == 0, "sky eye fix: the rows held while the grid is missing a few frames");
-        // The sky eye fix and patch ahead in the same frames: the grid's constants patched for live eyes, ahead
-        // (an upload heap's) or in place: the same picture both ways, the patches gone ahead with the key on. A first
-        // run in place warms up (the first live run's last frame differs from the later runs', the same either way).
+    if (partA) {
+        // ace_multiview_sky_eye_log=0 (the default): no shader read for it, no copy of ours, no "sky eye:" line but the
+        // key's own; then on, as the checks below.
         {
-            const int liveLines0 = log_count("d3d12 multiview: live eyes:");
-            SkyOpts inPlace, ahead;
-            inPlace.live = 1, ahead.live = 2;
-            sky_run(r, uneven, &left, kGridW, inPlace);
-            uint64_t a0 = 0, i0 = 0, p0 = 0, u0 = 0;
-            mv::live_ahead_counts(a0, i0, p0, u0);
-            const SkyRun place = sky_run(r, uneven, &left, kGridW, inPlace);
-            const uint64_t placeAhead = place.ahead - a0, placeIn = place.inPlace - i0;
-            const SkyRun went = sky_run(r, uneven, &left, kGridW, ahead);
-            const uint64_t wentAhead = went.ahead - place.ahead;
-            int differ = place.pixels.empty() || place.pixels.size() != went.pixels.size() ? -1 : 0;
-            for (size_t k = 0; differ >= 0 && k < place.pixels.size(); ++k) differ += place.pixels[k] != went.pixels[k];
-            const int errs = errors("sky eye fix with patch ahead");
-            const bool aheadOk = differ == 0 && placeAhead == 0 && placeIn >= 20 && wentAhead >= 20 && errs == 0;
-            std::printf(
-                "d3d12 multiview gate sky eye fix with patch ahead: floats that differ %d of %zu; key off: ahead %llu, "
-                "in place %llu; key on: ahead %llu; debug errors %d -> %s\n",
-                differ, place.pixels.size(), static_cast<unsigned long long>(placeAhead),
-                static_cast<unsigned long long>(placeIn), static_cast<unsigned long long>(wentAhead), errs,
-                aheadOk ? "PASS" : "CHECK");
-            check(aheadOk, "sky eye fix with patch ahead: the picture as with the patches in place");
-            if (placeIn < 20 || wentAhead < 20) log_print("d3d12 multiview: live eyes:", liveLines0);
-            // Control: a rule on a value the grid reads: the bytes differ (the comparison sees a wrong grid).
-            SkyOpts read;
-            read.live = 3;
-            const SkyRun moved = sky_run(r, uneven, &left, kGridW, read);
-            const bool differs = !moved.pixels.empty() && moved.pixels.size() == went.pixels.size() &&
-                                 std::memcmp(moved.pixels.data(), went.pixels.data(), went.pixels.size() * 4) != 0;
-            std::printf(
-                "d3d12 multiview gate sky eye fix with patch ahead control: a patch the grid reads, the bytes differ "
-                "%d -> %s\n",
-                differs ? 1 : 0, differs ? "FAIL as it must" : "CHECK");
-            check(differs, "sky eye fix with patch ahead: the control: a patch the grid reads changes the picture");
+            mv::set_sky_eye_log(false);
+            const int lines0 = log_count("d3d12 multiview: sky eye: ");
+            const uint64_t copies0 = mv::sky_eye_copies_for_tests();
+            const SkyRun run = sky_run(r, uneven, &left, kGridW);
+            const int lines = log_count("d3d12 multiview: sky eye: ") - lines0;
+            const uint64_t copies = mv::sky_eye_copies_for_tests() - copies0;
+            const bool ok = !run.found && run.line.empty() && lines == 0 && copies == 0;
+            std::printf("d3d12 multiview gate sky eye log off: lines %d, copies of ours %llu, sky found %d -> %s\n",
+                        lines, static_cast<unsigned long long>(copies), run.found, ok ? "PASS" : "CHECK");
+            check(ok, "sky eye: with ace_multiview_sky_eye_log=0 nothing is read, copied or said");
+            const int on0 = log_count("sky eye: measuring on (ace_multiview_sky_eye_log=1)");
+            mv::set_sky_eye_log(true);
+            const bool said = log_count("sky eye: measuring on (ace_multiview_sky_eye_log=1)") == on0 + 1;
+            std::printf("d3d12 multiview gate sky eye log off control: the key on, its line said %d -> %s\n", said,
+                        said ? "FAIL as it must" : "CHECK");
+            check(said, "sky eye: the key on says so");
         }
-        // A sample at the eye's UV reading a texture that isn't the grid's map: the sky left as it is, said.
-        SkyOpts otherOpts;
-        otherOpts.otherTexture = true;
-        const char* kOther = "not one made from the grid's map: the game's own sky left as it is";
-        const int other0 = log_count(kOther);
-        (void)sky_run(r, uneven, &left, kGridW, otherOpts);
-        float oh[2][8];
-        mv::sky_eye_rows_for_tests(oh);
-        const bool refused = log_count(kOther) > other0 && oh[0][0] == 0.0f && oh[1][0] == 0.0f;
-        std::printf(
-            "d3d12 multiview gate sky eye fix tie: another texture at the eye's UV refused %d, rows %g %g -> "
-            "%s\n",
-            refused, oh[0][0], oh[1][0], refused ? "PASS" : "CHECK");
-        check(refused, "sky eye fix: a sample not on the grid's map leaves the sky alone");
-        // The sky by an index (its map's descriptor found from its pass row): tied, the right eye remapped.
+        // The grid made for the left eye: its edges the left eye's, the right eye's mirrored, the verdict the left eye's.
         {
-            SkyOpts bo;
-            bo.bindless = true;
-            bo.untilRemap = true;
-            const char* kTied = "tied: its samples at the eye's UV read the grid's map";
-            const int tied0 = log_count(kTied);
-            (void)sky_run(r, uneven, &left, kGridW, bo);
-            float bh[2][8];
-            mv::sky_eye_rows_for_tests(bh);
-            const bool tiedOk = log_count(kTied) > tied0 && bh[1][0] != 0.0f && bh[0][0] == 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix bindless: tied said %d, rows %g %g -> %s\n",
-                        log_count(kTied) - tied0, bh[0][0], bh[1][0], tiedOk ? "PASS" : "CHECK");
-            check(tiedOk, "sky eye fix: a sky sampling its map by an index is tied and remapped");
-        }
-        // Two sky pipelines, one sampling another texture: that one untied, every row the game's read.
-        {
-            SkyOpts mo;
-            mo.mixed = true;
-            const char* kUntied = "untied: the game's own sky for it";
-            const int untied0 = log_count(kUntied);
-            (void)sky_run(r, uneven, &left, kGridW, mo);
-            float mh[2][8];
-            mv::sky_eye_rows_for_tests(mh);
-            const bool mixedOk = log_count(kUntied) > untied0 && mh[0][0] == 0.0f && mh[1][0] == 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix mixed: untied said %d, rows %g %g -> %s\n",
-                        log_count(kUntied) - untied0, mh[0][0], mh[1][0], mixedOk ? "PASS" : "CHECK");
-            check(mixedOk, "sky eye fix: a second sky pipeline off the grid's map keeps every view the game's");
-        }
-        // ACE's shape (its log of 28 Dec): three dispatches of one writer, four outputs each, three sets in flight;
-        // grid 0 made for the centre, grid 1 for the left eye, the sky reading grid 1's maps: that grid measured, the
-        // right eye remapped by it.
-        {
-            const char* kUntiedAce = "not one made from the grid's map";
-            const char* kMany = "rays of more than one grid in one frame count";
-            const char* kChosen = "the one whose map the sky reads measured (dispatch 1)";
-            const char* kGrids = "d3d12 multiview: sky eye: grids: ";
-            AceOpts reads1;
-            reads1.reads = 1;
-            auto ace_once = [&](int ways, int& untied, int& many, int& chosen, int& grids) {
-                mv::sky_eye_old_for_tests(ways);
-                const int u0 = log_count(kUntiedAce), m0 = log_count(kMany), c0 = log_count(kChosen),
-                          g0 = log_count(kGrids);
-                const AceRun a = sky_ace_run(r, uneven, centre, left, reads1);
-                mv::sky_eye_old_for_tests(0);
-                untied = log_count(kUntiedAce) - u0, many = log_count(kMany) - m0, chosen = log_count(kChosen) - c0;
-                grids = log_count(kGrids) - g0;
-                return a;
-            };
-            int untied = 0, many = 0, chosen = 0, grids = 0;
-            const AceRun ace = ace_once(0, untied, many, chosen, grids);
-            const bool aceOk = ace.found && untied == 0 && many == 0 && chosen > 0 && grids > 0 &&
-                               ace.rows[0][0] == 0.0f && ace.rows[1][0] != 0.0f;
+            const SkyRun run = sky_run(r, uneven, &left, kGridW);
+            double gridE[4] = {}, rightE[4] = {};
+            const bool edges = edges_of(run.line, "grid ", gridE) && edges_of(run.line, "right eye ", rightE);
+            const bool ok = run.found &&
+                            run.line.find("grid: 1 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
+                            run.line.find("it is the left eye's") != std::string::npos && edges &&
+                            std::fabs(gridE[0] + 55.08) < 0.3 && std::fabs(gridE[1] - 45.54) < 0.3 &&
+                            std::fabs(rightE[0] + 45.54) < 0.05 && std::fabs(rightE[1] - 55.08) < 0.05 &&
+                            run.line.find("map 40x32") != std::string::npos;
             std::printf(
-                "d3d12 multiview gate sky eye fix ace shape: sky found %d, untied said %d, more than one grid "
-                "said %d, its own grid measured said %d, grids lines %d, rows %g %g -> %s\n",
-                ace.found, untied, many, chosen, grids, ace.rows[0][0], ace.rows[1][0],
-                aceOk ? "PASS" : "CHECK (the sky's grid not found or not measured)");
-            check(aceOk, "sky eye fix: ACE's three dispatches and sets in flight: the sky's own grid measured");
-            // The sky on dispatch 0 (grid 0 the left eye's): measured too; the chain by count loses its maps.
-            reads1.reads = 0;
-            const AceRun on0 = [&] {
-                mv::sky_eye_old_for_tests(0);
-                const int u0 = log_count(kUntiedAce);
-                const AceRun a = sky_ace_run(r, uneven, left, centre, reads1);
-                untied = log_count(kUntiedAce) - u0;
-                return a;
-            }();
-            const bool on0Ok = on0.found && untied == 0 && on0.rows[0][0] == 0.0f && on0.rows[1][0] != 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix ace shape dispatch 0: untied said %d, rows %g %g -> %s\n",
-                        untied, on0.rows[0][0], on0.rows[1][0], on0Ok ? "PASS" : "CHECK");
-            check(on0Ok, "sky eye fix: ACE's shape with the sky on the first dispatch: measured");
-            const std::string story = log_last("untied: the game's own sky for it");
-            mv::sky_eye_old_for_tests(1);
+                "d3d12 multiview gate sky eye grid left: sky found %d, edges grid %.2f %.2f right eye %.2f %.2f; "
+                "line \"%s\" -> %s\n",
+                run.found, gridE[0], gridE[1], rightE[0], rightE[1], run.line.c_str(), ok ? "PASS" : "CHECK");
+            check(ok, "sky eye: the left eye's grid measured and named on WARP");
+        }
+        // The sky eye fix asked (this process's first call: as at launch): the left eye's grid gives the right eye a remap
+        // and the left eye the game's read. Then the grid's checks as with the log key alone.
+        {
+            const char* kRows = "d3d12 multiview: sky eye fix: rows: left eye the game's read, right eye remapped";
+            const int rows0 = log_count(kRows);
+            mv::set_sky_eye_fix(true);
+            const SkyRun run = sky_run(r, uneven, &left, kGridW);
+            const bool ok = log_count(kRows) == rows0 + 1;
+            std::printf("d3d12 multiview gate sky eye fix rows: \"%s\" said %d -> %s\n", kRows,
+                        log_count(kRows) - rows0, ok ? "PASS" : "CHECK");
+            check(ok, "sky eye fix: the right eye remapped, the left eye the game's read");
+            // The grid missing for 10 frames: the rows held (the right eye's remap, the left eye's read) all along.
+            SkyOpts gapped;
+            gapped.gap = true;
+            const SkyRun gap = sky_run(r, uneven, &left, kGridW, gapped);
+            std::printf(
+                "d3d12 multiview gate sky eye fix held: frames through a missing grid without the rows %d -> %s\n",
+                gap.heldWrong, gap.heldWrong == 0 ? "PASS" : "CHECK");
+            check(gap.heldWrong == 0, "sky eye fix: the rows held while the grid is missing a few frames");
+            // The sky eye fix and patch ahead in the same frames: the grid's constants patched for live eyes, ahead
+            // (an upload heap's) or in place: the same picture both ways, the patches gone ahead with the key on. A first
+            // run in place warms up (the first live run's last frame differs from the later runs', the same either way).
             {
-                const int u0 = log_count(kUntiedAce);
-                (void)sky_ace_run(r, uneven, left, centre, reads1);
-                untied = log_count(kUntiedAce) - u0;
-            }
-            mv::sky_eye_old_for_tests(0);
-            reads1.reads = 1;
-            const std::string storyOld = log_last("untied: the game's own sky for it");
-            const bool byCount = untied > 0 && storyOld.find("last written by cs") != std::string::npos;
-            std::printf(
-                "d3d12 multiview gate sky eye fix ace shape control: the chain by count, untied said %d, "
-                "its texture's story told %d -> %s\n",
-                untied, storyOld != story && storyOld.find("last written by cs") != std::string::npos,
-                byCount ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(byCount, "sky eye fix: the control's chain by count drops the sky's map, and says whose it was");
-            (void)ace_once(2, untied, many, chosen, grids);
-            std::printf(
-                "d3d12 multiview gate sky eye fix ace shape control: the first grid of rays measured, more "
-                "than one grid said %d -> %s\n",
-                many, many > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(many > 0, "sky eye fix: the control can't tell which grid the sky reads");
-        }
-        // The sky reading grid 0's maps one frame, grid 1's the next: never remapped with the other grid's rows.
-        {
-            const char* kSwitch = "the sky's grid changes back and forth";
-            AceOpts alt;
-            alt.alternate = true;
-            const int s0 = log_count(kSwitch);
-            const AceRun a = sky_ace_run(r, uneven, centre, left, alt);
-            const bool altOk = log_count(kSwitch) > s0 && a.rows[0][0] == 0.0f && a.rows[1][0] == 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix grid per frame: its change said %d, rows %g %g -> %s\n",
-                        log_count(kSwitch) - s0, a.rows[0][0], a.rows[1][0], altOk ? "PASS" : "CHECK");
-            check(altOk, "sky eye fix: a sky reading another grid each frame keeps the game's sky");
-            mv::sky_eye_old_for_tests(4);
-            const AceRun b = sky_ace_run(r, uneven, centre, left, alt);
-            mv::sky_eye_old_for_tests(0);
-            const bool remapped = b.rows[0][0] != 0.0f || b.rows[1][0] != 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix grid per frame control: not checked, rows %g %g -> %s\n",
-                        b.rows[0][0], b.rows[1][0], remapped ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(remapped, "sky eye fix: the control remaps with whichever grid was read");
-        }
-        // The same grid by what it is (grids 0 and 1 both the left eye's), read alternately: no change, remapped.
-        {
-            AceOpts alt;
-            alt.alternate = true;
-            const AceRun a = sky_ace_run(r, uneven, left, left, alt);
-            const bool sameOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix same grid kind: rows %g %g -> %s\n", a.rows[0][0],
-                        a.rows[1][0], sameOk ? "PASS" : "CHECK");
-            check(sameOk, "sky eye fix: two dispatches of the same grid read in turn are no change");
-            mv::sky_eye_old_for_tests(64);
-            const AceRun b = sky_ace_run(r, uneven, left, left, alt);
-            mv::sky_eye_old_for_tests(0);
-            std::printf(
-                "d3d12 multiview gate sky eye fix same grid kind control: by the dispatch's place, rows %g %g "
-                "-> %s\n",
-                b.rows[0][0], b.rows[1][0],
-                b.rows[1][0] == 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(b.rows[1][0] == 0.0f, "sky eye fix: the control takes the other dispatch for a change");
-        }
-        // Two sky pipelines: on the same grid remapped (in either order); on different grids the game's sky, said.
-        {
-            const char* kDiffer = "the sky's pipelines read different grids' maps";
-            auto two = [&](int second, bool flip, int ways, int& said) {
-                AceOpts o;
-                o.reads = 1, o.second = second, o.flip = flip;
-                mv::sky_eye_old_for_tests(ways);
-                const int d0 = log_count(kDiffer);
-                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
-                mv::sky_eye_old_for_tests(0);
-                said = log_count(kDiffer) - d0;
-                return a;
-            };
-            int said = 0;
-            const AceRun oneGrid = two(1, false, 0, said);
-            const bool sameOk = oneGrid.rows[1][0] != 0.0f && said == 0;
-            std::printf("d3d12 multiview gate sky eye fix two skies same grid: rows %g %g, differ said %d -> %s\n",
-                        oneGrid.rows[0][0], oneGrid.rows[1][0], said, sameOk ? "PASS" : "CHECK");
-            check(sameOk, "sky eye fix: two sky pipelines on the same grid remapped");
-            const AceRun flipSame = two(1, true, 0, said);
-            const bool flipSameOk = flipSame.rows[1][0] != 0.0f && said == 0;
-            std::printf(
-                "d3d12 multiview gate sky eye fix two skies same grid order flipping: rows %g %g, differ said "
-                "%d -> %s\n",
-                flipSame.rows[0][0], flipSame.rows[1][0], said, flipSameOk ? "PASS" : "CHECK");
-            check(flipSameOk, "sky eye fix: two sky pipelines on one grid in either order remapped");
-            const AceRun differ = two(0, false, 0, said);
-            const bool differOk = differ.rows[0][0] == 0.0f && differ.rows[1][0] == 0.0f && said > 0;
-            std::printf("d3d12 multiview gate sky eye fix two skies different grids: rows %g %g, said %d -> %s\n",
-                        differ.rows[0][0], differ.rows[1][0], said, differOk ? "PASS" : "CHECK");
-            check(differOk, "sky eye fix: two sky pipelines on different grids keep the game's sky");
-            const AceRun flipDiffer = two(0, true, 0, said);
-            // (said once an episode: the run before's episode may go on; the rows line then still names it)
-            const bool flipDifferOk = flipDiffer.rows[0][0] == 0.0f && flipDiffer.rows[1][0] == 0.0f &&
-                                      (said > 0 || log_last("sky eye fix: rows: ").find(kDiffer) != std::string::npos);
-            std::printf(
-                "d3d12 multiview gate sky eye fix two skies different grids order flipping: rows %g %g, said "
-                "%d -> %s\n",
-                flipDiffer.rows[0][0], flipDiffer.rows[1][0], said, flipDifferOk ? "PASS" : "CHECK");
-            check(flipDifferOk, "sky eye fix: two sky pipelines on different grids in either order keep the game's");
-            const AceRun ctl = two(0, false, 16, said);
-            std::printf(
-                "d3d12 multiview gate sky eye fix two skies control: the first pipeline alone, rows %g %g -> "
-                "%s\n",
-                ctl.rows[0][0], ctl.rows[1][0],
-                ctl.rows[1][0] != 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(ctl.rows[1][0] != 0.0f, "sky eye fix: the control remaps the second sky with the first's grid");
-        }
-        // The sky's textures not told for 10 frame counts (its index copy not back): the last rows held.
-        {
-            AceOpts o;
-            o.reads = 1, o.missAt = 300;
-            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
-            const bool heldOk = a.remappedBefore && a.missDropped == 0;
-            std::printf(
-                "d3d12 multiview gate sky eye fix textures not told: remapped before %d, frames dropped to the "
-                "game's read %d -> %s\n",
-                a.remappedBefore, a.missDropped, heldOk ? "PASS" : "CHECK");
-            check(heldOk, "sky eye fix: the rows held while the sky's textures aren't told");
-            mv::sky_eye_old_for_tests(32);
-            const AceRun b = sky_ace_run(r, uneven, centre, left, o);
-            mv::sky_eye_old_for_tests(0);
-            std::printf(
-                "d3d12 multiview gate sky eye fix textures not told control: no hold, frames dropped %d -> "
-                "%s\n",
-                b.missDropped, b.missDropped > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(b.remappedBefore && b.missDropped > 0, "sky eye fix: the control drops to the game's read");
-        }
-        // The head turning 100 to 300 degrees a second, the grid from this count, the one before, and switching: no
-        // change seen, the fix on; today's check (edges in the eyes now) does see changes. A real change is seen.
-        {
-            const char* kChanged = "the sky's grid changed";
-            const char* kBack = "the sky's grid changes back and forth";
-            auto turning = [&](int lag, int ways, int& said) {
-                AceOpts o;
-                o.reads = 1, o.turnFrom = 100, o.turnTo = 300, o.lag = lag;
-                mv::sky_eye_old_for_tests(ways);
-                const int c0 = log_count(kChanged), b0 = log_count(kBack);
-                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
-                mv::sky_eye_old_for_tests(0);
-                said = log_count(kChanged) - c0 + log_count(kBack) - b0;
-                return a;
-            };
-            const char* kLag[3] = {"this frame count's", "the count before's", "switching between the two"};
-            for (int lag = 0; lag < 3; ++lag) {
-                int said = 0;
-                const AceRun a = turning(lag, 0, said);
-                const bool turnOk = said == 0 && a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+                const int liveLines0 = log_count("d3d12 multiview: live eyes:");
+                SkyOpts inPlace, ahead;
+                inPlace.live = 1, ahead.live = 2;
+                sky_run(r, uneven, &left, kGridW, inPlace);
+                uint64_t a0 = 0, i0 = 0, p0 = 0, u0 = 0;
+                mv::live_ahead_counts(a0, i0, p0, u0);
+                const SkyRun place = sky_run(r, uneven, &left, kGridW, inPlace);
+                const uint64_t placeAhead = place.ahead - a0, placeIn = place.inPlace - i0;
+                const SkyRun went = sky_run(r, uneven, &left, kGridW, ahead);
+                const uint64_t wentAhead = went.ahead - place.ahead;
+                int differ = place.pixels.empty() || place.pixels.size() != went.pixels.size() ? -1 : 0;
+                for (size_t k = 0; differ >= 0 && k < place.pixels.size(); ++k)
+                    differ += place.pixels[k] != went.pixels[k];
+                const int errs = errors("sky eye fix with patch ahead");
+                const bool aheadOk = differ == 0 && placeAhead == 0 && placeIn >= 20 && wentAhead >= 20 && errs == 0;
                 std::printf(
-                    "d3d12 multiview gate sky eye fix head turning, %s grid: changes said %d, rows %g %g -> %s\n",
-                    kLag[lag], said, a.rows[0][0], a.rows[1][0], turnOk ? "PASS" : "CHECK");
-                check(turnOk, "sky eye fix: a turning head is no change of the sky's grid");
+                    "d3d12 multiview gate sky eye fix with patch ahead: floats that differ %d of %zu; key off: ahead "
+                    "%llu, "
+                    "in place %llu; key on: ahead %llu; debug errors %d -> %s\n",
+                    differ, place.pixels.size(), static_cast<unsigned long long>(placeAhead),
+                    static_cast<unsigned long long>(placeIn), static_cast<unsigned long long>(wentAhead), errs,
+                    aheadOk ? "PASS" : "CHECK");
+                check(aheadOk, "sky eye fix with patch ahead: the picture as with the patches in place");
+                if (placeIn < 20 || wentAhead < 20) log_print("d3d12 multiview: live eyes:", liveLines0);
+                // Control: a rule on a value the grid reads: the bytes differ (the comparison sees a wrong grid).
+                SkyOpts read;
+                read.live = 3;
+                const SkyRun moved = sky_run(r, uneven, &left, kGridW, read);
+                const bool differs = !moved.pixels.empty() && moved.pixels.size() == went.pixels.size() &&
+                                     std::memcmp(moved.pixels.data(), went.pixels.data(), went.pixels.size() * 4) != 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix with patch ahead control: a patch the grid reads, the bytes "
+                    "differ "
+                    "%d -> %s\n",
+                    differs ? 1 : 0, differs ? "FAIL as it must" : "CHECK");
+                check(differs, "sky eye fix with patch ahead: the control: a patch the grid reads changes the picture");
             }
-            int said = 0;
-            (void)turning(2, 256, said);
+            // A sample at the eye's UV reading a texture that isn't the grid's map: the sky left as it is, said.
+            SkyOpts otherOpts;
+            otherOpts.otherTexture = true;
+            const char* kOther = "not one made from the grid's map: the game's own sky left as it is";
+            const int other0 = log_count(kOther);
+            (void)sky_run(r, uneven, &left, kGridW, otherOpts);
+            float oh[2][8];
+            mv::sky_eye_rows_for_tests(oh);
+            const bool refused = log_count(kOther) > other0 && oh[0][0] == 0.0f && oh[1][0] == 0.0f;
             std::printf(
-                "d3d12 multiview gate sky eye fix head turning control: edges in the eyes now, changes said %d "
-                "-> %s\n",
-                said, said > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(said > 0, "sky eye fix: the control takes a turn for a change");
-            AceOpts real;
-            real.switchAt = 200;
-            const int c0 = log_count(kChanged);
-            const AceRun a = sky_ace_run(r, uneven, centre, left, real);
-            const int seen = log_count(kChanged) - c0;
-            const bool realOk = seen > 0 && a.rows[1][0] != 0.0f;
-            std::printf(
-                "d3d12 multiview gate sky eye fix real change: the centre's grid to the left eye's, said %d, rows "
-                "%g %g -> %s\n",
-                seen, a.rows[0][0], a.rows[1][0], realOk ? "PASS" : "CHECK");
-            check(realOk, "sky eye fix: a real change of the sky's grid is seen");
-        }
-        // The first sky pipeline not told, a second on the same grid: no "different grids" said.
-        {
-            const char* kDiffer = "the sky's pipelines read different grids' maps";
-            AceOpts o;
-            o.reads = 1, o.second = 1, o.missAt = 300;
-            const int d0 = log_count(kDiffer);
-            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
-            const int said = log_count(kDiffer) - d0;
-            std::printf("d3d12 multiview gate sky eye fix first not told: differ said %d, frames dropped %d -> %s\n",
-                        said, a.missDropped, said == 0 && a.missDropped == 0 ? "PASS" : "CHECK");
-            check(said == 0 && a.missDropped == 0, "sky eye fix: nothing compared with a first pipeline not told");
-            mv::sky_eye_old_for_tests(512);
-            const int d1 = log_count(kDiffer);
-            (void)sky_ace_run(r, uneven, centre, left, o);
-            mv::sky_eye_old_for_tests(0);
-            const int saidOld = log_count(kDiffer) - d1;
-            std::printf(
-                "d3d12 multiview gate sky eye fix first not told control: compared anyway, differ said %d -> "
+                "d3d12 multiview gate sky eye fix tie: another texture at the eye's UV refused %d, rows %g %g -> "
                 "%s\n",
-                saidOld, saidOld > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(saidOld > 0, "sky eye fix: the control says different grids");
+                refused, oh[0][0], oh[1][0], refused ? "PASS" : "CHECK");
+            check(refused, "sky eye fix: a sample not on the grid's map leaves the sky alone");
+            // The sky by an index (its map's descriptor found from its pass row): tied, the right eye remapped.
+            {
+                SkyOpts bo;
+                bo.bindless = true;
+                bo.untilRemap = true;
+                const char* kTied = "tied: its samples at the eye's UV read the grid's map";
+                const int tied0 = log_count(kTied);
+                (void)sky_run(r, uneven, &left, kGridW, bo);
+                float bh[2][8];
+                mv::sky_eye_rows_for_tests(bh);
+                const bool tiedOk = log_count(kTied) > tied0 && bh[1][0] != 0.0f && bh[0][0] == 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix bindless: tied said %d, rows %g %g -> %s\n",
+                            log_count(kTied) - tied0, bh[0][0], bh[1][0], tiedOk ? "PASS" : "CHECK");
+                check(tiedOk, "sky eye fix: a sky sampling its map by an index is tied and remapped");
+            }
+            // Two sky pipelines, one sampling another texture: that one untied, every row the game's read.
+            {
+                SkyOpts mo;
+                mo.mixed = true;
+                const char* kUntied = "untied: the game's own sky for it";
+                const int untied0 = log_count(kUntied);
+                (void)sky_run(r, uneven, &left, kGridW, mo);
+                float mh[2][8];
+                mv::sky_eye_rows_for_tests(mh);
+                const bool mixedOk = log_count(kUntied) > untied0 && mh[0][0] == 0.0f && mh[1][0] == 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix mixed: untied said %d, rows %g %g -> %s\n",
+                            log_count(kUntied) - untied0, mh[0][0], mh[1][0], mixedOk ? "PASS" : "CHECK");
+                check(mixedOk, "sky eye fix: a second sky pipeline off the grid's map keeps every view the game's");
+            }
+            // ACE's shape (its log of 28 Dec): three dispatches of one writer, four outputs each, three sets in flight;
+            // grid 0 made for the centre, grid 1 for the left eye, the sky reading grid 1's maps: that grid measured, the
+            // right eye remapped by it.
+            {
+                const char* kUntiedAce = "not one made from the grid's map";
+                const char* kMany = "rays of more than one grid in one frame count";
+                const char* kChosen = "the one whose map the sky reads measured (dispatch 1)";
+                const char* kGrids = "d3d12 multiview: sky eye: grids: ";
+                AceOpts reads1;
+                reads1.reads = 1;
+                auto ace_once = [&](int ways, int& untied, int& many, int& chosen, int& grids) {
+                    mv::sky_eye_old_for_tests(ways);
+                    const int u0 = log_count(kUntiedAce), m0 = log_count(kMany), c0 = log_count(kChosen),
+                              g0 = log_count(kGrids);
+                    const AceRun a = sky_ace_run(r, uneven, centre, left, reads1);
+                    mv::sky_eye_old_for_tests(0);
+                    untied = log_count(kUntiedAce) - u0, many = log_count(kMany) - m0, chosen = log_count(kChosen) - c0;
+                    grids = log_count(kGrids) - g0;
+                    return a;
+                };
+                int untied = 0, many = 0, chosen = 0, grids = 0;
+                const AceRun ace = ace_once(0, untied, many, chosen, grids);
+                const bool aceOk = ace.found && untied == 0 && many == 0 && chosen > 0 && grids > 0 &&
+                                   ace.rows[0][0] == 0.0f && ace.rows[1][0] != 0.0f;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix ace shape: sky found %d, untied said %d, more than one grid "
+                    "said %d, its own grid measured said %d, grids lines %d, rows %g %g -> %s\n",
+                    ace.found, untied, many, chosen, grids, ace.rows[0][0], ace.rows[1][0],
+                    aceOk ? "PASS" : "CHECK (the sky's grid not found or not measured)");
+                check(aceOk, "sky eye fix: ACE's three dispatches and sets in flight: the sky's own grid measured");
+                // The sky on dispatch 0 (grid 0 the left eye's): measured too; the chain by count loses its maps.
+                reads1.reads = 0;
+                const AceRun on0 = [&] {
+                    mv::sky_eye_old_for_tests(0);
+                    const int u0 = log_count(kUntiedAce);
+                    const AceRun a = sky_ace_run(r, uneven, left, centre, reads1);
+                    untied = log_count(kUntiedAce) - u0;
+                    return a;
+                }();
+                const bool on0Ok = on0.found && untied == 0 && on0.rows[0][0] == 0.0f && on0.rows[1][0] != 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix ace shape dispatch 0: untied said %d, rows %g %g -> %s\n",
+                            untied, on0.rows[0][0], on0.rows[1][0], on0Ok ? "PASS" : "CHECK");
+                check(on0Ok, "sky eye fix: ACE's shape with the sky on the first dispatch: measured");
+                const std::string story = log_last("untied: the game's own sky for it");
+                mv::sky_eye_old_for_tests(1);
+                {
+                    const int u0 = log_count(kUntiedAce);
+                    (void)sky_ace_run(r, uneven, left, centre, reads1);
+                    untied = log_count(kUntiedAce) - u0;
+                }
+                mv::sky_eye_old_for_tests(0);
+                reads1.reads = 1;
+                const std::string storyOld = log_last("untied: the game's own sky for it");
+                const bool byCount = untied > 0 && storyOld.find("last written by cs") != std::string::npos;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix ace shape control: the chain by count, untied said %d, "
+                    "its texture's story told %d -> %s\n",
+                    untied, storyOld != story && storyOld.find("last written by cs") != std::string::npos,
+                    byCount ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(byCount, "sky eye fix: the control's chain by count drops the sky's map, and says whose it was");
+                (void)ace_once(2, untied, many, chosen, grids);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix ace shape control: the first grid of rays measured, more "
+                    "than one grid said %d -> %s\n",
+                    many, many > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(many > 0, "sky eye fix: the control can't tell which grid the sky reads");
+            }
+            // (the fix off and its launch value let go: sky-b starts the fix again as at a launch)
+            mv::set_sky_eye_fix(false);
+            mv::sky_eye_fix_launch_for_tests(-1);
         }
-        // More sets in flight than the chain's 4 frame counts: still measured.
-        {
-            AceOpts o;
-            o.reads = 1, o.sets = 6;
-            const AceRun a = sky_ace_run(r, uneven, centre, left, o);
-            const bool setsOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
-            std::printf("d3d12 multiview gate sky eye fix six sets in flight: rows %g %g -> %s\n", a.rows[0][0],
-                        a.rows[1][0], setsOk ? "PASS" : "CHECK");
-            check(setsOk, "sky eye fix: six sets in flight measured");
-        }
-        // A tied pipeline's map in hop 1 while the chain's walk is closed: kept fresh by its reads.
-        {
-            const int now = mv::sky_eye_verdict_case_for_tests(5, false),
-                      old = mv::sky_eye_verdict_case_for_tests(5, true);
-            std::printf("d3d12 multiview gate sky eye fix closed chain: verdict %d (1 tied) -> %s\n", now,
-                        now == 1 ? "PASS" : "CHECK");
-            check(now == 1, "sky eye fix: a closed chain keeps the textures tied pipelines read");
-            std::printf("d3d12 multiview gate sky eye fix closed chain control: not refreshed, verdict %d -> %s\n", old,
-                        old != 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(old != 1, "sky eye fix: the control ages the map out");
-        }
-        // No sky drawn for 4 s (a loading screen), then again: no missing-stamp line; by time (as before) one.
-        {
-            const char* kFrames = "none read back for 90 frame counts";
-            const char* kTime = "none read back for 3 s";
-            AceOpts stall;
-            stall.stall = true;
-            stall.reads = 1;
-            const int f0 = log_count(kFrames), t0 = log_count(kTime);
-            (void)sky_ace_run(r, uneven, centre, left, stall);
-            const bool stallOk = log_count(kFrames) == f0 && log_count(kTime) == t0;
-            std::printf("d3d12 multiview gate sky eye stall: missing-stamp lines %d -> %s\n",
-                        log_count(kFrames) - f0 + log_count(kTime) - t0, stallOk ? "PASS" : "CHECK");
-            check(stallOk, "sky eye: a stall of the game's frames isn't taken for missing stamps");
-            mv::sky_eye_old_for_tests(8);
-            (void)sky_ace_run(r, uneven, centre, left, stall);
-            mv::sky_eye_old_for_tests(0);
-            const int byTime = log_count(kTime) - t0;
-            std::printf("d3d12 multiview gate sky eye stall control: by time, its line said %d -> %s\n", byTime,
-                        byTime > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(byTime > 0, "sky eye: the control by time says the stall is a miss");
-        }
-        // The chain's cap: 70 new textures at once say it; 60 don't.
-        {
-            const bool hit = mv::sky_eye_chain_cap_for_tests(70), under = mv::sky_eye_chain_cap_for_tests(60);
-            std::printf("d3d12 multiview gate sky eye chain cap: 70 textures said %d -> %s\n", hit,
-                        hit ? "PASS" : "CHECK");
-            check(hit, "sky eye: the chain's cap said when hit");
-            std::printf("d3d12 multiview gate sky eye chain cap control: 60 textures said %d -> %s\n", under,
-                        !under ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(!under, "sky eye: under the cap nothing said");
-        }
-        // A released pipeline's slot read back after another was made at its address: never the new one's verdict.
-        {
-            const int b = mv::sky_eye_verdict_case_for_tests(0, false),
-                      stale = mv::sky_eye_verdict_case_for_tests(0, true);
-            std::printf("d3d12 multiview gate sky eye fix reused address: B's verdict %d (1 tied) -> %s\n", b,
-                        b == 1 ? "PASS" : "CHECK (A's late slot decided B)");
-            check(b == 1, "sky eye fix: a pipeline made at a released one's address is judged by its own draws");
-            std::printf(
-                "d3d12 multiview gate sky eye fix reused address control: slots judged by address alone, B's "
-                "verdict %d -> %s\n",
-                stale, stale == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(stale == 2, "sky eye fix: the control takes A's late slot for B");
-        }
-        // A tied pipeline's map remade (a level load, a resolution or upscaler change): tied again, the rows held.
-        {
-            int held = 0, heldOld = 0;
-            const int now = mv::sky_eye_verdict_case_for_tests(1, false, &held);
-            const int old = mv::sky_eye_verdict_case_for_tests(1, true, &heldOld);
-            std::printf(
-                "d3d12 multiview gate sky eye fix maps remade: verdict %d (1 tied), rows held %d read(s) -> %s\n", now,
-                held, now == 1 && held > 0 ? "PASS" : "CHECK");
-            check(now == 1 && held > 0, "sky eye fix: a tied pipeline whose map is remade ends tied again");
-            std::printf(
-                "d3d12 multiview gate sky eye fix maps remade control: one read off the map unties for good, "
-                "verdict %d -> %s\n",
-                old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(old == 2, "sky eye fix: the control unties for good");
-        }
-        // One read that can't tell (a descriptor not followed) is no verdict.
-        {
-            const int now = mv::sky_eye_verdict_case_for_tests(2, false),
-                      old = mv::sky_eye_verdict_case_for_tests(2, true);
-            std::printf("d3d12 multiview gate sky eye fix one miss: verdict %d (1 tied) -> %s\n", now,
-                        now == 1 ? "PASS" : "CHECK");
-            check(now == 1, "sky eye fix: one read that can't tell doesn't untie");
-            std::printf(
-                "d3d12 multiview gate sky eye fix one miss control: the miss taken as off the map, verdict %d "
-                "-> %s\n",
-                old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(old == 2, "sky eye fix: the control unties on a miss");
-        }
-        // A pipeline carrying the rule but never measured keeps every view the game's.
-        {
-            const int now = mv::sky_eye_verdict_case_for_tests(3, false),
-                      old = mv::sky_eye_verdict_case_for_tests(3, true);
-            std::printf("d3d12 multiview gate sky eye fix unmeasured: remap %d (0 blocked) -> %s\n", now,
-                        now == 0 ? "PASS" : "CHECK");
-            check(now == 0, "sky eye fix: a pipeline carrying the rule unmeasured blocks the remap");
-            std::printf(
-                "d3d12 multiview gate sky eye fix unmeasured control: unmeasured pipelines not counted, remap "
-                "%d -> %s\n",
-                old, old == 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
-            check(old == 1, "sky eye fix: the control remaps past it");
-        }
-        // Rows let go on another device's session.
-        SkyOpts until;
-        until.untilRemap = true;
-        (void)sky_run(r, uneven, &left, kGridW, until);
-        float before[2][8], after[2][8];
-        mv::sky_eye_rows_for_tests(before);
-        mv::sky_eye_reset_for_tests();
-        mv::sky_eye_rows_for_tests(after);
-        const bool cleared = before[1][0] != 0.0f && after[0][0] == 0.0f && after[1][0] == 0.0f;
-        std::printf("d3d12 multiview gate sky eye fix device change: right row before %g, after %g %g -> %s\n",
-                    before[1][0], after[0][0], after[1][0], cleared ? "PASS" : "CHECK");
-        check(cleared, "sky eye fix: a device change lets the rows go");
-        // The key off live: its line said, every row the game's read.
-        mv::set_sky_eye_fix(false);
-        const char* kOff = "d3d12 multiview: sky eye fix: in force: off";
-        const int off0 = log_count(kOff);
-        (void)sky_run(r, uneven, &left, kGridW);
-        float zero[2][8];
-        mv::sky_eye_rows_for_tests(zero);
-        const bool offSaid = log_count(kOff) == off0 + 1 && zero[0][0] == 0.0f && zero[1][0] == 0.0f;
-        std::printf(
-            "d3d12 multiview gate sky eye fix rows control: the key off live, its line said and rows %g %g -> "
-            "%s\n",
-            zero[0][0], zero[1][0], offSaid ? "FAIL as it must" : "CHECK");
-        check(offSaid, "sky eye fix: the key off live is said and its rows are the game's read");
-        // (the rest of this test as a session without the fix: no twin made from here on carries the rule)
-        mv::sky_eye_fix_launch_for_tests(-1);
     }
-    // The centre's grid (both eyes' span), and symmetric eyes (the grid fits both).
-    {
-        const SkyRun c = sky_run(r, uneven, &centre, 2 * kGridW);
-        const SkyRun s = sky_run(r, same, &sym, kGridW);
-        const bool ok = c.line.find("it is the centre's") != std::string::npos &&
-                        s.line.find("the grid fits each eye") != std::string::npos;
-        std::printf("d3d12 multiview gate sky eye grid centre and symmetric: \"%s\"; \"%s\" -> %s\n", c.line.c_str(),
-                    s.line.c_str(), ok ? "PASS" : "CHECK");
-        check(ok, "sky eye: a centred grid and symmetric eyes named on WARP");
-    }
-    // Control: no grid dispatched: the line says no grid was read and takes the left eye's projection.
-    {
-        const SkyRun run = sky_run(r, uneven, nullptr, kGridW);
-        const bool fails = run.line.find("no ray grid's constants read with the sky drawn") != std::string::npos &&
-                           run.line.find("taken as the left eye's") != std::string::npos;
-        std::printf("d3d12 multiview gate sky eye control: no grid dispatched: \"%s\" -> %s\n", run.line.c_str(),
-                    fails ? "FAIL as it must" : "CHECK");
-        check(fails, "sky eye control: without the grid's dispatch the line says so and falls back");
-    }
-    // Jittered projections: the line said once over the run; a real change (the grid switched to the centre's) once
-    // more (the control).
-    {
-        SkyOpts so;
-        so.jitter = true;
-        so.gridAfter = &centre;
-        const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
-        const bool ok = run.lines - run.linesAfter == 1, fails = run.linesAfter == 1;
-        std::printf("d3d12 multiview gate sky eye jitter quiet: grid lines before the switch %d -> %s\n",
-                    run.lines - run.linesAfter, ok ? "PASS" : "CHECK");
-        std::printf("d3d12 multiview gate sky eye jitter quiet control: the grid switched, lines after %d -> %s\n",
-                    run.linesAfter, fails ? "FAIL as it must" : "CHECK");
-        if (!ok || !fails)
-            log_print("d3d12 multiview: sky eye: ", std::max(0, log_count("d3d12 multiview: sky eye: ") - 6));
-        check(ok && fails, "sky eye: jittered rows say nothing new; a real change is said once");
-    }
-    // The picture: the same bytes with the measuring on and off; and the game's second dispatch after ours reads its
-    // own arguments (every texel of the map it writes right).
-    {
-        SkyOpts so;
-        so.second = true;
-        const SkyRun on = sky_run(r, uneven, &left, kGridW, so);
-        mv::set_sky_eye_log(false);
-        const SkyRun off = sky_run(r, uneven, &left, kGridW, so);
+    if (partB) {
         mv::set_sky_eye_log(true);
-        const bool samePixels = !on.pixels.empty() && on.pixels.size() == off.pixels.size() &&
-                                std::memcmp(on.pixels.data(), off.pixels.data(), on.pixels.size() * 4) == 0;
-        const bool second = on.mapWrong == 0 && off.mapWrong == 0 &&
-                            on.line.find("2 dispatch(es) a frame count, 2 of its rays") != std::string::npos;
-        std::printf(
-            "d3d12 multiview gate sky eye picture: bytes the same on and off %d, the game's second dispatch "
-            "wrong texels on %d off %d, line \"%s\" -> %s\n",
-            samePixels, on.mapWrong, off.mapWrong, on.line.c_str(), samePixels && second ? "PASS" : "CHECK");
-        check(samePixels && second, "sky eye: the picture and the game's later dispatch as without the measuring");
+        mv::set_sky_eye_fix(true);  // (as at launch: this part's first call)
+        {
+            // The sky reading grid 0's maps one frame, grid 1's the next: never remapped with the other grid's rows.
+            {
+                const char* kSwitch = "the sky's grid changes back and forth";
+                AceOpts alt;
+                alt.alternate = true;
+                const int s0 = log_count(kSwitch);
+                const AceRun a = sky_ace_run(r, uneven, centre, left, alt);
+                const bool altOk = log_count(kSwitch) > s0 && a.rows[0][0] == 0.0f && a.rows[1][0] == 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix grid per frame: its change said %d, rows %g %g -> %s\n",
+                            log_count(kSwitch) - s0, a.rows[0][0], a.rows[1][0], altOk ? "PASS" : "CHECK");
+                check(altOk, "sky eye fix: a sky reading another grid each frame keeps the game's sky");
+                mv::sky_eye_old_for_tests(4);
+                const AceRun b = sky_ace_run(r, uneven, centre, left, alt);
+                mv::sky_eye_old_for_tests(0);
+                const bool remapped = b.rows[0][0] != 0.0f || b.rows[1][0] != 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix grid per frame control: not checked, rows %g %g -> %s\n",
+                            b.rows[0][0], b.rows[1][0],
+                            remapped ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(remapped, "sky eye fix: the control remaps with whichever grid was read");
+            }
+            // The same grid by what it is (grids 0 and 1 both the left eye's), read alternately: no change, remapped.
+            {
+                AceOpts alt;
+                alt.alternate = true;
+                const AceRun a = sky_ace_run(r, uneven, left, left, alt);
+                const bool sameOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix same grid kind: rows %g %g -> %s\n", a.rows[0][0],
+                            a.rows[1][0], sameOk ? "PASS" : "CHECK");
+                check(sameOk, "sky eye fix: two dispatches of the same grid read in turn are no change");
+                mv::sky_eye_old_for_tests(64);
+                const AceRun b = sky_ace_run(r, uneven, left, left, alt);
+                mv::sky_eye_old_for_tests(0);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix same grid kind control: by the dispatch's place, rows %g %g "
+                    "-> %s\n",
+                    b.rows[0][0], b.rows[1][0],
+                    b.rows[1][0] == 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(b.rows[1][0] == 0.0f, "sky eye fix: the control takes the other dispatch for a change");
+            }
+            // Two sky pipelines: on the same grid remapped (in either order); on different grids the game's sky, said.
+            {
+                auto two = [&](int second, bool flip, int ways, int& said) {
+                    AceOpts o;
+                    o.reads = 1, o.second = second, o.flip = flip;
+                    mv::sky_eye_old_for_tests(ways);
+                    // (counted in reads, not in lines: the line is said once an episode, which may have begun before)
+                    const uint64_t d0 = mv::sky_eye_differ_reads_for_tests();
+                    const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                    mv::sky_eye_old_for_tests(0);
+                    said = static_cast<int>(mv::sky_eye_differ_reads_for_tests() - d0);
+                    return a;
+                };
+                int said = 0;
+                const AceRun oneGrid = two(1, false, 0, said);
+                const bool sameOk = oneGrid.rows[1][0] != 0.0f && said == 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix two skies same grid: rows %g %g, reads on different grids %d -> "
+                    "%s\n",
+                    oneGrid.rows[0][0], oneGrid.rows[1][0], said, sameOk ? "PASS" : "CHECK");
+                check(sameOk, "sky eye fix: two sky pipelines on the same grid remapped");
+                const AceRun flipSame = two(1, true, 0, said);
+                const bool flipSameOk = flipSame.rows[1][0] != 0.0f && said == 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix two skies same grid order flipping: rows %g %g, reads on "
+                    "different grids %d -> %s\n",
+                    flipSame.rows[0][0], flipSame.rows[1][0], said, flipSameOk ? "PASS" : "CHECK");
+                check(flipSameOk, "sky eye fix: two sky pipelines on one grid in either order remapped");
+                const AceRun differ = two(0, false, 0, said);
+                const bool differOk = differ.rows[0][0] == 0.0f && differ.rows[1][0] == 0.0f && said > 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix two skies different grids: rows %g %g, reads on different grids "
+                    "%d -> %s\n",
+                    differ.rows[0][0], differ.rows[1][0], said, differOk ? "PASS" : "CHECK");
+                check(differOk, "sky eye fix: two sky pipelines on different grids keep the game's sky");
+                const AceRun flipDiffer = two(0, true, 0, said);
+                const bool flipDifferOk = flipDiffer.rows[0][0] == 0.0f && flipDiffer.rows[1][0] == 0.0f && said > 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix two skies different grids order flipping: rows %g %g, reads on "
+                    "different grids %d -> %s\n",
+                    flipDiffer.rows[0][0], flipDiffer.rows[1][0], said, flipDifferOk ? "PASS" : "CHECK");
+                check(flipDifferOk,
+                      "sky eye fix: two sky pipelines on different grids in either order keep the game's");
+                const AceRun ctl = two(0, false, 16, said);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix two skies control: the first pipeline alone, rows %g %g -> "
+                    "%s\n",
+                    ctl.rows[0][0], ctl.rows[1][0],
+                    ctl.rows[1][0] != 0.0f ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(ctl.rows[1][0] != 0.0f, "sky eye fix: the control remaps the second sky with the first's grid");
+            }
+            // The sky's textures not told for 10 frame counts (its index copy not back): the last rows held.
+            {
+                AceOpts o;
+                o.reads = 1, o.missAt = 300;
+                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                const bool heldOk = a.remappedBefore && a.missDropped == 0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix textures not told: remapped before %d, frames dropped to the "
+                    "game's read %d -> %s\n",
+                    a.remappedBefore, a.missDropped, heldOk ? "PASS" : "CHECK");
+                check(heldOk, "sky eye fix: the rows held while the sky's textures aren't told");
+                mv::sky_eye_old_for_tests(32);
+                const AceRun b = sky_ace_run(r, uneven, centre, left, o);
+                mv::sky_eye_old_for_tests(0);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix textures not told control: no hold, frames dropped %d -> "
+                    "%s\n",
+                    b.missDropped, b.missDropped > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(b.remappedBefore && b.missDropped > 0, "sky eye fix: the control drops to the game's read");
+            }
+            // The head turning 100 to 300 degrees a second, the grid from this count, the one before, and switching: no
+            // change seen, the fix on; today's check (edges in the eyes now) does see changes. A real change is seen.
+            {
+                const char* kChanged = "the sky's grid changed";
+                const char* kBack = "the sky's grid changes back and forth";
+                auto turning = [&](int lag, int ways, int& said) {
+                    AceOpts o;
+                    o.reads = 1, o.turnFrom = 100, o.turnTo = 300, o.lag = lag;
+                    mv::sky_eye_old_for_tests(ways);
+                    const int c0 = log_count(kChanged), b0 = log_count(kBack);
+                    const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                    mv::sky_eye_old_for_tests(0);
+                    said = log_count(kChanged) - c0 + log_count(kBack) - b0;
+                    return a;
+                };
+                const char* kLag[3] = {"this frame count's", "the count before's", "switching between the two"};
+                for (int lag = 0; lag < 3; ++lag) {
+                    int said = 0;
+                    const AceRun a = turning(lag, 0, said);
+                    const bool turnOk = said == 0 && a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+                    std::printf(
+                        "d3d12 multiview gate sky eye fix head turning, %s grid: changes said %d, rows %g %g -> %s\n",
+                        kLag[lag], said, a.rows[0][0], a.rows[1][0], turnOk ? "PASS" : "CHECK");
+                    check(turnOk, "sky eye fix: a turning head is no change of the sky's grid");
+                }
+                int said = 0;
+                (void)turning(2, 256, said);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix head turning control: edges in the eyes now, changes said %d "
+                    "-> %s\n",
+                    said, said > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(said > 0, "sky eye fix: the control takes a turn for a change");
+                AceOpts real;
+                real.switchAt = 200;
+                const int c0 = log_count(kChanged);
+                const AceRun a = sky_ace_run(r, uneven, centre, left, real);
+                const int seen = log_count(kChanged) - c0;
+                const bool realOk = seen > 0 && a.rows[1][0] != 0.0f;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix real change: the centre's grid to the left eye's, said %d, rows "
+                    "%g %g -> %s\n",
+                    seen, a.rows[0][0], a.rows[1][0], realOk ? "PASS" : "CHECK");
+                check(realOk, "sky eye fix: a real change of the sky's grid is seen");
+            }
+            // The first sky pipeline not told, a second on the same grid: no read on "different grids" (counted in reads).
+            {
+                AceOpts o;
+                o.reads = 1, o.second = 1, o.missAt = 300;
+                const uint64_t d0 = mv::sky_eye_differ_reads_for_tests();
+                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                const uint64_t said = mv::sky_eye_differ_reads_for_tests() - d0;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix first not told: reads on different grids %llu, frames "
+                    "dropped %d -> %s\n",
+                    static_cast<unsigned long long>(said), a.missDropped,
+                    said == 0 && a.missDropped == 0 ? "PASS" : "CHECK");
+                check(said == 0 && a.missDropped == 0, "sky eye fix: nothing compared with a first pipeline not told");
+                mv::sky_eye_old_for_tests(512);
+                const uint64_t d1 = mv::sky_eye_differ_reads_for_tests();
+                (void)sky_ace_run(r, uneven, centre, left, o);
+                mv::sky_eye_old_for_tests(0);
+                const uint64_t saidOld = mv::sky_eye_differ_reads_for_tests() - d1;
+                std::printf(
+                    "d3d12 multiview gate sky eye fix first not told control: compared anyway, reads on different "
+                    "grids %llu -> %s\n",
+                    static_cast<unsigned long long>(saidOld),
+                    saidOld > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(saidOld > 0, "sky eye fix: the control says different grids");
+            }
+            // More sets in flight than the chain's 4 frame counts: still measured.
+            {
+                AceOpts o;
+                o.reads = 1, o.sets = 6;
+                const AceRun a = sky_ace_run(r, uneven, centre, left, o);
+                const bool setsOk = a.rows[0][0] == 0.0f && a.rows[1][0] != 0.0f;
+                std::printf("d3d12 multiview gate sky eye fix six sets in flight: rows %g %g -> %s\n", a.rows[0][0],
+                            a.rows[1][0], setsOk ? "PASS" : "CHECK");
+                check(setsOk, "sky eye fix: six sets in flight measured");
+            }
+            // A tied pipeline's map in hop 1 while the chain's walk is closed: kept fresh by its reads.
+            {
+                const int now = mv::sky_eye_verdict_case_for_tests(5, false),
+                          old = mv::sky_eye_verdict_case_for_tests(5, true);
+                std::printf("d3d12 multiview gate sky eye fix closed chain: verdict %d (1 tied) -> %s\n", now,
+                            now == 1 ? "PASS" : "CHECK");
+                check(now == 1, "sky eye fix: a closed chain keeps the textures tied pipelines read");
+                std::printf("d3d12 multiview gate sky eye fix closed chain control: not refreshed, verdict %d -> %s\n",
+                            old, old != 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(old != 1, "sky eye fix: the control ages the map out");
+            }
+            // No sky drawn for 4 s (a loading screen), then again: no missing-stamp line; by time (as before) one.
+            {
+                const char* kFrames = "none read back for 90 frame counts";
+                const char* kTime = "none read back for 3 s";
+                AceOpts stall;
+                stall.stall = true;
+                stall.reads = 1;
+                const int f0 = log_count(kFrames), t0 = log_count(kTime);
+                (void)sky_ace_run(r, uneven, centre, left, stall);
+                const bool stallOk = log_count(kFrames) == f0 && log_count(kTime) == t0;
+                std::printf("d3d12 multiview gate sky eye stall: missing-stamp lines %d -> %s\n",
+                            log_count(kFrames) - f0 + log_count(kTime) - t0, stallOk ? "PASS" : "CHECK");
+                check(stallOk, "sky eye: a stall of the game's frames isn't taken for missing stamps");
+                mv::sky_eye_old_for_tests(8);
+                (void)sky_ace_run(r, uneven, centre, left, stall);
+                mv::sky_eye_old_for_tests(0);
+                const int byTime = log_count(kTime) - t0;
+                std::printf("d3d12 multiview gate sky eye stall control: by time, its line said %d -> %s\n", byTime,
+                            byTime > 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(byTime > 0, "sky eye: the control by time says the stall is a miss");
+            }
+            // The chain's cap: 70 new textures at once say it; 60 don't.
+            {
+                const bool hit = mv::sky_eye_chain_cap_for_tests(70), under = mv::sky_eye_chain_cap_for_tests(60);
+                std::printf("d3d12 multiview gate sky eye chain cap: 70 textures said %d -> %s\n", hit,
+                            hit ? "PASS" : "CHECK");
+                check(hit, "sky eye: the chain's cap said when hit");
+                std::printf("d3d12 multiview gate sky eye chain cap control: 60 textures said %d -> %s\n", under,
+                            !under ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(!under, "sky eye: under the cap nothing said");
+            }
+            // A released pipeline's slot read back after another was made at its address: never the new one's verdict.
+            {
+                const int b = mv::sky_eye_verdict_case_for_tests(0, false),
+                          stale = mv::sky_eye_verdict_case_for_tests(0, true);
+                std::printf("d3d12 multiview gate sky eye fix reused address: B's verdict %d (1 tied) -> %s\n", b,
+                            b == 1 ? "PASS" : "CHECK (A's late slot decided B)");
+                check(b == 1, "sky eye fix: a pipeline made at a released one's address is judged by its own draws");
+                std::printf(
+                    "d3d12 multiview gate sky eye fix reused address control: slots judged by address alone, B's "
+                    "verdict %d -> %s\n",
+                    stale, stale == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(stale == 2, "sky eye fix: the control takes A's late slot for B");
+            }
+            // A tied pipeline's map remade (a level load, a resolution or upscaler change): tied again, the rows held.
+            {
+                int held = 0, heldOld = 0;
+                const int now = mv::sky_eye_verdict_case_for_tests(1, false, &held);
+                const int old = mv::sky_eye_verdict_case_for_tests(1, true, &heldOld);
+                std::printf(
+                    "d3d12 multiview gate sky eye fix maps remade: verdict %d (1 tied), rows held %d read(s) -> %s\n",
+                    now, held, now == 1 && held > 0 ? "PASS" : "CHECK");
+                check(now == 1 && held > 0, "sky eye fix: a tied pipeline whose map is remade ends tied again");
+                std::printf(
+                    "d3d12 multiview gate sky eye fix maps remade control: one read off the map unties for good, "
+                    "verdict %d -> %s\n",
+                    old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(old == 2, "sky eye fix: the control unties for good");
+            }
+            // One read that can't tell (a descriptor not followed) is no verdict.
+            {
+                const int now = mv::sky_eye_verdict_case_for_tests(2, false),
+                          old = mv::sky_eye_verdict_case_for_tests(2, true);
+                std::printf("d3d12 multiview gate sky eye fix one miss: verdict %d (1 tied) -> %s\n", now,
+                            now == 1 ? "PASS" : "CHECK");
+                check(now == 1, "sky eye fix: one read that can't tell doesn't untie");
+                std::printf(
+                    "d3d12 multiview gate sky eye fix one miss control: the miss taken as off the map, verdict %d "
+                    "-> %s\n",
+                    old, old == 2 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(old == 2, "sky eye fix: the control unties on a miss");
+            }
+            // A pipeline carrying the rule but never measured keeps every view the game's.
+            {
+                const int now = mv::sky_eye_verdict_case_for_tests(3, false),
+                          old = mv::sky_eye_verdict_case_for_tests(3, true);
+                std::printf("d3d12 multiview gate sky eye fix unmeasured: remap %d (0 blocked) -> %s\n", now,
+                            now == 0 ? "PASS" : "CHECK");
+                check(now == 0, "sky eye fix: a pipeline carrying the rule unmeasured blocks the remap");
+                std::printf(
+                    "d3d12 multiview gate sky eye fix unmeasured control: unmeasured pipelines not counted, remap "
+                    "%d -> %s\n",
+                    old, old == 1 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+                check(old == 1, "sky eye fix: the control remaps past it");
+            }
+            // Rows let go on another device's session.
+            SkyOpts until;
+            until.untilRemap = true;
+            (void)sky_run(r, uneven, &left, kGridW, until);
+            float before[2][8], after[2][8];
+            mv::sky_eye_rows_for_tests(before);
+            mv::sky_eye_reset_for_tests();
+            mv::sky_eye_rows_for_tests(after);
+            const bool cleared = before[1][0] != 0.0f && after[0][0] == 0.0f && after[1][0] == 0.0f;
+            std::printf("d3d12 multiview gate sky eye fix device change: right row before %g, after %g %g -> %s\n",
+                        before[1][0], after[0][0], after[1][0], cleared ? "PASS" : "CHECK");
+            check(cleared, "sky eye fix: a device change lets the rows go");
+            // The key off live: its line said, every row the game's read.
+            mv::set_sky_eye_fix(false);
+            const char* kOff = "d3d12 multiview: sky eye fix: in force: off";
+            const int off0 = log_count(kOff);
+            (void)sky_run(r, uneven, &left, kGridW);
+            float zero[2][8];
+            mv::sky_eye_rows_for_tests(zero);
+            const bool offSaid = log_count(kOff) == off0 + 1 && zero[0][0] == 0.0f && zero[1][0] == 0.0f;
+            std::printf(
+                "d3d12 multiview gate sky eye fix rows control: the key off live, its line said and rows %g %g -> "
+                "%s\n",
+                zero[0][0], zero[1][0], offSaid ? "FAIL as it must" : "CHECK");
+            check(offSaid, "sky eye fix: the key off live is said and its rows are the game's read");
+            // (the rest of this test as a session without the fix: no twin made from here on carries the rule)
+            mv::sky_eye_fix_launch_for_tests(-1);
+        }
     }
-    // The grid's shader dispatched again for its other map (a paraboloid, its switch row 1, as ACE's three a frame):
-    // that dispatch isn't a grid of rays; the grid stays the left eye's.
-    {
-        SkyOpts so;
-        so.paraboloid = true;
-        const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
-        const bool ok = run.line.find("2 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
-                        run.line.find("it is the left eye's") != std::string::npos;
-        std::printf("d3d12 multiview gate sky eye paraboloid beside: \"%s\" -> %s\n", run.line.c_str(),
-                    ok ? "PASS" : "CHECK");
-        check(ok, "sky eye: the shader's other map (its switch row on) not taken for the grid");
-    }
-    // A grid whose map is a buffer through a root UAV: its size isn't known, and the line says that.
-    {
-        SkyOpts so;
-        so.bufferMap = true;
-        const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
-        const bool ok = run.line.find("its map's size isn't known") != std::string::npos &&
-                        run.line.find("taken as the left eye's") != std::string::npos;
-        std::printf("d3d12 multiview gate sky eye map size unknown: \"%s\" -> %s\n", run.line.c_str(),
-                    ok ? "PASS" : "CHECK");
-        check(ok, "sky eye: a grid's map of unknown size said as such");
+    if (partC) {
+        mv::set_sky_eye_log(true);
+        // The centre's grid (both eyes' span), and symmetric eyes (the grid fits both).
+        {
+            const SkyRun c = sky_run(r, uneven, &centre, 2 * kGridW);
+            const SkyRun s = sky_run(r, same, &sym, kGridW);
+            const bool ok = c.line.find("it is the centre's") != std::string::npos &&
+                            s.line.find("the grid fits each eye") != std::string::npos;
+            std::printf("d3d12 multiview gate sky eye grid centre and symmetric: \"%s\"; \"%s\" -> %s\n",
+                        c.line.c_str(), s.line.c_str(), ok ? "PASS" : "CHECK");
+            check(ok, "sky eye: a centred grid and symmetric eyes named on WARP");
+        }
+        // Control: no grid dispatched: the line says no grid was read and takes the left eye's projection.
+        {
+            const SkyRun run = sky_run(r, uneven, nullptr, kGridW);
+            const bool fails = run.line.find("no ray grid's constants read with the sky drawn") != std::string::npos &&
+                               run.line.find("taken as the left eye's") != std::string::npos;
+            std::printf("d3d12 multiview gate sky eye control: no grid dispatched: \"%s\" -> %s\n", run.line.c_str(),
+                        fails ? "FAIL as it must" : "CHECK");
+            check(fails, "sky eye control: without the grid's dispatch the line says so and falls back");
+        }
+        // Jittered projections: the line said once over the run; a real change (the grid switched to the centre's) once
+        // more (the control).
+        {
+            SkyOpts so;
+            so.jitter = true;
+            so.gridAfter = &centre;
+            const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
+            const bool ok = run.lines - run.linesAfter == 1, fails = run.linesAfter == 1;
+            std::printf("d3d12 multiview gate sky eye jitter quiet: grid lines before the switch %d -> %s\n",
+                        run.lines - run.linesAfter, ok ? "PASS" : "CHECK");
+            std::printf("d3d12 multiview gate sky eye jitter quiet control: the grid switched, lines after %d -> %s\n",
+                        run.linesAfter, fails ? "FAIL as it must" : "CHECK");
+            if (!ok || !fails)
+                log_print("d3d12 multiview: sky eye: ", std::max(0, log_count("d3d12 multiview: sky eye: ") - 6));
+            check(ok && fails, "sky eye: jittered rows say nothing new; a real change is said once");
+        }
+        // The picture: the same bytes with the measuring on and off; and the game's second dispatch after ours reads its
+        // own arguments (every texel of the map it writes right).
+        {
+            SkyOpts so;
+            so.second = true;
+            const SkyRun on = sky_run(r, uneven, &left, kGridW, so);
+            mv::set_sky_eye_log(false);
+            const SkyRun off = sky_run(r, uneven, &left, kGridW, so);
+            mv::set_sky_eye_log(true);
+            const bool samePixels = !on.pixels.empty() && on.pixels.size() == off.pixels.size() &&
+                                    std::memcmp(on.pixels.data(), off.pixels.data(), on.pixels.size() * 4) == 0;
+            const bool second = on.mapWrong == 0 && off.mapWrong == 0 &&
+                                on.line.find("2 dispatch(es) a frame count, 2 of its rays") != std::string::npos;
+            std::printf(
+                "d3d12 multiview gate sky eye picture: bytes the same on and off %d, the game's second dispatch "
+                "wrong texels on %d off %d, line \"%s\" -> %s\n",
+                samePixels, on.mapWrong, off.mapWrong, on.line.c_str(), samePixels && second ? "PASS" : "CHECK");
+            check(samePixels && second, "sky eye: the picture and the game's later dispatch as without the measuring");
+        }
+        // The grid's shader dispatched again for its other map (a paraboloid, its switch row 1, as ACE's three a frame):
+        // that dispatch isn't a grid of rays; the grid stays the left eye's.
+        {
+            SkyOpts so;
+            so.paraboloid = true;
+            const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
+            const bool ok = run.line.find("2 dispatch(es) a frame count, 1 of its rays") != std::string::npos &&
+                            run.line.find("it is the left eye's") != std::string::npos;
+            std::printf("d3d12 multiview gate sky eye paraboloid beside: \"%s\" -> %s\n", run.line.c_str(),
+                        ok ? "PASS" : "CHECK");
+            check(ok, "sky eye: the shader's other map (its switch row on) not taken for the grid");
+        }
+        // A grid whose map is a buffer through a root UAV: its size isn't known, and the line says that.
+        {
+            SkyOpts so;
+            so.bufferMap = true;
+            const SkyRun run = sky_run(r, uneven, &left, kGridW, so);
+            const bool ok = run.line.find("its map's size isn't known") != std::string::npos &&
+                            run.line.find("taken as the left eye's") != std::string::npos;
+            std::printf("d3d12 multiview gate sky eye map size unknown: \"%s\" -> %s\n", run.line.c_str(),
+                        ok ? "PASS" : "CHECK");
+            check(ok, "sky eye: a grid's map of unknown size said as such");
+        }
     }
     check(errors("sky eye") == 0, "sky eye: no debug layer error copying the rows");
-    {
+    if (partC) {
         const uint64_t copies = mv::sky_eye_copies_for_tests();
         std::printf("d3d12 multiview gate sky eye log on: copies of ours %llu -> %s\n",
                     static_cast<unsigned long long>(copies), copies > 0 ? "PASS" : "CHECK");

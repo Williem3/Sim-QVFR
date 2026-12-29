@@ -119,7 +119,8 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
 // edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told)
 std::atomic<int> oldWays{0};
-std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
+std::atomic<uint64_t> missFrom{0}, missTo{0};
+std::atomic<uint64_t> differReads{0};  // (the tests: reads whose sky pipelines named different grids)  // (the tests: slots of these frame counts read as not told)
 bool old_way(int bit) {
     return (oldWays.load(std::memory_order_relaxed) & bit) != 0;
 }
@@ -1628,6 +1629,7 @@ void sky_eye_frame() {
             SkyMeasure m = measure(sl, gs, gp, gf, measEyes, grid, want);
             const uint64_t nowMs = GetTickCount64();
             if (differ) {
+                differReads.fetch_add(1, std::memory_order_relaxed);
                 m.ok[0] = m.ok[1] = false;
                 m.why[0] = m.why[1] = differWhy;
                 if (!cap.differSaid && nowMs >= cap.differSayMs + kSkySayEveryMs)
@@ -1945,6 +1947,9 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
 void sky_eye_miss_for_tests(int n) {
     const uint64_t f = impl::frames.load(std::memory_order_relaxed) + 1;
     impl::missFrom.store(n > 0 ? f : 0), impl::missTo.store(n > 0 ? f + static_cast<uint64_t>(n) - 1 : 0);
+}
+uint64_t sky_eye_differ_reads_for_tests() {
+    return impl::differReads.load(std::memory_order_relaxed);
 }
 void sky_eye_old_for_tests(int ways) {
     impl::oldWays.store(ways, std::memory_order_relaxed);

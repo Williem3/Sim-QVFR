@@ -14,6 +14,53 @@
 
 int sim_qvfr_test_failures = 0;  // (test_util.h, SIM_QVFR_TEST_SHARED_COUNT: the one count of all the files)
 
+namespace {
+// The parts, each a section of the gates (CMakeLists.txt registers one ctest test per part, the same names: the
+// d3d12_multiview_parts check compares the two lists).
+constexpr const char* kParts[] = {"logic", "service", "screen", "sky-a", "sky-b", "sky-c"};
+const char* part = nullptr;  // (--part: this process's; null: every part)
+std::map<std::string, double> sectionMs;
+std::string sectionNow;
+std::chrono::steady_clock::time_point sectionFrom;
+void section_end() {
+    if (sectionNow.empty()) return;
+    sectionMs[sectionNow] +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sectionFrom).count();
+    sectionNow.clear();
+}
+}  // namespace
+
+bool mv12test::section(const char* name) {
+    bool known = false;
+    for (const char* p : kParts) known = known || std::strcmp(p, name) == 0;
+    if (!known) {
+        std::printf("d3d12 multiview parts: section \"%s\" is in no part -> CHECK\n", name);
+        check(false, "parts: every section of gates is in a part");
+        return true;  // (run here: never lost)
+    }
+    if (part && std::strcmp(part, name) != 0) return false;
+    if (sectionNow != name) section_end(), sectionNow = name, sectionFrom = std::chrono::steady_clock::now();
+    return true;
+}
+
+// --check-parts <names...>: the parts ctest runs are exactly this program's parts, each once.
+int check_parts(int argc, char** argv, int from) {
+    std::map<std::string, int> seen;
+    for (int i = from; i < argc; ++i) ++seen[argv[i]];
+    bool ok = true;
+    for (const char* p : kParts) ok = ok && seen[p] == 1;
+    ok = ok && seen.size() == std::size(kParts);
+    std::printf("d3d12 multiview gate parts: %zu part(s) registered, %zu in the test -> %s\n", seen.size(),
+                std::size(kParts),
+                ok ? "PASS" : "CHECK (CMakeLists.txt's parts differ from tests/multiview/main.cpp's)");
+    std::map<std::string, int> wrong = {{"logic", 1}};
+    bool caught = true;
+    for (const char* p : kParts) caught = caught && wrong[p] == 1;
+    std::printf("d3d12 multiview gate parts control: one part registered -> %s\n",
+                !caught ? "FAIL as it must" : "CHECK (the control didn't fail)");
+    return ok && !caught ? 0 : 1;
+}
+
 // --pairs <shaders folder> <session log>: a game's stereo pipelines as a shader_dump run logged them ("shader dump: pso
 // P vs H ps H"), each pair's twin shaders made (no cache): the F1a rewrite on the game's own shaders (local only).
 int pairs(const std::filesystem::path& folder, const std::filesystem::path& logFile) {
@@ -60,6 +107,16 @@ int pairs(const std::filesystem::path& folder, const std::filesystem::path& logF
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 3 && std::strcmp(argv[1], "--pairs") == 0) return pairs(argv[2], argv[3]);
+    if (argc > 1 && std::strcmp(argv[1], "--check-parts") == 0) return check_parts(argc, argv, 2);
+    if (argc > 2 && std::strcmp(argv[1], "--part") == 0) part = argv[2];
+    const auto started = std::chrono::steady_clock::now();
+    auto times = [&] {  // (each section's time, and the process's)
+        section_end();
+        for (const auto& [name, ms] : sectionMs)
+            std::printf("d3d12 multiview part %s: %.1f s\n", name.c_str(), ms / 1000);
+        std::printf("d3d12 multiview parts: %s took %.1f s\n", part ? part : "every part",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    };
     {  // (this process's own log, its id in the name: copies run at once never count each other's lines)
         wchar_t lp[MAX_PATH];
         const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_LOG", lp, MAX_PATH);
@@ -69,44 +126,52 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             SetEnvironmentVariableW(L"SIM_QVFR_LOG", own.c_str());
         }
     }
-    simqvfr::log_async(false);  // (every line in the test's log, also when a check ends the run)
+    simqvfr::log_async(false);                 // (every line in the test's log, also when a check ends the run)
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // (every printed line out, also when the run ends abruptly)
     install_crash_print();
-    logic_checks();
-    post_logic_checks();
-    dlss_logic_checks();
-    focus_quality_logic_checks();
-    validate_logic_checks();
-    vram_logic_checks();
-    doubling_logic_checks();
-    focus_aa_logic_checks();
-    focus_aa_mv_checks();
-    msaa_patch_checks();
-    msaa_resolve_again_checks();
-    focus_aa_strict_checks();
-    carried_state_checks();
-    state_book_checks();
-    focus_aa_jitter_checks();
-    focus_quality_jitter_checks();
-    focus_aa_offset_jitter_checks();
-    focus_aa_pick_checks();
-    fsr_smoke_checks();
-    placement_checks();
-    root_checks();
-    leave_out_logic_checks();
-    sky_eye_logic_checks();
+    if (section("logic")) {
+        logic_checks();
+        post_logic_checks();
+        dlss_logic_checks();
+        focus_quality_logic_checks();
+        validate_logic_checks();
+        vram_logic_checks();
+        doubling_logic_checks();
+        focus_aa_logic_checks();
+        focus_aa_mv_checks();
+        msaa_patch_checks();
+        msaa_resolve_again_checks();
+        focus_aa_strict_checks();
+        carried_state_checks();
+        state_book_checks();
+        focus_aa_jitter_checks();
+        focus_quality_jitter_checks();
+        focus_aa_offset_jitter_checks();
+        focus_aa_pick_checks();
+        fsr_smoke_checks();
+        placement_checks();
+        root_checks();
+        leave_out_logic_checks();
+        sky_eye_logic_checks();
+    }
     if (!dxil::dxc_load().compiler) {
         std::puts("note no dxcompiler.dll (SIM_QVFR_DXC_DIR or the Windows SDK): the service run skipped");
+        times();
         return test_result();
     }
-    signature_checks();
-    live_declared_checks();
-    mask_cache_checks();
-    mask_logic_checks();
-    ghost_logic_checks();
-    ghost_depth_checks();
-    service_checks();
-    {  // With ace_multiview_focus_upscale=0 the gate isn't run (nor its lines said). Control: the key on.
+    if (section("logic")) {
+        signature_checks();
+        live_declared_checks();
+        mask_cache_checks();
+        mask_logic_checks();
+        ghost_logic_checks();
+        ghost_depth_checks();
+    }
+    // (every part but the logic's: the service's device and session, then its sections; each part's process passes
+    // every section's name, so a section in no part is caught)
+    if (!part || std::strcmp(part, "logic") != 0) service_checks();
+    if (section(
+            "service")) {  // With ace_multiview_focus_upscale=0 the gate isn't run (nor its lines said). Control: the key on.
         const int lines0 = log_count("focus upscale: gate:");
         mv::set_focus_quality_keys(false, true, true);
         uint64_t runsOff = 0, runsOn = 0;
@@ -125,6 +190,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     std::error_code gone;  // (this process's own caches: proc_temp)
     std::filesystem::remove_all(proc_temp(L"mv12-twin-cache"), gone);
     std::filesystem::remove_all(proc_temp(L"mv12-mask-cache"), gone);
+    times();
     const int result = test_result();
     // With GPU-based validation on, the process's static teardown faults after every check has passed (the service's
     // device and queues released after the debug layer's own teardown); skipped, the result as it is.
