@@ -100,12 +100,16 @@ bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12
     if (!sp.warp.ready(device)) return false;
     const PictureSettings settings = picture_settings();
     sp.warp.use_sharp(settings.sharp);
+    sp.warp.keep_before(settings.warps && settings.interpolate && settings.fromBefore);
     for (int e = 0; e < 2; ++e)
         if (p.eyeUse[e] >= 0) sp.warp.prepare(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
     sp.flow.set_wanted(settings.flow && settings.warps);
     for (int e = 0; e < 2; ++e)
         if (p.eyeUse[e] >= 0) sp.flow.record(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
     sp.flow.close_list(list);
+    // (dumps written are let go; at most 4 at once: a request asked again before they are out waits for them)
+    sp.dumps.erase(std::remove_if(sp.dumps.begin(), sp.dumps.end(), [](const auto& d) { return d->written(); }),
+                   sp.dumps.end());
     if (p.dump && sp.dumps.size() < 4 && (sp.dumps.empty() || sp.dumps.back()->frame() != p.dumpAt)) {
         sp.dumps.push_back(std::make_unique<Dump>());
         if (sp.dumps.back()->record(device, list, p, p.dumpAt)) {

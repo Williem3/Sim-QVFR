@@ -31,6 +31,8 @@ cbuffer Warp : register(b0) {
     float4 fturn0, fturn1, fturn2;  // the eye's frame -> the focus view's (rows)
 #ifdef SQVFR_PACED_D3D12
     float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
+    float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
+    float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
 #endif
 };
 // push_ps, one view.
@@ -59,6 +61,11 @@ Texture2D<float2> flowIn : register(t11);      // flow_cs's map: the push over t
 Texture2D<float> wantIn : register(t12);       // want_ps's map
 Texture2D<float> gameDepthIn : register(t13);  // warp_ps: the outer view's as the game drew it, without the flow's
 Texture2D<float> gameFocusDepthIn : register(t14);
+#ifdef SQVFR_PACED_D3D12
+Texture2D<float> reactiveIn : register(t15);       // the outer view's reactive mask, over its vectors' texels
+Texture2D<float> focusReactiveIn : register(t16);  // the focus view's
+Texture2DArray<float4> beforeIn : register(t17);   // the frame before's eye, as the warp kept it
+#endif
 RWTexture2D<uint> landOut : register(u0);
 RWTexture2D<float2> flowOut : register(u1);
 SamplerState linearClamp : register(s0);
@@ -229,6 +236,41 @@ float distance_at(float2 q) {
 // The eye's image at pixel `at` of the eye, kept inside it by the caller.
 float4 colour_at(float2 at) { return colorIn.SampleLevel(linearClamp, float3((at + area.xy) * area.zw, 0), 0); }
 float4 read(float2 at) { return colour_at(clamp(at, float2(0.5, 0.5), size.xy - 0.5)); }
+#ifdef SQVFR_PACED_D3D12
+// The frame before's eye at its pixel `at` (Picture Perfect: what frame N uncovered stood there one frame earlier).
+float4 read_before(float2 at) {
+    return beforeIn.SampleLevel(linearClamp, float3((clamp(at, 0.5, size.xy - 0.5) + beforeArea.xy) * beforeArea.zw, 0), 0);
+}
+bool has_before() { return beforeArea.z > 0 && pushInfo.x < 0; }
+// The reactive mask's hold at the eye's pixel x, as the core engine's warp (flags_at): its flags (react.w 1-255, each
+// texel held fully where its byte has one, a one-texel bilinear feather), or its value over the threshold (react.w -1).
+uint mask_byte(Texture2D<float> m, int2 t, int2 last) { return uint(round(saturate(m.Load(int3(clamp(t, 0, last), 0))) * 255)); }
+float bits_hold(Texture2D<float> m, float2 tp, uint bits) {
+    uint2 dims;
+    m.GetDimensions(dims.x, dims.y);
+    int2 last = int2(dims) - 1, i = int2(floor(tp - 0.5));
+    float2 f = tp - 0.5 - floor(tp - 0.5);
+    float h00 = (mask_byte(m, i, last) & bits) ? 1 : 0, h10 = (mask_byte(m, i + int2(1, 0), last) & bits) ? 1 : 0;
+    float h01 = (mask_byte(m, i + int2(0, 1), last) & bits) ? 1 : 0, h11 = (mask_byte(m, i + int2(1, 1), last) & bits) ? 1 : 0;
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+float flags_at(float2 x) {
+    if (react.x <= 0 || react.w == 0) return 0;
+    float2 t = tangents(x), uv = uv_in(outerTan, t), fuv;
+    float fw = react.y > 0 ? focus_weight(t, fuv) : 0;
+    uint2 fd;
+    focusReactiveIn.GetDimensions(fd.x, fd.y);
+    float2 ftp = fuv * float2(fd) + jit.zw * float2(fd) / max(focus.zw, 1);  // (its own size: the focus maps may be reduced)
+    if (react.w > 0) {
+        uint bits = uint(react.w);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * size.zw + jit.xy, bits) : 0;
+        return fw > 0 ? lerp(h, bits_hold(focusReactiveIn, ftp, bits), fw) : h;
+    }
+    float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
+    if (fw > 0) r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, ftp / float2(fd), 0), fw);
+    return r > react.z ? saturate(r) : 0;
+}
+#endif
 // Catmull-Rom in five bilinear reads, held to the four pixels around: a bilinear read between two pixels blurs them, and
 // every other frame blurred shows as a flicker of the detail.
 float4 read_sharp(float2 at) {
@@ -334,6 +376,14 @@ float nearest_at(float2 q) {
 // moved on; where that reads the nearer one, its neighbour behind that one's way, or as far along as it reads the
 // background. Frame N has nothing that shows it there.
 float4 background(float2 q, float2 f, float2 n, float d) {
+#ifdef SQVFR_PACED_D3D12
+    // Picture Perfect: the background moved back from frame N stood in the frame before where its whole vector says;
+    // what frame N's nearer surface hid there, the frame before showed.
+    [branch] if (has_before()) {
+        float2 b = q - f + f / -pushInfo.x;
+        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+    }
+#endif
     float2 way = n - f;
     float2 p[5] = {q - f, q - f - way, q - f - way * 1.35, q - f * 0.66, q - f * 0.33};
     [unroll] for (int k = 0; k < 5; ++k) {
@@ -645,6 +695,10 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 fuv;
     int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
     float4 edge;
+#ifdef SQVFR_PACED_D3D12
+    float rq = flags_at(q);  // (the reactive mask: held fully, frame N's own pixel)
+    if (rq >= 1) return read(q);
+#endif
     if (layered(view, q, edge)) return edge;
     float2 fq = push(q);
     if (length(fq) < kStill) return read(q);
@@ -670,10 +724,22 @@ float4 warp_ps(float4 pos : SV_Position) : SV_Target0 {
         blend = max(unsettled, apart * farther);
     }
     blend = max(blend, max(mismatch(q, fq), mismatch(p, fp)));
+#ifdef SQVFR_PACED_D3D12
+    blend = max(blend, max(rq, flags_at(p)));  // (the reactive mask here or where the pixel came from: frame N's own)
+    // Picture Perfect: content from outside frame N's picture was inside the frame before's, a whole vector on.
+    [branch] if (has_before() && (any(p < 0) || any(p > size.xy))) {
+        float2 b = p + fp / -pushInfo.x;
+        if (all(b >= 0.5) && all(b <= size.xy - 0.5)) return read_before(b);
+    }
+#endif
     float4 c = blend < 1 ? read_sharp(p) : read(q);
     if (blend > 0 && blend < 1) c = lerp(c, read(q), blend);
     return c;
 }
+#ifdef SQVFR_PACED_D3D12
+// Frame N's eye kept as it is, for the next frame's Picture Perfect.
+float4 keep_ps(float4 pos : SV_Position) : SV_Target0 { return read(pos.xy); }
+#endif
 )hlsl";
 
 }  // namespace simqvfr::layer::framegen_paced::warp

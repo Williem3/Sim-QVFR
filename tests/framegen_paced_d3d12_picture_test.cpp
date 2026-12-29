@@ -33,6 +33,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../src/games/ace/game.h"
@@ -354,8 +355,13 @@ class FakeMod final : public simqvfr::games::GameAdapter {
         out.height = out.viewHeight = h;
         out.depthTerms[1] = 0.015;
         out.fresh = fresh;
+        out.reactive12 = reactive[view].Get();  // (null unless a scene gives one)
+        out.reactiveState = (int)D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        out.reactiveBits = reactiveBits;
         return true;
     }
+    ComPtr<ID3D12Resource> reactive[2];
+    int reactiveBits = 0;
 };
 FakeMod mod;
 
@@ -940,6 +946,51 @@ void dump() {
          "buffers the GPU never filled written, or a sent dump not written");
 }
 
+// framegen_paced_d3d12_reactive: the mod's reactive mask through the hand-over into the warp's input (copied into a
+// slot like its vectors, the mod's own texture), with its bits. Control: the switch off hands none.
+void reactive_handover() {
+    printf(" the reactive mask handed over\n");
+    simqvfr::layer::game = &mod;
+    for (int e = 0; e < 2; ++e)
+        mod.reactive[e] = texture(32, 24, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    mod.reactiveBits = 0x01;
+    const auto run = [&](bool on, int& bits) {
+        fg::PictureSettings ps = fg::picture_settings();
+        ps.reactive = on;
+        fg::set_picture_settings(ps);
+        fg::SessionPicture sp;
+        Output o;
+        ID3D12Resource* mask = nullptr;
+        fg::Why why;
+        {
+            fg::FramePicture first;
+            take(sp, o, 0, 1000, first);
+            fg::FramePicture p;
+            why = take(sp, o, 1, 2000, p);
+            mask = p.eye[0].outer.reactive;
+            bits = p.eye[0].outer.reactiveBits;
+        }
+        idle();
+        fg::release_picture(sp);
+        return std::make_pair(why, mask != nullptr);
+    };
+    int bitsOn = 0, bitsOff = 0;
+    const auto [whyOn, maskOn] = run(true, bitsOn);
+    const auto [whyOff, maskOff] = run(false, bitsOff);
+    fg::PictureSettings ps = fg::picture_settings();
+    ps.reactive = true;
+    fg::set_picture_settings(ps);
+    gate("reactive_handover", whyOn == fg::Why::Complete && maskOn && bitsOn == 0x01 && debug_errors() == 0,
+         std::string("frame=") + fg::why_text(whyOn) + " mask_in=" + n(maskOn) + " bits=" + std::to_string(bitsOn),
+         "the mod's reactive mask not handed to the warp");
+    control("reactive_handover", whyOff == fg::Why::Complete && !maskOff,
+            std::string("the switch off: frame=") + fg::why_text(whyOff) + " mask_in=" + n(maskOff));
+    for (int e = 0; e < 2; ++e) mod.reactive[e].Reset();
+    mod.reactiveBits = 0;
+    simqvfr::layer::game = nullptr;
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -974,5 +1025,6 @@ int SIM_QVFR_TEST_MAIN() {
     open_reservation_and_reuse();
     release_waits();
     sizes_in_flight();
+    reactive_handover();
     return test_result();
 }

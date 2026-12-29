@@ -114,6 +114,8 @@ bool Dump::record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const F
                   s.outer.w, s.outer.h);
         ok &= add(device, list, (eye + "_outer_depth").c_str(), s.outer.depth, s.outer.depthState, 0, 0, 0, s.outer.w,
                   s.outer.h);
+        ok &= add(device, list, (eye + "_outer_reactive").c_str(), s.outer.reactive, s.outer.reactiveState, 0, 0, 0,
+                  s.outer.w, s.outer.h);
         if (!s.hasFocus) continue;
         describe(text_, eye + " focus", s.focus);
         ok &= add(device, list, (eye + "_focus_vectors").c_str(), s.focus.motion, s.focus.motionState, 0, 0, 0,

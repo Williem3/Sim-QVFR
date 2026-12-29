@@ -350,6 +350,10 @@ struct LiveSettings {
     bool fgDisocclusionBg = true;      // [experiment] framegen_disocclusion_bg (live)
     int fgMode = 0;                    // [experiment] framegen_mode (live; framegen_warp.h FramegenMode)
     bool fgPacedThin = true;           // [experiment] framegen_paced_d3d12_thin (live; the D3D12 paced warp)
+    bool fgPacedReactive = true;       // [experiment] framegen_paced_d3d12_reactive (live)
+    bool fgPacedFromBefore = true;     // [experiment] framegen_paced_d3d12_from_before (live)
+    uint64_t fgPacedDump = 0;          // [experiment] framegen_paced_dump (live: a new value dumps the next frames)
+    uint32_t fgPacedDumpCount = 1;     // [experiment] framegen_paced_dump_count (1-4)
     int fgHeadRemoval = 1;             // [experiment] framegen_head_removal (live; framegen_warp.h warp_head_removal_of)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
