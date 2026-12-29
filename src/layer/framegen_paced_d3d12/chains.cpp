@@ -195,8 +195,14 @@ bool destroy_swapchain(XrSwapchain chain, XrResult& result) {
         now = g.faults.buryAtOnce;  // the planted defect: destroyed below while a frame may still show it
     }
     if (!s->thread.joinable()) {
-        s->ours.close();
-        bury(*s, g.api, true);
+        // Once the session's end has begun (xrEndSession), within its one limit; a chain still copied into is kept.
+        if (s->endUntilNs) {
+            if (!s->ours.close_within(end_left(*s, 2000))) s->endKeep = true;
+            bury(*s, g.api, true, true);
+        } else {
+            s->ours.close();
+            bury(*s, g.api, true);
+        }
     } else if (now) {
         bury(*s, g.api, true);
     }

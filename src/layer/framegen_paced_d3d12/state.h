@@ -67,6 +67,7 @@ struct Chain {
     int heldIndex = -1;   // a runtime image acquired and not released yet (its wait timed out, or another's did)
     bool heldWaited = false;
     int notReadyRow = 0;   // refreshes in a row its runtime image was not ready
+    bool keptAtEnd = false;  // kept at the session's end: our queue still copied into it (never destroyed below)
     bool givenUp = false;  // ... so many that it is only looked at, no longer waited for
 };
 using ChainPtr = std::shared_ptr<Chain>;

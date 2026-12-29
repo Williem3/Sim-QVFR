@@ -30,6 +30,7 @@ class OurQueue {
     ID3D12GraphicsCommandList* begin();
     uint64_t submit();
     uint64_t done() const { return fence_ ? fence_->GetCompletedValue() : UINT64_MAX; }
+    uint64_t sent() const { return value_; }  // the last value a submission will signal
     bool wait(uint64_t value, DWORD ms);  // on the CPU, any thread
     // A finished submission's times: when it was sent off (clock_ns), how late it started, how long it ran. False: none.
     bool take(int64_t& atNs, int64_t& delayNs, int64_t& gpuNs);
