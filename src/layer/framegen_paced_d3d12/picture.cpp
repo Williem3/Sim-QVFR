@@ -123,11 +123,11 @@ bool faultInCopyForTests = false;  // (the tests: a fault while the copies are r
 // The control's textures "let go at once": kept here instead, so the test never reads freed memory, and counted.
 std::vector<ComPtr<ID3D12Resource>> droppedForTests;
 
-void gather(const Kept& kept, Gathered& g) {
-    g.layer = game ? composed_layer(kept, g.eyes) : -1;
-    if (g.layer < 0) return;
-    for (int view = 0; view < (g.eyes.focus ? 4 : 2); ++view) {
-        Handed& h = g.views[view];
+void gather(const Kept& kept, Gathered& mod) {
+    mod.layer = game ? composed_layer(kept, mod.eyes) : -1;
+    if (mod.layer < 0) return;
+    for (int view = 0; view < (mod.eyes.focus ? 4 : 2); ++view) {
+        Handed& h = mod.views[view];
         h.got = game->framegen_view(view, h.v);
         if (!h.got) continue;
         if (h.v.motion12) h.desc[0] = h.v.motion12->GetDesc();
@@ -204,16 +204,16 @@ Why view_of(SessionPicture& sp, FramePicture& out, Plan& plan, ID3D12Fence* ours
 }
 
 // One eye of the game's frame: the composed image, the views' vectors, this frame's pose and the one before's.
-Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const Gathered& g,
+Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& layer, const Gathered& mod,
              const std::vector<PictureUse>& uses, XrTime time, ID3D12Fence* ours, FramePicture& out, Plan& plan) {
     const XrCompositionLayerProjectionView& v = layer.views[e];
     Why why = Why::Complete;
     const int use = eye_use(sp, v.subImage, uses, why);
     if (use < 0) return why;
-    const EyeRecord now = record_of(v, layer.space, g.eyes, e, time);
+    const EyeRecord now = record_of(v, layer.space, mod.eyes, e, time);
     const EyeRecord before = std::exchange(sp.record[e], now);
 
-    const Handed &outer = g.views[e], &focus = g.views[2 + e];
+    const Handed &outer = mod.views[e], &focus = mod.views[2 + e];
     if (!outer.got || !outer.v.width || !outer.v.height) return Why::NoVectors;
     if (!outer.v.fresh) return Why::NotFresh;
     if (!before.time || before.time != sp.lastTime || before.space != now.space) return Why::FirstFrame;
@@ -249,7 +249,7 @@ Why take_eye(SessionPicture& sp, int e, const XrCompositionLayerProjection& laye
     std::memcpy(to.focus.prevTan, before.focusTan, sizeof(to.focus.prevTan));
     std::memcpy(to.focus.turn, now.focusTurn, sizeof(to.focus.turn));
     std::memcpy(to.focus.prevTurn, before.focusTurn, sizeof(to.focus.prevTurn));
-    to.feather = g.eyes.feather;
+    to.feather = mod.eyes.feather;
     return Why::Complete;
 }
 
@@ -558,23 +558,23 @@ FramePicture::~FramePicture() {
 
 Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
                    const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out) {
-    Gathered g;
-    if (!gatherUnderLock) gather(kept, g);  // (quad.mutex, the mod's call, its textures: before sp.m, never with it)
+    Gathered mod;
+    if (!gatherUnderLock) gather(kept, mod);  // (quad.mutex, the mod's call, its textures: before sp.m, never with it)
     std::unique_lock lock(sp.m);
-    if (gatherUnderLock) gather(kept, g);
+    if (gatherUnderLock) gather(kept, mod);
     ++sp.counts.frames;
     out.ours = ours;
     Why why = Why::NoComposedEyes;
     Plan plan;
-    if (g.layer >= 0) {
-        out.layer = g.layer;
-        const XrCompositionLayerProjection& l = kept.layers[g.layer].projection;
+    if (mod.layer >= 0) {
+        out.layer = mod.layer;
+        const XrCompositionLayerProjection& l = kept.layers[mod.layer].projection;
         out.useViews.assign(uses.size(), 0);
         kept.each_chain([&](XrSwapchain h) {
             for (size_t i = 0; i < uses.size(); ++i) out.useViews[i] += uses[i].chain->h == h;
         });
-        const Why eye[2] = {take_eye(sp, 0, l, g, uses, time, ours, out, plan),
-                            take_eye(sp, 1, l, g, uses, time, ours, out, plan)};
+        const Why eye[2] = {take_eye(sp, 0, l, mod, uses, time, ours, out, plan),
+                            take_eye(sp, 1, l, mod, uses, time, ours, out, plan)};
         why = input_of_why(eye[1]) > input_of_why(eye[0]) ? eye[1] : eye[0];
         for (int e = 0; e < 2; ++e) out.place[e] = l.views[e].pose.position;
     }
