@@ -9,6 +9,7 @@
 #include "engine/multiview/pipelines.h"
 #include "engine/multiview/focus_textures.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/live_mirror.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
 
@@ -198,7 +199,10 @@ void STDMETHODCALLTYPE copyRegionHook(List* l, const D3D12_TEXTURE_COPY_LOCATION
             ReleaseSRWLockExclusive(&copyCensusLock);
         }
     }
-    if (!liveSkip) copyRegionOriginal(l, dst, liveX, liveY, z, src, liveBox);
+    // (live eyes: the game's mirror copy of a submitted image replaced by our stretch of the region)
+    const bool mirrored = !liveSkip && !ownCalls && opts.liveEyes && dst && src && dst->pResource && src->pResource &&
+                          live_mirror_copy(l, state_of(l), dst, x, y, z, src, box);
+    if (!liveSkip && !mirrored) copyRegionOriginal(l, dst, liveX, liveY, z, src, liveBox);
     if (!ownCalls && opts.liveEyes) {
         ListState& ls = state_of(l);
         if (ls.liveEyeTex) live_eye_tex_clear(l, ls);

@@ -12,5 +12,7 @@ void live_dispatch_gate(Run& r, const mv::Geometry& g, const std::function<int(c
 void live_whole_gate(Run& r, const mv::Geometry& g, const std::function<int(const char*)>& errors);
 void live_copy_gate(Run& r, const mv::Geometry& g,
                     const std::function<int(const char*)>& errors);  // (live_copy_holds.cpp)
+void live_mirror_gate(Run& r, const mv::Geometry& g,
+                      const std::function<int(const char*)>& errors);  // (live_mirror.cpp)
 
 }  // namespace mv12test

@@ -40,11 +40,13 @@ enum Site {
     kSiteFocusCopy,     // focus_copy: a focus view out of slice 1 (through our depth stage)
     kSiteMirror,        // barrierHook: a transition mirrored to slice 1
     kSiteSliceFill,     // fill_slice1: a stale slice 1 filled from its lineage's (copy or resolve)
+    kSiteLiveMirror,    // live_mirror_copy: the live region stretched into the game's mirror copy
     kSites
 };
 const char* const kSiteNames[kSites] = {
     "slice copy", "slice resolve",     "narrowed CopyResource", "debug copy", "veil resample",    "remade view",
-    "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier", "slice fill"};
+    "hand-back",  "hand-back texture", "slice probe",           "focus copy", "mirrored barrier", "slice fill",
+    "live mirror"};
 // (the ghost probe's audit of our slice-0 writes: the sites above, then our clears that write a room whole on purpose)
 enum AuditSite : int { kAuditRectWhole = kSites, kAuditDsvWhole, kAuditUavWhole, kAuditWholeClear, kAuditSites };
 const char* const kAuditNames[static_cast<int>(kAuditSites) - static_cast<int>(kSites)] = {
@@ -97,7 +99,8 @@ enum VramWhat : uint32_t {
     kVramMask,
     kVramDisplayTail,
     kVramCull,
-    kVramFramegen
+    kVramFramegen,
+    kVramLiveMirror
 };
 constexpr const char* kVramNames[] = {"a room texture's second slice",
                                       "a veil texture",
@@ -113,7 +116,8 @@ constexpr const char* kVramNames[] = {"a room texture's second slice",
                                       "a focus screen mask texture",
                                       "a display tail texture",
                                       "focus culling's buffers",
-                                      "a frame generation input texture"};
+                                      "a frame generation input texture",
+                                      "the live mirror's textures"};
 
 // Bytes of ours let go (or a creation that failed): out of the count, never below 0 (what was made with the guard off
 // was never counted).

@@ -331,7 +331,7 @@ std::string vram_footprint() {
                     std::to_string(roomsLive.load()) + " rooms, " + mb(roomBytes.load()) + " MB both slices)";
     // (by VramWhat: counted while alive; the others as made)
     constexpr bool kAlive[] = {true, true,  false, false, true, true, false, false,
-                               true, false, true,  true,  true, true, true};
+                               true, false, true,  true,  true, true, true, true};
     static_assert(sizeof(kAlive) == sizeof(kVramNames) / sizeof(kVramNames[0]));
     for (uint32_t w = 0; w <= kVramCull; ++w) {
         if (w == kVramRoom || !vramMade[w].load()) continue;

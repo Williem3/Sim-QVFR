@@ -11,6 +11,7 @@
 #include "engine/multiview/live_eyes.h"
 #include "engine/multiview/live_consts.h"
 #include "engine/multiview/live_passes.h"
+#include "engine/multiview/live_mirror.h"
 #include "engine/multiview/shadow_dump.h"
 #include "engine/multiview/list_hooks.h"
 #include "engine/multiview/census.h"
@@ -292,6 +293,7 @@ std::atomic<bool> liveReadFix{true};
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): the focus twins' screen-tile lookups at the live share
 // (row 15.xy; 0: at the launch layout, as before that fix).
 std::atomic<bool> liveTileFix{true};
+int liveMirrorFixSaid = -1;  // ([experiment] ace_multiview_live_mirror_fix: its in-force line on each change)
 constexpr uint64_t kTileSummaryFrames = 600;  // (the screen-tile summary line looked at every 600 frames)
 
 void frame(const Geometry& given) {
@@ -430,6 +432,12 @@ void frame(const Geometry& given) {
         readFixSaid = readFix ? 1 : 0;
         logf("d3d12 multiview: live read fix: in force: %s (ace_multiview_live_read_fix=%d, read live)",
              readFix ? "on" : "off", readFixSaid);
+    }
+    if (const bool mirrorFix = liveMirrorFix.load(std::memory_order_relaxed);
+        static_cast<int>(mirrorFix) != liveMirrorFixSaid) {
+        liveMirrorFixSaid = mirrorFix ? 1 : 0;
+        logf("d3d12 multiview: live mirror fix: in force: %s (ace_multiview_live_mirror_fix=%d, read live)",
+             mirrorFix ? "on" : "off", liveMirrorFixSaid);
     }
     const bool tileFix = liveTileFix.load(std::memory_order_relaxed);
     // (row 14: the eye's launch and live sizes in pixels, x then y; all 0 at the launch size or with the key off)

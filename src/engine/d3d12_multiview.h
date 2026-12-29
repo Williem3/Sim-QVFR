@@ -890,6 +890,14 @@ void set_live_mask_fix(bool on);
 // by an index (dxil Options::screenReads: water, glass) land at the launch coordinates, as before that fix (no twin
 // made again). "d3d12 multiview: live read fix: in force: ..." once a frame has used it.
 void set_live_read_fix(bool on);
+// [experiment] ace_multiview_live_mirror_fix (live, 1 by default): while the eyes are live, the game's whole copy of a
+// submitted swapchain image into a texture of its size (the desktop mirror) is replaced by a pass of ours that stretches
+// the live region over the whole; 0: the game's copy as given. "d3d12 multiview: live mirror fix: ..." lines
+// (live_mirror.cpp; "in force" on each change).
+void set_live_mirror_fix(bool on);
+// (the tests) the mirror passes drawn so far; the control: our compute state left bound after the pass.
+uint64_t live_mirror_draws();
+void live_mirror_keep_state_for_tests(bool on);
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.
