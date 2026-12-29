@@ -365,7 +365,6 @@ bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, R
 bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, const Plan& plan,
                    Reserved& r) {
     SessionPicture::GameList& gl = sp.gameLists[r.list];
-    if (faultInCopyForTests) *static_cast<volatile int*>(nullptr) = 0;
     if (!gameQueue) return false;
     if (!gl.allocator &&
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&gl.allocator))))
@@ -379,6 +378,8 @@ bool record_copies(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
         return false;
     }
     std::vector<D3D12_RESOURCE_BARRIER> to, back;
+    // (the tests' fault where a mod's texture would cause one: the list open, recording)
+    if (faultInCopyForTests) *static_cast<volatile int*>(nullptr) = 0;
     for (int i = 0; i < plan.count; ++i) {
         const CopyJob& j = plan.jobs[i];
         ComPtr<ID3D12Resource>& t = j.which ? r.slot->views[j.view].depth : r.slot->views[j.view].motion;
