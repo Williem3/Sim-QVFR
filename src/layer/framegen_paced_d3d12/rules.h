@@ -85,4 +85,12 @@ inline int free_stand_in(const std::vector<StandIn>& images, uint64_t ourDone, b
     return -1;
 }
 
+// A frame shown this many slots or more past its due one (after a stall of the presenter or the game) is shown as
+// drawn: its vectors tell where things went in the step before it, not where they are now. At 2x that is two of the
+// game's frames missed; one missed still moves it a whole step on.
+inline constexpr int64_t kMovePastLimit = 5;
+inline bool may_move(int64_t slotsPastDue) {
+    return slotsPastDue < kMovePastLimit;
+}
+
 }  // namespace simqvfr::layer::framegen_paced_d3d12

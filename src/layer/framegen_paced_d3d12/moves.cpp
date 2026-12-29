@@ -246,12 +246,13 @@ void log_picture(SessionPicture& sp, double seconds) {
         "framegen paced d3d12: picture, %.1f s: game frames %llu, inputs complete %llu (leased %llu, copied %llu, "
         "copies not made %llu); ring entries (3 a view%s): none free %llu, past a leased one %llu, written again "
         "before the lease %llu; generated %llu (%llu moved back), eyes drawn %llu, not "
-        "drawn %llu, backed off %llu; warp %.2f ms GPU a submission (%llu); %s (last frame: %s); not complete: %s; "
+        "drawn %llu, backed off %llu; copy slots lost to a fault %llu; warp %.2f ms GPU a submission (%llu); %s (last "
+        "frame: %s); not complete: %s; "
         "%.1f MB",
         seconds, (U)(n.frames - b.frames), (U)(n.ready - b.ready), (U)(n.leased - b.leased), (U)(n.copied - b.copied),
         (U)(n.copyFailed - b.copyFailed), picture_settings().interpolate ? ", Picture Perfect holds two" : "",
         (U)noneFree, (U)skipped, (U)rewritten, (U)(n.generated - b.generated), (U)(n.back - b.back),
-        (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), (U)(n.backoffs - b.backoffs),
+        (U)(n.drawn - b.drawn), (U)(n.failed - b.failed), (U)(n.backoffs - b.backoffs), (U)n.lostToFault,
         subs ? (n.warpGpuMs - b.warpGpuMs) / (double)subs : 0.0, (U)subs, sp.ready ? "armed" : input_text(sp.missing),
         why_text(sp.why), whys.empty() ? "none" : whys.c_str(), (double)w.bytes / 1e6);
 }
@@ -266,6 +267,7 @@ void release_picture(SessionPicture& sp) {
     for (std::shared_ptr<CopySlot>& s : sp.slots) s.reset();
     for (SessionPicture::GameList& l : sp.gameLists) l = {};
     sp.gameList.Reset();
+    sp.retired.clear();  // (our queue and the game's are idle at the session's end)
     sp.copyFence.Reset();
     sp.copyValue = 0;
     sp.dump.reset();

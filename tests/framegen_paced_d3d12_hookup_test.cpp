@@ -275,12 +275,13 @@ struct Run {
     int shortAt = 0;  // memory short from this frame (a new swapchain finds no room)
     int crashAt = 0;  // the mod's view call faults at this frame
     bool slowEnd = false;  // the game's queue held up 300 ms before the last frame's copies
+    int stallAt = 0;       // the runtime's xrWaitFrame holds the presenter 1 s from this frame
     fg::Faults faults;
 };
 struct Seen {
     std::vector<FakeXr12::Shown> shown;
     int errors = 0, debug = 0, chainErrors = 0, frames = 0;
-    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0;
+    int64_t offNs = 0, onNs = 0, resizeNs = 0, shortNs = 0, crashNs = 0, stallNs = 0;
     uint64_t warpBytesOff = 0;  // the warp's textures shortly before the picture is on again
     int64_t frameMaxAfterCrashNs = 0;
     bool broken = false, lockHeld = false;
@@ -466,6 +467,10 @@ Seen play(const Run& r) {
     ps.warps = r.warps;
     ps.interpolate = r.warps && r.interpolate;
     fg::set_picture_settings(ps);
+    fg::Settings on;
+    on.on = true;
+    on.trace = true;  // the picture trace for the odd ones out
+    fg::set_settings(on);
     mod->vectors = r.vectors;
     debug_errors();
     Seen seen;
@@ -499,6 +504,15 @@ Seen play(const Run& r) {
             player.small_chain();
             seen.shortNs = steady_ns();
         }
+        if (r.stallAt && k == r.stallAt) {  // the presenter held in the runtime for a second, the game with it
+            fakeXr->frames.hang = true;
+            FakeXr12* x = fakeXr;
+            std::thread([x] {
+                Sleep(1000);
+                x->frames.release();
+            }).detach();
+            seen.stallNs = steady_ns();
+        }
         if (r.crashAt && k == r.crashAt) {
             mod->crashOnce = true;
             seen.crashNs = steady_ns();
@@ -529,6 +543,7 @@ Seen play(const Run& r) {
 // The refreshes' bars: as drawn (16 + 8k), moved on by half a step (+ 4), anything else; repeats and steps back.
 struct Bars {
     int refreshes = 0, drawn = 0, moved = 0, other = 0, repeats = 0, back = 0, poses = 0;
+    std::vector<int64_t> odd;  // the display times of the refreshes elsewhere
     std::string text() const {
         return "refreshes " + n(refreshes) + ": as drawn " + n(drawn) + ", moved on half a step " + n(moved) +
                ", elsewhere " + n(other) + ", repeated " + n(repeats) + ", back " + n(back) +
@@ -553,7 +568,16 @@ Bars bars(const Seen& s, int64_t fromNs = 0, int64_t toNs = 0, int skip = 6) {
         ++b.refreshes;
         // Moved on: half a step, give or take a texel (the share follows the game's real step: 0.35 to 0.65).
         const int off = ((edge - kX0) % kStep + kStep) % kStep;
-        ++(off == 0 ? b.drawn : off >= kStep / 2 - 1 && off <= kStep / 2 + 1 ? b.moved : b.other);
+        if (off == 0) {
+            ++b.drawn;
+        } else if (off >= kStep / 2 - 1 && off <= kStep / 2 + 1) {
+            ++b.moved;
+        } else {
+            ++b.other;
+            b.odd.push_back(sh.time);
+            std::printf("  elsewhere: the refresh for %lld, the bar at %d (%d past a frame's own place)\n",
+                        (long long)sh.time, edge, off);
+        }
         b.repeats += edge == last;
         b.back += last >= 0 && edge < last;
         b.poses += sh.poseX > -kEyeX + 0.0005f || sh.poseX < -kEyeX - 0.0005f;
@@ -572,6 +596,16 @@ void moving() {
     Run r;
     const Seen s = play(r);
     const Bars b = bars(s);
+    for (const int64_t t : b.odd) {  // the engine's own account of each odd one out
+        const std::string key = "refresh for " + std::to_string(t) + ",";
+        for (size_t at = 0; (at = s.log.find(key, at)) != std::string::npos; at += key.size()) {
+            const size_t from = s.log.rfind('\n', at) + 1, to = s.log.find('\n', at);
+            std::printf("  log: %s\n", s.log.substr(from, to - from).c_str());
+            const size_t next = s.log.find("picture trace: slot", to);  // what came of it
+            if (next != std::string::npos)
+                std::printf("  log: %s\n", s.log.substr(next, s.log.find('\n', next) - next).c_str());
+        }
+    }
     gate("moved_on",
          !s.errors && !s.debug && !s.chainErrors && b.moved * 10 >= b.refreshes * 4 && b.drawn * 10 >= b.refreshes * 4 &&
              !b.other && !b.back && !b.poses,
@@ -689,6 +723,53 @@ void end_with_copies_pending() {
             "let go without waiting for the game's queue: before it passed " + n((int64_t)cBusy));
 }
 
+// The presenter held a second in the runtime: the frame shown after it, far past its due slot, as drawn (not moved on
+// by what its vectors said a second ago); the stall in the log.
+void late_frame() {
+    Run r;
+    r.frames = 60;
+    r.stallAt = 30;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.stallNs, 0, 0);
+    gate("late_frame",
+         !s.errors && !s.debug && !after.other && after.moved > 0 &&
+             count_of(s.log, "5 or more slots past its due one") > 0 &&
+             count_of(s.log, "the presenter or the runtime stalled") > 0,
+         "the presenter held 1 s: after it " + after.text() + "; " + engine_line(s));
+    Run c = r;
+    c.faults.moveAnyLate = true;
+    const Seen k = play(c);
+    const Bars ka = bars(k, k.stallNs, 0, 0);
+    control("late_frame", ka.other > 0, "any lateness moved on: after the stall " + ka.text());
+}
+
+// Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
+void within(const char* scene, int seconds, void (*run)()) {
+    std::atomic<bool> done{false};
+    std::thread t([&] {
+        run();
+        done = true;
+    });
+    for (int i = 0; i < seconds * 10 && !done; ++i) Sleep(100);
+    if (!done) {
+        std::printf("framegen_paced_d3d12_hookup gate %s: hung past %d s -> CHECK\n", scene, seconds);
+        std::fflush(stdout);
+        ExitProcess(1);
+    }
+    t.join();
+}
+
+// A first session that makes the warp (its shaders compiled once a process) and is not judged.
+void warm_up() {
+    Run r;
+    r.frames = 10;
+    const Seen s = play(r);
+    for (const char* key : {"the warp's shaders compiled in", "the warp made on a thread of its own in"}) {  // the split
+        const size_t at = s.log.find(key);
+        if (at != std::string::npos) std::printf("  log: %s\n", s.log.substr(at, s.log.find('\n', at) - at).c_str());
+    }
+}
+
 // Last: its control leaves a game thread blocked for good on the picture's lock.
 void fault_in_the_mod() {
     Run r;
@@ -760,13 +841,15 @@ int SIM_QVFR_TEST_MAIN() {
     LiveSettings on;
     on.fgOn = true;
     fg::wrap_dispatch(runtime, on);
-    moving();
-    picture_perfect();
-    off_and_on();
-    size_live();
-    memory_short_moving();
-    end_with_copies_pending();
-    fault_in_the_mod();
+    within("warm_up", 60, warm_up);
+    within("moved_on", 120, moving);
+    within("picture_perfect", 90, picture_perfect);
+    within("off_and_on_live", 90, off_and_on);
+    within("size_live", 90, size_live);
+    within("memory_short_moving", 90, memory_short_moving);
+    within("session_end_pending", 60, end_with_copies_pending);
+    within("late_frame", 90, late_frame);
+    within("fault_in_the_mod", 120, fault_in_the_mod);
     timeEndPeriod(1);
     return test_result();
 }

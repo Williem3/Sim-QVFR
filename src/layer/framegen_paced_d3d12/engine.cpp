@@ -270,12 +270,13 @@ void log_window(bool always) {
         ms_of(s.copyGpu.max), s.queueDelay.average(), ms_of(s.queueDelay.max), s.begin.average(), ms_of(s.begin.max),
         s.end.average(), ms_of(s.end.max), (U)s.endErrors, (U)s.discarded, (U)s.copyFailed, (U)s.wentBack,
         (U)s.heldBack, (U)s.handedOut, (U)s.gameWaits);
-    if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs)
+    if (s.moved || s.tooLate || s.warpNotReady || s.eyesNotDrawn || s.noInputs || s.pastLimit)
         logf(
             "framegen paced d3d12: pictures: moved on %llu (back %llu); the picture before kept, or the frame shown as "
             "drawn: too late in the refresh %llu, the warp not ready %llu, eyes not drawn %llu, frames without their "
-            "inputs %llu",
-            (U)s.moved, (U)s.movedBack, (U)s.tooLate, (U)s.warpNotReady, (U)s.eyesNotDrawn, (U)s.noInputs);
+            "inputs %llu, too far past their slot %llu",
+            (U)s.moved, (U)s.movedBack, (U)s.tooLate, (U)s.warpNotReady, (U)s.eyesNotDrawn, (U)s.noInputs,
+            (U)s.pastLimit);
     if (g.s)
         logf("framegen paced d3d12: threads: waits on %lu, begins and ends on %lu, images on %lu; lead %d slots",
              g.s->waitThread, g.s->beginThread, g.s->imageThread, g.s->pace.lead());
@@ -411,6 +412,7 @@ void session_gone() {
         std::lock_guard lock(g.m);
         early = g.faults.releaseEarly;
     }
+    if (alone && s->warpBuilder.joinable()) s->warpBuilder.join();  // (its warp is ours to let go below)
     if (alone) {
         // The planted defect is counted where it would free the objects, then waits all the same: freeing objects the
         // GPU still uses would take the test's device with it.
@@ -597,7 +599,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
             logf("framegen paced d3d12: picture: a frame shown as the game drew it, the first for this reason: %s",
                  input_text(input));
     }
-    // The game's queue gets this Signal (and the copies above, with their own) and nothing else.
+    // The game's queue gets this Signal (and the copies above, with their own) and nothing else. take_picture stays
+    // before it: its copies of the mod's textures must be on the game's queue ahead of the Signal that marks the frame
+    // drawn, so a frame the presenter takes (game fence passed) has its inputs copied too.
     f->done = s->gameFence.signal(s->gameQueue.Get());
     ++gameTotal;
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)

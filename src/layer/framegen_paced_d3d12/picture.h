@@ -88,13 +88,17 @@ struct CopySlot {
         Microsoft::WRL::ComPtr<ID3D12Resource> motion, depth;
     } views[4];
     std::atomic<int> frames{0};
-    std::atomic<uint64_t> read{0};
+    std::atomic<uint64_t> read{0};    // our queue's last list that read it
+    std::atomic<uint64_t> copied{0};  // the copy fence's value of the last copy into it
 };
 
 struct PictureCounts {
     uint64_t frames = 0, ready = 0, leased = 0, copied = 0, copyFailed = 0;  // game frames; their inputs
     uint64_t drawn = 0, failed = 0, generated = 0, back = 0;                 // eyes; pictures (moved back)
     uint64_t backoffs = 0;  // times the warp paused for a passing cause
+    uint64_t retired = 0;   // copy textures made again on a size change
+    uint64_t lostToFault = 0;      // copy slots (and their lists) lost to a fault while their copies were recorded
+    uint64_t droppedInFlight = 0;  // (the tests' control: textures let go while their copy still ran)
     uint64_t whys[(int)Why::kCount] = {};                                    // game frames by why (Complete among them)
     double warpGpuMs = 0;                                                    // of the submissions that warped
     uint64_t warpSubmissions = 0;
@@ -128,6 +132,15 @@ struct SessionPicture {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> gameList;
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
     uint64_t copyValue = 0;
+    // A slot's textures made again on a size change: kept until the game queue's last copy into them and our queue's
+    // last read of them have passed.
+    struct Retired {
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        uint64_t copied = 0, read = 0;
+    };
+    std::vector<Retired> retired;
+    int reservedSlot = -1;  // a copy reserved and not settled yet (left so by a fault: that slot is lost)
+    bool slotLost[kCopySlots] = {};
     PictureCounts counts, logged;
     uint64_t noneFreeLogged = 0, skippedLogged = 0, rewrittenLogged = 0;  // mv12's lease counts at the last line
     // The presenter's.
@@ -177,11 +190,17 @@ struct PictureUse {
     int image = 0;
 };
 
-// At the game's xrEndFrame, with no lock of the engine's held: the frame's inputs into `out`. `uses` the frame's
+// At the game's xrEndFrame, with no lock of the engine's held: the frame's inputs into `out`. The mod's framegen_view
+// and every touch of its textures run with no lock of ours held either (a fault there leaves none held for good). `uses` the frame's
 // swapchains as the engine found them; `armed` frame generation is on; `ours` our queue's fence; `gameQueue` for a
 // mod's own textures' copies. Returns what the frame had.
 Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
                    const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out);
+// (the tests) the controls: the mod's framegen_view called with sp.m held, as before; a copy slot's old texture let
+// go at once on a size change, as before.
+void picture_gather_under_lock_for_tests(bool on);
+void picture_retire_for_tests(bool on);
+void picture_fault_in_copy_for_tests(bool on);  // a fault while the copies are recorded (a mod's texture)
 // The history and the inputs forgotten (frame generation off, a session's end, a change of the tracking space).
 void forget_picture(SessionPicture& sp);
 // "Ready": a few frames in a row had their inputs (the warp is worth arming); else why not.

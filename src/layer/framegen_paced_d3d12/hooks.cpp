@@ -22,6 +22,7 @@ PFN_xrDestroyInstance realDestroyInstance = nullptr;
 bool wrapped = false;
 std::atomic<bool> sessionOurs{false};
 PictureSettings pictureStart;  // the launch's framegen_paced_picture (warps: paced) and framegen_paced_dump
+bool traceStart = false;       // the launch's framegen_paced_trace
 
 // Why layer/framegen.h runs the session, null: this engine may.
 const char* refused_before_start(const XrSessionCreateInfo* info) {
@@ -177,6 +178,7 @@ bool wrap_if_selected(Dispatch& d, const wchar_t* ini, const games::GameAdapter*
                       const LiveSettings& settings) {
     if (!selected(ini, adapter)) return false;
     pictureStart = picture_settings_of(ini, static_cast<int>(FramegenMode::Extrapolate));
+    traceStart = GetPrivateProfileIntW(L"experiment", L"framegen_paced_trace", 0, ini) != 0;
     wrap_dispatch(d, settings);
     return true;
 }
@@ -209,6 +211,7 @@ void live(const LiveSettings& settings) {
     if (!wrapped) return;
     Settings s;
     s.on = settings.fgOn;
+    s.trace = traceStart;
     set_settings(s);
     // The picture: the launch's choice, the mode live (framegen_mode=copy: each frame twice even when paced).
     PictureSettings p = pictureStart;

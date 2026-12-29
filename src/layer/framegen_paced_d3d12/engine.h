@@ -51,7 +51,8 @@ struct Api {
 };
 
 struct Settings {
-    bool on = false;  // [experiment] framegen, live
+    bool on = false;     // [experiment] framegen, live
+    bool trace = false;  // [experiment] framegen_paced_trace=1: a line for each refresh of a frame with a picture (off)
 };
 
 // Why the game runs at its own rate (None: each frame of the game shown twice).
@@ -97,6 +98,7 @@ struct Faults {
     bool moveWhenShort = false;     // frames moved on after memory went short
     bool releaseEarly = false;      // the picture's objects let go at the session's end before the game's queue is past them
     bool ignoreBroken = false;      // the picture's lock taken again after an exception in it
+    bool moveAnyLate = false;       // a frame however far past its due slot still moved on
 };
 void set_faults(const Faults& f);
 
