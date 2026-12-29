@@ -362,7 +362,8 @@ float4 background(float2 q, float2 f, float2 n, float d) {
     return read(q - f);
 }
 
-// Where the generated frame's surfaces at q are not just frame N's moved on together: a nearer one drives over q, stands
+)hlsl"
+    R"hlsl(// Where the generated frame's surfaces at q are not just frame N's moved on together: a nearer one drives over q, stands
 // beside a farther one there, or q's own went away and uncovered what is behind. False: one surface.
 bool layered(int view, float2 q, out float4 c) {
     c = float4(0, 0, 0, 0);
