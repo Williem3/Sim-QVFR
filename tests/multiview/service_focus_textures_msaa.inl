@@ -320,6 +320,123 @@
             dropHeld ? 1 : 0, waited, after.samples, after.wrong, dropOk ? "PASS" : "CHECK");
         check(dropOk, "focus textures under MSAA: memory short, the old set let go first, the new one made");
     }
+    // 8 samples: as 2 and 4 (ACE's MSAA 8x).
+    {
+        MsRooms eight = msRooms(8);
+        if (eight.samples)
+            sizes(eight);
+        else
+            std::puts("note 8x MSAA of RGBA32F / D32 not offered here: the 8x sizes skipped");
+    }
+    // A live change of the game's MSAA, 8 -> 4 -> 2 -> 1 -> 8, frames in flight across each switch: the new rooms'
+    // frames submitted while the old rooms' last frames still run (three lists of their own, no wait between), the
+    // old generation let go once the queue is idle (as a game does). Each step's set made at its count, the debug
+    // layer silent, the last set's focus pixels right.
+    {
+        ComPtr<ID3D12CommandAllocator> ca[3];
+        ComPtr<ID3D12GraphicsCommandList> cl[3];
+        for (int i = 0; i < 3; ++i) {
+            r.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca[i]));
+            if (ca[i])
+                r.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca[i].Get(), nullptr,
+                                            IID_PPV_ARGS(&cl[i]));
+            if (cl[i]) cl[i]->Close();
+        }
+        // (one frame on list i, not waited for: msPass's recording)
+        auto passOn = [&](const MsRooms& m, int i) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE mr = m.rtvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                              md = m.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+            ID3D12GraphicsCommandList* l = cl[i].Get();
+            ca[i]->Reset();
+            l->Reset(ca[i].Get(), m.pso.Get());
+            l->OMSetRenderTargets(1, &mr, FALSE, &md);
+            l->ClearRenderTargetView(mr, msClear, 0, nullptr);
+            l->ClearDepthStencilView(md, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            l->SetGraphicsRootSignature(root.Get());
+            const float shift[4] = {};
+            l->SetGraphicsRoot32BitConstants(0, 4, shift, 0);
+            D3D12_VIEWPORT v[2] = {{0, 0, float(kEye), float(kEye), 0, 1},
+                                   {float(kEye), 0, float(kEye), float(kEye), 0, 1}};
+            D3D12_RECT sc[2] = {{0, 0, LONG(kEye), LONG(kEye)}, {LONG(kEye), 0, LONG(kAtlasW), LONG(kEye)}};
+            l->RSSetScissorRects(2, sc);
+            l->RSSetViewports(2, v);
+            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            const D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), sizeof(verts), 8};
+            l->IASetVertexBuffers(0, 1, &vbv);
+            l->DrawInstanced(4, 2, 0, 0);
+            l->Close();
+            ID3D12CommandList* ls[] = {l};
+            r.queue->ExecuteCommandLists(1, ls);
+        };
+        // (1 sample: the rooms single-sample, their views 2D)
+        auto oneRooms = [&]() {
+            MsRooms m;
+            m.samples = 1;
+            D3D12_RESOURCE_DESC md = colour->GetDesc();
+            md.SampleDesc = {1, 0};
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&m.colour));
+            md.Format = DXGI_FORMAT_D32_FLOAT;
+            md.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc,
+                                              IID_PPV_ARGS(&m.depth));
+            D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+            r.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&m.rtvHeap));
+            h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            r.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&m.dsvHeap));
+            D3D12_RENDER_TARGET_VIEW_DESC rv1{};
+            rv1.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            rv1.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            r.device->CreateRenderTargetView(m.colour.Get(), &rv1, m.rtvHeap->GetCPUDescriptorHandleForHeapStart());
+            D3D12_DEPTH_STENCIL_VIEW_DESC dv1{};
+            dv1.Format = DXGI_FORMAT_D32_FLOAT;
+            dv1.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            r.device->CreateDepthStencilView(m.depth.Get(), &dv1, m.dsvHeap->GetCPUDescriptorHandleForHeapStart());
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC mp = pd;
+            mp.SampleDesc = {1, 0};
+            const uint64_t t0 = mv::count(mv::kTwinsMade);
+            r.device->CreateGraphicsPipelineState(&mp, IID_PPV_ARGS(&m.pso));
+            const auto by = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (mv::count(mv::kTwinsMade) == t0 && std::chrono::steady_clock::now() < by)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return m;
+        };
+        const bool listsMade = cl[0] && cl[1] && cl[2];
+        const UINT chain[] = {8, 4, 2, 1, 8};
+        MsRooms old;
+        std::string steps;
+        bool chainOk = listsMade;
+        int stepsRun = 0;
+        for (const UINT n : chain) {
+            MsRooms m = n == 1 ? oneRooms() : msRooms(n);
+            if (!m.samples || !m.colour || !m.depth || !m.pso) {
+                steps += " " + std::to_string(n) + "x:not offered";
+                continue;
+            }
+            for (int f = 0; f < 3 && listsMade; ++f) {  // (the switch's frames, the old rooms' still in flight)
+                mv::frame_from(g, 3.0, 0);
+                passOn(m, f);
+            }
+            r.wait();
+            old = MsRooms{};  // (the old generation let go, the queue idle)
+            ComPtr<ID3D12Resource> t = mv::focus_texture_of(m.colour.Get());
+            const UINT got = t ? t->GetDesc().SampleDesc.Count : 0;
+            const int stepErrors = errors("focus textures under MSAA: a live change with frames in flight");
+            steps += " " + std::to_string(n) + "x:set " + std::to_string(got) + " errors " + std::to_string(stepErrors);
+            chainOk = chainOk && got == n && stepErrors == 0;
+            ++stepsRun;
+            old = std::move(m);
+        }
+        const MsCheck last = old.samples > 1 ? msCheck(old, 3.0) : MsCheck{};
+        chainOk = chainOk && stepsRun >= 4 && (old.samples < 2 || (last.made && last.wrong == 0));
+        std::printf(
+            "d3d12 multiview gate focus-textures msaa live change: 8 -> 4 -> 2 -> 1 -> 8 with frames in flight:%s; the "
+            "last set's pixels wrong=%d -> %s\n",
+            steps.c_str(), last.wrong, chainOk ? "PASS" : "CHECK");
+        check(chainOk, "focus textures under MSAA: a live change of the sample count, frames in flight, no error");
+        old = MsRooms{};
+        mv::frame_from(g, 3.0, 0);
+    }
     // Control: the off switch (the rule before): no focus textures with multisampled rooms, slice 1 capped; and that
     // capped picture through the same pixel check fails it.
     if (four.samples) {

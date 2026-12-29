@@ -1,10 +1,10 @@
 // Part of service_checks() (tests/multiview/service.cpp), read into its body there (#include), not a file to compile on
 // its own. Live eyes in slice-1 mode under the game's MSAA (ace_multiview_live_slice1_msaa, on unless 0): the culling
-// stages' split draws (ExecuteIndirects and a direct draw, never one doubled call) into 2- and 4-sample rooms, the eyes
-// live at two shares. Slice 0 (resolved) against a reference the game draws itself at the region's size (its own
+// stages' split draws (ExecuteIndirects and a direct draw, never one doubled call) into 2-, 4- and 8-sample rooms, the
+// eyes live at two shares. Slice 0 (resolved) against a reference the game draws itself at the region's size (its own
 // viewports and scissors scaled, live periphery off), slice 1 against the launch size's; the off switch the control.
 // (recon: ace/multiview-msaa)
-for (const UINT samples : {2u, 4u}) {
+for (const UINT samples : {2u, 4u, 8u}) {
     D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS qc{DXGI_FORMAT_R32G32B32A32_FLOAT, samples};
     D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS qdepth{DXGI_FORMAT_D32_FLOAT, samples};
     if (FAILED(r.device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &qc, sizeof(qc))) ||
