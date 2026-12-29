@@ -140,14 +140,21 @@ struct Plan {
     int drawHoldPeriods = 0;          // the game's CPU between its begin and its end, in refreshes (x 10: 25 is 2.5)
     int slowEvery = 0, slowMs = 0;    // the game's queue held up so long, every so many frames
     int stallEvery = 0, stallMs = 0;  // our queue held up by the runtime
+    bool twoChains = false;           // a swapchain per eye
+    bool quadOnUnreleased = false;    // and a quad layer on a swapchain the game never released
+    bool acquireEarly = false;        // the next frame's image acquired right after xrEndFrame, before its begin
+    int remakeAt = 0;                 // at this frame the eyes' swapchains are destroyed and made again
+    int restartAt = 0;                // at this frame the session is ended and begun again
+    int offFrom = 0, offFrames = 0;   // the runtime asks for no picture for so many frames from this one
+    int timeoutEvery = 0;             // the runtime's wait on the right eye's image times out every so many
     fg::Faults faults;
 };
 
 // What one run saw.
 struct Seen {
     int errors = 0, violations = 0, chainErrors = 0, debugErrors = 0;
-    int refreshes = 0, pictures = 0, blank = 0, back = 0, twice = 0, frames = 0;
-    int readBeforeDone = 0, mismatches = 0;
+    int refreshes = 0, pictures = 0, blank = 0, back = 0, twice = 0, frames = 0, mixed = 0, pictureAfterOff = 0;
+    int readBeforeDone = 0, inFrame = 0, mismatches = 0, timeouts = 0;
     int64_t imageWaitMaxNs = 0, endSessionNs = 0;
     int gameWaits = 0, gameSignals = 0;
     bool owned = false;
@@ -168,37 +175,20 @@ class Game {
         seen.owned = fg::owns(session_);
         const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
         if (XR_FAILED(runtime.BeginSession(session_, &bi))) return false;
-        XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-        sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
-        sc.width = kW;
-        sc.height = kH;
-        if (XR_FAILED(runtime.CreateSwapchain(session_, &sc, &chain_))) return false;
-        uint32_t count = 0;
-        runtime.EnumerateSwapchainImages(chain_, 0, &count, nullptr);
-        std::vector<XrSwapchainImageD3D12KHR> im(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
-        runtime.EnumerateSwapchainImages(chain_, count, &count,
-                                         reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data()));
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs_));
-        const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        for (uint32_t i = 0; i < count; ++i) {
-            D3D12_CPU_DESCRIPTOR_HANDLE h = rtvs_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += (SIZE_T)i * step;
-            device->CreateRenderTargetView(im[i].texture, nullptr, h);
-            targets_.push_back(h);
-        }
         for (auto& a : allocs_) device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a));
         device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs_[0].Get(), nullptr, IID_PPV_ARGS(&list_));
         list_->Close();
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow_));
-        views_[0] = views_[1] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
-        for (int e = 0; e < 2; ++e) {
-            views_[e].pose.orientation.w = 1;
-            views_[e].subImage.swapchain = chain_;
-            views_[e].subImage.imageRect = {{(int32_t)(e * kW / 2), 0}, {(int32_t)(kW / 2), (int32_t)kH}};
+        if (!make_chains()) return false;
+        if (plan_.quadOnUnreleased) {
+            Chain q;
+            if (!make_chain(q, 16, 16)) return false;
+            quadChain_ = q.h;
+            quad_.space = (XrSpace)(uintptr_t)0x62;
+            quad_.subImage.swapchain = q.h;
+            quad_.subImage.imageRect = {{0, 0}, {16, 16}};
+            quad_.size = {1, 1};
         }
         layer_.space = (XrSpace)(uintptr_t)0x61;
         layer_.viewCount = 2;
@@ -208,32 +198,44 @@ class Game {
 
     // One frame of the game: its record (from xrWaitFrame, maybe on another thread), then begin, draw, end.
     void frame(const XrFrameState& state, Seen& seen) {
+        if (plan_.remakeAt && number == plan_.remakeAt) {
+            wait_value(fence_.Get(), value_);
+            for (Chain& c : chains_) runtime.DestroySwapchain(c.h);
+            if (!make_chains()) ++seen.errors;
+        }
         if (XR_FAILED(runtime.BeginFrame(session_, nullptr))) {
             ++seen.errors;
             return;
         }
         if (began_) began_();
-        uint32_t index = 0;
-        if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index))) {
-            ++seen.errors;
-            return;
+        const bool render = state.shouldRender == XR_TRUE;
+        if (render) {
+            for (Chain& c : chains_) {
+                if (!c.early && !acquire(c, seen)) return;
+                c.early = false;
+                draw(c);
+                runtime.ReleaseSwapchainImage(c.h, nullptr);
+            }
+            ++number;
         }
-        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
-        const auto from = std::chrono::steady_clock::now();
-        runtime.WaitSwapchainImage(chain_, &wi);
-        seen.imageWaitMaxNs = std::max<int64_t>(seen.imageWaitMaxNs, (std::chrono::steady_clock::now() - from).count());
-        seen.readBeforeDone += !fg::stand_in_read_done(chain_, index);
-        draw(index, seen);
-        runtime.ReleaseSwapchainImage(chain_, nullptr);
         if (plan_.drawHoldPeriods) Sleep((DWORD)(plan_.period * plan_.drawHoldPeriods / 10 / 1'000'000));
-        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_)};
+        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_),
+                                                        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_)};
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = state.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        ei.layerCount = 1;
+        ei.layerCount = render ? (plan_.quadOnUnreleased ? 2 : 1) : 0;
         ei.layers = layers;
         if (XR_FAILED(runtime.EndFrame(session_, &ei))) ++seen.errors;
         ++seen.frames;
+        if (plan_.acquireEarly && render)  // the next frame's images, before its wait and begin
+            for (Chain& c : chains_) c.early = acquire(c, seen);
+    }
+
+    void restart() {
+        runtime.EndSession(session_);
+        const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+        runtime.BeginSession(session_, &bi);
     }
 
     void end(Seen& seen) {
@@ -241,7 +243,8 @@ class Game {
         runtime.EndSession(session_);
         seen.endSessionNs = (std::chrono::steady_clock::now() - from).count();
         wait_value(fence_.Get(), value_);
-        runtime.DestroySwapchain(chain_);
+        for (Chain& c : chains_) runtime.DestroySwapchain(c.h);
+        if (quadChain_) runtime.DestroySwapchain(quadChain_);
         runtime.DestroySession(session_);
     }
 
@@ -250,18 +253,82 @@ class Game {
     int number = 0;
 
   private:
+    struct Chain {
+        XrSwapchain h = XR_NULL_HANDLE;
+        ComPtr<ID3D12DescriptorHeap> rtvs;
+        std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> targets;
+        uint32_t index = 0;
+        bool early = false;  // acquired and waited ahead
+    };
+
+    bool make_chain(Chain& c, UINT w, UINT h) {
+        XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sc.sampleCount = sc.faceCount = sc.mipCount = sc.arraySize = 1;
+        sc.width = w;
+        sc.height = h;
+        if (XR_FAILED(runtime.CreateSwapchain(session_, &sc, &c.h))) return false;
+        uint32_t count = 0;
+        runtime.EnumerateSwapchainImages(c.h, 0, &count, nullptr);
+        std::vector<XrSwapchainImageD3D12KHR> im(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+        runtime.EnumerateSwapchainImages(c.h, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(im.data()));
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, count, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c.rtvs));
+        const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        for (uint32_t i = 0; i < count; ++i) {
+            D3D12_CPU_DESCRIPTOR_HANDLE t = c.rtvs->GetCPUDescriptorHandleForHeapStart();
+            t.ptr += (SIZE_T)i * step;
+            device->CreateRenderTargetView(im[i].texture, nullptr, t);
+            c.targets.push_back(t);
+        }
+        return true;
+    }
+    // Both eyes side by side in one swapchain, or one swapchain each.
+    bool make_chains() {
+        chains_.assign(plan_.twoChains ? 2 : 1, Chain{});
+        for (Chain& c : chains_)
+            if (!make_chain(c, plan_.twoChains ? kW / 2 : kW, kH)) return false;
+        for (int e = 0; e < 2; ++e) {
+            views_[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            views_[e].pose.orientation.w = 1;
+            const bool own = plan_.twoChains;
+            views_[e].subImage.swapchain = chains_[own ? e : 0].h;
+            views_[e].subImage.imageRect = {{own ? 0 : (int32_t)(e * kW / 2), 0}, {(int32_t)(kW / 2), (int32_t)kH}};
+        }
+        if (plan_.timeoutEvery) {
+            std::lock_guard lock(fakeXr->m);
+            fakeXr->timeoutChain = chains_.back().h;
+            fakeXr->timeoutEvery = plan_.timeoutEvery;
+        }
+        return true;
+    }
+    bool acquire(Chain& c, Seen& seen) {
+        if (XR_FAILED(runtime.AcquireSwapchainImage(c.h, nullptr, &c.index))) {
+            ++seen.errors;
+            return false;
+        }
+        const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
+        const auto from = std::chrono::steady_clock::now();
+        if (XR_FAILED(runtime.WaitSwapchainImage(c.h, &wi))) ++seen.errors;
+        const int64_t waited = (std::chrono::steady_clock::now() - from).count();
+        if (!plan_.acquireEarly) seen.imageWaitMaxNs = std::max<int64_t>(seen.imageWaitMaxNs, waited);
+        seen.readBeforeDone += !fg::stand_in_read_done(c.h, c.index);
+        seen.inFrame += fg::stand_in_in_frame(c.h, c.index);
+        return true;
+    }
     // The stand-in cleared to the frame's colour on the game's own queue (never through the engine's binding).
-    void draw(uint32_t index, Seen& seen) {
-        const int slot = number % 3;
+    void draw(Chain& c) {
+        const int slot = (int)(value_ % 3);
         wait_value(fence_.Get(), allocValue_[slot]);
         allocs_[slot]->Reset();
         list_->Reset(allocs_[slot].Get(), nullptr);
         const float red = (float)(number % 250 + 1) / 255.0f;
         const float colour[4] = {red, 0.5f, 0.25f, 1};
-        list_->ClearRenderTargetView(targets_[index], colour, 0, nullptr);
+        list_->ClearRenderTargetView(c.targets[c.index], colour, 0, nullptr);
         list_->Close();
         ID3D12CommandList* lists[] = {list_.Get()};
-        if (plan_.slowEvery && number % plan_.slowEvery == plan_.slowEvery - 1) {
+        if (plan_.slowEvery && &c == &chains_.front() && number % plan_.slowEvery == plan_.slowEvery - 1) {
             gameQueue->Wait(slow_.Get(), ++slowValue_);  // the game's own long pass, on its own queue
             ComPtr<ID3D12Fence> f = slow_;
             const uint64_t v = slowValue_;
@@ -274,15 +341,12 @@ class Game {
         gameQueue->ExecuteCommandLists(1, lists);
         gameQueue->Signal(fence_.Get(), ++value_);
         allocValue_[slot] = value_;
-        ++number;
-        (void)seen;
     }
 
     Plan plan_;
     XrSession session_ = XR_NULL_HANDLE;
-    XrSwapchain chain_ = XR_NULL_HANDLE;
-    ComPtr<ID3D12DescriptorHeap> rtvs_;
-    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> targets_;
+    std::vector<Chain> chains_;
+    XrSwapchain quadChain_ = XR_NULL_HANDLE;
     ComPtr<ID3D12CommandAllocator> allocs_[3];
     uint64_t allocValue_[3] = {};
     ComPtr<ID3D12GraphicsCommandList> list_;
@@ -290,22 +354,26 @@ class Game {
     uint64_t value_ = 0, slowValue_ = 0;
     XrCompositionLayerProjectionView views_[2];
     XrCompositionLayerProjection layer_{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
 };
 
-// What the runtime was shown, from the first picture on.
+// What the runtime was shown, from the first picture on. Blank counts only refreshes the runtime asked a picture for.
 void judge(Seen& seen) {
     std::lock_guard lock(fakeXr->m);
     int last = -1, run = 0;
-    bool pictured = false;
+    bool pictured = false, wasOff = false;
     for (const FakeXr12::Shown& s : fakeXr->shown) {
         ++seen.refreshes;
         if (s.layers) pictured = true;
-        if (!pictured) continue;
+        if (!s.render) wasOff = true;
+        if (!pictured || !s.render) continue;
         if (!s.layers) {
             ++seen.blank;
             continue;
         }
         ++seen.pictures;
+        seen.pictureAfterOff += wasOff;
+        if (s.red >= 0 && s.redRight >= 0 && s.red != s.redRight) ++seen.mixed;
         if (s.red < 0) continue;
         if (s.red == last) {
             ++run;
@@ -337,6 +405,12 @@ Seen play(const Plan& p) {
     const int mismatchBefore = in_log("a frame's record does not match");
     if (!p.alternating) {
         for (int i = 0; i < p.frames; ++i) {
+            if (p.restartAt && i == p.restartAt) player.restart();
+            if (p.offFrames && i == p.offFrom) {
+                const int64_t at = fakeXr->frames.slot_now();
+                fakeXr->frames.offFrom = at;
+                fakeXr->frames.offTo = at + 2 * p.offFrames;
+            }
             XrFrameState st{XR_TYPE_FRAME_STATE};
             if (XR_FAILED(runtime.WaitFrame(player.session(), nullptr, &st))) {
                 ++seen.errors;
@@ -403,15 +477,17 @@ Seen play(const Plan& p) {
     seen.gameWaits = counting->waits;
     seen.gameSignals = counting->signals;
     seen.mismatches = in_log("a frame's record does not match") - mismatchBefore;
+    seen.timeouts = fakeXr->timeouts;
     judge(seen);
     return seen;
 }
 
 std::string summary(const Seen& s) {
     return "frames " + n(s.frames) + ", refreshes " + n(s.refreshes) + ", pictures " + n(s.pictures) + ", blank " +
-           n(s.blank) + ", back " + n(s.back) + ", shown twice " + n(s.twice) + ", out of order " + n(s.violations) +
-           ", swapchain errors " + n(s.chainErrors) + ", errors " + n(s.errors) + ", debug layer " + n(s.debugErrors) +
-           ", game queue waits " + n(s.gameWaits) + " signals " + n(s.gameSignals);
+           n(s.blank) + ", back " + n(s.back) + ", shown twice " + n(s.twice) + ", eyes mixed " + n(s.mixed) +
+           ", out of order " + n(s.violations) + ", swapchain errors " + n(s.chainErrors) + ", errors " + n(s.errors) +
+           ", debug layer " + n(s.debugErrors) + ", game queue waits " + n(s.gameWaits) + " signals " +
+           n(s.gameSignals);
 }
 
 bool healthy(const Seen& s) {
@@ -536,9 +612,125 @@ void refused_queue() {
     runtime.DestroySession(s);
 }
 
+void eyes_whole() {
+    Plan p;
+    p.frames = 80;
+    p.twoChains = true;
+    p.timeoutEvery = 5;  // the right eye's runtime image times out now and then
+    const Seen s = play(p);
+    gate("eyes_whole", s.timeouts > 0 && !s.mixed && !s.chainErrors && !s.blank && !s.errors && s.pictures > 0,
+         "the right eye's image timed out " + n(s.timeouts) + " times: " + summary(s));
+    p.faults.releaseOnTimeout = true;
+    const Seen c = play(p);
+    control("eyes_whole", c.mixed > 0 || c.chainErrors > 0,
+            "the timed-out one dropped, the other eye copied alone: eyes mixed " + n(c.mixed) + ", swapchain errors " +
+                n(c.chainErrors));
+}
+
+void acquire_early() {
+    Plan p;
+    p.frames = 60;
+    p.acquireEarly = true;
+    const Seen s = play(p);
+    gate("acquire_before_begin", !s.inFrame && !s.errors && !s.blank && s.pictures > 0,
+         "the next image acquired right after xrEndFrame: handed out while a frame used it " + n(s.inFrame) + "; " +
+             summary(s));
+    p.faults.handOutInFrame = true;
+    const Seen c = play(p);
+    control("acquire_before_begin", c.inFrame > 0, "handed out at once: while a frame used it " + n(c.inFrame));
+}
+
+void unreleased_layer() {
+    Plan p;
+    p.frames = 60;
+    p.quadOnUnreleased = true;
+    const Seen s = play(p);
+    gate("unreleased_layer", !s.blank && s.pictures > 0 && !s.errors,
+         "a quad layer on a swapchain never released beside the eyes: " + summary(s));
+    p.faults.blankOnMissing = true;
+    const Seen c = play(p);
+    control("unreleased_layer", c.blank > 0, "the whole frame blanked for it: blank " + n(c.blank));
+}
+
+void headset_off() {
+    Plan p;
+    p.frames = 120;
+    p.offFrom = 40;
+    p.offFrames = 30;
+    const Seen s = play(p);
+    gate("headset_off", !s.errors && !s.violations && !s.blank && s.pictureAfterOff > 0,
+         "no picture asked for 30 frames: pictures after " + n(s.pictureAfterOff) + "; " + summary(s));
+}
+
+void remade_chain() {
+    Plan p;
+    p.frames = 100;
+    p.remakeAt = 50;
+    const Seen s = play(p);
+    gate("swapchain_remade", !s.chainErrors && !s.blank && !s.errors && s.pictures > 0,
+         "the eyes' swapchain destroyed and made again mid-session: " + summary(s));
+    p.faults.buryAtOnce = true;
+    const Seen c = play(p);
+    control("swapchain_remade", c.chainErrors > 0,
+            "destroyed below at once, a frame still showing it: swapchain errors " + n(c.chainErrors));
+}
+
+void restarted() {
+    Plan p;
+    p.frames = 120;
+    p.restartAt = 60;
+    const Seen s = play(p);
+    gate("session_begun_again", !s.errors && !s.violations && !s.blank && s.pictures > 0,
+         "the session ended and begun again at frame 60: " + summary(s));
+}
+
+// A runtime stuck in one of its calls, `which` (0 xrWaitFrame, 1 xrBeginFrame, 2 xrEndFrame): xrEndSession returns
+// within 3 s; begun again, the session answers XR_ERROR_SESSION_LOST and no second presenter calls the runtime.
+struct Stuck {
+    int64_t endMs = 0;
+    bool lostInTime = false;
+    int violations = 0;
+};
+Stuck stuck_in(int which, const fg::Faults& faults) {
+    fg::forget_abandoned_for_tests();
+    fakeXr = new FakeXr12(kPeriod, Blocks::InWait);
+    fg::set_faults(faults);
+    Plan p;
+    Game player(p);
+    Seen seen;
+    Stuck out;
+    if (!player.start(seen)) return out;
+    for (int i = 0; i < 6; ++i) {  // a few frames, so the presenter is in its loop
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        if (XR_SUCCEEDED(runtime.WaitFrame(player.session(), nullptr, &st))) player.frame(st, seen);
+    }
+    (which == 0 ? fakeXr->frames.hang : which == 1 ? fakeXr->frames.hangBegin : fakeXr->frames.hangEnd) = true;
+    Sleep(200);
+    const auto from = std::chrono::steady_clock::now();
+    runtime.EndSession(player.session());
+    out.endMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+    const int violationsBefore = fakeXr->frames.violations;
+    const XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+    runtime.BeginSession(player.session(), &bi);
+    std::atomic<int> result{1};
+    std::thread t([&] {
+        XrFrameState st{XR_TYPE_FRAME_STATE};
+        result = runtime.WaitFrame(player.session(), nullptr, &st);
+    });
+    for (int i = 0; i < 100 && result == 1; ++i) Sleep(10);
+    out.lostInTime = result == XR_ERROR_SESSION_LOST;
+    out.violations = fakeXr->frames.violations - violationsBefore;
+    fakeXr->frames.release();
+    t.join();
+    runtime.EndSession(player.session());
+    runtime.DestroySession(player.session());
+    fg::set_faults({});
+    return out;
+}
+
 // Last: a stuck runtime leaves the engine off until the game restarts.
 void stuck_runtime() {
-    {  // the control first: it ends once the runtime is let go
+    {  // the join's control first: it ends once the runtime is let go
         fakeXr = new FakeXr12(kPeriod, Blocks::InWait);
         Plan p;
         Game player(p);
@@ -562,26 +754,30 @@ void stuck_runtime() {
         runtime.DestroySession(player.session());
         control("stuck_runtime", stillIn, "the join without a limit: still in xrEndSession after 4 s " + n(stillIn));
     }
-    fakeXr = new FakeXr12(kPeriod, Blocks::InWait);
-    Plan p;
-    Game player(p);
-    Seen seen;
-    player.start(seen);
-    fakeXr->frames.hang = true;
-    Sleep(200);
-    const auto from = std::chrono::steady_clock::now();
-    runtime.EndSession(player.session());
-    const int64_t ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
-    runtime.DestroySession(player.session());
-    gate("stuck_runtime", ms < 3500 && in_log("did not give a frame call back") > 0,
-         "xrEndSession with the runtime stuck in xrWaitFrame returned after " + n(ms) + " ms");
-    fakeXr->frames.release();
+    const char* names[3] = {"xrWaitFrame", "xrBeginFrame", "xrEndFrame"};
+    for (int which = 0; which < 3; ++which) {
+        const Stuck s = stuck_in(which, {});
+        gate(which == 0   ? "stuck_in_wait"
+             : which == 1 ? "stuck_in_begin"
+                          : "stuck_in_end",
+             s.endMs < 3500 && s.lostInTime && !s.violations,
+             std::string("the runtime stuck in ") + names[which] + ": xrEndSession returned after " + n(s.endMs) +
+                 " ms; begun again, xrWaitFrame answered SESSION_LOST at once " + n(s.lostInTime) +
+                 ", runtime calls out of order " + n(s.violations));
+    }
+    fg::Faults restart;
+    restart.restartAbandoned = true;
+    const Stuck c = stuck_in(0, restart);
+    control("stuck_in_wait", !c.lostInTime || c.violations > 0,
+            "a second presenter while the first is stuck: SESSION_LOST at once " + n(c.lostInTime) + ", out of order " +
+                n(c.violations));
+    fg::forget_abandoned_for_tests();
 }
 
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    setvbuf(stdout, nullptr, _IONBF, 0);  // every line out at once, should a run end abruptly
     timeBeginPeriod(1);
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -614,6 +810,12 @@ int SIM_QVFR_TEST_MAIN() {
     game_queue();
     barriers();
     alternating();
+    eyes_whole();
+    acquire_early();
+    unreleased_layer();
+    headset_off();
+    remade_chain();
+    restarted();
     refused_queue();
     stuck_runtime();
     timeEndPeriod(1);

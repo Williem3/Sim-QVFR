@@ -3,10 +3,8 @@
 // how long the presenter waits for a due frame given our queue's measured lateness (QueueDelay), which stand-in the game
 // may draw into (free_stand_in), the order of the reasons that keep it off (engine.h decide), and which launches run it
 // (hooks.h selected: the game's mod and the ini key, default core). Each check has a control with the rule broken.
-//
-// PolyForm Noncommercial License 1.0.0.
-// Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -14,6 +12,7 @@
 #include "layer/framegen_paced_d3d12/engine.h"
 #include "layer/framegen_paced_d3d12/hooks.h"
 #include "layer/framegen_paced_d3d12/rules.h"
+#include "layer/state.h"
 #include "test_util.h"
 
 namespace {
@@ -163,9 +162,34 @@ void selection() {
          "paced+asks " + std::to_string(pacedYes) + ", core+asks " + std::to_string(coreYes) + ", paced+older mod " +
              std::to_string(pacedNo) + ", key unset+asks " + std::to_string(unsetYes) + ", no game " +
              std::to_string(none));
-    // The control: a mod that answers 1 with the key at paced is the one launch that runs it.
-    control("selected", fg::selected(paced.c_str(), &yes), "the query answered 1, key paced: selected");
-    for (const std::wstring& f : {core, paced, unset}) DeleteFileW(f.c_str());
+    // The control: a planted defect, a choice that ignores the key, must turn the key-at-core case on.
+    fg::Faults f;
+    f.selectIgnoresKey = true;
+    fg::set_faults(f);
+    const bool broken = fg::selected(core.c_str(), &yes);
+    fg::set_faults({});
+    control("selected", broken, "the key ignored: core+asks selected " + std::to_string(broken));
+
+    // Not selected, the dispatch is left exactly as it was: every call reaches the runtime unchanged.
+    simqvfr::layer::Dispatch d{};
+    d.WaitFrame = reinterpret_cast<PFN_xrWaitFrame>(0x1111);
+    d.EndFrame = reinterpret_cast<PFN_xrEndFrame>(0x2222);
+    const simqvfr::layer::Dispatch before = d;
+    simqvfr::layer::LiveSettings live;
+    const bool wrappedCore = fg::wrap_if_selected(d, core.c_str(), &yes, live);
+    const bool wrappedOlder = fg::wrap_if_selected(d, paced.c_str(), &no, live);
+    const bool same = std::memcmp(&d, &before, sizeof(d)) == 0;
+    gate("dispatch_unchanged", !wrappedCore && !wrappedOlder && same,
+         "key core, and an older mod with the key at paced: wrapped " + std::to_string(wrappedCore || wrappedOlder) +
+             ", the table byte for byte as before " + std::to_string(same));
+    fg::set_faults(f);
+    simqvfr::layer::Dispatch planted = before;
+    fg::wrap_if_selected(planted, core.c_str(), &yes, live);
+    fg::set_faults({});
+    control(
+        "dispatch_unchanged", std::memcmp(&planted, &before, sizeof(planted)) != 0,
+        "the key ignored: the table changed " + std::to_string(std::memcmp(&planted, &before, sizeof(planted)) != 0));
+    for (const std::wstring& file : {core, paced, unset}) DeleteFileW(file.c_str());
 }
 
 }  // namespace

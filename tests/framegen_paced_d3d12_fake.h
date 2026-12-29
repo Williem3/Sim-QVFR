@@ -42,7 +42,10 @@ class FakeFrames12 {
     FakeFrames12(int64_t period, Blocks blocks) : period_(period), blocks_(blocks) {}
 
     int violations = 0, discarded = 0;
-    std::atomic<bool> hang{false};  // xrWaitFrame does not return
+    std::atomic<bool> hang{false};              // xrWaitFrame does not return
+    std::atomic<bool> hangBegin{false};         // xrBeginFrame does not return
+    std::atomic<bool> hangEnd{false};           // xrEndFrame does not return
+    std::atomic<int64_t> offFrom{0}, offTo{0};  // slots with shouldRender false (the headset off its head)
 
     XrResult wait(XrFrameState* st) {
         std::unique_lock lock(m_);
@@ -59,7 +62,7 @@ class FakeFrames12 {
         --inFlight_;
         st->predictedDisplayTime = (j + 2) * period_;
         st->predictedDisplayPeriod = period_;
-        st->shouldRender = XR_TRUE;
+        st->shouldRender = j >= offFrom && j < offTo ? XR_FALSE : XR_TRUE;
         return XR_SUCCESS;
     }
     XrResult begin() {
@@ -73,7 +76,8 @@ class FakeFrames12 {
             slot = slot_;
         }
         if (blocks_ == Blocks::InBegin) hold_until(start_ + std::chrono::nanoseconds(slot * period_));
-        std::lock_guard lock(m_);
+        std::unique_lock lock(m_);
+        cv_.wait(lock, [&] { return !hangBegin; });
         waited_ = false;
         cv_.notify_all();
         if (begun_) {
@@ -84,7 +88,8 @@ class FakeFrames12 {
         return XR_SUCCESS;
     }
     XrResult end() {
-        std::lock_guard lock(m_);
+        std::unique_lock lock(m_);
+        cv_.wait(lock, [&] { return !hangEnd; });
         if (!begun_) {
             ++violations;
             return XR_ERROR_CALL_ORDER_INVALID;
@@ -99,9 +104,10 @@ class FakeFrames12 {
     }
     void release() {
         std::lock_guard lock(m_);
-        hang = false;
+        hang = hangBegin = hangEnd = false;
         cv_.notify_all();
     }
+    int64_t slot_now() const { return now() / period_; }
 
   private:
     int64_t now() const {
@@ -138,7 +144,8 @@ struct FakeXr12 {
     struct Shown {
         int64_t time = 0;
         uint32_t layers = 0;
-        int red = -1;  // the left eye's first texel, -1 not read
+        bool render = true;           // the runtime had asked for a picture for it
+        int red = -1, redRight = -1;  // each eye's first texel, -1 not read
     };
 
     FakeXr12(int64_t period, Blocks blocks) : frames(period, blocks) {}
@@ -162,6 +169,10 @@ struct FakeXr12 {
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
     int ends = 0;
+    XrSwapchain timeoutChain = XR_NULL_HANDLE;  // every `timeoutEvery`-th wait on its image times out
+    int timeoutEvery = 0, timeoutWaits = 0, timeouts = 0;
+    std::vector<XrSwapchain> destroyed;
+    std::vector<Chain> graveyard;
     std::vector<std::thread> stallers;
 
     ~FakeXr12() {
@@ -220,7 +231,13 @@ struct FakeXr12 {
         chains.clear();
         list.Reset(), alloc.Reset(), own.Reset(), binding.Reset(), dev.Reset();
     }
-    XrResult wait(XrFrameState* st) { return frames.wait(st); }
+    bool renderAsked = true;
+    XrResult wait(XrFrameState* st) {
+        const XrResult r = frames.wait(st);
+        std::lock_guard lock(m);
+        renderAsked = st->shouldRender == XR_TRUE;
+        return r;
+    }
     XrResult end(const XrFrameEndInfo* info) {
         const XrResult r = frames.end();
         if (XR_FAILED(r)) return r;
@@ -228,10 +245,15 @@ struct FakeXr12 {
         Shown f;
         f.time = info->displayTime;
         f.layers = info->layerCount;
-        for (uint32_t i = 0; i < info->layerCount && readBack; ++i) {
-            if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        f.render = renderAsked;
+        for (uint32_t i = 0; i < info->layerCount; ++i) {
+            if (info->layers[i]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+                image_of(reinterpret_cast<const XrCompositionLayerQuad*>(info->layers[i])->subImage.swapchain);
+            if (info->layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION || !readBack) continue;
             auto p = reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[i]);
-            if (ID3D12Resource* t = image_of(p->views[0].subImage.swapchain)) f.red = read_red(t);
+            for (int e = 0; e < 2; ++e)
+                if (ID3D12Resource* t = image_of(p->views[e].subImage.swapchain))
+                    (e ? f.redRight : f.red) = read_red(t, (UINT)p->views[e].subImage.imageRect.offset.x);
         }
         shown.push_back(f);
         if (stallEvery && ++ends % stallEvery == 0) stall_ours();
@@ -268,7 +290,17 @@ struct FakeXr12 {
     XrResult destroy_swapchain(XrSwapchain h) {
         std::lock_guard lock(m);
         if (!of(h)) return XR_ERROR_HANDLE_INVALID;
-        std::erase_if(chains, [&](const Chain& x) { return x.h == h; });
+        // The runtime may still be reading it for a frame of ours: wait for our queue first, as a compositor does.
+        if (binding) {
+            binding->Signal(fence.Get(), ++fenceValue);
+            wait_value(fence.Get(), fenceValue);
+        }
+        destroyed.push_back(h);
+        // Its images kept alive (a test that destroys one too early must count it, not crash on it): any later use of
+        // the handle is a swapchain error.
+        for (Chain& c : chains)
+            if (c.h == h) graveyard.push_back(std::move(c));
+        std::erase_if(chains, [&](const Chain& x) { return x.h == h || x.h == XR_NULL_HANDLE; });
         return XR_SUCCESS;
     }
     XrResult list_images(XrSwapchain h, uint32_t capacity, uint32_t* count, XrSwapchainImageBaseHeader* to) {
@@ -297,6 +329,10 @@ struct FakeXr12 {
         Chain* c = of(h);
         if (!c) return XR_ERROR_HANDLE_INVALID;
         if (c->acquired < 0 || c->waited) ++chainErrors;
+        if (h == timeoutChain && timeoutEvery && ++timeoutWaits % timeoutEvery == 0) {
+            ++timeouts;
+            return XR_TIMEOUT_EXPIRED;  // the image stays acquired, not waited
+        }
         c->waited = true;
         return XR_SUCCESS;
     }
@@ -322,7 +358,7 @@ struct FakeXr12 {
     }
     // As a compositor: the binding queue's work so far first (a Signal there, our queue waits for it), then a copy of
     // the texel on a queue of the runtime's own.
-    int read_red(ID3D12Resource* t) {
+    int read_red(ID3D12Resource* t, UINT x) {
         binding->Signal(fence.Get(), ++fenceValue);
         own->Wait(fence.Get(), fenceValue);
         alloc->Reset();
@@ -340,7 +376,7 @@ struct FakeXr12 {
         dst.pResource = readback.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256};
-        const D3D12_BOX box{0, 0, 0, 1, 1, 1};
+        const D3D12_BOX box{x, 0, 0, x + 1, 1, 1};
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
