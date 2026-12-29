@@ -728,6 +728,15 @@ void late_frame() {
     r.stallAt = 30;
     const Seen s = play(r);
     const Bars after = bars(s, s.stallNs, 0, 0);
+    // The engine's account of the stall: its lines, and the trace's refreshes that were not drawn moved.
+    int traced = 0;
+    for (size_t at = 0, end; (end = s.log.find('\n', at)) != std::string::npos; at = end + 1) {
+        const std::string line = s.log.substr(at, end - at);
+        const bool trace = line.find("picture trace: refresh for") != std::string::npos;
+        if (line.find("refresh came") != std::string::npos || line.find("slots past") != std::string::npos ||
+            (trace && line.find("draw 1") == std::string::npos && traced++ < 12))
+            std::printf("  log: %s\n", line.c_str());
+    }
     gate("late_frame",
          !s.errors && !s.debug && !after.other && after.moved > 0 &&
              count_of(s.log, "5 or more slots past its due one") > 0 &&
