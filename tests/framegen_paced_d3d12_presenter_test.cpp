@@ -187,6 +187,7 @@ struct Seen {
 
 class Game {
   public:
+    int drawsSkipped = 0;  // draws given up: the allocator's last list ran past the wait's limit (counted as errors)
     explicit Game(const Plan& p) : plan_(p) {}
 
     bool start(Seen& seen) {
@@ -356,7 +357,10 @@ class Game {
     // The stand-in cleared to the frame's colour on the game's own queue (never through the engine's binding).
     void draw(Chain& c) {
         const int slot = (int)(value_ % 3);
-        wait_value(fence_.Get(), allocValue_[slot]);
+        if (!wait_value(fence_.Get(), allocValue_[slot])) {  // (said: never reset under its last list)
+            ++drawsSkipped;
+            return;
+        }
         allocs_[slot]->Reset();
         list_->Reset(allocs_[slot].Get(), nullptr);
         const float red = (float)(number % 250 + 1) / 255.0f;
@@ -526,6 +530,7 @@ Seen play(const Plan& p) {
         w1.join();
     }
     player.end(seen);
+    seen.errors += player.drawsSkipped;
     fg::set_faults({});
     fg::set_memory_for_tests(0, 0);
     seen.violations = fakeXr->frames.violations;

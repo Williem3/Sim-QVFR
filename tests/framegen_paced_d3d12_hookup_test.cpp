@@ -339,6 +339,9 @@ struct Run {
     bool automatic = false;
     double gpuMs = fg::kGpuFromLoad;      // the game's GPU time for Automatic
     std::function<bool(int, int&)> each;  // before each frame: false ends the run; sets the game's CPU work (ms)
+    int holdQueueAt = 0,
+        holdQueueMs = 0;         // our queue held so long from this frame (a GPU busy past every wait's limit)
+    bool harnessResets = false;  // the fake runtime's planted defect: its allocator reset after a timed-out wait
     fg::Faults faults;
 };
 struct Seen {
@@ -359,7 +362,11 @@ struct Seen {
     double osdReal = 0, osdTotal = 0;
     bool osdRead = false;
     fg::Block blockAtEnd = fg::Block::Off;
+    int64_t holdQueueNs = 0;
+    int readTimeouts = 0;           // the fake runtime's read-backs given up (their wait ran out)
+    uint64_t destroyedCopying = 0;  // runtime swapchains destroyed while our copy into them was pending
 };
+bool removalExpected = false;  // (the harness control's run: its device removed, the program ends there)
 
 class Game {
   public:
@@ -406,7 +413,7 @@ class Game {
         if (XR_FAILED(runtime.AcquireSwapchainImage(chain_, nullptr, &index_))) return false;
         const XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, nullptr, XR_INFINITE_DURATION};
         if (runtime.WaitSwapchainImage(chain_, &wi) != XR_SUCCESS) return false;
-        draw(kX0 + kStep * (k % kWrap));
+        if (!draw(kX0 + kStep * (k % kWrap))) return false;
         runtime.ReleaseSwapchainImage(chain_, nullptr);
         for (XrSwapchain h : extras_) {  // (not drawn: their content only needs to change)
             uint32_t i = 0;
@@ -544,9 +551,10 @@ class Game {
         return mod->make(w);
     }
     // The ground, then the bar at `x` in each eye, on the game's own queue.
-    void draw(int x) {
+    // False: the allocator's last list still runs past the wait's limit (said): never reset under it.
+    bool draw(int x) {
         const int slot = (int)(value_ % 3);
-        wait_value(fence_.Get(), allocValue_[slot]);
+        if (!wait_value(fence_.Get(), allocValue_[slot])) return false;
         allocs_[slot]->Reset();
         list_->Reset(allocs_[slot].Get(), nullptr);
         const float ground[4] = {40 / 255.0f, 0.2f, 0.2f, 1}, bar[4] = {1, 1, 1, 1};
@@ -558,6 +566,7 @@ class Game {
         gameQueue->ExecuteCommandLists(1, lists);
         gameQueue->Signal(fence_.Get(), ++value_);
         allocValue_[slot] = value_;
+        return true;
     }
 
     Run run_;
@@ -580,6 +589,8 @@ Seen play(const Run& r) {
     fakeXr->readRowW = r.stuckAt ? 0 : kEyeW;  // (a read-back waits for our queue, which doesn't move then)
     fakeXr->readBack = !r.stuckAt;
     fakeXr->readRowY = kH / 2;
+    fakeXr->resetOnTimeout = r.harnessResets;
+    const uint64_t copyingBefore = fg::destroyed_while_copying_for_tests();
     fg::set_faults(r.faults);
     fg::set_memory_for_tests(0, 0);
     if (r.countMarks) fakeXr->markedNow = &simqvfr::mv12::impl::presenter_call_now;
@@ -686,6 +697,11 @@ Seen play(const Run& r) {
             player.restart(k == r.restartAt ? 5500 : 0);
             seen.restartNs = steady_ns();
         }
+        if (r.holdQueueAt && k == r.holdQueueAt) {  // our queue held past every wait's limit (5 s and 3 s)
+            fakeXr->stallMs = r.holdQueueMs;
+            fakeXr->stall_ours();
+            seen.holdQueueNs = steady_ns();
+        }
         if (r.stallAt && k == r.stallAt) {  // the presenter held a second after it took its frame
             fg::stall_presenter_for_tests(1000);
             seen.stallNs = steady_ns();
@@ -732,8 +748,18 @@ Seen play(const Run& r) {
         seen.shown = fakeXr->shown;
     }
     seen.log = log_since(from);
+    seen.readTimeouts = fakeXr->readTimeouts;
+    seen.destroyedCopying = fg::destroyed_while_copying_for_tests() - copyingBefore;
     // A removed device makes every later scene a dead one's: the run stops here, with the reason.
     if (const HRESULT removed = device->GetDeviceRemovedReason(); FAILED(removed)) {
+        if (removalExpected) {  // (the harness control: the old harness's reset takes the device, as it must)
+            std::printf(
+                "framegen_paced_d3d12_hookup gate held_queue control: the fake runtime resets its allocator after "
+                "a timed-out wait: device removed (0x%08lX) -> FAIL as it must\n",
+                (unsigned long)removed);
+            std::fflush(stdout);
+            ExitProcess(test_result());
+        }
         std::printf("framegen_paced_d3d12_hookup gate device: removed in this run (0x%08lX), the debug layer's lines "
                     "above -> CHECK\n",
                     (unsigned long)removed);
@@ -1337,6 +1363,51 @@ void held_two_frames() {
     control("held_two_frames", !(ca.moved * 10 >= ca.refreshes * 4 && !ca.other), "moved a whole step: " + ca.text());
 }
 
+// Our queue held 6 s (a GPU busy past every wait's limit: the fake runtime's 5 s, the engine's 3 s): no allocator reset
+// under a list still running, anywhere (the debug layer would say so, then remove the device), the fake runtime's
+// read-backs given up and counted, pictures moving again after it. With the eyes' swapchain made again during the
+// hold, the runtime's old one is destroyed only once our queue is past it.
+void held_queue() {
+    Run r;
+    r.frames = 70;
+    r.holdQueueAt = 20;
+    r.holdQueueMs = 6000;
+    const Seen s = play(r);
+    const Bars after = bars(s, s.holdQueueNs + 7'000'000'000, 0, 0);
+    gate("held_queue", !s.debug && !s.chainErrors && s.readTimeouts > 0 && after.moved > 0 && !after.back,
+         "our queue held 6 s: debug layer " + n(s.debug) + ", read-backs given up " + n(s.readTimeouts) + ", errors " +
+             n(s.errors) + "; after it " + after.text());
+    Run rm = r;
+    rm.resizeAt = 22;
+    const Seen m = play(rm);
+    gate("held_queue_remake",
+         !m.debug && !m.destroyedCopying && count_of(m.log, "destroy put off: our queue still copies") > 0,
+         "the eyes' swapchain made again during the hold: destroyed while our copy into it was pending " +
+             n((int64_t)m.destroyedCopying) + ", put off " +
+             n(count_of(m.log, "destroy put off: our queue still copies")) + ", debug layer " + n(m.debug));
+    Run c = rm;
+    c.faults.destroyAfterTimeout = true;
+    const Seen k = play(c);
+    control("held_queue_remake", k.destroyedCopying > 0,
+            "destroyed after our queue's wait ran out: while our copy into it was pending " +
+                n((int64_t)k.destroyedCopying));
+}
+
+// The harness before: its read-back allocator reset after a timed-out wait. Takes the device (the program ends here):
+// only last, or alone.
+void held_queue_control() {
+    Run r;
+    r.frames = 40;
+    r.holdQueueAt = 20;
+    r.holdQueueMs = 6000;
+    r.harnessResets = true;
+    removalExpected = true;
+    const Seen s = play(r);
+    removalExpected = false;
+    control("held_queue", s.debug > 0,
+            "the fake runtime resets its allocator after a timed-out wait: debug layer " + n(s.debug));
+}
+
 // Each scene within a time limit: a hang ends in a CHECK line and the program, not in ctest's limit.
 void within(const char* scene, int seconds, void (*run)()) {
     char only[256] = {};  // SQVFR_HOOKUP_ONLY=<scene>[,<scene>...]: those scenes alone (and the warm-up)
@@ -1451,6 +1522,8 @@ int SIM_QVFR_TEST_MAIN() {
     within("runtime_calls_marked", 90, runtime_calls_marked);
     within("live_sizes", 90, live_sizes);
     within("fault_in_the_mod", 120, fault_in_the_mod);
+    within("held_queue", 240, held_queue);
+    within("held_queue_control", 120, held_queue_control);  // (last: its device is removed)
     timeEndPeriod(1);
     return test_result();
 }

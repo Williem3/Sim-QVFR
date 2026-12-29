@@ -197,6 +197,17 @@ struct FakeXr12 {
     void note_call() {
         if (markedNow) ++(markedNow() ? markedCalls : unmarkedCalls);
     }
+    // A read-back's allocator is reset only once its last read is done: a read that waited too long is counted and
+    // given up, never its allocator reset under it. resetOnTimeout: the planted defect (the harness before: it went on).
+    uint64_t lastRead = 0;
+    int readTimeouts = 0, destroyedBusy = 0;
+    bool resetOnTimeout = false;
+    bool read_free() {
+        if (resetOnTimeout || fence->GetCompletedValue() >= lastRead) return true;
+        if (wait_value(fence.Get(), lastRead)) return true;
+        ++readTimeouts;
+        return false;
+    }
     int stallEvery = 0;  // every so many frames our queue is held up for `stallMs` (a Wait of the runtime's on it)
     int stallMs = 0;
     int ends = 0;
@@ -333,7 +344,7 @@ struct FakeXr12 {
         // The runtime may still be reading it for a frame of ours: wait for our queue first, as a compositor does.
         if (binding) {
             binding->Signal(fence.Get(), ++fenceValue);
-            wait_value(fence.Get(), fenceValue);
+            if (!wait_value(fence.Get(), fenceValue)) ++destroyedBusy;  // (destroyed while our queue still has work)
         }
         destroyed.push_back(h);
         // Its images kept alive (a test that destroys one too early must count it, not crash on it): any later use of
@@ -401,6 +412,7 @@ struct FakeXr12 {
     // As a compositor: the binding queue's work so far first (a Signal there, our queue waits for it), then a copy of
     // the texel on a queue of the runtime's own.
     int read_red(ID3D12Resource* t, UINT x) {
+        if (!read_free()) return -1;
         binding->Signal(fence.Get(), ++fenceValue);
         own->Wait(fence.Get(), fenceValue);
         alloc->Reset();
@@ -426,7 +438,11 @@ struct FakeXr12 {
         ID3D12CommandList* lists[] = {list.Get()};
         own->ExecuteCommandLists(1, lists);
         own->Signal(fence.Get(), ++fenceValue);
-        if (!wait_value(fence.Get(), fenceValue)) return -1;
+        lastRead = fenceValue;
+        if (!wait_value(fence.Get(), fenceValue)) {
+            ++readTimeouts;
+            return -1;
+        }
         void* p = nullptr;
         const D3D12_RANGE range{0, 4};
         if (FAILED(readback->Map(0, &range, &p))) return -1;
@@ -437,7 +453,7 @@ struct FakeXr12 {
     // A row's red channel, as read_red reads a texel.
     std::vector<uint8_t> read_row(ID3D12Resource* t, UINT x, UINT y, UINT w) {
         std::vector<uint8_t> out;
-        if (!w || w > 1024) return out;
+        if (!w || w > 1024 || !read_free()) return out;
         binding->Signal(fence.Get(), ++fenceValue);
         own->Wait(fence.Get(), fenceValue);
         alloc->Reset();
@@ -463,7 +479,11 @@ struct FakeXr12 {
         ID3D12CommandList* lists[] = {list.Get()};
         own->ExecuteCommandLists(1, lists);
         own->Signal(fence.Get(), ++fenceValue);
-        if (!wait_value(fence.Get(), fenceValue)) return out;
+        lastRead = fenceValue;
+        if (!wait_value(fence.Get(), fenceValue)) {
+            ++readTimeouts;
+            return out;
+        }
         void* p = nullptr;
         const D3D12_RANGE range{0, (SIZE_T)w * 4};
         if (FAILED(readback->Map(0, &range, &p))) return out;
