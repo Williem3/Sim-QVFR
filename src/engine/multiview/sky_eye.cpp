@@ -105,6 +105,8 @@ struct Writer {
 };
 std::unordered_map<ID3D12Resource*, Writer> writers;
 std::atomic<const void*> hopsWriter{nullptr};
+// (one more each time hopsWriter changes: the sky's change check starts again)
+std::atomic<uint64_t> writerGen{0};
 std::atomic<uint32_t> hopsGen{0};  // (one more each time a texture joins or leaves the chain: untied ones judged again)
 // The pipelines whose twins carry the sky rule (they remap whenever the rows do): each must stand tied.
 std::unordered_map<const void*, int> ruled;
@@ -118,10 +120,11 @@ std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 // of the sky reading another grid frame to frame; 8 the missing-stamp line by time; 16 the first sky pipeline alone
 // names the grid (an order flip starting the change check again); 32 no hold while its textures aren't told; 64 a
 // change told by the dispatch's place; 128 the textures read not kept fresh in the chain; 256 grids told apart by their
-// edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told)
+// edges in the eyes now (a head's turn between counts a change); 512 pipelines compared with a first one not told;
+// 1024 the change check kept across a grid writer made again at its old address)
 std::atomic<int> oldWays{0};
-std::atomic<uint64_t> missFrom{0}, missTo{0};
-std::atomic<uint64_t> differReads{0};  // (the tests: reads whose sky pipelines named different grids)  // (the tests: slots of these frame counts read as not told)
+std::atomic<uint64_t> missFrom{0}, missTo{0};  // (the tests: slots of these frame counts read as not told)
+std::atomic<uint64_t> differReads{0};          // (the tests: reads whose sky pipelines named different grids)
 bool old_way(int bit) {
     return (oldWays.load(std::memory_order_relaxed) & bit) != 0;
 }
@@ -292,6 +295,7 @@ struct Cap {
     uint32_t noTell = 0;     // (reads in a row whose first sky pipeline's textures weren't told: the last rows held)
     uint64_t openSince = 0;  // (the frame count the chain's walk opened: backs off after a while)
     const void* chosenWriter = nullptr;  // (lastChosen's grid writer: another, nothing changed)
+    uint64_t chosenWriterGen = 0;        // (... and its generation: a writer made again at the address is another)
     std::pair<uint64_t, uint64_t> chosenDraw{};
     std::string gridsKey;  // (the log's grids line: its key as last said, how often, when)
     int gridsSaid = 0;
@@ -333,6 +337,7 @@ void drop_objects() {
     for (auto& v : hops) v.clear();
     writers.clear();
     hopsWriter.store(nullptr);
+    writerGen.fetch_add(1);
     hopsGen.fetch_add(1);
     skyDerivedN.store(0, std::memory_order_relaxed);
     chainOpen.store(true, std::memory_order_relaxed);
@@ -532,6 +537,7 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
         if (writer && writer != hopsWriter.load()) {
             for (auto& v : hops) v.clear();
             hopsWriter.store(writer);
+            writerGen.fetch_add(1);
             hopsGen.fetch_add(1);
             chainOpen.store(true, std::memory_order_relaxed);
         }
@@ -648,6 +654,17 @@ void sky_texture_made(const void* resource) {
 }
 
 void sky_grid_forget(const void* pso) {
+    // (the grid's writer let go: another made at its address starts it all again)
+    if (pso && pso == hopsWriter.load()) {
+        std::lock_guard<std::mutex> lock(derivedLock);
+        if (pso == hopsWriter.load()) {
+            for (auto& v : hops) v.clear();
+            hopsWriter.store(nullptr);
+            writerGen.fetch_add(1);
+            hopsGen.fetch_add(1);
+            chainOpen.store(true, std::memory_order_relaxed);
+        }
+    }
     if (!skyGridsN.load(std::memory_order_relaxed)) return;
     AcquireSRWLockExclusive(&skyLock);
     if (grids.erase(pso)) skyGridsN.store(static_cast<uint32_t>(grids.size()), std::memory_order_relaxed);
@@ -1521,6 +1538,74 @@ bool same_grid(const GridId& a, const GridId& b) {
 }
 }  // namespace
 
+namespace {
+// One read's grid against the reads before (what it is: grid_id), for the sky's change check. True: refused (its grid
+// goes back and forth); `hold`: the last rows held a few reads after a change; `say`: a line; `why` the refusal's.
+struct ChangeIn {
+    const void* writer = nullptr;
+    uint64_t writerGen = 0;  // (one more each time the grid writer changes, or is made again at its old address)
+    std::pair<uint64_t, uint64_t> draw{};
+    int chosen = -1;
+    GridId id;
+    double edges[4] = {};
+    uint64_t ms = 0;
+};
+bool change_track(const ChangeIn& in, bool& hold, std::string& say, std::string& why) {
+    const bool restart = old_way(1024) ? cap.chosenWriter != in.writer : cap.chosenWriterGen != in.writerGen;
+    if (restart || (old_way(16) && cap.chosenDraw != in.draw)) {
+        if (restart && cap.haveLast && cap.chosenWriter == in.writer && in.writer) {  // (made again there)
+            char t[200];
+            std::snprintf(t, sizeof(t),
+                          "d3d12 multiview: sky eye fix: the grid writer at %p is another pipeline made at its "
+                          "address: the sky's change check starts again",
+                          in.writer);
+            say = t;
+        }
+        cap.haveLast = false, cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0, cap.changeSayMs = 0;
+    }
+    cap.chosenWriter = in.writer, cap.chosenWriterGen = in.writerGen, cap.chosenDraw = in.draw;
+    const bool changed = cap.haveLast && (old_way(64)    ? in.chosen != cap.lastChosen
+                                          : old_way(256) ? !same_edges(in.edges, cap.lastEdges)
+                                                         : !same_grid(in.id, cap.lastId));
+    cap.lastId = in.id;
+    if (changed) {
+        cap.changeMs.push_back(in.ms);
+        while (!cap.changeMs.empty() && cap.changeMs.front() + kChangeWindowMs < in.ms)
+            cap.changeMs.erase(cap.changeMs.begin());
+        char t[400];
+        if (cap.changeMs.size() >= 3 && !cap.alternating) {
+            cap.alternating = true;
+            std::snprintf(t, sizeof(t),
+                          "d3d12 multiview: sky eye fix: the sky's grid changes back and forth (%zu changes in 2 s, "
+                          "dispatch %d and %d): the game's own sky until it settles",
+                          cap.changeMs.size(), cap.lastChosen, in.chosen);
+            if (in.ms >= cap.changeSayMs + kSkySayEveryMs) say = t, cap.changeSayMs = in.ms;
+        } else if (!cap.alternating) {
+            cap.changeHold = static_cast<int>(kSkyLag) + 1;
+            std::snprintf(
+                t, sizeof(t),
+                "d3d12 multiview: sky eye fix: the sky's grid changed (dispatch %d, its edges %.2f %.2f %.2f "
+                "%.2f; before dispatch %d, %.2f %.2f %.2f %.2f): the last rows held a few frames, then its own",
+                in.chosen, in.edges[0], in.edges[1], in.edges[2], in.edges[3], cap.lastChosen, cap.lastEdges[0],
+                cap.lastEdges[1], cap.lastEdges[2], cap.lastEdges[3]);
+            if (in.ms >= cap.changeSayMs + kSkySayEveryMs) say = t, cap.changeSayMs = in.ms;
+        }
+    }
+    if (cap.alternating && (cap.changeMs.empty() || in.ms > cap.changeMs.back() + kChangeWindowMs))
+        cap.alternating = false;  // (settled: the next episode said again)
+    bool refused = false;
+    if (cap.alternating) {
+        refused = true;
+        why = "the sky's grid changes back and forth: the game's own sky until it settles";
+    } else if (cap.changeHold > 0) {
+        --cap.changeHold, hold = true;
+    }
+    std::copy(std::begin(in.edges), std::end(in.edges), std::begin(cap.lastEdges));
+    cap.lastChosen = in.chosen, cap.haveLast = true;
+    return refused;
+}
+}  // namespace
+
 void sky_eye_frame() {
     if (!cap.ready.load(std::memory_order_acquire) || !cap.mapped) return;
     const uint64_t now = frames.load(std::memory_order_relaxed) + 1;
@@ -1647,48 +1732,13 @@ void sky_eye_frame() {
             }
             bool changeHold = false;
             if (gs && !old_way(4) && m.chosen >= 0) {  // (another grid than the count before's)
-                if (cap.chosenWriter != hopsWriter.load() || (old_way(16) && cap.chosenDraw != sl.draw))
-                    cap.haveLast = false, cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0;
-                cap.chosenWriter = hopsWriter.load(), cap.chosenDraw = sl.draw;
-                const GridId nowId = want >= 0 ? id_of(wantAt, want) : GridId{};
-                const bool changed = cap.haveLast && (old_way(64)    ? m.chosen != cap.lastChosen
-                                                      : old_way(256) ? !same_edges(m.edges.grid, cap.lastEdges)
-                                                                     : !same_grid(nowId, cap.lastId));
-                cap.lastId = nowId;
-                if (changed) {
-                    cap.changeMs.push_back(nowMs);
-                    while (!cap.changeMs.empty() && cap.changeMs.front() + kChangeWindowMs < nowMs)
-                        cap.changeMs.erase(cap.changeMs.begin());
-                    char t[400];
-                    if (cap.changeMs.size() >= 3 && !cap.alternating) {
-                        cap.alternating = true;
-                        std::snprintf(t, sizeof(t),
-                                      "d3d12 multiview: sky eye fix: the sky's grid changes back and forth (%zu "
-                                      "changes in 2 s, dispatch %d and %d): the game's own sky until it settles",
-                                      cap.changeMs.size(), cap.lastChosen, m.chosen);
-                        if (nowMs >= cap.changeSayMs + kSkySayEveryMs) switchSay = t, cap.changeSayMs = nowMs;
-                    } else if (!cap.alternating) {
-                        cap.changeHold = static_cast<int>(kSkyLag) + 1;
-                        std::snprintf(t, sizeof(t),
-                                      "d3d12 multiview: sky eye fix: the sky's grid changed (dispatch %d, its edges "
-                                      "%.2f %.2f %.2f %.2f; before dispatch %d, %.2f %.2f %.2f %.2f): the last rows "
-                                      "held a few frames, then its own",
-                                      m.chosen, m.edges.grid[0], m.edges.grid[1], m.edges.grid[2], m.edges.grid[3],
-                                      cap.lastChosen, cap.lastEdges[0], cap.lastEdges[1], cap.lastEdges[2],
-                                      cap.lastEdges[3]);
-                        if (nowMs >= cap.changeSayMs + kSkySayEveryMs) switchSay = t, cap.changeSayMs = nowMs;
-                    }
-                }
-                if (cap.alternating && (cap.changeMs.empty() || nowMs > cap.changeMs.back() + kChangeWindowMs))
-                    cap.alternating = false;  // (settled: the next episode said again)
-                if (cap.alternating) {
-                    m.ok[0] = m.ok[1] = false;
-                    m.why[0] = m.why[1] = "the sky's grid changes back and forth: the game's own sky until it settles";
-                } else if (cap.changeHold > 0) {
-                    --cap.changeHold, changeHold = true;
-                }
-                std::copy(std::begin(m.edges.grid), std::end(m.edges.grid), std::begin(cap.lastEdges));
-                cap.lastChosen = m.chosen, cap.haveLast = true;
+                ChangeIn in;
+                in.writer = hopsWriter.load(), in.writerGen = writerGen.load(), in.draw = sl.draw;
+                in.chosen = m.chosen, in.ms = nowMs;
+                in.id = want >= 0 ? id_of(wantAt, want) : GridId{};
+                std::copy(std::begin(m.edges.grid), std::end(m.edges.grid), std::begin(in.edges));
+                std::string why;
+                if (change_track(in, changeHold, switchSay, why)) m.ok[0] = m.ok[1] = false, m.why[0] = m.why[1] = why;
             }
             if (gs && skyLog.load(std::memory_order_relaxed)) {  // (the log's grids line)
                 std::string key;
@@ -1954,6 +2004,42 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
 void sky_eye_miss_for_tests(int n) {
     const uint64_t f = impl::frames.load(std::memory_order_relaxed) + 1;
     impl::missFrom.store(n > 0 ? f : 0), impl::missTo.store(n > 0 ? f + static_cast<uint64_t>(n) - 1 : 0);
+}
+int sky_eye_change_case_for_tests(bool control, int* alternatingAfter) {
+    using namespace impl;
+    static const char writerAt = 0;  // (a fake grid writer's address)
+    const void* w = &writerAt;
+    oldWays.store(control ? 1024 : 0, std::memory_order_relaxed);
+    GridId a, b;  // (two grids of other shapes)
+    a.ok = b.ok = true;
+    for (int k = 0; k < 6; ++k) a.shape[k] = k < 3 ? 1.0 : 0.0, b.shape[k] = k < 3 ? 2.0 : 0.3;
+    const uint64_t t0 = GetTickCount64() + 100000;  // (its own clock)
+    int changedSaid = 0;
+    auto read = [&](const GridId& id, int chosen, uint64_t ms) {
+        ChangeIn in;
+        in.writer = w, in.writerGen = writerGen.load(), in.chosen = chosen, in.id = id, in.ms = ms;
+        bool hold = false;
+        std::string say, why;
+        std::lock_guard<std::mutex> lock(cap.lock);
+        change_track(in, hold, say, why);
+        changedSaid += say.find("the sky's grid changed (") != std::string::npos ? 1 : 0;
+    };
+    derive({}, 0, w);                                                                             // (the writer seen)
+    for (int k = 0; k < 4; ++k) read(k % 2 ? b : a, k % 2, t0 + 100 * static_cast<uint64_t>(k));  // (back and forth)
+    sky_grid_forget(w);  // (released; another made at its address, seen)
+    derive({}, 0, w);
+    changedSaid = 0;
+    read(a, 0, t0 + 500);
+    read(b, 1, t0 + 600);  // (one real change)
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        if (alternatingAfter) *alternatingAfter = cap.alternating ? 1 : 0;
+        cap.haveLast = cap.alternating = false, cap.changeMs.clear(), cap.changeHold = 0, cap.changeSayMs = 0;
+        cap.chosenWriter = nullptr;
+    }
+    sky_grid_forget(w);
+    oldWays.store(0, std::memory_order_relaxed);
+    return changedSaid;
 }
 uint64_t sky_eye_differ_reads_for_tests() {
     return impl::differReads.load(std::memory_order_relaxed);

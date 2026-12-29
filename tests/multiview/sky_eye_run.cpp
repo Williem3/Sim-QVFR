@@ -1193,7 +1193,11 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
                 const int c0 = log_count(kChanged);
                 const AceRun a = sky_ace_run(r, uneven, centre, left, real);
                 const int seen = log_count(kChanged) - c0;
-                const bool realOk = seen > 0 && a.rows[1][0] != 0.0f;
+                // (the change from the centre's grid: the line's "before" edges are the centre grid's)
+                const bool fromCentre = seen > 0 && log_last(kChanged).find(
+                                                        "before dispatch 0, -55.08 55.08 44.55 "
+                                                        "-44.55") != std::string::npos;
+                const bool realOk = seen > 0 && fromCentre && a.rows[1][0] != 0.0f;
                 std::printf(
                     "d3d12 multiview gate sky eye fix real change: the centre's grid to the left eye's, said %d, rows "
                     "%g %g -> %s\n",
@@ -1362,6 +1366,24 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
     }
     if (partC) {
         mv::set_sky_eye_log(true);
+        // A grid writer whose grid went back and forth, released and another made at its address, then one real
+        // change: said once, not taken as back and forth. Control (the check kept across, as before): not said.
+        {
+            int altNow = -1, altOld = -1;
+            const int now = mv::sky_eye_change_case_for_tests(false, &altNow);
+            const int old = mv::sky_eye_change_case_for_tests(true, &altOld);
+            const bool madeOk = now == 1 && altNow == 0;
+            std::printf(
+                "d3d12 multiview gate sky eye fix writer made again: the real change said %d, back and forth "
+                "%d -> %s\n",
+                now, altNow, madeOk ? "PASS" : "CHECK");
+            check(madeOk, "sky eye fix: a grid writer made again at its address starts the change check again");
+            std::printf(
+                "d3d12 multiview gate sky eye fix writer made again control: kept across, said %d, back and "
+                "forth %d -> %s\n",
+                old, altOld, old == 0 ? "FAIL as it must" : "CHECK (the control didn't fail)");
+            check(old == 0, "sky eye fix: the control carries the old writer's back and forth over");
+        }
         // The packing worker late: a grid writer's work queued for pipeline A, then B made at A's address before the
         // worker reads it: neither A's MSAA record nor its grid written for B. Control (the claim off): both written.
         {
