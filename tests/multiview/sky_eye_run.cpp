@@ -89,6 +89,7 @@ struct SkyRun {
     int lines = 0, linesAfter = 0;  // grid lines said over the run, and after the switch (`gridAfter`)
     std::vector<float> pixels;      // the eyes' target, slice 0, as drawn last
     int mapWrong = -1;              // (`second`) texels of the map the game's second dispatch didn't write right
+    int heldWrong = -1;             // (`gap`) frames during and after the gap whose right-eye row wasn't a remap
 };
 // A run's options: the eyes' projections jittered (an 8-frame pattern, as a temporal AA's), the grid switched to
 // `gridAfter` half way, a second dispatch of the game's (the map cleared between, no argument set again) after the
@@ -98,7 +99,9 @@ struct SkyOpts {
     const SkyEyeSpec* gridAfter = nullptr;
     bool second = false;
     bool bufferMap = false;
-    bool paraboloid = false;  // a second dispatch of the grid's shader drawing its other map (its switch row 1)
+    bool paraboloid = false;    // a second dispatch of the grid's shader drawing its other map (its switch row 1)
+    bool gap = false;           // the grid not dispatched for 10 frames half way (its rows read missing a while)
+    bool otherTexture = false;  // the sky samples another texture than the grid's map at the eye's UV
 };
 // Frames of one setup: the grid made for `gridEye` (or none dispatched), the eyes `eyes`; at least 80 frames and
 // 2 s (the line says itself at most once a second; WARP draws a frame in a few ms), and as long again after a switch.
@@ -272,18 +275,26 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sv.Texture2D.MipLevels = 1;
-    r.device->CreateShaderResourceView(map.Get(), &sv, at);
+    ComPtr<ID3D12Resource> other;  // (otherTexture: a screen-size texture of its own, not the grid's)
+    if (so.otherTexture) {
+        D3D12_RESOURCE_DESC od = map->GetDesc();
+        od.Flags = D3D12_RESOURCE_FLAG_NONE;
+        r.device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                          nullptr, IID_PPV_ARGS(&other));
+    }
+    r.device->CreateShaderResourceView(so.otherTexture ? other.Get() : map.Get(), &sv, at);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
     r.device->CreateRenderTargetView(colour.Get(), nullptr, rtv);
     const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = heap->GetGPUDescriptorHandleForHeapStart();
     const D3D12_GPU_DESCRIPTOR_HANDLE gpu1{gpu0.ptr + inc};
+    bool skipGrid = false;
     auto record = [&] {
         ID3D12GraphicsCommandList* l = r.list.Get();
         r.allocator->Reset();
         l->Reset(r.allocator.Get(), nullptr);
         ID3D12DescriptorHeap* hs[] = {heap.Get()};
         l->SetDescriptorHeaps(1, hs);
-        if (gridEye) {
+        if (gridEye && !skipGrid) {
             l->SetPipelineState(grid.Get());
             l->SetComputeRootSignature(gRoot.Get());
             l->SetComputeRootConstantBufferView(0, cb->GetGPUVirtualAddress() + kPassBytes);
@@ -344,8 +355,14 @@ SkyRun sky_run(Run& r, const SkyEyeSpec (&eyes)[2], const SkyEyeSpec* gridEye, u
         const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
         for (int f = 0; f < 20000 && (f < 80 || std::chrono::steady_clock::now() < until); ++f, ++frame) {
             if (so.jitter) fill(gridNow.w ? gridEye : nullptr, frame);
+            skipGrid = so.gap && f >= 150 && f < 160;
             mv::frame_from(g, 2.0, 0);
             record();
+            if (so.gap && f >= 150 && f < 200) {  // (the slot due now was drawn without the grid from f 153 on)
+                float h[2][8];
+                mv::sky_eye_rows_for_tests(h);
+                out.heldWrong = std::max(out.heldWrong, 0) + (h[1][0] != 0.0f && h[0][0] == 0.0f ? 0 : 1);
+            }
         }
     };
     frames_for(2.0);
@@ -439,14 +456,52 @@ void sky_eye_run_checks(Run& r, const std::function<int(const char*)>& errors) {
         std::printf("d3d12 multiview gate sky eye fix rows: \"%s\" said %d -> %s\n", kRows, log_count(kRows) - rows0,
                     ok ? "PASS" : "CHECK");
         check(ok, "sky eye fix: the right eye remapped, the left eye the game's read");
+        // The grid missing for 10 frames: the rows held (the right eye's remap, the left eye's read) all along.
+        SkyOpts gapped;
+        gapped.gap = true;
+        const SkyRun gap = sky_run(r, uneven, &left, kGridW, gapped);
+        std::printf("d3d12 multiview gate sky eye fix held: frames through a missing grid without the rows %d -> %s\n",
+                    gap.heldWrong, gap.heldWrong == 0 ? "PASS" : "CHECK");
+        check(gap.heldWrong == 0, "sky eye fix: the rows held while the grid is missing a few frames");
+        // A sample at the eye's UV reading a texture that isn't the grid's map: the sky left as it is, said.
+        SkyOpts otherOpts;
+        otherOpts.otherTexture = true;
+        const char* kOther = "not one made from the grid's map: the game's own sky left as it is";
+        const int other0 = log_count(kOther);
+        (void)sky_run(r, uneven, &left, kGridW, otherOpts);
+        float oh[2][8];
+        mv::sky_eye_rows_for_tests(oh);
+        const bool refused = log_count(kOther) > other0 && oh[0][0] == 0.0f && oh[1][0] == 0.0f;
+        std::printf(
+            "d3d12 multiview gate sky eye fix tie: another texture at the eye's UV refused %d, rows %g %g -> "
+            "%s\n",
+            refused, oh[0][0], oh[1][0], refused ? "PASS" : "CHECK");
+        check(refused, "sky eye fix: a sample not on the grid's map leaves the sky alone");
+        // Rows let go on another device's session.
+        (void)sky_run(r, uneven, &left, kGridW);
+        float before[2][8], after[2][8];
+        mv::sky_eye_rows_for_tests(before);
+        mv::sky_eye_reset_for_tests();
+        mv::sky_eye_rows_for_tests(after);
+        const bool cleared = before[1][0] != 0.0f && after[0][0] == 0.0f && after[1][0] == 0.0f;
+        std::printf("d3d12 multiview gate sky eye fix device change: right row before %g, after %g %g -> %s\n",
+                    before[1][0], after[0][0], after[1][0], cleared ? "PASS" : "CHECK");
+        check(cleared, "sky eye fix: a device change lets the rows go");
+        // The key off live: its line said, every row the game's read.
         mv::set_sky_eye_fix(false);
         const char* kOff = "d3d12 multiview: sky eye fix: in force: off";
         const int off0 = log_count(kOff);
         (void)sky_run(r, uneven, &left, kGridW);
-        const bool offSaid = log_count(kOff) == off0 + 1;
-        std::printf("d3d12 multiview gate sky eye fix rows control: the key off live, its line said %d -> %s\n",
-                    offSaid, offSaid ? "FAIL as it must" : "CHECK");
-        check(offSaid, "sky eye fix: the key off live is said");
+        float zero[2][8];
+        mv::sky_eye_rows_for_tests(zero);
+        const bool offSaid = log_count(kOff) == off0 + 1 && zero[0][0] == 0.0f && zero[1][0] == 0.0f;
+        std::printf(
+            "d3d12 multiview gate sky eye fix rows control: the key off live, its line said and rows %g %g -> "
+            "%s\n",
+            zero[0][0], zero[1][0], offSaid ? "FAIL as it must" : "CHECK");
+        check(offSaid, "sky eye fix: the key off live is said and its rows are the game's read");
+        // (the rest of this test as a session without the fix: no twin made from here on carries the rule)
+        mv::sky_eye_fix_launch_for_tests(-1);
     }
     // The centre's grid (both eyes' span), and symmetric eyes (the grid fits both).
     {

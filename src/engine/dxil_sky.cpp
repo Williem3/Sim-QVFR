@@ -635,4 +635,135 @@ EyeUvSamples eye_uv_reads(const std::string& psIr, const EyeUvShape& uv) {
     return {};
 }
 
+namespace {
+
+// An integer or float constant: buffer, row, component (a cbufferLoadLegacy's extractvalue).
+std::optional<Cb> any_cb(const Ir& ir, const std::string& v) {
+    const Ins* e = ir.of(v);
+    if (!e || e->op != "extractvalue" || e->args.size() != 2) return std::nullopt;
+    const Ins* ld = ir.of(e->args[0]);
+    if (!ld || (ld->fn != "dx.op.cbufferLoadLegacy.f32" && ld->fn != "dx.op.cbufferLoadLegacy.i32") ||
+        ld->args.size() != 3)
+        return std::nullopt;
+    Cb c;
+    if (!ir.cb_binding(ld->args[1], c.space, c.reg)) return std::nullopt;
+    c.row[0] = c.row[1] = static_cast<int>(int_literal(ld->args[2]).value_or(-1));
+    c.comp[0] = c.comp[1] = static_cast<int>(int_literal(e->args[1]).value_or(-1));
+    if (c.row[0] < 0 || c.comp[0] < 0) return std::nullopt;
+    return c;
+}
+
+// A sample's texture handle traced: createHandle(SRV, range, index); the index through an add of 0 and a bound select
+// (index < N ? index : default) to a constant.
+EyeUvSource source_of(const Ir& ir, const std::string& handle) {
+    EyeUvSource out;
+    const Ins* h = ir.of(handle);
+    for (int hops = 0; h && h->fn == "dx.op.annotateHandle" && h->args.size() >= 2 && hops < 4; ++hops)
+        h = ir.of(h->args[1]);
+    if (!h || h->fn != "dx.op.createHandle" || h->args.size() < 4 || int_literal(h->args[1]).value_or(-1) != 0)
+        return out;
+    const long long range = int_literal(h->args[2]).value_or(-1);
+    const auto res = ir.node("!dx.resources");
+    const auto lists = res && res->size() == 1 ? ir.node((*res)[0]) : nullptr;
+    const auto srvs = lists && lists->size() == 4 ? ir.node((*lists)[0]) : nullptr;
+    long long count = 1;
+    for (const std::string& r : srvs ? *srvs : std::vector<std::string>{}) {
+        const auto t = ir.node(r);
+        if (!t || t->size() < 6 || int_literal(last_word((*t)[0])).value_or(-2) != range) continue;
+        out.srvSpace = static_cast<uint32_t>(int_literal(last_word((*t)[3])).value_or(0));
+        out.srvReg = static_cast<uint32_t>(int_literal(last_word((*t)[4])).value_or(0));
+        count = int_literal(last_word((*t)[5])).value_or(1);
+        out.known = true;
+    }
+    if (!out.known) return out;
+    if (const auto lit = int_literal(h->args[3])) {
+        out.srvReg = static_cast<uint32_t>(*lit);
+        return out;
+    }
+    out.bindless = count != 1;
+    std::string v = h->args[3];
+    for (int step = 0; step < 8; ++step) {
+        if (const auto c = any_cb(ir, v)) {
+            out.cbSpace = c->space, out.cbReg = c->reg, out.row = c->row[0], out.comp = c->comp[0];
+            return out;
+        }
+        const Ins* in = ir.of(v);
+        if (!in) break;
+        if (in->op == "add" && in->args.size() == 2 && int_literal(in->args[1]).value_or(-1) == 0)
+            v = in->args[0];
+        else if (in->op == "select" && in->args.size() == 3)
+            v = int_literal(in->args[1]) ? in->args[2] : in->args[1];
+        else
+            break;
+    }
+    out.known = false;
+    return out;
+}
+
+}  // namespace
+
+std::vector<EyeUvSource> eye_uv_sources(const std::string& psIr, const EyeUvShape& uv) {
+    std::vector<EyeUvSource> out;
+    const Ir ir(psIr);
+    const EyeUvSamples at = eye_uv_reads(psIr, uv);
+    for (const size_t i : at.lines) {
+        const Ins in = parse(ir.body[i].substr(ir.body[i].find(" = ") + 3));
+        out.push_back(in.args.size() > 1 ? source_of(ir, in.args[1]) : EyeUvSource{});
+    }
+    return out;
+}
+
+ScreenUvShape screen_uv_shape(const std::string& psIr) {
+    ScreenUvShape out;
+    const Ir ir(psIr);
+    int posId = -1;
+    for (const Element& e : ir.signature(0))
+        if (e.kind == 3) posId = e.id;
+    if (posId < 0) return out.why = "no SV_Position input", out;
+    // (pos.a - row.a) / row.(a + 2), both axes of one row
+    std::set<std::string> uvs;
+    for (const auto& [v, in] : ir.defs) {
+        if (in.op != "fdiv" || in.args.size() != 2) continue;
+        const Ins* d = ir.of(in.args[0]);
+        const auto size = any_cb(ir, in.args[1]);
+        if (!d || d->op != "fsub" || d->args.size() != 2 || !size) continue;
+        const auto off = any_cb(ir, d->args[1]);
+        const Ins* p = ir.of(d->args[0]);
+        if (!off || !p || p->fn != "dx.op.loadInput.f32" || int_literal(p->args[1]).value_or(-1) != posId) continue;
+        const long long a = int_literal(p->args[3]).value_or(-1);
+        if ((a != 0 && a != 1) || off->comp[0] != a || size->comp[0] != a + 2 || off->row[0] != size->row[0]) continue;
+        if (out.offsetRow >= 0 && out.offsetRow != off->row[0]) continue;
+        out.offsetRow = off->row[0], out.cbSpace = off->space, out.cbReg = off->reg;
+        uvs.insert(v);
+    }
+    if (out.offsetRow < 0) return out.why = "no read at (SV_Position - c.xy) / c.zw", out;
+    // (the size compared with another constant: c.z == row.k)
+    for (const auto& [v, in] : ir.defs) {
+        if (in.op != "fcmp" || in.args.size() != 2) continue;
+        const auto a = any_cb(ir, in.args[0]), b = any_cb(ir, in.args[1]);
+        if (!a || !b) continue;
+        const Cb& other = a->row[0] == out.offsetRow && a->comp[0] == 2 ? *b : *a;
+        if ((a->row[0] == out.offsetRow && a->comp[0] == 2) || (b->row[0] == out.offsetRow && b->comp[0] == 2)) {
+            out.compareRow = other.row[0], out.compareComp = other.comp[0];
+            break;
+        }
+    }
+    // (samples whose coordinates are those values, or a select or phi taking them)
+    std::set<std::string> reach = uvs;
+    for (const auto& [v, in] : ir.defs) {
+        if (in.op == "select" && in.args.size() == 3 && (reach.count(in.args[1]) || reach.count(in.args[2])))
+            reach.insert(v);
+        if (in.op == "phi")
+            for (const auto& [val, block] : in.incoming)
+                if (reach.count(val)) reach.insert(v);
+    }
+    for (const auto& [v, in] : ir.defs) {
+        const long long op = in.op == "call" && !in.args.empty() ? int_literal(in.args[0]).value_or(-1) : -1;
+        if (starts(in.fn, "dx.op.sample") && op >= 60 && op <= 66 && in.args.size() >= 5 && reach.count(in.args[3]))
+            ++out.samples;
+    }
+    out.found = true;
+    return out;
+}
+
 }  // namespace simqvfr::dxil

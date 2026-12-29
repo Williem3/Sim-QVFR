@@ -27,8 +27,9 @@ namespace impl {
 // the eyes unremapped beside remapped focus views).
 bool eyes_by_twin(const ListState& s) {
     if (s.splitEyesTwin) return true;
-    // (only while a remap is in force: an eye the game's read draws by the game's own pipeline, as before)
-    if (!s.splitTwinSky || !sky_eye_fix_on() || !sky_eye_remapping()) return false;
+    // (only while the rows of the slot this list's draws read hold a remap: an eye with the game's read draws by the
+    // game's own pipeline, as before; never a widened flags pass, whose key promises the game's pipeline for the eyes)
+    if (!s.splitTwinSky || (s.flagsSplit && !s.split && !s.comp) || !sky_eye_slot_remap(s.focusSlot)) return false;
     static std::atomic<bool> saidOnce{false};
     if (!saidOnce.load(std::memory_order_relaxed) && !saidOnce.exchange(true))
         logf(

@@ -462,7 +462,7 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         if (read_file(dir / (key + ".vs.dxil"), v) && read_file(dir / (key + ".ps.dxil"), p) &&
             (!tiles_asked() || (read_file(dir / (key + ".tiles.txt"), tk) && tiles_parse(tk, t))) &&
             (!tiles_asked() || (read_file(dir / (key + ".reads.txt"), rk) && reads_parse(rk, t))) &&
-            read_file(dir / (key + ".sky.txt"), sk) && sky_parse(sk, t) &&
+            (!sky_eye_rule_asked() || (read_file(dir / (key + ".sky.txt"), sk) && sky_parse(sk, t))) &&
             dxil::is_dxil_container(v.data(), v.size()) && (p.empty() || dxil::is_dxil_container(p.data(), p.size())) &&
             (!screenMasks || (read_file(dir / (key + ".masks.txt"), mk) && masks_parse(mk, t))) &&
             (!mipBias || (read_file(dir / (key + ".bias.txt"), bk) && bias_parse(bk, t)))) {
@@ -609,7 +609,8 @@ TwinShaders twin_shaders(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYT
         const std::string tk = tiles_text(t), rk = reads_text(t), sk = sky_text(t);
         if ((tiles_asked() && !write_file(dir / (key + ".tiles.txt"), std::vector<uint8_t>(tk.begin(), tk.end()))) ||
             (tiles_asked() && !write_file(dir / (key + ".reads.txt"), std::vector<uint8_t>(rk.begin(), rk.end()))) ||
-            !write_file(dir / (key + ".sky.txt"), std::vector<uint8_t>(sk.begin(), sk.end())) ||
+            (sky_eye_rule_asked() &&
+             !write_file(dir / (key + ".sky.txt"), std::vector<uint8_t>(sk.begin(), sk.end()))) ||
             (screenMasks && !write_file(dir / (key + ".masks.txt"), std::vector<uint8_t>(mk.begin(), mk.end()))) ||
             (mipBias && !write_file(dir / (key + ".bias.txt"), std::vector<uint8_t>(bk.begin(), bk.end()))) ||
             !write_file(dir / (key + ".ps.dxil"), t.ps) || !write_file(dir / (key + ".vs.dxil"), t.vs))

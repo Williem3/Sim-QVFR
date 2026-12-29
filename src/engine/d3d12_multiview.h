@@ -896,10 +896,15 @@ void set_live_read_fix(bool on);
 void set_sky_eye_log(bool on);
 uint64_t sky_eye_copies_for_tests();
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
-// (rows 10-13) where the measured grid is one eye's and the other eye's read is off by a texel or more; it also turns the
-// measuring on. On at launch: the twins carry the rule; off live: every eye's rows the game's read. "d3d12 multiview:
-// sky eye fix: in force: ..." once a frame has used it.
+// (rows 10-13) where the measured grid is understood (one eye's, or the centre's), every sample at the eye's UV reads a
+// texture made from the grid's map, and the eye's read is off by 0.75 map texel or more; it also turns the measuring
+// on. On at launch: the twins carry the rule; off live: every eye's rows the game's read. "d3d12 multiview: sky eye fix:
+// in force: ..." once a frame has used it. The tests: the launch's choice set again (-1: not chosen), the rows now, and
+// the session's objects let go as another device's session would.
 void set_sky_eye_fix(bool on);
+void sky_eye_fix_launch_for_tests(int on);
+void sky_eye_rows_for_tests(float (&h)[2][8]);
+void sky_eye_reset_for_tests();
 // [experiment] ace_multiview_live_tile_fix (live, 1 by default): 0 writes row 15.xy as 0, so a focus view's screen-tile
 // lookup (dxil Options::screenTiles) reads the eyes' tile lists at the launch layout's tile, as before that fix (no
 // twin made again). "d3d12 multiview: live tile fix: in force: ..." once a frame has used it.

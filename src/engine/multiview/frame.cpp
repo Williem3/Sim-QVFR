@@ -490,6 +490,7 @@ void frame(const Geometry& given) {
     // (rows 10-13 the sky eye fix's remaps: the left eye's, the right eye's; a per-eye buffer its own eye's in both)
     float skyRows[2][8];
     sky_eye_rows(skyRows);
+    sky_eye_slot(next, skyRows);  // (this slot's draws split their eyes by the twin only where these rows remap)
     static_assert(
         dxil::kMaskValueRow * 4 + dxil::kMaskSlots <= dxil::kSkyRow * 4 && dxil::kSkyRow + 4 == dxil::kTileLiveRow,
         "rows 10-13 hold no slot's value");

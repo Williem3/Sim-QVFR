@@ -55,4 +55,27 @@ EyeUvSamples eye_uv_samples(const std::vector<std::string>& lines, size_t begin,
 // first column (as the linked stages place it): the samples found (empty when the input isn't there).
 EyeUvSamples eye_uv_reads(const std::string& psIr, const EyeUvShape& uv);
 
+// Each such sample's texture: a fixed SRV register, or an entry of a bindless SRV range at an index the shader reads
+// from a constant (its buffer, row and component); `known` false: not traced to either.
+struct EyeUvSource {
+    bool known = false, bindless = false;
+    uint32_t srvSpace = 0, srvReg = 0;  // (bindless: the range's first register)
+    uint32_t cbSpace = 0, cbReg = 0;
+    int row = -1, comp = -1;
+};
+std::vector<EyeUvSource> eye_uv_sources(const std::string& psIr, const EyeUvShape& uv);
+
+// A pixel shader's screen lookups at (SV_Position.xy - c.xy) / c.zw of one constant row c (a view's offset and size),
+// and the row it compares c.z with (a select between that and another UV when they're equal): the haze and fog maps
+// a scene's materials read by the view's own pixel.
+struct ScreenUvShape {
+    bool found = false;
+    std::string why;
+    uint32_t cbSpace = 0, cbReg = 0;
+    int offsetRow = -1;                     // its xy the offset, zw the size
+    int compareRow = -1, compareComp = -1;  // (-1: none)
+    int samples = 0;                        // samples whose coordinates come from it
+};
+ScreenUvShape screen_uv_shape(const std::string& psIr);
+
 }  // namespace simqvfr::dxil

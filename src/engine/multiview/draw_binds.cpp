@@ -611,6 +611,7 @@ ID3D12PipelineState* before_draw(List* l, ListState& s, uint32_t instances, bool
     if (s.maskWriteRt) mask_writer_seen(l, s, s.maskWriteRt, "a draw into it", s.gamePso, false);
     if (s.stereo && aa_auto()) proj_capture(l, s);
     if (s.stereo && skyDrawsN.load(std::memory_order_relaxed)) sky_eye_draw(l, s);  // (the sky's eye rows copied)
+    if (s.stereo && skyFogsN.load(std::memory_order_relaxed)) sky_fog_draw(l, s);   // (the log's haze rows copied)
     if (!s.stereo) {
         if (s.roomTargets) {
             bump(kPerEyeDraws);

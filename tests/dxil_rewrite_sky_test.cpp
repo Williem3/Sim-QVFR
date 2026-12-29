@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -250,5 +251,6 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     eye_checks();
     mv::set_sky_eye_fix(true);  // (as at launch: the twins carry the sky rule)
     sky_warp_checks();
+    sky_cache_checks();
     return test_result();
 }

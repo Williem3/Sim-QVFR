@@ -264,8 +264,20 @@ void sky_warp_checks() {
     }
     const auto vs = dxil::compile_hlsl(sky_vs(true, "0.5 - cy / cw * 0.5"), {L"-T", L"vs_6_0", L"-E", L"main"});
     const auto ps = dxil::compile_hlsl(kSkyPs1, {L"-T", L"ps_6_0", L"-E", L"main"});
-    const mv::TwinShaders t =
-        mv::twin_shaders({vs.data(), vs.size()}, {ps.data(), ps.size()}, dxil::kRemapSpace, dxil::kRemapRegister, L"");
+    // (through the twin cache, as a game's second launch: rewritten once, then read with its sidecar)
+    const std::wstring cache = temp_path(L"mv12-sky-cache");
+    std::error_code gone;
+    std::filesystem::remove_all(cache, gone);
+    const D3D12_SHADER_BYTECODE vb{vs.data(), vs.size()}, pb{ps.data(), ps.size()};
+    const mv::TwinShaders made = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    const mv::TwinShaders t = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    std::printf(
+        "dxil sky gate warp twin cache: rewritten %d then from the cache %d, the same bytes %d, sky samples %d "
+        "%d -> %s\n",
+        !made.fromCache, t.fromCache, made.ps == t.ps && made.vs == t.vs, made.skySamples, t.skySamples,
+        !made.fromCache && t.fromCache && made.ps == t.ps && t.skySamples == 1 ? "PASS" : "CHECK");
+    check(!made.fromCache && t.fromCache && made.ps == t.ps && t.skySamples == 1,
+          "sky warp: the twin read back from the cache with its sky samples");
     std::printf("dxil sky gate warp twin: %s, sky samples %d%s%s -> %s\n", t.why.empty() ? "made" : t.why.c_str(),
                 t.skySamples, t.skyWhy.empty() ? "" : ": ", t.skyWhy.c_str(),
                 t.why.empty() && t.skySamples == 1 ? "PASS" : "CHECK");
@@ -339,4 +351,39 @@ void sky_warp_checks() {
             check(fails, "sky warp control: the game's read of the right eye misses its direction");
         }
     }
+}
+
+// The cache with the key off: no sky sidecar written or needed, a hit on the second read, the twin's bytes as without
+// the fix; with it on, a key of its own (rewritten once) and its sidecar.
+void sky_cache_checks() {
+    const auto vs = dxil::compile_hlsl(sky_vs(true, "0.5 - cy / cw * 0.5"), {L"-T", L"vs_6_0", L"-E", L"main"});
+    const auto ps = dxil::compile_hlsl(kSkyPs1, {L"-T", L"ps_6_0", L"-E", L"main"});
+    const D3D12_SHADER_BYTECODE vb{vs.data(), vs.size()}, pb{ps.data(), ps.size()};
+    const std::wstring cache = temp_path(L"mv12-sky-cache-off");
+    std::error_code gone;
+    std::filesystem::remove_all(cache, gone);
+    auto sky_files = [&] {
+        int n = 0;
+        for (const auto& e : std::filesystem::directory_iterator(cache, gone))
+            n += e.path().wstring().find(L".sky.txt") != std::wstring::npos ? 1 : 0;
+        return n;
+    };
+    mv::sky_eye_fix_launch_for_tests(0);
+    const mv::TwinShaders a = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    const mv::TwinShaders b = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    const int offFiles = sky_files();
+    const bool off = !a.fromCache && b.fromCache && a.ps == b.ps && a.skySamples == 0 && offFiles == 0;
+    mv::sky_eye_fix_launch_for_tests(1);
+    const mv::TwinShaders c = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    const mv::TwinShaders d = mv::twin_shaders(vb, pb, dxil::kRemapSpace, dxil::kRemapRegister, cache);
+    const bool on =
+        !c.fromCache && d.fromCache && c.skySamples == 1 && d.skySamples == 1 && sky_files() == 1 && c.ps != a.ps;
+    std::printf("dxil sky gate cache key off: rewritten %d then hit %d, sky files %d, samples %d -> %s\n", !a.fromCache,
+                b.fromCache, offFiles, a.skySamples, off ? "PASS" : "CHECK");
+    std::printf(
+        "dxil sky gate cache key off control: the key on, rewritten %d (another key) then hit %d, sky files "
+        "%d -> %s\n",
+        !c.fromCache, d.fromCache, sky_files(), on ? "FAIL as it must" : "CHECK");
+    check(off && on, "sky cache: the key off reads and writes no sidecar, its twins as before; on, its own key");
+    std::filesystem::remove_all(cache, gone);
 }
