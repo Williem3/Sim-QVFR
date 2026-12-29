@@ -64,6 +64,7 @@ struct FlowInput {
 
 struct Counts {
     uint64_t runs = 0, used = 0, late = 0, busy = 0, noDescriptors = 0;
+    uint64_t otherSize = 0;             // eye frames without it: the other eye holds the session at another size
     uint64_t done = 0;                  // runs seen through
     int64_t doneNs = 0, longestNs = 0;  // from a run's start to the CPU seeing it done (longest: since the last log)
     uint64_t bytes = 0;                 // our textures now (the unit's own memory not counted: not known)
@@ -73,6 +74,7 @@ struct Counts {
 struct Faults {
     bool noLateCheck = false;  // the Wait queued without the CPU's check, and no 100 ms limit
     bool scaleWrong = false;   // flow_cs's sizes as if the tone were at the eye's size
+    bool sizeRuleOff = false;  // eyes of two sizes make the session anew each time
 };
 
 enum class MapKind { Tone, Turned, Vectors, Map };

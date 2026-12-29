@@ -223,7 +223,8 @@ struct Flow::Impl {
 
     std::unique_ptr<Library> library;
     bool librarySet = false, loaded = false;
-    bool wanted = false, off = false, hung = false;
+    bool wanted = false, off = false, hung = false, sizesLogged = false;
+    UINT eyeW[2] = {}, eyeH[2] = {};  // each eye's tone size, last asked (kept when the session is made anew)
     Faults faults;
     ComPtr<ID3D12Device> dev;
     bool failed = false;
@@ -620,6 +621,15 @@ bool Flow::Impl::compute(ID3D12PipelineState* pso, Map& out, UINT w, UINT h, UIN
 // The runs that went, as the CPU sees them now.
 void Flow::Impl::poll() {
     if (!flowFence) return;
+    // A removed device's fences read as reached: say so once, before anything takes that for a result.
+    if (!off && dev) {
+        const HRESULT removed = dev->GetDeviceRemovedReason();
+        if (removed != S_OK) {
+            char where[96];
+            std::snprintf(where, sizeof(where), "the game's device was removed (0x%08lX)", (unsigned long)removed);
+            turn_off(where, kDeviceGone);
+        }
+    }
     const uint64_t completed = flowFence->GetCompletedValue();
     const int64_t now = clock_ns();
     for (Eye& e : eyes) {
@@ -687,6 +697,21 @@ bool Flow::record(ID3D12GraphicsCommandList* list, int eye, const warp12::EyeSou
         cd.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS)
         return false;  // the warp draws this eye without its tone too (warp.cpp castable)
     const UINT w = half_of(s.w), h = half_of(s.h);
+    q.eyeW[eye] = w;
+    q.eyeH[eye] = h;
+    // One session for both eyes: while the other eye still asks at the session's size, this one goes without, so two
+    // eyes of different sizes never make the session anew each frame (a real size change moves both eyes).
+    const int other = 1 - eye;
+    if (!q.faults.sizeRuleOff && q.session && (w != q.sessionW || h != q.sessionH) && q.eyeW[other] == q.sessionW &&
+        q.eyeH[other] == q.sessionH) {
+        if (!std::exchange(q.sizesLogged, true))
+            logf(
+                "framegen paced d3d12: optical flow: eye %d's tone is %u x %u, eye %d's %u x %u; eye %d goes without "
+                "it "
+                "(one session, at the size it was made for)",
+                eye, w, h, other, q.sessionW, q.sessionH, eye);
+        return ++q.counts.otherSize, false;
+    }
     if (!q.open(w, h)) return q.off ? false : (++q.counts.busy, false);
     if (!q.make_eye(e, w, h)) return false;
     int now = -1, before = -1;
@@ -766,7 +791,7 @@ void Flow::sent(ID3D12Fence* ours, uint64_t value) {
 
 bool Flow::gate(ID3D12CommandQueue* queue, int eye, int64_t time) {
     Impl& p = *impl_;
-    if (!queue || eye < 0 || eye > 1 || !p.flowFence) return false;
+    if (!queue || eye < 0 || eye > 1 || !p.flowFence || !p.wanted) return false;  // switched off live: no Wait
     p.poll();
     if (p.off) return false;
     using Run = Impl::Eye::Run;
@@ -839,16 +864,18 @@ void Flow::log(double seconds) {
     const Counts n = p.counts, b = std::exchange(p.logged, p.counts);
     p.counts.longestNs = 0;  // the second's
     p.logged.longestNs = 0;
-    if (n.runs == b.runs && n.late == b.late) return;
+    if (n.runs == b.runs && n.late == b.late && n.otherSize == b.otherSize) return;
     using U = unsigned long long;
     const uint64_t done = n.done - b.done;
     logf(
         "framegen paced d3d12: flow, %.1f s: runs %llu, used %llu, late %llu (drawn without it), busy %llu (a run "
-        "still going: none asked), descriptors none free %llu; a run seen done %.2f ms after it went on average, "
+        "still going: none asked), other eye's size %llu, descriptors none free %llu; a run seen done %.2f ms after it "
+        "went on average, "
         "%.2f the longest; %.1f MB",
         seconds, (U)(n.runs - b.runs), (U)(n.used - b.used), (U)(n.late - b.late), (U)(n.busy - b.busy),
-        (U)(n.noDescriptors - b.noDescriptors), done ? (double)(n.doneNs - b.doneNs) / (double)done / 1e6 : 0.0,
-        (double)n.longestNs / 1e6, (double)n.bytes / 1e6);
+        (U)(n.otherSize - b.otherSize), (U)(n.noDescriptors - b.noDescriptors),
+        done ? (double)(n.doneNs - b.doneNs) / (double)done / 1e6 : 0.0, (double)n.longestNs / 1e6,
+        (double)n.bytes / 1e6);
 }
 
 bool Flow::map_for_tests(MapKind kind, int eye, MapView& out) const {

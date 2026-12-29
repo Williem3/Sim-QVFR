@@ -262,6 +262,7 @@ class Fake final : public f12::Library {
         list_->Close();
         session = this;
         ++sessions;
+        ++creates;
         return f12::kOk;
     }
     int formats(void*, f12::Usage usage, std::vector<DXGI_FORMAT>& out) override {
@@ -341,7 +342,7 @@ class Fake final : public f12::Library {
     }
     std::string last_error(void*) override { return fail_ == Fail::None ? "" : "the fake refused"; }
 
-    int sessions = 0, registered = 0, runs = 0;
+    int sessions = 0, registered = 0, runs = 0, creates = 0;
 
   private:
     Fail fail_;
@@ -776,6 +777,80 @@ void refusals() {
     refuse(Fail::Execute, false, "a run (nvOFExecuteD3D12)");
 }
 
+// ---------------------------------------------------------------- two eyes of different sizes
+
+struct Sizes {
+    int creates = 0, lines = 0, gated0 = 0, gated1 = 0;
+    uint64_t otherSize = 0;
+    bool queue = true;
+};
+// Six frames of two eyes, 128 x 96 and 96 x 64: one session, at the first eye's size; the other eye goes without.
+Sizes sizes_run(bool ruleOff) {
+    const ComPtr<ID3D12Resource> big =
+                                     tex12(128, 96, kColour, bytes_of(image(128, 96, 0)), 16,
+                                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                 small =
+                                     tex12(96, 64, kColour, bytes_of(image(96, 64, 0)), 16,
+                                           D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Sizes r;
+    mark_log();
+    {
+        f12::Flow f;
+        auto fake = std::make_unique<Fake>(Fail::None, made_up(f12::cells(64), f12::cells(48)));
+        Fake* unit = fake.get();
+        f.set_library(std::move(fake));
+        f.set_wanted(true);
+        f12::Faults faults;
+        faults.sizeRuleOff = ruleOff;
+        f.set_faults(faults);
+        const w11::Pose p = look(0, 0);
+        for (int n = 0; n < 6; ++n) {
+            const int64_t t = 1000 * (n + 1), before = n ? 1000 * n : 0;
+            const w12::EyeSource s0 = eye_of(big.Get(), 128, 96, t, before, p, p),
+                                 s1 = eye_of(small.Get(), 96, 64, t, before, p, p);
+            uint64_t v = 0;
+            r.queue &= submit(
+                [&](ID3D12GraphicsCommandList* l) {
+                    f.record(l, 0, s0, kColour);
+                    f.record(l, 1, s1, kColour);
+                    f.close_list(l);
+                },
+                v, 2000);
+            f.sent(fence12.Get(), v);
+            Sleep(5);
+            bool gated = false, input = false;
+            r.queue &= draw(f, 0, s0, 20, gated, input);
+            r.gated0 += gated;
+            r.queue &= draw(f, 1, s1, 0, gated, input);
+            r.gated1 += gated;
+        }
+        r.creates = unit->creates;
+        r.otherSize = f.counts().otherSize;
+        f.release();
+    }
+    r.lines = lines_with("goes without it (one session");
+    debug_errors();
+    return r;
+}
+
+void eye_sizes() {
+    std::printf(" two eyes of different sizes\n");
+    const Sizes r = sizes_run(false);
+    const bool ok = r.queue && r.creates == 1 && r.lines == 1 && r.otherSize >= 5 && r.gated0 >= 4 && r.gated1 == 0;
+    char what[512];
+    std::snprintf(what, sizeof(what),
+                  "%s gate eye_sizes: sessions_made=%d size_lines=%d other_size=%llu gated_eye0=%d gated_eye1=%d "
+                  "queue_ok=%d -> %s",
+                  kName, r.creates, r.lines, (unsigned long long)r.otherSize, r.gated0, r.gated1, r.queue,
+                  ok ? "PASS" : "CHECK (the session was made anew for the other eye, or eye 0 lost its flow)");
+    check(ok, what);
+    const Sizes c = sizes_run(true);
+    const bool fails = c.creates > 1;
+    std::snprintf(what, sizeof(what), "%s gate eye_sizes control: fault=size_rule_off sessions_made=%d -> %s", kName,
+                  c.creates, fails ? "FAIL as it must" : "PASS (CHECK: the planted defect went unseen)");
+    check(fails, what);
+}
+
 // ---------------------------------------------------------------- a unit that never signals
 
 struct Late {
@@ -972,6 +1047,7 @@ int SIM_QVFR_TEST_MAIN() {
     rules();
     flow_cs();
     refusals();
+    eye_sizes();
     // NVIDIA's unit next, before the fake that hangs.
     card_moved();
     if (!open12(adapter.Get())) check(false, "the WARP device again");
