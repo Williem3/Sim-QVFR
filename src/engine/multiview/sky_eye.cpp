@@ -28,7 +28,7 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
-std::atomic<uint32_t> skyGridsN{0}, skyDrawsN{0}, skyFogsN{0}, skyDerivedN{0};
+std::atomic<uint32_t> skyGridsN{0}, skyDrawsN{0}, skyFogsN{0}, skyDerivedN{0}, skyRuledN{0};
 std::atomic<bool> skySlot[kFrames];  // (each frame slot's rows: a remap in force for either eye)
 extern SRWLOCK liveBufLock;          // (live_consts.cpp: the game's buffers as made, while live eyes are on)
 std::atomic<bool> skyLog{false};
@@ -78,10 +78,16 @@ std::unordered_map<const void*, std::shared_ptr<const FogPipe>> fogs;
 // the map). All of it starts again when the grid's writer is another pipeline.
 std::mutex derivedLock;
 std::vector<ID3D12Resource*> hops[3];
-const void* hopsWriter = nullptr;
+std::atomic<const void*> hopsWriter{nullptr};
+std::atomic<uint32_t> hopsGen{0};  // (one more each time a texture joins or leaves the chain: untied ones judged again)
+// The pipelines whose twins carry the sky rule (they remap whenever the rows do): each must stand tied.
+std::unordered_map<const void*, int> ruled;
 constexpr size_t kHopMost[3] = {8, 16, 16};
 // The per-dispatch walk runs only while a sky pipeline has no verdict yet (the chain is then still being learned).
 std::atomic<bool> chainOpen{true};
+// (the tests' controls: false judges a slot whatever pipeline its address names now, as before the reading check;
+// `oldVerdicts` true: one read off the map unties for good and an unmeasured pipeline blocks nothing, as before)
+std::atomic<bool> readingCheck{true}, oldVerdicts{false};
 
 template <class T>
 std::shared_ptr<const T> find_in(const std::unordered_map<const void*, std::shared_ptr<const T>>& m, const void* p) {
@@ -116,8 +122,12 @@ static_assert(kGridCopies * kGridCopyBytes <= kEyeAt && kEyeAt + (kEyeRows + 1) 
               "a slot");
 // A sky pipeline's verdict stands once kConfirmReads reads in a row found every sample on the grid's map; a pipeline
 // not drawn for kActiveFrames counts no more.
+// The same number of reads in a row off it unties; a read that can't tell (a descriptor not followed) is none.
 constexpr int kConfirmReads = 8;
 constexpr uint64_t kActiveFrames = 120;
+// An untied pipeline judged again after this long, or once the chain's textures change; a tied one losing its map
+// keeps the last rows up to kHoldFrames while it is judged anew.
+constexpr uint64_t kRejudgeMs = 5000, kHoldFrames = 60;
 // Seconds of sky draws copied without one read back (their stamp missing) before the line says so.
 constexpr uint64_t kNoReadMs = 3000;
 constexpr int kSources = 4;  // the samples at the eye's UV a sky pipeline is tied by
@@ -148,7 +158,8 @@ struct PipeAt {
     std::pair<uint64_t, uint64_t> hash{};
     SourceAt src[kSources];
     int sources = 0;
-    std::string untied;   // (why its samples can't be told from its draw: no verdict but "untied")
+    std::string untied;   // (why its samples can never be told by their shape: no verdict but "untied")
+    std::string miss;     // (why they couldn't be told at this draw: no verdict at all)
     bool copied = false;  // (its index rows copied: read once the stamp is there, after its `indexRows` rows)
     uint32_t indexRows = 0;
 };
@@ -194,14 +205,25 @@ struct Cap {
     // Each sky pipeline's verdict (decided per pipeline, standing until the pipeline, the grid's writer or its map's
     // size changes): 0 none yet, 1 tied (every sample at the eye's UV on the grid's map), 2 untied.
     struct Verdict {
-        int state = 0, good = 0;
+        int state = 0, good = 0, bad = 0;  // (reads in a row on the grid's map, and off it)
+        bool structural = false;           // (untied by its shape: never judged again)
+        int saidState = 0;                 // (the line's last: 1 tied, 2 untied with saidWhy, 0 judged anew)
+        std::string saidWhy;
         ID3D12Resource* tex[kSources] = {};
         std::string why;
         std::pair<uint64_t, uint64_t> hash{};
-        uint64_t lastFrame = 0;
+        uint64_t lastFrame = 0, heldFrom = 0;  // (heldFrom: the frame a tied one lost its map, the rows held from)
+        uint64_t untiedMs = 0;
+        uint32_t gen = 0;            // (the chain's generation when untied)
         const void* pipe = nullptr;  // (the reading it is of)
     };
     std::unordered_map<const void*, Verdict> verdicts;
+    // Pipelines carrying the rule that were drawn but not measured: the frame and why (said once per reason).
+    struct Unmeasured {
+        uint64_t lastFrame = 0;
+        std::string said;
+    };
+    std::unordered_map<const void*, Unmeasured> unmeasured;
     const void* verdictWriter = nullptr;
     uint32_t verdictW = 0, verdictH = 0;
     uint64_t readMs = 0, copiedMs = 0;  // (the last read back and the last sky copy: the missing-stamp line)
@@ -230,13 +252,15 @@ void drop_objects() {
         cap.line = SkyLine{};
         cap.gridSlot = Slot{};
         cap.verdicts.clear();
+        cap.unmeasured.clear();
         cap.readMs = cap.copiedMs = 0;
         cap.noReadSaid = false;
     }
     skyRemapping.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(derivedLock);
     for (auto& v : hops) v.clear();
-    hopsWriter = nullptr;
+    hopsWriter.store(nullptr);
+    hopsGen.fetch_add(1);
     skyDerivedN.store(0, std::memory_order_relaxed);
     chainOpen.store(true, std::memory_order_relaxed);
 }
@@ -414,9 +438,10 @@ bool is_derived(ID3D12Resource* r) {
 // Outputs at hop `h`; from the grid's writer `writer` (hop 0): another writer starts the chain again.
 void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writer = nullptr) {
     std::lock_guard<std::mutex> lock(derivedLock);
-    if (writer && writer != hopsWriter) {
+    if (writer && writer != hopsWriter.load()) {
         for (auto& v : hops) v.clear();
-        hopsWriter = writer;
+        hopsWriter.store(writer);
+        hopsGen.fetch_add(1);
         chainOpen.store(true, std::memory_order_relaxed);
     }
     for (ID3D12Resource* r : outputs) {
@@ -425,13 +450,15 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
         for (const auto& v : hops) known = known || std::find(v.begin(), v.end(), r) != v.end();
         if (known) continue;
         auto& v = hops[h];
-        if (v.size() >= kHopMost[h]) {
-            if (h == 0)  // (the grid's own maps more than it ever writes: all again, never one of them dropped)
-                for (auto& w : hops) w.clear();
-            else
-                v.erase(v.begin());
+        if (v.size() >= kHopMost[h]) {  // (full: the oldest that isn't one of this dispatch's own outputs goes)
+            const auto old = std::find_if(v.begin(), v.end(), [&](ID3D12Resource* o) {
+                return std::find(outputs.begin(), outputs.end(), o) == outputs.end();
+            });
+            if (old == v.end()) continue;
+            v.erase(old);
         }
         v.push_back(r);
+        hopsGen.fetch_add(1);
     }
     size_t n = 0;
     for (const auto& v : hops) n += v.size();
@@ -439,13 +466,37 @@ void derive(const std::vector<ID3D12Resource*>& outputs, int h, const void* writ
 }
 
 void sky_pipeline_made(const void* pso) {
-    if (!skyDrawsN.load(std::memory_order_relaxed) && !skyFogsN.load(std::memory_order_relaxed)) return;
+    if (!skyDrawsN.load(std::memory_order_relaxed) && !skyFogsN.load(std::memory_order_relaxed) &&
+        !skyRuledN.load(std::memory_order_relaxed))
+        return;
     AcquireSRWLockExclusive(&skyLock);  // (a pipeline made at a released one's address isn't it)
     if (draws.erase(pso)) skyDrawsN.store(static_cast<uint32_t>(draws.size()), std::memory_order_relaxed);
     if (fogs.erase(pso)) skyFogsN.store(static_cast<uint32_t>(fogs.size()), std::memory_order_relaxed);
+    if (ruled.erase(pso)) skyRuledN.store(static_cast<uint32_t>(ruled.size()), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&skyLock);
     std::lock_guard<std::mutex> lock(cap.lock);
     cap.verdicts.erase(pso);
+    cap.unmeasured.erase(pso);
+}
+
+void sky_rule_twin(const void* pso) {
+    AcquireSRWLockExclusive(&skyLock);
+    ruled[pso] = 1;
+    skyRuledN.store(static_cast<uint32_t>(ruled.size()), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&skyLock);
+}
+
+void sky_texture_made(const void* resource) {
+    if (!skyDerivedN.load(std::memory_order_relaxed)) return;
+    auto* const r = static_cast<ID3D12Resource*>(const_cast<void*>(resource));
+    std::lock_guard<std::mutex> lock(derivedLock);
+    size_t n = 0;
+    bool gone = false;
+    for (auto& v : hops) {
+        if (const auto it = std::find(v.begin(), v.end(), r); it != v.end()) v.erase(it), gone = true;
+        n += v.size();
+    }
+    if (gone) hopsGen.fetch_add(1), skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
 }
 
 void sky_grid_forget(const void* pso) {
@@ -613,12 +664,40 @@ void sky_any_dispatch(ListState& s) {
     if (lowest < 2) derive(uavs, lowest + 1);  // (a pass over the grid's map, or over its upscaling: its outputs)
 }
 
+namespace {
+// A pipeline carrying the rule drawn without its measuring: it blocks the remap a while; said once per reason.
+void unmeasured(const void* pso, const char* why) {
+    AcquireSRWLockShared(&skyLock);
+    const bool ruledHere = ruled.count(pso) != 0;
+    ReleaseSRWLockShared(&skyLock);
+    if (!ruledHere) return;
+    bool say = false;
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        Cap::Unmeasured& u = cap.unmeasured[pso];
+        u.lastFrame = frames.load(std::memory_order_relaxed) + 1;
+        if (u.said != why && cap.unmeasured.size() <= 64) u.said = why, say = true;
+    }
+    if (say)
+        logf(
+            "d3d12 multiview: sky eye fix: pipeline %p carries the sky rule but isn't measured (%s): the game's own "
+            "sky "
+            "for every view while it draws",
+            pso, why);
+}
+}  // namespace
+
 void sky_eye_draw(List* l, ListState& s) {
-    const std::shared_ptr<const DrawPipe> d = find_in(draws, s.gamePso);
-    if (!d) return;
+    const std::shared_ptr<const DrawPipe> d =
+        skyDrawsN.load(std::memory_order_relaxed) ? find_in(draws, s.gamePso) : nullptr;
+    if (!d) {
+        if (skyRuledN.load(std::memory_order_relaxed))
+            unmeasured(s.gamePso, "its shaders not read as a sky, or not yet");
+        return;
+    }
     const uint64_t f = frames.load(std::memory_order_relaxed) + 1;
     const uint32_t slot = static_cast<uint32_t>(f % kSkySlots);
-    bool eyes = false;
+    bool eyes = false, full = false;
     int pipe = -1;
     {
         std::lock_guard<std::mutex> lock(cap.lock);
@@ -628,8 +707,10 @@ void sky_eye_draw(List* l, ListState& s) {
         bool seen = false;
         for (int k = 0; !fresh && k < sl.pipeN; ++k) seen = seen || sl.pipes[k].pso == s.gamePso;
         if (!seen && (fresh ? 0 : sl.pipeN) < static_cast<int>(kPipes)) pipe = fresh ? 0 : sl.pipeN;
-        if (!eyes && pipe < 0) return;
+        full = !eyes && pipe < 0 && !seen;
+        if (!eyes && pipe < 0 && !full) return;
     }
+    if (full) return unmeasured(s.gamePso, "more sky pipelines in a frame than are followed");
     int rows[kEyeRows];
     for (int e = 0; e < 2; ++e) {
         for (int k = 0; k < 4; ++k) rows[e * 7 + k] = d->uv.view[e][k];
@@ -639,7 +720,7 @@ void sky_eye_draw(List* l, ListState& s) {
     uint8_t visibility = 0;
     const D3D12_GPU_VIRTUAL_ADDRESS va = root_cbv(l, s, false, d->uv.cbSpace, d->uv.cbReg, rows, kEyeRows, why,
                                                   D3D12_SHADER_VISIBILITY_VERTEX, &visibility);
-    if (!va) return not_read("the sky's eye rows", why);
+    if (!va) return not_read("the sky's eye rows", why), unmeasured(s.gamePso, why ? why : "its eye rows not read");
     if (!cap_setup()) return;
     // (each sample's texture as the draw binds it: a fixed register's resource read from its descriptor now, a bindless
     // index's row copied and its descriptor read from the bound table once the copy is back)
@@ -652,7 +733,7 @@ void sky_eye_draw(List* l, ListState& s) {
     for (const dxil::EyeUvSource& src : d->sources) indexed = indexed || src.bindless;
     if (indexed && visibility != D3D12_SHADER_VISIBILITY_ALL && at.untied.empty())
         at.untied = "the eyes' rows in a buffer the vertex shader alone sees (the samples' index may be another's)";
-    for (int k = 0; k < at.sources && at.untied.empty(); ++k) {
+    for (int k = 0; k < at.sources && at.untied.empty() && at.miss.empty(); ++k) {
         const dxil::EyeUvSource& src = d->sources[static_cast<size_t>(k)];
         SourceAt& a = at.src[k];
         a.bindless = src.bindless;
@@ -662,7 +743,7 @@ void sky_eye_draw(List* l, ListState& s) {
                 srv_descriptor(shape->params[p], src.srvSpace, src.srvReg, off))
                 a.param = static_cast<int>(p), a.table = s.gfxTables[p];
         if (a.param < 0) {
-            at.untied = "a sample's texture isn't in a table bound at the draw";
+            at.miss = "a sample's texture isn't in a table bound at the draw";
             break;
         }
         a.shape = shape, a.rangeSpace = src.srvSpace, a.rangeLower = src.srvReg;
@@ -679,9 +760,9 @@ void sky_eye_draw(List* l, ListState& s) {
         if (census_descriptor(a.table + uint64_t(off) * viewStep.load(std::memory_order_relaxed), rec) && rec.kind == 1)
             a.fixed = rec.resource;
         else
-            at.untied = "a sample's texture descriptor isn't one we follow";
+            at.miss = "a sample's texture descriptor isn't one we follow";
     }
-    at.copied = at.untied.empty() && n > 0;
+    at.copied = at.untied.empty() && at.miss.empty() && n > 0;
     at.indexRows = static_cast<uint32_t>(n);
     {
         std::lock_guard<std::mutex> lock(cap.lock);
@@ -842,10 +923,11 @@ SkyMeasure measure(const Slot& sl, Slot* gridSlot, const uint8_t* gridBytes, uin
 // gets its remap where the grid is understood (one eye's, or the centre's); every other case the game's read, said once
 // on a change.
 // A sky pipeline's samples at the eye's UV this frame count: 1 every texture on the grid's map (its index read from
-// its copy, its descriptor from the table its draw bound), -1 one that isn't (`why`), 0 not known yet (its copy not
-// back). `tex` the textures.
+// its copy, its descriptor from the table its draw bound), -1 one that isn't, 0 not told this time (a descriptor not
+// followed: no verdict), -2 never told by its shape. `tex` the textures, `why` the reason.
 int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[kSources], std::string& why) {
-    if (!pa.untied.empty()) return why = pa.untied, -1;
+    if (!pa.untied.empty()) return why = pa.untied, -2;
+    if (!pa.miss.empty()) return why = pa.miss, oldVerdicts.load(std::memory_order_relaxed) ? -1 : 0;
     const UINT step = viewStep.load(std::memory_order_relaxed);
     for (int k = 0; k < pa.sources; ++k) {
         const SourceAt& a = pa.src[k];
@@ -861,7 +943,8 @@ int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[k
                 census_descriptor(a.table + uint64_t(off) * step, rec) && rec.kind == 1)
                 r = rec.resource;
             else
-                return why = "a sample's texture at its index isn't a descriptor we follow", -1;
+                return why = "a sample's texture at its index isn't a descriptor we follow",
+                       oldVerdicts.load(std::memory_order_relaxed) ? -1 : 0;
         }
         tex[k] = r;
         if (!is_derived(r)) {
@@ -874,64 +957,92 @@ int resolve(const PipeAt& pa, const uint8_t* slotBytes, ID3D12Resource* (&tex)[k
     return 1;
 }
 
-// Every sky pipeline of this frame count judged; their verdicts' lines (one each on a change), and whether the rows may
-// remap: every pipeline drawn lately has stood tied (none undecided, none untied); `why` the first that hasn't.
-bool judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std::string& why) {
+// One read of a pipeline into its verdict; a line on a change.
+void verdict_read(Cap::Verdict& v, const PipeAt& pa, int now, const std::string& reason, ID3D12Resource* const* tex,
+                  uint64_t f, std::string& lines) {
+    const bool old = oldVerdicts.load(std::memory_order_relaxed);
+    const uint64_t ms = GetTickCount64();
+    const uint32_t gen = hopsGen.load(std::memory_order_relaxed);
+    const char* change = nullptr;
+    v.hash = pa.hash, v.lastFrame = f;
+    // (judged again quietly: said only if it comes out otherwise, or untied for another reason)
+    if (v.state == 2 && !v.structural && !old && (ms >= v.untiedMs + kRejudgeMs || v.gen != gen))
+        v.state = 0, v.good = v.bad = 0;
+    if (now == -2 || (old && now == -1)) {
+        if (v.state != 2) v.state = 2, v.structural = now == -2, v.why = reason;
+    } else if (now == 1) {
+        v.bad = 0, ++v.good;
+        std::copy(tex, tex + kSources, std::begin(v.tex));
+        if (v.state == 0 && v.good >= kConfirmReads) v.state = 1, v.heldFrom = 0;
+    } else if (now == -1) {
+        v.good = 0, ++v.bad;
+        if (v.state == 1) {  // (its map remade, or another one: judged anew, the rows held meanwhile)
+            v.state = 0, v.heldFrom = f;
+            chainOpen.store(true, std::memory_order_relaxed);
+            change = "its texture no longer the grid's map: judged anew, the last rows held a while";
+        }
+        if (v.state == 0 && v.bad >= kConfirmReads) v.state = 2, v.why = reason, v.untiedMs = ms, v.gen = gen;
+    }
+    if (!change && (v.state == 0 || (v.state == v.saidState && (v.state == 1 || v.why == v.saidWhy)))) return;
+    v.saidState = v.state, v.saidWhy = v.why;
+    char one[480];
+    const char* what = v.state == 1   ? "tied: its samples at the eye's UV read the grid's map"
+                       : v.state == 2 ? "untied: the game's own sky for it"
+                                      : change;
+    std::snprintf(
+        one, sizeof(one), "d3d12 multiview: sky eye fix: pipeline %p (vs %016llx ps %016llx): %s%s%s (texture %p)",
+        pa.pso, static_cast<unsigned long long>(pa.hash.first), static_cast<unsigned long long>(pa.hash.second), what,
+        v.state == 2 ? ": " : "", v.state == 2 ? v.why.c_str() : "", static_cast<void*>(tex[0] ? tex[0] : v.tex[0]));
+    lines += std::string(lines.empty() ? "" : "\n") + one;
+}
+
+// Every sky pipeline of this frame count judged; their verdicts' lines, and whether the rows may remap: 1 every
+// pipeline drawn lately stands tied, 2 hold the last rows (a tied one judged anew lately), 0 not (`why` the first that
+// blocks: undecided, untied, or carrying the rule unmeasured).
+int judge(const Slot& sl, const uint8_t* p, uint64_t f, std::string& lines, std::string& why) {
+    const bool check = readingCheck.load(std::memory_order_relaxed);
     for (int k = 0; k < sl.pipeN; ++k) {
         const PipeAt& pa = sl.pipes[k];
         const uint8_t* rows = p + kPipeAt + static_cast<uint32_t>(k) * kPipeBytes;
         if (pa.copied && !stamped(rows + pa.indexRows * 16, f)) continue;  // (not back: judged another frame)
-        if (find_in(draws, pa.pso) != pa.pipe) continue;  // (released since, or made again: not this pipeline's now)
+        if (check && find_in(draws, pa.pso) != pa.pipe) continue;          // (released since, or made again)
         ID3D12Resource* tex[kSources] = {};
         std::string reason;
         const int now = resolve(pa, rows, tex, reason);
         Cap::Verdict& v = cap.verdicts[pa.pso];
-        if (v.pipe != pa.pipe.get()) v = Cap::Verdict{}, v.pipe = pa.pipe.get();
-        const int before = v.state;
-        v.hash = pa.hash, v.lastFrame = f;
-        if (now < 0) {
-            v.state = 2, v.why = reason;
-        } else if (v.state != 2) {
-            const bool same = std::equal(std::begin(tex), std::end(tex), std::begin(v.tex));
-            v.good = same ? v.good + 1 : 1;
-            std::copy(std::begin(tex), std::end(tex), std::begin(v.tex));
-            if (v.state == 0 && v.good >= kConfirmReads) v.state = 1;  // (then it stands: alternating maps stay tied)
-        }
-        if (v.state != before && v.state != 0) {
-            char one[400];
-            std::snprintf(one, sizeof(one),
-                          "d3d12 multiview: sky eye fix: pipeline %p (vs %016llx ps %016llx): %s%s%s (texture %p)",
-                          pa.pso, static_cast<unsigned long long>(pa.hash.first),
-                          static_cast<unsigned long long>(pa.hash.second),
-                          v.state == 1 ? "tied: its samples at the eye's UV read the grid's map"
-                                       : "untied: the game's own sky for it",
-                          v.state == 2 ? ": " : "", v.state == 2 ? v.why.c_str() : "", static_cast<void*>(tex[0]));
-            lines += std::string(lines.empty() ? "" : "\n") + one;
-        }
+        if (check && v.pipe != pa.pipe.get()) v = Cap::Verdict{}, v.pipe = pa.pipe.get();
+        verdict_read(v, pa, now, reason, tex, f, lines);
     }
-    bool any = false, all = true;
+    bool any = false, open = false;
+    int result = 1;
+    auto block = [&](const char* t) {
+        if (result != 0) why = t;
+        result = 0;
+    };
     for (const auto& [pso, v] : cap.verdicts) {
         if (v.lastFrame + kActiveFrames < f) continue;
         any = true;
-        if (v.state != 1 && all) {
-            all = false;
-            char t[200];
-            std::snprintf(t, sizeof(t), "pipeline %p (ps %016llx) %s", pso,
-                          static_cast<unsigned long long>(v.hash.second),
-                          v.state == 0 ? "has no verdict yet" : ("is untied: " + v.why).c_str());
-            why = t;
+        open = open || v.state == 0;
+        if (v.state == 1) continue;
+        if (v.state == 0 && v.heldFrom && f < v.heldFrom + kHoldFrames) {
+            if (result == 1) result = 2, why = "a tied pipeline judged anew: the last rows held";
+            continue;
         }
+        char t[240];
+        std::snprintf(t, sizeof(t), "pipeline %p (ps %016llx) %s", pso, static_cast<unsigned long long>(v.hash.second),
+                      v.state == 0 ? "has no verdict yet" : ("is untied: " + v.why).c_str());
+        block(t);
     }
-    if (!any) why = "no sky pipeline judged yet";
-    chainOpen.store(
-        !any || !all ||
-            [&] {
-                for (const auto& [pso, v] : cap.verdicts)
-                    if (v.lastFrame + kActiveFrames >= f && v.state == 0) return true;
-                return false;
-            }(),
-        std::memory_order_relaxed);
-    return any && all;
+    if (!oldVerdicts.load(std::memory_order_relaxed))
+        for (const auto& [pso, u] : cap.unmeasured) {
+            if (u.lastFrame + kActiveFrames < f) continue;
+            char t[240];
+            std::snprintf(t, sizeof(t), "pipeline %p carries the sky rule unmeasured (%s)", pso, u.said.c_str());
+            block(t);
+        }
+    if (!any) block("no sky pipeline judged yet");
+    chainOpen.store(!any || open, std::memory_order_relaxed);
+    return result;
 }
 
 // The haze line (the log's only): the view's offset and size the scene reads by, against each eye's pixels.
@@ -1092,16 +1203,25 @@ void sky_eye_frame() {
             const SkyMeasure m = measure(sl, gs, gp, gf, eyes, grid);
             const bool held = !gs && ++cap.noGrid < kNoGridFrames;  // (a frame or a few without the grid: rows kept)
             // (the verdicts start again when the grid's writer or its map's size changes)
-            if (gs && (cap.verdictWriter != hopsWriter || cap.verdictW != gs->w || cap.verdictH != gs->h)) {
-                cap.verdicts.clear();
-                cap.verdictWriter = hopsWriter, cap.verdictW = gs->w, cap.verdictH = gs->h;
+            if (const void* w = hopsWriter.load();
+                gs && (cap.verdictWriter != w || cap.verdictW != gs->w || cap.verdictH != gs->h)) {
+                // (every pipeline judged anew; the tied ones hold the last rows meanwhile, as for a map remade)
+                for (auto& [pso, v] : cap.verdicts) {
+                    const bool wasTied = v.state == 1;
+                    const void* reading = v.pipe;
+                    const uint64_t last = v.lastFrame;
+                    v = Cap::Verdict{};
+                    v.pipe = reading, v.lastFrame = last, v.heldFrom = wasTied ? f : 0;
+                }
+                cap.verdictWriter = w, cap.verdictW = gs->w, cap.verdictH = gs->h;
             }
             std::string tieWhy, verdictLines;
-            const bool isTied = judge(sl, p, f, verdictLines, tieWhy);
+            const int judged = judge(sl, p, f, verdictLines, tieWhy);
+            const bool isTied = judged == 1;
             if (!verdictLines.empty()) verdicts += (verdicts.empty() ? "" : "\n") + verdictLines;
             cap.readMs = GetTickCount64();
             cap.noReadSaid = false;
-            if (!held)
+            if (!held && judged != 2)  // (2: a tied pipeline judged anew, its last rows held)
                 if (const std::string r = set_rows(m, grid, eyes, isTied, tieWhy); !r.empty()) rows = r;
             if (held) continue;
             if (gs) cap.gridSlot = *gs;
@@ -1200,6 +1320,111 @@ bool sky_eye_known_for_tests(const void* pso) {
 }
 bool sky_eye_grid_known_for_tests(const void* pso) {
     return impl::find_in(impl::grids, pso) != nullptr;
+}
+int sky_eye_verdict_case_for_tests(int which, bool control, int* held) {
+    using namespace impl;
+    static const char keyAt = 0, otherKeyAt = 0;  // (pipeline addresses: A and then B made at A's; one unmeasured)
+    const void* key = &keyAt;
+    const void* unmeasuredKey = &otherKeyAt;
+    // (textures compared by address, never used)
+    ID3D12Resource* const map = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5a0000));
+    ID3D12Resource* const map2 = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5c0000));
+    ID3D12Resource* const other = reinterpret_cast<ID3D12Resource*>(uintptr_t(0x5a5b0000));
+    std::vector<ID3D12Resource*> savedHops[3];
+    {
+        std::lock_guard<std::mutex> lock(derivedLock);
+        for (int h = 0; h < 3; ++h) savedHops[h] = hops[h];
+        hops[0].push_back(map);
+        skyDerivedN.fetch_add(1);
+    }
+    auto install = [&](std::pair<uint64_t, uint64_t> hash) {
+        auto d = std::make_shared<DrawPipe>();
+        d->hash = hash;
+        AcquireSRWLockExclusive(&skyLock);
+        draws[key] = d;
+        skyDrawsN.store(static_cast<uint32_t>(draws.size()), std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&skyLock);
+        return std::shared_ptr<const DrawPipe>(d);
+    };
+    auto slot_of = [&](const std::shared_ptr<const DrawPipe>& d, ID3D12Resource* tex, const char* miss = nullptr) {
+        Slot s;
+        s.pipeN = 1;
+        PipeAt& pa = s.pipes[0];
+        pa.pso = key, pa.pipe = d, pa.hash = d->hash, pa.sources = 1;
+        pa.src[0].fixed = tex;
+        if (miss) pa.miss = miss;
+        return s;
+    };
+    static uint8_t bytes[kSkySlotBytes] = {};
+    std::string lines, why;
+    // (frames far past the session's: the pipelines judged before no longer drawn lately, none of them counted)
+    uint64_t f = frames.load(std::memory_order_relaxed) + 1 + 1000000;
+    int result = -1, holds = 0;
+    auto read = [&](const Slot& sl, int times) {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        int r = 0;
+        for (int k = 0; k < times; ++k) r = judge(sl, bytes, f++, lines, why), holds += r == 2;
+        return r;
+    };
+    auto state = [&] {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        return cap.verdicts[key].state;
+    };
+    const auto a = install({0xA, 0xA});
+    if (which == 0) {  // A untied with a slot unread, released, B made at its address, A's slot read late
+        readingCheck.store(!control, std::memory_order_relaxed);  // (the control: as 7edfc97b's parent judged)
+        oldVerdicts.store(control, std::memory_order_relaxed);
+        const Slot aRead = slot_of(a, other), aUnread = aRead;
+        read(aRead, kConfirmReads);
+        sky_pipeline_made(key);
+        const auto b = install({0xB, 0xB});
+        read(aUnread, 1);
+        read(slot_of(b, map), kConfirmReads + 1);
+        result = state();
+    } else {
+        oldVerdicts.store(control, std::memory_order_relaxed);
+        read(slot_of(a, map), kConfirmReads + 1);  // (tied)
+        if (which == 1) {  // its map remade: the old texture gone, a new one read before the chain learns it
+            sky_texture_made(map);
+            read(slot_of(a, map2), 2);
+            derive({map2}, 0);
+            read(slot_of(a, map2), kConfirmReads + 1);
+            result = state();
+        } else if (which == 2) {  // one read that can't tell
+            read(slot_of(a, map, "a sample's texture descriptor isn't one we follow"), 1);
+            result = state();
+        } else if (which == 3) {  // another pipeline carrying the rule drawn unmeasured
+            sky_rule_twin(unmeasuredKey);
+            unmeasured(unmeasuredKey, "a test's");
+            {
+                std::lock_guard<std::mutex> lock(cap.lock);  // (at the case's frames, as a draw this frame would be)
+                if (const auto it = cap.unmeasured.find(unmeasuredKey); it != cap.unmeasured.end())
+                    it->second.lastFrame = f;
+            }
+            result = read(slot_of(a, map), 1);
+            AcquireSRWLockExclusive(&skyLock);
+            ruled.erase(unmeasuredKey);
+            skyRuledN.store(static_cast<uint32_t>(ruled.size()), std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&skyLock);
+        }
+    }
+    readingCheck.store(true, std::memory_order_relaxed);
+    oldVerdicts.store(false, std::memory_order_relaxed);
+    if (held) *held = holds;
+    {
+        std::lock_guard<std::mutex> lock(cap.lock);
+        cap.verdicts.erase(key);
+        cap.unmeasured.erase(unmeasuredKey);
+    }
+    AcquireSRWLockExclusive(&skyLock);
+    draws.erase(key);
+    skyDrawsN.store(static_cast<uint32_t>(draws.size()), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&skyLock);
+    std::lock_guard<std::mutex> lock(derivedLock);
+    size_t n = 0;
+    for (int h = 0; h < 3; ++h) hops[h] = savedHops[h], n += hops[h].size();
+    skyDerivedN.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
+    return result;
 }
 uint64_t sky_eye_copies_for_tests() {
     return impl::skyCopies.load(std::memory_order_relaxed);

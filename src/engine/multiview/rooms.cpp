@@ -3,6 +3,7 @@
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
+#include "engine/multiview/sky_eye.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -58,6 +59,7 @@ void forget_address(void* out) {  // a resource made at an address a room textur
     erase_room(static_cast<ID3D12Resource*>(out), 0);
     forget_records(static_cast<ID3D12Resource*>(out), "made at its address");
     note_live(out);
+    sky_texture_made(out);  // (the sky eye fix: a texture of the grid's map there before is that no more)
 }
 
 thread_local const D3D12_CLEAR_VALUE* roomClear = nullptr;  // (the creation being made: its clear value, for note_room)

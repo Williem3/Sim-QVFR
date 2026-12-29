@@ -323,6 +323,7 @@ void make_flag_twin(Job& job) {
         published = true;
     }
     ReleaseSRWLockExclusive(&twinLock);
+    if (published && f.skySamples > 0) sky_rule_twin(job.game);  // (drawn unmeasured, it blocks the remap)
     if (!published) {
         pso->Release();
         return;
@@ -441,6 +442,7 @@ void make_twin_now(Job& job) {
     if (s.fromCache && !job.perEye) bump(kTwinsFromCache);
     // (the sky's measuring: its shaders read on the packing worker, never here: this may be the game's thread)
     if (!job.perEye && sky_eye_log_on()) sky_draw_queue(job.game, job.twin, job.vs, job.ps);
+    if (!job.perEye && s.skySamples > 0) sky_rule_twin(job.game);  // (drawn unmeasured, it blocks the remap)
     if (say(job.perEye ? kSayPerEyeTwin : kSayTwin, 24))
         logf("d3d12 multiview: pipeline %p: %s %p ready (%s; pixel shader %s; %u per-instance step rate(s) doubled)",
              static_cast<void*>(job.game), job.perEye ? "per-eye twin" : "twin", static_cast<void*>(pso),
