@@ -398,8 +398,10 @@ bool fg_live_ring(int view, FgView& v, uint32_t w, uint32_t h, DXGI_FORMAT motio
         for (int i = 0; i < kFgRing; ++i) {
             FgEntry& e = v.ring[i];
             e.tag.made = false;  // (nothing handed from it until copied again)
-            ComPtr<ID3D12Resource>* have[3] = {&e.motion, &e.depth, &e.reactive};
-            ComPtr<ID3D12Resource>* made[3] = {&in.motion[i], &in.depth[i], &in.reactive[i]};
+            ComPtr<ID3D12Resource>* have[3] = {std::addressof(e.motion), std::addressof(e.depth),
+                                               std::addressof(e.reactive)};
+            ComPtr<ID3D12Resource>* made[3] = {std::addressof(in.motion[i]), std::addressof(in.depth[i]),
+                                               std::addressof(in.reactive[i])};
             for (int k = 0; k < 3; ++k) {
                 if (*have[k]) {
                     old.push_back(have[k]->Get());

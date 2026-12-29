@@ -58,9 +58,9 @@ inline FgLiveCopy fg_live_copy(uint32_t w, uint32_t h, const uint32_t (&base)[3]
 // The size the projections' NDC jitter is turned into texels at: the frame's live size, else the launch eye's.
 inline void fg_jitter_size(uint32_t launchW, uint32_t launchH, uint32_t liveW, uint32_t liveH, bool takesLive,
                            uint32_t& w, uint32_t& h) {
-    const bool live = takesLive && liveW && liveH;
-    w = live ? liveW : launchW;
-    h = live ? liveH : launchH;
+    const bool atLive = takesLive && liveW && liveH;
+    w = atLive ? liveW : launchW;
+    h = atLive ? liveH : launchH;
 }
 
 // The frame an eye's inputs changed size (its last copy at another size): shown twice, not moved, until a frame drawn

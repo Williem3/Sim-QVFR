@@ -7,6 +7,7 @@
 #include "multiview/framegen_maker_run.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -26,7 +27,8 @@ const mi::FgRingFormats kFormats{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT
 
 void let_go(mi::FgRingSet& s) {  // (the test's own: given back to the guard as the grave does)
     for (int i = 0; i < mi::kFgRing; ++i)
-        for (ComPtr<ID3D12Resource>* t : {&s.motion[i], &s.depth[i], &s.reactive[i]})
+        for (ComPtr<ID3D12Resource>* t :
+             {std::addressof(s.motion[i]), std::addressof(s.depth[i]), std::addressof(s.reactive[i])})
             if (*t) {
                 mi::vram_unmade(mi::kVramFramegen, mi::alloc_bytes(mi::device.Get(), (*t)->GetDesc()));
                 t->Reset();
@@ -60,7 +62,7 @@ SizesRun sizes_run(bool rule) {
         if (m.want(last, kFormats, frame, leased, in) == mi::FgMaker::State::Swap) {
             std::vector<ID3D12Resource*> old;
             for (int i = 0; i < mi::kFgRing; ++i)
-                for (ComPtr<ID3D12Resource>* t : {&ring.motion[i], &ring.depth[i]})
+                for (ComPtr<ID3D12Resource>* t : {std::addressof(ring.motion[i]), std::addressof(ring.depth[i])})
                     if (*t) old.push_back(t->Get());
             if (!old.empty()) held.push_back({frame + 3, std::move(ring)});
             ring = std::move(in);

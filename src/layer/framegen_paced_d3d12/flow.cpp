@@ -508,15 +508,15 @@ bool Flow::Impl::make(Map& m, UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE
     if (!registered) return true;
     // Its first use waits for nothing (the register fence stays at 0); the unit sets its own rising value once it has
     // the texture, waited for here on the CPU, bounded (registration only: a session's start or a new size).
-    const FencePoint none{registerFence.Get(), 0}, registered{registeredFence.Get(), ++registeredValue};
-    const int s = library->register_texture(session, m.tex.Get(), none, registered, m.handle);
+    const FencePoint none{registerFence.Get(), 0}, out{registeredFence.Get(), ++registeredValue};
+    const int s = library->register_texture(session, m.tex.Get(), none, out, m.handle);
     if (s != kOk) {
         m.handle = nullptr;
         turn_off("a texture's registration (nvOFRegisterResourceD3D12)", s);
         return false;
     }
     const int64_t leftNs = registerUntilNs - clock_ns();
-    if (leftNs <= 0 || !wait_fence(registeredFence.Get(), registered.value, (DWORD)(leftNs / 1'000'000) + 1)) {
+    if (leftNs <= 0 || !wait_fence(registeredFence.Get(), out.value, (DWORD)(leftNs / 1'000'000) + 1)) {
         turn_off("a texture's registration (its fence not reached in 500 ms)", kLate);
         return false;
     }
