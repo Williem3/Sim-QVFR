@@ -120,6 +120,7 @@ struct Gathered {
 bool gatherUnderLock = false;  // (the tests' control: the old way, the mod called with sp.m held)
 bool retireForTests = true;    // (the tests' control off: a slot's old texture let go at once, as before)
 bool faultInCopyForTests = false;  // (the tests: a fault while the copies are recorded, as a mod's texture can cause)
+bool keepListForTests = false;     // (the tests' control: the list left open by a fault kept, as before)
 // The control's textures "let go at once": kept here instead, so the test never reads freed memory, and counted.
 std::vector<ComPtr<ID3D12Resource>> droppedForTests;
 
@@ -303,14 +304,14 @@ struct Reserved {
 };
 constexpr uint64_t kInFlight = UINT64_MAX;
 
-// Under sp.m: a free slot and list for the frame's copies. False: none (our queue still reads them, or their copies
-// still run). Retired textures whose copy and read are done go here.
-// A reservation never settled: the recording between faulted (a mod's texture). Its slot and list stay held for good;
-// counted, and once none is left each frame is shown twice (no copies, so no generated frames), said once.
+// A reservation the recording faulted in (a mod's texture): its slot and list stay held for good; counted, and once
+// none is left each frame is shown twice (no copies, so no generated frames), said once. The shared command list was
+// left open by the fault: let go, made again at the next copy.
 void lost_to_fault(SessionPicture& sp) {
-    if (sp.reservedSlot < 0) return;
     sp.slotLost[sp.reservedSlot] = true;  // (its list stays in flight: never free again)
     sp.reservedSlot = -1;
+    sp.recordFaulted = false;
+    if (!keepListForTests) sp.gameList.Reset();
     ++sp.counts.lostToFault;
     const int lost = (int)std::count(std::begin(sp.slotLost), std::end(sp.slotLost), true);
     logf(
@@ -320,8 +321,18 @@ void lost_to_fault(SessionPicture& sp) {
         lost < kCopySlots ? "" : ": none left, each frame shown twice without a generated one until the game restarts");
 }
 
+// Under sp.m: a free slot and list for the frame's copies. False: none (our queue still reads them, or their copies
+// still run, or another caller's copy is being made). Retired textures whose copy and read are done go here.
 bool reserve_copy(SessionPicture& sp, ID3D12Device* device, ID3D12Fence* ours, Reserved& r) {
-    lost_to_fault(sp);
+    if (sp.reservedSlot >= 0 && sp.recordFaulted) {
+        lost_to_fault(sp);
+    } else if (sp.reservedSlot >= 0) {  // (not a fault: a second caller while a copy is being made)
+        if (sp.secondCallerLogs++ < 3)
+            log_line(
+                "framegen paced d3d12: picture: a copy asked for while another is being made (a second caller of the "
+                "frame's end at once): refused, the frame shown without a generated one");
+        return false;
+    }
     if (!device) return false;
     if (!sp.copyFence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&sp.copyFence))))
         return false;
@@ -412,6 +423,7 @@ bool record_owned(SessionPicture* sp, ID3D12Device* device, ID3D12CommandQueue* 
         sent = record_copies(*sp, device, gameQueue, *plan, *r);
     } __finally {
         mv12::own_end();
+        if (AbnormalTermination()) sp->recordFaulted = true;  // (a fault unwinding: the next reservation knows)
     }
     return sent;
 }
@@ -544,20 +556,42 @@ void picture_retire_for_tests(bool on) {
 void picture_fault_in_copy_for_tests(bool on) {
     faultInCopyForTests = on;
 }
+void picture_keep_list_for_tests(bool on) {
+    keepListForTests = on;
+}
 
-FramePicture::~FramePicture() {
+void FramePicture::give_back() {
     const uint64_t value = read.load();
     for (ID3D12Resource* r : leased) mv12::framegen_lease(r, ours.Get(), value);
+    leased.clear();
     if (slot) {
         uint64_t was = slot->read.load();
         while (was < value && !slot->read.compare_exchange_weak(was, value)) {
         }
         slot->frames.fetch_sub(1);
+        slot.reset();
     }
+}
+
+void FramePicture::reset() {
+    give_back();
+    moves = dump = false;
+    for (warp12::EyeSource& e : eye) e = warp12::EyeSource{};
+    eyeUse[0] = eyeUse[1] = -1;
+    useViews.clear();
+    layer = -1;
+    for (int e = 0; e < 2; ++e) place[e] = drawnDrift[e] = XrVector3f{};
+    moved = 0;
+    read = 0;
+}
+
+FramePicture::~FramePicture() {
+    give_back();
 }
 
 Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue* gameQueue, ID3D12Fence* ours,
                    const Kept& kept, const std::vector<PictureUse>& uses, XrTime time, bool armed, FramePicture& out) {
+    out.reset();  // (a FramePicture used before gives back its slot and leases first)
     Gathered mod;
     if (!gatherUnderLock) gather(kept, mod);  // (quad.mutex, the mod's call, its textures: before sp.m, never with it)
     std::unique_lock lock(sp.m);
