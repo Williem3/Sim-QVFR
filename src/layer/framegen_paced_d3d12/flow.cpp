@@ -42,7 +42,7 @@ constexpr UINT kConstantUnit = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 constexpr UINT kConstantUnits = 128;       // 32 KB
 constexpr uint64_t kPending = UINT64_MAX;  // recorded, not sent yet
 constexpr DWORD kReleaseWaitMs = 200;      // for a run that went, at the session's end
-constexpr DWORD kRegisterWaitMs = 500;     // for a texture's registration (its output fence), at registration only
+constexpr int64_t kRegisterBudgetNs = 500'000'000;  // all of a session's registrations (its fences) together
 constexpr int kOnLogs = 4;                 // "optical flow on" lines a process (a size change logs again)
 
 // The entries of warp_shader.h the flow runs: the shared shader, unchanged.
@@ -240,6 +240,7 @@ struct Flow::Impl {
     uint8_t* mapped = nullptr;
     ComPtr<ID3D12Fence> flowFence, registerFence, registeredFence, ours;
     uint64_t registeredValue = 0;  // registeredFence: one rising value a registration (the SDK's sample's way)
+    int64_t registerUntilNs = 0;   // the session's registrations waited for until then, together (presenter's thread)
     bool removedLogged = false;
     uint64_t flowValue = 0;
     void* session = nullptr;
@@ -462,6 +463,7 @@ bool Flow::Impl::open(UINT w, UINT h) {
     }
     if ((s = library->init(session, w, h)) != kOk) return turn_off("its settings (nvOFInit)", s), false;
     sessionW = w;
+    registerUntilNs = clock_ns() + kRegisterBudgetNs;
     sessionH = h;
     if (onLogs++ < kOnLogs)
         logf(
@@ -507,7 +509,8 @@ bool Flow::Impl::make(Map& m, UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE
         turn_off("a texture's registration (nvOFRegisterResourceD3D12)", s);
         return false;
     }
-    if (!wait_fence(registeredFence.Get(), registered.value, kRegisterWaitMs)) {
+    const int64_t leftNs = registerUntilNs - clock_ns();
+    if (leftNs <= 0 || !wait_fence(registeredFence.Get(), registered.value, (DWORD)(leftNs / 1'000'000) + 1)) {
         turn_off("a texture's registration (its fence not reached in 500 ms)", kLate);
         return false;
     }
