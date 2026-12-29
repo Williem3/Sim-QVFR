@@ -362,6 +362,7 @@ try {
         'third_party\fidelityfx-cas\LICENSE.txt'           = 'licenses\FidelityFX-CAS-LICENSE.txt'
         'third_party\acevoperf\LICENSE.txt'                = 'licenses\ACEvoPerf-LICENSE.txt'
         'third_party\miniz\LICENSE'                        = 'licenses\miniz-LICENSE.txt'
+        'third_party\nvidia-optical-flow\NOTICE.txt'       = 'licenses\NVIDIA-Optical-Flow-headers-NOTICE.txt'
         'third_party\fonts\jost\OFL.txt'                   = 'licenses\Jost-OFL.txt'
         'third_party\fonts\inter\LICENSE.txt'              = 'licenses\Inter-OFL.txt'
     }

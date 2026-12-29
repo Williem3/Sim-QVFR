@@ -357,10 +357,11 @@ if(SIM_QVFR_NVOF_INCLUDE)
 endif()
 # The D3D12 paced engine's optical flow (layer/framegen_paced_d3d12/flow_library.cpp, the only file that includes them)
 # needs nvOpticalFlowCommon.h and nvOpticalFlowD3D12.h alone: found in NVOF_SDK_DIR (or its NvOFInterface) whether or not
-# the D3D11 header is there. None: it builds without, and its log says so.
+# the D3D11 header is there, else the two vendored in third_party/nvidia-optical-flow (NVIDIA's, unchanged). None: it
+# builds without, and its log says so.
 set(SIM_QVFR_NVOF12_INCLUDE "")
-foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface")
-  if(NOT SIM_QVFR_NVOF12_INCLUDE AND NVOF_SDK_DIR AND EXISTS "${candidate}/nvOpticalFlowD3D12.h"
+foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface" "${THIRD_PARTY}/nvidia-optical-flow")
+  if(NOT SIM_QVFR_NVOF12_INCLUDE AND EXISTS "${candidate}/nvOpticalFlowD3D12.h"
      AND EXISTS "${candidate}/nvOpticalFlowCommon.h")
     set(SIM_QVFR_NVOF12_INCLUDE "${candidate}")
   endif()
