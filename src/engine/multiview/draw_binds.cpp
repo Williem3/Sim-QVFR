@@ -1,6 +1,7 @@
 // A draw's setup: viewports, scissors, render targets and clears as the game sets them, and the focus pass before a
 // draw.
 #include "engine/multiview/draw_binds.h"
+#include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -345,6 +346,8 @@ void om_bind(List* l, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL singl
         Room bound{};
         s.roomFormat = first && room_of(first, &bound) ? bound.format : DXGI_FORMAT_UNKNOWN;
         s.roomRts = static_cast<uint8_t>(room - (depthRoom ? 1 : 0));
+        if (mvl_on())  // ([experiment] ace_msaa_vectors_log: a fmt 35 room's writers named)
+            for (uint32_t i = 0; i < s.targetRoomsN; ++i) mvl_room_bound(s, s.targetRooms[i], 0);
         s.roomDepth = depthRoom;
         s.otherRts = static_cast<uint8_t>(other);
     }

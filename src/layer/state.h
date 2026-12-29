@@ -374,6 +374,7 @@ struct LiveSettings {
     // [experiment] ace_multiview_resolve_census, _msaa_trace (dev keys, live, 0 by default), _live_slice1_msaa (live, 1
     // by default: an off switch)
     bool mvResolveCensus = false, mvMsaaTrace = false, mvLiveSlice1Msaa = true;
+    bool mvMsaaVectorsLog = false;    // [experiment] ace_msaa_vectors_log
     bool mvFocusTexturesMsaa = true;  // [experiment] ace_multiview_focus_textures_msaa (live, 1: an off switch)
     bool mvShadowDump = false;      // [experiment] ace_multiview_shadow_dump (mv12::set_shadow_dump)
     // [experiment] ace_multiview_leave_out (text, empty: off), _leave_out_dump (0/1), _leave_out_fill (empty, black or

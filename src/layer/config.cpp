@@ -109,6 +109,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvLiveHoldsOff = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_holds_off", 0, ini) != 0;
     l.mvResolveCensus = GetPrivateProfileIntW(L"experiment", L"ace_multiview_resolve_census", 0, ini) != 0;
     l.mvMsaaTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_trace", 0, ini) != 0;
+    l.mvMsaaVectorsLog = GetPrivateProfileIntW(L"experiment", L"ace_msaa_vectors_log", 0, ini) != 0;
     l.mvLiveSlice1Msaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_slice1_msaa", 1, ini) != 0;
     l.mvFocusTexturesMsaa = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_textures_msaa", 1, ini) != 0;
     l.mvShadowDump = GetPrivateProfileIntW(L"experiment", L"ace_multiview_shadow_dump", 0, ini) != 0;
@@ -706,6 +707,7 @@ void load_experiment() {
     mv12::set_live_holds_off(settings.mvLiveHoldsOff);
     mv12::set_resolve_census(settings.mvResolveCensus);
     mv12::set_msaa_trace(settings.mvMsaaTrace);
+    mv12::set_msaa_vectors_log(settings.mvMsaaVectorsLog);
     mv12::set_live_slice1_msaa(settings.mvLiveSlice1Msaa);
     mv12::set_focus_textures_msaa(settings.mvFocusTexturesMsaa);
     mv12::set_shadow_dump(settings.mvShadowDump);

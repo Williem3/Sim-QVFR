@@ -1,5 +1,6 @@
 // The compute passes mv12_aa_trace names, and a mask producer's pass (its depth under MSAA, begin and end).
 #include "engine/multiview/mask_producers.h"
+#include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/core.h"
 #include "engine/multiview/hook_entries.h"
 #include "engine/multiview/resource_guard.h"
@@ -620,6 +621,8 @@ bool mask_producer_room(List* l, ListState& s, ID3D12Resource* r, uint32_t bindi
         maskDepthRefused.fetch_add(1, std::memory_order_relaxed);
     if (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled))
         msaa_trace_fill(l, s, r, msDepth, fillWhy ? fillWhy : verdict);  // (ace_multiview_msaa_trace=1 only)
+    if (mvl_on() && (read == ProducerRead::kRefuse || (read == ProducerRead::kFillFromMsDepth && !filled)))
+        mvl_fill_refused(l, s, r, depthKnown ? msDepth : nullptr, fillWhy ? fillWhy : verdict);  // (counted, named)
     {
         static std::mutex saidLock;
         static SeenOnce<uint64_t, 64> depthSaid;

@@ -1,6 +1,7 @@
 // The census: draws and passes that get no focus pass, by pipeline and by their tables; the compute and state hooks
 // that feed it.
 #include "engine/multiview/census.h"
+#include "engine/multiview/msaa_vectors_log.h"
 #include "engine/multiview/dispatch_probe.h"
 #include "engine/multiview/live_specks.h"
 #include "engine/multiview/tile_wipe.h"
@@ -390,6 +391,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (liveCensusOn.load(std::memory_order_relaxed) && posted != PostOutcome::kNotPost)
         census_samples_say(s, groups);     // (its reads and writes with their sample counts, once a shader)
     if (s.liveUavN) live_uav_clear(l, s);  // (live eyes: the rooms it wrote, cleared outside the region once)
+    if (mvl_on()) mvl_resolve(l, s);       // ([experiment] ace_msaa_vectors_log: at a recognised resolve)
     msaa_again(l, s);  // (MSAA (b): the game's own resolve again for a focus view, when it is one)
     live_resolve_after(l, s);  // (live eyes: the game's MSAA resolve's output cleared outside the region)
     if (ghostProbeOn.load(std::memory_order_relaxed)) ghost_dispatch(l, s);     // (the probe: the resolve, the packing)
