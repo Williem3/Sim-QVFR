@@ -9,6 +9,10 @@
 - ACEvoPerf (github.com/Williem3/ACEvoPerf): MIT, Copyright (c) 2026 ecstra. Its engine-flag scan's approach is
   followed, written anew, in `src/games/ace/stereo_flag.cpp` (finding Assetto Corsa EVO's single-pass stereo flag by
   name). See `licenses/ACEvoPerf-LICENSE.txt` (`third_party/acevoperf/LICENSE.txt`).
+- NVIDIA Optical Flow SDK 5.0.7 headers (`nvOpticalFlowCommon.h`, `nvOpticalFlowD3D12.h`): MIT-style, Copyright (c)
+  2018-2023 and 2020-2023 NVIDIA Corporation, each header's own notice. Built into the layer for the D3D12 paced frame
+  generator's optical flow; the driver's `nvofapi64.dll` is loaded at run time. See
+  `licenses/NVIDIA-Optical-Flow-headers-NOTICE.txt` (`third_party/nvidia-optical-flow/NOTICE.txt`).
 - miniz 3.1.2 (github.com/richgel999/miniz): MIT, Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright
   2010-2014 Rich Geldreich and Tenacious Software LLC. Built into the launcher as its zip reader where Windows'
   tar.exe can't start (Wine and Proton). See `licenses/miniz-LICENSE.txt` (`third_party/miniz/LICENSE`).
