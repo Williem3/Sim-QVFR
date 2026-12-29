@@ -44,6 +44,7 @@ struct PictureSettings {
     bool interpolate = false;        // framegen_mode=interpolate (Picture Perfect)
     bool sharp = true, head = true;  // the sharp reads, the eyes' own move: on in play
     uint64_t dumpFrame = 0;          // framegen_paced_dump
+    uint32_t dumpCount = 1;          // framegen_paced_dump_count: that many frames in a row (1-4)
     bool flow = false;               // framegen_flow: NVIDIA's optical flow where the card has it (flow.h)
     bool thin = true;                // framegen_paced_d3d12_thin (warp.h set_thin; live)
 };
@@ -166,7 +167,7 @@ struct SessionPicture {
     int64_t backoffUntil = 0;  // a passing cause: no warp before this slot
     int backoffLogs = 0;
     bool broken = false;         // a fault: no warp until the game restarts
-    std::unique_ptr<Dump> dump;  // framegen_paced_dump's, once
+    std::vector<std::unique_ptr<Dump>> dumps;  // framegen_paced_dump's: dumpCount frames in a row, once
 };
 
 // What a game frame's generated pictures are made from. Its leases and its copy slot are let go when it goes (the last
@@ -180,6 +181,7 @@ struct FramePicture {
     void reset();      // ... and every field as a new one's (take_picture starts with it)
 
     bool moves = false, dump = false;
+    uint64_t dumpAt = 0;  // the game frame with inputs it is (framegen_paced_dump counts them)
     warp12::EyeSource eye[2];
     int eyeUse[2] = {-1, -1};       // into the frame's uses
     std::vector<int> useViews;      // per use: the layers' images in it

@@ -32,6 +32,8 @@ struct Dump {
     // Once our fence passed the list's value: the writer started. True: nothing left for the caller.
     bool write_when_done(uint64_t done);
     bool written() const { return finished_; }  // the writer's files are out (or it gave up)
+    uint64_t frame() const { return frame_; }
+    void note(const std::string& line) { text_ += line; }  // more of inputs.txt (before its writer starts)
 
   private:
     struct Item {

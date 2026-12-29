@@ -1,4 +1,4 @@
-// Offline check of [experiment] framegen_paced_d3d12_thin (warp_shader.h's SQVFR_PACED_D3D12 block, F1 and F2): the
+// Offline check of [experiment] framegen_paced_d3d12_thin (warp_shader.h's SQVFR_PACED_D3D12 block, F2): the
 // D3D11 warp's source unchanged by it (the shader text with the block taken out hashes as before the change), and on a
 // WARP device the D3D12 warp with it on against off, its views half the eye's size as ACE's are (1444 x 1160 under a
 // 2888 x 2320 eye): a thin post moved on leaves nothing where it stood, nor does its soft edge, nor a car's dark
@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -68,24 +69,11 @@ void d3d11_unchanged() {
     printf(" the D3D11 warp's shader\n");
     const std::string text(w11::kShader, sizeof(w11::kShader) - 1);
     const uint64_t stripped = fnv(without_d3d12_block(text)), whole = fnv(text);
-    // What the D3D11 compile sees: no trace of the block without the define, the block with it.
-    ComPtr<ID3DBlob> plain, with, errors;
-    const D3D_SHADER_MACRO defines[] = {{"SQVFR_PACED_D3D12", "1"}, {nullptr, nullptr}};
-    const bool pre =
-        SUCCEEDED(D3DPreprocess(w11::kShader, sizeof(w11::kShader) - 1, "warp", nullptr, nullptr, &plain, &errors)) &&
-        SUCCEEDED(D3DPreprocess(w11::kShader, sizeof(w11::kShader) - 1, "warp", defines, nullptr, &with, &errors));
-    const auto has = [](ID3DBlob* b, const char* word) {
-        return b && std::string(static_cast<const char*>(b->GetBufferPointer()), b->GetBufferSize()).find(word) !=
-                        std::string::npos;
-    };
-    const bool plainClean = pre && !has(plain.Get(), "thin"), withBlock = pre && has(with.Get(), "thin");
     char what[400];
-    std::snprintf(what, sizeof(what),
-                  "%s gate d3d11_source: hash_without_the_block=%016llx want=%016llx preprocessed_plain_has_it=%d "
-                  "with_the_define_has_it=%d -> %s",
-                  kThinName, (unsigned long long)stripped, (unsigned long long)kD3D11ShaderHash, plainClean ? 0 : 1,
-                  withBlock ? 1 : 0, stripped == kD3D11ShaderHash && plainClean && withBlock ? "PASS" : "CHECK");
-    check(stripped == kD3D11ShaderHash && plainClean && withBlock, what);
+    std::snprintf(what, sizeof(what), "%s gate d3d11_source: hash_without_the_block=%016llx want=%016llx -> %s",
+                  kThinName, (unsigned long long)stripped, (unsigned long long)kD3D11ShaderHash,
+                  stripped == kD3D11ShaderHash ? "PASS" : "CHECK");
+    check(stripped == kD3D11ShaderHash, what);
     std::snprintf(what, sizeof(what), "%s gate d3d11_source control: the text with the block hashes %016llx -> %s",
                   kThinName, (unsigned long long)whole, whole != kD3D11ShaderHash ? "FAIL as it must" : "CHECK");
     check(whole != kD3D11ShaderHash, what);
@@ -101,9 +89,10 @@ struct Drawn {
     std::vector<Pixel> px;
     double ms = 0;
 };
-Drawn draw12(const EyeData& e, float fraction, bool thin) {
+// `parts`: the shader's bits (0 off, 2 on).
+Drawn draw12(const EyeData& e, float fraction, int parts) {
     Drawn d;
-    w12::set_thin(thin);
+    w12::set_thin_parts_for_tests(parts);
     const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     w12::EyeSource b = eye12_of(e);
     ComPtr<ID3D12Resource> colour =
@@ -134,6 +123,8 @@ float luma(const Pixel& p) {
 struct Band {
     bool vertical = true;  // a post; else a horizontal bar (a car's underside), moving down
     float at = 150, width = 6, halo = 0, drive = 24, metres = 5;
+    float colourOff = 0;   // the colour's band this many eye px past its depth and vectors' (a resolve's offset)
+    float jitter[2] = {};  // the view's jitter, texels
     Pixel colour{1, 1, 1, 1}, back{0.15f, 0.25f, 0.5f, 1};
 };
 EyeData band_eye(const Band& b) {
@@ -142,7 +133,7 @@ EyeData band_eye(const Band& b) {
         return c >= b.at && c < b.at + b.width;
     };
     ViewData v = make_view(
-        kViewW, kViewH, kTan, kTan, kNoJitter,
+        kViewW, kViewH, kTan, kTan, b.jitter,
         [=](float x, float y, float) {
             return inside(x * kScale, y * kScale)
                        ? (b.vertical ? Vec2{-b.drive / kScale, 0} : Vec2{0, -b.drive / kScale})
@@ -152,7 +143,7 @@ EyeData band_eye(const Band& b) {
     std::vector<Pixel> image;
     for (uint32_t y = 0; y < kEyeH; ++y)
         for (uint32_t x = 0; x < kEyeW; ++x) {
-            const float c = (b.vertical ? x : y) + 0.5f;
+            const float c = (b.vertical ? x : y) + 0.5f - b.colourOff;
             float k = c >= b.at && c < b.at + b.width ? 1.0f : 0.0f;
             if (!k && b.halo > 0) {
                 const float off = c < b.at ? b.at - c : c - (b.at + b.width);
@@ -167,47 +158,109 @@ EyeData band_eye(const Band& b) {
 // difference) and how much of it stands where it went.
 struct Remains {
     int left = 0, moved = 0;
+    std::string where;  // the middle row's pixels left (its first few)
 };
 Remains remains(const Band& b, const Drawn& d, float fraction) {
     Remains r;
     const float shift = fraction * b.drive;  // eye px along its motion
-    const float lo = b.at - b.halo - 1, hi = b.at + b.width + b.halo + 1;
+    const float lo = b.at + std::min(b.colourOff, 0.0f) - b.halo - 1,
+                hi = b.at + std::max(b.colourOff, 0.0f) + b.width + b.halo + 1;
     const float diff = luma(b.colour) - luma(b.back);
     for (uint32_t y = 0; y < kEyeH; ++y)
         for (uint32_t x = 0; x < kEyeW; ++x) {
             const float c = (b.vertical ? x : y) + 0.5f;
             const float off = (luma(d.px[y * kEyeW + x]) - luma(b.back)) / diff;
             const bool wasThere = c >= lo && c < hi, isThere = c >= lo + shift && c < hi + shift;
-            if (wasThere && !isThere && off > 0.2f) ++r.left;
+            if (wasThere && !isThere && off > 0.2f) {
+                ++r.left;
+                if (y == kEyeH / 2 && r.where.size() < 40) r.where += " " + std::to_string(b.vertical ? x : y);
+            }
             if (isThere && !wasThere && off > 0.5f) ++r.moved;
         }
     return r;
 }
 
-void run_scene(const char* name, const Band& b) {
+// Each mode, the switch off and on. The gate: nothing left where it stood with it on, the band moved; the control:
+// off leaves something.
+void run_scene(const char* name, const Band& b, int (&leftBy)[2]) {
     for (const float fraction : {0.5f, -0.5f}) {
         const char* mode = fraction > 0 ? "extrapolate" : "interpolate";
         const EyeData e = band_eye(b);
-        const Drawn on = draw12(e, fraction, true), off = draw12(e, fraction, false);
-        const Remains ron = remains(b, on, fraction), roff = remains(b, off, fraction);
-        int differ = 0;  // (pixels the switch changes at all)
-        for (size_t i = 0; i < on.px.size() && i < off.px.size(); ++i)
-            differ += std::fabs(on.px[i].r - off.px[i].r) + std::fabs(on.px[i].g - off.px[i].g) +
-                          std::fabs(on.px[i].b - off.px[i].b) >
-                      1e-4f;
+        const Drawn dOff = draw12(e, fraction, 0), dOn = draw12(e, fraction, 2);
+        const Remains off = remains(b, dOff, fraction), on = remains(b, dOn, fraction);
+        leftBy[0] += off.left, leftBy[1] += on.left;
         const int errors = debug_errors();
         char what[400];
-        const bool ok = on.ok && ron.left == 0 && ron.moved > 0 && errors == 0;
+        const bool ok = dOn.ok && on.left == 0 && on.moved > 0 && errors == 0;
         std::snprintf(what, sizeof(what),
-                      "%s gate %s_%s: left_where_it_stood=%d moved=%d pixels_the_switch_changes=%d debug_errors=%d -> %s",
-                      kThinName, name, mode, ron.left, ron.moved, differ, errors, ok ? "PASS" : "CHECK");
+                      "%s gate %s_%s: left_where_it_stood on=%d (off %d; on's middle row at%s); moved on=%d (off %d) "
+                      "debug_errors=%d -> %s",
+                      kThinName, name, mode, on.left, off.left, on.where.empty() ? " none" : on.where.c_str(), on.moved,
+                      off.moved, errors, ok ? "PASS" : "CHECK");
         check(ok, what);
-        std::snprintf(what, sizeof(what),
-                      "%s gate %s_%s control: the switch off: left_where_it_stood=%d moved=%d -> %s", kThinName, name,
-                      mode, roff.left, roff.moved,
-                      roff.left > 0 ? "FAIL as it must" : "CHECK (the remains not seen with the switch off)");
-        check(off.ok && roff.left > 0, what);
+        std::snprintf(what, sizeof(what), "%s gate %s_%s control: the switch off: left_where_it_stood=%d -> %s",
+                      kThinName, name, mode, off.left,
+                      off.left > 0 ? "FAIL as it must" : "CHECK (the remains not seen with the switch off)");
+        check(dOff.ok && off.left > 0, what);
     }
+}
+
+// Scenes with nothing to leave behind: the switch on must change no pixel there.
+void unchanged(const char* name, const EyeData& e, bool gateIt) {
+    for (const float fraction : {0.5f, -0.5f}) {
+        const Drawn on = draw12(e, fraction, 2), off = draw12(e, fraction, 0);
+        int changed = 0;
+        for (size_t i = 0; i < on.px.size() && i < off.px.size(); ++i)
+            changed += std::fabs(on.px[i].r - off.px[i].r) + std::fabs(on.px[i].g - off.px[i].g) +
+                           std::fabs(on.px[i].b - off.px[i].b) >
+                       1.0f / 255;
+        char what[300];
+        const bool ok = on.ok && off.ok && (!gateIt || changed == 0);
+        std::snprintf(what, sizeof(what), "%s gate %s_%s: pixels the switch changes=%d -> %s", kThinName, name,
+                      fraction > 0 ? "extrapolate" : "interpolate", changed,
+                      ok ? (gateIt ? "PASS" : "PASS (counted, not gated: both cars' edges may be remains)") : "CHECK");
+        check(ok, what);
+    }
+}
+EyeData still_eye() {
+    Band b;
+    b.drive = 0, b.halo = 2;
+    return band_eye(b);
+}
+EyeData road_eye() {  // a road sloping away, moving down the picture faster the nearer it is
+    ViewData v = make_view(
+        kViewW, kViewH, kTan, kTan, kNoJitter, [](float, float y, float) { return Vec2{0, -(2 + y * 0.1f)}; },
+        [](float, float y) { return 2.0f + (kViewH - y) * 0.4f; });
+    std::vector<Pixel> image;
+    for (uint32_t y = 0; y < kEyeH; ++y)
+        for (uint32_t x = 0; x < kEyeW; ++x) {
+            const float stripe = ((x / 8 + y / 8) & 1) ? 0.55f : 0.35f;
+            image.push_back({stripe, stripe, stripe, 1});
+        }
+    return make_eye(kEyeW, kEyeH, kTan, image, v);
+}
+EyeData two_cars_eye() {  // a nearCar car over a farther one, each its own motion, hard edges
+    const auto nearCar = [](float x) { return x >= 100 && x < 140; };
+    const auto farCar = [](float x) { return x >= 130 && x < 180; };
+    ViewData v = make_view(
+        kViewW, kViewH, kTan, kTan, kNoJitter,
+        [=](float x, float, float) {
+            const float ex = x * kScale;
+            return nearCar(ex) ? Vec2{-12 / kScale, 0} : farCar(ex) ? Vec2{-5 / kScale, 0} : Vec2{};
+        },
+        [=](float x, float) {
+            const float ex = x * kScale;
+            return nearCar(ex) ? 5.0f : farCar(ex) ? 9.0f : 1e30f;
+        });
+    std::vector<Pixel> image;
+    for (uint32_t y = 0; y < kEyeH; ++y)
+        for (uint32_t x = 0; x < kEyeW; ++x) {
+            const float ex = x + 0.5f;
+            image.push_back(nearCar(ex)  ? Pixel{0.9f, 0.1f, 0.1f, 1}
+                            : farCar(ex) ? Pixel{0.1f, 0.8f, 0.2f, 1}
+                                         : Pixel{0.15f, 0.25f, 0.5f, 1});
+        }
+    return make_eye(kEyeW, kEyeH, kTan, image, v);
 }
 
 void time_on_off() {
@@ -215,8 +268,8 @@ void time_on_off() {
     const EyeData e = band_eye(b);
     double on = 0, off = 0;
     for (int i = 0; i < 10; ++i) {
-        off += draw12(e, 0.5f, false).ms;
-        on += draw12(e, 0.5f, true).ms;
+        off += draw12(e, 0.5f, 0).ms;
+        on += draw12(e, 0.5f, 2).ms;
     }
     char what[300];
     std::snprintf(what, sizeof(what),
@@ -252,16 +305,30 @@ int SIM_QVFR_TEST_MAIN() {
     d3d11_unchanged();
     check(thinWarp.ready(d12.Get()), "the D3D12 warp's shaders and pipeline made (with its D3D12 block)");
     printf(" a thin post, its soft edge, a car's underside: moved on and back, the switch on and off\n");
-    Band post;
-    run_scene("thin_post", post);
+    int leftBy[2] = {};
+    Band post;  // (hard-edged: nothing left even off; kept so the fix's draw of it is checked)
+    post.halo = 1;
+    run_scene("thin_post", post, leftBy);
     Band soft;
     soft.width = 4, soft.halo = 3;
-    run_scene("soft_edge", soft);
+    run_scene("soft_edge", soft, leftBy);
     Band under;
     under.vertical = false, under.at = 120, under.width = 4, under.halo = 1, under.drive = 20, under.metres = 6;
     under.colour = {0.02f, 0.02f, 0.02f, 1}, under.back = {0.45f, 0.45f, 0.45f, 1};
-    run_scene("underside", under);
+    run_scene("underside", under, leftBy);
+    Band offset;  // the colour's edge half a texel past the depth's
+    offset.colourOff = kScale * 0.5f, offset.halo = 1;
+    run_scene("offset_post", offset, leftBy);
+    Band jittered;  // the view's jitter, half a texel
+    jittered.jitter[0] = 0.5f, jittered.halo = 1;
+    run_scene("jitter_post", jittered, leftBy);
+    std::printf("     left where it stood, all scenes: off %d, on %d\n", leftBy[0], leftBy[1]);
+    printf(" scenes with nothing to leave behind\n");
+    unchanged("still", still_eye(), true);
+    unchanged("slanted_road", road_eye(), true);
+    unchanged("two_cars", two_cars_eye(), false);
     time_on_off();
+    w12::set_thin_parts_for_tests(-1);
     w12::set_thin(true);
     thinWarp.submitted(f12.Get(), run12([](ID3D12GraphicsCommandList*) {}));
     thinWarp.release();

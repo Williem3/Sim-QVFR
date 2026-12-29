@@ -76,10 +76,11 @@ struct WarpCb {
 };
 static_assert(sizeof(WarpCb) == 19 * 16);
 // [experiment] framegen_paced_d3d12_thin (live, 1 by default; the D3D12 engine's only, the D3D11 warp's shader
-// unchanged): a thin surface's remains where it stood and its soft edge left behind (warp_shader.h F1, F2). Any
-// thread.
+// unchanged): a thin surface's soft edge left behind where it stood (warp_shader.h F2). Any thread.
 void set_thin(bool on);
 bool thin_on();
+int thin_parts();                          // the shader's bits: 1 F1, 2 F2 (both on, none off)
+void set_thin_parts_for_tests(int parts);  // (the tests; -1: as the switch says)
 struct PushCb {
     float scale[4], viewTan[4], prevTan[4], viewSize[4], hm[3][4], unit[4], turn[3][4];
 };

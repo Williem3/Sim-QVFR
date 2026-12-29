@@ -293,7 +293,7 @@ WarpCb warp_constants(const EyeSource& s, const ViewSource* focus, bool before, 
     k.area[1] = (float)s.y;
     k.area[2] = colourW ? 1.0f / (float)colourW : 0.0f;
     k.area[3] = colourH ? 1.0f / (float)colourH : 0.0f;
-    k.thin[0] = thin_on() ? 1.0f : 0.0f;
+    k.thin[0] = (float)thin_parts();
     return k;
 }
 
@@ -309,6 +309,16 @@ void set_thin(bool on) {
 }
 bool thin_on() {
     return thinOn.load(std::memory_order_relaxed);
+}
+namespace {
+std::atomic<int> thinPartsForTests{-1};
+}
+int thin_parts() {
+    const int t = thinPartsForTests.load(std::memory_order_relaxed);
+    return t >= 0 ? t : thin_on() ? 2 : 0;
+}
+void set_thin_parts_for_tests(int parts) {
+    thinPartsForTests.store(parts);
 }
 
 PushCb push_constants(const EyeSource& s, const ViewSource& v, const Head& head, bool drift) {

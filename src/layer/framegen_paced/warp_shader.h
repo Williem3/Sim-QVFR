@@ -30,7 +30,7 @@ cbuffer Warp : register(b0) {
     float4 area;          // xy the eye's corner in its texture (px), zw 1 / the texture's size
     float4 fturn0, fturn1, fturn2;  // the eye's frame -> the focus view's (rows)
 #ifdef SQVFR_PACED_D3D12
-    float4 thin;  // x 1: thin surfaces' remains and soft edges (the D3D12 engine's framegen_paced_d3d12_thin)
+    float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
 #endif
 };
 // push_ps, one view.
@@ -339,26 +339,6 @@ float4 background(float2 q, float2 f, float2 n, float d) {
     [unroll] for (int k = 0; k < 5; ++k) {
         [branch] if (nearest_at(p[k]) * thr.z > d) return read(p[k]);
     }
-#ifdef SQVFR_PACED_D3D12
-    // F1: a surface only a few texels wide (a post) is still in every probe's four texels: one and two of the view's
-    // texels past where it went, then the probe that reads farthest, never q - f (where it stood: its remains).
-    [branch] if (thin.x > 0) {
-        float2 dir = dot(way, way) > 1e-6 ? normalize(way) : float2(0, 0), texel = size.xy / size.zw;
-        float2 e1 = q - f - way - dir * texel, e2 = q - f - way - 2 * dir * texel;
-        [branch] if (nearest_at(e1) * thr.z > d) return read(e1);
-        [branch] if (nearest_at(e2) * thr.z > d) return read(e2);
-        float best = nearest_at(e2);
-        float2 at = e2;
-        [unroll] for (int j = 0; j < 5; ++j) {
-            float n = nearest_at(p[j]);
-            if (n > best) {
-                best = n;
-                at = p[j];
-            }
-        }
-        return read(at);
-    }
-#endif
     return read(q - f);
 }
 
@@ -382,36 +362,60 @@ bool layered(int view, float2 q, out float4 c) {
     float nearest = distance_of(max(max(g.x, g.y), max(g.z, g.w)));
     float farthest = distance_of(min(min(g.x, g.y), min(g.z, g.w)));
 #ifdef SQVFR_PACED_D3D12
-    // F2: a view coarser than the eye: a nearer surface's soft edge reaches pixels whose four texels are all farther.
-    // Where such a surface a texel off went away (its push apart from here) and the pixel's colour is the nearer one's,
-    // it is uncovered: what stands behind, not the edge left where it was.
-    [branch] if (thin.x > 0 && view == 0 && size.z < size.x * 0.9 && farthest <= nearest * thr.z) {
+    // F2: a view coarser than the eye: a nearer surface's soft edge reaches pixels up to two texels from it whose own
+    // texels are all farther. Where such a surface went away (its push apart from here), the pixel's share of its colour
+    // (against the colour one texel beyond, on the far side) is what stays behind: there, what stands behind instead.
+    // A pixel holding less than a tenth of the two colours' difference keeps its own; the two must differ by 5% at all.
+    [branch] if (((uint)thin.x & 2) != 0 && view == 0 && size.z < size.x * 0.9 && farthest <= nearest * thr.z) {
         float2 own = pushIn.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(size.zw) - 1), 0));
         float2 sp;
-        if (view_texel(0, q - own, sp)) {
-            int2 a0 = clamp(int2(floor(sp)), int2(0, 0), int2(size.zw) - 1), na = a0;
-            float dHere = distance_of(depthIn.Load(int3(a0, 0))), dNear = dHere;
-            [unroll] for (int k = 0; k < 8; ++k) {
-                int2 o = int2(k < 3 ? k - 1 : (k < 5 ? (k == 3 ? -1 : 1) : k - 6), k < 3 ? -1 : (k < 5 ? 0 : 1));
-                int2 a = clamp(a0 + o, int2(0, 0), int2(size.zw) - 1);
-                float dk = distance_of(depthIn.Load(int3(a, 0)));
-                if (dk < dNear) {
-                    dNear = dk;
-                    na = a;
+        [branch] if (view_texel(0, q - own, sp)) {
+            int2 last = int2(size.zw) - 1, a0 = clamp(int2(floor(sp)), int2(0, 0), last);
+            float dHere = distance_of(depthIn.Load(int3(a0, 0)));
+            // (first the nearest of the 6 x 6 texels around, in nine gathers: only edge pixels go on)
+            float2 guv = (float2(a0) + 0.5) / size.zw;
+            float nearDepth = 0;
+            [unroll] for (int gy = -2; gy <= 2; gy += 2)
+                [unroll] for (int gx = -2; gx <= 2; gx += 2) {
+                    float4 g4 = depthIn.GatherRed(pointClamp, guv, int2(gx, gy));
+                    nearDepth = max(nearDepth, max(max(g4.x, g4.y), max(g4.z, g4.w)));
                 }
-            }
-            float2 nPush = pushIn.Load(int3(na, 0));
-            [branch] if (dNear * thr.z < dHere && length(nPush - own) > 1) {
-                float2 un = (float2(na) + 0.5 - jit.xy) / size.zw, uf = (float2(a0) + 0.5 - jit.xy) / size.zw;
-                float3 cn = read(pixel_of(float2(outerTan.x + un.x * (outerTan.y - outerTan.x),
-                                                 outerTan.z - un.y * (outerTan.z - outerTan.w)))).rgb;
-                float3 cf = read(pixel_of(float2(outerTan.x + uf.x * (outerTan.y - outerTan.x),
-                                                 outerTan.z - uf.y * (outerTan.z - outerTan.w)))).rgb;
-                float3 e = cn - cf;
-                float ee = dot(e, e);
-                [branch] if (ee > 0.0025 && dot(read(q - own).rgb - cf, e) / ee > 0.5) {
-                    c = background(q, own, nPush, dHere);
-                    return true;
+            [branch] if (distance_of(nearDepth) * thr.z < dHere) {
+                int2 na = a0;
+                float dNear = dHere;
+                [unroll] for (int k = 0; k < 25; ++k) {
+                    int2 a = clamp(a0 + int2(k % 5 - 2, k / 5 - 2), int2(0, 0), last);
+                    float dk = distance_of(depthIn.Load(int3(a, 0)));
+                    if (dk < dNear) {
+                        dNear = dk;
+                        na = a;
+                    }
+                }
+                // (an edge, not a slope: the push jumps by over a pixel right where the nearer surface ends, and
+                // the texel past it moves with this pixel's surface within a pixel)
+                int2 away = int2(sign(float2(a0 - na)));
+                int2 nb = clamp(na + away, int2(0, 0), last), fa = clamp(a0 + away, int2(0, 0), last);
+                float2 nPush = pushIn.Load(int3(na, 0)), bPush = pushIn.Load(int3(nb, 0));
+                [branch] if (dNear * thr.z < dHere && length(nPush - bPush) > 1 && length(bPush - own) < 1 &&
+                             distance_of(depthIn.Load(int3(fa, 0))) * thr.z >= dHere) {
+                    float2 un = (float2(na) + 0.5 - jit.xy) / size.zw, uf = (float2(fa) + 0.5 - jit.xy) / size.zw;
+                    float3 cn = read(pixel_of(float2(outerTan.x + un.x * (outerTan.y - outerTan.x),
+                                                     outerTan.z - un.y * (outerTan.z - outerTan.w)))).rgb;
+                    float3 cf = read(pixel_of(float2(outerTan.x + uf.x * (outerTan.y - outerTan.x),
+                                                     outerTan.z - uf.y * (outerTan.z - outerTan.w)))).rgb;
+                    float3 e = cn - cf;
+                    float ee = dot(e, e);
+                    [branch] if (ee > 0.0025 && dot(read(q - own).rgb - cf, e) / ee > 0.1) {
+                        // (what stands behind: as far past this pixel as the far texel is past its own, away from the
+                        // nearer surface; depth alone would call this very pixel background)
+                        float2 ua = (float2(a0) + 0.5 - jit.xy) / size.zw;
+                        float2 pa = pixel_of(float2(outerTan.x + ua.x * (outerTan.y - outerTan.x),
+                                                    outerTan.z - ua.y * (outerTan.z - outerTan.w)));
+                        float2 pf = pixel_of(float2(outerTan.x + uf.x * (outerTan.y - outerTan.x),
+                                                    outerTan.z - uf.y * (outerTan.z - outerTan.w)));
+                        c = read(q - own + (pf - pa));
+                        return true;
+                    }
                 }
             }
         }

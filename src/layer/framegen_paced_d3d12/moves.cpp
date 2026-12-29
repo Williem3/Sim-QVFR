@@ -106,9 +106,15 @@ bool prepare_picture(SessionPicture& sp, ID3D12GraphicsCommandList* list, ID3D12
     for (int e = 0; e < 2; ++e)
         if (p.eyeUse[e] >= 0) sp.flow.record(list, e, p.eye[e], uses[p.eyeUse[e]].chain->format);
     sp.flow.close_list(list);
-    if (p.dump && !sp.dump) {
-        sp.dump = std::make_unique<Dump>();
-        sp.dump->record(device, list, p, settings.dumpFrame);
+    if (p.dump && sp.dumps.size() < 4 && (sp.dumps.empty() || sp.dumps.back()->frame() != p.dumpAt)) {
+        sp.dumps.push_back(std::make_unique<Dump>());
+        if (sp.dumps.back()->record(device, list, p, p.dumpAt)) {
+            char t[200];  // (what the replay needs beyond the inputs: the mode, the step's share, the switches)
+            std::snprintf(t, sizeof(t), "mode %s\nfraction %.9g\nthin %d\nsharp %d\n",
+                          settings.interpolate ? "interpolate" : "extrapolate", (double)framegen_paced::warp::kFraction,
+                          warp12::thin_parts(), settings.sharp ? 1 : 0);
+            sp.dumps.back()->note(t);
+        }
     }
     return true;
 }
@@ -199,9 +205,9 @@ void picture_submitted(SessionPicture& sp, FramePicture& p, ID3D12Fence* ours, u
     sp.flow.sent(ours, value);
     if (value) p.read = value;
     if (moved && !failed) p.moved = fraction;
-    if (sp.dump) {
-        sp.dump->submitted(value);
-        sp.dump->write_when_done(ours ? ours->GetCompletedValue() : 0);  // (once: a diagnostic's file writes)
+    for (auto& d : sp.dumps) {
+        d->submitted(value);
+        d->write_when_done(ours ? ours->GetCompletedValue() : 0);  // (once each: a diagnostic's file writes)
     }
     std::lock_guard lock(sp.m);
     sp.counts.drawn += (uint64_t)moved;
@@ -332,7 +338,7 @@ void release_picture(SessionPicture& sp) {
     sp.copyFence.Reset();
     sp.copyValue = 0;
     sp.copySent = 0;
-    sp.dump.reset();
+    sp.dumps.clear();
 }
 
 }  // namespace simqvfr::layer::framegen_paced_d3d12

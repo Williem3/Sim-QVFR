@@ -550,6 +550,8 @@ PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode) {
     s.warps = _wcsicmp(picture, L"paced") == 0 && framegenMode != static_cast<int>(FramegenMode::Copy);
     s.interpolate = s.warps && framegenMode == static_cast<int>(FramegenMode::Interpolate);
     s.dumpFrame = (uint64_t)std::max(0, (int)GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump", 0, ini));
+    s.dumpCount =
+        std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"framegen_paced_dump_count", 1, ini), 1, 4);
     s.flow = flow12::flow_setting_of(ini);
     s.thin = GetPrivateProfileIntW(L"experiment", L"framegen_paced_d3d12_thin", 1, ini) != 0;
     return s;
@@ -567,7 +569,12 @@ void set_picture_settings(const PictureSettings& to) {
                 : "warped, lowest latency (framegen_mode=extrapolate): the generated frame moved on from the game's "
                   "last",
             to.dumpFrame ? "; framegen_paced_dump: the inputs of game frame " : "",
-            to.dumpFrame ? std::to_string(to.dumpFrame).append(" with complete inputs written once").c_str() : "");
+            to.dumpFrame
+                ? std::to_string(to.dumpFrame)
+                      .append(to.dumpCount > 1 ? " and the " + std::to_string(to.dumpCount - 1) + " after it" : "")
+                      .append(" with complete inputs written once")
+                      .c_str()
+                : "");
     current = to;
 }
 
@@ -671,7 +678,10 @@ Input take_picture(SessionPicture& sp, ID3D12Device* device, ID3D12CommandQueue*
     const Input input = input_of_why(why);
     if (input == Input::Ready) {
         out.moves = armed;
-        out.dump = sp.withInputs++ + 1 == picture_settings().dumpFrame;
+        const uint64_t n = ++sp.withInputs;
+        const PictureSettings dumping = picture_settings();
+        out.dump = dumping.dumpFrame && n >= dumping.dumpFrame && n < dumping.dumpFrame + dumping.dumpCount;
+        out.dumpAt = n;
         ++sp.counts.ready;
         sp.missingRow = 0;
         if (++sp.readyRow >= kReadyFrames) sp.ready = true;
