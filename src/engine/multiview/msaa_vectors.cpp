@@ -515,6 +515,9 @@ void mvv_resolve(List* l, ListState& s) {
             logf("d3d12 multiview: framegen msaa vectors: the resolve (cs %016llx) NOT recorded: %s",
                  static_cast<unsigned long long>(pipe->hash), why);
     };
+    // (the game's heaps put back after ours, its predication seen: the list state hooks follow both)
+    if (!aaStateHooked) return refuseFirst("the lists' descriptor heaps and predication not followed yet");
+    if (!s.heapN) return refuseFirst("its list's descriptor heaps not seen (set before the hooks went in)");
     if (s.predicated) return refuseFirst("it is predicated (it may not run: our copy after it would)");
     const std::shared_ptr<const RootShape> shape = shape_of(s.computeRoot);
     int cbParam = -1;
@@ -717,6 +720,14 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     }
     mvv.wasStamp = now;
     if (mvvRearm.exchange(false)) mvv.gate = MvvGate{};  // (the key just went on: the proofs afresh)
+    // (the lists' heaps and predication followed: our copy needs both; put in again if another switch took them out)
+    if (!aaStateHooked && aaListVtable) {
+        const bool hooked = aa_state_hooks(true);
+        if (mvv.said.first(hooked ? 0x5ea70001ULL : 0x5ea70000ULL))
+            logf("d3d12 multiview: framegen msaa vectors: the list state hooks %s (the game's heaps put back after our "
+                 "copy)",
+                 hooked ? "on" : "NOT on: no copy, no vectors");
+    }
     if (!mvv_setup()) return;
     const uint64_t completed = mvv.fence->GetCompletedValue();
     if (mvv_device_removed(completed))
