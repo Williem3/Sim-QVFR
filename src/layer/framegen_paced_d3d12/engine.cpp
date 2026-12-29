@@ -145,6 +145,7 @@ SessionShape shape_now() {
     s.osdW = kOsdImageWidth;
     s.osdH = kOsdHeight;
     s.images = kImages;
+    s.warps = picture_settings().warps;
     return s;
 }
 

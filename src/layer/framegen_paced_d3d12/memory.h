@@ -81,6 +81,7 @@ struct SessionShape {
     bool composed = true;                                 // the layer composes the eyes (its output chain shown)
     uint32_t panelW = 0, panelH = 0, osdW = 0, osdH = 0;  // the layer's menu and overlay
     int images = 2;                                       // stand-ins a swapchain
+    bool warps = false;                                   // framegen_paced_picture=paced: the warp's maps too
 };
 
 inline uint32_t scaled(uint32_t native, double times) {
@@ -94,6 +95,10 @@ inline std::vector<ChainPlan> plan_session(const SessionShape& s) {
     const auto add = [&](const char* what, uint32_t w, uint32_t h, bool guess) {
         if (w && h) out.push_back({what, w, h, 1, (uint32_t)s.images, 4, guess});
     };
+    // The warp's own textures (warp.cpp), made once: images = maps of that size, bytes a texel each.
+    const auto maps = [&](const char* what, uint32_t w, uint32_t h, uint32_t count, uint32_t texel) {
+        if (w && h) out.push_back({what, w, h, 1, count, texel, true});
+    };
     // The game's eye target: two eyes side by side, each the layout's eye (its own resolution setting may scale it).
     const double eyeW = s.outer * s.cropWidth + s.focus, eyeH = std::max(s.outer * s.cropHeight, s.focusHeight);
     add("the game's eye target", 2 * scaled(s.nativeW, eyeW), scaled(s.nativeH, eyeH), true);
@@ -105,6 +110,17 @@ inline std::vector<ChainPlan> plan_session(const SessionShape& s) {
         const OutputChainSize o = output_chain_size(s.nativeW, s.nativeH, s.maxW, s.maxH, s.outputDensityMax, 0,
                                                     density, 1, false, s.fixedOutput);
         add("the layer's output", 2 * o.eyeW, o.eyeH, false);
+        if (s.warps) {
+            // A push (R16G16 float) and a landing map (R32 uint) per view at its vectors' size (the game's render
+            // size: a guess); the focus vectors at the output's density (both 4 bytes); the eyes' tone at half size,
+            // two each (R8).
+            maps("the warp's outer maps", scaled(s.nativeW, s.outer * s.cropWidth), scaled(s.nativeH, s.outer * s.cropHeight),
+                 2, 4);
+            maps("the warp's focus maps", scaled(s.nativeW, s.focus), scaled(s.nativeH, s.focusHeight), 2, 4);
+            maps("the warp's focus at the eye's density", scaled(o.eyeW, s.focusFraction), scaled(o.eyeH, s.focusY), 2,
+                 4);
+            maps("the warp's tone", (o.eyeW + 1) / 2, (o.eyeH + 1) / 2, 4, 1);
+        }
     }
     if (s.focusLayer)  // both eyes' focus views side by side, at the size the game renders them
         add("the focus layer", 2 * scaled(s.nativeW, s.focus), scaled(s.nativeH, s.focusHeight), true);
