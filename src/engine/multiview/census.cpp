@@ -400,7 +400,7 @@ void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
     if (mask_writers_on()) mask_writer_dispatch(l, s);
     if (opts.aaTrace) aa_trace_dispatch(l, s);  // (a traced or asked-for compute pass: its shader and arguments)
     if (skyGridsN.load(std::memory_order_relaxed)) sky_grid_dispatch(l, s, x, y);  // (a ray grid's rows copied)
-    if (skyDerivedN.load(std::memory_order_relaxed)) sky_any_dispatch(s, x, y);    // (a pass over the grid's maps)
+    if (skyDerivedN.load(std::memory_order_relaxed)) sky_any_dispatch(l, s, x, y);  // (a pass over the grid's maps)
 }
 void STDMETHODCALLTYPE computeRootSigHook(List* l, ID3D12RootSignature* r) {
     HookClock clock(kHookLists);
