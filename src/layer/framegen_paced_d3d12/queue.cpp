@@ -1,6 +1,8 @@
 // The D3D12 paced frame generator's queues: see queue.h.
 #include "layer/framegen_paced_d3d12/queue.h"
 
+#include <string>
+
 #include "engine/d3d12_multiview.h"
 
 #include "layer/framegen_paced/clocks.h"
@@ -49,11 +51,15 @@ bool OurQueue::open(ID3D12Device* device, const char*& why) {
     if (!device || FAILED(device->CreateCommandQueue(&d, IID_PPV_ARGS(&queue_)))) return false;
     queue_->SetName(L"Sim-QVFR paced frame generation");
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) return false;
-    for (auto& a : allocators_)
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
+    for (int i = 0; i < kRing; ++i) {
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators_[i]))))
+            return false;
+        allocators_[i]->SetName((L"Sim-QVFR paced frame generation: our allocator " + std::to_wstring(i)).c_str());
+    }
     if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators_[0].Get(), nullptr,
                                          IID_PPV_ARGS(&list_))))
         return false;
+    list_->SetName(L"Sim-QVFR paced frame generation: our list");  // (named in the debug layer's and PIX's lines)
     list_->Close();
     D3D12_QUERY_HEAP_DESC q{};
     q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;

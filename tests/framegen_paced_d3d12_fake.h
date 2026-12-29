@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -139,12 +140,16 @@ class FakeFrames12 {
 };
 
 // Waits on the CPU for a fence value.
+// (a wait that ran out of time is said: whatever the caller does next with that fence's allocator is then unsafe)
 inline bool wait_value(ID3D12Fence* f, uint64_t v, DWORD ms = 5000) {
     if (f->GetCompletedValue() >= v) return true;
     HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     f->SetEventOnCompletion(v, e);
     const bool ok = WaitForSingleObject(e, ms) == WAIT_OBJECT_0 || f->GetCompletedValue() >= v;
     CloseHandle(e);
+    if (!ok)
+        std::printf("  wait_value: fence %p not at %llu after %lu ms (at %llu)\n", (void*)f, (unsigned long long)v,
+                    (unsigned long)ms, (unsigned long long)f->GetCompletedValue());
     return ok;
 }
 
@@ -235,6 +240,8 @@ struct FakeXr12 {
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
             FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&stall))))
             return XR_ERROR_RUNTIME_FAILURE;
+        alloc->SetName(L"the fake runtime's read-back allocator");
+        list->SetName(L"the fake runtime's read-back list");
         list->Close();
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_READBACK;
