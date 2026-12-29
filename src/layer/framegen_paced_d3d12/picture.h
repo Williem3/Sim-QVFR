@@ -129,7 +129,7 @@ struct SessionPicture {
     Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
     uint64_t copyValue = 0;
     PictureCounts counts, logged;
-    uint64_t noneFreeLogged = 0;
+    uint64_t noneFreeLogged = 0, skippedLogged = 0, rewrittenLogged = 0;  // mv12's lease counts at the last line
     // The presenter's.
     warp12::Warp warp;
     struct Eyes {  // where the eyes were in a refresh (xrLocateViews), for their own move

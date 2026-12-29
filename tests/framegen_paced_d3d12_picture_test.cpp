@@ -142,6 +142,9 @@ ID3D12Resource* handed() {
 
 void lease_ring() {
     printf(" the lease on the core's rings\n");
+    fg::SessionPicture counted;  // the picture line's counts of the rings, from here on
+    ++counted.counts.frames;
+    fg::log_picture(counted, 1.0);
     mv12::set_framegen_for_tests(true);
     mv12::framegen_ring_for_tests(0, device.Get(), 2);  // entries 0-2, the newest 2, the next copy into 2
     const mv12::FgLeaseCounts c0 = mv12::framegen_lease_counts();
@@ -186,6 +189,13 @@ void lease_ring() {
             "the seq check off: result=" + std::to_string((int)unchecked) +
                 " (leased: frame N's poses with N+1's vectors)");
 
+    ++counted.counts.frames;
+    fg::log_picture(counted, 1.0);
+    const bool line = count_in_log(
+                          "ring entries (3 a view): none free 2, past a leased one 2, written again before the "
+                          "lease 1;") == 1;
+    gate("ring_counts", line, "the picture line counted none_free=2 past_a_leased_one=2 written_again=1: " + n(line),
+         "the line doesn't say how often the rings ran out");
     mv12::framegen_leases_end();
     const int freed = mv12::framegen_copy_for_tests(0);
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
