@@ -964,6 +964,8 @@ int sky_eye_verdict_case_for_tests(int which, bool control, int* held = nullptr)
 void sky_eye_old_for_tests(int ways);
 // (the tests) the next `n` frame counts' first sky pipeline's textures read as not told (an index copy not back)
 void sky_eye_miss_for_tests(int n);
+// (the tests) reads whose sky pipelines named different grids, so far (the game's sky for every view)
+uint64_t sky_eye_differ_reads_for_tests();
 // (the tests) `n` new textures into the chain's hop 0 at once: whether its cap's line was said (the chain kept as it was)
 bool sky_eye_chain_cap_for_tests(int n);
 // [experiment] ace_multiview_sky_eye_fix (0 by default, live once on at launch): 1 remaps the twins' sky reads per eye
