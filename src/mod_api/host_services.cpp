@@ -1391,6 +1391,16 @@ static int32_t mv12_live_upscaler_scope(void* list, int32_t open) {
         return 0;
     }
 }
+// The size the core draws its focus views at once the change in progress settles (focus_size_next).
+static int32_t mv12_focus_size_next(uint32_t out[4]) {
+    if (!out) return 0;
+    try {
+        return mv12::focus_size_next(out[0], out[1], out[2], out[3]) ? 1 : 0;
+    } catch (...) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return 0;
+    }
+}
 void mv12_framegen_caps(SqvfrFramegenCaps* out) {
     if (!out) return;
     mv12::FramegenCaps c;
@@ -1429,7 +1439,8 @@ const SqvfrD3D12MultiView* host_d3d12_multiview() {
                                               mv12_list_eye_region,
                                               mv12_focus_upscale_wait,
                                               mv12_focus_aa_restart,
-                                              mv12_live_upscaler_scope};
+                                              mv12_live_upscaler_scope,
+                                              mv12_focus_size_next};
     return &table;
 }
 

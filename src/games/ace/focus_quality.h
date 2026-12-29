@@ -286,6 +286,13 @@ inline bool key_rested(KeyRest& r, const FeatureKey& want, const FeatureKey& hav
     return !dlaa || !outputMoves || nowMs >= r.since + restMs;
 }
 
+// [experiment] ace_focus_dlss_premake: the core says the size it draws next (focus_size_next) while the size before is
+// still drawn; its feature is made then, once an eye, onto the shelf, so the switch takes it ready (no frame without
+// a focus image). Not for the size in use, nor twice for one key.
+inline bool premake_wanted(const FeatureKey& ahead, const FeatureKey& have, const FeatureKey& premadeBefore) {
+    return ahead.w && ahead.h && !(ahead == have) && !(ahead == premadeBefore);
+}
+
 // A replaced feature is kept as a spare only while the process's video memory is under 90% of the OS's budget; a
 // spare holds 50-240 MB at real focus sizes. Unknown (budget 0): kept, as before.
 inline bool spare_fits(uint64_t used, uint64_t budget) {

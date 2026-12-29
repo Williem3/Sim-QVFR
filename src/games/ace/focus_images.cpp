@@ -412,6 +412,7 @@ struct StrictDlss {
         unsigned ow = 0, oh = 0;  // focus quality: the output size of `feature` (or `pending`)
         ace::FeatureKey live, waiting;  // (what `feature` and `pending` were made for: sizes, preset, ACE's flags)
         ace::KeyRest rest;              // a new output size at DLAA made once it rests (kOutputRestMs)
+        ace::FeatureKey premade;        // (ace_focus_dlss_premake) the size to come's feature made ahead, on the shelf
     } eyes[2];
     // Replaced: a spare per key and eye kept to be taken again (focus quality), the rest released 64 of ACE's
     // evaluations later.
@@ -432,6 +433,7 @@ struct StrictDlss {
     ace::BakeDebounce bake;           // the preset and ACE's flags a creation bakes in, rested
     uint64_t memoryCheckMs = 0;       // video memory last looked at (4 a second at most)
     bool probe = false;               // [experiment] ace_focus_dlss_probe (off by default): optimal_probe asked
+    bool premake = true;              // [experiment] ace_focus_dlss_premake (on by default): the size to come made ahead
     bool memoryShort = false;         // ... over 90% of the OS's budget then: no spares, the old let go first
     // The mode sent whose feature waits for the one NGX budget at its creation (0: none): the menu says "(waits)".
     std::atomic<float> makeWaitShare{0.0f};
@@ -902,6 +904,36 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
     const ace::FeatureKey& have = me.pending ? me.waiting : me.live;
     const ace::FeatureKey want = strict_want(in->width, in->height, ow, oh, have);
     const bool sized = have == want;
+    // The size the core draws next (focus_size_next): its feature made now, while this size is still drawn, onto the
+    // shelf, so the switch takes it ready; none pending: the size drawn now is final (no rest needed for it).
+    uint32_t next[4] = {};
+    const bool nextKnown = sd.premake && sqvfr::focus_size_next(mv.table, next);
+    const bool coreFinal = sd.premake && reaches(mv.table, &SqvfrD3D12MultiView::focus_size_next) && !nextKnown;
+    if (nextKnown && sized && simqvfr::focus_ngx::alive(me.feature) && !sd.memoryShort) {
+        const ace::FeatureKey ahead = ace::wanted_key(next[0], next[1], next[2], next[3], sd.bake, false, have);
+        if (ace::premake_wanted(ahead, have, me.premade) && !sd.old.count(ahead, simqvfr::focus_ngx::alive)) {
+            ComPtr<ID3D12Device> d;
+            uint64_t readyAt = 0;
+            StrictMade how = StrictMade::kNoQueue;
+            simqvfr::focus_ngx::Feature* made =
+                SUCCEEDED(l->GetDevice(IID_PPV_ARGS(&d)))
+                    ? strict_make(d.Get(), next[0], next[1], next[2], next[3], readyAt, how)
+                    : nullptr;
+            if (made) {
+                strict_retire(made, in->eye, ahead, readyAt);  // (a spare: the switch takes it, no creation then)
+                ++sd.made;
+                me.premade = ahead;
+                simqvfr::logf(
+                    "ace multiview: focus dlss: eye %d: our feature %ux%u -> %ux%u made ahead for the size the core "
+                    "draws next, on the shelf (%ux%u still drawn; %llu made)",
+                    in->eye, next[0], next[1], next[2], next[3], in->width, in->height,
+                    static_cast<unsigned long long>(sd.made));
+            } else if (how == StrictMade::kNgxRefused || how == StrictMade::kNotAMode ||
+                       how == StrictMade::kBudgetSession) {
+                me.premade = ahead;  // (not tried again for it: its first call makes or refuses it, as before)
+            }
+        }
+    }
     if (!sized || (!simqvfr::focus_ngx::alive(me.feature) && !simqvfr::focus_ngx::alive(me.pending))) {
         // A feature of this key still on the shelf (a mode made before): taken again, no creation; one whose creation
         // list hadn't completed waits for it as `pending`.
@@ -943,7 +975,7 @@ int32_t strict_upscale(void*, const SqvfrFocusUpscale* in) {
                 strict_retire(me.pending, in->eye, me.waiting, me.readyAt);
                 me.feature = me.pending = nullptr;
             }
-            if (!ace::key_rested(me.rest, want, have, GetTickCount64()))
+            if (!coreFinal && !ace::key_rested(me.rest, want, have, GetTickCount64()))
                 return strict_waits(in->eye, SQVFR_FOCUS_WAIT_SIZE_RESTS),
                        strict_decline("a new focus size at DLAA: our feature made once it rests (600 ms)", in->eye), 0;
             if (const size_t retiring = sd.old.retiring(simqvfr::focus_ngx::alive);
@@ -1990,6 +2022,13 @@ public:
                     sd.drawnX =
                         std::clamp(read_uint(ini, L"ace_multiview_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0f;
                     sd.probe = read_uint(ini, L"ace_focus_dlss_probe", 0) != 0;  // (a diagnostic: off by default)
+                    sd.premake = read_uint(ini, L"ace_focus_dlss_premake", 1) != 0;
+                    simqvfr::logf(
+                        "ace multiview: focus dlss: premake %s (ace_focus_dlss_premake=%d): %s",
+                        sd.premake ? "on" : "off", sd.premake ? 1 : 0,
+                        sd.premake ? "the features for the size the core draws next made while the size before is "
+                                     "drawn (a core without focus_size_next: at its first call, as before)"
+                                   : "each feature made at its first call, a new DLAA size after its rest");
                     if (sd.probe)
                         simqvfr::log_line(
                             "ace multiview: focus dlss: probe on (ace_focus_dlss_probe=1): NGX's optimal settings for "

@@ -899,6 +899,15 @@ void set_live_read_fix(bool on);
 // the live region over the whole; 0: the game's copy as given. "d3d12 multiview: live mirror fix: ..." lines
 // (live_mirror.cpp; "in force" on each change).
 void set_live_mirror_fix(bool on);
+// The size the core draws its focus views at once the change in progress settles (focus textures to be made, a mode
+// or size sent): each view's drawn w x h and its output ow x oh (equal at DLAA). False (0s): none pending.
+bool focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh);
+// [experiment] ace_multiview_focus_hold_size (live, 1 by default): while a size that needs focus textures settles, the
+// size drawn before kept, not slice 1's capped one (focus_hold_logic.h); "d3d12 multiview: focus textures: settling:
+// ..." once a change. (the tests) the frames held so far.
+void set_focus_hold_size(bool on);
+uint64_t focus_held_frames();
+void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures);  // (the last frame's)
 // (the tests) the mirror passes drawn so far; the control: our compute state left bound after the pass.
 uint64_t live_mirror_draws();
 void live_mirror_keep_state_for_tests(bool on);

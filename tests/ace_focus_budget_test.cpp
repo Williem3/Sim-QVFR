@@ -13,6 +13,7 @@
 
 #include "engine/d3d12_multiview_logic.h"
 #include "engine/focus_home_logic.h"
+#include "engine/focus_hold_logic.h"
 #include "games/ace/focus_quality.h"
 #include "probe/ngx_budget.h"
 #include "quad/focus_images.h"
@@ -816,7 +817,93 @@ void launch_rests() {
 
 }  // namespace
 
+// Start 9's density step at DLAA (18:58:29, recon ace/four-views-focus-switch-gap): eye 1444x1160, box 30%, density
+// 200 -> 360%: 866x696 a view in slice 1, then 1558x1252 that needs focus textures (their plan settles 500 ms). Each
+// frame, per eye: a feature for the size drawn (made 60 ms after it is asked; the mod's rest at DLAA as its rules
+// say). Counted over the step: frames composed without either upscaler (a slice-1 size without its feature: drawn
+// raw) and frames without a new focus image (focus textures without their feature: no hand-back). New: the core keeps
+// the size drawn before through the settle and says the size to come (focus_size_next), the mod makes it ahead.
+// Control: as start 9 (the capped size drawn meanwhile, each feature made at its first call after its rest).
+struct StepCount {
+    int raw = 0, noImage = 0, made = 0;
+};
+StepCount density_step(bool fix) {
+    constexpr uint32_t eyeW = 1444, eyeH = 1160;
+    constexpr uint64_t frameMs = 16, makeMs = 60;
+    const ace::FeatureKey oldKey{866, 696, 866, 696};
+    const uint32_t aW = 1558, aH = 1252;  // (asked: needs focus textures)
+    mv::FocusTexturesPlan plan;
+    plan.settleMs = 500;
+    mv::FocusDrawn last{true, 866, 696, eyeW, eyeH, 0.3, 0.3};
+    bool setOn = false;
+    struct Eye {
+        ace::FeatureKey have, making, premade;
+        uint64_t readyAt = 0;
+        ace::KeyRest rest;
+        bool shelfReady = false;
+        ace::FeatureKey shelfKey;
+        uint64_t shelfAt = 0;
+    } eyes[2];
+    for (Eye& e : eyes) e.have = oldKey;
+    StepCount c;
+    for (uint64_t t = 0; t <= 3000; t += frameMs) {
+        const bool need = true;  // (from t = 0 the asked size is the new one)
+        const mv::TexAction act = plan.step(need, aW, aH, t, t / frameMs, false);
+        if (act == mv::TexAction::kMake) plan.made(aW, aH), setOn = true;
+        ace::FeatureKey drawn;
+        if (setOn) {
+            drawn = {aW, aH, aW, aH};
+        } else {
+            const double f = std::min({1.0, double(eyeW) / aW, double(eyeH) / aH});
+            mv::FocusHoldFacts hf;
+            hf.key = fix, hf.need = true, hf.keep = true, hf.capped = f < 1.0, hf.eyeW = eyeW, hf.eyeH = eyeH;
+            hf.box = hf.boxY = 0.3;
+            drawn = mv::focus_hold_old(hf, last) ? oldKey : ace::FeatureKey{even(aW * f), even(aH * f), 0, 0};
+            if (!(drawn == oldKey)) drawn.ow = drawn.w, drawn.oh = drawn.h;
+        }
+        const bool pending = !setOn;  // (focus_size_next: the textures' size still to come)
+        for (Eye& e : eyes) {
+            if (e.making.w && t >= e.readyAt) e.have = e.making, e.making = {};
+            if (e.shelfKey.w && !e.shelfReady && t >= e.shelfAt) e.shelfReady = true;
+            // (the mod ahead: the size to come made while the size before is drawn)
+            const ace::FeatureKey ahead{aW, aH, aW, aH};
+            if (fix && pending && e.have == drawn && ace::premake_wanted(ahead, e.have, e.premade))
+                e.premade = ahead, e.shelfKey = ahead, e.shelfAt = t + makeMs, ++c.made;
+            if (!(e.have == drawn) && !(e.making == drawn)) {
+                if (e.shelfKey == drawn && e.shelfReady) {
+                    e.have = drawn, e.shelfKey = {};
+                } else if (e.shelfKey == drawn) {
+                    // (still being made: used once its creation completes)
+                } else if (const bool coreFinal = fix && !pending;
+                           coreFinal || ace::key_rested(e.rest, drawn, e.have, t)) {
+                    e.making = drawn, e.readyAt = t + makeMs, ++c.made;
+                }
+            }
+            const bool featured = e.have == drawn;
+            if (!featured && !setOn) ++c.raw;
+            if (!featured && setOn) ++c.noImage;
+        }
+    }
+    return c;
+}
+void density_step_gate() {
+    const StepCount fixed = density_step(true), before = density_step(false);
+    const bool ok = fixed.raw == 0 && fixed.noImage == 0;
+    std::printf(
+        "ace focus budget gate density step: 200 -> 360%% at DLAA, frames composed without either upscaler=%d, frames "
+        "without a new focus image=%d (eye frames), features made=%d -> %s\n",
+        fixed.raw, fixed.noImage, fixed.made, ok ? "PASS" : "CHECK");
+    check(ok, "density step: the size to come made ahead, the old size drawn through the settle: no frame lost");
+    const bool lost = before.raw > 0 && before.noImage > 0;
+    std::printf(
+        "ace focus budget gate density step control: as start 9, without either upscaler=%d, without a new image=%d, "
+        "made=%d -> %s\n",
+        before.raw, before.noImage, before.made, lost ? "FAIL as it must" : "CHECK");
+    check(lost, "density step: the control: the capped size drawn raw, then frames without a new image");
+}
+
 int SIM_QVFR_TEST_MAIN() {
+    density_step_gate();
     run_replayed();
     same_frame();
     caps_hold();

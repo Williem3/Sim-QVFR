@@ -783,7 +783,7 @@ void d3d12_multiview_append() {
         olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, live_upscaler_scope));
         const bool olderReaches = sqvfr::reaches(&olderCore, &SqvfrD3D12MultiView::live_upscaler_scope);
         const bool appended = offsetof(SqvfrD3D12MultiView, live_upscaler_scope) + sizeof(t->live_upscaler_scope) ==
-                              sizeof(SqvfrD3D12MultiView);
+                              offsetof(SqvfrD3D12MultiView, focus_size_next);  // (the next append follows it)
         int fakeList = 0;
         const int32_t noList = t->live_upscaler_scope ? t->live_upscaler_scope(nullptr, 1) : -1;
         const int32_t offOpen = t->live_upscaler_scope ? t->live_upscaler_scope(&fakeList, 1) : -1;
@@ -801,6 +801,32 @@ void d3d12_multiview_append() {
             "mod_api gate live-upscaler-scope control: the mod's reader on this core's table reaches=%d -> %s\n",
             wholeReaches ? 1 : 0, wholeReaches ? "FAIL as it must" : "CHECK");
         check(wholeReaches, "d3d12_multiview: the control: this core's table reaches live_upscaler_scope");
+    }
+    {  // The size to come (appended 2026-12-28): focus_size_next after live_upscaler_scope, the table's new end. A
+        // core's table cut before it (every core up to live_upscaler_scope) doesn't reach it: the mod's helper answers
+        // none pending, and the mod makes its features at the first call that asks, as before. With nothing started
+        // the entry answers 0, its sizes 0.
+        SqvfrD3D12MultiView olderCore = *t;
+        olderCore.size = static_cast<uint32_t>(offsetof(SqvfrD3D12MultiView, focus_size_next));
+        uint32_t olderOut[4] = {9, 9, 9, 9}, idleOut[4] = {9, 9, 9, 9};
+        const bool olderPending = sqvfr::focus_size_next(&olderCore, olderOut);
+        const bool olderZero = !olderOut[0] && !olderOut[1] && !olderOut[2] && !olderOut[3];
+        const int32_t idle = t->focus_size_next ? t->focus_size_next(idleOut) : -1;
+        const bool idleZero = !idleOut[0] && !idleOut[1] && !idleOut[2] && !idleOut[3];
+        const bool appended = offsetof(SqvfrD3D12MultiView, focus_size_next) + sizeof(t->focus_size_next) ==
+                              sizeof(SqvfrD3D12MultiView);
+        const int32_t nullOut = t->focus_size_next ? t->focus_size_next(nullptr) : -1;
+        const bool ok = !olderPending && olderZero && idle == 0 && idleZero && nullOut == 0 && appended;
+        std::printf(
+            "mod_api gate focus-size-next: older core pending=%d (sizes 0=%d), this core idle=%d (sizes 0=%d), null "
+            "out=%d, appended=%d -> %s\n",
+            olderPending ? 1 : 0, olderZero ? 1 : 0, idle, idleZero ? 1 : 0, nullOut, appended ? 1 : 0,
+            ok ? "PASS" : "CHECK");
+        check(ok, "d3d12_multiview: focus_size_next appended after live_upscaler_scope; an older core answers none");
+        const bool wholeReaches = sqvfr::reaches(t, &SqvfrD3D12MultiView::focus_size_next);
+        std::printf("mod_api gate focus-size-next control: this core's table reaches=%d -> %s\n", wholeReaches ? 1 : 0,
+                    wholeReaches ? "FAIL as it must" : "CHECK");
+        check(wholeReaches, "d3d12_multiview: the control: this core's table reaches focus_size_next");
     }
     // set_focus_upscaler (appended 2026-12-17) after focus_aa, the table's new end: a core's table cut before it (as
     // every core up to focus_aa built it) doesn't reach it, so a mod asks for no upscaler of its own and FSR runs as

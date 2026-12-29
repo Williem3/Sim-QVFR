@@ -9,6 +9,7 @@
 #include "engine/multiview/census.h"
 #include "engine/multiview/barriers_debug.h"
 #include "engine/multiview/post_chain.h"
+#include "engine/focus_hold_logic.h"
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/start.h"
 #include "engine/multiview/focus_cap.h"
@@ -410,6 +411,16 @@ void comp_out_size(Geometry& g, const CompSet* set, const char* why, UpscaleOff 
         logf("d3d12 multiview: focus upscale: off: %s (asked %.0f%%; drawn at the full %ux%u a view)",
              why ? why : "nothing upscales the focus views", asked * 100.0, g.focusW, g.focusH);
 }
+// [experiment] ace_multiview_focus_hold_size (live, 1 by default): while a size that needs focus textures settles, the
+// size drawn before kept (focus_hold_logic.h); 0: slice 1's capped size meanwhile, as before.
+std::atomic<bool> focusHoldSize{true};
+// The size the core draws once the change in progress settles (focus_size_next): w, h, ow, oh, and whether one is
+// pending; the last frame's slice-1 size (the hold's).
+std::atomic<uint64_t> focusNextIn{0}, focusNextOut{0};
+std::atomic<bool> focusNextPending{false};
+FocusDrawn focusLastSlice;
+std::atomic<uint64_t> focusHeldFrames{0};
+std::atomic<uint64_t> focusDrawnForTests{0};  // (the last frame's drawn size, capped, in focus textures)
 void comp_frame(Geometry& g) {
     const bool sourced = compSourced.exchange(false, std::memory_order_relaxed),
                handed = compHanded.exchange(false, std::memory_order_relaxed);
@@ -766,12 +777,42 @@ void comp_frame(Geometry& g) {
         compDropFirst.on = false;
         compDropHold.store(false, std::memory_order_relaxed);
     }
+    {  // (the size the core draws once this settles, for the mod's upscaler to make ready: focus_size_next)
+        const bool next = need && !compRefused && !(compPlan.failed && compPlan.failW == w && compPlan.failH == h) &&
+                             (!compNow || compNow->focusW != w || compNow->focusH != h || compNow->outW != outW ||
+                              compNow->outH != outH);
+        focusNextPending.store(next, std::memory_order_relaxed);
+        if (next) {
+            focusNextIn.store(uint64_t{w} << 32 | h, std::memory_order_relaxed);
+            focusNextOut.store(uint64_t{outW} << 32 | outH, std::memory_order_relaxed);
+        }
+    }
+    FocusHoldFacts hf;
+    hf.key = focusHoldSize.load(std::memory_order_relaxed);
+    hf.need = need, hf.haveSet = compNow != nullptr, hf.keep = a == TexAction::kKeep, hf.failed = compPlan.failed;
+    hf.refused = compRefused != nullptr, hf.capped = g.capped, hf.eyeW = g.eyeW, hf.eyeH = g.eyeH;
+    hf.box = g.box, hf.boxY = g.boxY;
+    if (focus_hold_old(hf, focusLastSlice)) {
+        static uint64_t saidFor = 0;  // (once a change: the asked size)
+        if (const uint64_t key = uint64_t{w} << 32 | h; std::exchange(saidFor, key) != key)
+            logf(
+                "d3d12 multiview: focus textures: settling: the focus views kept at the %ux%u drawn before (not slice "
+                "1's capped %ux%u) until their %ux%u textures are made, then that size at once "
+                "(ace_multiview_focus_hold_size=1)",
+                focusLastSlice.w, focusLastSlice.h, g.focusW, g.focusH, w, h);
+        g.focusW = focusLastSlice.w, g.focusH = focusLastSlice.h, g.capped = false;
+        focusHeldFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!compNow) focusLastSlice = {true, g.focusW, g.focusH, g.eyeW, g.eyeH, g.box, g.boxY};
     if (compNow) {
         g.focusW = compNow->focusW;
         g.focusH = compNow->focusH;
         g.capped = false;
         g.companion = true;
     }
+    focusDrawnForTests.store(uint64_t{g.focusW} << 34 | uint64_t{g.focusH} << 4 | (g.capped ? 2u : 0u) |
+                                 (g.companion ? 1u : 0u),
+                             std::memory_order_relaxed);
     comp_out_size(g, compNow.get(),
                   msaa               ? "multisampled rooms (the game's MSAA): ace_multiview_focus_textures_msaa=0"
                   : compRefused      ? "the focus textures refused (a reader can't take them)"
@@ -787,6 +828,27 @@ void comp_frame(Geometry& g) {
                   : msaaShare        ? UpscaleOff::kMsaa
                   : !compNow         ? (compPlan.failed ? UpscaleOff::kTexturesFailed : UpscaleOff::kTexturesNotMade)
                                      : UpscaleOff::kNone);
+}
+
+bool focus_size_next(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh) {
+    const bool pending = focusNextPending.load(std::memory_order_relaxed);
+    const uint64_t in = focusNextIn.load(std::memory_order_relaxed), out = focusNextOut.load(std::memory_order_relaxed);
+    w = pending ? static_cast<uint32_t>(in >> 32) : 0, h = pending ? static_cast<uint32_t>(in) : 0;
+    ow = pending ? static_cast<uint32_t>(out >> 32) : 0, oh = pending ? static_cast<uint32_t>(out) : 0;
+    return pending;
+}
+void set_focus_hold_size(bool on) {
+    if (focusHoldSize.exchange(on, std::memory_order_relaxed) != on)
+        logf("d3d12 multiview: focus textures: hold size %s (ace_multiview_focus_hold_size=%d, read live)",
+             on ? "on" : "off", on ? 1 : 0);
+}
+uint64_t focus_held_frames() {
+    return focusHeldFrames.load(std::memory_order_relaxed);
+}
+void focus_drawn_for_tests(uint32_t& w, uint32_t& h, bool& capped, bool& textures) {
+    const uint64_t v = focusDrawnForTests.load(std::memory_order_relaxed);
+    w = static_cast<uint32_t>(v >> 34), h = static_cast<uint32_t>(v >> 4 & 0x3FFFFFFF);
+    capped = (v & 2) != 0, textures = (v & 1) != 0;
 }
 
 namespace impl {
