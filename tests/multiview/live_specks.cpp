@@ -200,30 +200,28 @@ void live_resolve_clear_gate(Run& r, const mv::Geometry& g, const std::function<
     pass();
     const int every = wrong(mip0, 0, le.w, le.h, 1, 0);
     // Made again at the same address with the same desc (as after a live MSAA switch), the key at 1: cleared again
-    // though the region and desc are the same. (Released and placed again in its heap until the address recurs.)
+    // though the region and desc are the same. The creation hook's call for it (forget_address -> live_specks_made)
+    // made here on the texture itself: an allocator needn't give a released address back, so recreating can't be
+    // relied on to reach it. First the same texture at 1, nothing made: kept (not due); then made again: cleared.
     mv::set_live_specks(false, 1, false);
-    const void* was = out.Get();
-    int tries = 0;
-    for (; tries < 8; ++tries) {
-        out.Reset();
-        r.device->CreatePlacedResource(place.Get(), 0, &od, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                       IID_PPV_ARGS(&out));
-        if (out.Get() == was) break;
-    }
-    const bool sameAddress = out.Get() == was;
-    output_views();
+    mv::frame_from(g, 3.0, 0);
+    pass();
+    const int notMade = wrong(mip0, 0, le.w, le.h, 1, 9);
+    mv::live_resolve_made_for_tests(out.Get());
     mv::frame_from(g, 3.0, 0);
     pass();
     const int remade = wrong(mip0, 0, le.w, le.h, 1, 0);
+    const bool sameAddress = notMade == 0;
     const int errs = errors("live resolve clear");
     const bool ok =
         notRoom && w0 == 0 && w1 == 0 && once == 0 && every == 0 && said && sameAddress && remade == 0 && errs == 0;
     std::printf(
         "d3d12 multiview gate live-resolve clear 50%%: output %ux%u (not a room=%d), garbage outside after the clear: "
         "mip 0 wrong=%d, mip 1 wrong=%d; named=%d; the same region again (once per change): garbage kept as designed "
-        "wrong=%d; every frame (2): wrong=%d; made again at the same address (%d, after %d tries) at 1: wrong=%d; "
+        "wrong=%d; every frame (2): wrong=%d; made again at the same address at 1 (kept before it was made again=%d): "
+        "wrong=%d; "
         "debug errors=%d -> %s\n",
-        kAtlasW, kEye, notRoom ? 1 : 0, w0, w1, said ? 1 : 0, once, every, sameAddress ? 1 : 0, tries, remade, errs,
+        kAtlasW, kEye, notRoom ? 1 : 0, w0, w1, said ? 1 : 0, once, every, sameAddress ? 1 : 0, remade, errs,
         ok ? "PASS" : "CHECK");
     check(ok, "live resolve clear: the resolve's output outside the region 0 in each mip whose state is known");
     mv::set_live_specks(false, 0, false);

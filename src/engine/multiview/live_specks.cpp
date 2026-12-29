@@ -444,6 +444,9 @@ void set_live_specks(bool veilFix, int resolveClear, bool log, const char* veilF
                             : "off",
         resolveClear, clearFrom ? clearFrom : "as given", log ? "on" : "off", log ? 1 : 0);
 }
+void live_resolve_made_for_tests(const void* resource) {
+    impl::live_specks_made(resource);
+}
 void live_specks_now(bool& veilFix, int& resolveClear, bool& log) {
     veilFix = impl::liveVeilFix.load(), resolveClear = impl::liveResolveClear.load(), log = impl::liveSpecksLog.load();
 }

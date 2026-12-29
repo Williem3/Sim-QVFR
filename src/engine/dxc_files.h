@@ -18,8 +18,8 @@ enum class FileState { Missing, Unreadable, NotDll, NotX64, Ok };
 inline FileState file_state(const std::wstring& path) {
     const DWORD attr = GetFileAttributesW(path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return FileState::Missing;
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return FileState::Unreadable;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return FileState::Unreadable;
     uint8_t dos[64] = {}, pe[6] = {};
     const bool head = std::fread(dos, 1, sizeof(dos), f) == sizeof(dos) && dos[0] == 'M' && dos[1] == 'Z';
     const long at = head ? static_cast<long>(dos[60] | dos[61] << 8 | dos[62] << 16 | dos[63] << 24) : -1;
