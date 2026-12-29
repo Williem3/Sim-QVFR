@@ -260,6 +260,7 @@ void live_apply(const LiveSettings& l) {
     mv12::set_sky_eye_fix(l.mvSkyEyeFix);      // (its line once a frame used it: "... sky eye fix: in force")
     mv12::set_live_tile_fix(l.mvLiveTileFix);  // (its line once a frame used it: "... live tile fix: in force")
     mv12::set_live_tile_wipe(l.mvLiveTileWipe);  // (its line once a dispatch used it: "... live tile wipe: in force")
+    mv12::set_live_block(l.mvLiveBlock);         // (logs a change itself: "... live sizes in whole N-pixel blocks")
     mv12::set_flags_fixes(l.mvFlagsWholeClear, l.mvFlagsTwoVp);  // (each logs a change itself)
     mv12::set_focus_group(l.mvFocusGroup);  // (logs a change itself: "d3d12 multiview: focus groups")
     mv12::set_focus_quality_keys(l.mvFocusUpscale, l.mvFocusJitter, l.mvFocusMip);  // (logs a change itself)

@@ -48,6 +48,8 @@ void set_sky_eye_fix(bool on);
 // [experiment] ace_multiview_live_tile_fix, ace_multiview_live_tile_wipe (live): d3d12_multiview.h's.
 void set_live_tile_fix(bool on);
 void set_live_tile_wipe(bool on);
+// [experiment] ace_multiview_live_block (live): d3d12_multiview.h's.
+void set_live_block(uint32_t block);
 // The spray ghost's dev keys (live): d3d12_multiview.h's.
 void set_ghost_probe(bool on);
 void set_ghost_bisect(bool on);

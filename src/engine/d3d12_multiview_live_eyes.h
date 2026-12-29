@@ -35,7 +35,14 @@ inline constexpr uint32_t kLiveEyeBlock = 16;
 inline constexpr uint32_t kLiveEyeMin = kLiveEyeBlock;
 inline constexpr double kLiveEyeMinShare = 0.25;
 inline constexpr double kLiveEyeFullShare = 0.995;
-inline LiveEyes live_eye_size(uint32_t launchW, uint32_t launchH, double shareX, double shareY) {
+// [experiment] ace_multiview_live_block: a larger block (32, 64; anything else 16) so a pass's tiles or a small mip
+// past the region's edge don't straddle it; at least one block, never above the launch size.
+inline uint32_t live_block_of(uint32_t block) {
+    return block == 32 || block == 64 ? block : kLiveEyeBlock;
+}
+inline LiveEyes live_eye_size(uint32_t launchW, uint32_t launchH, double shareX, double shareY,
+                              uint32_t block = kLiveEyeBlock) {
+    block = live_block_of(block);
     LiveEyes le;
     le.launchW = launchW;
     le.launchH = launchH;
@@ -43,13 +50,15 @@ inline LiveEyes live_eye_size(uint32_t launchW, uint32_t launchH, double shareX,
     if (!std::isfinite(shareX)) shareX = 1.0;
     if (!std::isfinite(shareY)) shareY = shareX;
     if (shareX >= kLiveEyeFullShare && shareY >= kLiveEyeFullShare) return le;
-    auto side = [](uint32_t launch, double share) {
+    auto side = [block](uint32_t launch, double share) {
         share = std::clamp(share, kLiveEyeMinShare, 1.0);
-        const uint32_t least = std::max<uint32_t>(
-            kLiveEyeMin, static_cast<uint32_t>(std::ceil(launch * kLiveEyeMinShare / kLiveEyeBlock)) * kLiveEyeBlock);
-        uint32_t v = static_cast<uint32_t>(launch * share / kLiveEyeBlock) * kLiveEyeBlock;
+        const uint32_t least =
+            std::max<uint32_t>(block, static_cast<uint32_t>(std::ceil(launch * kLiveEyeMinShare / block)) * block);
+        uint32_t v = static_cast<uint32_t>(launch * share / block) * block;
         v = std::max(v, least);
-        return std::min(v, launch);
+        // (never above the launch size: its largest whole block, or the launch size where not one block fits)
+        const uint32_t most = launch / block * block;
+        return v <= launch ? v : most ? most : launch;
     };
     le.w = side(launchW, shareX);
     le.h = side(launchH, shareY);

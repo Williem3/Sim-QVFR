@@ -114,6 +114,8 @@ void live_ask(const Geometry& g) {
     liveAskedNow = asked;
     liveHoldNow = hold;
 }
+// [experiment] ace_multiview_live_block (live, 16 by default): live sizes in whole blocks of it (16, 32 or 64).
+std::atomic<uint32_t> liveBlock{kLiveEyeBlock};
 void live_frame(Geometry& g) {
     static LiveEyes saidEyes{};
     static LiveHold saidHold = LiveHold::kNone;
@@ -125,7 +127,8 @@ void live_frame(Geometry& g) {
     if (hold == LiveHold::kNoSet && liveSetWhy && liveSetWhy != saidSetWhy)
         logf("d3d12 multiview: live eyes: the focus textures for the live region aren't made: %s", liveSetWhy);
     saidSetWhy = hold == LiveHold::kNoSet ? liveSetWhy : nullptr;
-    const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY)
+    const uint32_t block = liveBlock.load(std::memory_order_relaxed);
+    const LiveEyes le = hold == LiveHold::kNone ? live_eye_size(g.eyeW, g.eyeH, settle.takenX, settle.takenY, block)
                                                 : live_eye_size(g.eyeW, g.eyeH, 1, 1);
     g.liveW = le.w;
     g.liveH = le.h;
@@ -153,9 +156,9 @@ void live_frame(Geometry& g) {
     saidEyes = le;
     if (le.on())
         logf(
-            "d3d12 multiview: live eyes: on (launch %ux%u -> live %ux%u, %.0f%% x %.0f%%): the eyes drawn into the "
-            "region, the focus views at the launch size's constants",
-            g.eyeW, g.eyeH, le.w, le.h, le.fx() * 100, le.fy() * 100);
+            "d3d12 multiview: live eyes: on (launch %ux%u -> live %ux%u, %.0f%% x %.0f%%, whole %u-pixel blocks, "
+            "ace_multiview_live_block): the eyes drawn into the region, the focus views at the launch size's constants",
+            g.eyeW, g.eyeH, le.w, le.h, le.fx() * 100, le.fy() * 100, live_block_of(block));
     else
         logf("d3d12 multiview: live eyes: off (the launch size %ux%u)%s", g.eyeW, g.eyeH,
              hold != LiveHold::kNone && asked ? ": held" : "");
@@ -814,6 +817,15 @@ void frame(const Geometry& given) {
 
 void set_live_mask_fix(bool on) {
     liveMaskFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())
+}
+void set_live_block(uint32_t block) {
+    const uint32_t b = live_block_of(block);
+    static std::atomic<uint32_t> askedBefore{kLiveEyeBlock};
+    if (askedBefore.exchange(block, std::memory_order_relaxed) != block && block != b)
+        logf("d3d12 multiview: live eyes: ace_multiview_live_block=%u isn't 16, 32 or 64: 16 taken", block);
+    if (liveBlock.exchange(b, std::memory_order_relaxed) != b)
+        logf("d3d12 multiview: live eyes: live sizes in whole %u-pixel blocks (ace_multiview_live_block, read live)",
+             b);
 }
 void set_live_read_fix(bool on) {
     liveReadFix.store(on, std::memory_order_relaxed);  // (its line once a frame has used it: frame())

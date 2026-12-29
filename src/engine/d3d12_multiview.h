@@ -974,6 +974,10 @@ void set_live_tile_fix(bool on);
 // outside the live grid set to 0 (nothing listed), so a read of a leftover shows. "d3d12 multiview: live tile wipe:
 // ..." lines (tile_wipe.cpp).
 void set_live_tile_wipe(bool on);
+// [experiment] ace_multiview_live_block (live, 16 by default; 32 or 64): live sizes in whole blocks of it on both axes,
+// at least one block and never above the launch size. "d3d12 multiview: live eyes: live sizes in whole N-pixel blocks
+// ..." on a change; the "live eyes: on" line names it.
+void set_live_block(uint32_t block);
 // The tests: the frames of focus work seen before the list freezes (30 by default).
 void leave_out_collect_frames_for_tests(uint32_t frames);
 // The tests: a graphics pipeline's leave-out record put at `pso`'s address (as one made there and released), and the

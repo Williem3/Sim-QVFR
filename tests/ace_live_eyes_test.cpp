@@ -27,6 +27,35 @@ namespace {
 
 namespace mv = simqvfr::mv12;
 
+// [experiment] ace_multiview_live_block at ACE's 1444x1160 eye: shares 60, 45, 40, 30 and 15% (the mod's periphery
+// over its launch share of 50%: 30, 22.5, 20, 15, 7.5%), each side a whole multiple of the block, at least one block
+// and the quarter, never above the launch size; a block of 64 on a launch smaller than it is the launch size. A value
+// not 16, 32 or 64 is 16. Control: block 16 at 60% gives 688 rows (21.5 x 32), the bottom edge's half tile.
+void block_checks() {
+    const double shares[] = {0.60, 0.45, 0.40, 0.30, 0.15};
+    int bad = 0;
+    std::string sizes;
+    for (const uint32_t block : {16u, 32u, 64u})
+        for (const double sh : shares) {
+            const mv::LiveEyes le = mv::live_eye_size(1444, 1160, sh, sh, block);
+            const bool whole = le.on() && le.w % block == 0 && le.h % block == 0 && le.w >= block && le.h >= block &&
+                               le.w <= 1444 && le.h <= 1160 && le.w >= 361 && le.h >= 290;
+            bad += whole ? 0 : 1;
+            char one[48];
+            std::snprintf(one, sizeof(one), "%s%u@%.0f%%=%ux%u", sizes.empty() ? "" : " ", block, sh * 100, le.w, le.h);
+            sizes += one;
+        }
+    const mv::LiveEyes tinyLaunch = mv::live_eye_size(48, 40, 0.5, 0.5, 64),
+                       other = mv::live_eye_size(1444, 1160, 0.6, 0.6, 24);
+    const bool edges = !tinyLaunch.on() && other.w == 864 && other.h == 688;
+    std::printf("live-eyes gate block: %s; a 48x40 launch at block 64 off=%d, block 24 taken as 16=%d -> %s\n",
+                sizes.c_str(), tinyLaunch.on() ? 0 : 1, other.h == 688 ? 1 : 0, bad == 0 && edges ? "PASS" : "CHECK");
+    check(bad == 0 && edges, "live eyes: whole blocks of 16, 32 or 64 on both axes, never above the launch size");
+    const mv::LiveEyes base = mv::live_eye_size(1444, 1160, 0.6, 0.6);
+    std::printf("live-eyes gate block control: block 16 at 60%%: %ux%u, height %% 32 = %u -> %s\n", base.w, base.h,
+                base.h % 32, base.h % 32 ? "FAIL as it must" : "CHECK");
+    check(base.h % 32 != 0, "live eyes: the control: 16-pixel blocks leave a half 32-pixel tile at the bottom");
+}
 void size_checks() {
     const mv::LiveEyes half = mv::live_eye_size(2076, 1667, 0.5, 0.5);
     const mv::LiveEyes full = mv::live_eye_size(2076, 1667, 1.0, 1.0);
@@ -1136,6 +1165,7 @@ void fsr_book_checks() {
 }
 
 int SIM_QVFR_TEST_MAIN() {
+    block_checks();
     clear_checks();
     record_checks();
     ring_checks();

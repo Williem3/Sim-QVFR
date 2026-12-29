@@ -131,6 +131,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.mvSkyEyeFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_sky_eye_fix", 0, ini) != 0;
     l.mvLiveTileFix = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_fix", 1, ini) != 0;
     l.mvLiveTileWipe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_tile_wipe", 0, ini) != 0;
+    l.mvLiveBlock = GetPrivateProfileIntW(L"experiment", L"ace_multiview_live_block", 16, ini);
     l.mvGhostProbe = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_probe", 0, ini) != 0;
     l.mvGhostBisect = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ghost_bisect", 0, ini) != 0;
     l.mvFlagsWholeClear = GetPrivateProfileIntW(L"experiment", L"ace_multiview_flags_whole_clear", 0, ini) != 0;
@@ -683,6 +684,7 @@ void load_experiment() {
     mv12::set_sky_eye_fix(settings.mvSkyEyeFix);
     mv12::set_live_tile_fix(settings.mvLiveTileFix);
     mv12::set_live_tile_wipe(settings.mvLiveTileWipe);
+    mv12::set_live_block(settings.mvLiveBlock);
     mv12::set_flags_fixes(settings.mvFlagsWholeClear, settings.mvFlagsTwoVp);
     mv12::set_focus_group(settings.mvFocusGroup);
     mv12::set_focus_quality_keys(settings.mvFocusUpscale, settings.mvFocusJitter, settings.mvFocusMip);
