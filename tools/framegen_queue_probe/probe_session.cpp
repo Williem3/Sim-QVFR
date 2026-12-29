@@ -3,6 +3,7 @@
 
 #include "probe_log.h"
 
+#include <string>
 #include <thread>
 
 namespace simqvfr::queue_probe {
@@ -71,15 +72,17 @@ XrResult Session::create(ID3D12CommandQueue* queue, const char* queueName) {
         session_ = XR_NULL_HANDLE;
         return result;
     }
+    // Kept apart from the result above: the binding was taken even when what follows fails.
     XrReferenceSpaceCreateInfo spaceInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     spaceInfo.poseInReferenceSpace.orientation.w = 1;
-    XrResult spaceResult = xr_.xrCreateReferenceSpace(session_, &spaceInfo, &view_);
+    const XrResult spaceResult = xr_.xrCreateReferenceSpace(session_, &spaceInfo, &view_);
     if (XR_FAILED(spaceResult)) {
-        logf("session: xrCreateReferenceSpace(VIEW) failed: %s", xr_.text(spaceResult).c_str());
-        return spaceResult;
+        setupError_ = "xrCreateReferenceSpace(VIEW): " + xr_.text(spaceResult);
+        logf("session: %s", setupError_.c_str());
+        return result;
     }
-    if (!make_swapchains()) return XR_ERROR_RUNTIME_FAILURE;
+    if (make_swapchains()) setUp_ = true;
     return result;
 }
 
@@ -91,7 +94,8 @@ bool Session::make_swapchains() {
     xr_.xrEnumerateViewConfigurationViews(xr_.instance, xr_.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, count,
                                           &count, views.data());
     if (count < 2) {
-        logf("session: the runtime has %u stereo views", count);
+        setupError_ = "the runtime has " + std::to_string(count) + " stereo views";
+        logf("session: %s", setupError_.c_str());
         return false;
     }
     xr_.xrEnumerateSwapchainFormats(session_, 0, &count, nullptr);
@@ -120,8 +124,9 @@ bool Session::make_swapchains() {
         info.mipCount = 1;
         const XrResult result = xr_.xrCreateSwapchain(session_, &info, &eye.chain);
         if (XR_FAILED(result)) {
-            logf("session: xrCreateSwapchain %ux%u format %lld failed: %s", info.width, info.height,
-                 static_cast<long long>(chosen), xr_.text(result).c_str());
+            setupError_ = "xrCreateSwapchain " + std::to_string(info.width) + "x" + std::to_string(info.height) + ": " +
+                          xr_.text(result);
+            logf("session: %s", setupError_.c_str());
             eye.chain = XR_NULL_HANDLE;
             return false;
         }

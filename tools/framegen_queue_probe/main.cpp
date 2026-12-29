@@ -4,18 +4,26 @@
 // and writes probe.log and per-frame CSV files into a dated folder. A maintainer's tool: not packaged, not in the
 // default build (target framegen_queue_probe).
 //
-//   framegen_queue_probe.exe [--runtime pimax|steamvr|<runtime json>] [--no-implicit-layers] [--results <folder>]
-//                            [--tag <name>] [--loads 6,11] [--seconds 6] [--paused-seconds 3] [--phases ABC]
-//                            [--self-test] [--find-runtime]
+//   framegen_queue_probe.exe --runtime pimax|steamvr|<simulated runtime json> [--wearer-present]
+//                            [--no-implicit-layers] [--results <folder>] [--tag <name>] [--loads 55,85] [--seconds 6]
+//                            [--paused-seconds 3] [--phases BCA] [--self-test] [--find-runtime]
+//
+// --loads: the game's GPU load as percent of the headset's refresh (measured at the start of each phase, logged in ms).
+//
+// It loads the OpenXR loader only for the simulated headset named by its path, or for pimax/steamvr with
+// --wearer-present, which only run-pimax.cmd and run-steamvr.cmd pass (probe_guard.h). Never the active runtime.
 //
 // Changes nothing on the PC: the runtime is named for this process only (XR_RUNTIME_JSON), implicit layers are
 // switched off for this process only (their disable_environment variables), the registry is only read.
+#include "probe_guard.h"
 #include "probe_gpu.h"
 #include "probe_log.h"
 #include "probe_phases.h"
 #include "probe_xr.h"
 
 #include <windows.h>
+
+#include <mmsystem.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +43,7 @@ constexpr unsigned kTeardownMs = 5000;
 struct Arguments {
     std::string runtime, tag;
     std::wstring results;
-    bool noLayers = false, selfTest = false, help = false, findOnly = false;
+    bool noLayers = false, selfTest = false, help = false, findOnly = false, wearerPresent = false;
     Options options;
 };
 
@@ -45,7 +53,7 @@ std::vector<double> parse_loads(const std::string& text) {
     while (at < text.size()) {
         const size_t comma = text.find(',', at);
         const double value = std::atof(text.substr(at, comma - at).c_str());
-        if (value > 0 && value < 100) out.push_back(value);
+        if (value >= 1 && value <= 99) out.push_back(value / 100);  // percent of the refresh
         if (comma == std::string::npos) break;
         at = comma + 1;
     }
@@ -69,7 +77,7 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
         else if (name == L"--tag" && hasValue)
             args.tag = narrow(argv[++i]);
         else if (name == L"--loads" && hasValue)
-            args.options.loadsMs = parse_loads(narrow(argv[++i]));
+            args.options.loadShares = parse_loads(narrow(argv[++i]));
         else if (name == L"--seconds" && hasValue)
             args.options.segmentSeconds = std::atof(narrow(argv[++i]).c_str());
         else if (name == L"--paused-seconds" && hasValue)
@@ -82,6 +90,8 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
             args.selfTest = true;
         else if (name == L"--find-runtime")
             args.findOnly = true;
+        else if (name == L"--wearer-present")  // passed only by run-pimax.cmd and run-steamvr.cmd
+            args.wearerPresent = true;
         else if (name == L"--help" || name == L"-h" || name == L"/?")
             args.help = true;
         else {
@@ -89,10 +99,12 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
             return false;
         }
     }
-    const bool sane = !args.options.loadsMs.empty() && args.options.segmentSeconds >= 1 &&
+    const bool sane = !args.options.loadShares.empty() && args.options.segmentSeconds >= 1 &&
                       args.options.segmentSeconds <= 60 && args.options.pausedSeconds >= 1 &&
                       args.options.pausedSeconds <= 30;
-    if (!sane) std::printf("--loads, --seconds (1-60) or --paused-seconds (1-30) out of range\n");
+    if (!sane)
+        std::printf(
+            "--loads (percent of the refresh, 1-99), --seconds (1-60) or --paused-seconds (1-30) out of range\n");
     return sane;
 }
 
@@ -134,22 +146,11 @@ BOOL WINAPI on_console(DWORD) {
     return TRUE;  // the phase ends its session; the process ends after that
 }
 
-std::vector<uint32_t> calibrate(Gpu& gpu, const Options& options) {
-    std::vector<uint32_t> out;
-    for (double load : options.loadsMs) {
-        double measured = 0;
-        const uint32_t iterations = gpu.calibrate_load(load, &measured);
-        logf("load %.1f ms: %u iterations measured %.2f ms on the game queue", load, iterations, measured);
-        out.push_back(iterations);
-    }
-    return out;
-}
-
-const Segment* find_segment(const std::vector<PhaseResult>& phases, char phase, double load, bool paused) {
+const Segment* find_segment(const std::vector<PhaseResult>& phases, char phase, size_t load, bool paused) {
     for (const PhaseResult& result : phases)
         if (result.phase == phase)
             for (const Segment& segment : result.segments)
-                if (segment.loadMs == load && segment.paused == paused && segment.endMs > segment.startMs)
+                if (segment.loadIndex == load && segment.paused == paused && segment.endMs > segment.startMs)
                     return &segment;
     return nullptr;
 }
@@ -161,78 +162,148 @@ std::string over(const Segment* segment, double base) {
     return text;
 }
 
-void final_verdict(const std::vector<PhaseResult>& phases, const Options& options) {
-    int tried = 0, created = 0, made = 0;
-    uint64_t framesTried = 0, framesEnded = 0, beginsFailed = 0;
-    bool abandoned = false;
+OwnQueueInput own_queue_input(const std::vector<PhaseResult>& phases) {
+    OwnQueueInput own;
     for (const PhaseResult& result : phases) {
         if (result.phase == 'A') continue;
-        ++tried;
-        created += result.made ? 1 : 0;
-        made += result.made && result.begun && result.framesTried > 0 ? 1 : 0;
-        framesTried += result.framesTried;
-        framesEnded += result.framesEnded;
-        beginsFailed += result.beginsFailed;
-        abandoned = abandoned || result.abandoned;
+        ++own.tried;
+        own.created += result.made ? 1 : 0;
+        own.setUp += result.made && result.setUp ? 1 : 0;
+        own.ran += result.begun && result.framesTried > 0 ? 1 : 0;
+        own.framesTried += result.framesTried;
+        own.framesEnded += result.framesEnded;
+        own.shouldRender += result.shouldRender;
+        own.shown += result.shown;
+        if (own.setupError.empty()) own.setupError = result.setupError;
     }
-    std::vector<LoadResult> loads;
-    for (double load : options.loadsMs) {
-        LoadResult entry;
-        entry.loadMs = load;
-        const Segment* paused = find_segment(phases, 'B', load, true);
-        const Segment* presenting = find_segment(phases, 'B', load, false);
-        entry.havePaused = paused != nullptr;
-        entry.havePresenting = presenting != nullptr;
-        if (paused) entry.paused = paused->game;
-        if (presenting) entry.presenting = presenting->game;
-        loads.push_back(entry);
-        const Segment* a = find_segment(phases, 'A', load, false);
-        const Segment* c = find_segment(phases, 'C', load, false);
-        const double base = paused ? paused->game.waitP90 : 0;
-        logf(
-            "framegen queue probe: load %.0f ms: game queue wait p90 over the paused baseline (%.2f ms): A %s, B %s, "
-            "C %s; game frames per second: A %.1f, B %.1f (paused %.1f), C %.1f",
-            load, base, over(a, base).c_str(), over(presenting, base).c_str(), over(c, base).c_str(),
-            a ? a->game.framesPerSecond : 0, presenting ? presenting->game.framesPerSecond : 0,
-            paused ? paused->game.framesPerSecond : 0, c ? c->game.framesPerSecond : 0);
-    }
-    const Verdict verdict = decide(tried, created, made, framesTried, framesEnded, loads);
-    logf(
-        "framegen queue probe: own queue: %s (%d of %d sessions on our queue ran, %llu of %llu frames ended, "
-        "xrBeginFrame failed %llu times%s)",
-        verdict.ownQueue.c_str(), made, tried, static_cast<unsigned long long>(framesEnded),
-        static_cast<unsigned long long>(framesTried), static_cast<unsigned long long>(beginsFailed),
-        abandoned ? ", the frame loop got stuck in the runtime" : "");
-    logf("framegen queue probe: game queue held up by the runtime: %s (%.2f ms)", verdict.held.c_str(), verdict.heldMs);
-    logf("VERDICT: %s", verdict_line(verdict).c_str());
+    return own;
 }
 
-// A layer or runtime that hangs while the instance and the loader are torn down must not keep the window waiting:
-// everything is logged and every session ended by then.
-void end_watchdog() {
-    std::thread([] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kTeardownMs));
+void final_verdict(const std::vector<PhaseResult>& phases, const Options& options) {
+    std::vector<LoadResult> loads;
+    for (size_t load = 0; load < options.loadShares.size(); ++load) {
+        LoadResult entry;
+        char name[32];
+        std::snprintf(name, sizeof(name), "load %.0f%%", options.loadShares[load] * 100);
+        entry.name = name;
+        const Segment* paused = find_segment(phases, 'B', load, true);
+        const Segment* presenting = find_segment(phases, 'B', load, false);
+        const Segment* a = find_segment(phases, 'A', load, false);
+        const Segment* c = find_segment(phases, 'C', load, false);
+        entry.havePaused = paused != nullptr;
+        entry.havePresenting = presenting != nullptr;
+        entry.haveA = a != nullptr;
+        if (paused) entry.paused = paused->game;
+        if (presenting) entry.presenting = presenting->game;
+        if (a) entry.a = a->game;
+        loads.push_back(entry);
+        const double base = paused ? paused->game.waitP90 : 0;
         logf(
-            "framegen_queue_probe: the OpenXR teardown (a layer or the runtime) did not end in %u ms: ending the "
-            "process",
-            kTeardownMs);
-        log_close();
-        TerminateProcess(GetCurrentProcess(), 0);
-    }).detach();
+            "framegen queue probe: %s: game queue wait p90 over the paused baseline (%.2f ms): B %s, C %s, A %s; game "
+            "frames per second: B %.1f (paused %.1f), C %.1f, A %.1f",
+            name, base, over(presenting, base).c_str(), over(c, base).c_str(), over(a, base).c_str(),
+            presenting ? presenting->game.framesPerSecond : 0, paused ? paused->game.framesPerSecond : 0,
+            c ? c->game.framesPerSecond : 0, a ? a->game.framesPerSecond : 0);
+    }
+    const OwnQueueInput own = own_queue_input(phases);
+    uint64_t beginsFailed = 0, slotBusy = 0;
+    bool abandoned = false;
+    for (const PhaseResult& result : phases) {
+        beginsFailed += result.phase == 'A' ? 0 : result.beginsFailed;
+        slotBusy += result.slotBusy;
+        abandoned = abandoned || result.abandoned;
+    }
+    logf(
+        "framegen queue probe: our queue's sessions: %d tried, %d created, %d set up, %d ran; frames ended %llu of "
+        "%llu, asked for a picture %llu, shown %llu; xrBeginFrame failed %llu; game frames skipped (copy not done) "
+        "%llu%s",
+        own.tried, own.created, own.setUp, own.ran, static_cast<unsigned long long>(own.framesEnded),
+        static_cast<unsigned long long>(own.framesTried), static_cast<unsigned long long>(own.shouldRender),
+        static_cast<unsigned long long>(own.shown), static_cast<unsigned long long>(beginsFailed),
+        static_cast<unsigned long long>(slotBusy), abandoned ? "; the frame loop got stuck in the runtime" : "");
+    logf("VERDICT: %s", verdict_line(decide(own, loads)).c_str());
+}
+
+// Ends the process if the OpenXR teardown (a layer or the runtime) hangs: armed while an instance and the loader are
+// torn down, disarmed after. Everything is logged and every session ended by then.
+class TeardownWatchdog {
+  public:
+    TeardownWatchdog() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~TeardownWatchdog() {
+        if (armed_)
+            SetEvent(event_);  // the detached thread closes the handle
+        else
+            CloseHandle(event_);
+    }
+    TeardownWatchdog(const TeardownWatchdog&) = delete;
+    TeardownWatchdog& operator=(const TeardownWatchdog&) = delete;
+    void arm() {
+        if (armed_ || !event_) return;
+        armed_ = true;
+        HANDLE event = event_;
+        std::thread([event] {
+            if (WaitForSingleObject(event, kTeardownMs) == WAIT_TIMEOUT) {
+                logf(
+                    "framegen_queue_probe: the OpenXR teardown (a layer or the runtime) did not end in %u ms: "
+                    "ending the process",
+                    kTeardownMs);
+                log_close();
+                TerminateProcess(GetCurrentProcess(), 0);
+            }
+            CloseHandle(event);
+        }).detach();
+    }
+
+  private:
+    HANDLE event_;
+    bool armed_ = false;
+};
+
+// One phase with its own OpenXR instance and Direct3D 12 device, so it starts as a new process would: the runtime
+// keeps nothing of ours from the phase before, apart from what its own service remembers (which no new process of
+// ours would reset either).
+PhaseResult phase_in_fresh_instance(char phase, const Options& options, bool& stop) {
+    PhaseResult result;
+    result.phase = phase;
+    TeardownWatchdog watchdog;
+    Xr xr;
+    struct ArmOnExit {
+        TeardownWatchdog& watchdog;
+        ~ArmOnExit() { watchdog.arm(); }
+    } arm{watchdog};
+    if (!xr_start(xr, exe_folder())) {
+        stop = true;
+        return result;
+    }
+    Gpu gpu;
+    if (!gpu.create(&xr.adapter, false, xr.minLevel)) {
+        logf("RESULT: no Direct3D 12 device on the headset's graphics card");
+        stop = true;
+        return result;
+    }
+    logf("graphics card: %s", gpu.adapter_name().c_str());
+    result = run_phase(phase, xr, gpu, options);
+    stop = result.abandoned;
+    return result;
 }
 
 int run(int argc, wchar_t** argv) {
     Arguments args;
     if (!parse(argc, argv, args) || args.help) {
         std::printf(
-            "framegen_queue_probe [--runtime pimax|steamvr|<json>] [--no-implicit-layers] [--results <folder>] "
-            "[--tag <name>] [--loads 6,11] [--seconds 6] [--paused-seconds 3] [--phases ABC] [--self-test] "
+            "framegen_queue_probe --runtime pimax|steamvr|<simulated runtime json> [--wearer-present] "
+            "[--no-implicit-layers] [--results <folder>] "
+            "[--tag <name>] [--loads 55,85] [--seconds 6] [--paused-seconds 3] [--phases BCA] [--self-test] "
             "[--find-runtime]\n");
         return args.help ? 0 : 2;
     }
     const std::wstring folder = make_folder(args);
     log_open(folder);
     logf("framegen_queue_probe: results in %s", narrow(folder.c_str()).c_str());
+    logf(
+        "framegen_queue_probe: every time in the log and the CSV files is ms since QueryPerformanceCounter %lld "
+        "(%lld per second)",
+        static_cast<long long>(clock_origin_qpc()), static_cast<long long>(qpc_frequency()));
     if (args.selfTest) return self_test();
     if (elevated()) {
         logf(
@@ -241,31 +312,28 @@ int run(int argc, wchar_t** argv) {
         return 2;
     }
     SetConsoleCtrlHandler(on_console, TRUE);
-    if (!choose_runtime(args.runtime)) return 2;
-    implicit_layers(args.noLayers);
+    const RuntimeChoice runtime = resolve_runtime(args.runtime);
     if (args.findOnly) {
         logf("framegen_queue_probe: --find-runtime: nothing started");
         return 0;
     }
-    Xr xr;
-    // Destroyed before xr: the watchdog runs while the instance and the loader are torn down, on every way out.
-    struct TeardownWatch {
-        ~TeardownWatch() { end_watchdog(); }
-    } watch;
-    if (!xr_start(xr, exe_folder())) return 2;
-    Gpu gpu;
-    if (!gpu.create(&xr.adapter, false, xr.minLevel)) {
-        logf("RESULT: no Direct3D 12 device on the headset's graphics card");
+    // Before the loader is loaded: a real headset's runtime only from its run file, else the simulated one.
+    const GuardDecision guard = decide_runtime({args.runtime, args.wearerPresent, runtime.path, runtime.name});
+    if (!guard.allowed) {
+        logf("RESULT: not started: %s", guard.why.c_str());
         return 2;
     }
-    logf("graphics card: %s", gpu.adapter_name().c_str());
-    const std::vector<uint32_t> iterations = calibrate(gpu, args.options);
+    logf("framegen_queue_probe: runtime allowed: %s", guard.why.c_str());
+    use_runtime(runtime);
+    implicit_layers(args.noLayers);
+    // B first: the question this probe is for is asked of a runtime that has not yet had a session from us.
     std::vector<PhaseResult> phases;
     for (char phase : args.options.phases) {
         if (phase != 'A' && phase != 'B' && phase != 'C') continue;
         if (cancelled()) break;
-        phases.push_back(run_phase(phase, xr, gpu, args.options, iterations));
-        if (phases.back().abandoned) break;
+        bool stop = false;
+        phases.push_back(phase_in_fresh_instance(phase, args.options, stop));
+        if (stop) break;
     }
     final_verdict(phases, args.options);
     logf("framegen_queue_probe: the log and the per-frame tables are in %s", narrow(folder.c_str()).c_str());
@@ -293,7 +361,9 @@ int guarded(int argc, wchar_t** argv) {
 }  // namespace simqvfr::queue_probe
 
 int wmain(int argc, wchar_t** argv) {
+    timeBeginPeriod(1);  // the game thread's paced sleeps in the paused baseline
     const int code = simqvfr::queue_probe::guarded(argc, argv);
+    timeEndPeriod(1);
     simqvfr::queue_probe::log_close();
     return code;
 }

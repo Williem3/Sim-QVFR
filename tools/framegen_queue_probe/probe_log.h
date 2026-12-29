@@ -15,6 +15,8 @@ double now_ms();
 // A QueryPerformanceCounter value in now_ms()'s milliseconds.
 double qpc_to_ms(int64_t qpc);
 int64_t qpc_frequency();
+// The QueryPerformanceCounter value now_ms() counts from, so the CSVs' times can be put on the PC's own clock.
+int64_t clock_origin_qpc();
 
 // Opens <folder>\probe.log; false (and a console line) where it can't.
 bool log_open(const std::wstring& folder);
@@ -32,6 +34,7 @@ class Csv {
     ~Csv();
     bool open(const char* name, const char* header);
     void row(const char* format, ...);
+    void line(const std::string& text);
     void close();
 
   private:

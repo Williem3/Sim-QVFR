@@ -2177,11 +2177,12 @@ set(SQVFR_OPENXR_LOADER_DLL "" CACHE FILEPATH "openxr_loader.dll copied beside f
 add_executable(framegen_queue_probe EXCLUDE_FROM_ALL
   tools/framegen_queue_probe/main.cpp tools/framegen_queue_probe/probe_gpu.cpp tools/framegen_queue_probe/probe_log.cpp
   tools/framegen_queue_probe/probe_phases.cpp tools/framegen_queue_probe/probe_self_test.cpp
-  tools/framegen_queue_probe/probe_session.cpp tools/framegen_queue_probe/probe_xr.cpp)
+  tools/framegen_queue_probe/probe_session.cpp tools/framegen_queue_probe/probe_summary.cpp
+  tools/framegen_queue_probe/probe_xr.cpp)
 target_include_directories(framegen_queue_probe PRIVATE ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(framegen_queue_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(framegen_queue_probe PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(framegen_queue_probe PRIVATE d3d12 dxgi d3dcompiler)
+target_link_libraries(framegen_queue_probe PRIVATE d3d12 dxgi d3dcompiler winmm)
 set_target_properties(framegen_queue_probe PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/tools/framegen_queue_probe)
 sim_qvfr_version_info(framegen_queue_probe framegen_queue_probe.exe VFT_APP "Sim-QVFR queue probe (maintainer tool)")

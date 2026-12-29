@@ -1,60 +1,31 @@
-// The queue probe's phases (probe_phases.h): the frame threads, what they record, and each segment's summary.
-#include "probe_phases.h"
-
+// The queue probe's phases (probe_phases.h): the frame threads and their runtime calls. What they record is summed
+// up in probe_summary.cpp.
 #include "probe_log.h"
-#include "probe_session.h"
+#include "probe_run.h"
 
 #include <algorithm>
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <thread>
 
 namespace simqvfr::queue_probe {
+
+void Run::error_once(const char* what, XrResult result) {
+    if (!loggedError.exchange(true))
+        logf("phase %c: %s failed: %s (logged once)", phase, what, xr.text(result).c_str());
+}
+
 namespace {
 
 constexpr double kReadyTimeoutMs = 15000;
 constexpr double kStoppingTimeoutMs = 3000;
 constexpr double kJoinTimeoutMs = 3000;
-constexpr double kSettleMs = 500;    // the start of a segment is left out of its summary
 constexpr double kPickBudget = 0.4;  // of a refresh: how long the presenter waits for the newest game frame
-constexpr double kDefaultPeriodMs = 1000.0 / 90;
-constexpr int kSlots = 3;
-constexpr uint32_t kSlotWaitMs = 200;
+constexpr int kPeriodFrames = 20;    // empty frames that tell the refresh before the loads are calibrated
 
 struct Colour {
     float red, green, blue;
 };
 constexpr Colour kPhaseColour[3] = {{0.10f, 0.25f, 0.85f}, {0.10f, 0.65f, 0.20f}, {0.90f, 0.50f, 0.05f}};
-
-// One display frame: the runtime calls around it, on the CPU clock.
-struct DisplayFrame {
-    uint64_t index = 0;
-    double waitStart = 0, waitEnd = 0, beginStart = 0, beginEnd = 0;
-    double acquireMs = 0, imageWaitMs = 0, releaseStart = 0, releaseEnd = 0, endStart = 0, endEnd = 0;
-    double pickWaitMs = 0, displayMs = 0;
-    bool haveDisplayMs = false;
-    int64_t predictedNs = 0, periodNs = 0;
-    bool shouldRender = false, rendered = false, repeated = false, blank = false;
-    XrResult endResult = XR_SUCCESS;
-    uint64_t gameFrame = 0;
-    int slot = -1, newestSlot = -1;  // the slot shown, and the newest one when the presenter looked
-    bool newestDone = false;         // the newest was done within the pick budget
-};
-
-struct WaitRecord {
-    XrFrameState state{XR_TYPE_FRAME_STATE};
-    double start = 0, end = 0;
-};
-
-// A game frame kept for the presenter: one texture per eye.
-struct Slot {
-    ComPtr<ID3D12Resource> eye[2];
-    D3D12_CPU_DESCRIPTOR_HANDLE target[2] = {};
-    uint64_t frame = 0, gameFence = 0, readFence = 0;
-    bool writing = false, inUse = false;
-};
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER barrier = {};
@@ -65,44 +36,6 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, D3D12_RESOURCE_STATE
     barrier.Transition.StateAfter = after;
     return barrier;
 }
-
-// Everything the threads of one phase share.
-struct Run {
-    Xr& xr;
-    Gpu& gpu;
-    Session& session;
-    char phase;
-    std::atomic<bool> stop{false};
-    std::atomic<bool> stopWaits{false};  // the helper ends first: a wait whose frame never begins can block for good
-    std::atomic<bool> paused{false};
-    std::atomic<uint32_t> iterations{0};
-    std::atomic<double> periodMs{kDefaultPeriodMs};
-    std::atomic<DWORD> waitThread{0}, frameThread{0}, gameThread{0};
-    std::atomic<uint64_t> framesTried{0}, framesEnded{0}, beginsFailed{0};
-    std::atomic<bool> loggedError{false};
-
-    std::mutex recordLock;
-    std::vector<DisplayFrame> display;
-    std::vector<GameFrame> game;
-    std::vector<CallWindow> calls;
-    std::vector<TimedWork> copies;  // our queue's copies, tag = display frame index
-
-    std::mutex waitLock;
-    std::condition_variable waitReady;
-    std::deque<WaitRecord> waits;
-    uint64_t ticks = 0;
-
-    std::mutex slotLock;
-    Slot slots[kSlots];
-    int newest = -1;
-
-    Run(Xr& x, Gpu& g, Session& s, char p) : xr(x), gpu(g), session(s), phase(p) {}
-
-    void error_once(const char* what, XrResult result) {
-        if (!loggedError.exchange(true))
-            logf("phase %c: %s failed: %s (logged once)", phase, what, xr.text(result).c_str());
-    }
-};
 
 Pattern pattern_for(const Run& run, uint64_t frame, uint32_t eye) {
     Pattern pattern;
@@ -138,19 +71,27 @@ bool locate(Run& run, XrTime time, XrView (&views)[2]) {
     return XR_SUCCEEDED(result) && count == 2;
 }
 
-// Acquire and wait for both eyes' images; their indices in index[].
+// Acquire and wait for both eyes' images; their indices in index[]. If the second eye fails, the first eye's image
+// (acquired and waited) is released again, so the chain is not left holding it.
 bool acquire(Run& run, DisplayFrame& frame, uint32_t (&index)[2]) {
     for (uint32_t eye = 0; eye < 2; ++eye) {
         double start = now_ms();
         XrResult result = run.xr.xrAcquireSwapchainImage(run.session.eyes[eye].chain, nullptr, &index[eye]);
         frame.acquireMs += now_ms() - start;
-        if (XR_FAILED(result)) return run.error_once("xrAcquireSwapchainImage", result), false;
-        XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-        wait.timeout = XR_INFINITE_DURATION;
-        start = now_ms();
-        result = run.xr.xrWaitSwapchainImage(run.session.eyes[eye].chain, &wait);
-        frame.imageWaitMs += now_ms() - start;
-        if (XR_FAILED(result)) return run.error_once("xrWaitSwapchainImage", result), false;
+        if (XR_SUCCEEDED(result)) {
+            XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wait.timeout = XR_INFINITE_DURATION;
+            start = now_ms();
+            result = run.xr.xrWaitSwapchainImage(run.session.eyes[eye].chain, &wait);
+            frame.imageWaitMs += now_ms() - start;
+            if (XR_FAILED(result)) run.error_once("xrWaitSwapchainImage", result);
+        } else {
+            run.error_once("xrAcquireSwapchainImage", result);
+        }
+        if (XR_FAILED(result)) {
+            if (eye == 1) run.xr.xrReleaseSwapchainImage(run.session.eyes[0].chain, nullptr);
+            return false;
+        }
     }
     return true;
 }
@@ -185,13 +126,16 @@ void end_frame(Run& run, DisplayFrame& frame, const XrFrameState& state, const X
     info.layerCount = withLayer ? 1 : 0;
     info.layers = layers;
     frame.endStart = now_ms();
-    frame.endResult = run.xr.xrEndFrame(run.session.get(), &info);
+    const XrResult result = run.xr.xrEndFrame(run.session.get(), &info);
+    frame.endResult = static_cast<int32_t>(result);
     frame.endEnd = now_ms();
     ++run.framesTried;
-    if (XR_SUCCEEDED(frame.endResult))
+    run.shouldRender += frame.shouldRender ? 1 : 0;
+    run.shown += withLayer ? 1 : 0;
+    if (XR_SUCCEEDED(result))
         ++run.framesEnded;
     else
-        run.error_once("xrEndFrame", frame.endResult);
+        run.error_once("xrEndFrame", result);
 }
 
 void keep(Run& run, const DisplayFrame& frame) {
@@ -331,15 +275,16 @@ void loop_game(Run& run) {
         int slot = -1;
         {
             std::lock_guard<std::mutex> hold(run.slotLock);
-            for (int i = 0; i < kSlots; ++i)
-                if (i != run.newest && !run.slots[i].inUse && (slot < 0 || run.slots[i].frame < run.slots[slot].frame))
-                    slot = i;
+            slot = slot_for_game(run.slots, kSlots, run.newest);
+            if (slot >= 0 && !slot_free_to_draw(run.slots[slot], run.gpu.own().completed())) {
+                ++run.slotBusy;  // our copy out of it is not done: this game frame is skipped, never drawn over it
+                slot = -1;
+            }
             if (slot >= 0) run.slots[slot].writing = true;
         }
         if (slot < 0) continue;
-        Slot& target = run.slots[slot];
-        if (!run.gpu.own().wait_cpu(target.readFence, kSlotWaitMs))
-            logf("phase %c: our queue's copy of slot %d is not done after %u ms", run.phase, slot, kSlotWaitMs);
+        SlotState& target = run.slots[slot];
+        SlotTextures& textures = run.textures[slot];
         ID3D12GraphicsCommandList* list = run.gpu.game().begin();
         if (!list) {
             std::lock_guard<std::mutex> hold(run.slotLock);
@@ -350,15 +295,15 @@ void loop_game(Run& run) {
         D3D12_RESOURCE_BARRIER to[2], back[2];
         for (uint32_t eye = 0; eye < 2; ++eye) {
             to[eye] =
-                transition(target.eye[eye].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                transition(textures.eye[eye].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
             back[eye] =
-                transition(target.eye[eye].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+                transition(textures.eye[eye].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         }
         list->ResourceBarrier(2, to);
         run.gpu.record_load(list, run.iterations);
         for (uint32_t eye = 0; eye < 2; ++eye) {
             const Eye& eyeInfo = run.session.eyes[eye];
-            run.gpu.record_pattern(list, target.target[eye], eyeInfo.drawFormat, eyeInfo.width, eyeInfo.height,
+            run.gpu.record_pattern(list, textures.target[eye], eyeInfo.drawFormat, eyeInfo.width, eyeInfo.height,
                                    pattern_for(run, frameNumber, eye));
         }
         list->ResourceBarrier(2, back);
@@ -377,7 +322,7 @@ void loop_game(Run& run) {
 }
 
 // Which slot to show: the newest game frame if it is done within kPickBudget of a refresh, else the newest one that
-// is done. The game never draws into that one: it takes the oldest slot that is neither the newest nor in use.
+// is done. The slot is marked in use before the wait, so the game can't take it while the presenter waits.
 int pick(Run& run, uint64_t shownFrame, DisplayFrame& frame) {
     const double start = now_ms();
     int newest = -1;
@@ -385,19 +330,20 @@ int pick(Run& run, uint64_t shownFrame, DisplayFrame& frame) {
     {
         std::lock_guard<std::mutex> hold(run.slotLock);
         newest = run.newest;
-        if (newest >= 0) fence = run.slots[newest].gameFence;
+        if (newest >= 0) {
+            fence = run.slots[newest].gameFence;
+            run.slots[newest].inUse = true;
+        }
     }
-    int slot = -1;
-    if (newest >= 0 && run.gpu.game().wait_cpu(fence, static_cast<uint32_t>(run.periodMs.load() * kPickBudget)))
-        slot = newest;
+    const bool done =
+        newest >= 0 && run.gpu.game().wait_cpu(fence, static_cast<uint32_t>(run.periodMs.load() * kPickBudget));
     frame.newestSlot = newest;
-    frame.newestDone = slot >= 0;
+    frame.newestDone = done;
     std::lock_guard<std::mutex> hold(run.slotLock);
-    const uint64_t done = run.gpu.game().completed();
-    for (int i = 0; !frame.newestDone && i < kSlots; ++i) {
-        const Slot& candidate = run.slots[i];
-        if (candidate.writing || candidate.frame == 0 || candidate.gameFence > done) continue;
-        if (slot < 0 || candidate.frame > run.slots[slot].frame) slot = i;
+    int slot = done ? newest : -1;
+    if (!done) {
+        if (newest >= 0) run.slots[newest].inUse = false;
+        slot = slot_newest_done(run.slots, kSlots, run.gpu.game().completed());
     }
     if (slot >= 0) {
         run.slots[slot].inUse = true;
@@ -410,7 +356,7 @@ int pick(Run& run, uint64_t shownFrame, DisplayFrame& frame) {
 }
 
 void copy_slot(Run& run, int slot, const uint32_t (&image)[2], uint64_t tag) {
-    Slot& source = run.slots[slot];
+    SlotTextures& source = run.textures[slot];
     ID3D12GraphicsCommandList* list = run.gpu.own().begin();
     uint64_t fence = 0;
     if (list) {
@@ -437,8 +383,8 @@ void copy_slot(Run& run, int slot, const uint32_t (&image)[2], uint64_t tag) {
         fence = run.gpu.own().submit(tag);
     }
     std::lock_guard<std::mutex> hold(run.slotLock);
-    if (fence) source.readFence = fence;
-    source.inUse = false;
+    if (fence) run.slots[slot].readFence = fence;
+    run.slots[slot].inUse = false;
 }
 
 // The presenter: every runtime call of a frame but xrWaitFrame, and the copy on our queue.
@@ -489,7 +435,7 @@ void loop_present(Run& run) {
 }
 
 bool make_slots(Run& run) {
-    for (Slot& slot : run.slots) {
+    for (SlotTextures& slot : run.textures) {
         for (uint32_t eye = 0; eye < 2; ++eye) {
             const Eye& info = run.session.eyes[eye];
             slot.eye[eye] = run.gpu.make_texture(info.width, info.height, info.imageFormat);
@@ -530,172 +476,6 @@ struct Worker {
     }
 };
 
-template <typename T, typename F>
-std::vector<double> values_of(const std::vector<T>& items, F value) {
-    std::vector<double> out;
-    for (const T& item : items) out.push_back(value(item));
-    return out;
-}
-
-DisplaySummary summarize_display(const std::vector<DisplayFrame>& frames, const std::vector<TimedWork>& copies) {
-    DisplaySummary out;
-    out.frames = frames.size();
-    std::vector<double> margins;
-    for (size_t i = 0; i < frames.size(); ++i) {
-        const DisplayFrame& f = frames[i];
-        out.ended += XR_SUCCEEDED(f.endResult) && f.endEnd > 0 ? 1 : 0;
-        out.endFailed += XR_FAILED(f.endResult) ? 1 : 0;
-        out.rendered += f.rendered ? 1 : 0;
-        out.repeated += f.repeated ? 1 : 0;
-        out.blank += f.blank ? 1 : 0;
-        if (i > 0) out.missed += missed_slots(frames[i - 1].predictedNs, f.predictedNs, f.periodNs);
-        if (f.haveDisplayMs && f.endEnd > 0) margins.push_back(f.displayMs - f.endEnd);
-        out.periodMs = static_cast<double>(f.periodNs) / 1e6;
-    }
-    uint64_t runFrame = 0;
-    size_t runLength = 0;
-    for (const DisplayFrame& f : frames) {
-        if (!f.rendered) continue;
-        if (f.gameFrame == runFrame) {
-            ++runLength;
-            continue;
-        }
-        out.shownTwice += runLength == 2 ? 1 : 0;
-        out.wentBack += f.gameFrame < runFrame ? 1 : 0;
-        ++out.gameFramesShown;
-        runFrame = f.gameFrame;
-        runLength = 1;
-    }
-    auto field = [&](auto member) { return values_of(frames, member); };
-    const auto wait = field([](const DisplayFrame& f) { return f.waitEnd - f.waitStart; });
-    const auto begin = field([](const DisplayFrame& f) { return f.beginEnd - f.beginStart; });
-    const auto acquire = field([](const DisplayFrame& f) { return f.acquireMs; });
-    const auto imageWait = field([](const DisplayFrame& f) { return f.imageWaitMs; });
-    const auto release = field([](const DisplayFrame& f) { return f.releaseEnd - f.releaseStart; });
-    const auto end = field([](const DisplayFrame& f) { return f.endEnd - f.endStart; });
-    const auto pickWait = field([](const DisplayFrame& f) { return f.pickWaitMs; });
-    out.waitP50 = percentile(wait, 0.5), out.waitP90 = percentile(wait, 0.9);
-    out.beginP50 = percentile(begin, 0.5), out.beginP90 = percentile(begin, 0.9);
-    out.acquireP50 = percentile(acquire, 0.5), out.acquireP90 = percentile(acquire, 0.9);
-    out.imageWaitP50 = percentile(imageWait, 0.5), out.imageWaitP90 = percentile(imageWait, 0.9);
-    out.releaseP50 = percentile(release, 0.5), out.releaseP90 = percentile(release, 0.9);
-    out.endP50 = percentile(end, 0.5), out.endP90 = percentile(end, 0.9);
-    out.pickWaitP90 = percentile(pickWait, 0.9);
-    std::vector<double> copyGpu, copyStart;
-    for (const TimedWork& work : copies)
-        if (work.timed) {
-            copyGpu.push_back(work.gpuEndMs - work.gpuStartMs);
-            copyStart.push_back(work.gpuStartMs - work.submitMs);
-        }
-    out.copyGpuP50 = percentile(copyGpu, 0.5);
-    out.copyStartP90 = percentile(copyStart, 0.9);
-    out.haveMargin = !margins.empty();
-    out.marginP10 = percentile(margins, 0.1);
-    return out;
-}
-
-void log_segment(const Segment& s) {
-    const WaitSummary& g = s.game;
-    const DisplaySummary& d = s.display;
-    logf(
-        "framegen queue probe: segment %s: game frames %zu (%.1f/s), game queue wait p50 %.2f p90 %.2f max %.2f ms, "
-        "waits over 1 ms %zu (in our release/xrEndFrame %zu), game GPU p50 %.2f p90 %.2f ms",
-        s.name.c_str(), g.frames, g.framesPerSecond, g.waitP50, g.waitP90, g.waitMax, g.waitsOver1Ms, g.waitsInCalls,
-        g.gpuP50, g.gpuP90);
-    if (s.paused) {
-        logf("framegen queue probe: segment %s: the runtime's frame loop paused (baseline): no runtime calls",
-             s.name.c_str());
-        return;
-    }
-    logf(
-        "framegen queue probe: segment %s: display frames %zu, ended %zu, failed %zu, shown %zu, repeated %zu, blank "
-        "%zu, missed slots %llu, period %.2f ms",
-        s.name.c_str(), d.frames, d.ended, d.endFailed, d.rendered, d.repeated, d.blank,
-        static_cast<unsigned long long>(d.missed), d.periodMs);
-    logf(
-        "framegen queue probe: segment %s: CPU ms p50/p90: xrWaitFrame %.2f/%.2f, xrBeginFrame %.2f/%.2f, acquire "
-        "%.2f/%.2f, image wait %.2f/%.2f, release %.2f/%.2f, xrEndFrame %.2f/%.2f, pick wait p90 %.2f",
-        s.name.c_str(), d.waitP50, d.waitP90, d.beginP50, d.beginP90, d.acquireP50, d.acquireP90, d.imageWaitP50,
-        d.imageWaitP90, d.releaseP50, d.releaseP90, d.endP50, d.endP90, d.pickWaitP90);
-    logf("framegen queue probe: segment %s: game frames shown %zu, of them exactly twice %zu, went back %zu",
-         s.name.c_str(), d.gameFramesShown, d.shownTwice, d.wentBack);
-    if (s.phase != 'A')
-        logf("framegen queue probe: segment %s: our queue's copy GPU p50 %.3f ms, submit to start p90 %.2f ms",
-             s.name.c_str(), d.copyGpuP50, d.copyStartP90);
-    if (d.haveMargin)
-        logf("framegen queue probe: segment %s: xrEndFrame returned %.2f ms before the predicted display time (p10)",
-             s.name.c_str(), d.marginP10);
-}
-
-void summarize_segments(Run& run, std::vector<Segment>& segments) {
-    std::lock_guard<std::mutex> hold(run.recordLock);
-    for (Segment& segment : segments) {
-        const double from = segment.startMs + kSettleMs, to = segment.endMs;
-        std::vector<GameFrame> game;
-        for (const GameFrame& frame : run.game)
-            if (frame.submitMs >= from && frame.submitMs < to) game.push_back(frame);
-        std::vector<DisplayFrame> display;
-        for (const DisplayFrame& frame : run.display)
-            if (frame.waitEnd >= from && frame.waitEnd < to) display.push_back(frame);
-        std::vector<TimedWork> copies;
-        for (const TimedWork& work : run.copies)
-            if (work.submitMs >= from && work.submitMs < to) copies.push_back(work);
-        segment.game = summarize(game, run.calls);
-        segment.display = summarize_display(display, copies);
-        log_segment(segment);
-    }
-}
-
-const char* segment_of(const std::vector<Segment>& segments, double ms) {
-    for (const Segment& segment : segments)
-        if (ms >= segment.startMs && ms < segment.endMs) return segment.name.c_str();
-    return "between";
-}
-
-void write_csv(Run& run, const std::vector<Segment>& segments) {
-    std::lock_guard<std::mutex> hold(run.recordLock);
-    char name[64];
-    std::snprintf(name, sizeof(name), "phase-%c-game.csv", run.phase);
-    Csv game;
-    game.open(name,
-              "frame,segment,submit_ms,gpu_start_ms,gpu_end_ms,submit_to_start_ms,wait_ms,gpu_ms,timed,"
-              "wait_in_our_call");
-    for (size_t i = 0; i < run.game.size(); ++i) {
-        const GameFrame& f = run.game[i];
-        const double wait = f.timed ? frame_wait_ms(run.game, i) : 0;
-        const bool inCall = wait > kWaitCountsMs && overlaps(f.gpuStartMs - wait, f.gpuStartMs, run.calls);
-        game.row("%llu,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d", static_cast<unsigned long long>(f.number),
-                 segment_of(segments, f.submitMs), f.submitMs, f.gpuStartMs, f.gpuEndMs, f.gpuStartMs - f.submitMs,
-                 wait, f.gpuEndMs - f.gpuStartMs, f.timed ? 1 : 0, inCall ? 1 : 0);
-    }
-    std::snprintf(name, sizeof(name), "phase-%c-display.csv", run.phase);
-    Csv display;
-    display.open(name,
-                 "index,segment,wait_start_ms,wait_ms,predicted_display_ms,period_ms,should_render,begin_ms,"
-                 "acquire_ms,image_wait_ms,release_ms,end_frame_ms,end_result,game_frame,shown,repeated,blank,"
-                 "pick_wait_ms,missed_slots,copy_submit_to_start_ms,copy_gpu_ms,slot,newest_slot,newest_done");
-    size_t copy = 0;
-    for (size_t i = 0; i < run.display.size(); ++i) {
-        const DisplayFrame& f = run.display[i];
-        double copyStart = 0, copyGpu = 0;
-        while (copy < run.copies.size() && run.copies[copy].tag < f.index) ++copy;
-        if (copy < run.copies.size() && run.copies[copy].tag == f.index && run.copies[copy].timed) {
-            copyStart = run.copies[copy].gpuStartMs - run.copies[copy].submitMs;
-            copyGpu = run.copies[copy].gpuEndMs - run.copies[copy].gpuStartMs;
-        }
-        const uint64_t missed = i > 0 ? missed_slots(run.display[i - 1].predictedNs, f.predictedNs, f.periodNs) : 0;
-        display.row(
-            "%llu,%s,%.3f,%.3f,%.3f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%llu,%d,%d,%d,%.3f,%llu,%.3f,%.3f,%d,%d,%d",
-            static_cast<unsigned long long>(f.index), segment_of(segments, f.waitEnd), f.waitStart,
-            f.waitEnd - f.waitStart, f.haveDisplayMs ? f.displayMs : 0.0, static_cast<double>(f.periodNs) / 1e6,
-            f.shouldRender ? 1 : 0, f.beginEnd - f.beginStart, f.acquireMs, f.imageWaitMs,
-            f.releaseEnd - f.releaseStart, f.endEnd - f.endStart, static_cast<int>(f.endResult),
-            static_cast<unsigned long long>(f.gameFrame), f.rendered ? 1 : 0, f.repeated ? 1 : 0, f.blank ? 1 : 0,
-            f.pickWaitMs, static_cast<unsigned long long>(missed), copyStart, copyGpu, f.slot, f.newestSlot,
-            f.newestDone ? 1 : 0);
-    }
-}
-
 // Pumps events for seconds, or until the session stops.
 void run_for(Session& session, double seconds) {
     const double end = now_ms() + seconds * 1000;
@@ -705,25 +485,46 @@ void run_for(Session& session, double seconds) {
     }
 }
 
-std::vector<Segment> plan(char phase, const Options& options, const std::vector<uint32_t>& iterations) {
+// Each load as a share of the refresh; in B each one also with the runtime's frame loop paused.
+std::vector<Segment> plan(char phase, const Options& options, const std::vector<uint32_t>& iterations,
+                          const std::vector<double>& loadMs) {
     std::vector<Segment> out;
-    for (size_t i = 0; i < options.loadsMs.size(); ++i) {
-        char name[48];
+    for (size_t i = 0; i < options.loadShares.size(); ++i) {
+        char name[64];
         Segment segment;
         segment.phase = phase;
-        segment.loadMs = options.loadsMs[i];
+        segment.loadIndex = i;
+        segment.loadShare = options.loadShares[i];
+        segment.loadMs = loadMs[i];
         segment.iterations = iterations[i];
-        std::snprintf(name, sizeof(name), "%c load %.0f ms", phase, options.loadsMs[i]);
+        std::snprintf(name, sizeof(name), "%c load %.0f%%", phase, segment.loadShare * 100);
         segment.name = name;
         out.push_back(segment);
         if (phase == 'B') {
             segment.paused = true;
-            std::snprintf(name, sizeof(name), "B paused load %.0f ms", options.loadsMs[i]);
+            std::snprintf(name, sizeof(name), "B paused load %.0f%%", segment.loadShare * 100);
             segment.name = name;
             out.push_back(segment);
         }
     }
     return out;
+}
+
+// A few empty frames on this thread, before any other thread starts: the runtime's refresh, which the loads follow.
+double measure_period(Xr& xr, Session& session) {
+    double periodMs = 0;
+    for (int i = 0; i < kPeriodFrames && !session.stopping(); ++i) {
+        session.pump();
+        XrFrameState state = {XR_TYPE_FRAME_STATE};
+        if (XR_FAILED(xr.xrWaitFrame(session.get(), nullptr, &state))) break;
+        if (XR_FAILED(xr.xrBeginFrame(session.get(), nullptr))) break;
+        XrFrameEndInfo info = {XR_TYPE_FRAME_END_INFO};
+        info.displayTime = state.predictedDisplayTime;
+        info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        if (XR_FAILED(xr.xrEndFrame(session.get(), &info))) break;
+        if (state.predictedDisplayPeriod > 0) periodMs = static_cast<double>(state.predictedDisplayPeriod) / 1e6;
+    }
+    return periodMs;
 }
 
 // The runtime wants frames until it says STOPPING. Then the xrWaitFrame helper ends first, while the presenter still
@@ -756,23 +557,25 @@ std::atomic<bool>& cancelled() {
 
 const char* what_to_see(char phase) {
     switch (phase) {
-        case 'A':
-            return "BLUE background, a white bar sliding left to right, the frame number counting up in the middle. "
-                   "Right: steady, smooth, no flicker. At the heavier load it may stutter (the GPU is too slow on "
-                   "purpose)";
         case 'B':
-            return "GREEN background, the same bar and counter. Right: as steady as blue. Twice for about 3 s the "
-                   "picture freezes or the runtime shows its own waiting scene: that is the pause for the baseline";
+            return "GREEN background, a white bar sliding to the right and starting again at the left every few "
+                   "seconds, a counter counting up in the middle. Right: steady and smooth. Twice the picture stops "
+                   "for "
+                   "about 3 s: that is on purpose. In the second half the graphics card is slowed down on purpose, so "
+                   "some stutter there is expected";
         case 'C':
-            return "ORANGE background, the bar moves at the same speed but in steps of two refreshes; the counter "
-                   "counts at half speed. Right: steady, even steps. Wrong: flicker, the bar jumping back, black "
-                   "frames";
+            return "ORANGE background, the same bar, moving in small even steps; the counter counts at half speed. "
+                   "Right: steady, even steps. Some stutter in the second half is expected. Wrong: flicker, black "
+                   "frames, the bar jumping back somewhere other than the right edge";
+        case 'A':
+            return "BLUE background, the same bar and counter. Right: steady and smooth. Some stutter in the second "
+                   "half is expected";
         default:
             return "";
     }
 }
 
-PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, const std::vector<uint32_t>& iterations) {
+PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options) {
     PhaseResult result;
     result.phase = phase;
     const bool own = phase != 'A';
@@ -787,17 +590,37 @@ PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, cons
     const XrResult made = session.create(own ? gpu.own().get() : gpu.game().get(), own ? "own" : "game");
     result.createResult = xr.text(made);
     result.made = XR_SUCCEEDED(made);
+    result.setUp = session.set_up();
+    result.setupError = session.setup_error();
     if (!result.made) {
         logf("framegen queue probe: phase %c session refused: %s", phase, result.createResult.c_str());
         return result;
     }
+    if (!result.setUp) {
+        logf("framegen queue probe: phase %c: xrCreateSession took the binding, then %s", phase,
+             result.setupError.c_str());
+        return result;
+    }
     if (!session.begin(kReadyTimeoutMs)) return result;
     result.begun = true;
+    result.periodMs = measure_period(xr, session);
+    const double periodMs = result.periodMs > 0 ? result.periodMs : kDefaultPeriodMs;
+    std::vector<uint32_t> iterations;
+    std::vector<double> loadMs;
+    for (double share : options.loadShares) {
+        double measured = 0;
+        iterations.push_back(gpu.calibrate_load(share * periodMs, &measured));
+        loadMs.push_back(measured);
+        logf("phase %c: load %.0f%% of the %.2f ms refresh%s: %u iterations, measured %.2f ms on the game queue", phase,
+             share * 100, periodMs, result.periodMs > 0 ? "" : " (guessed: the runtime gave none)", iterations.back(),
+             measured);
+    }
     auto runOwner = std::make_unique<Run>(xr, gpu, session, phase);
     Run& run = *runOwner;
+    run.periodMs = periodMs;
     if (own && !make_slots(run)) return result;
     logf("phase %c: %u images per swapchain", phase, session.images_per_chain());
-    std::vector<Segment> segments = plan(phase, options, iterations);
+    std::vector<Segment> segments = plan(phase, options, iterations, loadMs);
     run.iterations = segments.empty() ? 0 : segments[0].iterations;
     Worker frame, wait, game;
     if (own) {
@@ -811,7 +634,7 @@ PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, cons
         run.iterations = segment.iterations;
         run.paused = segment.paused;
         segment.startMs = now_ms();
-        logf("phase %c: segment %s for %.0f s", phase, segment.name.c_str(),
+        logf("phase %c: segment %s (%.2f ms) for %.0f s", phase, segment.name.c_str(), segment.loadMs,
              segment.paused ? options.pausedSeconds : options.segmentSeconds);
         run_for(session, segment.paused ? options.pausedSeconds : options.segmentSeconds);
         segment.endMs = now_ms();
@@ -846,13 +669,20 @@ PhaseResult run_phase(char phase, Xr& xr, Gpu& gpu, const Options& options, cons
     result.framesTried = run.framesTried;
     result.framesEnded = run.framesEnded;
     result.beginsFailed = run.beginsFailed;
+    result.shouldRender = run.shouldRender;
+    result.shown = run.shown;
+    result.slotBusy = run.slotBusy;
     summarize_segments(run, segments);
     write_csv(run, segments);
     result.segments = segments;
-    logf("framegen queue probe: phase %c: session %s, frames ended %llu of %llu, xrBeginFrame failed %llu%s", phase,
-         result.createResult.c_str(), static_cast<unsigned long long>(result.framesEnded),
-         static_cast<unsigned long long>(result.framesTried), static_cast<unsigned long long>(result.beginsFailed),
-         result.abandoned ? ", a thread was left in a runtime call: no further phase runs" : "");
+    logf(
+        "framegen queue probe: phase %c: session %s, frames ended %llu of %llu, asked for a picture %llu, shown %llu, "
+        "xrBeginFrame failed %llu, game frames skipped (copy not done) %llu%s",
+        phase, result.createResult.c_str(), static_cast<unsigned long long>(result.framesEnded),
+        static_cast<unsigned long long>(result.framesTried), static_cast<unsigned long long>(result.shouldRender),
+        static_cast<unsigned long long>(result.shown), static_cast<unsigned long long>(result.beginsFailed),
+        static_cast<unsigned long long>(result.slotBusy),
+        result.abandoned ? ", a thread was left in a runtime call: no further phase runs" : "");
     if (result.abandoned) {
         (void)runOwner.release();
         (void)sessionOwner.release();

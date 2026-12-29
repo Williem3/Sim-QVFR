@@ -31,6 +31,10 @@ int64_t qpc_frequency() {
     return frequency;
 }
 
+int64_t clock_origin_qpc() {
+    return g_start;
+}
+
 double qpc_to_ms(int64_t qpc) {
     return static_cast<double>(qpc - g_start) * 1000.0 / static_cast<double>(qpc_frequency());
 }
@@ -102,6 +106,10 @@ void Csv::row(const char* format, ...) {
     std::vfprintf(file_, format, args);
     va_end(args);
     std::fputs("\r\n", file_);
+}
+
+void Csv::line(const std::string& text) {
+    if (file_) std::fprintf(file_, "%s\r\n", text.c_str());
 }
 
 void Csv::close() {

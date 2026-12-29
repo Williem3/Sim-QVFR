@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace simqvfr::queue_probe {
@@ -28,8 +29,10 @@ class Session {
     Session& operator=(const Session&) = delete;
     ~Session();
 
-    // The session on this queue (its result as the runtime gave it), the space and the swapchains.
+    // The session on this queue: xrCreateSession's own result. The space and swapchains after it: set_up().
     XrResult create(ID3D12CommandQueue* queue, const char* queueName);
+    bool set_up() const { return setUp_; }
+    const std::string& setup_error() const { return setupError_; }
     // Pumps events until the runtime says READY, then xrBeginSession. False after timeoutMs or an error.
     bool begin(double timeoutMs);
     // Reads every waiting event; called on the phase's main thread only.
@@ -59,7 +62,8 @@ class Session {
     XrSpace view_ = XR_NULL_HANDLE;
     std::atomic<XrSessionState> state_{XR_SESSION_STATE_UNKNOWN};
     std::atomic<bool> lost_{false};
-    bool begun_ = false, ended_ = false, abandoned_ = false;
+    bool begun_ = false, ended_ = false, abandoned_ = false, setUp_ = false;
+    std::string setupError_;
 };
 
 const char* state_name(XrSessionState state);

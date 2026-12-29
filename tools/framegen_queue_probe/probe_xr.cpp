@@ -177,28 +177,29 @@ std::string Xr::text(XrResult result) const {
     return "XrResult " + std::to_string(static_cast<int>(result));
 }
 
-bool choose_runtime(const std::string& which) {
+RuntimeChoice resolve_runtime(const std::string& which) {
+    RuntimeChoice out;
     if (which.empty()) {
-        const std::wstring fromEnvironment = environment(L"XR_RUNTIME_JSON");
-        if (!fromEnvironment.empty()) {
-            logf("runtime: XR_RUNTIME_JSON of this process's environment: %s", narrow(fromEnvironment).c_str());
-            return true;
-        }
-        logf("runtime: the PC's active runtime: %s",
+        logf("runtime: none named (--runtime); XR_RUNTIME_JSON of the environment: %s, the PC's active runtime: %s",
+             narrow(environment(L"XR_RUNTIME_JSON")).c_str(),
              narrow(registry_string(HKEY_LOCAL_MACHINE, kKhronosKey, L"ActiveRuntime")).c_str());
-        return true;
+        return out;
     }
-    std::wstring path = which == "pimax" || which == "steamvr" ? find_runtime(which) : widen(which);
+    const std::wstring path = which == "pimax" || which == "steamvr" ? find_runtime(which) : widen(which);
     if (path.empty() || !file_exists(path)) {
-        logf("RESULT: the %s runtime was not found (looked in the OpenXR registry list and its usual install place)%s",
-             which.c_str(), path.empty() ? "" : (": " + narrow(path)).c_str());
-        return false;
+        logf("runtime: %s not found (looked in the OpenXR registry list and its usual install place)%s", which.c_str(),
+             path.empty() ? "" : (": " + narrow(path)).c_str());
+        return out;
     }
-    SetEnvironmentVariableW(L"XR_RUNTIME_JSON", path.c_str());
-    const std::string manifest = read_file(path);
-    logf("runtime: %s, for this process only: XR_RUNTIME_JSON=%s (its name: %s)", which.c_str(), narrow(path).c_str(),
-         json_string(manifest, "name").c_str());
-    return true;
+    out.path = narrow(path);
+    out.name = json_string(read_file(path), "name");
+    logf("runtime: %s resolves to %s (its name: %s)", which.c_str(), out.path.c_str(), out.name.c_str());
+    return out;
+}
+
+void use_runtime(const RuntimeChoice& choice) {
+    SetEnvironmentVariableW(L"XR_RUNTIME_JSON", widen(choice.path).c_str());
+    logf("runtime: for this process only: XR_RUNTIME_JSON=%s", choice.path.c_str());
 }
 
 void implicit_layers(bool switchOff) {

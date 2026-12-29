@@ -23,7 +23,8 @@ constexpr uint32_t kAllocatorWaitMs = 2000;
 constexpr uint32_t kMaxLoadIterations = 4000000;
 
 // One constant buffer for both shaders. The pattern: phase colour, a white bar that steps with `motion`, the frame
-// number as six digits (seven segments) in the middle, and its low 16 bits as 24-pixel blocks along the top-left.
+// number as six digits (seven segments) in the middle, and its low 16 bits as faint 24-pixel blocks along the top-left
+// (20 % brighter for 1, 20 % darker for 0 than the background).
 constexpr char kShaders[] = R"hlsl(
 cbuffer Constants : register(b0) {
     uint frame; uint motion; uint eye; uint loadIterations;
@@ -44,6 +45,8 @@ float4 pattern_vs(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
+static const float kBitHigh = 1.2f;
+static const float kBitLow = 0.8f;
 static const uint kSegments[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
 
 bool segment_lit(uint mask, float2 q, float w, float h, float t) {
@@ -63,8 +66,10 @@ float4 pattern_ps(float4 position : SV_Position) : SV_Target {
     float width = (float)(size & 0xFFFF);
     float height = (float)(size >> 16);
     if (p.y < 24 && p.x < 16 * 24) {
+        // Low contrast, so the blocks that change every frame don't flicker for the wearer; a capture reads them
+        // against the background.
         uint bit = (frame >> (uint)(p.x / 24)) & 1;
-        return float4(bit.xxx, 1);
+        return float4(saturate(float3(red, green, blue) * (bit ? kBitHigh : kBitLow)), 1);
     }
     float barX = (float)((motion * 8) % (uint)width);
     if (abs(p.x - barX) < 12 && p.y > height * 0.15f)

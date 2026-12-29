@@ -72,10 +72,15 @@ struct Xr {
     std::string text(XrResult result) const;
 };
 
-// Sets XR_RUNTIME_JSON for this process only: "pimax", "steamvr" (found in the OpenXR registry list or their usual
-// install places, read only) or a path to a runtime json. Empty: XR_RUNTIME_JSON as the environment has it, else the
-// PC's active runtime. False (with a log line saying why) where the runtime asked for is not found.
-bool choose_runtime(const std::string& which);
+struct RuntimeChoice {
+    std::string path;  // "" when not found
+    std::string name;  // the json's runtime "name"
+};
+// The runtime json --runtime names, read only: "pimax", "steamvr" (the OpenXR registry list or their usual install
+// places) or a path. Empty --runtime resolves to nothing (logged with what the PC would have used).
+RuntimeChoice resolve_runtime(const std::string& which);
+// Sets XR_RUNTIME_JSON for this process only; called only after decide_runtime (probe_guard.h) allowed it.
+void use_runtime(const RuntimeChoice& choice);
 // Logs the PC's implicit API layers (registry, read only); with switchOff, sets each one's disable variable in this
 // process's environment, so the loader leaves it out of this run only.
 void implicit_layers(bool switchOff);
