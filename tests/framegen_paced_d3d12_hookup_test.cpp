@@ -537,10 +537,13 @@ class GpuFrames {
     std::thread thread_;
 };
 
-// A desktop window of the test's and its DXGI swapchain on the game's queue (the frame trace's Present hook sees it).
+// A desktop window of the test's and its DXGI swapchain (the frame trace's Present hook sees it), on a queue of its own:
+// the window is hidden, its presents may never be shown, and the game's queue must not wait for them.
 class DesktopChain {
   public:
     DesktopChain() {
+        const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
         ComPtr<IDXGIFactory2> factory;
         CreateDXGIFactory1(IID_PPV_ARGS(&factory));
         WNDCLASSW wc{};
@@ -558,7 +561,8 @@ class DesktopChain {
         d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         d.BufferCount = 2;
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        if (factory && window_) factory->CreateSwapChainForHwnd(gameQueue.Get(), window_, &d, nullptr, nullptr, &chain);
+        if (factory && window_ && queue_)
+            factory->CreateSwapChainForHwnd(queue_.Get(), window_, &d, nullptr, nullptr, &chain);
     }
     ~DesktopChain() {
         chain.Reset();
@@ -567,6 +571,7 @@ class DesktopChain {
     ComPtr<IDXGISwapChain1> chain;
 
   private:
+    ComPtr<ID3D12CommandQueue> queue_;
     HWND window_ = nullptr;
 };
 
@@ -686,7 +691,7 @@ class Game {
         if (run_.limitHz) {  // its limiter: the next step of its own clock, then its desktop window
             const int64_t step = 1'000'000'000 / run_.limitHz, now = steady_ns();
             hold_until(std::chrono::steady_clock::now() + std::chrono::nanoseconds(step - now % step));
-            if (desktop && desktop->chain) desktop->chain->Present(0, 0);
+            if (desktop && desktop->chain) desktop->chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         }
         if (split) split->ended();
         if (XR_FAILED(r)) ++seen.errors;
@@ -961,6 +966,8 @@ Seen play(const Run& r) {
         player.split = nullptr;
         waiter.stop();
     }
+    gpuFrames.reset();  // (its last frames let go on the game's queue before the session ends)
+    player.gpu = nullptr;
     seen.broken = fg::picture_broken_for_tests();
     seen.blockAtEnd = fg::block_now();
     seen.lockHeld = fg::picture_lock_held_for_tests();
