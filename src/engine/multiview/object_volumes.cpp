@@ -15,6 +15,7 @@
 #include "engine/multiview/msaa_vectors_shader.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,8 @@ namespace impl {
 extern SRWLOCK liveBufLock;  // (live_consts.cpp: the game's buffers as made, live eyes on)
 extern std::unordered_map<D3D12_GPU_VIRTUAL_ADDRESS, uint8_t> liveBufHeaps;  // (its heap type, while watched)
 std::atomic<bool> volOn{false};
+std::atomic<int> volMode{0};      // 1 the volumes, 2 the copies and proofs with the volumes held off
+std::atomic<bool> volOwn{false};  // our own car's parts as volumes (else the route's cockpit rule keeps them)
 std::atomic<uint32_t> objVolArmed{0};
 
 namespace {
@@ -76,6 +79,7 @@ struct VolBack {  // a frame's blocks and rows read back
     bool pending = false;
     uint32_t inverseRow = 0;
     int offsetRow = -1, offsetComp = 0;  // (each eye's viewport offset in its slot's rows)
+    uint64_t roomGen = 0;                // (the depth room it was read from)
 };
 struct Vol {
     std::mutex lock;  // (the frame end; the hook touches the frames by their atomics, its own slot and listLock)
@@ -98,6 +102,14 @@ struct Vol {
     uint32_t planSaidAt = 0;  // (the budget's line: at most once every 300 frames)
     float eyeAt[2][2] = {};   // each eye's place in the depth copy (its viewport offset, from the read-back rows)
     bool eyeKnown[2] = {};
+    uint64_t eyeGen = 0;                                // (the room generation those places were read in)
+    std::unordered_map<uint64_t, ObjLevelMemo> levels;  // (each object's budget level, held a while)
+    struct Second {                                     // (the once-a-second line's counts)
+        ULONGLONG at = 0;
+        uint32_t frames = 0, copied = 0, overflow = 0, listsFull = 0, unseen = 0, inPass = 0, inBundle = 0;
+        uint32_t calls = 0, unprovenFrames = 0, retired = 0, readBacks = 0;
+        double learnUs = 0;
+    } sec;
     const char* offWhy = "not proven yet: the session's read-backs haven't shown the block's layout and prevWorld";
     const char* saidWhy = nullptr;
     VolumesTestCounts counts;
@@ -215,6 +227,15 @@ void check_rows(const float* slot, uint32_t inverseRow) {
 // A frame read back: the meshes learnt (bounds, place, moved lately, moving with the camera), the layout, prevWorld
 // and the space checked. Slots whose list wasn't proven are left out (their block may be another frame's). (vol.lock)
 void take_back(VolBack& b) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Timed {
+        std::chrono::steady_clock::time_point t0;
+        ~Timed() {
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            vol.counts.learnUsMost = std::max(vol.counts.learnUsMost, static_cast<float>(us));
+            vol.sec.learnUs += us;
+        }
+    } timed{t0};
     void* p = nullptr;
     const D3D12_RANGE all{0, static_cast<SIZE_T>(kVolBlocksBytes + kVolRowsMost)};
     if (!b.rb || FAILED(b.rb->Map(0, &all, &p))) return;
@@ -235,7 +256,7 @@ void take_back(VolBack& b) {
                                                            (e * 2 + (b.stamp & 1)) * kMvvSlotBytes);
         const float* row = slot + 4 + 4 * b.offsetRow + b.offsetComp;
         if (std::isfinite(row[0]) && std::isfinite(row[1]) && row[0] >= 0 && row[1] >= 0)
-            vol.eyeAt[e][0] = row[0], vol.eyeAt[e][1] = row[1], vol.eyeKnown[e] = true;
+            vol.eyeAt[e][0] = row[0], vol.eyeAt[e][1] = row[1], vol.eyeKnown[e] = true, vol.eyeGen = b.roomGen;
     }
     // (eye 0's slot of this stamp's parity: its header, then the rows)
     check_rows(reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
@@ -245,8 +266,9 @@ void take_back(VolBack& b) {
     b.rb->Unmap(0, &none);
     if (draws.empty() && b.slots)
         return;  // (none of its lists proven: nothing of this frame read; the proofs as they were)
-    const ObjLayout l = obj_layout(draws);
-    const char* why = obj_layout_refusal(l);
+    const bool proving = !vol.proven || vol.counts.readBacks % 30 == 0;
+    const ObjLayout l = proving ? obj_layout(draws) : ObjLayout{};
+    const char* why = proving ? obj_layout_refusal(l) : nullptr;
     if (why) {
         vol.proven = false, vol.provenPairs = 0;
         say_off(why);
@@ -254,38 +276,33 @@ void take_back(VolBack& b) {
     const bool consecutive = vol.lastStamp && b.stamp == vol.lastStamp + 1;
     float camMoved[3];
     for (int k = 0; k < 3; ++k) camMoved[k] = vol.camera[k] - vol.lastCamera[k];
-    // (the moving draws' matrix groups and objects, as the recorder joins them: the budget's levels)
-    const std::vector<ObjGroup> groups = why ? std::vector<ObjGroup>{} : obj_groups(draws);
-    std::vector<size_t> carOf;
-    obj_cars(groups, 0.3f, &carOf);
-    const uint64_t tag = static_cast<uint64_t>(b.stamp) << 20;
-    for (size_t i = 0; i < draws.size() && !why; ++i) {
-        if (!draws[i].landed) continue;
-        const ObjBlock k = obj_block(draws[i].f);
-        if (!k.boundsOk || !k.orientation) continue;
-        ObjMesh& m = vol.meshes[mesh[i]];
-        std::memcpy(m.lo, k.boundsMin, sizeof(m.lo)), std::memcpy(m.hi, k.boundsMax, sizeof(m.hi));
-        m.bounds = true;
-        for (int c = 0; c < 3; ++c) m.place[c] = k.world.m[3][c];
-        m.world = k.world;
-        m.lastSeen = b.stamp;
-        m.group = mesh[i], m.object = 0;
-        if (!obj_moving(k)) continue;
-        m.lastMoved = b.stamp;  // (our own car's parts too: their true motion against the camera)
-        if (obj_spins(k.world, k.prev, m.lo, m.hi)) m.spinSeen = b.stamp;
-        for (size_t g = 0; g < groups.size(); ++g)
-            if (obj_matrix_diff(groups[g].world, k.world) < 1e-6f) {
-                m.group = tag | (g + 1), m.object = tag | (carOf[g] + 1);
-                break;
-            }
+    if (!why) {
+        const ObjLearnt learnt = obj_learn(draws, mesh, b.stamp, vol.meshes);
+        vol.counts.groups = static_cast<uint32_t>(learnt.groups),
+        vol.counts.sharedMeshes = static_cast<uint32_t>(learnt.shared);
     }
+    // (the proofs on every read-back until proven, then on every 30th)
+    const bool prove = !vol.proven || vol.counts.readBacks % 30 == 0;
     if (!why && consecutive) {  // (prevWorld and the space checked against the frame before's read-back)
-        const ObjPrevVerdict v = obj_prev_verdict(vol.lastDraws, draws);
-        const float cm = std::sqrt(camMoved[0] * camMoved[0] + camMoved[1] * camMoved[1] + camMoved[2] * camMoved[2]);
-        uint32_t landed = 0, movingNow = 0;
+        // (every read-back: prevWorld on the moving draws, and the share moving with the camera; the static draws'
+        // space on every 30th once proven)
+        std::vector<ObjDraw> movingNow, movingBefore;
+        uint32_t landed = 0;
         for (const ObjDraw& d : draws)
-            if (d.landed) ++landed, movingNow += obj_moving(obj_block(d.f)) ? 1 : 0;
-        const char* spaceWhy = obj_space_refusal(obj_space(vol.lastDraws, draws), cm, landed, movingNow);
+            if (d.landed) {
+                ++landed;
+                if (obj_moving(obj_block(d.f))) movingNow.push_back(d);
+            }
+        for (const ObjDraw& d : vol.lastDraws)
+            if (d.landed && obj_moving(obj_block(d.f))) movingBefore.push_back(d);
+        const ObjPrevVerdict v = obj_prev_verdict(movingBefore, movingNow);
+        const float cm = std::sqrt(camMoved[0] * camMoved[0] + camMoved[1] * camMoved[1] + camMoved[2] * camMoved[2]);
+        const ObjSpace space = prove || !vol.spaceOk ? obj_space(vol.lastDraws, draws) : ObjSpace{};
+        const char* spaceWhy =
+            prove || !vol.spaceOk
+                ? obj_space_refusal(space, cm, landed, static_cast<uint32_t>(movingNow.size()))
+                : obj_space_refusal(ObjSpace{100, 100, 0, {}, 0} /* (statics not looked at: the moving share only) */,
+                                    cm > 0.01f ? cm : 1.0f, landed, static_cast<uint32_t>(movingNow.size()));
         if (!spaceWhy) {
             vol.spaceOk = true;
         } else if (std::strstr(spaceWhy, "not proven yet") == nullptr) {
@@ -316,7 +333,7 @@ void take_back(VolBack& b) {
     vol.lastDraws = std::move(draws), vol.lastMesh = std::move(mesh);
     vol.lastStamp = b.stamp;
     std::memcpy(vol.lastCamera, vol.camera, sizeof(vol.camera));
-    ++vol.counts.readBacks;
+    ++vol.counts.readBacks, ++vol.sec.readBacks;
 }
 
 // The frame's game list `l` (recording `gen`) in its table: its index, or -1 when the table is full. (thread-safe)
@@ -437,13 +454,26 @@ void vol_frame(uint32_t now, bool active) {
     // only if every list that held copies into them was proven run: else they're retired and new ones made.
     VolFrame& f = vol.frames[(now + 1) & 1];
     f.blocksNow.store(nullptr);
+    {  // (the frame two back that used these blocks: every list holding copies into them submitted on our queue by
+        // now runs before the next frame's lists; one not submitted, or on another queue, may still write them)
+        bool clean = true;
+        AcquireSRWLockShared(&f.listLock);
+        for (uint32_t i = 0; i < f.listN; ++i)
+            clean = clean && f.lists[i].submits >= 1 && !f.lists[i].otherQueue && f.lists[i].queue == queue.Get();
+        ReleaseSRWLockShared(&f.listLock);
+        f.clean = clean && !f.listsFull.load();
+        // (its counts into the second's line)
+        vol.sec.copied += std::min(f.slots.load(), kVolSlots), vol.sec.overflow += f.overflow.load();
+        vol.sec.listsFull += f.listsFull.load(), vol.sec.unseen += f.unseen.load();
+        vol.sec.inPass += f.inPass.load(), vol.sec.inBundle += f.inBundle.load();
+    }
     if (f.used && !f.clean) {
         bury(std::move(f.blocks));
-        ++vol.counts.retired;
+        ++vol.counts.retired, ++vol.sec.retired;
         if (!make_buffer(D3D12_HEAP_TYPE_DEFAULT, kVolBlocksBytes, D3D12_RESOURCE_STATE_COMMON, f.blocks))
             return off("nothing copied: our blocks not made again");
     }
-    f.used = true, f.clean = false;  // (proven clean at its vol_apply)
+    f.used = true;
     f.slots.store(0), f.overflow.store(0), f.unseen.store(0), f.inPass.store(0), f.inBundle.store(0);
     f.listsFull.store(0);
     AcquireSRWLockExclusive(&f.listLock);
@@ -452,6 +482,24 @@ void vol_frame(uint32_t now, bool active) {
     f.stamp.store(now + 1);
     f.blocksNow.store(f.blocks.Get());
     objVolArmed.store(now + 1);
+    ++vol.sec.frames;
+    const ULONGLONG ms = GetTickCount64();
+    if (!vol.sec.at) vol.sec.at = ms;
+    if (ms - vol.sec.at >= 1000) {  // (once a second: nothing capped or left out silently)
+        const Vol::Second& s = vol.sec;
+        const uint32_t fr = std::max(s.frames, 1u);
+        logf(
+            "d3d12 multiview: object motion: last second: %u frames, %u GPU copies a frame (each draw's block), not "
+            "copied: past our %u slots %u, past our %u lists %u, buffer not followed or not an upload heap's %u, "
+            "render pass %u, bundle %u; volume calls %u%s, frames with a list not proven %u, blocks retired %u, "
+            "read-backs %u learnt in %.0f us each (the most %.0f us)",
+            s.frames, s.copied / fr, kVolSlots, s.overflow, kVolLists, s.listsFull, s.unseen, s.inPass, s.inBundle,
+            s.calls, volMode.load() == 2 ? " (held off: ace_object_motion=2)" : "", s.unprovenFrames, s.retired,
+            s.readBacks, s.readBacks ? s.learnUs / s.readBacks : 0.0, vol.counts.learnUsMost);
+        vol.sec = Vol::Second{};
+        vol.sec.at = ms;
+        vol.counts.learnUsMost = 0;
+    }
 }
 
 bool vol_apply(const VolCall& c) {
@@ -468,8 +516,7 @@ bool vol_apply(const VolCall& c) {
     for (uint32_t i = 0; i < f.listN; ++i) listOk[i] = list_proven(f.lists[i]), unproven += listOk[i] ? 0 : 1;
     ReleaseSRWLockShared(&f.listLock);
     if (c.eye == 0) {
-        f.clean = unproven == 0;
-        vol.counts.unprovenLists += unproven;
+        vol.counts.unprovenLists += unproven, vol.sec.unprovenFrames += unproven ? 1 : 0;
         if (unproven && !vol.counts.saidUnproven++)
             logf(
                 "d3d12 multiview: object motion: frame %u: %u of the game's lists holding copies not submitted once "
@@ -478,12 +525,19 @@ bool vol_apply(const VolCall& c) {
     }
     if (!vol.proven) return say_off(vol.offWhy), false;
     if (!vol.currentOk) return say_off("the resolve's current block not proven the inverse's inverse"), false;
-    if (!vol.eyeKnown[c.eye & 1]) return say_off("the eye's place in the depth copy not read back yet"), false;
+    if (!vol.eyeKnown[c.eye & 1] || vol.eyeGen != c.roomGen)
+        return say_off("the eye's place in the depth copy not read back for this depth room yet"), false;
+    if (volMode.load(std::memory_order_relaxed) == 2)
+        return say_off("held off (ace_object_motion=2): the copies, read-backs and proofs run, no volume handed"),
+               false;
     std::vector<uint64_t> meshes(f.mesh, f.mesh + slots);
     for (uint32_t s = 0; s < slots; ++s)
         if (!listOk[f.listOf[s]]) meshes[s] = 0;  // (no mesh: never picked)
-    const ObjPlan plan =
-        obj_plan(meshes, vol.meshes, c.now, kVolRecent, vol.camera, vol.forward, kVolMost, kVolPerPart);
+    // (our own car's parts: volumes like any, or the route's cockpit rule keeps what is nearer than it)
+    const float cockpit = volOwn.load(std::memory_order_relaxed) ? 0.0f : c.cockpitM;
+    if (vol.levels.size() > 4096) vol.levels.clear();
+    const ObjPlan plan = obj_plan(meshes, vol.meshes, c.now, kVolRecent, vol.camera, vol.forward, kVolMost, kVolPerPart,
+                                  cockpit, c.eye == 0 ? &vol.levels : nullptr);
     vol.volumes.clear();
     for (const ObjPlanVolume& pv : plan.v) {
         const ObjVolumeShape shape = obj_volume_shape(pv.lo, pv.hi, pv.spins);
@@ -560,13 +614,14 @@ bool vol_apply(const VolCall& c) {
     t.fence = c.fence, t.fenceValue = c.fenceValue;
     d3d12_volumes::Result r;
     const bool ok = volApply("ace object motion", in, t, &r);
+    ++vol.sec.calls;
     vol.counts.taken += static_cast<uint32_t>(std::max(r.taken, 0));
     vol.counts.drawn += r.drawn ? 1 : 0;
     return ok && r.drawn;
 }
 
 void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows, uint32_t rowsBytes,
-               uint32_t inverseRow, int offsetRow, int offsetComp) {
+               uint32_t inverseRow, int offsetRow, int offsetComp, uint64_t roomGen) {
     if (!volOn.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(vol.lock);
     VolFrame& f = vol.frames[now & 1];
@@ -588,7 +643,7 @@ void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows
     for (uint32_t i = 0; i < f.listN; ++i) listOk[i] = list_proven(f.lists[i]);
     ReleaseSRWLockShared(&f.listLock);
     b.stamp = now, b.slots = slots, b.mesh.assign(f.mesh, f.mesh + slots), b.inverseRow = inverseRow;
-    b.offsetRow = offsetRow, b.offsetComp = offsetComp;
+    b.offsetRow = offsetRow, b.offsetComp = offsetComp, b.roomGen = roomGen;
     b.ok.resize(slots);
     for (uint32_t s = 0; s < slots; ++s) b.ok[s] = listOk[f.listOf[s]] ? 1 : 0;
     b.pending = true, b.fenceValue = 0;  // (its value at the submission)
@@ -607,6 +662,18 @@ void vol_submitted(ID3D12CommandQueue* q, uint32_t now) {
 
 }  // namespace impl
 
+void set_object_motion_mode(int mode, bool ownParts) {
+    if (impl::volOwn.exchange(ownParts) != ownParts && mode)
+        logf("d3d12 multiview: object motion: our own car's parts %s (ace_object_motion_own=%d)",
+             ownParts ? "as volumes like any" : "kept to the route's cockpit rule (nearer than its cockpit distance)",
+             ownParts ? 1 : 0);
+    const int was = impl::volMode.exchange(mode);
+    if (was != mode && mode == 2)
+        log_line(
+            "d3d12 multiview: object motion: held off (ace_object_motion=2): every draw's block copied and read back, "
+            "the proofs logged, no volume handed (the copies' cost alone)");
+    set_object_motion(mode != 0);
+}
 void set_object_motion(bool on) {
     if (impl::volOn.exchange(on) == on) return;
     if (!on) {

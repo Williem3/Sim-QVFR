@@ -822,6 +822,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         log_line(
             "d3d12 multiview: framegen msaa vectors: the drawn jitter not known (no projection read): the matrices' "
             "own jitter is only reported, nothing taken out of the vectors");
+    const bool volumesOn = vol_wanted();  // ([experiment] ace_object_motion: read once for this recording)
     int at[2] = {-1, -1};
     {
         std::lock_guard<std::mutex> f(fg.lock);
@@ -836,7 +837,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
             // ([experiment] ace_object_motion: the volumes draw into the motion: a render target too)
             const D3D12_RESOURCE_FLAGS uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             const D3D12_RESOURCE_FLAGS motionFlags =
-                vol_wanted() ? uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : uav;
+                volumesOn ? uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : uav;
             if (!fg_texture(en.motion, w, h, DXGI_FORMAT_R16G16_FLOAT, rest, motionFlags) ||
                 !fg_texture(en.depth, w, h, DXGI_FORMAT_R32_FLOAT, rest, uav))
                 return not_made("a ring texture of ours not made (the memory guard, or a format D3D12 refused)");
@@ -910,7 +911,7 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
         cl->ResourceBarrier(nb, back);
         // ([experiment] ace_object_motion: the moving draws' volumes over the camera's vectors, an eye at a time; the
         // proof below reads its own buffer, not the motion)
-        if (vol_wanted() && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
+        if (volumesOn && mvv.inverseRow >= 0 && mvv.previousRow >= 0) {
             for (int e = 0; e < 2; ++e) {
                 if (!termsKnown[e]) continue;  // (the depth's terms: the volumes' points)
                 FgEntry& en = fg.views[e].ring[at[e]];
@@ -924,10 +925,11 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
                 vc.beforeOffset = slotAt + 16 * static_cast<uint32_t>(mvv.previousRow);
                 vc.identityOffset = kMvvRowsBytes;
                 vc.fence = mvv.fence.Get(), vc.fenceValue = mvv.fenceValue + 1;  // (the value this list signals, below)
+                vc.cockpitM = cockpit, vc.roomGen = mvv.roomGen;
                 vol_apply(vc);
             }
             vol_after(cl, now, mvv.rows.Get(), kMvvRowsBytes, static_cast<uint32_t>(mvv.inverseRow), mvv.offsetRow,
-                      mvv.offsetComp);
+                      mvv.offsetComp, mvv.roomGen);
         }
         cl->CopyBufferRegion(mvv.proofBack.Get(), static_cast<UINT64>(proofAt) * kMvvProofBytes, mvv.proof.Get(), 0,
                              kMvvProofBytes);

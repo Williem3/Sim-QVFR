@@ -56,6 +56,9 @@ void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t c
 void set_object_motion_log(bool on);
 // [experiment] ace_object_motion: the moving draws as volumes on the MSAA route's vectors (object_volumes.h).
 void set_object_motion(bool on);
+// The same with its mode (1 the volumes, 2 the copies and proofs only, the volumes held off) and whether our own car's
+// parts are volumes too ([experiment] ace_object_motion_own; else the route's cockpit rule keeps them).
+void set_object_motion_mode(int mode, bool ownParts);
 void object_motion_frame();
 // [experiment] ace_multiview_sky_own_map (live): d3d12_multiview.h's.
 void set_sky_own_map(bool on);

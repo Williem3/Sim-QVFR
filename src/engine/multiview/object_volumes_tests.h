@@ -13,6 +13,8 @@ namespace simqvfr::mv12 {
 struct VolumesTestCounts {
     uint32_t readBacks = 0, picked = 0, slots = 0, taken = 0, drawn = 0, meshes = 0;
     uint32_t own = 0, retired = 0, released = 0, unprovenLists = 0, saidUnproven = 0;
+    uint32_t groups = 0, sharedMeshes = 0;  // (the last read-back's)
+    float learnUsMost = 0;                  // (a read-back's analysis, the most this second)
     bool proven = false, held = false;
     ObjPlan plan;  // (the last call's budget)
     const char* offWhy = nullptr;

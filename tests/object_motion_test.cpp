@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/d3d12_multiview.h"
@@ -826,7 +827,174 @@ void loose_boxes() {
                 std::to_string(parts.roadCaught) + ")");
 }
 
+// ---- B review: the read-back's analysis, cars of one model, levels held, other passes, the cockpit rule
+
+// A read-back of `cars` cars of `parts` parts (each part its own matrix, the first the body), plus `statics`.
+void synthetic_readback(int cars, int parts, int statics, int f, bool oneModel, std::vector<mv::ObjDraw>& d,
+                        std::vector<uint64_t>& mesh) {
+    d.clear(), mesh.clear();
+    for (int c = 0; c < cars; ++c)
+        for (int k = 0; k < parts; ++k) {
+            Obj now, before;
+            now.x = 4.0f * static_cast<float>(c % 8) + (k ? 0.3f * static_cast<float>(k % 3) : 0);
+            now.z = 12.0f * static_cast<float>(c / 8) + 1.0f * f + (k ? 0.2f * static_cast<float>(k % 5) : 0);
+            if (k) now.lo[0] = now.lo[1] = now.lo[2] = -0.2f, now.hi[0] = now.hi[1] = now.hi[2] = 0.2f;
+            before = now, before.z -= 1.0f;
+            now.id = before.id = static_cast<uint32_t>(c * 100 + k);
+            d.push_back(draw_of(now, before));
+            mesh.push_back(oneModel ? 7000u + k : 10000ull * c + k);
+        }
+    for (int s = 0; s < statics; ++s) {
+        Obj o;
+        o.x = 5.0f * s, o.z = -50;
+        o.id = 900000u + s;
+        d.push_back(draw_of(o, o));
+        mesh.push_back(500000ull + s);
+    }
+}
+
+void review_rules() {
+    // 1. A read-back of 1000 draws (40 cars of 12 matrix groups: 480; 520 static): the groups by their world's bits,
+    // each draw's group kept. Measured on this PC; control: today's way (obj_groups, each draw against every group
+    // again, obj_cars).
+    {
+        std::vector<mv::ObjDraw> d;
+        std::vector<uint64_t> mesh;
+        synthetic_readback(40, 12, 520, 50, false, d, mesh);
+        std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+        mv::ObjLearnt learnt;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 20; ++r) learnt = mv::obj_learn(d, mesh, 100 + r, meshes);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
+        const auto t1 = std::chrono::steady_clock::now();
+        size_t found = 0;
+        for (int r = 0; r < 20; ++r) {
+            const std::vector<mv::ObjGroup> g = mv::obj_groups(d);
+            std::vector<size_t> carOf;
+            mv::obj_cars(g, 0.3f, &carOf);
+            for (const mv::ObjDraw& x : d) {
+                const mv::ObjBlock k = mv::obj_block(x.f);
+                for (size_t i = 0; i < g.size(); ++i)
+                    if (mv::obj_matrix_diff(g[i].world, k.world) < 1e-6f) {
+                        found += i;
+                        break;
+                    }
+            }
+        }
+        const double usOld =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 20;
+        gate("volume_learn_cost", learnt.groups == 480 && us < 300,
+             "1000 draws, 480 moving groups: groups " + std::to_string(learnt.groups) + ", objects " +
+                 std::to_string(learnt.objects) + ", " + std::to_string(us) + " us a read-back (bound 300 us)");
+        control("volume_learn_cost", usOld > us,
+                "today's way: " + std::to_string(usOld) + " us a read-back (" + std::to_string(found % 2) + ")");
+    }
+    // 2. Twenty cars of one model (each part's mesh shared by all twenty, each car its own matrices): every car's
+    // parts handed with their own draws. Control: the mesh's one object (today's) collapses them.
+    {
+        std::vector<mv::ObjDraw> d;
+        std::vector<uint64_t> mesh;
+        synthetic_readback(20, 3, 30, 50, true, d, mesh);
+        std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+        mv::obj_learn(d, mesh, 100, meshes);
+        std::vector<uint64_t> slots(mesh.begin(), mesh.begin() + 60);
+        const float cam[3] = {0, 0, 0}, fwd[3] = {0, 0, 1};
+        const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+        gate("volume_one_model", plan.v.size() == 60 && meshes[7000].shared,
+             "20 cars of one model, 3 parts each: volumes " + std::to_string(plan.v.size()) +
+                 " of 60, the body's mesh " +
+                 (meshes[7000].shared ? "shared (" + std::to_string(meshes[7000].worlds) + " worlds)" : "not shared"));
+        for (auto& m : meshes) m.second.shared = false, m.second.worlds = 0, m.second.object = 7000;  // (today's)
+        const mv::ObjPlan old = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+        control("volume_one_model", old.objects < 20,
+                "one object for the mesh (today's): objects " + std::to_string(old.objects) + " of 20");
+    }
+    // 3. Levels held: 30 cars whose order wanders frame to frame around the part share's cut; level changes over 100
+    // frames. Control: without the memory.
+    {
+        std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+        std::vector<uint64_t> slots;
+        for (uint32_t car = 0; car < 30; ++car)
+            for (uint32_t part = 0; part < 30; ++part) {
+                mv::ObjMesh m;
+                m.bounds = true, m.lastMoved = m.lastSeen = 100;
+                for (int k = 0; k < 3; ++k) m.lo[k] = -0.3f, m.hi[k] = 0.3f;
+                if (part == 0) m.lo[0] = -1, m.hi[0] = 1, m.lo[2] = -2.3f, m.hi[2] = 2.3f;
+                m.group = 1000ull * car + (part == 0 ? 0 : part < 5 ? 1 : 2), m.object = 1 + car, m.worlds = 1;
+                meshes[100000ull * car + part] = m, slots.push_back(100000ull * car + part);
+            }
+        const float cam[3] = {}, fwd[3] = {0, 0, 1};
+        std::unordered_map<uint64_t, mv::ObjLevelMemo> memo;
+        uint32_t changes = 0, changesOld = 0, seed = 12345;
+        std::unordered_map<uint64_t, int> lastLevelOld;
+        for (uint32_t frame = 0; frame < 100; ++frame) {
+            for (uint32_t car = 0; car < 30; ++car) {  // (10-40 m, wandering +-0.6 m a frame)
+                seed = seed * 1664525u + 1013904223u;
+                const float z = 10.0f + static_cast<float>(car) + 0.6f * ((seed >> 8 & 1023) / 511.5f - 1.0f);
+                for (uint32_t part = 0; part < 30; ++part) {
+                    meshes[100000ull * car + part].place[2] = z;
+                    meshes[100000ull * car + part].lastMoved = 101 + frame;
+                }
+            }
+            changes += mv::obj_plan(slots, meshes, 101 + frame, 60, cam, fwd, 256, 160, 0, &memo).levelChanges;
+            std::unordered_map<uint64_t, mv::ObjLevelMemo> none;
+            mv::obj_plan(slots, meshes, 101 + frame, 60, cam, fwd, 256, 160, 0, &none);
+            for (auto& x : none) {
+                const auto w = lastLevelOld.find(x.first);
+                if (w != lastLevelOld.end() && w->second != x.second.level) ++changesOld;
+                lastLevelOld[x.first] = x.second.level;
+            }
+        }
+        gate("volume_levels_held", changes <= 30,
+             "30 cars over 100 frames, their order wandering: level changes " + std::to_string(changes) +
+                 " (held 15 frames)");
+        control("volume_levels_held", changesOld > changes,
+                "without the memory: level changes " + std::to_string(changesOld));
+    }
+    // Another pass drawing a part again (its world and bounds the same): counted once. Control: two worlds, both.
+    {
+        std::vector<mv::ObjDraw> d;
+        std::vector<uint64_t> mesh;
+        synthetic_readback(1, 1, 10, 50, false, d, mesh);
+        d.push_back(d[0]), mesh.push_back(mesh[0]);
+        std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+        mv::obj_learn(d, mesh, 100, meshes);
+        const std::vector<uint64_t> slots = {mesh[0], mesh[0]};
+        const float cam[3] = {0, 0, 0}, fwd[3] = {0, 0, 1};
+        const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+        gate("volume_repeats", plan.v.size() == 1 && plan.repeats == 1,
+             "a part drawn twice with one world: volumes " + std::to_string(plan.v.size()) + ", repeats left out " +
+                 std::to_string(plan.repeats));
+        meshes[mesh[0]].worlds = 2;
+        const mv::ObjPlan two = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+        control("volume_repeats", two.v.size() != 1,
+                "the same mesh with two worlds: volumes " + std::to_string(two.v.size()));
+    }
+    // The cockpit rule (ace_object_motion_own=0): parts nearer than the cockpit distance get no volume. Control: own=1.
+    {
+        std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+        mv::ObjMesh dash;
+        dash.bounds = true, dash.lastMoved = dash.lastSeen = 100, dash.worlds = 1;
+        dash.lo[0] = dash.lo[1] = dash.lo[2] = -0.2f, dash.hi[0] = dash.hi[1] = dash.hi[2] = 0.2f;
+        dash.place[2] = 0.7f;
+        meshes[1] = dash;
+        mv::ObjMesh car = dash;
+        car.place[0] = 2.5f, car.place[2] = 3;
+        meshes[2] = car;
+        const std::vector<uint64_t> slots = {1, 2};
+        const float cam[3] = {0, 0, 0}, fwd[3] = {0, 0, 1};
+        const mv::ObjPlan rule = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160, 1.5f);
+        gate("volume_cockpit_rule", rule.v.size() == 1 && rule.inCockpit == 1,
+             "a dash 0.7 m away and a car 3.9 m away, the cockpit 1.5 m: volumes " + std::to_string(rule.v.size()) +
+                 ", in the cockpit " + std::to_string(rule.inCockpit));
+        const mv::ObjPlan own = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160, 0.0f);
+        control("volume_cockpit_rule", own.v.size() == 2,
+                "our own parts as volumes: volumes " + std::to_string(own.v.size()));
+    }
+}
+
 void volume_rules() {
+    review_rules();
     loose_boxes();
     spin_and_budget();
     // A wheel's bounds: a cylinder about its narrow axis; a body's: a box. Control: a 10 m block is no wheel.
@@ -1038,7 +1206,7 @@ void volumes_frame_end(Gpu& g) {
         c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvRowsBytes;
         mv::impl::vol_apply(c);
     }
-    mv::impl::vol_after(volList.Get(), now, volRows.Get(), mv::kMvvRowsBytes, 3, 0, 0);
+    mv::impl::vol_after(volList.Get(), now, volRows.Get(), mv::kMvvRowsBytes, 3, 0, 0, 0);
     volList->Close();
     ID3D12CommandList* l[] = {volList.Get()};
     g.q->ExecuteCommandLists(1, l);
@@ -1160,9 +1328,10 @@ void volumes(Gpu& g, int& f) {
     const mv::VolumesTestCounts afterTwice = mv::object_volumes_counts_for_tests();
     gate("volumes_unproven_list",
          twiceCalls == 0 && afterTwice.unprovenLists > beforeTwice.unprovenLists &&
-             afterTwice.retired > beforeTwice.retired,
+             afterTwice.retired == beforeTwice.retired,
          "a list submitted twice: volume calls that frame " + std::to_string(twiceCalls) + ", unproven lists " +
-             std::to_string(afterTwice.unprovenLists - beforeTwice.unprovenLists) + ", blocks retired " +
+             std::to_string(afterTwice.unprovenLists - beforeTwice.unprovenLists) +
+             ", blocks retired (none: it was submitted before their reuse) " +
              std::to_string(afterTwice.retired - beforeTwice.retired));
     control("volumes_unproven_list", fake.calls - twiceFrom >= 2 && fake.count > 0,
             "the frames after it: calls " + std::to_string(fake.calls - twiceFrom - twiceCalls) + ", volumes " +

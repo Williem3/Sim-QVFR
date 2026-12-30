@@ -409,7 +409,7 @@ void frame(Gpu& g, const Scene& s, int f) {
         c.fence = g.routeFence.Get(), c.fenceValue = g.routeValue + 1;
         mv::impl::vol_apply(c);
     }
-    mv::impl::vol_after(g.ours.Get(), now, g.rows.Get(), mv::kMvvRowsBytes, 3, 0, 0);
+    mv::impl::vol_after(g.ours.Get(), now, g.rows.Get(), mv::kMvvRowsBytes, 3, 0, 0, 0);
     g.ours->Close();
     ID3D12CommandList* ours[] = {g.ours.Get()};
     g.q->ExecuteCommandLists(1, ours);

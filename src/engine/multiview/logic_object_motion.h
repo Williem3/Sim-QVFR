@@ -326,7 +326,9 @@ inline bool obj_to_local(const ObjMatrix& m, const float (&p)[3], float (&q)[3])
 // taken largest first; one whose place lies inside an object's first box (in that box's own space, grown by `grow`;
 // inside several: the one it sits deepest in) joins that object, else starts one. For the log: what each object has and lacks.
 struct ObjCar {
-    size_t body = 0;  // its first (largest) group: an index into the groups
+    size_t body = 0;                  // its first (largest) group: an index into the groups
+    float inv[3][3] = {}, t[3] = {};  // (its first box's inverse, made once: the joins test against it)
+    bool invOk = false;
     uint32_t parts = 0, draws = 0, bones = 0, oneInstance = 0, noShape = 0;
     float extent[3] = {};  // its first group's box, sorted smallest first (0: no bounds)
     float place[3] = {};   // its first group's world place
@@ -342,8 +344,10 @@ inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow =
         float best = 1e30f;  // (inside several boxes: the one it sits deepest in, by its box's half sizes)
         for (ObjCar& c : cars) {
             const ObjGroup& body = g[c.body];
+            if (body.hi[0] < body.lo[0] || !c.invOk) continue;
             float q[3];
-            if (body.hi[0] < body.lo[0] || !obj_to_local(body.world, p, q)) continue;
+            const float d[3] = {p[0] - c.t[0], p[1] - c.t[1], p[2] - c.t[2]};
+            for (int j = 0; j < 3; ++j) q[j] = d[0] * c.inv[0][j] + d[1] * c.inv[1][j] + d[2] * c.inv[2][j];
             bool inside = true;
             float depth = 0;
             for (int k = 0; k < 3; ++k) {
@@ -359,6 +363,13 @@ inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow =
             in->body = i;
             for (int k = 0; k < 3; ++k) in->extent[k] = x.hi[k] >= x.lo[k] ? x.hi[k] - x.lo[k] : 0, in->place[k] = p[k];
             std::sort(in->extent, in->extent + 3);
+            // (the inverse once: unit vectors through it give its rows)
+            float e[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            ObjMatrix noT = x.world;
+            noT.m[3][0] = noT.m[3][1] = noT.m[3][2] = 0;
+            in->invOk = true;
+            for (int r = 0; r < 3 && in->invOk; ++r) in->invOk = obj_to_local(noT, e[r], in->inv[r]);
+            for (int k = 0; k < 3; ++k) in->t[k] = x.world.m[3][k];
         }
         if (carOf) (*carOf)[i] = static_cast<size_t>(in - cars.data());
         ++in->parts, in->draws += x.draws, in->bones += x.bones, in->oneInstance += x.oneInstance;
@@ -404,9 +415,21 @@ struct ObjMesh {
     uint32_t lastMoved = 0;  // ... of the last one where world != prevWorld
     uint32_t spinSeen = 0;   // ... of the last one where it turned about its narrow axis (a wheel, a disc)
     uint64_t group = 0;      // its matrix group at that read-back (meshes drawn with one world)
-    uint64_t object = 0;     // its object (obj_cars) at that read-back: the group of its object's first box
+    uint64_t object = 0;     // its object at that read-back: its first box's mesh (0: none, or shared)
+    uint32_t occurrences = 0, worlds = 0;  // its draws in that read-back, and their distinct worlds
+    bool shared = false;  // drawn with several worlds (one car model several times): no object, a slot each
     bool bounds = false;
 };
+// A world's bits as a key (draws of one matrix group share them exactly).
+inline uint64_t obj_matrix_key(const float* m) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t u;
+        std::memcpy(&u, m + i, 4);
+        h = (h ^ u) * 1099511628211ull;
+    }
+    return h;
+}
 // Whether a part turned about its own narrowest axis between the frames (more than `minDeg` a frame, the turn's axis
 // within 25 degrees of it), round about that axis: a wheel or a disc spinning, told by its motion. `lo`/`hi` its
 // bounds. (A wheel's turn a frame aliases past 180 degrees at speed; any frame seen spinning keeps it a cylinder for
@@ -437,6 +460,104 @@ inline bool obj_spins(const ObjMatrix& now, const ObjMatrix& before, const float
     const float s1 = hi[(k + 1) % 3] - lo[(k + 1) % 3], s2 = hi[(k + 2) % 3] - lo[(k + 2) % 3];
     if (std::fabs(s1 - s2) > 0.2f * std::max(s1, s2)) return false;
     return n > 1e-6f && std::fabs(ax[k]) / n > 0.906f;  // (cos 25 degrees)
+}
+// A read-back learnt: each mesh's bounds, place, world and motion; the moving draws' matrix groups (by their world's
+// bits, hashed) joined into objects (obj_cars); a mesh drawn with several worlds marked shared (its slots each their
+// own object: one car model several times); repeats of one world (other passes) counted. Returns the groups found.
+struct ObjLearnt {
+    size_t groups = 0, objects = 0, shared = 0;
+};
+inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<uint64_t>& mesh, uint32_t stamp,
+                           std::unordered_map<uint64_t, ObjMesh>& meshes) {
+    ObjLearnt out;
+    std::unordered_map<uint64_t, size_t> gi;
+    std::vector<ObjGroup> g;
+    std::vector<int> groupOf(draws.size(), -1);
+    std::vector<uint64_t> keyOf(draws.size(), 0);
+    std::vector<ObjBlock> blocks(draws.size());
+    for (size_t i = 0; i < draws.size(); ++i) {
+        if (!draws[i].landed) continue;
+        const ObjBlock& k = blocks[i] = obj_block(draws[i].f);
+        keyOf[i] = obj_matrix_key(draws[i].f);
+        if (!k.orientation || !obj_moving(k)) continue;
+        auto it = gi.find(keyOf[i]);
+        if (it == gi.end()) {
+            it = gi.emplace(keyOf[i], g.size()).first;
+            g.push_back({});
+            g.back().world = k.world, g.back().prev = k.prev;
+            g.back().moved = obj_moved(k.world, k.prev), g.back().turned = obj_turned_deg(k.world, k.prev);
+        }
+        ObjGroup& x = g[it->second];
+        groupOf[i] = static_cast<int>(it->second);
+        ++x.draws, x.bones += k.bones ? 1 : 0, x.oneInstance += draws[i].instances == 1 ? 1 : 0;
+        if (k.boundsOk)
+            for (int c = 0; c < 3; ++c)
+                x.lo[c] = std::min(x.lo[c], k.boundsMin[c]), x.hi[c] = std::max(x.hi[c], k.boundsMax[c]);
+        else
+            ++x.noShape;
+    }
+    // (the groups largest first, as obj_cars takes them)
+    std::vector<size_t> order(g.size()), rank(g.size());
+    for (size_t i = 0; i < g.size(); ++i) order[i] = i;
+    const auto vol = [&](size_t i) {
+        float v = 1;
+        for (int k = 0; k < 3; ++k) v *= g[i].hi[k] >= g[i].lo[k] ? g[i].hi[k] - g[i].lo[k] : 0;
+        return v;
+    };
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b2) { return vol(a) > vol(b2); });
+    std::vector<ObjGroup> sorted(g.size());
+    for (size_t r = 0; r < order.size(); ++r) sorted[r] = g[order[r]], rank[order[r]] = r;
+    std::vector<size_t> carOf;
+    const std::vector<ObjCar> cars = obj_cars(sorted, 0.3f, &carOf);
+    // (each mesh's draws and distinct worlds in this read-back)
+    struct Seen {
+        uint32_t draws = 0, worlds = 0;
+    };
+    std::unordered_map<uint64_t, Seen> seen;
+    seen.reserve(draws.size());
+    {  // (mesh, world) pairs sorted: each mesh's draws and distinct worlds
+        std::vector<std::pair<uint64_t, uint64_t>> mw;
+        mw.reserve(draws.size());
+        for (size_t i = 0; i < draws.size(); ++i)
+            if (draws[i].landed) mw.push_back({mesh[i], keyOf[i]});
+        std::sort(mw.begin(), mw.end());
+        for (size_t i = 0; i < mw.size(); ++i) {
+            Seen& s = seen[mw[i].first];
+            ++s.draws;
+            if (i == 0 || mw[i] != mw[i - 1]) ++s.worlds;
+        }
+    }
+    // (an object's id: its first box's mesh, when that mesh isn't shared)
+    std::vector<uint64_t> carId(cars.size(), 0);
+    for (size_t i = 0; i < draws.size(); ++i)
+        if (groupOf[i] >= 0) {
+            const size_t r = rank[static_cast<size_t>(groupOf[i])], c = carOf[r];
+            if (cars[c].body == r && !carId[c] && seen[mesh[i]].worlds == 1) carId[c] = mesh[i];
+        }
+    for (size_t i = 0; i < draws.size(); ++i) {
+        if (!draws[i].landed) continue;
+        const ObjBlock& k = blocks[i];
+        if (!k.boundsOk || !k.orientation) continue;
+        ObjMesh& m = meshes[mesh[i]];
+        std::memcpy(m.lo, k.boundsMin, sizeof(m.lo)), std::memcpy(m.hi, k.boundsMax, sizeof(m.hi));
+        m.bounds = true;
+        for (int c = 0; c < 3; ++c) m.place[c] = k.world.m[3][c];
+        m.world = k.world;
+        m.lastSeen = stamp;
+        const Seen& s = seen[mesh[i]];
+        m.occurrences = s.draws, m.worlds = s.worlds, m.shared = m.worlds > 1;
+        m.group = mesh[i], m.object = 0;
+        if (groupOf[i] < 0) continue;
+        m.lastMoved = stamp;  // (our own car's parts too: their true motion against the camera)
+        if (obj_spins(k.world, k.prev, m.lo, m.hi)) m.spinSeen = stamp;
+        if (!m.shared) {
+            const size_t r = rank[static_cast<size_t>(groupOf[i])];
+            m.group = keyOf[i], m.object = carId[carOf[r]];
+        }
+    }
+    out.groups = g.size(), out.objects = cars.size();
+    for (const auto& s : seen) out.shared += s.second.worlds > 1 ? 1 : 0;
+    return out;
 }
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen
 // spinning about it (`spins`), its radius enclosing the round outline (the larger of the other two half sizes) and
@@ -519,10 +640,17 @@ struct ObjPlan {
     std::vector<ObjPlanVolume> v;
     uint32_t objects = 0, inView = 0, perPart = 0, perPartDraws = 0, perGroup = 0, groups = 0, perObject = 0;
     uint32_t leftOut = 0, leftOutDraws = 0;
+    uint32_t repeats = 0, inCockpit = 0, levelChanges = 0;  // (other passes' repeats, nearer than the cockpit)
+};
+// What a plan keeps of an object for the next frames (its level held a while: no flipping between levels).
+struct ObjLevelMemo {
+    int level = 0;  // 1 per part, 2 per group, 3 one box
+    uint32_t since = 0;
 };
 inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered_map<uint64_t, ObjMesh>& meshes,
                         uint32_t now, uint32_t recent, const float (&camera)[3], const float (&forward)[3],
-                        uint32_t most, uint32_t perPart) {
+                        uint32_t most, uint32_t perPart, float cockpit = 0,
+                        std::unordered_map<uint64_t, ObjLevelMemo>* memo = nullptr, uint32_t hold = 15) {
     struct Obj {
         uint64_t id = 0;
         float score = 0;
@@ -530,13 +658,27 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
         std::vector<uint32_t> slots;
     };
     std::unordered_map<uint64_t, size_t> at;
+    std::unordered_map<uint64_t, uint32_t> taken;  // (a mesh's slots taken: no more than its distinct worlds)
     std::vector<Obj> objs;
+    uint32_t repeats = 0, inCockpit = 0;
     for (uint32_t i = 0; i < slots.size(); ++i) {
         const auto it = meshes.find(slots[i]);
         if (it == meshes.end() || !it->second.bounds || !it->second.lastMoved || now - it->second.lastMoved > recent)
             continue;
         const ObjMesh& m = it->second;
-        const uint64_t id = m.object ? m.object : slots[i];
+        if (m.worlds && taken[slots[i]]++ >= m.worlds) {  // (another pass drawing the same part again)
+            ++repeats;
+            continue;
+        }
+        if (cockpit > 0) {  // (the route's cockpit: nearer than it, the head's vectors)
+            float d2 = 0;
+            for (int k = 0; k < 3; ++k) d2 += (m.place[k] - camera[k]) * (m.place[k] - camera[k]);
+            if (d2 < cockpit * cockpit) {
+                ++inCockpit;
+                continue;
+            }
+        }
+        const uint64_t id = m.shared ? (0x8000000000000000ull | i) : m.object ? m.object : slots[i];
         auto o = at.find(id);
         if (o == at.end()) o = at.emplace(id, objs.size()).first, objs.push_back({}), objs.back().id = id;
         Obj& x = objs[o->second];
@@ -555,6 +697,7 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
     std::sort(objs.begin(), objs.end(), [](const Obj& a, const Obj& b) { return a.score > b.score; });
     ObjPlan p;
     p.objects = static_cast<uint32_t>(objs.size());
+    p.repeats = repeats, p.inCockpit = inCockpit;
     const auto meshOf = [&](uint32_t s) -> const ObjMesh& { return meshes.at(slots[s]); };
     for (const Obj& o : objs) {
         p.inView += o.inView ? 1 : 0;
@@ -575,7 +718,24 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
                 g->second.lo[k] = std::min(g->second.lo[k], m.lo[k]),
                 g->second.hi[k] = std::max(g->second.hi[k], m.hi[k]);
         }
-        if (o.slots.size() <= left && p.v.size() + o.slots.size() <= perPart) {
+        // (its level: the order's; a level held fewer than `hold` frames kept while it still fits)
+        int want = o.slots.size() <= left && p.v.size() + o.slots.size() <= perPart ? 1
+                   : groups.size() <= left && groups.size() > 1                     ? 2
+                   : left >= 1                                                      ? 3
+                                                                                    : 0;
+        if (memo) {
+            const auto m = memo->find(o.id);
+            if (m != memo->end() && now - m->second.since < hold && want && m->second.level != want) {
+                const int was = m->second.level;
+                const bool fits = was == 1   ? o.slots.size() <= left && p.v.size() + o.slots.size() <= perPart + 32
+                                  : was == 2 ? groups.size() <= left && groups.size() > 1
+                                             : left >= 1;
+                if (fits) want = was;
+            }
+            ObjLevelMemo& slot = (*memo)[o.id];
+            if (slot.level != want) p.levelChanges += slot.level ? 1 : 0, slot.level = want, slot.since = now;
+        }
+        if (want == 1) {
             for (uint32_t s : o.slots) {
                 const ObjMesh& m = meshOf(s);
                 ObjPlanVolume v;
@@ -584,10 +744,10 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
                 p.v.push_back(v);
             }
             ++p.perPart, p.perPartDraws += static_cast<uint32_t>(o.slots.size());
-        } else if (groups.size() <= left && groups.size() > 1) {
+        } else if (want == 2) {
             for (auto& g : groups) p.v.push_back(g.second);
             ++p.perGroup, p.groups += static_cast<uint32_t>(groups.size());
-        } else if (left >= 1) {
+        } else if (want == 3) {
             // (one box: every part's box into its largest group's space; that group's first draw this frame)
             size_t big = 0;
             float bigVol = -1;

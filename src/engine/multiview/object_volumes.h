@@ -47,11 +47,13 @@ struct VolCall {
     uint32_t nowOffset = 0, beforeOffset = 0, identityOffset = 0;
     ID3D12Fence* fence = nullptr;  // the route's fence and the value our list signals once it ran
     uint64_t fenceValue = 0;
+    float cockpitM = 0;    // the route's cockpit distance (its head-only pixels), metres
+    uint64_t roomGen = 0;  // the depth room's generation (the eyes' places read back for it)
 };
 bool vol_apply(const VolCall& c);
 // At the end of our list (after both eyes): this frame's blocks and the rows copied to a read-back of ours.
 void vol_after(ID3D12GraphicsCommandList* cl, uint32_t now, ID3D12Resource* rows, uint32_t rowsBytes,
-               uint32_t inverseRow, int offsetRow, int offsetComp);
+               uint32_t inverseRow, int offsetRow, int offsetComp, uint64_t roomGen);
 // After our list's submission on `q`: the read-back's fence.
 void vol_submitted(ID3D12CommandQueue* q, uint32_t now);
 
