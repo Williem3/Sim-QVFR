@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "engine/d3d12_volumes.h"
+#include "engine/multiview/logic_object_motion.h"
 
 namespace simqvfr::mv12 {
 
@@ -13,6 +14,7 @@ struct VolumesTestCounts {
     uint32_t readBacks = 0, picked = 0, slots = 0, taken = 0, drawn = 0, meshes = 0;
     uint32_t own = 0, retired = 0, released = 0, unprovenLists = 0, saidUnproven = 0;
     bool proven = false, held = false;
+    ObjPlan plan;  // (the last call's budget)
     const char* offWhy = nullptr;
 };
 VolumesTestCounts object_volumes_counts_for_tests();

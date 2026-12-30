@@ -38,6 +38,7 @@ constexpr uint32_t kVolLists = 32;    // the game's lists a frame whose submissi
 constexpr uint32_t kVolRing = 3;      // read-backs in flight
 constexpr uint32_t kVolRecent = 60;   // a mesh that moved within this many frames is a candidate
 constexpr uint32_t kVolMost = SQVFR_VECTORS_MAX_VOLUMES;
+constexpr uint32_t kVolPerPart = 160;  // the share of volumes given part by part to the objects largest on screen
 constexpr UINT64 kVolBlocksBytes = static_cast<UINT64>(kVolSlots) * kObjSlotBytes;
 constexpr UINT64 kVolRowsMost = 4096;  // the rows copied beside the blocks (the camera, the current block's check)
 
@@ -93,7 +94,9 @@ struct Vol {
     bool proven = false, columns = false, currentOk = false, currentSaid = false, spaceOk = false;
     uint32_t provenPairs = 0;
     float camera[3] = {};
-    float eyeAt[2][2] = {};  // each eye's place in the depth copy (its viewport offset, from the read-back rows)
+    float forward[3] = {0, 0, 1};
+    uint32_t planSaidAt = 0;  // (the budget's line: at most once every 300 frames)
+    float eyeAt[2][2] = {};   // each eye's place in the depth copy (its viewport offset, from the read-back rows)
     bool eyeKnown[2] = {};
     const char* offWhy = "not proven yet: the session's read-backs haven't shown the block's layout and prevWorld";
     const char* saidWhy = nullptr;
@@ -178,6 +181,18 @@ void check_rows(const float* slot, uint32_t inverseRow) {
     const float* r2 = slot + 4 + 4 * (inverseRow + 2);  // (the camera: (0, 0, 1, 0) through the inverse, row vectors)
     if (std::fabs(r2[3]) > 1e-12f)
         for (int k = 0; k < 3; ++k) vol.camera[k] = r2[k] / r2[3];
+    {  // (where it looks: the view's centre at half depth through the inverse, less the camera)
+        const float* r3 = slot + 4 + 4 * (inverseRow + 3);
+        float p[4];
+        for (int j = 0; j < 4; ++j) p[j] = 0.5f * r2[j] + r3[j];
+        if (std::fabs(p[3]) > 1e-12f) {
+            float f[3], n = 0;
+            for (int k = 0; k < 3; ++k) f[k] = p[k] / p[3] - vol.camera[k], n += f[k] * f[k];
+            n = std::sqrt(n);
+            if (n > 1e-6f && std::isfinite(n))
+                for (int k = 0; k < 3; ++k) vol.forward[k] = f[k] / n;
+        }
+    }
     const float* inv = slot + 4 + 4 * inverseRow;
     const float* cur = inv + 16;
     double worst = 0, pr[4][4] = {};
@@ -239,6 +254,11 @@ void take_back(VolBack& b) {
     const bool consecutive = vol.lastStamp && b.stamp == vol.lastStamp + 1;
     float camMoved[3];
     for (int k = 0; k < 3; ++k) camMoved[k] = vol.camera[k] - vol.lastCamera[k];
+    // (the moving draws' matrix groups and objects, as the recorder joins them: the budget's levels)
+    const std::vector<ObjGroup> groups = why ? std::vector<ObjGroup>{} : obj_groups(draws);
+    std::vector<size_t> carOf;
+    obj_cars(groups, 0.3f, &carOf);
+    const uint64_t tag = static_cast<uint64_t>(b.stamp) << 20;
     for (size_t i = 0; i < draws.size() && !why; ++i) {
         if (!draws[i].landed) continue;
         const ObjBlock k = obj_block(draws[i].f);
@@ -247,8 +267,17 @@ void take_back(VolBack& b) {
         std::memcpy(m.lo, k.boundsMin, sizeof(m.lo)), std::memcpy(m.hi, k.boundsMax, sizeof(m.hi));
         m.bounds = true;
         for (int c = 0; c < 3; ++c) m.place[c] = k.world.m[3][c];
+        m.world = k.world;
         m.lastSeen = b.stamp;
-        if (obj_moving(k)) m.lastMoved = b.stamp;  // (our own car's parts too: their true motion against the camera)
+        m.group = mesh[i], m.object = 0;
+        if (!obj_moving(k)) continue;
+        m.lastMoved = b.stamp;  // (our own car's parts too: their true motion against the camera)
+        if (obj_spins(k.world, k.prev, m.lo, m.hi)) m.spinSeen = b.stamp;
+        for (size_t g = 0; g < groups.size(); ++g)
+            if (obj_matrix_diff(groups[g].world, k.world) < 1e-6f) {
+                m.group = tag | (g + 1), m.object = tag | (carOf[g] + 1);
+                break;
+            }
     }
     if (!why && consecutive) {  // (prevWorld and the space checked against the frame before's read-back)
         const ObjPrevVerdict v = obj_prev_verdict(vol.lastDraws, draws);
@@ -453,20 +482,30 @@ bool vol_apply(const VolCall& c) {
     std::vector<uint64_t> meshes(f.mesh, f.mesh + slots);
     for (uint32_t s = 0; s < slots; ++s)
         if (!listOk[f.listOf[s]]) meshes[s] = 0;  // (no mesh: never picked)
-    const std::vector<uint32_t> pick = obj_pick(meshes, vol.meshes, c.now, kVolRecent, vol.camera, kVolMost);
+    const ObjPlan plan =
+        obj_plan(meshes, vol.meshes, c.now, kVolRecent, vol.camera, vol.forward, kVolMost, kVolPerPart);
     vol.volumes.clear();
-    for (uint32_t s : pick) {
-        const ObjMesh& m = vol.meshes[meshes[s]];
-        const ObjVolumeShape shape = obj_volume_shape(m.lo, m.hi);
+    for (const ObjPlanVolume& pv : plan.v) {
+        const ObjVolumeShape shape = obj_volume_shape(pv.lo, pv.hi, pv.spins);
         SqvfrVectorsVolume v{};
         v.size = sizeof(SqvfrVectorsVolume);
         v.shape = shape.shape;
-        v.group = static_cast<uint32_t>(meshes[s]);
+        v.group = static_cast<uint32_t>(meshes[pv.slot]);
         std::memcpy(v.centre, shape.centre, sizeof(v.centre));
         std::memcpy(v.extents, shape.extents, sizeof(v.extents));
         std::memcpy(v.axis, shape.axis, sizeof(v.axis));
-        v.matrix = s + 1;
+        v.matrix = pv.slot + 1;
         vol.volumes.push_back(v);
+    }
+    vol.counts.plan = plan;
+    if (c.eye == 0 && plan.objects && (!vol.planSaidAt || c.now - vol.planSaidAt >= 300)) {
+        vol.planSaidAt = c.now;
+        logf(
+            "d3d12 multiview: object motion: volumes %zu of %u: moving objects %u (in view %u, by size on screen): a "
+            "volume per part for %u (%u draws), per matrix group for %u (%u groups), one box for %u, left out %u "
+            "(%u draws)",
+            plan.v.size(), kVolMost, plan.objects, plan.inView, plan.perPart, plan.perPartDraws, plan.perGroup,
+            plan.groups, plan.perObject, plan.leftOut, plan.leftOutDraws);
     }
     vol.counts.picked = static_cast<uint32_t>(vol.volumes.size());
     vol.counts.slots = slots;

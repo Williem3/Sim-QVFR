@@ -160,9 +160,9 @@ void cars() {
     uint32_t parts[3], objects = 0, skinned = 0;
     run(0.3f, parts, objects, skinned);
     gate("objects", objects == 3 && parts[0] == 13 && parts[1] == 10 && parts[2] == 5 && skinned == 1,
-         "a formula-like car, a GT, an SUV beside it (their grown boxes overlapping): objects " + std::to_string(objects) + ", parts " +
-             std::to_string(parts[0]) + "/13, " + std::to_string(parts[1]) + "/10, " + std::to_string(parts[2]) +
-             "/5, skinned " + std::to_string(skinned));
+         "a formula-like car, a GT, an SUV beside it (their grown boxes overlapping): objects " +
+             std::to_string(objects) + ", parts " + std::to_string(parts[0]) + "/13, " + std::to_string(parts[1]) +
+             "/10, " + std::to_string(parts[2]) + "/5, skinned " + std::to_string(skinned));
     run(0.0f, parts, objects, skinned);  // (no margin: the open wheels outside the tub start objects of their own)
     control("objects", objects != 3,
             "boxes not grown: objects " + std::to_string(objects) + " (the open wheels alone)");
@@ -560,7 +560,82 @@ void recorder() {
 
 // ---- B: the moving draws as volumes (the volumes' entry handed by the test: what it is given is checked)
 
+// A part's world turning by `deg` a frame about its own local axis `axis` (0 x, 1 y, 2 z), at x along the road.
+mv::ObjMatrix turned(float deg, int axis, float x) {
+    const float r = deg * 0.01745329f, c = std::cos(r), s = std::sin(r);
+    mv::ObjMatrix m;
+    for (int i = 0; i < 4; ++i) m.m[i][i] = 1;
+    const int a = (axis + 1) % 3, bb = (axis + 2) % 3;
+    m.m[a][a] = c, m.m[a][bb] = s, m.m[bb][a] = -s, m.m[bb][bb] = c;
+    m.m[3][0] = x;
+    return m;
+}
+
+void spin_and_budget() {
+    // A wheel (its narrow axis x) spinning 10 degrees a frame about it: spins; control: the same wheel steered 10
+    // degrees about its upright axis, and a body turning, don't.
+    const float wlo[3] = {-0.15f, -0.33f, -0.33f}, whi[3] = {0.15f, 0.33f, 0.33f};
+    const float blo[3] = {-1, 0, -2.3f}, bhi[3] = {1, 1.25f, 2.3f};
+    const bool spin = mv::obj_spins(turned(10, 0, 0), turned(0, 0, 0), wlo, whi);
+    gate("volume_spin", spin,
+         std::string("a wheel turning 10 deg a frame about its axle: spinning ") + (spin ? "yes" : "no"));
+    const bool steer = mv::obj_spins(turned(10, 1, 0), turned(0, 1, 0), wlo, whi);
+    const bool body = mv::obj_spins(turned(10, 1, 0), turned(0, 1, 0), blo, bhi);
+    control("volume_spin", !steer && !body,
+            std::string("steered 10 deg (upright axis): ") + (steer ? "spinning" : "not") +
+                "; a body turning: " + (body ? "spinning" : "not"));
+    // Shapes: a spinning wheel a cylinder whose radius holds its round outline; anything not seen spinning a box that
+    // holds its corners. Control: a disc-like plate (not spinning) taken as a cylinder would lose its corners.
+    const mv::ObjVolumeShape cyl = mv::obj_volume_shape(wlo, whi, true), plate = mv::obj_volume_shape(wlo, whi, false);
+    gate("volume_shape_spin",
+         cyl.shape == SQVFR_VOLUME_CYLINDER && cyl.extents[0] >= 0.33f && cyl.axis[0] == 1 &&
+             plate.shape == SQVFR_VOLUME_BOX && plate.extents[1] >= 0.33f && plate.extents[2] >= 0.33f,
+         "spinning: cylinder radius " + std::to_string(cyl.extents[0]) + "; not spinning: box " +
+             std::to_string(plate.extents[1]) + " x " + std::to_string(plate.extents[2]));
+    const float corner = std::sqrt(0.33f * 0.33f * 2);
+    control("volume_shape_spin", cyl.extents[0] < corner,
+            "a square plate's corner at " + std::to_string(corner) + " m lies outside a cylinder of radius " +
+                std::to_string(cyl.extents[0]) + " (so a plate not seen spinning keeps its box)");
+    // The budget: 30 cars of 30 parts (3 matrix groups each: a body, wheels, the rest) spread ahead of and behind us.
+    // Every car gets a volume; the nearest on screen part by part; total within 256. A car 60 m ahead before one 20 m
+    // behind. Control: part by part only (the old order) leaves cars without any.
+    std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+    std::vector<uint64_t> slots;
+    for (uint32_t car = 0; car < 30; ++car) {
+        const float z = car == 0 ? 60.0f : car == 1 ? -20.0f : 8.0f + 6.0f * static_cast<float>(car);
+        for (uint32_t part = 0; part < 30; ++part) {
+            mv::ObjMesh m;
+            m.bounds = true, m.lastMoved = m.lastSeen = 100;
+            for (int k = 0; k < 3; ++k) m.lo[k] = -0.3f, m.hi[k] = 0.3f;
+            if (part == 0) m.lo[0] = -1, m.hi[0] = 1, m.lo[2] = -2.3f, m.hi[2] = 2.3f;
+            m.place[0] = 3.0f * static_cast<float>(car % 3), m.place[2] = z;
+            m.world.m[0][0] = m.world.m[1][1] = m.world.m[2][2] = m.world.m[3][3] = 1;
+            m.world.m[3][0] = m.place[0], m.world.m[3][2] = z;
+            m.group = 1000ull * car + (part == 0 ? 0 : part < 5 ? 1 : 2), m.object = 1 + car;
+            const uint64_t key = 100000ull * car + part;
+            meshes[key] = m, slots.push_back(key);
+        }
+    }
+    const float cam[3] = {}, fwd[3] = {0, 0, 1};
+    const mv::ObjPlan plan = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
+    bool aheadFirst = !plan.v.empty() && meshes.at(slots[plan.v[0].slot]).object == 1;
+    gate("volume_budget",
+         plan.v.size() <= 256 && plan.leftOut == 0 && plan.objects == 30 && plan.perPart > 0 && aheadFirst,
+         "30 cars x 30 parts: volumes " + std::to_string(plan.v.size()) + ", per part " + std::to_string(plan.perPart) +
+             " cars (" + std::to_string(plan.perPartDraws) + " draws), per group " + std::to_string(plan.perGroup) +
+             " (" + std::to_string(plan.groups) + "), one box " + std::to_string(plan.perObject) + ", left out " +
+             std::to_string(plan.leftOut) + "; the car 60 m ahead first " + (aheadFirst ? "yes" : "no"));
+    const mv::ObjPlan flat = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 256);
+    const std::vector<uint32_t> perDraw = mv::obj_pick(slots, meshes, 101, 60, cam, 256);
+    std::unordered_map<uint64_t, int> carsIn;
+    for (uint32_t s : perDraw) carsIn[meshes.at(slots[s]).object] = 1;
+    control("volume_budget", carsIn.size() < 30,
+            "a volume per draw only, 256 of them: cars with any " + std::to_string(carsIn.size()) +
+                " of 30 (the plan " + "with no part share left out " + std::to_string(flat.leftOut) + ")");
+}
+
 void volume_rules() {
+    spin_and_budget();
     // A wheel's bounds: a cylinder about its narrow axis; a body's: a box. Control: a 10 m block is no wheel.
     const float wlo[3] = {-0.33f, -0.33f, -0.12f}, whi[3] = {0.33f, 0.33f, 0.12f};
     const float blo[3] = {-1.0f, -0.65f, -2.3f}, bhi[3] = {1.0f, 0.65f, 2.3f};
