@@ -159,7 +159,10 @@ struct Gpu {
     uint64_t value = 0;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12Resource> up, ib;
+    ComPtr<ID3D12Resource> up, ib, rt;
+    ComPtr<ID3D12DescriptorHeap> rtv;
+    ComPtr<ID3D12CommandAllocator> bundleAl;
+    ComPtr<ID3D12GraphicsCommandList> bundle;
     uint8_t* mapped = nullptr;
     void wait() {
         q->Signal(fence.Get(), ++value);
@@ -228,13 +231,33 @@ bool make(Gpu& g) {
     const uint16_t idx[3] = {0, 1, 2};
     std::memcpy(m, idx, sizeof(idx));
     g.ib->Unmap(0, nullptr);
+    // (a target for the render pass's draws, a bundle's allocator)
+    const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                 0,
+                                 16,
+                                 16,
+                                 1,
+                                 1,
+                                 DXGI_FORMAT_R8G8B8A8_UNORM,
+                                 {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    if (FAILED(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              nullptr, IID_PPV_ARGS(&g.rt))) ||
+        FAILED(g.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.rtv))) ||
+        FAILED(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&g.bundleAl))))
+        return std::puts("     the render pass's target, the bundle's allocator"), false;
+    g.dev->CreateRenderTargetView(g.rt.Get(), nullptr, g.rtv->GetCPUDescriptorHandleForHeapStart());
     return true;
 }
 
 // Frame f: `n` objects' blocks written (the first `moving` driving), one draw each with its root-2 block, submitted,
 // the layer's end of frame. Returns the CPU time of recording the draws (us).
-void (*frameEnd)(Gpu&) = nullptr;  // (the volumes' test: our own list at the frame's end)
-bool distinctMeshes = false;       // (each draw its own base vertex: its own mesh)
+void (*frameEnd)(Gpu&) = nullptr;    // (the volumes' test: our own list at the frame's end)
+bool distinctMeshes = false;         // (each draw its own base vertex: its own mesh)
+int passDraws = 0, bundleDraws = 0;  // (the last draws inside a render pass, the ones before them in a bundle)
 
 double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     const size_t base = static_cast<size_t>(f % 2) * 2048 * 256;
@@ -253,9 +276,43 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     g.l->SetGraphicsRootConstantBufferView(0, va + (3ull << 20));
     g.l->SetGraphicsRootConstantBufferView(1, va + (3ull << 20) + 256);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+    for (; i < n - passDraws - bundleDraws; ++i) {
         g.l->SetGraphicsRootConstantBufferView(2, va + base + static_cast<UINT64>(i) * 256);
         g.l->DrawIndexedInstanced(3, i == 0 ? 1 : 2, 0, distinctMeshes ? i : 0, 0);  // (draw 0 tyre-like)
+    }
+    if (bundleDraws) {  // (draws in a bundle: a replay would write later)
+        g.bundleAl->Reset();
+        g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, g.bundleAl.Get(), g.pso.Get(),
+                                 IID_PPV_ARGS(g.bundle.ReleaseAndGetAddressOf()));
+        g.bundle->SetGraphicsRootSignature(g.root.Get());
+        g.bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g.bundle->IASetIndexBuffer(&iv);
+        g.bundle->SetGraphicsRootConstantBufferView(0, va + (3ull << 20));
+        g.bundle->SetGraphicsRootConstantBufferView(1, va + (3ull << 20) + 256);
+        const int end = std::min(n, i + bundleDraws);
+        for (int k = i; k < end; ++k) {
+            g.bundle->SetGraphicsRootConstantBufferView(2, va + base + static_cast<UINT64>(k) * 256);
+            g.bundle->DrawIndexedInstanced(3, 2, 0, distinctMeshes ? k : 0, 0);
+        }
+        g.bundle->Close();
+        g.l->ExecuteBundle(g.bundle.Get());
+        i = end;
+    }
+    if (passDraws) {  // (draws inside a render pass, last in the list: never a copy of ours there; the service takes a pass
+                      // as running to its list's end where EndRenderPass isn't followed)
+        ComPtr<ID3D12GraphicsCommandList4> l4;
+        g.l.As(&l4);
+        D3D12_RENDER_PASS_RENDER_TARGET_DESC rt{};
+        rt.cpuDescriptor = g.rtv->GetCPUDescriptorHandleForHeapStart();
+        rt.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+        rt.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+        l4->BeginRenderPass(1, &rt, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+        for (; i < n; ++i) {
+            g.l->SetGraphicsRootConstantBufferView(2, va + base + static_cast<UINT64>(i) * 256);
+            g.l->DrawIndexedInstanced(3, 2, 0, distinctMeshes ? i : 0, 0);
+        }
+        l4->EndRenderPass();
     }
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     g.l->Close();
@@ -322,6 +379,47 @@ void recorder() {
                 " moving, taken as the frame "
                 "before's " +
                 std::to_string(late.movingPrevIsBefore));
+    // Draws in a render pass and a bundle: none copied, each counted; control: the direct draws beside them copied.
+    passDraws = 100, bundleDraws = 100;
+    mv::object_motion_every_for_tests(true);
+    mv::ObjectMotionTestResult in{};
+    for (int k = 0; k < 30 && in.pairs < 3; ++k, ++f) {
+        frame(g, f, kN, kMoving);
+        in = mv::object_motion_last_for_tests();
+    }
+    passDraws = bundleDraws = 0;
+    gate("recorder_refused", in.pairs == 3 && in.slots[1] == kN - 200 && in.landed[1] == kN - 200,
+         "a bundle's 100 draws and a render pass's 100: copied " + std::to_string(in.slots[1] - (kN - 200)) +
+             " (the direct draws " + std::to_string(kN - 200) + " copied, " + std::to_string(in.landed[1]) +
+             " landed); refused as seen by the hook: render pass " + std::to_string(in.inPass) + ", bundle " +
+             std::to_string(in.inBundle));
+    // Control: the same 200 draws recorded directly are copied (the count above would see them).
+    mv::object_motion_every_for_tests(true);
+    mv::ObjectMotionTestResult direct{};
+    for (int k = 0; k < 30 && direct.pairs < 4; ++k, ++f) {
+        frame(g, f, kN, kMoving);
+        direct = mv::object_motion_last_for_tests();
+    }
+    control(
+        "recorder_refused", direct.pairs == 4 && direct.slots[1] != kN - 200,
+        "the same draws recorded directly: copied " + std::to_string(direct.slots[1]) + " of " + std::to_string(kN));
+    // The key off and on inside a pair: the read-backs lists may still write are retired, not reused.
+    mv::object_motion_every_for_tests(true);
+    for (int k = 0; k < 6 && !mv::object_motion_armed_for_tests(); ++k, ++f) frame(g, f, kN, kMoving);
+    const uint32_t retiredBefore = mv::object_motion_last_for_tests().retired;
+    frame(g, f++, kN, kMoving);  // (the pair's first frame recorded, its read-back armed)
+    mv::set_object_motion_log(false);
+    mv::set_object_motion_log(true);  // (a fresh budget: the next pair analysed is its first)
+    mv::ObjectMotionTestResult again{};
+    for (int k = 0; k < 30 && again.pairs != 1; ++k, ++f) {
+        frame(g, f, kN, kMoving);
+        again = mv::object_motion_last_for_tests();
+    }
+    gate("recorder_rearm",
+         again.pairs == 1 && again.retired > retiredBefore && !again.layoutWhy && again.movingPrevIsBefore == kMoving,
+         "switched off and on inside a pair: read-backs retired " + std::to_string(again.retired - retiredBefore) +
+             ", the next pair " + (again.layoutWhy ? again.layoutWhy : "recognised") + ", prevWorld right " +
+             std::to_string(again.movingPrevIsBefore) + " of " + std::to_string(kMoving));
     mv::set_object_motion_log(false);
     volumes(g, f);
     const double perOff = off / 4 / kN, perArmed = armedFrames ? armed / armedFrames / kN : 0,
@@ -524,6 +622,8 @@ int SIM_QVFR_TEST_MAIN() {
     logic();
     volume_rules();
     recorder();
-    simqvfr::log_process_ending();  // (as the layer's DllMain marks it: the service's globals then go quietly)
+    // (the process's end marked, as the layer's DllMain marks it in a game: unmarked, the service's constants buffer
+    // let go by its global's destructor runs its sentinel into live eyes' buffer table, already destroyed)
+    simqvfr::log_process_ending();
     return test_result();
 }
