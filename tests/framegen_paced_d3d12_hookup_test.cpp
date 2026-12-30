@@ -1341,37 +1341,55 @@ bool automatic_step(int, int& work) {
 }
 // Automatic at the full rate when the headset's refresh changes (50 to 33 Hz): after the engine's fresh pace it starts
 // over at 2x, as the D3D11 engine (refresh_changed).
-void automatic_refresh() {
+// Automatic at the full rate when the headset's refresh changes (50 to 33 Hz): after the engine's fresh pace it starts
+// over at 2x, as the D3D11 engine (refresh_changed). Control: Automatic left as it was at the fresh pace.
+struct AutoRefresh {
+    bool fullBefore = false;
+    int after = -1;
+};
+AutoRefresh automatic_refresh_run(const fg::Faults& faults, Seen& seen) {
     Run r;
     r.frames = 900;
     r.automatic = true;
     r.gpuMs = 2.0;
-    int phase = 0, count = 0, after = -1;
-    bool fullBefore = false;
+    r.faults = faults;
+    int phase = 0, count = 0;
     uint64_t restartsAt = 0;
+    AutoRefresh out;
     r.each = [&](int, int&) {
         const bool two = fg::frames_per_game_frame() == 2;
         ++count;
         if (phase == 0 && two) {  // the picture's inputs there: 2x
             phase = 1, count = 0;
         } else if (phase == 1 && !two) {  // a light game: the full rate; now the change
-            fullBefore = true;
+            out.fullBefore = true;
             restartsAt = fg::refresh_restarts_for_tests();
             fakeXr->frames.set_period(kPeriod * 3 / 2);
             phase = 2, count = 0;
         } else if (phase == 2 && fg::refresh_restarts_for_tests() != restartsAt) {
-            after = fg::frames_per_game_frame();
+            out.after = fg::frames_per_game_frame();
             phase = 3, count = 0;
         } else if (phase == 3 && count > 5) {
             return false;
         }
         return count < 400;
     };
-    const Seen s = play(r);
+    seen = play(r);
     fakeXr->frames.set_period(kPeriod);
-    gate("automatic_refresh", !s.errors && !s.debug && fullBefore && after == 2,
-         "at the full rate before the change " + n(fullBefore) + "; after the fresh pace " + n(after) +
+    return out;
+}
+void automatic_refresh() {
+    Seen s;
+    const AutoRefresh a = automatic_refresh_run({}, s);
+    gate("automatic_refresh", !s.errors && !s.debug && a.fullBefore && a.after == 2,
+         "at the full rate before the change " + n(a.fullBefore) + "; after the fresh pace " + n(a.after) +
              " frames a game frame (2: started over at 2x)");
+    fg::Faults kept;
+    kept.automaticKept = true;
+    Seen k;
+    const AutoRefresh c = automatic_refresh_run(kept, k);
+    control("automatic_refresh", c.fullBefore && c.after == 1,
+            "Automatic left as it was at the fresh pace: after it " + n(c.after) + " frames a game frame");
 }
 
 Seen automatic_run(double gpuMs, int cap, const fg::Faults& faults = {}) {
@@ -1796,7 +1814,7 @@ int SIM_QVFR_TEST_MAIN() {
     within("bars_rule", 10, bars_rule);
     within("own_rate", 120, own_rate);
     within("automatic", 300, automatic);
-    within("automatic_refresh", 120, automatic_refresh);
+    within("automatic_refresh", 240, automatic_refresh);
     within("automatic_split", 240, automatic_split);
     within("overlay", 90, overlay);
     within("switch_live", 90, switch_live);

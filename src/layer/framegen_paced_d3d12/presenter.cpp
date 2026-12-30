@@ -7,6 +7,7 @@
 //
 // Ported from AMS2 QVFR (src/proxy/framegen.cpp), PolyForm Noncommercial License 1.0.0.
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
+#include <algorithm>
 #include <cmath>
 #include <iterator>
 
@@ -660,12 +661,19 @@ void refresh(Session& s, const Api& api, const XrFrameState& state, int64_t begu
             refresh_unconfirmed(lasting, before, hz);
         }
     }
-    // The picture's own slots (its eyes' places, a pause of the warp) carried over too.
+    // The picture's own slots (its eyes' places, a pause of the warp) carried over too. The eyes' places are found by
+    // slot % 8: each moved to its new slot's place (one shift for all: no two meet), so frames in flight keep their
+    // head drift.
     if (shift && !s.pictureBroken) {
         std::lock_guard lock(s.picture.m);
         if (s.picture.backoffUntil) s.picture.backoffUntil += shift;
-        for (SessionPicture::Eyes& e : s.picture.eyes)
-            if (e.slot) e.slot += shift;
+        decltype(s.picture.eyes) moved = {};  // (the ring's own size)
+        for (SessionPicture::Eyes& e : s.picture.eyes) {
+            if (!e.slot || e.slot + shift <= 0) continue;
+            e.slot += shift;
+            moved[e.slot % std::size(moved)] = e;
+        }
+        std::copy(std::begin(moved), std::end(moved), std::begin(s.picture.eyes));
     }
     const int64_t pickFrom = clock_ns();
     const bool taken = pick(s, slot, s.delay.pick_limit(begunNs, period, kPickShare));

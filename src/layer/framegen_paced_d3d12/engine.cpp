@@ -1026,7 +1026,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* info) {
     FramePtr gone;  // let go after g.m (its picture's leases: mv12's lock)
     std::lock_guard lock(g.m);
     // A refresh change since the slots were taken: the frame in the fresh pace's slots too.
-    if (const int64_t shift = s->shifted - shiftedAt; shift && !g.faults.endFrameShiftOff) shift_frame(f->at, shift);
+    if (const int64_t shift = s->shifted - shiftedAt; shift && !g.faults.endFrameShiftOff)
+        framegen_paced_d3d12::shift_frame(f->at, shift);
     g.realTime = f->at.time;
     g.pictureReady = ready;
     g.pictureBroken = excepted || warpBroken;
@@ -1113,10 +1114,10 @@ bool refresh_changed(Session& s, int64_t time, int64_t period, int64_t& shift) {
         s.pace = Pace{};
         s.pace.tick(time, period);
     } else {
-        shift = restart_pace(s.pace, time, period, s.lastDue, g.armed ? 2 : 1);
+        shift = framegen_paced_d3d12::restart_pace(s.pace, time, period, s.lastDue, g.armed ? 2 : 1);
     }
     s.shifted += shift;
-    const auto carry = [&](Pace::Frame& f) { shift_frame(f, shift); };
+    const auto carry = [&](Pace::Frame& f) { framegen_paced_d3d12::shift_frame(f, shift); };
     for (Session::Started& w : s.waited) carry(w.at);
     carry(s.in.at);
     const auto carry_frame = [&](Frame& f) {
@@ -1127,7 +1128,7 @@ bool refresh_changed(Session& s, int64_t time, int64_t period, int64_t& shift) {
     if (s.current) carry_frame(*s.current);
     if (s.lastDue) s.lastDue += shift;
     // Automatic keeps the same rule as the pace: it starts over at 2x with its settings, its threads' figures afresh.
-    g.automatic = Automatic{};
+    if (!g.faults.automaticKept) g.automatic = Automatic{};  // (the planted defect: left as it was)
     g.needWaitThread = g.needBeginThread = 0;
     g.waitWorkNs = g.waitCpuNs = g.waitHoldNs = g.gapNs = -1;
     g.belowPercent = g.headroomPercent = 0;
