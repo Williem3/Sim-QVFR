@@ -983,6 +983,7 @@ CallCost last_call_cost() {
 
 void frame_ended() {
     st().frames.fetch_add(1, std::memory_order_relaxed);
+    d3d12_volumes::frame_ended();  // (the D3D12 volumes' lifetimes count these frames)
 }
 
 int32_t make(const char* modId, void* context, const SqvfrVectorsView* in, SqvfrVectorsOut* out) {

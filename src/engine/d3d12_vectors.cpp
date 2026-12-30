@@ -1235,7 +1235,7 @@ int32_t make(const char* modId, void* cmdListPtr, const SqvfrVectorsView& in, Sq
 }
 
 uint64_t vram_bytes() {
-    const uint64_t volumes = d3d12_volumes::vram_bytes();  // (the moving volumes' objects, retired ones too)
+    const uint64_t volumes = d3d12_volumes::live_bytes();  // (the moving volumes' live objects: what a shed frees)
     std::lock_guard guard(gState.lock);
     return gState.totalBytes + volumes;
 }

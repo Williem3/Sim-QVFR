@@ -2071,15 +2071,19 @@ differs:
   volumes handed in a view struct of N bytes, built before the D3D12 volumes (1024 bytes): ignored on D3D12, as
   before (said once)`). Rebuild against this SDK to have them.
 - `context` must be a DIRECT list (the volumes are graphics work). Another type: none taken (`... volumes: the list
-  isn't a DIRECT list (type T): the volumes are graphics work: none taken`). The depth must be one sample and readable
-  (`... volumes: the depth can't be read (...)`), whatever state it rests in: from a state that writes (DEPTH_WRITE,
+  isn't a DIRECT list (type T): the volumes are graphics work: none taken`). The depth must be one sample and take a shader view: `R32_FLOAT` or a
+  typeless depth format (`R32_TYPELESS`, `R24G8_TYPELESS`, `R32G8X24_TYPELESS`, `R16_TYPELESS`); a typed depth format
+  (`D32_FLOAT`, `D24_UNORM_S8_UINT`, ...) takes none and is refused (`... volumes: the depth can't be read (...)`). It may
+  rest in any state: from a state that writes (DEPTH_WRITE,
   RENDER_TARGET, ...) the core makes a real transition to a shader resource and back.
 - `volumeBuffer` / `volumeBufferBefore` are `ID3D12Resource*` buffers (any heap but a readback one: a default buffer
   your own GPU copy fills, or an upload buffer), resting in `volumeBufferState` / `volumeBufferBeforeState`
   (`D3D12_RESOURCE_STATES`; 0: `D3D12_RESOURCE_STATE_COMMON`). The core copies their range on your list: a buffer in
   COMMON by D3D12's own promotion (no barrier, also when your list promoted it to other read states before), one in a
   state that allows copying from it, or an upload heap's, as it is; any other state by a barrier into `COPY_SOURCE` and
-  back. So they are back in the state you handed (said once per form: `vectors: <mod>: view V (<purpose>): volumes:
+  back. A buffer your list wrote earlier (a copy into it, a UAV write) isn't COMMON any more in that list: hand the state
+  it is in (`COPY_DEST`, `UNORDERED_ACCESS`, ...) or transition it yourself first; handing 0 for it is a state error the
+  debug layer reports. So they are back in the state you handed (said once per form: `vectors: <mod>: view V (<purpose>): volumes:
   D3D12: the matrices copied on the list from the volume buffer in state 0x<S> (<a barrier into COPY_SOURCE and back |
   no barrier | COMMON: promoted, no barrier | an upload heap's: no barrier>); the frame before's in state 0x<S> (...),
   from byte <offset>`: check the states there). Same layout, offset, stride and 1 MB cap as D3D11's. A game that hands
@@ -2099,8 +2103,10 @@ differs:
 - **No fence on your list, no wait, nothing let go early.** The core can't see when your list runs, so whatever the
   GPU may still read (a set's buffers, the copies, the rings of constants and descriptors, a depth target or pairing
   texture replaced when sizes change, everything at the memory guard's shed or the session's end) is let go or written
-  again only 8 core frames (xrEndFrame) after the last call that used it. A core frame counter that doesn't move keeps
-  them all: then, once the rings are full, a call is refused rather than overwrite them (`... volumes: the constants or
+  again only 8 core frames (xrEndFrame) after the last call that used it, checked at each call and at each frame's end.
+  Objects waiting unusually long are said once (`d3d12 vectors: N objects, X MB of the volumes retired more than 600
+  frames ago are still waiting on a fence or frames that haven't moved (...)`). A core frame counter that doesn't move
+  keeps them all: then, once the rings are full, a call is refused rather than overwrite them (`... volumes: the constants or
   descriptor ring would be overwritten while a call that may still be running reads it (...): none taken this call`).
   The late counts are copied into a readback buffer and read at a later call once the GPU has written all of it
   (`volumesLateCalls` says how old; a matrix of NaNs still gives its line: the readiness marks are values the shaders
@@ -2108,9 +2114,11 @@ differs:
   volume shaders are being made ...` line), then `d3d12 vectors: the volume shaders made on this device (compiled in N
   ms on a thread of their own)` and the self-test's `d3d12 vectors: the volume shaders' precise arithmetic
   holds|does not hold on this device ...`.
-- Memory, only once a call hands volumes that are taken (counted with the D3D12 vectors' own for the memory guard,
-  which sheds them too: `d3d12 vectors: the memory guard sheds: the volumes' objects retired ...`): per view and purpose
-  a 57 KB prep target, an 8 KB readback and, with cameras on the GPU, up to 16 camera copies of 16 KB; a 32-bit depth
+- Memory, only once a call hands volumes that are taken (what is live counted with the D3D12 vectors' own for the
+  memory guard, which sheds it too; what is only waiting to be let go isn't, so a shed again changes nothing: `d3d12
+  vectors: the memory guard sheds: the volumes' live objects (X MB) retired, let go once the GPU is done with them (Y MB
+  waiting now; ...)`): per view and purpose
+  a 57 KB prep target, an 8 KB readback and, with cameras on the GPU, up to 32 camera copies of 16 KB; a 32-bit depth
   per view size (4 kept); the sets (at most 64: an upload buffer of 64 KB each, more for many matrices; with matrices
   from a GPU buffer two default buffers of at least 16 KB); the pairing textures (4 KB each, up to 8 a set); 512 KB of
   constants; a 4095-descriptor shader-visible heap; the self-test's 4x1 target; and what is retired until let go. A view

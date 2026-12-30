@@ -25,7 +25,8 @@ struct Target {
     ID3D12Resource* motion = nullptr;
     uint32_t motionState = 0;  // D3D12_RESOURCE_STATES it rests in before and after the call
     // The core's frame counter (vectors::frame_ended, the layer's xrEndFrame) and the eyes' pose sample at the call:
-    // the frame before's rules (a gap, out of step, a second input in one frame) as D3D11's.
+    // the frame before's rules (a gap, out of step, a second input in one frame) as D3D11's. Lifetimes don't count by
+    // it: they count the core's own xrEndFrames (frame_ended below) and the fence.
     unsigned long long frame = 0, serial = 0;
     // The head's motion taken out (frame generation's vectors with the head removed), as the D3D11 path does it:
     // `headRel` inverse(head view now) x head view before, `headInv` inverse(head view now) (the tracking space), both
@@ -50,7 +51,9 @@ struct Target {
     uint32_t volumeOffsetBefore = kNone;
     // Optional: the fence the caller signals with `fenceValue` once this list's work is done. With it the core lets
     // go of what this call used (its sets, copies, rings, retired textures) once the fence has passed, besides the
-    // frames counted for calls without one; null: frames alone (kept 8 core frames after the last such call).
+    // frames counted for calls without one; null: frames alone (kept 8 core frames after the last such call). A value
+    // the fence has already reached (0, the default, among them) or UINT64_MAX counts by frames, said once; up to 8
+    // pending fences are kept, a ninth while none of them passed counts by frames (said).
     ID3D12Fence* fence = nullptr;
     uint64_t fenceValue = 0;
     static constexpr uint32_t kNone = 0xffffffffu;
@@ -60,7 +63,8 @@ struct Target {
 struct Result {
     int32_t taken = 0, skipped = 0, withBefore = 0;
     int32_t paired = -1, jumped = -1, unpaired = -1, noInverse = -1, lateCalls = -1, general = -1, throughParent = -1;
-    bool drawn = false;  // the proxy pass ran (false: the vectors are as handed)
+    bool drawn = false;    // the proxy pass ran (false: the vectors are as handed)
+    bool byFence = false;  // what it recorded is let go by Target::fence (false: by the core's frames)
 };
 
 // Applies `in`'s volumes (volumes, volumeCount, volumeFlags, volumeMaxMove, the matrices as numbers or in D3D12
@@ -83,8 +87,12 @@ bool apply(const char* mod, const SqvfrVectorsView& in, const Target& t, Result*
 // The volume shaders compiled (started now if not), waiting up to `ms` (the tests'; a game's first call starts it and
 // skips volumes until it is done).
 bool shaders_wait(unsigned ms);
-// The bytes the volumes hold (live and retired, not yet let go).
+// The bytes the volumes hold (live and retired, not yet let go), and of those the live ones (what a shed can free).
 uint64_t vram_bytes();
+uint64_t live_bytes();
+// The core's xrEndFrame (vectors::frame_ended): the frames retired objects and the rings count (not Target::frame),
+// and a sweep of what may go.
+void frame_ended();
 // The memory guard's shed, the session's end: everything retired (let go once the GPU is done with it).
 void shed_memory();
 void session_ended();
