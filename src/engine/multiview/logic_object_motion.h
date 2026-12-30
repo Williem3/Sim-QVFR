@@ -261,8 +261,15 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
         const ObjBlock b = obj_block(d.f);
         if (b.orientation == 0 || !obj_moving(b)) continue;
         ObjGroup* at = nullptr;
-        for (ObjGroup& x : g)
-            if (obj_matrix_diff(x.world, b.world) < 1e-6f) at = &x;
+        for (ObjGroup& x : g) {
+            if (std::fabs(x.world.m[3][0] - b.world.m[3][0]) > 1e-3f ||
+                std::fabs(x.world.m[3][2] - b.world.m[3][2]) > 1e-3f)
+                continue;  // (the place first: cheap)
+            if (obj_matrix_diff(x.world, b.world) < 1e-6f) {
+                at = &x;
+                break;
+            }
+        }
         if (!at) {
             g.push_back({});
             at = &g.back();
@@ -294,19 +301,22 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
     return g;
 }
 
-
 // A point through an affine row-vector matrix's inverse (p = q x M: q = (p - T) x inverse(R)); false: not invertible.
 inline bool obj_to_local(const ObjMatrix& m, const float (&p)[3], float (&q)[3]) {
-    const float(&r)[4][4] = m.m;
+    const float (&r)[4][4] = m.m;
     const float det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
                       r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
                       r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
     if (!std::isfinite(det) || std::fabs(det) < 1e-12f) return false;
     float inv[3][3];
-    inv[0][0] = (r[1][1] * r[2][2] - r[1][2] * r[2][1]) / det, inv[0][1] = (r[0][2] * r[2][1] - r[0][1] * r[2][2]) / det;
-    inv[0][2] = (r[0][1] * r[1][2] - r[0][2] * r[1][1]) / det, inv[1][0] = (r[1][2] * r[2][0] - r[1][0] * r[2][2]) / det;
-    inv[1][1] = (r[0][0] * r[2][2] - r[0][2] * r[2][0]) / det, inv[1][2] = (r[0][2] * r[1][0] - r[0][0] * r[1][2]) / det;
-    inv[2][0] = (r[1][0] * r[2][1] - r[1][1] * r[2][0]) / det, inv[2][1] = (r[0][1] * r[2][0] - r[0][0] * r[2][1]) / det;
+    inv[0][0] = (r[1][1] * r[2][2] - r[1][2] * r[2][1]) / det,
+    inv[0][1] = (r[0][2] * r[2][1] - r[0][1] * r[2][2]) / det;
+    inv[0][2] = (r[0][1] * r[1][2] - r[0][2] * r[1][1]) / det,
+    inv[1][0] = (r[1][2] * r[2][0] - r[1][0] * r[2][2]) / det;
+    inv[1][1] = (r[0][0] * r[2][2] - r[0][2] * r[2][0]) / det,
+    inv[1][2] = (r[0][2] * r[1][0] - r[0][0] * r[1][2]) / det;
+    inv[2][0] = (r[1][0] * r[2][1] - r[1][1] * r[2][0]) / det,
+    inv[2][1] = (r[0][1] * r[2][0] - r[0][0] * r[2][1]) / det;
     inv[2][2] = (r[0][0] * r[1][1] - r[0][1] * r[1][0]) / det;
     const float d[3] = {p[0] - r[3][0], p[1] - r[3][1], p[2] - r[3][2]};
     for (int j = 0; j < 3; ++j) q[j] = d[0] * inv[0][j] + d[1] * inv[1][j] + d[2] * inv[2][j];
@@ -368,9 +378,9 @@ inline uint64_t obj_mesh_key(uint64_t ibVa, uint32_t startIndex, uint32_t indice
 // What the read-backs taught about a mesh: its local bounds, where it was last and whether it moved lately.
 struct ObjMesh {
     float lo[3] = {}, hi[3] = {};
-    float place[3] = {};       // its world translation at its last read-back
-    uint32_t lastSeen = 0;     // the frame stamp of that read-back
-    uint32_t lastMoved = 0;    // ... of the last one where world != prevWorld
+    float place[3] = {};     // its world translation at its last read-back
+    uint32_t lastSeen = 0;   // the frame stamp of that read-back
+    uint32_t lastMoved = 0;  // ... of the last one where world != prevWorld
     bool bounds = false;
 };
 // A mesh's volume in its own space: a cylinder for a wheel (two extents a diameter alike, the axis along the third),
@@ -391,7 +401,7 @@ inline ObjVolumeShape obj_volume_shape(const float (&lo)[3], const float (&hi)[3
         v.shape = 3;
         v.axis[a] = 1;
         v.extents[0] = std::max(e[(a + 1) % 3], e[(a + 2) % 3]);  // radius
-        v.extents[1] = e[a];                                       // half its width along the axis
+        v.extents[1] = e[a];                                      // half its width along the axis
         return v;
     }
     for (int k = 0; k < 3; ++k) v.extents[k] = std::max(e[k], 0.01f);

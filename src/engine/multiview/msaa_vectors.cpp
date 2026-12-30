@@ -160,6 +160,7 @@ void mvv_reset_for(ID3D12Device* d) {
     mvv.copyRoom = nullptr, mvv.copyRoomGen = 0, mvv.copyW = 0, mvv.copyH = 0;
     mvv.copyStamp = mvv.copyN = mvv.copyEyes = 0;
     mvv.roomNow = nullptr, mvv.roomGen = 0, mvv.roomStamp = 0;
+    mvv.inverseRow = mvv.previousRow = -1;
     for (int i = 0; i < 2; ++i) mvv.setPending[i] = false, mvv.setRetire[i] = 0;
     mvvWatching.store(false);
     for (auto& l : mvv.lists) l = Mvv::Lst{};
@@ -662,10 +663,15 @@ void mvv_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds) {
     }
 }
 
-ComPtr<ID3D12Resource> mvv_rows_for_log(int& inverseRow) {
+ComPtr<ID3D12Resource> mvv_rows_for_log(int& inverseRow, uint32_t stamp) {
     std::lock_guard<std::mutex> lock(mvv.lock);
+    inverseRow = -1;
+    // (this device's rows, written by a resolve of this very frame: else an old frame's camera, or an old device's)
+    if (mvv.inverseRow < 0 || !mvv.rows || mvv.device != device.Get() || mvv.roomStamp != stamp ||
+        mvvResolved.load(std::memory_order_relaxed) != stamp)
+        return nullptr;
     inverseRow = mvv.inverseRow;
-    return mvv.inverseRow >= 0 ? mvv.rows : nullptr;
+    return mvv.rows;
 }
 
 void mvv_room_released(const void* r) {
