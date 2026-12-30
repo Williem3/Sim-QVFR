@@ -353,6 +353,7 @@ struct Run {
     // Wait on a fence a thread of the test's signals that long after the queue reached it); after its xrWaitFrame the
     // waiting thread first waits on the CPU for the frame before's GPU work, then works `simMs` before the frame begins.
     int chainGpuMs = 0, chainSimMs = 0;
+    int chainLag = 1;  // ... the GPU frame waited for: 1 the frame before, 2 the one before that (two in flight)
     // A game with a frame-rate limiter: after its xrEndFrame it waits for the next 1/`limitHz` step of its own clock,
     // then presents to a desktop window of its own (DXGI, sync interval 0).
     int limitHz = 0;
@@ -393,7 +394,8 @@ class SplitWait {
     // game thread a frame ahead of its renderer), and waits again once the rendering thread took that frame, so its
     // work and our hold on the rendering thread overlap.
     void start(XrSession session, int switchAt, bool afterEnd = false, int cpuMs = 0, int simMs = 0,
-               ID3D12Fence* gpuDone = nullptr) {
+               ID3D12Fence* gpuDone = nullptr, int lag = 1) {
+        lag_ = lag;
         session_ = session;
         afterEnd_ = afterEnd;
         cpuMs_ = cpuMs;
@@ -455,7 +457,7 @@ class SplitWait {
             XrFrameState st{XR_TYPE_FRAME_STATE};
             const XrResult r = runtime.WaitFrame(session_, nullptr, &st);
             if (gpuDone_) {  // the frame before's GPU work first (frame `asked_ - 1`: its done value), on the CPU
-                const uint64_t before = (uint64_t)std::max(0, asked_ - 1);
+                const uint64_t before = (uint64_t)std::max(0, asked_ - lag_);
                 if (gpuDone_->GetCompletedValue() < before) {
                     const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                     if (SUCCEEDED(gpuDone_->SetEventOnCompletion(before, e))) WaitForSingleObject(e, 2000);
@@ -490,6 +492,7 @@ class SplitWait {
     std::deque<std::thread> threads_;  // (under m_)
     int asked_ = 0, begun_ = 0, ended_ = 0, taken_ = 0, cpuMs_ = 0, simMs_ = 0;
     ID3D12Fence* gpuDone_ = nullptr;
+    int lag_ = 1;
     bool quit_ = false, afterEnd_ = false;
 };
 
@@ -846,7 +849,7 @@ Seen play(const Run& r) {
     SplitWait waiter;
     if (r.splitWait) {
         waiter.start(player.session(), r.switchWaitAt, r.waitAfterEnd, r.waitCpuMs, r.chainSimMs,
-                     gpuFrames ? gpuFrames->done.Get() : nullptr);
+                     gpuFrames ? gpuFrames->done.Get() : nullptr, r.chainLag);
         player.split = &waiter;
     }
     for (int k = 0; k < r.frames; ++k) {
@@ -1717,8 +1720,9 @@ std::string seconds_of(const std::string& log) {
     }
     return out;  // "fps/held ms" a second
 }
-Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames) {
+Run trace_run(int simMs, int gpuMs, int renderMs, int limitHz, int frames, int lag = 1) {
     Run r;
+    r.chainLag = lag;
     r.frames = frames;
     r.splitWait = true;
     r.waitAfterEnd = true;
@@ -1743,6 +1747,19 @@ void frame_trace() {
     GetEnvironmentVariableA("SQVFR_TRACE_SKIP", skipChain, sizeof(skipChain));
     fg::trace::set_launch_value(1);
     const Seen chain = std::strcmp(skipChain, "chain") == 0 ? Seen{} : play(trace_run(8, 15, 7, 0, 420));
+    // The same with two GPU frames in flight (the CPU waits for the frame before last): its seconds for the two states.
+    fg::trace::set_launch_value(1);
+    const Seen chain2 = std::strcmp(skipChain, "chain") == 0 ? Seen{} : play(trace_run(8, 15, 7, 0, 900, 2));
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: chain, two in flight, at 72 Hz, a second's fps / held in begin "
+        "ms: %s\n",
+        seconds_of(chain2.log).c_str());
+    std::printf(
+        "framegen_paced_d3d12_hookup frame trace: chain, two in flight: wait return to begin %.2f, the frame "
+        "before's GPU done to this begin %.2f ms\n",
+        mean_of(trace_values(chain2.log, "wait return to begin call ")),
+        mean_of(trace_values(chain2.log, "the frame before's GPU done to this begin ")));
+    std::fflush(stdout);
     std::printf("framegen_paced_d3d12_hookup frame trace: the chain's run done (errors %d)\n", chain.errors);
     std::fflush(stdout);
     // SQVFR_TRACE_SKIP=limiter or chain: that run left out (each judged on its own while one of them is looked at)

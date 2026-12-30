@@ -75,13 +75,17 @@ std::thread& thread = *new std::thread;  // (never destroyed: a joinable one at 
 std::atomic<bool> quit{false};
 HANDLE wake = nullptr;
 
+std::atomic<uint64_t> seenGame{0}, seenOther{0}, seenOutside{0};  // submissions the hook saw (said at the end)
+
 void STDMETHODCALLTYPE execute_hook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
+    if (recording.load(std::memory_order_relaxed)) ++(q == gameQueue ? seenGame : seenOther);
     if (recording.load(std::memory_order_relaxed) && q == gameQueue) {
         const int64_t now = clock_ns();
         uint64_t signal = 0;
         ID3D12Fence* f = nullptr;
         {
             std::lock_guard lock(m);
+            if (!open) ++seenOutside;
             if (open) {
                 if (!cur.firstSubmit) {
                     cur.firstSubmit = now;
@@ -309,6 +313,12 @@ void start(ID3D12Device* device, ID3D12CommandQueue* queue) {
 }
 
 void stop() {
+    if (launchValue && gameQueue)
+        logf(
+            "framegen paced d3d12: frame trace: the session's end: submissions seen on the game's queue %llu (%llu "
+            "outside xrBeginFrame..xrEndFrame), on other queues %llu",
+            (unsigned long long)seenGame.exchange(0), (unsigned long long)seenOutside.exchange(0),
+            (unsigned long long)seenOther.exchange(0));
     recording = false;
     quit = true;
     if (wake) SetEvent(wake);
