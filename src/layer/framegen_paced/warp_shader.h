@@ -30,7 +30,8 @@ cbuffer Warp : register(b0) {
     float4 area;          // xy the eye's corner in its texture (px), zw 1 / the texture's size
     float4 fturn0, fturn1, fturn2;  // the eye's frame -> the focus view's (rows)
 #ifdef SQVFR_PACED_D3D12
-    float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out)
+    float4 thin;  // x: bit 2 on (the D3D12 engine's framegen_paced_d3d12_thin; 1 was F1, taken out); y z: mismatch()'s
+                  // floor and least change, w 1: its values encoded (framegen_paced_d3d12_dark)
     float4 react;       // the reactive mask: x outer on, y focus on, z threshold, w bits (-1: by its value)
     float4 beforeArea;  // the frame before's eye kept (Picture Perfect): xy its corner, zw 1 / its size (0: none)
     float4 vecUnit;     // xy the outer view's vectors' texels per its pixel; z 1: the planted defect (the push alone);
@@ -626,6 +627,9 @@ float turned_ps(float4 pos : SV_Position) : SV_Target0 {
 // The colour check: 1 where frame N's content at x (its push f) does not look as it did where its vector says it stood
 // in the frame before: a shadow that keeps pace with its car, a reflection, a light changed. The luma before is taken
 // as its range over a texel each way, so detail that shimmers or moved by under a texel passes.
+#ifdef SQVFR_PACED_D3D12
+#define mismatch mismatch_d3d11  // (the D3D12 engine's own follows: its dark floor from the constants)
+#endif
 float mismatch(float2 x, float2 f) {
     if (hist.x <= 0) return 0;
     [branch] if (drift.w > 0) {
@@ -650,6 +654,40 @@ float mismatch(float2 x, float2 f) {
     float m = max(0, max(lo - now, now - hi)) / (max(now, hi) + 0.02);
     return smoothstep(hist.w, hist.w * 2, m) * smoothstep(0.5, 1.5, lf);
 }
+#ifdef SQVFR_PACED_D3D12
+#undef mismatch
+// The check in a perceptual scale whatever the eye's view (thin.w 1: the view hands linear light, an _SRGB or float
+// format, encoded by sRGB's curve, which keeps rising above 1 for HDR; 0: its values as they are, a gamma UNORM view or
+// the switch off), with the D3D12 engine's floor under its ratio (thin.y; the D3D11 warp's 0.02) and the least change it
+// counts (thin.z): a dark shadow that keeps pace with its car over a road that moves held as frame N drew it, a dark
+// picture's noise not. (recon: framegen/paced-d3d12-thin)
+float perceptual(float l) { return thin.w > 0 ? (l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055) : l; }
+float mismatch(float2 x, float2 f) {
+    if (hist.x <= 0) return 0;
+    [branch] if (drift.w > 0) {
+        float2 t = drift_at(tangents(x), distance_at(x));
+        f -= float2(t.x / (outTan.y - outTan.x), -t.y / (outTan.z - outTan.w)) * size.xy;
+    }
+    float lf = length(f);
+    if (lf < 0.5) return 0;
+    float2 uv = before_uv(x - f / (pushInfo.x < 0 ? min(pushInfo.x, -0.2) : max(pushInfo.x, 0.2)));
+    if (!inside(uv)) return 0;
+    float2 ht = 1.0 / hist.yz;
+    float b0 = histIn.SampleLevel(linearClamp, uv, 0);
+    float b1 = histIn.SampleLevel(linearClamp, uv + float2(ht.x, 0), 0);
+    float b2 = histIn.SampleLevel(linearClamp, uv - float2(ht.x, 0), 0);
+    float b3 = histIn.SampleLevel(linearClamp, uv + float2(0, ht.y), 0);
+    float b4 = histIn.SampleLevel(linearClamp, uv - float2(0, ht.y), 0);
+    float lo = min(b0, min(min(b1, b2), min(b3, b4))), hi = max(b0, max(max(b1, b2), max(b3, b4)));
+    lo = perceptual(lo * lo);
+    hi = perceptual(hi * hi);
+    float now = perceptual(0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
+                                   luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5)))));
+    float d = max(0, max(lo - now, now - hi));
+    float m = d > thin.z ? d / (max(now, hi) + thin.y) : 0;
+    return smoothstep(hist.w, hist.w * 2, m) * smoothstep(0.5, 1.5, lf);
+}
+#endif
 )hlsl"
     R"hlsl(// ---------------------------------------------------------------- the pixels' own motion
 

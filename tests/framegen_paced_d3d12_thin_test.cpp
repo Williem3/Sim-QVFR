@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -748,6 +749,155 @@ void time_on_off() {
 
 }  // namespace
 
+// ---------------------------------------------------------------- the colour check in the dark
+
+// framegen_paced_d3d12_dark on RGBA8 eyes read through a gamma UNORM view and an sRGB one (ACE's chains). A dark band
+// that keeps pace with the eye (a car's shadow, codes 2-4) over a textured road (codes 7-11) moving down 16 eye px a
+// frame, its vectors the road's. A dark patch of a road moving 48 px a frame with it (its vectors right): a ramp of
+// codes 20 down to 3 along the road (3 codes over the half frame it moves, under 1 over the colour check's reach), 2
+// codes darker in the frame before (a dark picture's temporal noise, where a 2-code change counts most). Drawn moved on half a frame, the frame before's
+// tone made first as in the engine.
+uint8_t road_code(int x, int y) {  // (a fixed texture: 7-11)
+    uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u;
+    h ^= h >> 13, h *= 0x5bd1e995u, h ^= h >> 15;
+    return (uint8_t)(7 + h % 5);
+}
+// The eye at `t` frames, the road moved t * drive: `band`: rows 100-140 shaded on screen; `patch`: the road's rows
+// 40-180 the ramp plus `flicker` codes.
+EyeData dark_eye(DXGI_FORMAT view, int t, bool band, bool patch, int flicker, int64_t time, float drive) {
+    ViewData v = make_view(
+        kViewW, kViewH, kTan, kTan, kNoJitter, [drive](float, float, float) { return Vec2{0, -drive / kScale}; },
+        [](float, float) { return 5.0f; });
+    std::vector<uint32_t> px;
+    for (uint32_t y = 0; y < kEyeH; ++y)
+        for (uint32_t x = 0; x < kEyeW; ++x) {
+            const int ry = (int)y - (int)(t * drive);  // (the road's own row)
+            int c = road_code((int)x, ry);
+            if (band && y >= 100 && y < 140) c = 2 + c % 3;
+            if (patch && ry >= 40 && ry < 180) c = 3 + (179 - ry) / 8 + flicker;
+            px.push_back((uint32_t)c * 0x010101u | 0xff000000u);
+        }
+    EyeData e = make_eye(kEyeW, kEyeH, kTan, std::vector<Pixel>{}, v);
+    e.colour = tex_of(kEyeW, kEyeH, view, px);
+    e.target = tex_of(kEyeW, kEyeH, view, std::vector<uint32_t>{});
+    e.view = view;
+    e.time = time, e.beforeTime = time - 1000;
+    return e;
+}
+// `now` moved on half a frame, `before`'s and its own tone made first; its RGBA8 bytes.
+std::vector<uint8_t> draw_dark(const EyeData& before, const EyeData& now) {
+    thinWarp.keep_before(false);
+    w12::set_thin_parts_for_tests(2);
+    const D3D12_RESOURCE_STATES rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ComPtr<ID3D12Resource> res[5];
+    const auto source = [&](const EyeData& e, int at) {
+        w12::EyeSource s = eye12_of(e);
+        res[at] = tex12(e.colour, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        s.colour = res[at].Get();
+        return s;
+    };
+    for (const EyeData* e : {&before, &now}) {
+        const w12::EyeSource s = source(*e, 0);
+        const uint64_t v = run12([&](ID3D12GraphicsCommandList* l) { thinWarp.prepare(l, 0, s, e->view); });
+        thinWarp.submitted(f12.Get(), v);
+    }
+    w12::EyeSource s = source(now, 1);
+    res[2] = tex12(now.outer.motion, D3D12_RESOURCE_FLAG_NONE, rest);
+    res[3] = tex12(now.outer.depth, D3D12_RESOURCE_FLAG_NONE, rest);
+    s.outer.motion = res[2].Get(), s.outer.depth = res[3].Get();
+    res[4] = tex12(now.target, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bool ok = false;
+    const uint64_t value =
+        run12([&](ID3D12GraphicsCommandList* l) { ok = thinWarp.draw(l, 0, s, res[4].Get(), now.view, 0.5f); });
+    thinWarp.submitted(f12.Get(), value);
+    return ok ? read12(res[4].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 4) : std::vector<uint8_t>{};
+}
+int code_at(const std::vector<uint8_t>& b, int x, int y) {
+    return b.size() >= (size_t)kEyeW * kEyeH * 4 ? b[((size_t)y * kEyeW + x) * 4 + 1] : -1000;
+}
+// The band's edge rows, where the road moved half a frame lands across it (the top 8 inside, the 8 below): pixels more
+// than 2 codes off frame N's own there (it holds the shadow where frame N drew it).
+int band_wrong(const EyeData& now, const std::vector<uint8_t>& out) {
+    const std::vector<uint8_t>& n = now.colour.bytes;
+    int wrong = 0;
+    for (int y = 100; y < 148; ++y) {
+        if (y >= 108 && y < 140) continue;
+        for (int x = 4; x < (int)kEyeW - 4; ++x) wrong += std::abs(code_at(out, x, y) - code_at(n, x, y)) > 2;
+    }
+    return wrong;
+}
+// The patch's darkest inner rows at frame N (codes 3-5): how far each pixel was held, 0 where it shows the road moved
+// on (24 px above) and 1 where frame N's own pixel, its mean.
+float patch_held(const EyeData& now, const std::vector<uint8_t>& out) {
+    const std::vector<uint8_t>& n = now.colour.bytes;
+    double held = 0;
+    int count = 0;
+    for (int y = 40 + 48 + 28; y < 40 + 48 + 140 - 2; ++y)  // (the patch's rows at frame N: 88-228)
+        for (int x = 4; x < (int)kEyeW - 4; ++x) {
+            const int here = code_at(n, x, y), from = code_at(n, x, y - 24);
+            if (here == from || here > 5) continue;
+            held += std::clamp((float)(code_at(out, x, y) - from) / (float)(here - from), 0.0f, 1.0f);
+            ++count;
+        }
+    return count ? (float)(held / count) : -1;
+}
+void dark_scenes() {
+    int64_t at = 9000000;
+    for (const DXGI_FORMAT view : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}) {
+        const char* vn = view == DXGI_FORMAT_R8G8B8A8_UNORM ? "unorm" : "srgb";
+        char what[400];
+        at += 10000;
+        const EyeData b0 = dark_eye(view, 0, true, false, 0, at, 16),
+                      b1 = dark_eye(view, 1, true, false, 0, at + 1000, 16);
+        w12::set_dark(false);
+        const int offWrong = band_wrong(b1, draw_dark(b0, b1));
+        w12::set_dark(true);
+        const int onWrong = band_wrong(b1, draw_dark(b0, b1));
+        w12::set_dark_encode_off_for_tests(true);
+        const int rawWrong = band_wrong(b1, draw_dark(b0, b1));
+        w12::set_dark_encode_off_for_tests(false);
+        const int errors = debug_errors();
+        const bool ok = onWrong * 2 <= offWrong && offWrong > 50 && errors == 0;
+        std::snprintf(what, sizeof(what),
+                      "%s gate dark_band_%s: the band's edge rows off frame N's shadow: on %d, off %d, on without the "
+                      "encode %d debug_errors=%d -> %s",
+                      kThinName, vn, onWrong, offWrong, rawWrong, errors, ok ? "PASS" : "CHECK");
+        check(ok, what);
+        std::snprintf(what, sizeof(what), "%s gate dark_band_%s control: the switch off %d -> %s", kThinName, vn,
+                      offWrong, offWrong > 2 * onWrong ? "FAIL as it must" : "CHECK (no worse off)");
+        check(offWrong > 2 * onWrong, what);
+        if (view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {  // (the review's fault: a linear view's values as they are)
+            std::snprintf(what, sizeof(what), "%s gate dark_band_srgb control: without the encode %d -> %s", kThinName,
+                          rawWrong, rawWrong > 2 * onWrong ? "FAIL as it must" : "CHECK (no worse without)");
+            check(rawWrong > 2 * onWrong, what);
+        }
+        at += 10000;
+        const EyeData p0 = dark_eye(view, 0, false, true, -2, at, 48),
+                      p1 = dark_eye(view, 1, false, true, 0, at + 1000, 48);
+        w12::set_dark(false);
+        const float offHeld = patch_held(p1, draw_dark(p0, p1));
+        w12::set_dark(true);
+        const float onHeld = patch_held(p1, draw_dark(p0, p1));
+        w12::set_dark_for_tests(0.005f, 0.004f);  // (a least change under the flicker's: the planted defect)
+        const float lowHeld = patch_held(p1, draw_dark(p0, p1));
+        w12::set_dark_for_tests(-1, -1);
+        w12::set_dark(false);
+        const int errors2 = debug_errors();
+        const bool ok2 = onHeld >= 0 && onHeld <= offHeld + 0.05f && errors2 == 0;
+        std::snprintf(
+            what, sizeof(what),
+            "%s gate dark_noise_%s: the moving patch held (0 moved, 1 frame N's own, mean): on %.3f, off %.3f "
+            "debug_errors=%d -> %s",
+            kThinName, vn, onHeld, offHeld, errors2, ok2 ? "PASS" : "CHECK");
+        check(ok2, what);
+        std::snprintf(
+            what, sizeof(what),
+            "%s gate dark_noise_%s control: a least change of 0.004 (under the flicker's 2 codes) holds %.3f -> %s",
+            kThinName, vn, lowHeld, lowHeld > onHeld + 0.1f ? "FAIL as it must" : "CHECK (holds no more)");
+        check(lowHeld > onHeld + 0.1f, what);
+    }
+}
+
 int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
@@ -821,6 +971,7 @@ int SIM_QVFR_TEST_MAIN() {
     drift.drift[0] = 0.2f;  // (about 9 px at the wall 3 m ahead: a misplaced read lands on another stripe)
     head_scene("drift", drift);
     keep_formats();
+    dark_scenes();
     printf(" a wire moving a few pixels\n");
     wire_scene();
     keep_cost();

@@ -49,6 +49,7 @@ struct PictureSettings {
     bool thin = true;                // framegen_paced_d3d12_thin (warp.h set_thin; live)
     bool reactive = true;            // framegen_paced_d3d12_reactive (warp.h set_reactive; live)
     bool fromBefore = true;          // framegen_paced_d3d12_from_before (warp.h set_from_before; live)
+    bool dark = false;               // framegen_paced_d3d12_dark (warp.h set_dark; live; off by default)
 };
 // The start's keys (framegen_paced_picture, framegen_paced_dump) and the live mode (FramegenMode as an int).
 PictureSettings picture_settings_of(const wchar_t* ini, int framegenMode);
