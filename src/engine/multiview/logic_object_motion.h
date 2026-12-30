@@ -95,12 +95,20 @@ inline float obj_matrix_diff(const ObjMatrix& a, const ObjMatrix& b) {
 inline bool obj_moving(const ObjBlock& b) {
     return obj_matrix_diff(b.world, b.prev) > 1e-5f;
 }
-// obj_moving(obj_block(f)) from the two matrices alone (no bounds, scale or fields made): the same answer. A world
-// equal to prevWorld bit for bit differs by nothing.
+// A block's world and prevWorld alone, as obj_block makes them (no bounds, scale or fields).
+struct ObjPose {
+    ObjMatrix world, prev;
+};
+inline ObjPose obj_pose(const float* f) {
+    const bool rows = obj_orientation(f) != 2;
+    return {obj_matrix(f, rows), obj_matrix(f + 16, rows)};
+}
+// obj_moving(obj_block(f)) from the two matrices alone: the same answer. A world equal to prevWorld bit for bit
+// differs by nothing.
 inline bool obj_moving_at(const float* f) {
     if (std::memcmp(f, f + 16, 64) == 0) return false;
-    const bool rows = obj_orientation(f) != 2;
-    return obj_matrix_diff(obj_matrix(f, rows), obj_matrix(f + 16, rows)) > 1e-5f;
+    const ObjPose p = obj_pose(f);
+    return obj_matrix_diff(p.world, p.prev) > 1e-5f;
 }
 inline float obj_moved(const ObjMatrix& a, const ObjMatrix& b) {  // translation between them
     const float d[3] = {a.m[3][0] - b.m[3][0], a.m[3][1] - b.m[3][1], a.m[3][2] - b.m[3][2]};
@@ -207,8 +215,8 @@ inline bool obj_matrix_close(const ObjMatrix& a, const ObjMatrix& b, float axes,
 inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b,
                                        const float* offset = nullptr) {
     ObjPrevVerdict v;
-    // (each frame's keys sorted, kept per thread between read-backs: no map, no allocation; a block made only for
-    // a draw matched)
+    // (each frame's keys sorted, kept per thread between read-backs: no map, no allocation; the matrices made only
+    // for a draw matched)
     static thread_local std::vector<std::pair<uint64_t, uint32_t>> keysA, keysB;
     obj_keys_sorted(a, keysA), obj_keys_sorted(b, keysB);
     for (const ObjDraw& d : b) {
@@ -222,8 +230,7 @@ inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std:
             continue;
         }
         ++v.matched;
-        const ObjBlock nb = obj_block(d.f);
-        const ObjBlock ab = obj_block(a[inA->second].f);
+        const ObjPose nb = obj_pose(d.f), ab = obj_pose(a[inA->second].f);
         bool allZero = true;
         for (int i = 16; i < 32; ++i) allZero = allZero && d.f[i] == 0;
         ObjMatrix prev = nb.prev;
@@ -252,8 +259,8 @@ struct ObjSpace {
 };
 inline ObjSpace obj_space(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b) {
     ObjSpace s;
-    // (a's keys sorted and the working vectors kept per thread between read-backs: no map, no allocation; a block made
-    // only for a draw matched once and static)
+    // (a's keys sorted and the working vectors kept per thread between read-backs: no map, no allocation; the
+    // matrices made only for a draw matched once and static)
     static thread_local std::vector<std::pair<uint64_t, uint32_t>> keysA;
     static thread_local std::vector<float> lengths, dx, dy, dz;
     obj_keys_sorted(a, keysA);
@@ -263,7 +270,7 @@ inline ObjSpace obj_space(const std::vector<ObjDraw>& a, const std::vector<ObjDr
         const std::pair<uint64_t, uint32_t>* inA = nullptr;
         if (obj_key_run(keysA, obj_key_of(d), inA) != 1 || obj_moving_at(d.f)) continue;
         if (obj_moving_at(a[inA->second].f)) continue;
-        const ObjBlock nb = obj_block(d.f), ab = obj_block(a[inA->second].f);
+        const ObjPose nb = obj_pose(d.f), ab = obj_pose(a[inA->second].f);
         ++s.statics;
         lengths.push_back(std::sqrt(nb.world.m[3][0] * nb.world.m[3][0] + nb.world.m[3][1] * nb.world.m[3][1] +
                                     nb.world.m[3][2] * nb.world.m[3][2]));
