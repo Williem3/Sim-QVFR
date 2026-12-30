@@ -1796,6 +1796,7 @@ void frame_trace_sessions() {
     fg::trace::set_launch_value(1);
     Run again = trace_run(8, 15, 7, 360);
     again.restartAt = 120;
+    again.splitWait = false;  // (the harness's waiting thread ends with a wait the ended session refuses)
     const Seen c = play(again);
     const size_t at = c.log.find("frame trace: the session's end");
     const int after = at == std::string::npos ? 0 : count_of(c.log.substr(at), "framegen paced d3d12: frame trace, ");
