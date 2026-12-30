@@ -1,6 +1,7 @@
 // Shared log readers and the release watch, and the pure checks of rooms, focus sizes, remap constants and focus view
 // placement.
 #include "multiview/logic_pure.h"
+#include "engine/multiview/logic_kept_lookup.h"
 
 namespace mv12test {
 
@@ -93,7 +94,51 @@ int log_print(const char* needle, int skip) {
 
 // ---- pure parts ----
 
+namespace {
+// The kept lookups (signature_layout's): over a stream of asks against a map that changes, every answer is the map's
+// (found or not, the value), the map read only on a key not kept or after a write; control: a write not counted in
+// the generation leaves a stale answer, as it must be caught.
+void kept_lookup_checks() {
+    std::map<int, int> map;
+    uint64_t gen = 0;
+    const auto read = [&](int key, int& value, uint64_t& at) {
+        at = gen;
+        const auto it = map.find(key);
+        if (it == map.end()) return false;
+        value = it->second;
+        return true;
+    };
+    mv::KeptLookup<int, int> kept;
+    int wrong = 0, asks = 0;
+    uint64_t seed = 12345;
+    for (int n = 0; n < 4000; ++n) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        const int key = static_cast<int>((seed >> 33) % 4);                          // (as many keys as it keeps)
+        if ((seed >> 20) % 50 == 0) map[key] = static_cast<int>(seed >> 40), ++gen;  // (a signature made there)
+        int got = -1, want = -1;
+        const bool found = kept.get(key, gen, got, read), there = map.count(key) != 0;
+        if (there) want = map[key];
+        wrong += found != there || (found && got != want) ? 1 : 0;
+        ++asks;
+    }
+    const bool ok = wrong == 0 && kept.asked < static_cast<uint64_t>(asks) / 4;
+    std::printf("d3d12 multiview gate kept lookup: asks %d, map reads %llu, wrong answers %d -> %s\n", asks,
+                static_cast<unsigned long long>(kept.asked), wrong, ok ? "PASS" : "CHECK");
+    mv::KeptLookup<int, int> stale;
+    map[1] = 10, ++gen;
+    int v = 0;
+    stale.get(1, gen, v, read);
+    map[1] = 11;  // (written without the generation bumped)
+    stale.get(1, gen, v, read);
+    std::printf(
+        "d3d12 multiview gate kept lookup control: a write without its generation, the answer %d not 11 -> %s\n", v,
+        v != 11 ? "FAIL as it must" : "CHECK");
+    check(ok && v != 11, "kept lookup: every kept answer is the map's while its generation holds");
+}
+}  // namespace
+
 void logic_checks() {
+    kept_lookup_checks();
     D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                           0,
                           4152,

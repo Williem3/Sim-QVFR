@@ -19,6 +19,7 @@
 #include "engine/multiview/display_tail.h"
 #include "engine/multiview/focus_aa_jitter.h"
 #include "engine/multiview/focus_aa_jobs.h"
+#include "engine/multiview/logic_kept_lookup.h"
 
 namespace simqvfr::mv12 {
 namespace impl {
@@ -26,13 +27,22 @@ namespace impl {
 // ---- instance doubling: command signatures, and the argument copy before a doubled ExecuteIndirect ----
 SignatureFn signatureOriginal;
 SRWLOCK signatureLock = SRWLOCK_INIT;
+// One more for each signature recorded (under signatureLock): a thread's kept answers hold while it is unchanged.
+std::atomic<uint64_t> signatureGen{0};
 bool signature_layout(ID3D12CommandSignature* sig, IndirectLayout& out) {
-    AcquireSRWLockShared(&signatureLock);
-    const auto it = signatures.find(sig);
-    const bool found = it != signatures.end();
-    if (found) out = it->second;
-    ReleaseSRWLockShared(&signatureLock);
-    return found;
+    // (an ExecuteIndirect looks its signature up several times: the last few answers kept per thread, so the hooks'
+    // threads don't take the shared lock and the map each time; a signature made since asks the map again)
+    thread_local KeptLookup<ID3D12CommandSignature*, IndirectLayout> kept;
+    return kept.get(sig, signatureGen.load(std::memory_order_acquire), out,
+                    [](ID3D12CommandSignature* key, IndirectLayout& value, uint64_t& gen) {
+                        AcquireSRWLockShared(&signatureLock);
+                        const auto it = signatures.find(key);
+                        const bool found = it != signatures.end();
+                        if (found) value = it->second;
+                        gen = signatureGen.load(std::memory_order_relaxed);  // (as of the map read)
+                        ReleaseSRWLockShared(&signatureLock);
+                        return found;
+                    });
 }
 
 HRESULT STDMETHODCALLTYPE signatureHook(ID3D12Device* d, const D3D12_COMMAND_SIGNATURE_DESC* desc,
@@ -43,6 +53,7 @@ HRESULT STDMETHODCALLTYPE signatureHook(ID3D12Device* d, const D3D12_COMMAND_SIG
     l.root = root;
     AcquireSRWLockExclusive(&signatureLock);
     signatures[static_cast<ID3D12CommandSignature*>(*out)] = l;
+    signatureGen.fetch_add(1, std::memory_order_release);  // (every thread's kept answers asked again)
     ReleaseSRWLockExclusive(&signatureLock);
     if (say(kSaySignature, 16))
         logf("d3d12 multiview: command signature %p: %s (stride %u B, %u B of arguments, %u argument(s) before it)%s",
