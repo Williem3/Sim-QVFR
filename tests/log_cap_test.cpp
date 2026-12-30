@@ -38,6 +38,10 @@ int count_of(const std::string& text, const std::string& what) {
 
 int SIM_QVFR_TEST_MAIN() {
     using namespace simqvfr;
+    // The debug level's limit (256 MB): the 3 hours below write about 36 MB, over the info level's 32 MB, which would end
+    // the log itself (the cap is the same at both levels).
+    SetEnvironmentVariableW(L"SIM_QVFR_LOG_LEVEL", L"debug");
+    logf("log_cap_test: begins");  // (the log opened first: a large one left by an earlier run is moved aside then)
     const size_t before = read_text(log_file()).size();  // (ctest's log may hold an earlier run's lines)
     // A simulated 3 hours (the cap's clock set a second at a time), the kind's limit 256 KB here (2 MB in a game): each
     // second a line of about 800 bytes that comes once a second, and a flood of 35 lines of about 900 bytes (AC EVO's
@@ -48,6 +52,9 @@ int SIM_QVFR_TEST_MAIN() {
     for (int sec = 1; sec <= kSeconds; ++sec) {
         log_kind_second_for_tests((uint64_t)sec);
         logf("framegen paced d3d12: frame trace, %d frames: %s", 30 + sec % 7, once.c_str());
+        if (sec % 5 == 0)  // (one line a view, four at once every 5 seconds: one masked kind)
+            for (int view = 0; view < 4; ++view)
+                logf("d3d12 multiview: view %d drawn %d times: %s", view, sec * 3 + view, once.c_str());
         for (int i = 0; i < kFlood; ++i)
             logf("vectors: ace object motion %d at 0x%08X, %016llX %s", i, sec * 16, (unsigned long long)sec * 977,
                  flood.c_str());
@@ -60,12 +67,14 @@ int SIM_QVFR_TEST_MAIN() {
     const int onceLines = count_of(log, "framegen paced d3d12: frame trace, "),
               floodLines = count_of(log, "vectors: ace object motion"),
               said = count_of(log, "log: messages like 'vectors: ace object motion"),
-              shorts = count_of(log, "a short kind");
+              shorts = count_of(log, "a short kind"), views = count_of(log, "d3d12 multiview: view ");
     const double floodMb = (double)floodLines * 900 / (1 << 20), hours = kSeconds / 3600.0;
     gate("rate",
-         onceLines == kSeconds && floodLines > 1000 && floodLines <= 1000 + 300 + 2 * kSeconds && said == 2 &&
-             shorts == 20 && log.find("cut to 2 a second") != std::string::npos,
-         "a simulated " + std::to_string((int)hours) + " h: the once-a-second line " + std::to_string(onceLines) +
+         onceLines == kSeconds && views == 4 * (kSeconds / 5) && floodLines > 1000 &&
+             floodLines <= 1000 + 300 + 2 * kSeconds && said == 2 && shorts == 20 &&
+             log.find("cut to at most 120 a minute") != std::string::npos,
+         "a simulated " + std::to_string((int)hours) + " h: four views' lines every 5 s " + std::to_string(views) +
+             " of " + std::to_string(4 * (kSeconds / 5)) + ", the once-a-second line " + std::to_string(onceLines) +
              " of " + std::to_string(kSeconds) + "; the flood (35 a second) " + std::to_string(floodLines) + " of " +
              std::to_string(kFlood * kSeconds) + " lines written, about " + std::to_string(floodMb).substr(0, 5) +
              " MB (" + std::to_string(floodMb / hours).substr(0, 5) +

@@ -733,7 +733,8 @@ void engine_second(const EngineSecond& e) {
     if (!launchValue) return;
     std::lock_guard lock(m);
     engine = e;
-    if (!passedThrough && recording.load()) csv_row(e, false);  // (the engine's second and the trace's frames together)
+    if (!passedThrough && recording.load() && csv.frames())
+        csv_row(e, false);  // (no row without frames)  // (the engine's second and the trace's frames together)
 }
 
 std::wstring csv_path() {

@@ -39,24 +39,25 @@ Writer writer;
 // A cap per kind of message (under logMutex): a kind is its first kKindChars characters with the numbers masked
 // (digits, 0x... and runs of 8 or more hex digits), so one message repeated with other numbers is one kind; the masked
 // text is compared, not its hash alone. Past kKindLimitBytes of a kind (and never within its first kKindMinLines), that
-// kind writes at most kKindLinesPerSecond lines in each second of the clock: a line that comes once a second goes on
-// for a whole session, a flood shrinks to that rate (900-byte lines: about 1.8 KB a second, 19 MB in 3 hours). Its first
-// dropped line is said; the kinds' totals are said again at log_async(false) (a session's end, the process's exit).
+// kind writes at most kKindLinesPerMinute lines in each minute of the clock, bursts included: a line that comes once a
+// second, or a few at once every few seconds (one a view), goes on for a whole session; a flood shrinks to that rate
+// (900-byte lines: about 1.8 KB a second, 19 MB in 3 hours), its minute's lines written at its start, then a gap. Its
+// first dropped line is said; the kinds' totals are said again at log_async(false) (a session's end, the process's exit).
 // A normal log never comes near it.
 constexpr int kKindChars = 48, kKinds = 4096, kKindProbes = 16;
 constexpr uint64_t kKindLimitBytes = 2ull << 20;
 constexpr uint64_t kKindMinLines = 1000;
-constexpr uint32_t kKindLinesPerSecond = 2;  // (2, not 1: a once-a-second line now and then lands twice in a second)
+constexpr uint32_t kKindLinesPerMinute = 120;  // (a minute, not a second: a burst of a few lines at once isn't cut)
 struct Kind {
     uint32_t hash = 0;  // 0: free
     uint64_t lines = 0, bytes = 0, dropped = 0, droppedBytes = 0;
-    uint64_t second = 0;    // the clock's second of its last line
-    uint32_t inSecond = 0;  // its lines in that second
+    uint64_t minute = 0;    // the clock's minute of its last line
+    uint32_t inMinute = 0;  // its lines in that minute
     char masked[kKindChars + 1] = {};
     char start[kKindChars + 1] = {};
 };
 Kind kinds[kKinds];
-bool kindsFull = false;                // the table full: new kinds go uncapped (said once)
+bool kindsFull = false;                // a new kind found no room near its slot: such kinds go uncapped (said once)
 bool kindCap = true;                   // (the tests' control: off)
 uint64_t kindLimit = kKindLimitBytes;  // (the tests: smaller)
 uint64_t (*kindClock)() = [] { return GetTickCount64() / 1000; };  // (the tests: a simulated second)
@@ -109,6 +110,15 @@ Kind* kind_of(const char* message, bool& fullNow) {
             k.hash = h;
             std::memcpy(k.masked, masked, sizeof(masked));
             std::snprintf(k.start, sizeof(k.start), "%s", message);
+            // (cut at a UTF-8 character's boundary: no half character in the line that names it)
+            const size_t len = std::strlen(k.start);
+            size_t lead = len;
+            while (lead > 0 && (static_cast<uint8_t>(k.start[lead - 1]) & 0xC0) == 0x80) --lead;
+            if (lead > 0 && static_cast<uint8_t>(k.start[lead - 1]) >= 0xC0) {
+                const uint8_t b = static_cast<uint8_t>(k.start[lead - 1]);
+                const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+                if (len - (lead - 1) < need) k.start[lead - 1] = 0;
+            }
             return &k;
         }
     }
@@ -281,27 +291,27 @@ void line(const char* message) {
             char said[160];
             const int p = log_prefix(said, sizeof(said), t, tid);
             const int q = p + std::snprintf(said + p, sizeof(said) - static_cast<size_t>(p),
-                                            "log: more kinds of message than the cap's table holds: new ones go "
-                                            "uncapped\r\n");
+                                            "log: a new kind of message found no room near its slot in the cap's "
+                                            "table: such kinds go uncapped\r\n");
             if (q > 0 && q < static_cast<int>(sizeof(said))) write(said, q);
         }
         if (k) {
-            const uint64_t now = kindClock();
-            if (now != k->second) {
-                k->second = now;
-                k->inSecond = 0;
+            const uint64_t now = kindClock() / 60;
+            if (now != k->minute) {
+                k->minute = now;
+                k->inMinute = 0;
             }
-            ++k->inSecond;
+            ++k->inMinute;
             const bool past = k->lines >= kKindMinLines && k->bytes + static_cast<uint64_t>(n) > kindLimit;
-            if (past && k->inSecond > kKindLinesPerSecond) {
+            if (past && k->inMinute > kKindLinesPerMinute) {
                 if (!k->dropped++) {
                     char said[256];
                     const int p = log_prefix(said, sizeof(said), t, tid);
                     const int q =
                         p + std::snprintf(said + p, sizeof(said) - static_cast<size_t>(p),
-                                          "log: messages like '%s' cut to %u a second after %llu lines "
+                                          "log: messages like '%s' cut to at most %u a minute after %llu lines "
                                           "(%llu KB); the others go on\r\n",
-                                          k->start, kKindLinesPerSecond, static_cast<unsigned long long>(k->lines),
+                                          k->start, kKindLinesPerMinute, static_cast<unsigned long long>(k->lines),
                                           static_cast<unsigned long long>(k->bytes >> 10));
                     if (q > 0 && q < static_cast<int>(sizeof(said))) write(said, q);
                 }
