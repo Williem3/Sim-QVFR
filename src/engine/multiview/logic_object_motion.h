@@ -292,4 +292,77 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
     return g;
 }
 
+
+// ---- [experiment] ace_object_motion: the moving draws as volumes for the vectors (object_volumes.cpp)
+
+// A draw's mesh, from what the hook sees at the draw (its index buffer place, first index, count, base vertex and its
+// shaders): the same mesh of two cars of one model is one mesh, and so are its local bounds.
+inline uint64_t obj_mesh_key(uint64_t ibVa, uint32_t startIndex, uint32_t indices, int32_t baseVertex, uint64_t vs,
+                             uint64_t ps) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(ibVa), mix(startIndex), mix(indices), mix(static_cast<uint32_t>(baseVertex)), mix(vs), mix(ps);
+    return h;
+}
+// What the read-backs taught about a mesh: its local bounds, where it was last and whether it moved lately.
+struct ObjMesh {
+    float lo[3] = {}, hi[3] = {};
+    float place[3] = {};       // its world translation at its last read-back
+    uint32_t lastSeen = 0;     // the frame stamp of that read-back
+    uint32_t lastMoved = 0;    // ... of the last one where world != prevWorld
+    bool bounds = false;
+};
+// A mesh's volume in its own space: a cylinder for a wheel (two extents a diameter alike, the axis along the third),
+// else the box of its bounds. Shape as SQVFR_VOLUME_* (0 box, 3 cylinder).
+struct ObjVolumeShape {
+    int shape = 0;
+    float centre[3] = {}, extents[3] = {}, axis[3] = {};
+};
+inline ObjVolumeShape obj_volume_shape(const float (&lo)[3], const float (&hi)[3]) {
+    ObjVolumeShape v;
+    float e[3];
+    for (int k = 0; k < 3; ++k) v.centre[k] = 0.5f * (lo[k] + hi[k]), e[k] = 0.5f * (hi[k] - lo[k]);
+    const float full[3] = {2 * e[0], 2 * e[1], 2 * e[2]};
+    if (std::strcmp(obj_kind(full), "a wheel") == 0) {
+        int a = 0;  // (the axis: the smallest extent)
+        for (int k = 1; k < 3; ++k)
+            if (e[k] < e[a]) a = k;
+        v.shape = 3;
+        v.axis[a] = 1;
+        v.extents[0] = std::max(e[(a + 1) % 3], e[(a + 2) % 3]);  // radius
+        v.extents[1] = e[a];                                       // half its width along the axis
+        return v;
+    }
+    for (int k = 0; k < 3; ++k) v.extents[k] = std::max(e[k], 0.01f);
+    return v;
+}
+// The draws of this frame that become volumes: those whose mesh moved within `recent` frames and has bounds, nearest
+// to the camera and largest first (size over distance), at most `most`. `slots` this frame's draws' meshes by slot;
+// the result their slot numbers in that order.
+inline std::vector<uint32_t> obj_pick(const std::vector<uint64_t>& slots,
+                                      const std::unordered_map<uint64_t, ObjMesh>& meshes, uint32_t now,
+                                      uint32_t recent, const float (&camera)[3], uint32_t most) {
+    struct Score {
+        float score;
+        uint32_t slot;
+    };
+    std::vector<Score> s;
+    for (uint32_t i = 0; i < slots.size(); ++i) {
+        const auto it = meshes.find(slots[i]);
+        if (it == meshes.end() || !it->second.bounds || !it->second.lastMoved || now - it->second.lastMoved > recent)
+            continue;
+        const ObjMesh& m = it->second;
+        float size = 0, d2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            size = std::max(size, m.hi[k] - m.lo[k]);
+            d2 += (m.place[k] - camera[k]) * (m.place[k] - camera[k]);
+        }
+        s.push_back({size / std::max(std::sqrt(d2), 0.5f), i});
+    }
+    std::sort(s.begin(), s.end(), [](const Score& a, const Score& b) { return a.score > b.score; });
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < s.size() && out.size() < most; ++i) out.push_back(s[i].slot);
+    return out;
+}
+
 }  // namespace simqvfr::mv12
