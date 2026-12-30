@@ -33,6 +33,8 @@
 namespace simqvfr::mv12 {
 namespace impl {
 
+std::atomic<bool> mvvResolveSeen{false};  // (the object volumes' gate: a resolve recorded this session)
+
 std::atomic<bool> msaaVectorsOn{false};
 
 namespace {
@@ -160,6 +162,7 @@ void mvv_reset_for(ID3D12Device* d) {
     mvv.copyRoom = nullptr, mvv.copyRoomGen = 0, mvv.copyW = 0, mvv.copyH = 0;
     mvv.copyStamp = mvv.copyN = mvv.copyEyes = 0;
     mvv.roomNow = nullptr, mvv.roomGen = 0, mvv.roomStamp = 0;
+    mvv.inverseRow = mvv.previousRow = -1, mvvResolveSeen.store(false);
     for (int i = 0; i < 2; ++i) mvv.setPending[i] = false, mvv.setRetire[i] = 0;
     mvvWatching.store(false);
     for (auto& l : mvv.lists) l = Mvv::Lst{};
@@ -586,6 +589,7 @@ void mvv_resolve(List* l, ListState& s) {
             r.previous, n, r.yUp ? "up" : "down");
     mvv.roomNow = room, mvv.roomGen = roomGen, mvv.roomStamp = stamp;
     mvv.inverseRow = r.inverse, mvv.previousRow = r.previous;
+    mvvResolveSeen.store(true, std::memory_order_relaxed);
     if (mvv.copyRoom != room || mvv.copyRoomGen != roomGen || !mvv.copy[0] || !mvv.copyRoot)
         return refuse("our depth copy isn't made for this depth room at its size yet (made at the frame's end)");
     D3D12_RESOURCE_STATES st{};
@@ -699,6 +703,9 @@ void set_msaa_vectors(bool on, uint32_t cockpitCm, uint32_t limitPpm, uint32_t c
 
 void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     using namespace impl;
+    // ([experiment] ace_object_motion: read-backs taken in, the next frame's draws armed; let go when the route stops)
+    vol_frame(static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1),
+              mvv_on() && is_active() && device && queue);
     if (msaaVectorsOn.load(std::memory_order_relaxed) && !opts.framegen) {
         mvvRearm.store(true);  // (the proofs afresh once frame generation is on)
         mvv_sweep_old();
@@ -710,7 +717,6 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
     }
     if (!mvv_on() || !is_active() || !device || !queue) return mvv_sweep_old();  // (the key off: old objects still go)
     const uint32_t now = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
-    vol_frame(now);  // ([experiment] ace_object_motion: read-backs taken in, the next frame's draws armed)
     std::unique_lock<std::mutex> lock(mvv.lock);
     const uint32_t wasStamp = mvv.wasStamp;
     float wasQ[2][4], wasP[2][3], wasTan[2][4];

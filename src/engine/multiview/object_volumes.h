@@ -27,7 +27,10 @@ inline void vol_draw_hook(List* l, ListState& s, UINT indices, UINT startIndex, 
 bool vol_wanted();
 // The frame's end, before our vectors pass: read-backs taken in, the next frame armed. (msaa_vectors_frame, no lock
 // of its held across a game call)
-void vol_frame(uint32_t now);
+void vol_frame(uint32_t now, bool active);
+// The game's ExecuteCommandLists, once the call returned: the lists holding this frame's copies counted on `q`.
+void vol_game_submitted(const void* q, UINT n, ID3D12CommandList* const* cmds);
+extern std::atomic<bool> mvvResolveSeen;  // (msaa_vectors.cpp: the route recorded the game's resolve this session)
 // One eye's volumes onto `motion` (resting in NON_PIXEL_SHADER_RESOURCE), recorded on our list `cl` after the vectors
 // pass. `rows` our rows buffer (resting COMMON): the current view-projection at `nowOffset`, the previous at
 // `beforeOffset`, an identity at `identityOffset` (the current block used only while the read-backs find it the

@@ -259,10 +259,24 @@ void (*frameEnd)(Gpu&) = nullptr;    // (the volumes' test: our own list at the 
 bool distinctMeshes = false;         // (each draw its own base vertex: its own mesh)
 int passDraws = 0, bundleDraws = 0;  // (the last draws inside a render pass, the ones before them in a bundle)
 
+// The volumes' scenes: the camera's z a frame (it drives forward 0.5 a frame), our own car's part (a draw that
+// moves with the camera, 0.5 m ahead of it), worlds handed relative to the camera, a list submitted twice.
+float camera_z(int f) {
+    return 0.5f * static_cast<float>(f);
+}
+float camZ = 0;
+int ownSlot = -1;
+bool relativeWorlds = false, submitTwice = false;
+
 double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     const size_t base = static_cast<size_t>(f % 2) * 2048 * 256;
+    camZ = camera_z(f);
     for (int i = 0; i < n; ++i) {
-        const mv::ObjDraw d = draw_of(scene_obj(i, f, moving, 1.5f), scene_obj(i, f - lateBy, moving, 1.5f));
+        Obj now = scene_obj(i, f, moving, 1.5f), before = scene_obj(i, f - lateBy, moving, 1.5f);
+        if (i == ownSlot) now.x = before.x = 0, now.z = camera_z(f) + 0.5f, before.z = camera_z(f - lateBy) + 0.5f;
+        if (relativeWorlds)  // (each frame's world about its own camera: prevWorld the frame before's as it was)
+            now.z -= camZ, before.z -= camera_z(f - lateBy);
+        const mv::ObjDraw d = draw_of(now, before);
         std::memcpy(g.mapped + base + static_cast<size_t>(i) * 256, d.f, sizeof(d.f));
     }
     g.al->Reset();
@@ -318,6 +332,7 @@ double frame(Gpu& g, int f, int n, int moving, int lateBy = 1) {
     g.l->Close();
     ID3D12CommandList* lists[] = {g.l.Get()};
     g.q->ExecuteCommandLists(1, lists);
+    if (submitTwice) g.q->ExecuteCommandLists(1, lists);  // (its copies run twice: not this frame's proof)
     mv::object_motion_frame();
     if (frameEnd) frameEnd(g);
     g.wait();
@@ -420,6 +435,32 @@ void recorder() {
          "switched off and on inside a pair: read-backs retired " + std::to_string(again.retired - retiredBefore) +
              ", the next pair " + (again.layoutWhy ? again.layoutWhy : "recognised") + ", prevWorld right " +
              std::to_string(again.movingPrevIsBefore) + " of " + std::to_string(kMoving));
+    // A read-back of ours that can't be made at a re-arm: that pair isn't armed (said), nothing mapped; control: the
+    // next pair, the read-back made, is armed and read.
+    mv::object_motion_every_for_tests(true);
+    for (int k = 0; k < 6 && !mv::object_motion_armed_for_tests(); ++k, ++f) frame(g, f, kN, kMoving);
+    frame(g, f++, kN, kMoving);  // (the pair's first frame recorded: its read-backs retired at the next arming)
+    mv::set_object_motion_log(false);
+    mv::set_object_motion_log(true);
+    mv::object_motion_make_fails_for_tests(1);
+    frame(g, f++, kN, kMoving);  // (the arming: one read-back not made)
+    const mv::ObjectMotionTestResult failed = mv::object_motion_last_for_tests();
+    const bool armedAfterFail = mv::object_motion_armed_for_tests();
+    mv::object_motion_make_fails_for_tests(0);
+    mv::object_motion_every_for_tests(true);
+    mv::ObjectMotionTestResult after{};
+    for (int k = 0; k < 30 && after.pairs != 1; ++k, ++f) {
+        frame(g, f, kN, kMoving);
+        after = mv::object_motion_last_for_tests();
+    }
+    const bool notArmed = after.notArmed >= 1 && !armedAfterFail;
+    gate("recorder_no_readback", notArmed,
+         "a read-back not made at a re-arm: pairs not armed " + std::to_string(after.notArmed) + ", armed anyway " +
+             (armedAfterFail ? "yes" : "no") + " (last pair before: " + std::to_string(failed.pairs) + ")");
+    control("recorder_no_readback", after.pairs == 1 && !after.layoutWhy && after.landed[1] == kN,
+            "the next pair with its read-backs made: " + std::string(after.layoutWhy ? after.layoutWhy : "recognised") +
+                ", landed " + std::to_string(after.landed[1]) + " of " + std::to_string(kN) +
+                " (a pair that is read: not the refused one)");
     mv::set_object_motion_log(false);
     volumes(g, f);
     const double perOff = off / 4 / kN, perArmed = armedFrames ? armed / armedFrames / kN : 0,
@@ -445,6 +486,23 @@ void volume_rules() {
              std::fabs(body.extents[2] - 2.3f) < 1e-5f,
          "wheel: shape " + std::to_string(w.shape) + " radius " + std::to_string(w.extents[0]) + " half width " +
              std::to_string(w.extents[1]) + "; body: shape " + std::to_string(body.shape));
+    // Our own car's part: moving as the camera does, near it; control: a car beside us, faster.
+    const float camMoved[3] = {0, 0, 0.5f}, dash[3] = {0, 0, 0.5f}, car[3] = {0, 0, 1.5f};
+    gate("volume_own", mv::obj_moves_with_camera(dash, camMoved, 0.7f),
+         "a dash 0.7 m away moving 0.5 with the camera 0.5: ours");
+    control("volume_own",
+            !mv::obj_moves_with_camera(car, camMoved, 2.0f) && !mv::obj_moves_with_camera(dash, camMoved, 6.0f),
+            "a car 2 m beside us moving 1.5 (the camera 0.5), and a part moving with us 6 m away: not ours");
+    // The space: static worlds kept while the camera moved fit; control: shifting together (camera-relative).
+    mv::ObjSpace kept{}, shifting{};
+    kept.statics = 100, kept.same = 100, shifting.statics = 100, shifting.shifted = 100;
+    gate("volume_space", mv::obj_space_refusal(kept, 0.5f, 1000, 30) == nullptr,
+         "100 statics kept, 30 of 1000 draws moving, the camera moved 0.5: fit");
+    control("volume_space",
+            mv::obj_space_refusal(shifting, 0.5f) != nullptr && mv::obj_space_refusal(kept, 0.0f) != nullptr &&
+                mv::obj_space_refusal(mv::ObjSpace{}, 0.5f, 1000, 1000) != nullptr,
+            "100 statics shifting together: refused; the camera not moved: not proven; every draw moving with the "
+            "camera: refused");
     const float glo[3] = {-5, -5, -5}, ghi[3] = {5, 5, 5};
     control("volume_shape", mv::obj_volume_shape(glo, ghi).shape != SQVFR_VOLUME_CYLINDER,
             "a 10 m block taken as a wheel: " + std::to_string(mv::obj_volume_shape(glo, ghi).shape));
@@ -495,22 +553,45 @@ bool fake_apply(const char*, const SqvfrVectorsView& in, const simqvfr::d3d12_vo
     if (in.cameraBuffer != volRows.Get() || in.viewOffset != mv::kMvvRowsBytes ||
         t.viewOffsetBefore != mv::kMvvRowsBytes)
         bad("the camera's view (our identity after the slots)");
-    if (in.volumeCount > SQVFR_VECTORS_MAX_VOLUMES || !in.headBoxOn) bad("more than 256, or no head box");
+    if (in.volumeCount > SQVFR_VECTORS_MAX_VOLUMES || in.headBoxOn || in.projectionForward != 1)
+        bad("more than 256, or a head box (our own car's parts aren't volumes instead), or no forward");
     if (t.motionState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) bad("the motion's state");
     r->taken = static_cast<int32_t>(in.volumeCount), r->drawn = true;
     return true;
 }
 
 // The rows of both parities: an inverse block (rows 3-6) and its inverse (7-10), the previous (11-14).
+void mul44(const float* a, const float* m, float* out) {
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            float v = 0;
+            for (int k = 0; k < 4; ++k) v += a[i * 4 + k] * m[k * 4 + j];
+            out[i * 4 + j] = v;
+        }
+}
+// A row-vector view-projection with the camera at (0, 0, z) looking along +z (x' = x, y' = y, z' = 0.1, w' = z), and
+// its inverse.
+void camera_rows(float z, float* vp, float* inv) {
+    const float t[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -z, 1};
+    const float tInv[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, z, 1};
+    const float p[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0.1f, 0};
+    const float pInv[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 1, 0};
+    mul44(t, p, vp), mul44(pInv, tInv, inv);
+}
+
+// The rows of both parities and eyes: the inverse block (rows 3-6), the current block (7-10: the inverse's inverse,
+// or not with volCurrentWrong), the previous (11-14), for the camera at camZ (half a metre back the frame before).
 void write_rows(Gpu& g) {
     std::vector<float> rows((mv::kMvvRowsBytes + 64) / 4, 0.0f);
+    float vp[16], inv[16], vpBefore[16], unused[16];
+    camera_rows(camZ, vp, inv);
+    camera_rows(camZ - 0.5f, vpBefore, unused);
+    if (volCurrentWrong) vp[0] *= 3;
     for (uint32_t s = 0; s < 4; ++s) {
         float* r = rows.data() + s * mv::kMvvSlotBytes / 4 + 4;
-        for (int k = 0; k < 4; ++k) {
-            r[4 * (3 + k) + k] = k < 3 ? 2.0f : 1.0f;
-            r[4 * (7 + k) + k] = k < 3 ? (volCurrentWrong ? 3.0f : 0.5f) : 1.0f;
-            r[4 * (11 + k) + k] = k < 3 ? 0.5f : 1.0f;
-        }
+        std::memcpy(r + 4 * 3, inv, sizeof(inv));
+        std::memcpy(r + 4 * 7, vp, sizeof(vp));
+        std::memcpy(r + 4 * 11, vpBefore, sizeof(vpBefore));
     }
     std::memcpy(g.mapped + (3ull << 20) + 4096, rows.data(), rows.size() * 4);
     volAl->Reset();
@@ -525,7 +606,8 @@ void write_rows(Gpu& g) {
 // The frame's end as msaa_vectors_frame runs it: read-backs in, the next armed, each eye's volumes, the copies.
 void volumes_frame_end(Gpu& g) {
     const uint32_t now = static_cast<uint32_t>(mv::impl::frames.load() + 1);
-    mv::impl::vol_frame(now);
+    mv::impl::vol_frame(now, true);
+    write_rows(g);  // (this frame's camera, as the resolve leaves it)
     volAl->Reset();
     volList->Reset(volAl.Get(), nullptr);
     for (int e = 0; e < 2; ++e) {
@@ -568,28 +650,65 @@ void volumes(Gpu& g, int& f) {
     // Keys off: nothing armed, nothing made.
     for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
     const mv::VolumesTestCounts off = mv::object_volumes_counts_for_tests();
-    gate("volumes_keys_off", off.readBacks == 0 && fake.calls == 0 && !mv::impl::vol_wanted(),
+    gate("volumes_keys_off", off.readBacks == 0 && fake.calls == 0 && !off.held && !mv::impl::vol_wanted(),
          "read-backs " + std::to_string(off.readBacks) + ", volume calls " + std::to_string(fake.calls) +
-             ", motion textures drawable " + (mv::impl::vol_wanted() ? "yes" : "no"));
-    mv::object_volumes_apply_for_tests(fake_apply);
+             ", buffers of ours " + (off.held ? "yes" : "none") + ", motion textures drawable " +
+             (mv::impl::vol_wanted() ? "yes" : "no"));
+    // The key on without the volumes' entry: nothing copied (no buffers made); control: with it, buffers made.
+    mv::impl::mvvResolveSeen.store(true);  // (the MSAA route's resolve recorded: ACE's)
     mv::set_object_motion(true);
-    // A static scene: proven, but no volume handed (the camera's vectors as they are, bit for bit).
+    for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts noEntry = mv::object_volumes_counts_for_tests();
+    mv::object_volumes_apply_for_tests(fake_apply);
+    frame(g, f++, kN, 30);
+    const bool heldWithEntry = mv::object_volumes_counts_for_tests().held;
+    gate("volumes_no_entry", !noEntry.held && noEntry.readBacks == 0,
+         std::string("no volumes' entry: buffers of ours ") + (noEntry.held ? "made" : "none") + ", read-backs " +
+             std::to_string(noEntry.readBacks) + " (" + (noEntry.offWhy ? noEntry.offWhy : "") + ")");
+    control("volumes_no_entry", heldWithEntry,
+            std::string("with the entry: buffers made ") + (heldWithEntry ? "yes" : "no"));
+    // A static scene: no volume handed (the camera's vectors as they are, bit for bit).
     for (int k = 0; k < 12; ++k) frame(g, f++, kN, 0);
     const mv::VolumesTestCounts still = mv::object_volumes_counts_for_tests();
     gate("volumes_static", still.readBacks >= 4 && fake.calls == 0,
          "static scene: read-backs " + std::to_string(still.readBacks) + ", proven " + (still.proven ? "yes" : "no") +
              " (" + (still.offWhy ? still.offWhy : "") + "), volume calls " + std::to_string(fake.calls));
-    // 30 moving: proven, then 30 volumes an eye, handed as the route hands them.
+    // 30 moving, one of them our own car's part (moving with the camera): proven, 29 volumes an eye, handed as the
+    // route hands them.
+    ownSlot = 2;
     for (int k = 0; k < 12; ++k) frame(g, f++, kN, 30);
     const mv::VolumesTestCounts moving = mv::object_volumes_counts_for_tests();
-    gate("volumes_moving", moving.proven && fake.calls > 0 && fake.count == 30 && fake.shapeOk,
-         "proven " + std::string(moving.proven ? "yes" : "no") + ", calls " + std::to_string(fake.calls) +
-             ", volumes the last call " + std::to_string(fake.count) + ", handed right " +
-             (fake.shapeOk ? "yes" : "no: " + fake.why));
+    gate("volumes_moving", moving.proven && fake.calls > 0 && fake.count == 29 && fake.shapeOk,
+         "proven " + std::string(moving.proven ? "yes" : "no") + " (" + (moving.offWhy ? moving.offWhy : "") +
+             "), calls " + std::to_string(fake.calls) + ", volumes the last call " + std::to_string(fake.count) +
+             " of 30 moving, handed right " + (fake.shapeOk ? "yes" : "no: " + fake.why));
+    gate("volumes_own_car", moving.own > 0 && fake.count == 29,
+         "our own car's part seen moving with the camera " + std::to_string(moving.own) +
+             " times, left out (the head's vectors kept): volumes " + std::to_string(fake.count));
     // More than 256 moving parts: 256 a call.
     for (int k = 0; k < 6; ++k) frame(g, f++, kN, 400);
     gate("volumes_most", fake.count == 256 && fake.most == 256,
          "400 moving: volumes the last call " + std::to_string(fake.count) + ", most " + std::to_string(fake.most));
+    // A frame whose list was submitted twice: its draws left out that frame, its blocks retired before reuse;
+    // control: the next frames' volumes again.
+    for (int k = 0; k < 4; ++k) frame(g, f++, kN, 30);
+    const uint32_t twiceFrom = fake.calls;
+    const mv::VolumesTestCounts beforeTwice = mv::object_volumes_counts_for_tests();
+    submitTwice = true;
+    frame(g, f++, kN, 30);
+    submitTwice = false;
+    const uint32_t twiceCalls = fake.calls - twiceFrom;
+    for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts afterTwice = mv::object_volumes_counts_for_tests();
+    gate("volumes_unproven_list",
+         twiceCalls == 0 && afterTwice.unprovenLists > beforeTwice.unprovenLists &&
+             afterTwice.retired > beforeTwice.retired,
+         "a list submitted twice: volume calls that frame " + std::to_string(twiceCalls) + ", unproven lists " +
+             std::to_string(afterTwice.unprovenLists - beforeTwice.unprovenLists) + ", blocks retired " +
+             std::to_string(afterTwice.retired - beforeTwice.retired));
+    control("volumes_unproven_list", fake.calls - twiceFrom >= 2 && fake.count > 0,
+            "the frames after it: calls " + std::to_string(fake.calls - twiceFrom - twiceCalls) + ", volumes " +
+                std::to_string(fake.count) + " (a frame whose lists are proven is handed)");
     // Control: prevWorld a frame late: off, no more calls.
     for (int k = 0; k < 6; ++k) frame(g, f++, kN, 30, 2);
     const uint32_t lateCalls = fake.calls;
@@ -602,13 +721,39 @@ void volumes(Gpu& g, int& f) {
     for (int k = 0; k < 8; ++k) frame(g, f++, kN, 30);
     const uint32_t backCalls = fake.calls;
     volCurrentWrong = true;
-    write_rows(g);
     for (int k = 0; k < 6; ++k) frame(g, f++, kN, 30);
     const uint32_t wrongFrom = fake.calls;
     for (int k = 0; k < 4; ++k) frame(g, f++, kN, 30);
     control("volumes_current_block", backCalls > lateCalls && fake.calls == wrongFrom,
             "back on after prevWorld came right: calls " + std::to_string(backCalls - lateCalls) +
                 "; the current block not the inverse's inverse: calls since " + std::to_string(fake.calls - wrongFrom));
+    volCurrentWrong = false;
+    // The space: worlds about the camera handed as the camera rows' world are refused; control: back to absolute
+    // worlds, on again.
+    for (int k = 0; k < 8; ++k) frame(g, f++, kN, 30);
+    const uint32_t absCalls = fake.calls;
+    relativeWorlds = true;
+    for (int k = 0; k < 6; ++k) frame(g, f++, kN, 30);
+    const uint32_t relFrom = fake.calls;
+    for (int k = 0; k < 4; ++k) frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts rel = mv::object_volumes_counts_for_tests();
+    relativeWorlds = false;
+    control("volumes_space", !rel.proven && fake.calls == relFrom && absCalls > wrongFrom,
+            std::string("camera-relative worlds: proven ") + (rel.proven ? "yes" : "no") + " (" +
+                (rel.offWhy ? rel.offWhy : "") + "), calls since " + std::to_string(fake.calls - relFrom) +
+                "; absolute worlds before: calls " + std::to_string(absCalls - wrongFrom));
+    // The key off: our buffers let go at the frame's end; control: on again, made again.
+    mv::set_object_motion(false);
+    frame(g, f++, kN, 30);
+    const mv::VolumesTestCounts gone = mv::object_volumes_counts_for_tests();
+    mv::set_object_motion(true);
+    frame(g, f++, kN, 30);
+    const bool madeAgain = mv::object_volumes_counts_for_tests().held;
+    gate("volumes_release", !gone.held && gone.released > 0,
+         std::string("the key off: buffers of ours ") + (gone.held ? "kept" : "let go") + ", releases " +
+             std::to_string(gone.released));
+    control("volumes_release", madeAgain, std::string("on again: made again ") + (madeAgain ? "yes" : "no"));
+    ownSlot = -1;
     // The identity in our rows buffer, after the slots.
     mv::set_object_motion(false);
     frameEnd = nullptr, distinctMeshes = false;

@@ -11,7 +11,8 @@ namespace simqvfr::mv12 {
 
 struct VolumesTestCounts {
     uint32_t readBacks = 0, picked = 0, slots = 0, taken = 0, drawn = 0, meshes = 0;
-    bool proven = false;
+    uint32_t own = 0, retired = 0, released = 0, unprovenLists = 0, saidUnproven = 0;
+    bool proven = false, held = false;
     const char* offWhy = nullptr;
 };
 VolumesTestCounts object_volumes_counts_for_tests();

@@ -292,8 +292,33 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
     return g;
 }
 
-
 // ---- [experiment] ace_object_motion: the moving draws as volumes for the vectors (object_volumes.cpp)
+
+// A part of our own car (the dash, the mirrors, the wheels we see): between two read-backs it moved as the camera did
+// (within 5% of the camera's move and 5 mm) and lies within 4 m of it. `moved` its translation's change, `camMoved`
+// the camera's, `dist` its distance from the camera.
+inline bool obj_moves_with_camera(const float (&moved)[3], const float (&camMoved)[3], float dist) {
+    float d = 0, c = 0;
+    for (int k = 0; k < 3; ++k)
+        d += (moved[k] - camMoved[k]) * (moved[k] - camMoved[k]), c += camMoved[k] * camMoved[k];
+    return dist < 4.0f && std::sqrt(d) <= 0.05f * std::sqrt(c) + 0.005f;
+}
+// Whether the worlds are the camera rows' world: on two read-backs with the camera moved (more than 1 cm), the static
+// draws keep their world (90% or more of at least 8). A shift shared by them (half or more) is camera-relative.
+// Null: they fit; else why not.
+// `landed` and `moving` the later read-back's draws: nearly all of them moving as the camera moves is camera-relative
+// too (each frame's worlds about its own camera).
+inline const char* obj_space_refusal(const ObjSpace& s, float camMoved, uint32_t landed = 0, uint32_t moving = 0) {
+    if (camMoved > 0.01f && landed >= 50 && moving * 10 >= landed * 9)
+        return "nearly every draw's world moves as the camera moves: camera-relative, not the camera rows' world";
+    if (s.statics < 8) return "fewer than 8 static draws matched in two read-backs: the space not proven yet";
+    if (s.shifted * 2 >= s.statics)
+        return "the static draws' worlds shift together as the camera moves: camera-relative, not the camera rows' "
+               "world";
+    if (camMoved <= 0.01f) return "the camera hasn't moved between two read-backs: the space not proven yet";
+    if (s.same * 10 < s.statics * 9) return "the static draws' worlds don't stay put: the space not recognised";
+    return nullptr;
+}
 
 // A draw's mesh, from what the hook sees at the draw (its index buffer place, first index, count, base vertex and its
 // shaders): the same mesh of two cars of one model is one mesh, and so are its local bounds.
@@ -307,9 +332,10 @@ inline uint64_t obj_mesh_key(uint64_t ibVa, uint32_t startIndex, uint32_t indice
 // What the read-backs taught about a mesh: its local bounds, where it was last and whether it moved lately.
 struct ObjMesh {
     float lo[3] = {}, hi[3] = {};
-    float place[3] = {};       // its world translation at its last read-back
-    uint32_t lastSeen = 0;     // the frame stamp of that read-back
-    uint32_t lastMoved = 0;    // ... of the last one where world != prevWorld
+    float place[3] = {};     // its world translation at its last read-back
+    uint32_t lastSeen = 0;   // the frame stamp of that read-back
+    uint32_t lastMoved = 0;  // ... of the last one where world != prevWorld
+    uint32_t ownSeen = 0;    // ... of the last one where it moved with the camera, near it (our own car's)
     bool bounds = false;
 };
 // A mesh's volume in its own space: a cylinder for a wheel (two extents a diameter alike, the axis along the third),
@@ -330,7 +356,7 @@ inline ObjVolumeShape obj_volume_shape(const float (&lo)[3], const float (&hi)[3
         v.shape = 3;
         v.axis[a] = 1;
         v.extents[0] = std::max(e[(a + 1) % 3], e[(a + 2) % 3]);  // radius
-        v.extents[1] = e[a];                                       // half its width along the axis
+        v.extents[1] = e[a];                                      // half its width along the axis
         return v;
     }
     for (int k = 0; k < 3; ++k) v.extents[k] = std::max(e[k], 0.01f);
@@ -351,6 +377,7 @@ inline std::vector<uint32_t> obj_pick(const std::vector<uint64_t>& slots,
         const auto it = meshes.find(slots[i]);
         if (it == meshes.end() || !it->second.bounds || !it->second.lastMoved || now - it->second.lastMoved > recent)
             continue;
+        if (it->second.ownSeen && now - it->second.ownSeen <= recent) continue;  // (our own car: the head's vectors)
         const ObjMesh& m = it->second;
         float size = 0, d2 = 0;
         for (int k = 0; k < 3; ++k) {
