@@ -301,7 +301,7 @@ bool mvv_setup() {
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const D3D12_HEAP_PROPERTIES def{D3D12_HEAP_TYPE_DEFAULT}, back{D3D12_HEAP_TYPE_READBACK};
-    bd.Width = kMvvRowsBytes + 64;  // (an identity matrix of the object volumes' after the slots)
+    bd.Width = kMvvRowsBufferBytes;  // (after the slots: the object volumes' identity and camera translations)
     if (FAILED(device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&mvv.rows))))
         return fail("our rows buffer not made");
@@ -923,7 +923,8 @@ void msaa_vectors_frame(const MsaaVectorsEye (&eyes)[2]) {
                 const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * kMvvSlotBytes + 16;
                 vc.nowOffset = slotAt + 16 * static_cast<uint32_t>(mvv.inverseRow + 4);
                 vc.beforeOffset = slotAt + 16 * static_cast<uint32_t>(mvv.previousRow);
-                vc.identityOffset = kMvvRowsBytes;
+                vc.identityOffset = kMvvIdentityAt;
+                vc.cameraOffset = kMvvCameraAt + (static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
                 vc.fence = mvv.fence.Get(), vc.fenceValue = mvv.fenceValue + 1;  // (the value this list signals, below)
                 vc.cockpitM = cockpit, vc.roomGen = mvv.roomGen;
                 vol_apply(vc);

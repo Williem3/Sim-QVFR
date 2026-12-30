@@ -50,6 +50,7 @@ constexpr int kObjCarLines = 16;  // objects named per frame
 struct ObjMeta {
     uint64_t vs = 0, ps = 0;
     uint32_t indices = 0, instances = 0;
+    bool eyePass = false;  // (its pass binds the eye rooms)
 };
 struct ObjTyre {
     uint64_t vs = 0, ps = 0;
@@ -242,6 +243,7 @@ std::vector<ObjDraw> read_frame(ObjFrame& f) {
         for (float v : d.f) any = any || v != 0;
         d.landed = any;
         d.vs = f.meta[i].vs, d.ps = f.meta[i].ps, d.indices = f.meta[i].indices, d.instances = f.meta[i].instances;
+        d.eyePass = f.meta[i].eyePass;
     }
     const D3D12_RANGE none{0, 0};
     f.rb->Unmap(0, &none);
@@ -278,11 +280,12 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d, const std::vect
     for (size_t i = 0; i < g.size() && i < kObjGroupLines; ++i) {
         const ObjGroup& x = g[i];
         logf(
-            "d3d12 multiview: object motion log: frame %u group %zu: %u draw(s) (one-instance %u, with bones %u), "
-            "bounds "
-            "%.2f x %.2f x %.2f, at %.1f %.1f %.1f, moved %.3f a frame, turned %.2f deg: %s",
-            f.stamp.load(), i, x.draws, x.oneInstance, x.bones, x.hi[0] - x.lo[0], x.hi[1] - x.lo[1], x.hi[2] - x.lo[2],
-            x.world.m[3][0], x.world.m[3][1], x.world.m[3][2], x.moved, x.turned, x.kind);
+            "d3d12 multiview: object motion log: frame %u group %zu: %u draw(s) (one-instance %u, with bones %u; in "
+            "passes that bind the eye rooms %u, in other passes %u), bounds %.2f x %.2f x %.2f, at %.1f %.1f %.1f, "
+            "moved %.3f a frame, turned %.2f deg: %s",
+            f.stamp.load(), i, x.draws, x.oneInstance, x.bones, x.draws - x.otherPass, x.otherPass, x.hi[0] - x.lo[0],
+            x.hi[1] - x.lo[1], x.hi[2] - x.lo[2], x.world.m[3][0], x.world.m[3][1], x.world.m[3][2], x.moved, x.turned,
+            x.kind);
     }
 }
 
@@ -514,7 +517,8 @@ void obj_draw(List* l, ListState& s, UINT indices, UINT instances) {
     if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT && l->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)
         return void(f.inBundle.fetch_add(1, std::memory_order_relaxed));
     if (s.predicated) f.predicated.fetch_add(1, std::memory_order_relaxed);
-    if (instances == 1) obj_tyre(l, s, f, rb, indices);
+    // (the tyres: one-instance draws on the cars' root signature only, the one with a block at root parameter 2)
+    if (instances == 1 && s.gfxCbv[2]) obj_tyre(l, s, f, rb, indices);
     // (the block: root 2's CBV as the list set it; the list state hooks follow root CBVs)
     const D3D12_GPU_VIRTUAL_ADDRESS va = s.gfxCbv[2];
     if (!va) return void(f.noRoot2.fetch_add(1, std::memory_order_relaxed));
@@ -526,7 +530,7 @@ void obj_draw(List* l, ListState& s, UINT indices, UINT instances) {
     const uint32_t slot = f.slots.fetch_add(1, std::memory_order_relaxed);
     if (slot >= kObjSlots) return void(f.overflow.fetch_add(1, std::memory_order_relaxed));
     const std::pair<uint64_t, uint64_t> h = pso_hashes(s.gamePso);
-    f.meta[slot] = {h.first, h.second, indices, instances};
+    f.meta[slot] = {h.first, h.second, indices, instances, s.targetRoomsN != 0};
     Own own;
     l->CopyBufferRegion(rb, static_cast<UINT64>(slot) * kObjSlotBytes, buf, off, kObjBlockBytes);
 }

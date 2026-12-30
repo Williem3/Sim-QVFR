@@ -15,8 +15,9 @@ struct VolumesTestCounts {
     uint32_t own = 0, retired = 0, released = 0, unprovenLists = 0, saidUnproven = 0;
     uint32_t groups = 0, sharedMeshes = 0;  // (the last read-back's)
     float learnUsMost = 0;                  // (a read-back's analysis, the most this second)
-    bool proven = false, held = false;
-    ObjPlan plan;  // (the last call's budget)
+    bool proven = false, held = false, relative = false;
+    uint32_t otherWay = 0;  // (the last read-back's blocks stored the other way, left out)
+    ObjPlan plan;           // (the last call's budget)
     const char* offWhy = nullptr;
 };
 VolumesTestCounts object_volumes_counts_for_tests();
@@ -24,5 +25,6 @@ VolumesTestCounts object_volumes_counts_for_tests();
 void object_volumes_apply_for_tests(bool (*fn)(const char*, const SqvfrVectorsView&, const d3d12_volumes::Target&,
                                                d3d12_volumes::Result*));
 std::vector<SqvfrVectorsVolume> object_volumes_last_for_tests();
+void object_volumes_any_pass_for_tests(bool on);  // (the tests' draws bind no eye room: taken as eye passes)
 
 }  // namespace simqvfr::mv12

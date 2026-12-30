@@ -115,6 +115,7 @@ struct Part {
 };
 struct Scene {
     const char* name = "";
+    bool relative = false;  // the blocks' worlds about the camera of the frame now (ACE's), else absolute
     std::vector<Part> parts;
     std::vector<std::string> kinds;
     std::function<M(int, int)> camera;  // an eye's world (it looks along its +z)
@@ -222,15 +223,16 @@ constexpr UINT64 kBlocksAt = 0, kRowsAt = 2ull << 20, kDepthAt = 3ull << 20, kUp
 bool buffer(ID3D12Device* d, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES st,
             ComPtr<ID3D12Resource>& out) {
     const D3D12_HEAP_PROPERTIES hp{type};
-    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
-                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    const D3D12_RESOURCE_DESC bd{
+        D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_FLAG_NONE};
     return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, st, nullptr, IID_PPV_ARGS(&out)));
 }
 bool texture(ID3D12Device* d, UINT w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES st,
              ComPtr<ID3D12Resource>& out) {
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
-    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0},
-                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
+    const D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,    w, h, 1, 1, f, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN,       flags};
     return SUCCEEDED(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, st, nullptr, IID_PPV_ARGS(&out)));
 }
 
@@ -242,7 +244,8 @@ bool make(Gpu& g) {
         return false;
     const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
     g.dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g.q));
-    for (auto* p : {&g.al, &g.ourAl}) g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(p));
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.al));
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.ourAl));
     g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.al.Get(), nullptr, IID_PPV_ARGS(&g.l));
     g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.ourAl.Get(), nullptr, IID_PPV_ARGS(&g.ours));
     g.l->Close(), g.ours->Close();
@@ -278,7 +281,7 @@ bool make(Gpu& g) {
     const auto nonPixel = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (!buffer(d, D3D12_HEAP_TYPE_UPLOAD, kUpBytes, D3D12_RESOURCE_STATE_GENERIC_READ, g.up) ||
         !buffer(d, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ, g.ib) ||
-        !buffer(d, D3D12_HEAP_TYPE_DEFAULT, mv::kMvvRowsBytes + 64, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
+        !buffer(d, D3D12_HEAP_TYPE_DEFAULT, mv::kMvvRowsBufferBytes, D3D12_RESOURCE_STATE_COMMON, g.rows) ||
         !buffer(d, D3D12_HEAP_TYPE_READBACK, 2ull * kW * kH * 4, D3D12_RESOURCE_STATE_COPY_DEST, g.back) ||
         !texture(d, 2 * kW, kH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, nonPixel, g.depth) ||
         !texture(d, kW, kH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -313,10 +316,20 @@ std::vector<Draw> draws_of(const Scene& s, int f) {
         put(trans(10.0 * i + 0.7 * f, 0, back - 5.0 * i), trans(10.0 * i + 0.7 * (f - 1), 0, back - 5.0 * i), flo, fhi);
     for (int i = 0; i < 40; ++i) put(trans(7.0 * i, 3, -900.0 - 9 * i), trans(7.0 * i, 3, -900.0 - 9 * i), flo, fhi);
     for (const Part& p : s.parts) put(p.world(f), p.world(f - 1), p.lo, p.hi);
+    if (s.relative) {  // (every block about the camera now: the eyes' middle, as ACE's single origin is taken to be)
+        const M c0 = s.camera(f, 0), c1 = s.camera(f, 1);
+        const M toNow = trans(-0.5 * (c0[12] + c1[12]), -0.5 * (c0[13] + c1[13]), -0.5 * (c0[14] + c1[14]));
+        for (Draw& d : out) {
+            M n, bf;
+            for (int i = 0; i < 16; ++i) n[i] = d.now[i], bf[i] = d.before[i];
+            n = mul(n, toNow), bf = mul(bf, toNow);
+            for (int i = 0; i < 16; ++i) d.now[i] = static_cast<float>(n[i]), d.before[i] = static_cast<float>(bf[i]);
+        }
+    }
     return out;
 }
 void write_rows(Gpu& g, const Scene& s, int f) {
-    std::vector<float> rows((mv::kMvvRowsBytes + 64) / 4, 0.0f);
+    std::vector<float> rows(mv::kMvvRowsBufferBytes / 4, 0.0f);
     for (int eye = 0; eye < 2; ++eye) {
         const M vp = view_projection(s, f, eye), iv = inv(vp), before = view_projection(s, f - 1, eye);
         for (int parity = 0; parity < 2; ++parity) {
@@ -325,6 +338,10 @@ void write_rows(Gpu& g, const Scene& s, int f) {
             for (int i = 0; i < 16; ++i)
                 r[12 + i] = static_cast<float>(iv[i]), r[28 + i] = static_cast<float>(vp[i]),
                        r[44 + i] = static_cast<float>(before[i]);
+            // (T(the camera), as the rows pass writes it: the inverse block's third row over its w)
+            float* t = rows.data() + (mv::kMvvCameraAt + (eye * 2 + parity) * 64) / 4;
+            t[0] = t[5] = t[10] = t[15] = 1;
+            for (int k = 0; k < 3; ++k) t[12 + k] = static_cast<float>(iv[8 + k] / iv[11]);
         }
     }
     std::memcpy(g.mapped + kRowsAt, rows.data(), rows.size() * 4);
@@ -394,7 +411,7 @@ void frame(Gpu& g, const Scene& s, int f) {
     src.pResource = g.up.Get(), src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint = {kDepthAt, {DXGI_FORMAT_R32_FLOAT, 2 * kW, kH, 1, 2 * kW * 4}};
     g.ours->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    g.ours->CopyBufferRegion(g.rows.Get(), 0, g.up.Get(), kRowsAt, mv::kMvvRowsBytes);
+    g.ours->CopyBufferRegion(g.rows.Get(), 0, g.up.Get(), kRowsAt, mv::kMvvRowsBufferBytes);
     for (int e = 0; e < 2; ++e) g.ours->CopyResource(g.motion[e].Get(), g.zeros.Get());
     for (D3D12_RESOURCE_BARRIER& b : x) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
     g.ours->ResourceBarrier(4, x);
@@ -405,7 +422,8 @@ void frame(Gpu& g, const Scene& s, int f) {
         c.rect[2] = kW, c.rect[3] = kH;
         c.terms[0] = 0, c.terms[1] = kNear;
         const uint32_t slotAt = (static_cast<uint32_t>(e) * 2 + (now & 1)) * mv::kMvvSlotBytes + 16;
-        c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvRowsBytes;
+        c.nowOffset = slotAt + 16 * 7, c.beforeOffset = slotAt + 16 * 11, c.identityOffset = mv::kMvvIdentityAt;
+        c.cameraOffset = mv::kMvvCameraAt + (static_cast<uint32_t>(e) * 2 + (now & 1)) * 64;
         c.fence = g.routeFence.Get(), c.fenceValue = g.routeValue + 1;
         mv::impl::vol_apply(c);
     }
@@ -468,6 +486,7 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
     const mv::VolumesTestCounts c = mv::object_volumes_counts_for_tests();
     std::vector<Stats> per(s.kinds.size());
     Stats still;
+    uint32_t below = 0, belowChanged = 0;
     for (int eye = 0; eye < 2; ++eye) {
         const std::vector<float> got = read_motion(g, eye);
         for (int y = 0; y < kH; ++y)
@@ -478,6 +497,14 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
                 if (i < 0 || !s.parts[i].moving) {
                     ++still.still, still.stillChanged += v[0] != 0 || v[1] != 0 ? 1 : 0;
                     continue;
+                }
+                {  // (below the volume's floor cut: left to the world's vectors, as handed)
+                    double q[4];
+                    xform(inv(s.parts[i].world(at)), p, 1, q);
+                    if (q[1] < s.parts[i].lo[1] + mv::kObjFloorCut - 0.005) {
+                        ++below, belowChanged += v[0] != 0 || v[1] != 0 ? 1 : 0;
+                        continue;
+                    }
                 }
                 double ex, ey;
                 expected(s, at, eye, i, p, x, y, ex, ey);
@@ -502,8 +529,10 @@ void run(Gpu& g, const Scene& s, int& f, int frames, double tolP99, double tolMa
                 std::string(s.name) + ", " + s.kinds[k] + ": the world's vectors as handed (zero) are off by up to " +
                     std::to_string(st.largest) + " px");
     }
-    std::snprintf(line, sizeof(line), "%s: pixels of the road, the sky and static things: %u, changed by a volume %u",
-                  s.name, still.still, still.stillChanged);
+    std::snprintf(line, sizeof(line),
+                  "%s: pixels of the road, the sky and static things: %u, changed by a volume %u; car pixels below "
+                  "the %.0f cm floor cut (left to the world's vectors) %u, changed %u",
+                  s.name, still.still, still.stillChanged, 100 * mv::kObjFloorCut, below, belowChanged);
     gate("untouched", still.still > 0 && still.stillChanged * 1000 <= still.still, line);
 }
 
@@ -609,11 +638,32 @@ void add_car(Scene& s, int type, double x, double z, double gain, int kind) {
             for (double sz : {-1.45, 1.45}) s.parts.push_back(wheel(0.4f, 0.13f, spin(sx, 0.4, sz, 0.4), kind + 1));
     }
 }
+// 5: ACE's worlds (about the camera of the frame now): a car at our speed 6 m ahead (vectors near zero), a car
+// crossing, a static box (the world's vectors kept).
+Scene relative_scene() {
+    Scene s;
+    s.name = "worlds about the camera now";
+    s.relative = true;
+    s.kinds = {"a car at our speed", "a car crossing"};
+    s.camera = driving_camera(0.5, 1.1);
+    s.parts.push_back(road());
+    s.parts.push_back(box(kBodyLo, kBodyHi, [](int f) { return trans(1.5, 0, 0.5 * f + 8.3); }, 0));
+    s.parts.push_back(box(
+        kBodyLo, kBodyHi, [](int f) { return mul(trans(-2.4 + 0.8 * (f % 6), 0, 0), trans(0, 0, 0.5 * f + 14.3)); },
+        1));
+    const float slo[3] = {-0.5f, 0, -0.5f}, shi[3] = {0.5f, 1, 0.5f};
+    s.parts.push_back(box(slo, shi, [](int) { return trans(-3, 0, 30); }, 0, false));
+    return s;
+}
 Scene cars_scene() {  // 4: formula, GT and SUV side by side near, three more far ahead
     Scene s;
     s.name = "formula, GT and SUV side by side";
-    s.kinds = {"formula body and wings", "formula wheels", "GT body, wing, splitter, mirrors", "GT wheels",
-               "SUV body", "SUV wheels"};
+    s.kinds = {"formula body and wings",
+               "formula wheels",
+               "GT body, wing, splitter, mirrors",
+               "GT wheels",
+               "SUV body",
+               "SUV wheels"};
     s.camera = driving_camera(0.5, 1.0);
     s.parts.push_back(road());
     add_car(s, 0, 0, 9, 0.05, 0), add_car(s, 1, 2.6, 11, 0.03, 2), add_car(s, 2, -2.7, 13, 0.08, 4);
@@ -633,7 +683,8 @@ int SIM_QVFR_TEST_MAIN() {
     Gpu g;
     if (!make(g)) return check(false, "object volumes pixels: WARP, the session, the buffers"), test_result();
     simqvfr::d3d12_volumes::shaders_wait(60000);
-    mv::impl::mvvResolveSeen.store(true);  // (the MSAA route's resolve recorded: ACE's)
+    mv::impl::mvvResolveSeen.store(true);         // (the MSAA route's resolve recorded: ACE's)
+    mv::object_volumes_any_pass_for_tests(true);  // (these draws bind no eye room)
     mv::set_object_motion(true);
     mv::Geometry geo;
     geo.box = 0.5;
@@ -645,8 +696,10 @@ int SIM_QVFR_TEST_MAIN() {
     run(g, head_scene(), f, 16, 0.25, 1.5);
 #elif OVP_SCENE == 3
     run(g, wheel_scene(), f, 16, 0.25, 1.5);
-#else
+#elif OVP_SCENE == 4
     run(g, cars_scene(), f, 16, 0.25, 1.5);
+#else
+    run(g, relative_scene(), f, 16, 0.25, 1.5);
 #endif
     mv::set_object_motion(false);
     simqvfr::log_process_ending();

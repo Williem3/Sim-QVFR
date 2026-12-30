@@ -25,6 +25,7 @@ struct ObjDraw {
     uint32_t indices = 0, instances = 0;
     float f[48] = {};     // the block as read back (192 B)
     bool landed = false;  // (a block of all zeros: its copy never ran before our read-back)
+    bool eyePass = true;  // drawn in a pass that binds the eye rooms (false: a shadow, mirror or other pass)
 };
 
 // A block's matrix (16 floats as stored) as rows of a row-vector transform (point x M), whatever way it is stored:
@@ -156,7 +157,10 @@ struct ObjPrevVerdict {
     uint32_t prevIsBefore = 0, prevIsOwn = 0;  // N+1's prevWorld == N's world; == its own world while it moved
     uint32_t movingMatched = 0, movingPrevIsBefore = 0, neither = 0, zero = 0;
 };
-inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b) {
+// `offset`: the camera's step between the frames for worlds relative to each frame's camera (prevWorld about the
+// camera now: the frame before's world is prevWorld moved by the step); null: absolute worlds.
+inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std::vector<ObjDraw>& b,
+                                       const float* offset = nullptr) {
     ObjPrevVerdict v;
     std::unordered_map<uint64_t, int> inA, countA, countB;
     for (size_t i = 0; i < a.size(); ++i)
@@ -180,7 +184,10 @@ inline ObjPrevVerdict obj_prev_verdict(const std::vector<ObjDraw>& a, const std:
         const ObjBlock ab = obj_block(a[it->second].f);
         bool allZero = true;
         for (int i = 16; i < 32; ++i) allZero = allZero && d.f[i] == 0;
-        const bool before = obj_matrix_diff(nb.prev, ab.world) < 1e-4f;
+        ObjMatrix prev = nb.prev;
+        if (offset)
+            for (int c = 0; c < 3; ++c) prev.m[3][c] += offset[c];
+        const bool before = obj_matrix_diff(prev, ab.world) < (offset ? 2e-3f : 1e-4f);
         const bool own = obj_matrix_diff(nb.prev, nb.world) < 1e-6f;
         const bool moved = obj_matrix_diff(nb.world, ab.world) > 1e-5f;
         if (allZero) ++v.zero;
@@ -241,6 +248,7 @@ inline ObjSpace obj_space(const std::vector<ObjDraw>& a, const std::vector<ObjDr
 struct ObjGroup {
     ObjMatrix world, prev;
     uint32_t draws = 0, bones = 0, oneInstance = 0, noShape = 0;  // (noShape: no usable bounds)
+    uint32_t otherPass = 0;                                       // its draws in passes that don't bind the eye rooms
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
     float moved = 0, turned = 0;
     const char* kind = "other";
@@ -277,6 +285,7 @@ inline std::vector<ObjGroup> obj_groups(const std::vector<ObjDraw>& draws) {
             at->moved = obj_moved(b.world, b.prev), at->turned = obj_turned_deg(b.world, b.prev);
         }
         ++at->draws;
+        at->otherPass += d.eyePass ? 0 : 1;
         at->bones += b.bones ? 1 : 0;
         at->oneInstance += d.instances == 1 ? 1 : 0;
         if (b.boundsOk)
@@ -397,6 +406,32 @@ inline const char* obj_space_refusal(const ObjSpace& s, float camMoved, uint32_t
     return nullptr;
 }
 
+// The worlds' space from two read-backs, the camera moved `camMoved` (the rows' world) between them: absolute (the
+// static draws keep their world), relative to the camera of each frame (they all shift by minus the camera's step,
+// within 5 cm: the game's camera-relative worlds, ACE's), not proven yet, or refused. `why` says which.
+struct ObjSpaceKind {
+    int kind = 0;  // 0 not proven yet, 1 absolute, 2 relative to the camera now, -1 refused
+    const char* why = "";
+};
+inline ObjSpaceKind obj_space_kind(const ObjSpace& s, const float (&camMoved)[3], uint32_t landed, uint32_t moving) {
+    const float cm = std::sqrt(camMoved[0] * camMoved[0] + camMoved[1] * camMoved[1] + camMoved[2] * camMoved[2]);
+    if (cm > 0.01f && landed >= 50 && moving * 10 >= landed * 9)
+        return {-1,
+                "nearly every draw's world moves as the camera moves: worlds about each frame's camera with "
+                "prevWorld about the frame before's (not ACE's way)"};
+    if (s.statics < 8) return {0, "fewer than 8 static draws matched in two read-backs: the space not proven yet"};
+    if (cm <= 0.01f) return {0, "the camera hasn't moved between two read-backs: the space not proven yet"};
+    if (s.shifted * 2 >= s.statics) {
+        const float off = std::sqrt((s.shift[0] + camMoved[0]) * (s.shift[0] + camMoved[0]) +
+                                    (s.shift[1] + camMoved[1]) * (s.shift[1] + camMoved[1]) +
+                                    (s.shift[2] + camMoved[2]) * (s.shift[2] + camMoved[2]));
+        if (off <= 0.05f)
+            return {2, "relative to the camera of the frame now (the static draws shift by minus its step)"};
+        return {-1, "the static draws' worlds shift together, not by the camera's step: the space not recognised"};
+    }
+    if (s.same * 10 < s.statics * 9) return {-1, "the static draws' worlds don't stay put: the space not recognised"};
+    return {1, "the rows' world (the static draws keep their world)"};
+}
 // A draw's mesh, from what the hook sees at the draw (its index buffer place, first index, count, base vertex and its
 // shaders): the same mesh of two cars of one model is one mesh, and so are its local bounds.
 inline uint64_t obj_mesh_key(uint64_t ibVa, uint32_t startIndex, uint32_t indices, int32_t baseVertex, uint64_t vs,
@@ -470,25 +505,28 @@ struct ObjLearnt {
 inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<uint64_t>& mesh, uint32_t stamp,
                            std::unordered_map<uint64_t, ObjMesh>& meshes) {
     ObjLearnt out;
-    std::unordered_map<uint64_t, size_t> gi;
     std::vector<ObjGroup> g;
     std::vector<int> groupOf(draws.size(), -1);
     std::vector<uint64_t> keyOf(draws.size(), 0);
     std::vector<ObjBlock> blocks(draws.size());
+    std::vector<std::pair<uint64_t, uint32_t>> moving;  // (world key, draw): sorted, one group a key
+    moving.reserve(draws.size());
     for (size_t i = 0; i < draws.size(); ++i) {
         if (!draws[i].landed) continue;
         const ObjBlock& k = blocks[i] = obj_block(draws[i].f);
         keyOf[i] = obj_matrix_key(draws[i].f);
-        if (!k.orientation || !obj_moving(k)) continue;
-        auto it = gi.find(keyOf[i]);
-        if (it == gi.end()) {
-            it = gi.emplace(keyOf[i], g.size()).first;
+        if (k.orientation && obj_moving(k)) moving.push_back({keyOf[i], static_cast<uint32_t>(i)});
+    }
+    std::sort(moving.begin(), moving.end());
+    for (size_t n = 0; n < moving.size(); ++n) {
+        const size_t i = moving[n].second;
+        const ObjBlock& k = blocks[i];
+        if (n == 0 || moving[n].first != moving[n - 1].first) {
             g.push_back({});
-            g.back().world = k.world, g.back().prev = k.prev;
-            g.back().moved = obj_moved(k.world, k.prev), g.back().turned = obj_turned_deg(k.world, k.prev);
+            g.back().world = k.world, g.back().prev = k.prev;  // (moved, turned: the recorder's lines only)
         }
-        ObjGroup& x = g[it->second];
-        groupOf[i] = static_cast<int>(it->second);
+        ObjGroup& x = g.back();
+        groupOf[i] = static_cast<int>(g.size() - 1);
         ++x.draws, x.bones += k.bones ? 1 : 0, x.oneInstance += draws[i].instances == 1 ? 1 : 0;
         if (k.boundsOk)
             for (int c = 0; c < 3; ++c)
@@ -513,8 +551,7 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
     struct Seen {
         uint32_t draws = 0, worlds = 0;
     };
-    std::unordered_map<uint64_t, Seen> seen;
-    seen.reserve(draws.size());
+    std::vector<std::pair<uint64_t, Seen>> seenList;  // (sorted by mesh: a binary search, no map)
     {  // (mesh, world) pairs sorted: each mesh's draws and distinct worlds
         std::vector<std::pair<uint64_t, uint64_t>> mw;
         mw.reserve(draws.size());
@@ -522,17 +559,23 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
             if (draws[i].landed) mw.push_back({mesh[i], keyOf[i]});
         std::sort(mw.begin(), mw.end());
         for (size_t i = 0; i < mw.size(); ++i) {
-            Seen& s = seen[mw[i].first];
+            if (seenList.empty() || seenList.back().first != mw[i].first) seenList.push_back({mw[i].first, {}});
+            Seen& s = seenList.back().second;
             ++s.draws;
             if (i == 0 || mw[i] != mw[i - 1]) ++s.worlds;
         }
     }
+    const auto seen = [&](uint64_t m) -> Seen {
+        const auto it = std::lower_bound(seenList.begin(), seenList.end(), m,
+                                         [](const std::pair<uint64_t, Seen>& e, uint64_t k) { return e.first < k; });
+        return it != seenList.end() && it->first == m ? it->second : Seen{};
+    };
     // (an object's id: its first box's mesh, when that mesh isn't shared)
     std::vector<uint64_t> carId(cars.size(), 0);
     for (size_t i = 0; i < draws.size(); ++i)
         if (groupOf[i] >= 0) {
             const size_t r = rank[static_cast<size_t>(groupOf[i])], c = carOf[r];
-            if (cars[c].body == r && !carId[c] && seen[mesh[i]].worlds == 1) carId[c] = mesh[i];
+            if (cars[c].body == r && !carId[c] && seen(mesh[i]).worlds == 1) carId[c] = mesh[i];
         }
     for (size_t i = 0; i < draws.size(); ++i) {
         if (!draws[i].landed) continue;
@@ -544,19 +587,19 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
         for (int c = 0; c < 3; ++c) m.place[c] = k.world.m[3][c];
         m.world = k.world;
         m.lastSeen = stamp;
-        const Seen& s = seen[mesh[i]];
+        const Seen s = seen(mesh[i]);
         m.occurrences = s.draws, m.worlds = s.worlds, m.shared = m.worlds > 1;
         m.group = mesh[i], m.object = 0;
         if (groupOf[i] < 0) continue;
         m.lastMoved = stamp;  // (our own car's parts too: their true motion against the camera)
-        if (obj_spins(k.world, k.prev, m.lo, m.hi)) m.spinSeen = stamp;
+        // (no spin looked for: ACE's cars come as one matrix a car, the wheels turn by bones)
         if (!m.shared) {
             const size_t r = rank[static_cast<size_t>(groupOf[i])];
             m.group = keyOf[i], m.object = carId[carOf[r]];
         }
     }
     out.groups = g.size(), out.objects = cars.size();
-    for (const auto& s : seen) out.shared += s.second.worlds > 1 ? 1 : 0;
+    for (const auto& s : seenList) out.shared += s.second.worlds > 1 ? 1 : 0;
     return out;
 }
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen
@@ -565,6 +608,28 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
 // The margin every volume gets past its part's bounds: a surface lying on its bounds (a box-like body's faces) is
 // unprojected from the depth with float and depth error, half of it just outside without one.
 inline constexpr float kObjVolumeMargin = 0.02f;  // metres (the part's own units)
+// The floor cut: a volume's floor raised this far above its bounds' floor (the side down along the world's up, y), so
+// the road under a car keeps the road's motion (a whole-car box reaches the tyres' contact).
+inline constexpr float kObjFloorCut = 0.05f;  // metres
+// The volume's box with its floor cut: the local axis most along the world's up (y) found from `world`, its lower end
+// raised by kObjFloorCut (and by the margin obj_volume_shape adds back). Returns the axis (-1: none cut).
+inline int obj_floor_cut(const ObjMatrix& world, float (&lo)[3], float (&hi)[3], float cut = kObjFloorCut) {
+    int k = -1;
+    float best = 0;
+    for (int a = 0; a < 3; ++a) {
+        const float n =
+            std::sqrt(world.m[a][0] * world.m[a][0] + world.m[a][1] * world.m[a][1] + world.m[a][2] * world.m[a][2]);
+        const float up = n > 1e-6f ? world.m[a][1] / n : 0;
+        if (std::fabs(up) > std::fabs(best)) best = up, k = a;
+    }
+    if (k < 0 || std::fabs(best) < 0.7f) return -1;  // (no axis near the up: lying on its side, left as it is)
+    const float raise = cut + kObjVolumeMargin;
+    if (best > 0)
+        lo[k] = std::min(lo[k] + raise, hi[k]);
+    else
+        hi[k] = std::max(hi[k] - raise, lo[k]);
+    return k;
+}
 struct ObjVolumeShape {
     int shape = 0;
     float centre[3] = {}, extents[3] = {}, axis[3] = {};
@@ -641,6 +706,7 @@ struct ObjPlan {
     uint32_t objects = 0, inView = 0, perPart = 0, perPartDraws = 0, perGroup = 0, groups = 0, perObject = 0;
     uint32_t leftOut = 0, leftOutDraws = 0;
     uint32_t repeats = 0, inCockpit = 0, levelChanges = 0;  // (other passes' repeats, nearer than the cockpit)
+    uint32_t sameBox = 0, floorCut = 0;  // (draws of one matrix and one box after the first; volumes with a floor cut)
 };
 // What a plan keeps of an object for the next frames (its level held a while: no flipping between levels).
 struct ObjLevelMemo {
@@ -736,8 +802,20 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
             if (slot.level != want) p.levelChanges += slot.level ? 1 : 0, slot.level = want, slot.since = now;
         }
         if (want == 1) {
+            std::vector<std::pair<uint64_t, uint64_t>> same;  // (one matrix and one box: one volume, ACE's whole car)
             for (uint32_t s : o.slots) {
                 const ObjMesh& m = meshOf(s);
+                uint64_t bk = m.group;
+                for (int k = 0; k < 3; ++k) {
+                    uint32_t u, w;
+                    std::memcpy(&u, &m.lo[k], 4), std::memcpy(&w, &m.hi[k], 4);
+                    bk = (bk ^ u) * 1099511628211ull, bk = (bk ^ w) * 1099511628211ull;
+                }
+                if (!m.shared && std::find(same.begin(), same.end(), std::make_pair(m.group, bk)) != same.end()) {
+                    ++p.sameBox;
+                    continue;
+                }
+                same.push_back({m.group, bk});
                 ObjPlanVolume v;
                 v.slot = s, v.spins = m.spinSeen && now - m.spinSeen <= recent;
                 std::memcpy(v.lo, m.lo, sizeof(v.lo)), std::memcpy(v.hi, m.hi, sizeof(v.hi));
@@ -768,6 +846,8 @@ inline ObjPlan obj_plan(const std::vector<uint64_t>& slots, const std::unordered
             ++p.leftOut, p.leftOutDraws += static_cast<uint32_t>(o.slots.size());
         }
     }
+    for (ObjPlanVolume& v : p.v)  // (every volume's floor raised above the road: a general rule, nothing per model)
+        if (!v.spins && obj_floor_cut(meshOf(v.slot).world, v.lo, v.hi) >= 0) ++p.floorCut;
     return p;
 }
 

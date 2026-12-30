@@ -918,7 +918,7 @@ void review_rules() {
             for (uint32_t part = 0; part < 30; ++part) {
                 mv::ObjMesh m;
                 m.bounds = true, m.lastMoved = m.lastSeen = 100;
-                for (int k = 0; k < 3; ++k) m.lo[k] = -0.3f, m.hi[k] = 0.3f;
+                for (int k = 0; k < 3; ++k) m.lo[k] = -0.3f - 0.001f * part, m.hi[k] = 0.3f;  // (each part its box)
                 if (part == 0) m.lo[0] = -1, m.hi[0] = 1, m.lo[2] = -2.3f, m.hi[2] = 2.3f;
                 m.group = 1000ull * car + (part == 0 ? 0 : part < 5 ? 1 : 2), m.object = 1 + car, m.worlds = 1;
                 meshes[100000ull * car + part] = m, slots.push_back(100000ull * car + part);
@@ -965,7 +965,7 @@ void review_rules() {
         gate("volume_repeats", plan.v.size() == 1 && plan.repeats == 1,
              "a part drawn twice with one world: volumes " + std::to_string(plan.v.size()) + ", repeats left out " +
                  std::to_string(plan.repeats));
-        meshes[mesh[0]].worlds = 2;
+        meshes[mesh[0]].worlds = 2, meshes[mesh[0]].shared = true;
         const mv::ObjPlan two = mv::obj_plan(slots, meshes, 101, 60, cam, fwd, 256, 160);
         control("volume_repeats", two.v.size() != 1,
                 "the same mesh with two worlds: volumes " + std::to_string(two.v.size()));
@@ -993,7 +993,207 @@ void review_rules() {
     }
 }
 
+// ---- The whole-car box's floor and two boxes overlapping, on a CPU scene: a chase camera, a car tilted on a road
+// with a kerb, a crest or a dip; the car's bounds floor above or below its tyres' contact. Each pixel: its surface
+// (the car's body and wheels, or the road) against the oriented volume (the bounds with the floor cut and margin).
+struct Pose3 {
+    float r[3][3];  // the car's axes in the world (rows: x side, y up, z ahead)
+    float t[3];
+};
+Pose3 pose3(float yawDeg, float pitchDeg, float rollDeg, float x, float y, float z) {
+    const float a = yawDeg * 0.0174533f, p = pitchDeg * 0.0174533f, q = rollDeg * 0.0174533f;
+    // (roll about z, then pitch about x, then yaw about y)
+    const float cz = std::cos(q), sz = std::sin(q), cx = std::cos(p), sx = std::sin(p), cy = std::cos(a),
+                sy = std::sin(a);
+    const float rz[3][3] = {{cz, sz, 0}, {-sz, cz, 0}, {0, 0, 1}}, rx[3][3] = {{1, 0, 0}, {0, cx, sx}, {0, -sx, cx}},
+                ry[3][3] = {{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}};
+    float t1[3][3];
+    Pose3 o{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            t1[i][j] = 0;
+            for (int k = 0; k < 3; ++k) t1[i][j] += rz[i][k] * rx[k][j];
+        }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            o.r[i][j] = 0;
+            for (int k = 0; k < 3; ++k) o.r[i][j] += t1[i][k] * ry[k][j];
+        }
+    o.t[0] = x, o.t[1] = y, o.t[2] = z;
+    return o;
+}
+void to_local(const Pose3& p, const float (&w)[3], float (&q)[3]) {  // (the axes orthonormal: the transpose)
+    const float d[3] = {w[0] - p.t[0], w[1] - p.t[1], w[2] - p.t[2]};
+    for (int i = 0; i < 3; ++i) q[i] = d[0] * p.r[i][0] + d[1] * p.r[i][1] + d[2] * p.r[i][2];
+}
+float slab(const float (&o)[3], const float (&d)[3], const float* lo, const float* hi) {
+    float t0 = 0, t1 = 1e30f;
+    for (int k = 0; k < 3; ++k) {
+        if (std::fabs(d[k]) < 1e-9f) {
+            if (o[k] < lo[k] || o[k] > hi[k]) return -1;
+            continue;
+        }
+        float a = (lo[k] - o[k]) / d[k], c = (hi[k] - o[k]) / d[k];
+        if (a > c) std::swap(a, c);
+        t0 = std::max(t0, a), t1 = std::min(t1, c);
+    }
+    return t0 <= t1 && t0 > 0 ? t0 : -1;
+}
+struct TiltCar {
+    Pose3 pose;
+    float len, wid, hgt;  // its bounds (whole car), the floor at `floor` (its tyres' contact at 0)
+    float floor;
+};
+// The car's surface in its own space: a body from 0.15 m up, four wheels down to the contact.
+float hit_car(const TiltCar& c, const float (&ow)[3], const float (&dw)[3]) {
+    float o[3], d[3], zero[3] = {0, 0, 0}, dz[3];
+    to_local(c.pose, ow, o);
+    Pose3 rot = c.pose;
+    rot.t[0] = rot.t[1] = rot.t[2] = 0;
+    to_local(rot, dw, d);
+    (void)zero, (void)dz;
+    float best = -1;
+    const float blo[3] = {-c.wid / 2 + 0.05f, 0.15f, -c.len / 2}, bhi[3] = {c.wid / 2 - 0.05f, c.hgt, c.len / 2};
+    const float t = slab(o, d, blo, bhi);
+    if (t > 0) best = t;
+    for (float sx : {-1.0f, 1.0f})
+        for (float sz : {-1.0f, 1.0f}) {
+            const float wlo[3] = {sx * (c.wid / 2 - 0.15f) - 0.15f, 0, sz * c.len * 0.3f - 0.34f};
+            const float whi[3] = {sx * (c.wid / 2 - 0.15f) + 0.15f, 0.68f, sz * c.len * 0.3f + 0.34f};
+            const float tw = slab(o, d, wlo, whi);
+            if (tw > 0 && (best < 0 || tw < best)) best = tw;
+        }
+    return best;
+}
+bool in_volume(const TiltCar& c, const float (&w)[3], float cut) {
+    float q[3];
+    to_local(c.pose, w, q);
+    const float m = mv::kObjVolumeMargin;
+    return std::fabs(q[0]) <= c.wid / 2 + m && q[1] >= c.floor + cut && q[1] <= c.hgt + m &&
+           std::fabs(q[2]) <= c.len / 2 + m;
+}
+float volume_size(const TiltCar& c) {
+    return c.len * c.wid * c.hgt;
+}
+// The road's height at (x, z): flat, a kerb 8 cm high under x 0.6-2 m, a crest or a dip over the car.
+float road_y(int kind, float x, float z) {
+    if (kind == 1) return x > 0.6f && x < 2.0f ? 0.08f : 0.0f;
+    if (kind == 2) return -0.004f * (z - 10) * (z - 10);
+    if (kind == 3) return 0.004f * (z - 10) * (z - 10);
+    return 0;
+}
+float hit_road(int kind, const float (&o)[3], const float (&d)[3]) {
+    if (d[1] >= 0 && o[1] > 0.1f) return -1;  // (up and above every road here: none)
+    float prev = 0;
+    for (float t = 0.1f; t < 40; t += 0.08f) {
+        const float y = o[1] + t * d[1], x = o[0] + t * d[0], z = o[2] + t * d[2];
+        if (y <= road_y(kind, x, z)) {
+            float lo = prev, hi = t;
+            for (int i = 0; i < 20; ++i) {
+                const float m = 0.5f * (lo + hi);
+                (o[1] + m * d[1] <= road_y(kind, o[0] + m * d[0], o[2] + m * d[2]) ? hi : lo) = m;
+            }
+            return hi;
+        }
+        prev = t;
+    }
+    return -1;
+}
+struct FloorShare {
+    uint32_t volPx = 0, roadIn = 0, carPx = 0, carIn = 0, wrongCar = 0;
+};
+// A chase camera 6 m behind the first car, 1.5 m up; `cars` on road `kind`; each pixel to the smallest volume holding
+// its point (apply's rule).
+FloorShare measure_floor(const std::vector<TiltCar>& cars, int kind, float cut) {
+    FloorShare s;
+    const int W = 160, H = 100;
+    const float o[3] = {cars[0].pose.t[0], 1.5f, cars[0].pose.t[2] - 6};
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            float d[3] = {(x + 0.5f) / W * 2 - 1, (1 - (y + 0.5f) / H * 2) * H / W - 0.15f, 1};
+            const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + 1);
+            for (float& v : d) v /= n;
+            float best = 1e30f;
+            int car = -1;
+            for (size_t i = 0; i < cars.size(); ++i) {
+                const float t = hit_car(cars[i], o, d);
+                if (t > 0 && t < best) best = t, car = static_cast<int>(i);
+            }
+            const float tr = hit_road(kind, o, d);
+            if (tr > 0 && tr < best) best = tr, car = -1;
+            if (best >= 1e29f) continue;
+            const float p[3] = {o[0] + best * d[0], o[1] + best * d[1], o[2] + best * d[2]};
+            int got = -1;
+            float smallest = 1e30f;
+            for (size_t i = 0; i < cars.size(); ++i)
+                if (in_volume(cars[i], p, cut) && volume_size(cars[i]) < smallest)
+                    smallest = volume_size(cars[i]), got = static_cast<int>(i);
+            if (got >= 0) ++s.volPx;
+            if (car < 0) {
+                s.roadIn += got >= 0 ? 1 : 0;
+            } else {
+                ++s.carPx;
+                s.carIn += got == car ? 1 : 0, s.wrongCar += got >= 0 && got != car ? 1 : 0;
+            }
+        }
+    return s;
+}
+void floor_and_overlap() {
+    // The floor: a GT3-sized car (4.73 x 2.37 x 1.86) tilted 0-3 degrees, on flat road, a kerb, a crest, a dip; its
+    // bounds floor 8 cm below to 8 cm above its tyres' contact. Road share of the volume and car share caught, with
+    // the floor cut; control: no cut.
+    const char* roads[] = {"flat", "a kerb", "a crest", "a dip"};
+    float worstRoad = 0, worstCar = 1, worstRoadNoCut = 0, sumRoad = 0, sumRoadNoCut = 0;
+    for (int kind = 0; kind < 4; ++kind)
+        for (float tilt : {0.0f, 3.0f})
+            for (float floorOff : {-0.08f, 0.0f, 0.08f}) {
+                TiltCar c{pose3(0, tilt, tilt * 0.7f, 0, road_y(kind, 0, 10), 10), 4.73f, 2.37f, 1.86f, floorOff};
+                const FloorShare s = measure_floor({c}, kind, mv::kObjFloorCut);
+                const FloorShare n = measure_floor({c}, kind, 0.0f);
+                const float road = s.volPx ? static_cast<float>(s.roadIn) / s.volPx : 0;
+                const float carShare = s.carPx ? static_cast<float>(s.carIn) / s.carPx : 1;
+                const float roadNo = n.volPx ? static_cast<float>(n.roadIn) / n.volPx : 0;
+                worstRoad = std::max(worstRoad, road), worstCar = std::min(worstCar, carShare);
+                worstRoadNoCut = std::max(worstRoadNoCut, roadNo), sumRoad += road, sumRoadNoCut += roadNo;
+                std::printf(
+                    "object motion floor: %s, tilt %.1f deg, bounds floor %+.0f cm: road %.1f%% of the volume "
+                    "(no cut %.1f%%), the car caught %.1f%%\n",
+                    roads[kind], tilt, floorOff * 100, 100 * road, 100 * roadNo, 100 * carShare);
+            }
+    gate("floor_cut", worstRoad <= 0.10f && worstCar >= 0.90f,
+         "every road, tilt and bounds floor: road up to " + std::to_string(100 * worstRoad) +
+             "% of the volume, the car caught at least " + std::to_string(100 * worstCar) + "% (the lines above)");
+    control("floor_cut", sumRoadNoCut > sumRoad,
+            "no floor cut: road up to " + std::to_string(100 * worstRoadNoCut) + "%, over all cases " +
+                std::to_string(100 * sumRoadNoCut) + " against " + std::to_string(100 * sumRoad) + " (summed shares)");
+    // Two boxes touching at an angle: an SF-25 (5.62 x 2.00 x 1.93) and a G 63 (4.86 x 2.19 x 1.99) side by side,
+    // the G 63 yawed 8 degrees into the gap; a car close behind another. Pixels of one car taken by the other's
+    // volume (the smaller wins, apply's rule).
+    {
+        TiltCar sf{pose3(0, 0, 0, 0, 0, 10), 5.62f, 2.00f, 1.93f, 0},
+            g63{pose3(-8, 0, 0, 2.15f, 0, 10.5f), 4.86f, 2.19f, 1.99f, 0};
+        const FloorShare side = measure_floor({sf, g63}, 0, mv::kObjFloorCut);
+        TiltCar back{pose3(0, 0, 0, 0, 0, 15.3f), 5.62f, 2.00f, 1.93f, 0};
+        const FloorShare behind = measure_floor({sf, back}, 0, mv::kObjFloorCut);
+        std::printf(
+            "object motion overlap: side by side at 8 deg: car pixels %u, taken by the other car %u (%.2f%%); a "
+            "car 0.3 m behind: car pixels %u, taken by the other %u (%.2f%%)\n",
+            side.carPx, side.wrongCar, side.carPx ? 100.0 * side.wrongCar / side.carPx : 0.0, behind.carPx,
+            behind.wrongCar, behind.carPx ? 100.0 * behind.wrongCar / behind.carPx : 0.0);
+        gate("box_overlap", side.wrongCar * 100 <= side.carPx * 5 && behind.wrongCar * 100 <= behind.carPx * 5,
+             "pixels taken by the other car's box: side by side " + std::to_string(side.wrongCar) + " of " +
+                 std::to_string(side.carPx) + ", behind " + std::to_string(behind.wrongCar) + " of " +
+                 std::to_string(behind.carPx) + " (bound 5%)");
+        TiltCar deep{pose3(-8, 0, 0, 0.5f, 0, 9.0f), 4.86f, 2.19f, 1.99f,
+                     0};  // (control: boxes well inside each other)
+        const FloorShare into = measure_floor({sf, deep}, 0, mv::kObjFloorCut);
+        control("box_overlap", into.wrongCar > side.wrongCar,
+                "boxes 1.6 m into each other: taken by the other " + std::to_string(into.wrongCar));
+    }
+}
+
 void volume_rules() {
+    floor_and_overlap();
     review_rules();
     loose_boxes();
     spin_and_budget();
@@ -1124,7 +1324,7 @@ void camera_rows(float z, float* vp, float* inv) {
 // The rows of both parities and eyes: the inverse block (rows 3-6), the current block (7-10: the inverse's inverse,
 // or not with volCurrentWrong), the previous (11-14), for the camera at camZ (half a metre back the frame before).
 void write_rows(Gpu& g) {
-    std::vector<float> rows((mv::kMvvRowsBytes + 64) / 4, 0.0f);
+    std::vector<float> rows(mv::kMvvRowsBufferBytes / 4, 0.0f);
     float vp[16], inv[16], vpBefore[16], unused[16];
     camera_rows(camZ, vp, inv);
     camera_rows(camZ - 0.5f, vpBefore, unused);
@@ -1262,7 +1462,7 @@ void volumes(Gpu& g, int& f) {
     const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER,
                                 0,
-                                mv::kMvvRowsBytes + 64,
+                                mv::kMvvRowsBufferBytes,
                                 1,
                                 1,
                                 1,
@@ -1283,7 +1483,8 @@ void volumes(Gpu& g, int& f) {
              ", buffers of ours " + (off.held ? "yes" : "none") + ", motion textures drawable " +
              (mv::impl::vol_wanted() ? "yes" : "no"));
     // The key on without the volumes' entry: nothing copied (no buffers made); control: with it, buffers made.
-    mv::impl::mvvResolveSeen.store(true);  // (the MSAA route's resolve recorded: ACE's)
+    mv::impl::mvvResolveSeen.store(true);         // (the MSAA route's resolve recorded: ACE's)
+    mv::object_volumes_any_pass_for_tests(true);  // (these draws bind no eye room)
     mv::object_volumes_apply_for_tests(nullptr);
     mv::set_object_motion(true);
     for (int k = 0; k < 3; ++k) frame(g, f++, kN, 30);
