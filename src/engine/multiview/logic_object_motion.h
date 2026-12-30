@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -352,10 +353,13 @@ struct ObjCar {
     uint32_t parts = 0, draws = 0, bones = 0, oneInstance = 0, noShape = 0;
     float extent[3] = {};  // its first group's box, sorted smallest first (0: no bounds)
     float place[3] = {};   // its first group's world place
+    float lo[3] = {}, hi[3] = {}, mid[3] = {}, half[3] = {};  // (its first box grown, its centre and half sizes: once)
+    bool box = false;                                         // (its first box usable for joins)
 };
 inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow = 0.3f,
                                     std::vector<size_t>* carOf = nullptr) {
     std::vector<ObjCar> cars;
+    cars.reserve(g.size());
     if (carOf) carOf->assign(g.size(), 0);
     for (size_t i = 0; i < g.size(); ++i) {
         const ObjGroup& x = g[i];
@@ -363,19 +367,16 @@ inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow =
         ObjCar* in = nullptr;
         float best = 1e30f;  // (inside several boxes: the one it sits deepest in, by its box's half sizes)
         for (ObjCar& c : cars) {
-            const ObjGroup& body = g[c.body];
-            if (body.hi[0] < body.lo[0] || !c.invOk) continue;
+            if (!c.box) continue;
             float q[3];
             const float d[3] = {p[0] - c.t[0], p[1] - c.t[1], p[2] - c.t[2]};
             for (int j = 0; j < 3; ++j) q[j] = d[0] * c.inv[0][j] + d[1] * c.inv[1][j] + d[2] * c.inv[2][j];
-            bool inside = true;
-            float depth = 0;
-            for (int k = 0; k < 3; ++k) {
-                inside = inside && q[k] >= body.lo[k] - grow && q[k] <= body.hi[k] + grow;
-                const float half = std::max(0.5f * (body.hi[k] - body.lo[k]), 1e-3f);
-                depth = std::max(depth, std::fabs(q[k] - 0.5f * (body.lo[k] + body.hi[k])) / half);
-            }
-            if (inside && depth < best) best = depth, in = &c;
+            if (!(q[0] >= c.lo[0] && q[0] <= c.hi[0] && q[1] >= c.lo[1] && q[1] <= c.hi[1] && q[2] >= c.lo[2] &&
+                  q[2] <= c.hi[2]))
+                continue;
+            float depth = 0;  // (only for a box it lies inside: the only case it decides)
+            for (int k = 0; k < 3; ++k) depth = std::max(depth, std::fabs(q[k] - c.mid[k]) / c.half[k]);
+            if (depth < best) best = depth, in = &c;
         }
         if (!in) {
             cars.push_back({});
@@ -390,6 +391,11 @@ inline std::vector<ObjCar> obj_cars(const std::vector<ObjGroup>& g, float grow =
             in->invOk = true;
             for (int r = 0; r < 3 && in->invOk; ++r) in->invOk = obj_to_local(noT, e[r], in->inv[r]);
             for (int k = 0; k < 3; ++k) in->t[k] = x.world.m[3][k];
+            in->box = !(x.hi[0] < x.lo[0]) && in->invOk;
+            for (int k = 0; k < 3; ++k) {
+                in->lo[k] = x.lo[k] - grow, in->hi[k] = x.hi[k] + grow;
+                in->mid[k] = 0.5f * (x.lo[k] + x.hi[k]), in->half[k] = std::max(0.5f * (x.hi[k] - x.lo[k]), 1e-3f);
+            }
         }
         if (carOf) (*carOf)[i] = static_cast<size_t>(in - cars.data());
         ++in->parts, in->draws += x.draws, in->bones += x.bones, in->oneInstance += x.oneInstance;
@@ -513,17 +519,46 @@ inline bool obj_spins(const ObjMatrix& now, const ObjMatrix& before, const float
 struct ObjLearnt {
     size_t groups = 0, objects = 0, shared = 0;
 };
+// The tests' clock on obj_learn's steps (us): the moving draws found, grouped, groups ordered, objects joined, meshes'
+// worlds counted, object ids, meshes updated.
+struct ObjLearnSteps {
+    static constexpr int kSteps = 7;
+    double us[kSteps] = {};
+};
 inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<uint64_t>& mesh, uint32_t stamp,
-                           std::unordered_map<uint64_t, ObjMesh>& meshes) {
+                           std::unordered_map<uint64_t, ObjMesh>& meshes, ObjLearnSteps* steps = nullptr) {
     ObjLearnt out;
-    std::vector<ObjGroup> g;
-    std::vector<int> groupOf(draws.size(), -1);
-    std::vector<uint64_t> keyOf(draws.size(), 0);
-    std::vector<ObjBlock> blocks(draws.size());
-    std::vector<std::pair<uint64_t, uint32_t>> moving;  // (world key, draw): sorted, one group a key
-    moving.reserve(draws.size());
-    std::vector<uint8_t> look(draws.size(),
-                              0);  // (only the moving draws looked at: a static one never becomes a volume)
+    // (the working vectors kept per thread between read-backs: no allocation or construction a read-back)
+    struct Scratch {
+        std::vector<ObjGroup> g, sorted;
+        std::vector<int> groupOf;
+        std::vector<uint64_t> keyOf;
+        std::vector<ObjBlock> blocks;
+        std::vector<std::pair<uint64_t, uint32_t>> moving;
+        std::vector<uint8_t> look;
+        std::vector<size_t> order, rank, carOf;
+        std::vector<std::pair<uint64_t, uint64_t>> mw;
+    };
+    static thread_local Scratch scratch;
+    auto at = std::chrono::steady_clock::now();
+    const auto step = [&](int s) {
+        if (!steps) return;
+        const auto t = std::chrono::steady_clock::now();
+        steps->us[s] = std::chrono::duration<double, std::micro>(t - at).count();
+        at = t;
+    };
+    std::vector<ObjGroup>& g = scratch.g;
+    g.clear();
+    std::vector<int>& groupOf = scratch.groupOf;
+    groupOf.assign(draws.size(), -1);
+    std::vector<uint64_t>& keyOf = scratch.keyOf;
+    keyOf.assign(draws.size(), 0);
+    std::vector<ObjBlock>& blocks = scratch.blocks;  // (an entry read only where this read-back wrote it)
+    if (blocks.size() < draws.size()) blocks.resize(draws.size());
+    std::vector<std::pair<uint64_t, uint32_t>>& moving = scratch.moving;  // (world key, draw): sorted, a group a key
+    moving.clear();
+    std::vector<uint8_t>& look = scratch.look;  // (only the moving draws looked at: a static one never becomes one)
+    look.assign(draws.size(), 0);
     for (size_t i = 0; i < draws.size(); ++i) {
         if (!draws[i].landed || std::memcmp(draws[i].f, draws[i].f + 16, 64) == 0) continue;
         const ObjBlock& k = blocks[i] = obj_block(draws[i].f);
@@ -531,7 +566,9 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
         keyOf[i] = obj_matrix_key(draws[i].f), look[i] = 1;
         moving.push_back({keyOf[i], static_cast<uint32_t>(i)});
     }
+    step(0);
     std::sort(moving.begin(), moving.end());
+    g.reserve(moving.size());
     for (size_t n = 0; n < moving.size(); ++n) {
         const size_t i = moving[n].second;
         const ObjBlock& k = blocks[i];
@@ -548,8 +585,10 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
         else
             ++x.noShape;
     }
+    step(1);
     // (the groups largest first, as obj_cars takes them)
-    std::vector<size_t> order(g.size()), rank(g.size());
+    std::vector<size_t>&order = scratch.order, &rank = scratch.rank;
+    order.resize(g.size()), rank.resize(g.size());
     for (size_t i = 0; i < g.size(); ++i) order[i] = i;
     const auto vol = [&](size_t i) {
         float v = 1;
@@ -557,18 +596,21 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
         return v;
     };
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b2) { return vol(a) > vol(b2); });
-    std::vector<ObjGroup> sorted(g.size());
+    std::vector<ObjGroup>& sorted = scratch.sorted;
+    sorted.resize(g.size());
     for (size_t r = 0; r < order.size(); ++r) sorted[r] = g[order[r]], rank[order[r]] = r;
-    std::vector<size_t> carOf;
+    step(2);
+    std::vector<size_t>& carOf = scratch.carOf;
     const std::vector<ObjCar> cars = obj_cars(sorted, 0.3f, &carOf);
+    step(3);
     // (each mesh's draws and distinct worlds in this read-back)
     struct Seen {
         uint32_t draws = 0, worlds = 0;
     };
     std::vector<std::pair<uint64_t, Seen>> seenList;  // (sorted by mesh: a binary search, no map)
     {  // (mesh, world) pairs sorted: each mesh's draws and distinct worlds
-        std::vector<std::pair<uint64_t, uint64_t>> mw;
-        mw.reserve(draws.size());
+        std::vector<std::pair<uint64_t, uint64_t>>& mw = scratch.mw;
+        mw.clear();
         for (size_t i = 0; i < draws.size(); ++i)
             if (look[i]) mw.push_back({mesh[i], keyOf[i]});
         std::sort(mw.begin(), mw.end());
@@ -584,6 +626,7 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
                                          [](const std::pair<uint64_t, Seen>& e, uint64_t k) { return e.first < k; });
         return it != seenList.end() && it->first == m ? it->second : Seen{};
     };
+    step(4);
     // (an object's id: its first box's mesh, when that mesh isn't shared)
     std::vector<uint64_t> carId(cars.size(), 0);
     for (size_t i = 0; i < draws.size(); ++i)
@@ -591,6 +634,7 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
             const size_t r = rank[static_cast<size_t>(groupOf[i])], c = carOf[r];
             if (cars[c].body == r && !carId[c] && seen(mesh[i]).worlds == 1) carId[c] = mesh[i];
         }
+    step(5);
     for (size_t i = 0; i < draws.size(); ++i) {
         if (!look[i]) continue;
         const ObjBlock& k = blocks[i];
@@ -614,6 +658,7 @@ inline ObjLearnt obj_learn(const std::vector<ObjDraw>& draws, const std::vector<
     }
     out.groups = g.size(), out.objects = cars.size();
     for (const auto& s : seenList) out.shared += s.second.worlds > 1 ? 1 : 0;
+    step(6);
     return out;
 }
 // A part's volume in its own space: the box of its bounds; a cylinder about its narrowest axis only for a part seen

@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <chrono>
+#include <tuple>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -831,6 +832,83 @@ void loose_boxes() {
 
 // A read-back of `cars` cars of `parts` parts (each part its own matrix, the first the body), plus `statics`.
 void synthetic_readback(int cars, int parts, int statics, int f, bool oneModel, std::vector<mv::ObjDraw>& d,
+                        std::vector<uint64_t>& mesh);
+// obj_cars as it was before its joins were made cheaper (the reference the same results are checked against).
+std::vector<size_t> obj_cars_before(const std::vector<mv::ObjGroup>& g, float grow) {
+    struct Car {
+        size_t body = 0;
+        float inv[3][3] = {}, t[3] = {};
+        bool invOk = false;
+    };
+    std::vector<Car> cars;
+    std::vector<size_t> carOf(g.size(), 0);
+    for (size_t i = 0; i < g.size(); ++i) {
+        const mv::ObjGroup& x = g[i];
+        const float p[3] = {x.world.m[3][0], x.world.m[3][1], x.world.m[3][2]};
+        Car* in = nullptr;
+        float best = 1e30f;
+        for (Car& c : cars) {
+            const mv::ObjGroup& body = g[c.body];
+            if (body.hi[0] < body.lo[0] || !c.invOk) continue;
+            float q[3];
+            const float d[3] = {p[0] - c.t[0], p[1] - c.t[1], p[2] - c.t[2]};
+            for (int j = 0; j < 3; ++j) q[j] = d[0] * c.inv[0][j] + d[1] * c.inv[1][j] + d[2] * c.inv[2][j];
+            bool inside = true;
+            float depth = 0;
+            for (int k = 0; k < 3; ++k) {
+                inside = inside && q[k] >= body.lo[k] - grow && q[k] <= body.hi[k] + grow;
+                const float half = std::max(0.5f * (body.hi[k] - body.lo[k]), 1e-3f);
+                depth = std::max(depth, std::fabs(q[k] - 0.5f * (body.lo[k] + body.hi[k])) / half);
+            }
+            if (inside && depth < best) best = depth, in = &c;
+        }
+        if (!in) {
+            cars.push_back({});
+            in = &cars.back();
+            in->body = i;
+            float e[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+            mv::ObjMatrix noT = x.world;
+            noT.m[3][0] = noT.m[3][1] = noT.m[3][2] = 0;
+            in->invOk = true;
+            for (int r = 0; r < 3 && in->invOk; ++r) in->invOk = mv::obj_to_local(noT, e[r], in->inv[r]);
+            for (int k = 0; k < 3; ++k) in->t[k] = x.world.m[3][k];
+        }
+        carOf[i] = static_cast<size_t>(in - cars.data());
+    }
+    return carOf;
+}
+bool same_meshes(const std::unordered_map<uint64_t, mv::ObjMesh>& a,
+                 const std::unordered_map<uint64_t, mv::ObjMesh>& b) {
+    if (a.size() != b.size()) return false;
+    for (const auto& [k, x] : a) {
+        const auto it = b.find(k);
+        if (it == b.end()) return false;
+        const mv::ObjMesh& y = it->second;
+        if (std::memcmp(x.lo, y.lo, sizeof(x.lo)) || std::memcmp(x.hi, y.hi, sizeof(x.hi)) ||
+            std::memcmp(x.place, y.place, sizeof(x.place)) || std::memcmp(x.world.m, y.world.m, sizeof(x.world.m)) ||
+            x.lastSeen != y.lastSeen || x.lastMoved != y.lastMoved || x.spinSeen != y.spinSeen || x.group != y.group ||
+            x.object != y.object || x.occurrences != y.occurrences || x.worlds != y.worlds || x.shared != y.shared ||
+            x.bounds != y.bounds)
+            return false;
+    }
+    return true;
+}
+// obj_learn's cost at one size: the spread of 20 timed runs (best, median, worst) and one more run split by step.
+void learn_cost_detail(const char* what, const std::vector<mv::ObjDraw>& d, const std::vector<uint64_t>& mesh,
+                       std::vector<double> all) {
+    std::sort(all.begin(), all.end());
+    std::unordered_map<uint64_t, mv::ObjMesh> meshes;
+    mv::obj_learn(d, mesh, 1, meshes);  // (warm, as a session's later read-backs are)
+    mv::ObjLearnSteps s;
+    mv::obj_learn(d, mesh, 2, meshes, &s);
+    std::printf("     learn cost, %s: best %.1f us, median %.1f us, worst %.1f us of 20; one run by step: moving "
+                "draws found %.1f, grouped %.1f, groups ordered %.1f, objects joined %.1f, worlds counted %.1f, ids "
+                "%.1f, meshes updated %.1f us\n",
+                what, all.front(), all[all.size() / 2], all.back(), s.us[0], s.us[1], s.us[2], s.us[3], s.us[4],
+                s.us[5], s.us[6]);
+    std::fflush(stdout);
+}
+void synthetic_readback(int cars, int parts, int statics, int f, bool oneModel, std::vector<mv::ObjDraw>& d,
                         std::vector<uint64_t>& mesh) {
     d.clear(), mesh.clear();
     for (int c = 0; c < cars; ++c)
@@ -864,10 +942,60 @@ void review_rules() {
         std::unordered_map<uint64_t, mv::ObjMesh> meshes;
         mv::ObjLearnt learnt;
         double us = 1e9;  // (the best of 20: other builds share this PC)
+        std::vector<double> all;
         for (int r = 0; r < 20; ++r) {
             const auto t0 = std::chrono::steady_clock::now();
             learnt = mv::obj_learn(d, mesh, 100 + r, meshes);
-            us = std::min(us, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            all.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            us = std::min(us, all.back());
+        }
+        learn_cost_detail("1000 draws, 480 moving groups", d, mesh, all);
+        {  // The same results: the joins against obj_cars as it was, and the scratch kept between read-backs
+           // leaving nothing behind (A, then a different B, then A again with a new map: A's meshes the same).
+            size_t groupsChecked = 0, differ = 0;
+            for (const auto& [cars, parts, statics, one] :
+                 {std::tuple<int, int, int, bool>{40, 12, 520, false}, {20, 3, 30, true}, {5, 3, 85, false},
+                  {30, 30, 100, false}}) {
+                std::vector<mv::ObjDraw> dd;
+                std::vector<uint64_t> mm;
+                synthetic_readback(cars, parts, statics, 50, one, dd, mm);
+                const std::vector<mv::ObjGroup> g = mv::obj_groups(dd);
+                std::vector<size_t> now;
+                mv::obj_cars(g, 0.3f, &now);
+                differ += now != obj_cars_before(g, 0.3f) ? 1 : 0, groupsChecked += g.size();
+            }
+            std::vector<mv::ObjDraw> db;
+            std::vector<uint64_t> mb;
+            synthetic_readback(20, 3, 30, 50, true, db, mb);
+            std::unordered_map<uint64_t, mv::ObjMesh> first, other, again;
+            const mv::ObjLearnt l1 = mv::obj_learn(d, mesh, 7, first);
+            mv::obj_learn(db, mb, 8, other);
+            const mv::ObjLearnt l3 = mv::obj_learn(d, mesh, 7, again);
+            const bool same = same_meshes(first, again) && l1.groups == l3.groups && l1.objects == l3.objects &&
+                              l1.shared == l3.shared;
+            gate("learn_same", differ == 0 && same && groupsChecked > 0,
+                 "objects joined as before in " + std::to_string(4 - differ) + " of 4 read-backs (" +
+                     std::to_string(groupsChecked) + " groups); a read-back learnt again after another: the same " +
+                     std::to_string(first.size()) + " meshes " + (same ? "yes" : "NO"));
+            std::unordered_map<uint64_t, mv::ObjMesh> later;  // (control: the same read-back a frame later differs)
+            mv::obj_learn(d, mesh, 9, later);
+            control("learn_same", !same_meshes(first, later),
+                    "the comparison on the same draws learnt at another frame stamp: the same " +
+                        std::string(same_meshes(first, later) ? "yes" : "no"));
+        }
+        {  // (ACE's real size: about 100 draws, 15 moving groups)
+            std::vector<mv::ObjDraw> d2;
+            std::vector<uint64_t> mesh2;
+            synthetic_readback(5, 3, 85, 50, false, d2, mesh2);
+            std::unordered_map<uint64_t, mv::ObjMesh> m2;
+            std::vector<double> all2;
+            for (int r = 0; r < 20; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                mv::obj_learn(d2, mesh2, 100 + r, m2);
+                all2.push_back(
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+            learn_cost_detail("ACE's size, 100 draws, 15 moving groups", d2, mesh2, all2);
         }
         size_t found = 0;
         double usOld = 1e9;
