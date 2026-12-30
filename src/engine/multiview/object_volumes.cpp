@@ -14,8 +14,11 @@
 #include "engine/periphery_mip.h"
 #include "engine/multiview/msaa_vectors_shader.h"
 
+#include "log.h"
+
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -106,6 +109,7 @@ struct Vol {
     bool eyeKnown[2] = {};
     uint64_t eyeGen = 0;                                // (the room generation those places were read in)
     std::unordered_map<uint64_t, ObjLevelMemo> levels;  // (each object's budget level, held a while)
+    std::vector<std::pair<uint32_t, uint64_t>> dumps;   // (frames the paced generator dumped: stamp, dump number)
     struct Second {                                     // (the once-a-second line's counts)
         ULONGLONG at = 0;
         uint32_t frames = 0, copied = 0, overflow = 0, listsFull = 0, unseen = 0, inPass = 0, inBundle = 0,
@@ -227,6 +231,46 @@ void check_rows(const float* slot, uint32_t inverseRow) {
     vol.currentOk = ok, vol.currentSaid = true;
 }
 
+// A dumped frame's blocks and rows as text, beside the paced frame generator's dump (framegen-paced-dump-N): the
+// offline object-box script lays each car's box into the dumped depth with them. (vol.lock)
+void write_dump(uint64_t dump, const VolBack& b, const uint8_t* p, const std::vector<ObjDraw>& draws,
+                const std::vector<uint64_t>& mesh) {
+    const std::wstring folder = log_directory() + L"\\framegen-paced-dump-" + std::to_wstring(dump);
+    CreateDirectoryW(folder.c_str(), nullptr);
+    std::ofstream out(folder + L"\\object_motion.txt", std::ios::binary);
+    char t[512];
+    std::snprintf(t, sizeof(t),
+                  "multiview frame %u\nspace %s\nlayout %s\ninverseRow %u\nviewport row %d component %d\n", b.stamp,
+                  vol.relative ? "relative" : "absolute", vol.columns ? "columns" : "rows", b.inverseRow, b.offsetRow,
+                  b.offsetComp);
+    out << t;
+    for (int e = 0; e < 2; ++e) {  // (each eye's slot of this stamp's parity: the resolve's 32 rows)
+        const float* rows =
+            reinterpret_cast<const float*>(p + kVolBlocksBytes + (e * 2 + (b.stamp & 1)) * kMvvSlotBytes) + 4;
+        out << "eye " << e << " rows";
+        for (int i = 0; i < 32 * 4; ++i) {
+            std::snprintf(t, sizeof(t), " %.9g", rows[i]);
+            out << t;
+        }
+        out << "\n";
+    }
+    for (size_t i = 0; i < draws.size(); ++i) {  // (the eyes' passes only: the others aren't copied)
+        const ObjDraw& d = draws[i];
+        uint32_t id;
+        std::memcpy(&id, d.f + 32, 4);
+        std::snprintf(t, sizeof(t), "draw %zu mesh %016llx landed %d orientation %d id %u pass eye block", i,
+                      static_cast<unsigned long long>(mesh[i]), d.landed ? 1 : 0, obj_orientation(d.f), id);
+        out << t;
+        for (int k = 0; k < 48; ++k) {
+            std::snprintf(t, sizeof(t), " %.9g", d.f[k]);
+            out << t;
+        }
+        out << "\n";
+    }
+    logf("d3d12 multiview: object motion: dump %llu (multiview frame %u): %zu blocks and both eyes' rows written",
+         static_cast<unsigned long long>(dump), b.stamp, draws.size());
+}
+
 // A frame read back: the meshes learnt (bounds, place, moved lately, moving with the camera), the layout, prevWorld
 // and the space checked. Slots whose list wasn't proven are left out (their block may be another frame's). (vol.lock)
 void take_back(VolBack& b) {
@@ -261,6 +305,13 @@ void take_back(VolBack& b) {
         if (std::isfinite(row[0]) && std::isfinite(row[1]) && row[0] >= 0 && row[1] >= 0)
             vol.eyeAt[e][0] = row[0], vol.eyeAt[e][1] = row[1], vol.eyeKnown[e] = true, vol.eyeGen = b.roomGen;
     }
+    // (a frame the paced frame generator dumped: its blocks and both eyes' rows into the dump's folder)
+    for (size_t w = 0; w < vol.dumps.size(); ++w)
+        if (vol.dumps[w].first == b.stamp) {
+            write_dump(vol.dumps[w].second, b, static_cast<const uint8_t*>(p), draws, mesh);
+            vol.dumps.erase(vol.dumps.begin() + static_cast<std::ptrdiff_t>(w));
+            break;
+        }
     // (eye 0's slot of this stamp's parity: its header, then the rows)
     check_rows(reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + kVolBlocksBytes +
                                               (b.stamp & 1) * kMvvSlotBytes),
@@ -724,6 +775,19 @@ void set_object_motion(bool on) {
         "draws as volumes on the eyes' vectors once the session proves the block's layout, prevWorld and the space");
 }
 
+uint32_t object_motion_dump(uint64_t dump) {
+    const uint32_t stamp = static_cast<uint32_t>(impl::frames.load(std::memory_order_relaxed) + 1);
+    std::lock_guard<std::mutex> lock(impl::vol.lock);
+    if (!impl::vol.fence) {
+        logf(
+            "d3d12 multiview: object motion: dump %llu (multiview frame %u): no blocks (ace_object_motion off: 1 or 2 "
+            "copies them)",
+            static_cast<unsigned long long>(dump), stamp);
+        return stamp;
+    }
+    if (impl::vol.dumps.size() < 8) impl::vol.dumps.push_back({stamp, dump});
+    return stamp;
+}
 void object_volumes_any_pass_for_tests(bool on) {
     impl::volAnyPassForTests = on;
 }

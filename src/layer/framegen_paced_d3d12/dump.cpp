@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <fstream>
 
+#include "engine/periphery_mip.h"
 #include "log.h"
 
 namespace simqvfr::layer::framegen_paced_d3d12 {
@@ -96,6 +97,11 @@ bool Dump::record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const F
     if (recorded_ || !device || !list) return false;
     recorded_ = true;
     frame_ = frame;
+    {  // ([experiment] ace_object_motion: the same frame's blocks and rows beside the dump, for the object-box script)
+        char t[64];
+        std::snprintf(t, sizeof(t), "multiview frame %u\n", mv12::object_motion_dump(frame));
+        text_ += t;
+    }
     bool ok = true;
     for (int e = 0; e < 2; ++e) {
         const warp12::EyeSource& s = p.eye[e];
