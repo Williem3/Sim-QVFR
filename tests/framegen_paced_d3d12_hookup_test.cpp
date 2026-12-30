@@ -737,7 +737,7 @@ class Game {
     void end(Seen& seen) {
         const auto from = std::chrono::steady_clock::now();
         runtime.EndSession(session_);
-        wait_value(fence_.Get(), value_);
+        wait_value(fence_.Get(), value_, 5000, ": the test game's queue at its session's end");
         runtime.DestroySwapchain(chain_);
         if (extra_) runtime.DestroySwapchain(extra_);
         for (XrSwapchain h : extras_) runtime.DestroySwapchain(h);
@@ -776,7 +776,7 @@ class Game {
     // False: the allocator's last list still runs past the wait's limit (said): never reset under it.
     bool draw(int x) {
         const int slot = (int)(value_ % 3);
-        if (!wait_value(fence_.Get(), allocValue_[slot])) return false;
+        if (!wait_value(fence_.Get(), allocValue_[slot], 5000, ": the test game's allocator")) return false;
         allocs_[slot]->Reset();
         list_->Reset(allocs_[slot].Get(), nullptr);
         const float ground[4] = {40 / 255.0f, 0.2f, 0.2f, 1}, bar[4] = {1, 1, 1, 1};

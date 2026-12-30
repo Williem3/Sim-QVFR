@@ -672,6 +672,7 @@ static bool create_map(ID3D12Device* dev, Map& m, UINT w, UINT h, DXGI_FORMAT fo
         m = Map{};
         return false;
     }
+    m.tex->SetName(L"Sim-QVFR paced frame generation: a map of the warp's");
     m.format = format;
     m.w = w;
     m.h = h;
