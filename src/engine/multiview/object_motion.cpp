@@ -75,7 +75,9 @@ struct Obj {
     int state = 0;  // 0 idle, 1 arming (frames pairFirst, pairFirst + 1), 2 waiting for the read-back
     ULONGLONG lastPair = 0;
     int pairsLogged = 0;
-    uint32_t retired = 0;  // read-backs retired at a re-arm
+    uint32_t retired = 0;   // read-backs retired at a re-arm
+    uint32_t notArmed = 0;  // pairs not armed (a read-back not made)
+    uint32_t remade = 0;    // read-backs made again at a later pair
     bool saidHooks = false, saidUnready = false;
     uint32_t tyreLines = 0;       // (a cap a session)
     ObjectMotionTestResult last;  // (the tests: the last pair's verdicts)
@@ -87,11 +89,12 @@ bool make_rb(ComPtr<ID3D12Resource>& rb);
 // Before a frame is armed: a read-back that lists may still write (armed, its fence not passed, or never closed: the
 // key switched inside a pair) is retired (kept alive for kGraveFrames frames) and a new one made.
 void reset_frame(ObjFrame& f, uint32_t stamp) {
+    if (!f.rb && make_rb(f.rb)) ++obj.remade;  // (one not made at an earlier pair: asked again)
     const uint64_t done = obj.fence ? obj.fence->GetCompletedValue() : 0;
     if (f.used && (!f.closed.load() || !f.fenceValue || done == UINT64_MAX || done < f.fenceValue)) {
         f.rbNow.store(nullptr);
         bury(std::move(f.rb));
-        if (!make_rb(f.rb)) f.rb.Reset();
+        if (!make_rb(f.rb)) f.rb.Reset();  // (then the pair isn't armed: the frame end says so)
         ++obj.retired;
     }
     f.used = true, f.fenceValue = 0;
@@ -128,7 +131,9 @@ bool obj_setup() {
     return true;
 }
 
+std::atomic<int> objMakeFailsForTests{0};  // (the tests: the next n read-backs not made)
 bool make_rb(ComPtr<ID3D12Resource>& rb) {
+    if (objMakeFailsForTests.load() > 0 && objMakeFailsForTests.fetch_sub(1) > 0) return false;
     const D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
     const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER,
                                  0,
@@ -208,7 +213,7 @@ std::vector<ObjDraw> read_frame(ObjFrame& f) {
     const uint32_t n = std::min(f.slots.load(), kObjSlots);
     void* p = nullptr;
     const D3D12_RANGE all{0, static_cast<SIZE_T>(kObjTyreAt + kObjTyres * kObjTyreParams * kObjTyreBytes)};
-    if (FAILED(f.rb->Map(0, &all, &p))) return out;
+    if (!f.rb || FAILED(f.rb->Map(0, &all, &p))) return out;
     log_tyres(f, static_cast<const uint8_t*>(p));
     out.resize(n);
     for (uint32_t i = 0; i < n; ++i) {
@@ -264,19 +269,33 @@ void log_frame(const ObjFrame& f, const std::vector<ObjDraw>& d) {
 }
 
 void analyse_pair() {
+    if (!obj.frames[0].rb || !obj.frames[1].rb)
+        return log_line("d3d12 multiview: object motion log: a pair's read-back gone: not read");
     std::vector<ObjDraw> a = read_frame(obj.frames[obj.pairFirst & 1]);
     std::vector<ObjDraw> b = read_frame(obj.frames[(obj.pairFirst + 1) & 1]);
     const ObjLayout la = obj_layout(a), lb = obj_layout(b);
     const char* why = obj_layout_refusal(la);
     if (!why) why = obj_layout_refusal(lb);
+    std::string refusedText;  // (a refusal: what wasn't copied, in the same line)
+    for (int k = 0; k < 2 && why; ++k) {
+        const ObjFrame& f = obj.frames[(obj.pairFirst + k) & 1];
+        char one[200];
+        std::snprintf(one, sizeof(one),
+                      "; frame %u not copied: render pass %u, bundle %u, not an upload heap's %u, buffer not seen made "
+                      "%u, no root CBV at 2 %u",
+                      obj.pairFirst + k, f.inPass.load(), f.inBundle.load(), f.notUpload.load(), f.unseen.load(),
+                      f.noRoot2.load());
+        refusedText += one;
+    }
     logf(
         "d3d12 multiview: object motion log: pair %u/%u: layout %s%s (blocks landed %u/%u; world stored as rows %u, "
-        "columns %u, neither %u; prevWorld the same way %u; bounds min <= max %u; plausible scale %u)",
+        "columns %u, neither %u; prevWorld the same way %u; bounds min <= max %u; plausible scale %u)%s",
         obj.pairFirst, obj.pairFirst + 1,
         why ? "NOT recognised: "
             : "recognised (world 0, prevWorld 64, id 128, bounds "
               "160/176)",
-        why ? why : "", la.landed, lb.landed, lb.rows, lb.columns, lb.neither, lb.prevAgrees, lb.bounds, lb.scale);
+        why ? why : "", la.landed, lb.landed, lb.rows, lb.columns, lb.neither, lb.prevAgrees, lb.bounds, lb.scale,
+        why ? refusedText.c_str() : "");
     log_frame(obj.frames[obj.pairFirst & 1], a);
     log_frame(obj.frames[(obj.pairFirst + 1) & 1], b);
     ObjectMotionTestResult& t = obj.last;
@@ -288,7 +307,7 @@ void analyse_pair() {
     t.unseen = obj.frames[(obj.pairFirst + 1) & 1].unseen.load();
     t.inPass = obj.frames[(obj.pairFirst + 1) & 1].inPass.load();
     t.inBundle = obj.frames[(obj.pairFirst + 1) & 1].inBundle.load();
-    t.retired = obj.retired;
+    t.retired = obj.retired, t.notArmed = obj.notArmed;
     t.layoutWhy = why;
     t.groups = static_cast<uint32_t>(obj_groups(b).size());
     if (why) return;
@@ -418,6 +437,9 @@ void set_object_motion_log(bool on) {
     if (on) {  // (each switch on: a fresh budget, the first pair at once)
         std::lock_guard<std::mutex> lock(impl::obj.lock);
         impl::obj.pairsLogged = 0, impl::obj.lastPair = 0;
+        const uint32_t notArmed = impl::obj.notArmed;
+        impl::obj.last = ObjectMotionTestResult{};  // (the tests: this switch's pairs from 1)
+        impl::obj.last.notArmed = notArmed;
         if (impl::obj.state == 1) impl::obj.state = 0;
     }
     log_line(on ? "d3d12 multiview: object motion log ON (ace_object_motion_log=1): every 10 s two consecutive frames' "
@@ -455,6 +477,14 @@ void object_motion_frame() {
         obj.pairFirst = now + 2;  // (two frames on: every list of them recorded after this)
         reset_frame(obj.frames[obj.pairFirst & 1], obj.pairFirst);
         reset_frame(obj.frames[(obj.pairFirst + 1) & 1], obj.pairFirst + 1);
+        if (!obj.frames[0].rb || !obj.frames[1].rb) {  // (a retired read-back not made again: asked at the next pair)
+            ++obj.notArmed, obj.last.notArmed = obj.notArmed;
+            obj.lastPair = ms;
+            for (ObjFrame& f : obj.frames) f.used = false;  // (nothing armed: nothing of ours to wait for)
+            return log_line(
+                "d3d12 multiview: object motion log: a pair not armed: a read-back of ours couldn't be made (the "
+                "next pair asks again)");
+        }
         objArmed.store(obj.pairFirst);
         obj.state = 1;
         return;
@@ -487,6 +517,9 @@ void object_motion_frame() {
 }  // namespace simqvfr::mv12
 
 namespace simqvfr::mv12 {
+void object_motion_make_fails_for_tests(int n) {
+    impl::objMakeFailsForTests.store(n);
+}
 ObjectMotionTestResult object_motion_last_for_tests() {
     std::lock_guard<std::mutex> lock(impl::obj.lock);
     return impl::obj.last;
