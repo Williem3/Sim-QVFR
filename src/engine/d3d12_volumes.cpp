@@ -51,11 +51,11 @@ constexpr unsigned kTableSize = 7;                  // t0-t6
 constexpr unsigned kTables = 585;                   // descriptor tables in the ring (4095 descriptors)
 constexpr unsigned kCbSlot = 1024, kCbSlots = 512;  // constants in the ring
 constexpr unsigned kCallTables = 8,
-                   kCallConstants = 8;           // the most one call takes of each (pairing 5, prep, proxy, self)
-constexpr unsigned kRtvRing = 32, kDsvRing = 8;  // CPU descriptors, read when recorded
-constexpr unsigned long long kReuseFrames = 8;   // core frames after a call without a fence
-constexpr unsigned long long kProbeGiveUp = 120;          // frames before a probe whose copy never ran is let go
-constexpr unsigned long long kLongWait = 600;             // core frames a retired object may wait before it is said
+                   kCallConstants = 8;            // the most one call takes of each (pairing 5, prep, proxy, self)
+constexpr unsigned kRtvRing = 32, kDsvRing = 8;   // CPU descriptors, read when recorded
+constexpr unsigned long long kReuseFrames = 8;    // core frames after a call without a fence
+constexpr unsigned long long kProbeGiveUp = 120;  // frames before a probe whose copy never ran is let go
+constexpr unsigned long long kLongWait = 600;     // core frames a retired object may wait before it is said
 constexpr unsigned kMaxSets = 64, kMaxCameraCopies = 32;  // (two copies a call for 8 frames: 16 in use)
 constexpr D3D12_RESOURCE_STATES kSrv =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -79,7 +79,8 @@ bool passed(const Uses& u, unsigned long long frame) {
 // An object of ours: the resource and the bytes it holds.
 struct Res {
     ComPtr<ID3D12Resource> r;
-    uint64_t bytes = 0;
+    uint64_t bytes = 0;  // as allocated (64 KB at least)
+    uint64_t size = 0;   // a buffer's width as made
 };
 
 struct VolumeSet;
@@ -354,7 +355,8 @@ Res make_buffer(State& s, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STA
     Res r;
     if (FAILED(s.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r.r))))
         return Res{};
-    r.bytes = s.device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;  // (64 KB at least: what it really takes)
+    r.bytes = s.device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes,
+    r.size = bytes;  // (64 KB at least: what it really takes)
     s.bytes += r.bytes;
     return r;
 }
@@ -747,7 +749,7 @@ std::shared_ptr<VolumeSet> volume_set(State& s, ID3D12GraphicsCommandList* cl, I
     const UINT64 bytes = vi.numbers ? static_cast<UINT64>(vi.matrixCount) * 128 : vi.region;
     const UINT64 need = align256(shapeBytes) + (vi.numbers ? align256(bytes) * (vi.beforeHanded ? 2 : 1) : 0);
     Grave g;  // (what a larger input replaces; the set's users passed, but the retired ones go the safe way too)
-    if (v.upload.bytes < need) {
+    if (v.upload.size < need) {
         bury(g, v.upload), v.mapped = nullptr;
         v.upload = make_buffer(s, D3D12_HEAP_TYPE_UPLOAD, (std::max)(need, static_cast<UINT64>(65536)),
                                D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -759,7 +761,7 @@ std::shared_ptr<VolumeSet> volume_set(State& s, ID3D12GraphicsCommandList* cl, I
         }
         v.mapped = static_cast<uint8_t*>(p);
     }
-    if (!vi.numbers && v.matrices.bytes < bytes) {
+    if (!vi.numbers && v.matrices.size < bytes) {
         bury(g, v.matrices), bury(g, v.handed);
         const UINT64 size = (std::max)(bytes, static_cast<UINT64>(16384));
         v.matrices = make_buffer(s, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON);
@@ -797,7 +799,7 @@ std::shared_ptr<VolumeSet> volume_set(State& s, ID3D12GraphicsCommandList* cl, I
 Srv matrices_srv(const VolumeSet& v, bool handed) {
     if (v.numbers)
         return buf_srv(v.upload.r.Get(), handed ? v.handedAt : v.matricesAt, (std::max)(v.matrixBytes, UINT64(16)));
-    return buf_srv(handed ? v.handed.r.Get() : v.matrices.r.Get(), 0, v.matrices.bytes);
+    return buf_srv(handed ? v.handed.r.Get() : v.matrices.r.Get(), 0, v.matrices.size);
 }
 Srv shapes_srv(const VolumeSet& v) {
     return buf_srv(v.upload.r.Get(), v.shapesAt, static_cast<UINT64>(v.count) * 80);
