@@ -44,7 +44,7 @@ struct ObjFrame {
     ObjMeta meta[kObjSlots];
     ComPtr<ID3D12Resource> rb;  // read-back heap (the copies land here, in the game's lists)
     uint64_t fenceValue = 0;
-    bool closed = false;
+    std::atomic<bool> closed{false};
 };
 struct Obj {
     std::mutex lock;  // (the frame end only: the hook touches the frames by their atomics and its own slot)
@@ -65,7 +65,7 @@ void reset_frame(ObjFrame& f, uint32_t stamp) {
     f.stamp = stamp;
     f.slots.store(0), f.overflow.store(0), f.unseen.store(0), f.notUpload.store(0), f.noRoot2.store(0);
     f.indirect.store(0);
-    f.closed = false;
+    f.closed.store(false);
     if (f.rb) {  // (blocks never copied read back as zeros: not landed)
         void* p = nullptr;
         const D3D12_RANGE none{0, 0};
@@ -219,7 +219,7 @@ void analyse_pair() {
 
 void obj_draw(List* l, ListState& s, UINT indices, UINT instances) {
     const uint32_t stamp = static_cast<uint32_t>(frames.load(std::memory_order_relaxed) + 1);
-    if (objArmed.load(std::memory_order_relaxed) != stamp) return;
+    if (objArmed.load(std::memory_order_acquire) != stamp) return;  // (the frame end reset it before arming)
     ObjFrame& f = obj.frames[stamp & 1];
     if (f.stamp != stamp || f.closed || !f.rb) return;
     // (the block: root 2's CBV as the list set it; the list state hooks follow root CBVs)
@@ -304,7 +304,7 @@ void object_motion_frame() {
                 Own own;
                 queue->Signal(obj.fence.Get(), f.fenceValue);
             }
-            f.closed = true;
+            f.closed.store(true);
             objArmed.store(now == obj.pairFirst ? now + 1 : 0);
             if (now == obj.pairFirst + 1) obj.state = 2;
         } else if (now > obj.pairFirst + 1) {
