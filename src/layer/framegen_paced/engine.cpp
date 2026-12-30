@@ -5,6 +5,7 @@
 // Required Notice: Copyright 2026 hypeapps (https://github.com/hypeapps/ams2-qvfr)
 #include "layer/framegen_paced/engine.h"
 
+#include <cmath>
 #include <utility>
 
 #include "engine/context_hooks.h"
@@ -250,7 +251,78 @@ Block block_now() {
 
 void set_api(const Api& api) {
     std::lock_guard lock(g.m);
+    const PFN_xrGetDisplayRefreshRateFB rate = g.api.displayRate;
     g.api = api;
+    if (!g.api.displayRate) g.api.displayRate = rate;
+}
+
+void set_display_rate(PFN_xrGetDisplayRefreshRateFB get) {
+    {
+        std::lock_guard lock(g.m);
+        g.api.displayRate = get;
+    }
+    logf("framegen paced: the display's rate %s",
+         get ? "from the runtime (XR_FB_display_refresh_rate, enabled by the game): a refresh change to a whole "
+               "multiple of the period is taken once the runtime says so"
+             : "not known (the game didn't enable XR_FB_display_refresh_rate): a refresh change to a whole multiple "
+               "of the period (2x, 3x) is not taken");
+}
+
+std::atomic<uint64_t> refreshRestarts{0};
+std::atomic<bool> refreshWatchOff{false};
+
+uint64_t refresh_restarts_for_tests() {
+    return refreshRestarts;
+}
+
+void refresh_watch_off_for_tests(bool off) {
+    refreshWatchOff = off;
+}
+
+bool refresh_watch_off() {
+    return refreshWatchOff;
+}
+
+int64_t refresh_changed(Session& s, int64_t time, int64_t to, double rateHz) {
+    const int64_t was = s.watch.steady() ? s.watch.steady() : s.pace.period();
+    if (judge_refresh(to, was, rateHz) == RefreshChange::Unconfirmed) {
+        if (!std::exchange(g.unconfirmedLogged, true))
+            logf(
+                "framegen paced: the runtime's period %.2f ms for %.1f s, %.0f times the pace's %.2f ms, and %s: taken "
+                "for frames shown every other refresh (a late presenter, motion smoothing), the pace kept (once a "
+                "session)",
+                ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, std::round((double)to / (double)was), ms_of(was),
+                rateHz > 0 ? "the runtime says another rate" : "the runtime doesn't say its display's rate");
+        return 0;
+    }
+    const int64_t shift = restart_pace(s.pace, time, to, s.lastDue, g.armed ? 2 : 1);
+    const auto carry = [&](Pace::Frame& f) {
+        f.slot += shift;
+        f.due += shift;
+        if (f.before) f.before = std::max<int64_t>(1, f.before + shift);  // (0 reads as "none")
+    };
+    for (Session::Started& w : s.waited) carry(w.at);
+    carry(s.in.at);
+    if (s.ready) s.ready = std::max<int64_t>(1, s.ready + shift);
+    const auto carry_frame = [&](Frame& f) {
+        carry(f.at);
+        if (f.ready) f.ready = std::max<int64_t>(1, f.ready + shift);
+    };
+    for (const FramePtr& p : s.pending) carry_frame(*p);
+    if (s.current) carry_frame(*s.current);
+    if (s.lastDue) s.lastDue += shift;
+    for (Session::Eyes& e : s.eyes) e = Session::Eyes{};  // (by slot: known again from the next refresh)
+    g.automatic = Automatic{};  // (the same rule as the pace's: it starts over at 2x with its settings)
+    g.belowPercent = g.headroomPercent = 0;
+    g.lastEndNs = g.heldNs = 0;
+    refreshNs = to;
+    ++refreshRestarts;
+    logf(
+        "framegen paced: the headset's refresh changed: %.2f ms (%.1f Hz) for %.1f s, the pace had %.2f ms: a fresh "
+        "pace from this refresh on, the frames in flight kept in their order (slots %+lld); Automatic starts over at "
+        "2x",
+        ms_of(to), 1000.0 / ms_of(to), (double)RefreshWatch::kLastingNs / 1e9, ms_of(was), (long long)shift);
+    return shift;
 }
 
 SessionPtr own(XrSession session) {
@@ -353,6 +425,7 @@ void session_gone() {
     forget_picture(nullptr);
     g.realTime = 0;
     g.lastEndNs = g.heldNs = 0;
+    g.unconfirmedLogged = false;
     framesPerGameFrame = 1;
     wantsInputs = false;
     generatedMs = -1;
@@ -381,6 +454,7 @@ XrResult wait_frame(XrSession session, XrFrameState* state) {
     if (!s->running) return XR_ERROR_SESSION_NOT_RUNNING;
     Session::Started f;
     f.at = s->pace.start(every, g.between && settings().warps);
+    s->lastDue = f.at.due;
     f.startNs = clock_ns();
     f.beforeNs = std::exchange(s->lastStartNs, f.startNs);
     f.shouldRender = s->shouldRender;

@@ -19,6 +19,7 @@
 #include "probe/pix_capture.h"
 #include "xr.h"
 #include "layer/xr_clock.h"
+#include "layer/framegen_paced/engine.h"
 #include "layer/framegen_paced/hooks.h"
 #include "layer/implicit_start.h"
 #include "layer/layer.h"
@@ -501,8 +502,15 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     gipa(*instance, "xrDestroyActionSet", reinterpret_cast<PFN_xrVoidFunction*>(&d.DestroyActionSet));
     gipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&d.GetVisibilityMaskKHR));
     // The paced frame generator ([experiment] framegen_engine): in the runtime's place for everything above.
-    if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info()))
+    if (ok && experiment.framegen && framegen_paced::selected(live.ini.c_str(), game->info())) {
         framegen_paced::wrap_dispatch(d, read_live(live.ini.c_str()));
+        // The display's rate, for a change of refresh, only where the game enabled the extension itself.
+        PFN_xrGetDisplayRefreshRateFB rate = nullptr;
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+            if (std::strcmp(info->enabledExtensionNames[i], XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0)
+                gipa(*instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&rate));
+        framegen_paced::set_display_rate(rate);
+    }
     if (ok && (experiment.views4 || experiment.measure)) {  // time what runs below this layer (report_cpu_times)
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
